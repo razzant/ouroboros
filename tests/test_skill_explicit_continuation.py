@@ -158,7 +158,7 @@ def test_rejoined_access_failure_keeps_its_typed_result_and_delivery(tmp_path, m
     def saved(_root, _record):
         assert row == "gone"
         refuse_access()
-        return record, ""
+        return record, "", True
     monkeypatch.setattr(review_collection, "collect_wave", joined)
     monkeypatch.setattr(review_collection, "_recorded_producers", saved)
     if row == "gone":

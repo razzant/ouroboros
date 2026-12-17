@@ -587,34 +587,46 @@ def refuse_owed_start(root: Any, invocation_id: str) -> None:
 def unsent(record: Mapping[str, Any]) -> bool:
     """Whether a remote start's own facts prove its POST never left: it recorded ``staging`` and not ``posting``
     (``REMOTE_START_PHASE``). Without a phase, or past ``staging``, nothing is proven."""
-    return str(record.get("remote_start_phase") or "") == "staging"
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_invocation import CLAIM, MODE, RECEIPT
+
+    return record.get("remote_start_phase") == "staging" and (
+        not opted_in(record) or record.get(MODE) is True and record.get(CLAIM, ...) is None and not record.get(RECEIPT))
 
 
 def resolve_unsent_start(drive_root: Any, record: Mapping[str, Any], *,
                          basis: str = "no record that its POST was about to leave this computer; Emergency Stop came "
-                                      "first", expected_phase: Optional[str] = "staging") -> Dict[str, Any]:
+                                      "first", expected_phase: Optional[str] = "staging", error: Any = None,
+                         stop_proof: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A remote start whose POST never left this computer (``unsent``: Emergency Stop or a stop of its owner came
     during staging or the steps before the POST): definitely not started, so nothing is owed on any engine. Closed
     without contacting one; a copy staging may have left on the host is named, not assumed absent. A sweep decides on
     an earlier read, so its closure lands only while that start is still in ``expected_phase``
     (``delegate_pending.remote_phase_admits``): a POST that got there first, or a closure not written, keeps it
-    retained and looked for. ``None`` is a no-send its own start call just proved (Settings' connection test)."""
+    retained and looked for. ``None`` without ``stop_proof`` is the legacy test's own no-send. ``error`` is the
+    claimant's own returned staging refusal, after it left all of this invocation's local staging calls.
+    For delayed claimed closure, ``stop_proof`` binds the exact phase (``None`` means before staging)."""
     from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_invocation import CLAIM_RETURNED
     from ouroboros.execution_domain import recorded_ref
     from ouroboros.remote_workspace import run_folder
 
     invocation, task = str(record["invocation_id"]), str(record.get("task_id") or "")
     ref = recorded_ref(record)
+    may_have_staged = not stop_proof or expected_phase is not None
     try:
-        folder = run_folder(str(ref.get("remote_root") or ""), invocation) if not ref.get("workspace") else ""
+        folder = (run_folder(str(ref.get("remote_root") or ""), invocation)
+                  if may_have_staged and not ref.get("workspace") else "")
     except Exception:
         folder = ""
     result = {"invocation_id": invocation, "task_id": task, "action": "invocation_closed_unsent",
               "reason": "remote_start_not_sent"}
     if not custody.emit(drive_root, custody.START_FAILED, {
             "run_id": "", "task_id": task, "project_id": str(record.get("project_id") or ""), "invocation_id": invocation,
-            "definite": True, "reason": "remote_start_not_sent", "basis": basis, **({"remote_folder": folder} if folder else {}),
-            **({"expected_phase": expected_phase} if expected_phase else {})}):
+            "definite": True, "reason": getattr(error, "code", "remote_start_not_sent"), "basis": basis,
+            **({CLAIM_RETURNED: True} if error is not None else {}), **({"remote_folder": folder} if folder else {}),
+            **({**stop_proof, "engine_ref": ref} if stop_proof else {}),
+            **({"expected_phase": expected_phase} if expected_phase or stop_proof else {})}):
         return {**result, "action": "invocation_retained", "reason": "remote_start_close_not_recorded"}
     custody.emit(drive_root, custody.RECONCILED, result)
     return result
@@ -744,12 +756,14 @@ def grant_found(gateway: Any, invocation_id: str, run_id: str) -> str:
 
 def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
                        deliberate_terminal: str = "", attempted: Optional[set[str]] = None) -> List[Dict[str, Any]]:
-    """Look up an owed start, never replay it. Retain it until the named binding and every discovered stop are
-    durable; each proven member is reconciled independently, once per engine pass, even when binding is refused."""
+    """Look up an owed start, never replay it or close on a miss. A claimed start uses its exact settlement;
+    attempt its durable Stop before STARTED. Legacy members are reconciled independently even if binding fails.
+    Try each proven member at most once per engine pass."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import bind_started
     from ouroboros.delegate_custody_current import run as current_run
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, _reconcile_one, recovered_custody
+    from ouroboros.delegate_engine_claims import opted_in, settle_saved
     from ouroboros.delegate_pending import request_body
     from ouroboros.execution_domain import is_remote_ref, recorded_ref, same_engine
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -762,22 +776,39 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     store = str(record.get("daemon_store_id") or ref.get("store") or "")
     if not is_remote_ref(ref) or not same_engine(gateway, ref) or (store and gateway.store_identity != store):
         return [{**base, "action": "invocation_retained", "reason": "remote_engine_changed"}]
-    if not store:  # old starts can name the same connection without proving the store that admitted them
+    if not store:
         return [{**base, "action": "invocation_retained", "reason": "remote_store_unrecorded"}]
-    ref = {**ref, "store": store}
-    try:
-        runs, facts = find_started_runs(gateway, {**record, "engine_ref": ref})
-    except ClaudexorUnavailable as exc:
-        return [{**base, "action": "invocation_retained", "reason": f"remote_lookup_{exc.code}"}]
-    if not runs:
-        return [{**base, "action": "invocation_retained", "reason": "remote_start_not_found", "lookup": facts}]
-    aliases = facts.get("job_runs") or {}
-    runs = list(dict.fromkeys(aliases.get(run_id, run_id) for run_id in runs))
-    named, listed = _named_run(record, ref, facts)
-    selected = listed if named else runs[0]
-    outcomes, unwritten, cancellable = [], [], []
+    exact = None
+    if opted_in(record):  # A current task group cannot substitute for the claim's generation.
+        exact, settled = settle_saved(drive_root, gateway, record, bind=False)
+        if exact is None:
+            return [settled]
+        selected = exact.run_id
+        runs, facts = [selected], {"start_claim": "accepted", "handle": exact.facts}
+        aliases = {alias: selected for key in ("jobId", "runId") if (alias := exact.facts.get(key))}
+    else:
+        ref = {**ref, "store": store}
+        try:
+            runs, facts = find_started_runs(gateway, {**record, "engine_ref": ref})
+        except ClaudexorUnavailable as exc:
+            return [{**base, "action": "invocation_retained", "reason": f"remote_lookup_{exc.code}"}]
+        if not runs:
+            return [{**base, "action": "invocation_retained", "reason": "remote_start_not_found", "lookup": facts}]
+        aliases = facts.get("job_runs") or {}
+        runs = list(dict.fromkeys(aliases.get(run_id, run_id) for run_id in runs))
+        named, listed = _named_run(record, ref, facts)
+        selected = listed if named else runs[0]
+
+    def matches(row):
+        return (row.invocation_id == invocation and row.task_id == task and same_engine(gateway, row)
+                and str(row.daemon_store_id or recorded_ref(row).get("store") or "") == store
+                and (exact is None or recorded_ref(row) == ref))
+
+    unwritten, cancellable = [], []
     already = attempted if attempted is not None else set()
     seen = {aliases.get(identity, identity) for identity in already}
+    # Record each member's Stop before any binding or cancel. The exact placeholder survives a terminal read-back
+    # and keeps results and money out of ordinary collection until STARTED.
     for run_id in runs:
         try:
             row = current_run(drive_root, run_id)
@@ -785,20 +816,47 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
             log.warning("Cannot read custody of remote run %s", run_id, exc_info=True)
             unwritten.append(run_id)
             continue
-        if row is not None and (row.invocation_id != invocation or not same_engine(gateway, row)
-                                or str(row.daemon_store_id or recorded_ref(row).get("store") or "") != store):
+        if row is not None and not matches(row):
             unwritten.append(run_id)
-        elif row is not None and row.settled:
-            continue  # do not reopen a terminal debt while resolving the rest of the invocation
-        elif (row is not None and owed(row)) or custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
-                "run_id": run_id, "invocation_id": invocation, "task_id": task, "reason": PANIC_STOP_UNCONFIRMED,
-                "detail": _detail(ref), "engine_ref": ref}):
+        elif row is not None and (row.settled or (exact is not None and row.terminal_state and not owed(row))):
+            continue  # the earlier Stop already has its answer; never reopen it to bind a start
+        elif (row is not None and owed(row) and (exact is None or getattr(row, "_pending_stop_binding", False))
+              or custody.emit(drive_root, custody.CONTAINMENT_FAULT, {
+                  "run_id": run_id, "invocation_id": invocation, "task_id": task, "reason": PANIC_STOP_UNCONFIRMED,
+                  "detail": _detail(ref), "engine_ref": ref,
+                  **({"_pending_stop_binding": True, "daemon_store_id": exact.store_id} if exact else {})})):
             cancellable.append(run_id)
         else:
             unwritten.append(run_id)
+
+    def reconcile_recorded():
+        results = []
+        for run_id in sorted(cancellable, key=lambda item: item != selected):
+            if run_id in seen:
+                continue
+            try:
+                row = current_run(drive_root, run_id)
+            except Exception:
+                log.warning("Cannot read back owed stop for remote run %s", run_id, exc_info=True)
+                continue
+            if row is None or row.settled or not owed(row) or not matches(row):
+                continue
+            already.add(run_id)
+            try:
+                result = _reconcile_one(drive_root, gateway, row, deliberate_terminal=deliberate_terminal)
+            except Exception:
+                log.warning("Could not reconcile owed stop for remote run %s", run_id, exc_info=True)
+                result = {"run_id": run_id, "task_id": task, "action": "unreadable"}
+            results.append({**result, "invocation_id": invocation,
+                            **({"lookup": facts} if run_id == selected else {"stray_of_invocation": True})})
+        return results
+
+    stops = reconcile_recorded() if exact else []
     reason = ""
     if unwritten:
-        reason = "remote_run_stop_unwritten"
+        reason = "remote_stop_not_recorded" if exact else "remote_run_stop_unwritten"
+    elif exact and cancellable and selected not in seen and selected not in already:
+        reason = "remote_stop_unreadable"  # durable intent was not readable enough to attempt the Stop
     elif selected not in runs or facts.get("members_without_identity") or facts.get("read_bound_reached") or (
             facts.get("task_group") != "read" and facts.get("run_folder_scan") == "bounded"):
         reason = "accepted_start_unavailable"
@@ -807,38 +865,26 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     else:
         try:
             entry, shape = recovered_custody(drive_root, gateway, {**record, "request": body}, selected, store)
-            held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True}, exclusive=True)
+            state = exact.state if exact else ""
+            if exact:
+                entry.engine_ref = ref  # match the claim's original reference, not an enriched one
+            held = bind_started(drive_root, entry, shape={**shape, "recovered_after_emergency_stop": True,
+                                 **({"accepted_start_state": state, "_pending_stop_binding": True} if exact else {})},
+                                exclusive=True, observed_state=state)
         except Exception:
             log.warning("Cannot bind owed remote invocation %s", invocation, exc_info=True)
             held = None
         if held is None or not held.custody or not held.durable:
             reason = "accepted_start_unbound"
+        elif exact and (not matches(held.custody) or aliases.get(held.custody.run_id, held.custody.run_id) != selected):
+            reason = "remote_stop_binding_changed"
         else:
             if not held.adopted:
                 _mark_root_cost(drive_root, held.custody)
             grant_found(gateway, invocation, held.custody.run_id)
-    if reason:
-        outcomes.append({**base, "action": "invocation_retained", "reason": reason, "lookup": facts,
-                         **({"unwritten_runs": unwritten} if unwritten else {})})
-    for run_id in sorted(cancellable, key=lambda item: item != selected):
-        if run_id in seen:
-            continue
-        try:
-            row = current_run(drive_root, run_id)
-        except Exception:
-            log.warning("Cannot read back owed stop for remote run %s", run_id, exc_info=True)
-            continue
-        if (row is not None and not row.settled and owed(row) and row.invocation_id == invocation
-                and same_engine(gateway, row) and str(row.daemon_store_id or recorded_ref(row).get("store") or "") == store):
-            already.add(run_id)
-            try:
-                result = _reconcile_one(drive_root, gateway, row, deliberate_terminal=deliberate_terminal)
-            except Exception:
-                log.warning("Could not reconcile owed stop for remote run %s", run_id, exc_info=True)
-                result = {"run_id": run_id, "task_id": task, "action": "unreadable"}
-            outcomes.append({**result, "invocation_id": invocation,
-                             **({"lookup": facts} if run_id == selected else {"stray_of_invocation": True})})
-    return outcomes
+    retained = [{**base, "action": "invocation_retained", "reason": reason, "lookup": facts,
+                **({"unwritten_runs": unwritten} if unwritten and not exact else {})}] if reason else []
+    return retained + (stops if exact else reconcile_recorded())
 
 
 __all__ = ["PANIC_STOP_UNCONFIRMED", "SWEEP_OWNED_SOURCE", "TASK_GROUPS_ROUTE", "TUNNEL_HOME",

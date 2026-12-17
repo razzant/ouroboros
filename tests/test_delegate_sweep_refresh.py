@@ -59,6 +59,37 @@ def test_sweep_refresh_clears_stale_unreconciled_after_settlement(tmp_path):
     assert result["status"] == STATUS_FAILED
 
 
+@pytest.mark.parametrize("matching_store", [False, True], ids=["foreign", "admitting"])
+def test_detached_wait_sweep_observes_a_recovered_binding_only_on_its_store(tmp_path, monkeypatch, matching_store):
+    from unittest.mock import Mock
+
+    from ouroboros import delegate_custody_current
+    from ouroboros.task_results import STATUS_CANCELLED
+
+    task, run_id = "detached-wait", "run-recovered"
+    row = custody.RunCustody(task_id=task, run_id=run_id, daemon_store_id="store-a",
+                             window_started_at="2026-10-01T00:00:00+00:00")
+    monkeypatch.setattr(delegate_custody_current, "open_held_runs", lambda _: {run_id: row})
+    write_task_result(tmp_path, task, STATUS_CANCELLED)
+    gateway = Mock(spec_set=["store_identity", "handshake", "get_run", "close"])
+    gateway.store_identity = "store-a" if matching_store else "store-b"
+    gateway.get_run.return_value = {"summary": {"runId": run_id, "state": "running"}}
+    cancel = Mock(side_effect=AssertionError("detached wait is not a Stop verdict"))
+    monkeypatch.setattr(custody, "cancel_and_verify", cancel)
+
+    [outcome] = custody.reconcile_orphaned_runs(
+        tmp_path, running_task_ids=lambda: {task}, owner_wait_custody=lambda: (set(), {task}),
+        gateway_factory=lambda: gateway,
+    )
+    if matching_store:
+        gateway.get_run.assert_called_once_with(run_id)
+        assert outcome["action"] == "left_live" and outcome["state"] == "running"
+    else:
+        gateway.get_run.assert_not_called()
+        assert (outcome["action"], outcome["reason"]) == ("unreadable", "run_store_mismatch")
+    cancel.assert_not_called()
+
+
 def test_sweep_refresh_skips_running_and_clean_tasks(tmp_path):
     write_task_result(
         tmp_path, "t-running", STATUS_RUNNING,
@@ -402,7 +433,7 @@ def test_a_periodic_pass_settlement_is_cleared_in_that_same_pass_and_only_once(t
     passes = []
 
     def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
-                       owner_wait_custody, replay_pending, observe_pending, attach_remote):
+                       owner_wait_custody, replay_pending, observe_pending, attach_remote, pause_claim_guard):
         if not passes:
             _emit_settled(tmp_path, "run-5", "t-late")
         passes.append(drive_root)

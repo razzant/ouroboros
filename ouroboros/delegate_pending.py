@@ -99,6 +99,28 @@ def handoff_check(ctx: Any, gateway: Any, recovering: bool, replay_evidence: Any
                                                          "linked_source_bindings": dict(linked)})
 
 
+def start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked):
+    """Keep the legacy staging hook and re-prove claimed prompt sources at both wire sends."""
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.model_wait import current_model_wait
+
+    if evidence:
+        check_replay_inputs(ctx, evidence)
+
+    def admit_ordinary():
+        if (owner := current_model_wait()) and (reason := owner.control_reason(strict_current=True)):
+            raise StartHeld(reason)
+
+    before_create(key, admit_ordinary)
+    if not getattr(gateway, "stages_workspace", False) and (evidence or held or linked):
+        before_create(key, partial(check_replay_inputs, ctx, evidence or {
+            **({"held_heads": held} if held else {}), **({"linked_source_bindings": linked} if linked else {})}))
+    return handoff_check(ctx, gateway, recovering, evidence, held, linked)
+
+
 def withdrawn_before_post(ctx: Any, evidence: Dict[str, Any]) -> None:
     from ouroboros.delegate_resume import StartHeld
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -136,6 +158,7 @@ def pending_invocations(
     ``rows`` folds a chain snapshot (the importer, the forensic replays, the tests)."""
 
     from ouroboros import delegate_custody as c
+    from ouroboros.delegate_invocation import CLAIM, MODE
     from ouroboros.helper_receipt import recorded_start_metadata
 
     if rows is None:
@@ -184,7 +207,8 @@ def pending_invocations(
                 "authority_source": str(row.get("authority_source") or ""),
                 # A pending continuation names the run whose snapshot it takes over.
                 **{key: str(row.get(key) or "") for key in ("continuation_of", "capture_id", "snapshot_task_id")},
-                **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion") if key in row},
+                **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
+                                                          MODE) if key in row},  # MODE: it creates only through a start claim
                 # Copies: the source rows are the caller's snapshot.
                 "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
                 # The engine bound before the POST (``execution_domain``): a replay goes there or nowhere.
@@ -202,6 +226,13 @@ def pending_invocations(
                     if isinstance(row.get("work_order_source_request"), dict) else {}
                 ),
             }
+            if row.get(MODE) is True:
+                found[invocation_id][CLAIM] = None
+        elif (invocation_id in found and invocation_id not in state and (kind in (c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED)
+                or (kind == c.ENGINE_CLAIM and found[invocation_id].get(CLAIM, ...) is None))):
+            from ouroboros.delegate_invocation import claim_facts
+
+            found[invocation_id].update(claim_facts(row))
         elif kind == c.START_RISK_ACCEPTED and invocation_id in found and invocation_id not in state:
             found[invocation_id].setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
         elif kind == c.STARTED:
@@ -297,7 +328,7 @@ def remote_phase_admits(txn: Any, event: Dict[str, Any]) -> bool:
 
 def current_rows(root, rows):
     """Typed open facts only. Legacy gaps keep their identity until the child backfills them."""
-    from ouroboros.delegate_invocation import decision_facts
+    from ouroboros.delegate_invocation import CLAIM, MODE, RECEIPT, claim_facts, decision_facts
     from ouroboros.helper_receipt import recorded_start_metadata
 
     pending = []
@@ -307,6 +338,11 @@ def current_rows(root, rows):
         source = facts["request"]
         for record in projected:
             record.update(decision_facts(facts))
+            if MODE in source:
+                record[MODE] = source[MODE]
+            record.pop(CLAIM, None)  # the cached projection cannot certify even an empty claim slot
+            record.pop(RECEIPT, None)
+            record.update(claim_facts(facts))
             # A cached projection may predate a fact its row holds. Retain both proof and storage encoding.
             record.update(store_facts(source), **replay_input_evidence(source), **recorded_start_metadata(source))
             if source.get("held_heads_inline"):
@@ -411,7 +447,7 @@ def replay_store_unproven(record: Dict[str, Any], serving_store_id: Any, *, requ
 
 
 def request_body(drive_root: Any, row: Dict[str, Any], *,
-                 raise_unavailable: bool = False) -> Optional[Dict[str, Any]]:
+                 raise_unavailable: bool = False, raise_source_busy: bool = False) -> Optional[Dict[str, Any]]:
     """Resolve the canonical replay envelope, legacy inline first, then raw CAS.
 
     The raw CAS blob holds the full unredacted envelope, stored before the
@@ -422,7 +458,7 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     whose bytes cannot be located now (the envelope or a held head's text) is
     unknown too, never unrecorded: ``raise_unavailable`` hands its
     ``EvidenceUnavailable`` to a caller that would otherwise record the request as
-    unrecorded.
+    unrecorded. ``raise_source_busy`` passes only typed contention to a collector.
     """
     inline = row.get("request")
     if isinstance(inline, dict) and inline:
@@ -430,7 +466,7 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     ref = row.get("request_ref")
     if not isinstance(ref, dict) or not ref:
         return None
-    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.evidence_packs import EvidenceUnavailable, evidence_read_contended
     from ouroboros.observability import read_blob_ref
 
     try:
@@ -440,11 +476,10 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
             body = {**body, "instructions": _splice(body["instructions"], lambda sha, size: read_blob_ref(
                 pathlib.Path(drive_root), {"sha256": sha, "kind": "txt", "encoding": "gzip", "size": size},
                 expected_kind="txt", task_id=task_id))}
-    except EvidenceUnavailable:
-        if raise_unavailable:
+    except Exception as exc:
+        if ((raise_unavailable and isinstance(exc, EvidenceUnavailable))
+                or (raise_source_busy and evidence_read_contended(exc))):
             raise
-        return None
-    except Exception:
         return None
     return body if isinstance(body, dict) and body else None
 

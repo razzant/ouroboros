@@ -99,11 +99,13 @@ def retry_terminal_result(ctx: ToolContext, run_id: str, *, gateway: Any = None)
         if can_deliver.denied:
             return answer(None)
         try:  # the run's own engine unless a caller lends its transport
-            from ouroboros.execution_domain import run_gateway
+            from ouroboros.execution_domain import run_gateway, run_store_refusal
             gateway = gateway if borrowed else run_gateway(entry, read_owned_gateway)
             bound = float(window_within_deadline(ctx, int(_READ_TIMEOUT_SEC)))
             if not getattr(gateway, "engine_version", ""):
                 gateway.handshake(timeout_sec=bound)
+            if refusal := run_store_refusal(gateway, entry):
+                raise refusal
             detail = gateway.get_run(run_id, timeout_sec=bound)
             state = str(custody.summary_of(detail).get("state") or "")
             if state not in custody.TERMINAL_STATES or state != expected_state:

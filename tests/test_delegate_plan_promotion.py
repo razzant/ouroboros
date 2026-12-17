@@ -229,30 +229,38 @@ def test_ambiguous_promotion_replays_one_authorized_turn(plan_setup, recover, mo
     key = unknown["pending_invocation_id"]
     record = custody.invocation_record(p.root, key)
     assert record["promotion"]["authorized_by_task_id"] == p.ctx.task_id
-    original = copy.deepcopy(p.engine.calls[-1])
+    sent = copy.deepcopy(p.engine.calls)
+    original = sent[-1]
     custody._CUSTODY.clear()
     if recover == "explicit":
         recovered = p.start("", retry_of=key)
         assert recovered["status"] == "started", recovered
         assert recovered["promotion"] == record["promotion"]
+        assert p.engine.calls == [*sent, original]
         rid = recovered["run_id"]
     else:
         from ouroboros.delegate_custody_reconcile import _recover_pending_invocation
         pending = next(r for r in custody.pending_invocations(p.root) if r["invocation_id"] == key)
+        # The sweep's attached gateway already knows the store from its handshake.
+        monkeypatch.setattr(p.engine, "store_identity", "store-plan", raising=False)
         monkeypatch.setattr(p.engine, "operations", lambda: [
             {"method": "POST", "path": "/v2/threads/:id/turns/lookup"}], raising=False)
+        lookups = []
+
         def lookup(thread_id, body, *, idempotency_key):
             assert thread_id == prior.thread_id and (body, idempotency_key) == (original[1], original[2])
+            lookups.append(idempotency_key)
             return {"status": "found", "storeId": "store-plan", "handle": {
                 "jobId": "accepted-turn", "runId": p.engine.accepted[key]["runId"], "state": "running",
                 "threadId": thread_id}}
         monkeypatch.setattr(p.engine, "lookup_thread_turn", lookup, raising=False)
         recovered = _recover_pending_invocation(p.root, p.engine, pending, may_read=True)
-        assert recovered["action"] == "left_live", recovered
+        assert (recovered["action"], recovered["state"]) == ("left_live", "running"), recovered
+        assert lookups == [key] and p.engine.calls == sent
         rid = recovered["run_id"]
-    assert p.engine.calls[-1] == original
     assert len(p.engine.accepted) == 2 and len(p.engine.threads) == 1
     entry = current.run(p.root, rid)
+    assert entry.invocation_id == key and entry.daemon_store_id == "store-plan"
     assert entry.thread_id == prior.thread_id and entry.promotion == record["promotion"]
     assert entry.authority_ceiling == prior.authority_ceiling and entry.execution_mode == "agent"
 

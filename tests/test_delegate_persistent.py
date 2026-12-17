@@ -588,7 +588,7 @@ def test_a_scheduled_childs_first_start_alone_carries_the_mode(tmp_path, monkeyp
     assert (words["reason"], words["host_code"]) == ("persistent_words_unverified", "TOOL_ARG_ERROR"), words
     assert engine.calls == []
     with monkeypatch.context() as unread:
-        unread.setattr(runtime, "_before_first_work_order_start", lambda *_a: None)
+        unread.setattr(runtime, "_before_first_work_order_start", lambda *_a: (None, ""))
         unknown = json.loads(runtime.delegate_start_entry(leaf_ctx, "").text)
     assert unknown["reason"] == "initial_invocation_unknown" and not unknown.get("definitely_unrun"), unknown
     assert engine.calls == []

@@ -28,6 +28,13 @@ LEGACY_GAP = "legacy_gap"
 # A newly selected review Continue's START is recorded ``unsent``; START_HANDOFF, written right before its first
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
+# A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
+# (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
+MODE, CLAIM = "settles_by_claim", "engine_claim"
+CLAIM_SENDER = "engine_claim_sender"
+CLAIM_RETURNED = "engine_claim_send_returned"
+RECEIPT = "engine_claim_receipt"
+CLAIM_FAILURE = "engine_claim_failure"  # preceding transport failure, not the engine's settlement
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:
@@ -51,17 +58,26 @@ def bound_runs(txn, invocation_id: str) -> dict:
 
 def advance(record: dict, event: dict, ordinal: int) -> dict:
     """Invocation transition; the independent ``rows=`` oracle below defines its meaning."""
-    from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED
+    from ouroboros.delegate_custody import (ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_REQUESTED, STARTED,
+                                            START_FAILED, START_UNSENT, START_RISK_ACCEPTED)
 
     record = dict(record or {"state": "pending", "run_id": ""})
     kind = event.get("type")
     record = _handoff(record, event)
     if kind == START_REQUESTED and not record.get("request"):
         record.update(request=dict(event), request_ordinal=ordinal)
+        if event.get(MODE) is True:
+            record[CLAIM] = None  # explicit: a newly admitted claim-mode request has not saved a claim
     elif kind == START_RISK_ACCEPTED and record.get("request") and record["state"] == "pending":
         decisions = dict(record.get("resume_decisions") or {})
         decisions[event["resuming_task_id"]] = event["decision"]
         record["resume_decisions"] = decisions
+    elif kind == ENGINE_CLAIM and record["state"] == "pending" and CLAIM in record and record[CLAIM] is None:
+        record.update(claim_facts(event))
+        if CLAIM_SENDER in event:
+            record[CLAIM_SENDER] = copy.deepcopy(event[CLAIM_SENDER])
+    elif kind in (ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) and record["state"] == "pending" and CLAIM in record:
+        record.update(claim_facts(event))
     elif kind == STARTED:
         record.update(state="started", run_id=str(event.get("run_id") or ""), started_ordinal=ordinal)
         if event.get("accepted_start_state") and not record.get("accepted_start_state"):  # the first binding read's
@@ -70,6 +86,8 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
         if not (kind == START_FAILED and event.get("pre_admission_rejected") is True
                 and (record["state"] != "pending" or not record.get("request") or record.get("resume_decisions"))):
             record["state"] = "failed_definite"
+            if RECEIPT in event:
+                record.update(claim_facts(event))
     return record
 
 
@@ -78,7 +96,8 @@ def _handoff(record: dict, event: dict) -> dict:
     from ouroboros.delegate_custody import START_HANDOFF, START_REQUESTED
 
     if event.get("type") == START_HANDOFF:
-        return {**record, "handoff": HANDOFF_ENTERED}
+        return {**record, "handoff": HANDOFF_ENTERED,
+                **({CLAIM_SENDER: event[CLAIM_SENDER]} if CLAIM_SENDER in event and not record.get(CLAIM_SENDER) else {})}
     if (event.get("type") == START_REQUESTED and not record.get("request") and "handoff" not in record
             and event.get("handoff") == HANDOFF_UNSENT):
         return {**record, "handoff": HANDOFF_UNSENT}
@@ -121,6 +140,10 @@ def decision_facts(record):
     return {"resume_decisions": copy.deepcopy(record["resume_decisions"])} if record.get("resume_decisions") else {}
 
 
+def claim_facts(record):
+    return {key: copy.deepcopy(record[key]) for key in (CLAIM, CLAIM_RETURNED, RECEIPT, CLAIM_FAILURE) if key in record}
+
+
 def handoff_facts(record):
     return {"handoff": record["handoff"]} if record.get("handoff") in (HANDOFF_UNSENT, HANDOFF_ENTERED) else {}
 
@@ -132,14 +155,16 @@ def bound_facts(record):
 
 
 def reduce_event(txn, event: dict, ordinal: int) -> Optional[dict]:
-    from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF
+    from ouroboros.delegate_custody import (ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_REQUESTED, STARTED,
+                                            START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF)
 
     iid, kind = str(event.get("invocation_id") or ""), event.get("type")
     if kind == START_REQUESTED:
         key = operation_key(str(event.get("operation_id") or ""), str(event.get("slot_id") or ""))
         if txn.get_row(OPERATIONS, key) is None:
             txn.put_row(OPERATIONS, key, {"invocation_id": iid, "request_ordinal": ordinal})
-    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF):
+    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
+                               ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED):
         return None
     record = txn.get_row(INVOCATIONS, iid)
     if record is None:
@@ -190,7 +215,7 @@ def _answer(root, record: Optional[dict], request_facts) -> Optional[dict]:
         return {"state": LEGACY_GAP, "run_id": "", "reason": record["reason"]}
     if not record.get("request"):
         return None  # A complete modern fold without REQUESTED has no invocation.
-    return {**request_facts(root, record["request"]), **decision_facts(record), **handoff_facts(record),
+    return {**request_facts(root, record["request"]), **decision_facts(record), **claim_facts(record), **handoff_facts(record),
             "state": record["state"], "run_id": record["run_id"], **bound_facts(record)}
 
 
@@ -244,7 +269,7 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
     insufficient stored evidence returns ``legacy_gap``, never an absent run.
     """
     from ouroboros.delegate_custody import START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, _unique_rows
-    from ouroboros.delegate_custody import START_HANDOFF
+    from ouroboros.delegate_custody import ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED, START_HANDOFF
 
     target = str(invocation_id or "").strip()
     if not target:
@@ -263,15 +288,23 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
             handoff = HANDOFF_ENTERED
         elif kind == START_REQUESTED and found is None:
             found = _request_facts(drive_root, row)
+            if row.get(MODE) is True:
+                found[CLAIM] = None
             handoff = handoff or (HANDOFF_UNSENT if row.get("handoff") == HANDOFF_UNSENT else "")
         elif kind == START_RISK_ACCEPTED and found is not None and state == "pending":
             found.setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
+        elif kind == ENGINE_CLAIM and found is not None and state == "pending" and found.get(CLAIM, ...) is None:
+            found.update(claim_facts(row))
+        elif kind in (ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) and found is not None and state == "pending":
+            found.update(claim_facts(row))
         elif kind == STARTED:
             state, run_id, bound = "started", str(row.get("run_id") or ""), bound or bound_facts(row)
         elif kind in (START_UNSENT, START_FAILED) and row.get("definite") is True and state != "started":
             if not (kind == START_FAILED and row.get("pre_admission_rejected") is True
                     and (state != "pending" or found is None or found.get("resume_decisions"))):
                 state = "failed_definite"
+                if found is not None and RECEIPT in row:
+                    found.update(claim_facts(row))
     if found is None:
         return None
     return {**found, **({"handoff": handoff} if handoff else {}), "state": state, "run_id": run_id, **bound}
@@ -321,7 +354,8 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
                                                   "service_gap",  # the code of its failed preparation
                                                   "persistent", "persistent_replacement",  # the original reasoning choice
                                                   "start_owner_evidence",  # my human's rows its host blocks printed
-                                                  "review_subject_restore") if key in row},  # a released review checkout
+                                                  "review_subject_restore",  # a released review checkout
+                                                  MODE) if key in row},  # it creates only through a start claim
         # A copy: the source rows may be the shared, read-only custody memo.
         "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
         # The engine the attempt was bound to before its POST: a retry re-posts there, never elsewhere.
