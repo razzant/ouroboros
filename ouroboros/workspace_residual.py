@@ -766,6 +766,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     again. A bare repository's own layout is refused. WORK is the copy's inventory its verdict just read
     (``plain_copy_verdict``); the discard itself reads it afresh, so a copy that changed since answers a different
     signature, and walks the folders again (``discard_unsaved_copy``)."""
+    from ouroboros import worktree_removal
     from ouroboros.storage import size_paths
     from ouroboros.work_domain_commands import checkpoint
 
@@ -773,7 +774,11 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     if refusal := _discard_refusal(row, path, data_dir, live, root):
         return {"refusal": refusal}
     try:
-        work = work or safe_checkout_work(path, run=run, index_control=index_control)
+        git = None
+        if admin := worktree_removal.lost_link_admin(row, path):  # the entry must still name this folder, or it raises
+            worktree_removal.checkout_identity(path, path, admin)
+            git = {"git_dir": admin}
+        work = work or safe_checkout_work(path, git, run=run, index_control=index_control)
         nested = [rel for rel in work["ignored"] if is_nested_repository_entry(path, rel)]
         if any(not (path / rel).is_dir() for rel in nested):
             return {"refusal": "nested_repository"}
@@ -782,9 +787,9 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
         # repository standing where a tracked file was deleted is listed as both ``name`` and ``name/``.
         unsaved = {rel.rstrip("/") for rel in (
             *work["tracked"], *work["untracked"], *nested,
-            *safe_staged_diverging_paths(path, run=run, index_control=index_control))}
+            *safe_staged_diverging_paths(path, git, run=run, index_control=index_control))}
         keep_branch = _branch_may_hold_commits(row, base, run=run)
-        if not unsaved and base and work["tip"] == base:
+        if not unsaved and base and work["tip"] == base and not row.get("retiring"):  # a held remnant has no other way out
             return {"refusal": "nothing_unsaved"}
         sizes: Dict[str, Optional[int]] = {}
         folders: Dict[str, Optional[int]] = {}
@@ -813,7 +818,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
                 folders[rel] = sizes[rel] = None if whole.get("unreadable") else whole.get("bytes")
             else:
                 sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
-        index = safe_index_path(path, run=run)
+        index = safe_index_path(path, git, run=run)
         sig = hashlib.sha256(json.dumps([work["tip"], _stat_of(path), _stat_of(index), [
             (rel, _stat_of(path / rel)) for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}, key=os.fsencode)
         ]], ensure_ascii=True).encode()).hexdigest()

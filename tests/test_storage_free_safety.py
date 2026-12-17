@@ -855,6 +855,36 @@ def test_a_survivors_mode_decides_only_where_the_system_holds_one(tmp_path, monk
     assert not survives(0o444, sha256="0" * 64)
 
 
+@pytest.mark.parametrize("held", ["edited_after_git_link", "nothing_left_to_save"])
+def test_the_owner_can_discard_a_held_remnant_whatever_the_removal_already_took(copies, held):
+    """The removal may have taken the copy's own Git link, read then through the entry its record names, or every file
+    that was not saved elsewhere: what is held is still offered, and goes by the owner's word alone."""
+    from ouroboros import task_source_store as tss
+
+    if held == "edited_after_git_link":
+        path, cause = _working_copy(copies), "changed"
+        _sweep(copies, ("a.txt", ".git"), dies=True)
+        (path / "still.txt").write_bytes(b"written after the save\n")
+    else:
+        path, cause = Path(_copy(copies).path), "capture_incomplete"
+        (path / "only.txt").write_bytes(b"the one unsaved file\n")
+        _sweep(copies, ("only.txt",), dies=True)
+        lost = next(name for name in _saved(copies) if "/blobs/" in name)
+        assert tss.retire_source(copies[0], "finished", lost, reason="test")
+    first = _saved(copies)
+    assert _sweep(copies) == [0, {str(path): cause}]
+    owner = _owner({"finished": False})
+    view = _preview(owner, copies[0], copies[0].parent)
+    [row] = owner.items(copies[0], view["plan"], "manual", 0, 10, None)["items"]
+    assert row["cause"] == cause
+    unsaved = [item["path"] for item in row["manual"]["not_proven_saved"]]
+    assert ("still.txt" in unsaved) is (held == "edited_after_git_link") and path.is_dir()
+    assert owner.start(copies[0], copies[1], view["plan"], None, None, manual=[row["id"]], accept_loss=True,
+                       version=view["version"])["started"]
+    _join(owner)
+    assert not path.exists() and sw._record_at(path, copies[0]) is None and _saved(copies) == first
+
+
 def test_a_callers_own_runner_also_measures_the_identity(copies):
     """A caller that owns its Git waits (Free's Stop) hands its runner to the whole first look, the identity included."""
     from ouroboros import work_domain, workspace_residual as proof
