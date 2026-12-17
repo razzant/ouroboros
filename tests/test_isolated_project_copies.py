@@ -73,6 +73,7 @@ def test_a_result_still_returns_after_its_copy_went_and_git_collected_the_dirty_
         (source / "a.txt").write_bytes(b"base\nparent moved on\n")
     out = _integrate_subagent_patch(parent_context(case), task_id="child")
     assert ("source files changed since copy: a.txt" in out) if drift else ("✅ Integrated" in out), out
+    assert "The copy" not in out and ("The patch is retained." in out) is drift, "the copy has gone"
     assert (source / "a.txt").read_bytes() == (b"base\nparent moved on\n" if drift else b"base\nparent unstaged\nchild\n")
     assert (source / "data.bin").read_bytes() == (b"a\x00" if drift else b"b\x00") * 64
     assert (source / "new.bin").exists() is not drift and (drift or (source / "new.bin").read_bytes() == b"child\x00image")

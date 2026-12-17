@@ -1328,7 +1328,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                   "Integration did not finish cleanly." if proc is not None else "No file or patch apply was attempted.")
         next_step = ("Your prior edits were preserved. Fix the reported cause, then retry or pick another child." if reverted else
                      f"{inspection} and resolve the conflict, then retry or pick another child." if proc is not None else
-                     f"The copy and patch are retained. {inspection}. Fix the reported cause, then retry or reject the result.")
+                     f"The {'copy and patch are' if os.path.lexists(child_copy.get('execution_root') or '') else 'patch is'} retained. "
+                     f"{inspection}. Fix the reported cause, then retry or reject the result.")
         code = "INTEGRATE_NOT_STARTED" if not_started else "INTEGRATE_CONFLICT"
         text = (f"⚠️ {code}: {child_task_id} into {target}: {detail} {next_step} {record}"
                 f"{_format_patch_exclusions(manifest, file_rows, 'reverted' if reverted else 'retained')}\nDetails: {stderr}")
