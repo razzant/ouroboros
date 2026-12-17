@@ -1295,7 +1295,7 @@ def test_the_notice_names_who_set_the_work_and_never_claims_a_reader(tmp_path, m
     tools._ctx.current_task_type = "presence"
     place = notice({"initiator": "consciousness", "is_root_task": True,
                     "presence": {"event": {"actor": {"display_name": "Mira"}}}})
-    assert f"Who set this work, as the host records it: a message from Mira in a connected place.\n{opening}" in place
+    assert f"Who set this work, as the host records it: what Mira wrote or changed in a connected place.\n{opening}" in place
     assert "started by my consciousness" not in place
     tools._ctx.current_task_type = "task"
     child_heading = "This child task's assignment (not my human's words):"

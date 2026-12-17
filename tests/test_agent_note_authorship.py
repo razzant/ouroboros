@@ -104,13 +104,16 @@ def test_objective_author_keeps_owner_and_presence_readings():
                                 task_metadata={"origin_message_ref": {"row_sha256": "abc", "ts": "2026-11-23T00:00:00Z"}})
     assert "my human" in objective_author_text(owner_ctx)
     presence = objective_author_line({"task_type": "presence", "text_author": "Mira", "actor_kind": "user"})
-    assert presence == "a message from Mira in a connected place"
+    assert presence == "what Mira wrote or changed in a connected place"  # a place event may carry a change and no words
+    unnamed = objective_author_line({"task_type": "presence", "presence": {"actor_id": "U42"}})
+    assert unnamed == "what U42 wrote or changed in a connected place"
+    assert objective_author_line({"task_type": "presence"}) == "what a correspondent wrote or changed in a connected place"
     # A place turn is admitted with the wake stamp and carries its correspondent: the correspondent is its source.
     wake = {"initiator": "consciousness", "wake_cause": "focus"}
     place_turn = {"type": "presence", "metadata": {**wake, "presence": {"event": {"actor": {"display_name": "Mira"}}}}}
-    assert objective_author_line(run_origin(place_turn)) == "a message from Mira in a connected place"
+    assert objective_author_line(run_origin(place_turn)) == "what Mira wrote or changed in a connected place"
     ctx = SimpleNamespace(current_task_type="presence", task_metadata=place_turn["metadata"], _admission_author=None)
-    assert objective_author_text(ctx) == "a message from Mira in a connected place"
+    assert objective_author_text(ctx) == "what Mira wrote or changed in a connected place"
     assert objective_author_line(run_origin({"type": "task", "metadata": wake})) == "started by my consciousness"
 
 
