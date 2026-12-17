@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.0.4
+version: 1.0.5
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -105,6 +105,13 @@ an unconfirmed send may still have arrived, and a partial setup may already have
 | Codex | `codex queue --thread <full UUID> --message …` once, for a later turn. Archived threads, finished `codex exec` runs and interrupted threads are refused. Windows requires native `codex.exe` because a `.cmd` wrapper cuts a multiline letter. | the thread rollout |
 | Cursor 3.33+ | Same-user agent-host socket. Ordinary letters need an idle chat; explicit Send Now can interrupt. Only ordinary letters can use the next-turn hook (see below). | the selected chat’s store, read-only, and the daemon’s status |
 | Antigravity | the `antigravity_sidecar` connection (added on first need by default, below) runs `agentapi send-message` once as an agent message, never `--as-user`: through Antigravity's own executable (`ANTIGRAVITY_AGENTAPI_EXE agentapi …`), else the `agentapi` wrapper on PATH or in Antigravity's folder. On Windows a `.cmd`/`.bat` wrapper would re-read the letter as commands: one on PATH gives way to the bundled `agentapi.exe`, a named one is `unsupported`. Only a confirmed receipt naming the exact chat and the whole letter is accepted; any other end after launch is `sent_unconfirmed`, and details carry codes, never the program's output. Only the `agentapi` launch carries this installation's process marker, from the watcher's grant, so Panic ends it; where Panic cannot read the marker (Windows, some macOS processes), it only refuses the next grant and a running launch ends at its own timeout. An update does not restart Antigravity. With the connection on, `status` and `verify` without a `session_id` report `reopen` for an older process or `busy` when the port accepted a connection but did not answer in time. In either case a send or chat-specific check stops there, without changing settings. For `reopen`, follow the advice to refresh the copy with `enable` if needed, then ask the person to reopen Antigravity. For `busy`, check again later without reconnecting. A send goes only to the sidecar launch proven when its chat was chosen. The connection's `verify` with a `session_id` asks that launch, on the watcher's grant and only while the call may still act, whether the chat is a root chat: a proven root returns a `verification_ref` (no metadata), metadata naming a parent, another root or a depth is `not_a_root_chat`, anything else `root_unconfirmed`; a send carrying that reference is refused once Antigravity restarted the sidecar. The letter is ours only as the chat's `system` record of its exact text, and the answer is all the model's finished text after it, up to anyone else's input or, once the chat is idle, the end of the transcript, which is read whole within a bound. An empty chat is `session_not_started` | conversation summaries and transcript |
+
+**Antigravity replies.** In a chat observed idle after a finished model response, the watcher recognizes one
+exact restart notice immediately after the signed letter (the format recorded by Antigravity 2.41.1). It
+requires consecutive steps from that previous response through the reply. Other inputs end the reply window.
+Antigravity publishes its idle status separately from the transcript. A completed fragment can look like the
+end of a turn if the status lags or a restart interrupts the turn. For a consequential reply, check the chat
+history for later text or resumed work.
 
 **Cursor delivery.** Use the full chat ID. The socket path uses no client identity, attachment or window.
 
