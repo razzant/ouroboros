@@ -1267,32 +1267,43 @@ def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_a
 
 
 def test_the_notice_names_who_set_the_work_and_never_claims_a_reader(tmp_path, monkeypatch):
-    """The ask's heading names who set the work as the host records it (``objective_author_text``), keeping "not
-    recorded as my human's words" where that phrase does not say so; an unreadable author keeps today's heading and
-    the ask. No line claims who reads the answer: the host records no reader of a root's answer."""
+    """Who set the work, as the host records it (``objective_author_text``), is its own line just before the ask,
+    outside the ask's page allowance: the ask keeps its heading and is shown whole at the same size as without that
+    line. A place turn names its correspondent, not the wake that admitted it. An unreadable author prints no line and
+    the ask is still shown. No line claims who reads the answer: the host records no reader of a root's answer."""
     import ouroboros.owner_words as owner_words
     from ouroboros.loop_nudges import _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
     _owner_rows(monkeypatch, [])
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
     tools._ctx.task_id, tools._ctx._owner_directives = "t", [{"source": "initial_text", "content": "Tidy the notes"}]
+    opening = "The work's opening text (verbatim; not recorded as my human's words):\nTidy the notes"
 
     def notice(metadata, receipts=(), steps=trace):
         tools._ctx.task_metadata = metadata
         return _pre_delivery_facts(tools, tmp_path, "t", steps, list(receipts))[0]
 
     woken = notice({"initiator": "consciousness", "is_root_task": True})
-    assert ("The work's opening text (verbatim; started by my consciousness; not recorded as my human's words):\n"
-            "Tidy the notes") in woken and "read by" not in woken
+    assert f"Who set this work, as the host records it: started by my consciousness.\n{opening}" in woken
+    assert "read by" not in woken
     owner = notice({"origin_message_ref": {"chat_id": 1, "message_id": 7}, "is_root_task": True})
-    assert ("The work's opening text (verbatim; my human's message started this run; the host does not attest this "
-            "text as their exact words):\nTidy the notes") in owner and "read by" not in owner
-    tools._ctx.task_contract = {"objective": "Audit parser edge cases"}
+    assert ("Who set this work, as the host records it: my human's message started this run; the host does not attest "
+            f"this text as their exact words.\n{opening}") in owner and "read by" not in owner
+    tools._ctx.current_task_type = "presence"
+    place = notice({"initiator": "consciousness", "is_root_task": True,
+                    "presence": {"event": {"actor": {"display_name": "Mira"}}}})
+    assert f"Who set this work, as the host records it: a message from Mira in a connected place.\n{opening}" in place
+    assert "started by my consciousness" not in place
+    tools._ctx.current_task_type = "task"
+    child_heading = "This child task's assignment (not my human's words):"
+    whole = "A" * (DEFAULT_TOOL_RESULT_LIMIT - len(child_heading) - 1)  # the longest assignment its page shows whole
+    tools._ctx.task_contract = {"objective": whole}
     child = notice({"parent_task_id": "root-1", "is_root_task": False, "delegation_role": "subagent"})
-    assert ("This child task's assignment (the assignment parent task root-1 wrote for this helper — Ouroboros's "
-            "account, not my human's words):\nAudit parser edge cases") in child and "read by" not in child
+    assert ("Who set this work, as the host records it: the assignment parent task root-1 wrote for this helper — "
+            f"Ouroboros's account, not my human's words.\n{child_heading}\n{whole}") in child and "read by" not in child
     tools._ctx.task_contract = {}
     red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
     red_notice = notice({"initiator": "consciousness"}, red, {"reasoning_notes": [], "tool_calls": []})
@@ -1301,8 +1312,8 @@ def test_the_notice_names_who_set_the_work_and_never_claims_a_reader(tmp_path, m
     def unreadable(ctx):
         raise RuntimeError("origin store")
     monkeypatch.setattr(owner_words, "objective_author_text", unreadable)
-    assert "The work's opening text (verbatim; not recorded as my human's words):\nTidy the notes" in notice(
-        {"initiator": "consciousness"})
+    unread = notice({"initiator": "consciousness"})
+    assert f"The ask this answer must meet, as given:\n{opening}" in unread and "Who set this work" not in unread
 
 
 def test_the_notice_shows_this_works_own_words_and_names_the_whole_document(tmp_path, monkeypatch):
