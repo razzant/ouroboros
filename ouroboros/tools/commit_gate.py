@@ -1303,7 +1303,7 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
 
 def _landing_advice(note: str) -> str:
     """How a read-back's candidate lands; a drift note is an observation, not a staging decision."""
-    advice = ("Continue with review_reference and author_disposition. Omit paths for reviewed paths plus subject.returned_staging "
+    advice = ("To land the current candidate, continue with this review_reference and an author_disposition. Omit paths for reviewed paths plus subject.returned_staging "
               "(paths whose staging this wave overrode), excluding paths now clean against HEAD. For others list the full task-attributed selection in paths.")
     return (f"{note} {advice} If staging refuses a replacement, set the newer edit aside to keep the staged "
             "version or repeat with stage_working_files=true for the working file.") if note else advice
