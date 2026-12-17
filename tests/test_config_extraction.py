@@ -200,6 +200,7 @@ _ADDED_OWNERS = {
     "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
+    "kept_route_binding": model_slots,
     "send_binding_options": model_slots,
     "SafetySlotWatch": model_slots,
     "SAFETY_SLOT_WATCH": model_slots,
