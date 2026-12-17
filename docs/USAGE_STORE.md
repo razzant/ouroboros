@@ -173,9 +173,15 @@ history. The open-set indexes (`_usage_open_sets.py`) distinguish:
   writers advancing the revision invalidate it. Without a matching hint or the
   index, reads use the recovery record. The hint is not exported and changes
   no amount, late-receipt right or task custody.
-- Root admission: a partial root index seeks possible handoffs (dispatched or
-  unresolved), with the old open index as fallback. Open member links include
-  reserved and abandoned rows tying damaged records to the tree; sleep needs only links.
+- A partial root index seeks possible handoffs (dispatched or unresolved),
+  falling back to the old open index. Paused cards batch sends per owned
+  payer (queue row, else metadata, else local). A display reads only published
+  auxiliary ledgers. The attempt and member reads for one payer share a lock
+  deadline, including splits to isolate bad rows. Keep completed selections
+  and report gaps. Retry transient failures on the next poll; a foreign root
+  or a malformed stored send need not force a rebuild at the same revision.
+  Admission also reads open member links, including reserved and abandoned
+  rows tying damaged records to the tree; sleep needs only links.
 - Receiver repair: addressed by PID at worker exit, by root on Continue, or
   across possible receivers at boot. Abandonment does not retire a bound receiver.
 - Remote stops: both partitions of the same index, without the cost filter or

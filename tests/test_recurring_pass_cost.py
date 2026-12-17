@@ -899,7 +899,7 @@ def test_l1_seam_a_tree_with_an_open_attempt_still_answers_it(tmp_path, monkeypa
     open_attempt = {"attempt_id": "a1", "task_id": ids[0], "root_task_id": ids[0], "state": "dispatched",
                     "review_slot_id": "slot"}
     monkeypatch.setattr(owner_pause, "trees_model_requests",
-                        lambda _r, roots: {root_id: [open_attempt] if root_id == ids[0] else [] for root_id in roots})
+                        lambda _r, roots, **kw: {rid: [open_attempt] if rid == ids[0] else [] for rid in roots})
     answered = trees_model_handoffs(root, ids)
     assert [row["kind"] for row in answered[ids[0]]] == ["model_handoff"] and answered[ids[0]][0]["review_owned"]
     assert answered[ids[1]] == []
