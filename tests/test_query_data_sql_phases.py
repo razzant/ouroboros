@@ -354,8 +354,16 @@ def test_snapshot_query_releases_source_before_check_and_writer_progresses(tmp_p
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(call, ctx, "SELECT 1", snapshot=True, timeout_sec=2)
-            end = time.monotonic() + 5
+            # Match the supervisor: registry setup and spawning precede the child's
+            # startup allowance. A completed call cannot still reach the checkpoint.
+            launch_end = time.monotonic() + 10
+            while not children:
+                assert not future.done(), future.result()
+                assert time.monotonic() < launch_end, "SQL child was not launched"
+                _wait(0.01)
+            end = time.monotonic() + sql.STARTUP_SEC
             while not trace.exists() or not any(row.get("ready") == "snapshot_check" for row in read_trace(trace)):
+                assert not future.done(), future.result()
                 assert time.monotonic() < end
                 _wait(0.01)
             assert_writable(ctx)  # While the checked snapshot is still in flight.

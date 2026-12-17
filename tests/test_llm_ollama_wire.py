@@ -240,7 +240,9 @@ def test_inline_image_reaches_the_guarded_native_request_as_pixels(install_http)
     ]
 
 
-def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment(install_http, monkeypatch, tmp_path):
+@pytest.mark.parametrize("tokenizer_confirmed", [True, False], ids=["confirmed-tokenizer", "window-only"])
+def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment(
+        install_http, monkeypatch, tmp_path, tokenizer_confirmed):
     import base64
     import hashlib
     import io
@@ -250,6 +252,7 @@ def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment
     from ouroboros.loop_llm_call import _send_main_candidate
     from ouroboros.loop_model_call import _presend_context_fit
     from tests._ollama import _compatible_target
+    from tests._usage_store_testing import attempt_rows_in_start_order
 
     target = _compatible_target(monkeypatch, TARGET["base_url"])
     png = io.BytesIO()
@@ -265,7 +268,17 @@ def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment
     model = target["capability_route"]["model"]
     physical = ua.PhysicalAttemptContext("owner_low", "low", "cold_estimate", "route", "round", None,
                                          80_000, False, False, view_kind="focus", response_reserve_tokens=8192)
-    server = install_http(OllamaHTTP(completed(prompt_eval_count=6500)))
+    server = OllamaHTTP(completed(prompt_eval_count=6500))
+
+    def handle(request):
+        response = server(request)
+        if request.url.path != "/api/show" or not tokenizer_confirmed:
+            return response
+        shown = response.json()
+        shown["model_info"]["general.architecture"] = "qwen35"
+        return httpx.Response(200, json=shown)
+
+    install_http(handle)
     density = []
     monkeypatch.setattr(ce, "record_token_density", lambda *args, **kw: density.append(kw))
     admitted, captures = {}, []
@@ -282,12 +295,27 @@ def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment
         history[-1]["content"][0]["image_url"]["url"] = url
         original = copy.deepcopy(history)
         if index == 0:
-            assert send()[0]["content"] == "391"
+            message, usage = send()
+            assert message["content"] == "391"
+            assert (usage["prompt_tokens"], usage["completion_tokens"], usage["capacity_input_tokens"]) == (6500, 4, 6500)
             capture = ua.last_physical_attempt_capture()
+            [row] = attempt_rows_in_start_order(tmp_path)
+            assert (row["attempt_id"], row["state"], row["prompt_tokens"], row["completion_tokens"]) == (
+                capture.attempt_id, "settled", 6500, 4,
+            )
             estimate = admitted[capture.candidate_raw_sha256]
-            # The actual argument is ordinary text (~5000 tokens); one bounded image adds ~1100.
+            # Ordinary text inside tool arguments counts in full; the image uses its bounded proxy.
             assert 6000 < estimate < 7000
-            assert density[-1]["prompt_chars"] == estimate * 4
+            assert capture.prompt_tokens_bounded_estimate == estimate
+            if tokenizer_confirmed:
+                assert capture.density_scope.startswith("tokenizer-v1:ollama:")
+                [witness] = density
+                assert (witness["tokenizer"], witness["basis"], witness["prompt_chars"], witness["prompt_tokens"]) == (
+                    capture.density_scope, ce.MAIN_DENSITY_BASIS, estimate * 4, 6500,
+                )
+            else:
+                assert capture.density_scope == ""
+                assert density == []
         else:
             server.status, server.reply = 400, {"error": "image input is unsupported"}
             with pytest.raises(httpx.HTTPStatusError) as caught:
@@ -301,6 +329,7 @@ def test_main_admits_native_pixels_and_attributes_refusal_to_the_sent_attachment
         assert server.posts[-1]["messages"][0]["tool_calls"][0]["function"]["arguments"] == arg
     assert captures[0].candidate_raw_sha256 == captures[1].candidate_raw_sha256
     assert vision_routing.candidate_images(captures[0]) != vision_routing.candidate_images(captures[1])
+    assert len(density) == int(tokenizer_confirmed)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

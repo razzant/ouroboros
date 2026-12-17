@@ -55,8 +55,8 @@ function foldName(text) {
 function setActivityOwnerName(owner, baseName, words) {
     if (!owner) return;
     const name = words ? `${baseName} · ${words}` : baseName;
-    owner.setAttribute('aria-label', name);
-    owner.title = name;
+    if (owner.getAttribute('aria-label') !== name) owner.setAttribute('aria-label', name);
+    if (owner.title !== name) owner.title = name;
 }
 
 /** What the time beside a row's name stands for, in words (its tooltip, its name for readers and its menu): the row's
@@ -648,7 +648,8 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
             paintStatusMark(button.querySelector('.nav-mark'), view);
             const says = button.querySelector('.nav-project-says');
             if (says.textContent !== (said?.text || '')) says.textContent = said?.text || '';
-            says.dataset.kind = said?.kind || '';
+            const kind = said?.kind || '';
+            if (says.dataset.kind !== kind) says.dataset.kind = kind;
             // With nothing to say under it, a long name takes both lines; with no mark either, the name stands in the
             // middle of its row (style.css `data-plain`).
             button.toggleAttribute('data-solo', !said?.text);

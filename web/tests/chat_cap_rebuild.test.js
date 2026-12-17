@@ -173,7 +173,12 @@ class ElementStub {
         const top = index >= 0 ? index * 80 - feed.scrollTop : -1000;
         return { top, bottom: top + 20, left: 0, right: 100, width: 100, height: 20 };
     }
-    getClientRects() { return [this.getBoundingClientRect()]; }
+    getClientRects() {
+        // Chrome outside this toy feed (composer and header) does not cover its read band.
+        const rect = this.getBoundingClientRect();
+        return rect.top === -1000 ? [] : [rect];
+    }
+    scrollBy(_x, y) { this.scrollTop += y; }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; } click() {}
 }
 function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) })) {
@@ -339,9 +344,14 @@ test('exactly 200 live additions do not trigger cleanup', async () => {
 });
 
 test('cleanup preserves reading, focus and selection nodes until the reader releases them', async () => {
-    const { prior, mount } = installDom(historyFetch([]));
+    const calls = [];
+    const earlier = { role: 'user', text: 'Earlier saved message', ts: historyTs(1), history_id: 'chat:1',
+        history_position: { source: 'chat', offset: 1 } };
+    const { prior, mount } = installDom(historyFetch(calls, () => historyPage(calls.length === 1 ? [] : [earlier])));
     const { instance, handlers, messages } = makeInstance(mount);
     try {
+        messages.clientHeight = 20;
+        instance.reflowViewport();
         await sync(instance, 1);
         for (let i = 0; i < 201; i += 1) sealCard(handlers, `pinned-${i}`, i);
         const reading = cardById(messages, 'pinned-0');
@@ -350,10 +360,15 @@ test('cleanup preserves reading, focus and selection nodes until the reader rele
         focused.focus();
         globalThis.getSelection = () => ({ isCollapsed: false, rangeCount: 1,
             getRangeAt: () => ({ intersectsNode: node => node === selected || selected.contains(node) }) });
-        messages.clientHeight = 20;
         messages.scrollTop = messages.children.indexOf(reading) * 80;
+        for (const listener of messages.listeners.get('scroll') || []) listener({ target: messages });
+        assert.equal(reading.getBoundingClientRect().top, 0);
         await sync(instance, 2);
-        assert.equal(cardById(messages, 'pinned-0'), reading);
+        const inserted = messages.children.find(node => node.dataset.historyId === earlier.history_id);
+        assert.ok(inserted);
+        assert.ok(cardById(messages, 'pinned-0') === reading, 'the visible card keeps its exact DOM node');
+        assert.ok(messages.children.indexOf(inserted) < messages.children.indexOf(reading));
+        assert.equal(reading.getBoundingClientRect().top, 0, 'the earlier insertion leaves the reading card in place');
         assert.equal(cardById(messages, 'pinned-80'), focused);
         assert.equal(cardById(messages, 'pinned-160'), selected);
         assert.equal(document.activeElement, focused);

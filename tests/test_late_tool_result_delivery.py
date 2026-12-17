@@ -240,11 +240,14 @@ def test_the_wait_end_names_no_late_address_where_no_turn_can_get_one(tmp_path, 
 
 
 @pytest.mark.parametrize("arguments, readable", [
-    ("{}", True), ("", True), ("{\"a\": 1}", True), ("\"text\"", True), ("not-json", False), ("  ", False), ({"a": 1}, False)])
+    ("{}", True), ("", True), ({}, True), ('{"a": 1}', True),
+    ('"text"', False), ('[["a", 1]]', False), ('{"a": 1, "a": 2}', False),
+    ("not-json", False), ("  ", False), ({"a": 1}, False),
+])
 def test_a_wait_end_names_a_later_result_only_where_a_reader_can_get_one(tmp_path, arguments, readable):
-    """A call whose arguments dispatch cannot parse settles as a tool_arg_error under its own record id —
-    no later turn is handed that address, so its wait end names none. A readable (also empty) argument
-    keeps the possibility (a valid empty object or string is no error); the text read is the text saved."""
+    """Only calls whose arguments dispatch accepts can yield a later result address.
+    An object with unique keys and both empty argument forms are valid. A JSON scalar,
+    a list of pairs or a repeated key leads to a separate argument error instead."""
     from types import SimpleNamespace
 
     result = lte._make_timeout_result(
@@ -256,7 +259,7 @@ def test_a_wait_end_names_a_later_result_only_where_a_reader_can_get_one(tmp_pat
     assert hint
     assert (hint in result["result"]) is readable, result["result"]
     assert result["result"] == result["tool_result"].text and "TOOL_TIMEOUT" in result["result"]
-    if isinstance(arguments, dict):  # raw non-string arguments: json.loads raises TypeError, the timeout still stands
+    if isinstance(arguments, dict):  # only an empty raw mapping is accepted
         assert result["args_for_log"] == {} and result["result"].startswith("⚠️ TOOL_TIMEOUT (probe)")
 
 

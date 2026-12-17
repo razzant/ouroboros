@@ -46,6 +46,7 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
     from ouroboros import capability_evidence as ce
     from ouroboros.context_fit import bounded_prompt_tokens_for_payload, payload_prompt_rows
     from ouroboros.context_window import resolve_window, route_observation_scope
+    from ouroboros.density_identity import target_scope
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
     provider = target.get("provider", "")
@@ -76,7 +77,8 @@ def _helper_attempt_context(target: Dict[str, Any], payload: Dict[str, Any]):
     if record.usable is None:
         return None
     raw = bounded_prompt_tokens_for_payload(payload, 0)
-    density, basis = ce.resolve_main_token_density(root, evidence.route_fp, model, estimate_tokens=raw, view_kind="helper")
+    density, basis = ce.resolve_main_token_density(root, evidence.route_fp, model, estimate_tokens=raw,
+                                                   view_kind="helper", tokenizer=target_scope(target))
     return PhysicalAttemptContext(profile="task_local_nano", rendered_mode="nano", measurement_basis=basis,
         route_fp=evidence.route_fp, round_id="", target_total_tokens=None, capacity_total_tokens=record.usable,
         context_target_miss=False, automatic_pass_used=False, measurement_density=density, view_kind="helper",

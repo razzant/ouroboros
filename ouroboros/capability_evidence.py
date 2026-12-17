@@ -158,7 +158,7 @@ class CapabilityEvidence:
     provenance: str = ""
     response_limit: Dict[str, Any] = field(default_factory=dict)
     route_facts: Dict[str, Any] = field(default_factory=dict)
-
+    density_scope: str = ""  # owned launch witness, not the configured model name
     window_kind: str = "total"  # metadata may explicitly state an input-only limit
     retired_ack: Dict[str, Any] = field(default_factory=dict)
     server_window: Dict[str, Any] = field(default_factory=dict)
@@ -174,6 +174,7 @@ class CapabilityEvidence:
         stored = {**asdict(self), "window_tokens": int(self.window_tokens or 0), "stale": bool(self.stale)}
         stored.pop("read")
         stored.pop("account_window")
+        stored.pop("density_scope")
         return stored
 
 
@@ -487,8 +488,8 @@ def stamp_receipt(evidence, *, instance_id=""):
 
 
 # --- Measured tokenizer density -------------------------------------------------
-# One raw pair namespace keyed by normalized model. Reducers choose witnessed
-# values; no independently refreshed aggregate scalar is an authority.
+# Serving-tokenizer buckets; normalized model labels are legacy diagnostics.
+# Reducers choose retained pairs, never an independently refreshed scalar.
 
 # 90 days: a model's tokenizer does not drift week to week, and an install that
 # idles past the TTL would otherwise fall back to the cold floor and refuse the
@@ -557,18 +558,13 @@ def record_token_density(
     basis: str = "raw",
     view_kind: str = "",
     local_start: Optional[Dict[str, Any]] = None,
+    tokenizer: Optional[str] = None,
 ) -> None:
-    """Persist one timestamped raw witness, best-effort and write-throttled.
+    """Keep a timestamped witness, best-effort. Production keys its bucket by tokenizer, not label.
 
-    ``local_start`` carries prices and digests of the accepted local Nano start's text sections (``local_index_form``).
-    An unchanged scalar density may not suppress a new section price.
-
-    ``basis`` names how ``prompt_chars`` was measured — "raw" (base64 bytes,
-    pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
-    fit estimator's own count, system included). The row carries it so two
-    bases can never be silently mixed again by a later "unification".
-    """
-    fp = str(fingerprint or "").strip()
+    An empty tokenizer key teaches nothing. Basis separates raw and bounded counts; ``local_start``
+    adds digests and section prices, so stable density alone cannot throttle its write."""
+    fp = str((fingerprint if tokenizer is None else tokenizer) or "").strip()
     route = str(route_fp or "").strip()
     density = _density_of(prompt_chars, prompt_tokens)
     if not fp or density <= 0:
@@ -655,7 +651,12 @@ def record_token_density(
                 )
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
-            store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
+            if tokenizer:
+                from ouroboros.density_identity import PREFIX
+                for expired in [k for k, v in store.items() if k.startswith(PREFIX) and isinstance(v, dict)
+                                and _age_seconds(v.get("latest", "")) >= _TOKEN_DENSITY_TTL_SEC]:
+                    del store[expired]  # obsolete launch buckets otherwise grow with restarts
+            store[fp] = {"pairs": [*other_views, densest, *newest_rest], **({"latest": observed_at} if tokenizer else {})}
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:
@@ -685,16 +686,7 @@ def _normalized_density_model(model_id: str) -> str:
 def _fresh_density_pairs(
     store: Dict[str, Any], model_id: str = "", *, basis: str = "",
 ) -> List[Tuple[Dict[str, Any], float]]:
-    # Exact-route lookup spans storage keys: the local lane records "local-model"
-    # while the route fingerprint binds the configured model name.
-    # ``basis`` filters to rows measured on one named basis. The MAIN fit
-    # resolver passes MAIN_DENSITY_BASIS — its multiplier must match the fit
-    # estimator's own measure: a pre-basis row (no stamp) or a legacy ``raw``
-    # row was measured against raw base64 chars and can sit at 0.05-0.65 on
-    # image routes, so letting it stay authoritative for its 14-day TTL after
-    # an upgrade re-poisons exactly what the basis fix cures (the cost is a
-    # brief cold start at 1.0). The review resolver passes no basis: its
-    # text-heavy witnesses measure the same on either basis.
+    # Main requires the bounded-image basis; raw base64 rows underprice a fit. Review allows both text-heavy bases.
     entries = [store.get(model_id) or {}] if model_id else list(store.values())
     return [
         (pair, density)
@@ -718,27 +710,34 @@ def _comparable(row, size):
     return size is None or 2 * size <= int(row["prompt_chars"]) <= 8 * size
 
 
-def main_density_witnesses(store, route_fp, model_id, view_kind):
-    """Fresh candidate pairs for this route and view; collect them once before comparing different input sizes."""
+def main_density_witnesses(store, route_fp, model_id, view_kind, *, tokenizer=None):
+    """Read the bound tokenizer's view pairs once. ``None`` keeps the legacy diagnostic reader."""
+    if tokenizer == "":
+        return [], []
+    from ouroboros.density_identity import PREFIX
+
     route = str(route_fp or "").strip()
     views = _density_views(view_kind)
-    route_pairs = [item for item in (_fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS) if route else ())
-                   if str(item[0].get("route_fp") or "") == route and str(item[0].get("view_kind") or "") in views]
-    model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if item[0].get("route_fp") and str(item[0].get("view_kind") or "") in views] if _engine_route(model_id) else []
-    return route_pairs, model_pairs
+    pairs = [item for item in _fresh_density_pairs(store, tokenizer or "", basis=MAIN_DENSITY_BASIS)
+             if item[0].get("route_fp") and str(item[0].get("view_kind") or "") in views]
+    shared = tokenizer.startswith((f"{PREFIX}owned:", f"{PREFIX}claudexor:")) if tokenizer else _engine_route(model_id)
+    same_model = (pairs if tokenizer else [item for item in _fresh_density_pairs(
+        store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
+        if item[0].get("route_fp") and str(item[0].get("view_kind") or "") in views]) if shared else []
+    return [item for item in pairs if item[0]["route_fp"] == route], same_model
 
 
 def _recency(item):
     return (*_density_recency_key(item[1][0]), item[0])
 
 
-def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
+def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str,
+                              tokenizer: Optional[str] = None) -> Optional[float]:
     """Lowest fresh witness of this route/view (plus ``owner_turn`` for child/nanny) capped at 1.0; ``None`` if unreadable.
     Lower bound of ``resolve_main_token_density`` for ``context_start_bound``."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
-        witnesses = main_density_witnesses(store, route_fp, model_id, view_kind)
+        witnesses = main_density_witnesses(store, route_fp, model_id, view_kind, tokenizer=tokenizer)
     except Exception:
         log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
         return None
@@ -746,12 +745,13 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
 
 
 def resolve_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-                               view_kind: str = "", witnesses=None) -> Tuple[float, str]:
+                               view_kind: str = "", tokenizer: Optional[str] = None, witnesses=None) -> Tuple[float, str]:
     """Newest comparable witness (0.5x..2x raw input) of this exact route/view, else cold estimate.
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         if witnesses is None:
-            witnesses = main_density_witnesses(_read(drive_root).get("token_density", {}) or {}, route_fp, model_id, view_kind)
+            store = (_read(drive_root).get("token_density") or {}) if tokenizer != "" else {}
+            witnesses = main_density_witnesses(store, route_fp, model_id, view_kind, tokenizer=tokenizer)
         for pairs, basis in zip(witnesses, ("fresh_route_usage", "fresh_model_usage")):
             for view in _density_views(view_kind):
                 newest = max(((i, (row, ratio)) for i, (row, ratio) in enumerate(pairs)
@@ -769,39 +769,31 @@ def resolve_main_token_density(drive_root: Any, route_fp: str, model_id: str, *,
 
 def comparable_main_density_witnesses(
     drive_root: Any, route_fp: str, model_id: str, view_kind: str, *, estimate_tokens: Optional[int] = None,
+    calibration: str = "",
 ) -> List[Dict[str, Any]]:
     """The exact route/view's whole comparable density witnesses, newest first, without role or model fallback."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
         route, _ = main_density_witnesses(store, route_fp, model_id, view_kind)
         return [row for _, (row, _) in sorted(enumerate(route), key=_recency, reverse=True)
-                if str(row.get("view_kind") or "") == view_kind and _comparable(row, estimate_tokens)]
+                if str(row.get("view_kind") or "") == view_kind and _comparable(row, estimate_tokens)
+                and (not calibration or (row.get("local_start") or {}).get("calibration") == calibration)]
     except Exception:
         return []
 
 
-def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
-    """Densest fresh exact-model witness (authoritative, may undercut the cold
-    floor), else the cold floor.
+def resolve_review_token_density(drive_root: Any, model_id: str, *, tokenizer: Optional[str] = None) -> Tuple[float, str]:
+    """Densest fresh comparable witness, even below the cold floor (#284); otherwise stay cold.
 
-    A fresh exact-model witness measures THIS model's real tokenizer density, so
-    it is allowed to lower the effective density below ``COLD_START_TOKEN_DENSITY``
-    (issue #284: the floor otherwise shrinks a 1M-window reviewer to ~575K
-    estimated input tokens against a measured 0.86-1.01 density, and the managed
-    scope atlas can never assemble). The floor governs when the only evidence is
-    stale (TTL-expired) or absent — and when the only witnesses belong to OTHER
-    models: another tokenizer's density says nothing about this route, and
-    letting the densest foreign pair govern could only push the cap BELOW the
-    already-conservative floor (paid run 2026-09-04: a gemini-3.8-flash row at
-    1.81 sized gpt-5.6-terra, measured 0.87-0.96, at 1.90 and cut its scope cap
-    from 575,757 to 499,627 of a 1,050,000-token window)."""
-    try:
-        store = _read(drive_root).get("token_density", {}) or {}
-        exact = _fresh_density_pairs(store, _normalized_density_model(model_id))
-        if exact:
-            return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"
-    except Exception:
-        pass
+    ``None`` reads history for diagnostics. Production passes a bound key or ``""`` for no witness."""
+    key = _normalized_density_model(model_id) if tokenizer is None else tokenizer
+    if key:
+        try:
+            exact = _fresh_density_pairs(_read(drive_root).get("token_density", {}) or {}, key)
+            if exact:
+                return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"
+        except Exception:
+            pass
     return COLD_START_TOKEN_DENSITY, "cold_conservative"
 
 
@@ -1170,6 +1162,7 @@ def _probe_window(
         return stamp_receipt(CapabilityEvidence(
             int(window), STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
             getattr(window, "source", SOURCE_LOCAL_HEALTH) if window > 0 else SOURCE_NONE, fp, model, provider,
+            density_scope=getattr(window, "density_scope", ""),
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
@@ -1186,7 +1179,7 @@ def _probe_window(
     except OllamaRouteUnsettledError as exc:
         return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
     if native is not None:
-        from ouroboros.llm_ollama_policy import load_detail, native_target_key, planned_window
+        from ouroboros.llm_ollama_policy import load_detail, native_target_key, planned_window, record_window
         cache_key = native_target_key(native[0])
         if native[1] and not allow_fetch:
             record = native[0].get("ollama_record") or {}
@@ -1272,7 +1265,6 @@ def _probe_window(
         # cannot size this call, or a subsequent cache-only projection.
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider,
                                 ts=observed_at, detail=load_detail())
-        from ouroboros.llm_ollama_policy import record_window
         record_window(native[0], 0, root=drive_root, previous=data.get("probes", {}).get(cache_key))
         return ev, "answered"
     if window and window > 0:
@@ -1283,7 +1275,6 @@ def _probe_window(
             # concurrent sender published meanwhile. On a win, the assigned order
             # rides back to the planner on the stored row; a losing read returns
             # the winner's current statement instead of replacing the current load.
-            from ouroboros.llm_ollama_policy import record_window
             sequence = record_window(native[0], window, root=drive_root, previous=data.get("probes", {}).get(cache_key))
             held = _read(drive_root).get("probes", {}).get(cache_key)
             if (isinstance(held, dict) and str(held.get("detail", "")).startswith(load_detail())
@@ -1524,20 +1515,27 @@ _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS = frozenset({
 })
 
 
-def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, drive_root_resolver: Any) -> None:
-    """Learn density after settlement; unknown cache semantics produce no witness."""
+def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], response_payload: Any = None, *,
+                          drive_root_resolver: Any) -> Optional[str]:
+    """Return the reply's tokenizer scope; a priced error or unbound reply teaches neither density nor window."""
+    from ouroboros._usage_response import _response_failed
+    from ouroboros.density_identity import settled_scope
+
+    if _response_failed(response_payload):
+        return ""
+    usage = usage or {}
+    tokenizer = settled_scope(request, usage)
+    if tokenizer != "":  # None preserves the legacy observer where no explicit scope was supplied.
+        _record_settled_density(request, usage, drive_root_resolver, tokenizer)
+    return tokenizer
+
+
+def _record_settled_density(request, normalized, drive_root_resolver, tokenizer):
     try:
-        normalized = dict(usage or {})
         cached = int(normalized.get("cached_tokens") or 0)
         cache_bearing = bool(cached or int(normalized.get("cache_write_tokens") or 0))
         provider = str(request.provider or "").strip().lower()
         if cache_bearing and provider not in _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS:
-            return
-        # A route may answer with ANOTHER model. Its tokenizer is not the
-        # requested model's, so the row would teach one model a stranger's
-        # density. The witness belongs to the model that produced it, and this
-        # store is keyed by the requested one, so there is nothing to learn.
-        if (normalized.get("claudexor") or {}).get("served_other_model"):
             return
         from ouroboros._usage_response import text_token_counts
 
@@ -1594,6 +1592,7 @@ def observe_token_density(request: Any, usage: Optional[Dict[str, Any]], *, driv
             source="dispatch_usage",
             route_fp=route if main and bound else "",
             basis=basis,
+            **({"tokenizer": tokenizer} if tokenizer is not None else {}),
             **({"view_kind": physical.view_kind} if main and bound else {}),
         )
     except Exception:

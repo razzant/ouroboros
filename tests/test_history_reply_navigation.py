@@ -313,6 +313,317 @@ def _rewrite(path, change):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _generated_reply(root, source, at, *, chat_id=1):
+    from ouroboros.chat_references import reference_from_row
+
+    reply = reference_from_row(source, root)
+    _, address = _save(root, chat_id=chat_id, ts=_ts(at), direction="out", task_id=f"answer-{at}",
+                       text=f"Notes for draft {at}", origin_reply=True, reply_to=reply)
+    return address, reply
+
+
+def _shown_replies(status, page, answers):
+    assert status == 200, page
+    shown = {row.get("row_address"): row for row in page["messages"]}
+    return [shown[address].get("reply_to") or {} for address, _ in answers]
+
+
+def test_latest_page_registry_reads_do_not_grow_with_distinct_generated_replies(tmp_path, monkeypatch):
+    """Same rows, bindings and Projects: only the variety of quoted origins changes. Bound source tasks also
+    exercise the strict lookup of their own Projects, not just the read of all reserved chat ids."""
+    from pathlib import Path
+
+    from ouroboros import project_admission
+
+    registry = project_admission.registry_path
+    opens, snapshots = [], []
+    real_open, real_snapshot = Path.open, project_admission._registry_snapshot
+
+    def opened(path, *args, **kwargs):
+        if path.name == "projects.json":
+            opens.append(path)
+        return real_open(path, *args, **kwargs)
+
+    def snapshot(root, **kwargs):
+        facts = real_snapshot(root, **kwargs)
+        if facts[1]:
+            snapshots.append(registry(root))  # successfully opened and parsed, including strict id lookups
+        return facts
+
+    costs = {}
+    for distinct in (False, True):
+        root = (tmp_path / ("distinct-origins" if distinct else "one-origin")).resolve()
+        drafts = []
+        for i, name in enumerate(("layout", "colours", "captions", "proof")):
+            project = create_project(root, name)
+            task = f"draft-{name}"
+            bind_task_to_project(root, task, project["id"], origin={"absent": "system"})
+            drafts.append(_save(root, chat_id=project["chat_id"], ts=_ts(i), task_id=task, source="web",
+                                client_message_id=task, text=f"Please check the {name}.")[0])
+        answers = [_generated_reply(root, draft, 10 + i) for i, draft in
+                   enumerate(drafts if distinct else drafts[:1] * len(drafts))]
+        opens.clear()
+        snapshots.clear()
+        with monkeypatch.context() as reading:
+            reading.setattr(Path, "open", opened)
+            reading.setattr(project_admission, "_registry_snapshot", snapshot)
+            status, page = _read(root)
+        assert _shown_replies(status, page, answers) == [reply for _, reply in answers]
+        costs[len({reply["address"] for _, reply in answers})] = (opens.count(registry(root)), len(snapshots))
+    assert 0 < costs[1][1] <= costs[1][0], costs
+    assert costs[len(drafts)] == costs[1], f"projects.json opens / successful parses per latest GET: {costs}"
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["visible-first", "other-first"])
+def test_generated_replies_keep_each_source_rows_parent_hint(tmp_path, reverse):
+    from ouroboros.chat_references import visible_source_reply
+
+    here, other = [create_project(tmp_path, name) for name in ("layout", "captions")]
+    originals = []
+    for i, room in enumerate((here, other)):
+        parent = f"{room['id']}-work"
+        bind_task_to_project(tmp_path, parent, room["id"], origin={"absent": "system"})
+        originals.append(_save(tmp_path, ts=_ts(i), task_id="same-task", parent_task_id=parent, source="web",
+                               client_message_id=parent, text=f"Please check {room['id']}.")[0])
+    order = (1, 0) if reverse else (0, 1)
+    chat_id = here["chat_id"]
+    answers = [_generated_reply(tmp_path, originals[i], 10 + at, chat_id=chat_id) for at, i in enumerate(order)]
+    expected = [reply if i == 0 else {} for i, (_, reply) in zip(order, answers)]
+    assert [visible_source_reply(tmp_path, None, chat_id, reply=reply) for _, reply in answers] == expected
+    assert _shown_replies(*_read(tmp_path, chat_id=chat_id), answers) == expected
+
+
+def test_latest_page_generated_replies_follow_fresh_routing_authority(tmp_path):
+    from ouroboros.chat_references import visible_source_reply
+    from ouroboros.project_admission import registry_path
+
+    moved, neighbour = [create_project(tmp_path, name) for name in ("layout", "captions")]
+    original = _save(tmp_path, ts=_ts(1), task_id="layout-source", client_message_id="layout", source="web",
+                     text="Please check the layout.")[0]
+    other = _save(tmp_path, chat_id=neighbour["chat_id"], ts=_ts(2), client_message_id="captions", source="web",
+                  text="Please check the captions.")[0]
+    answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate((original, other), start=10)]
+    endpoint = make_chat_history_endpoint(tmp_path)
+    request = SimpleNamespace(query_params={"chat_id": "1"})
+
+    def get():
+        response = asyncio.run(endpoint(request))
+        return response.status_code, json.loads(response.body)
+
+    def check(expected):
+        assert _shown_replies(*get(), answers) == expected
+        assert [visible_source_reply(tmp_path, None, 1, reply=reply) for _, reply in answers] == expected
+
+    first, second = [reply for _, reply in answers]
+    check([first, second])
+    bind_task_to_project(tmp_path, "layout-source", moved["id"], origin={"absent": "system"})
+    check([first, second])  # a legitimate Main quote still opens the now-moved original
+    assert _read(tmp_path, around=first["address"])[1]["anchor"]["chat_id"] == moved["chat_id"]
+
+    registry = registry_path(tmp_path)
+    intact = registry.read_bytes()
+    _rewrite(registry, lambda data: next(row for row in data["projects"] if row["id"] == moved["id"]).update(
+        working_dir=42))  # same identity; only the selected room's routing is no longer known
+    check([{}, second])
+    registry.write_text("{", encoding="utf-8")
+    assert get()[0] == 503  # Main cannot classify its history when all reservation authority is unknown
+    registry.write_bytes(intact)
+    check([first, second])
+
+
+def test_latest_page_generated_replies_survive_project_creation_between_sources(tmp_path, monkeypatch):
+    from ouroboros import chat_references
+
+    create_project(tmp_path, "existing-room")  # the first quote reads a real registry
+    first = _save(tmp_path, ts=_ts(1), client_message_id="report", text="Use the weekly totals.")[0]
+    _asked(tmp_path, "qz-palette", at=2)
+    second, decision = _recorded(tmp_path, 3, "qz-palette", "Use blue and gold.")
+    answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate((first, second), start=10)]
+    expected = [reply for _, reply in answers]
+    assert (expected[1]["address"], expected[1]["snippet"], expected[1]["quote_role"]) == (
+        decision, "Use blue and gold.", "user")
+    assert _shown_replies(*_read(tmp_path), answers) == expected
+    assert _read(tmp_path, around=decision)[1]["anchor"]["state"] == "found"
+
+    real = chat_references.visible_source_reply
+    assert real(tmp_path, None, 1, reply=expected[1]) == expected[1]
+    steps = []
+
+    def move_between_quotes(root, ref, chat_id, **kwargs):
+        address = (kwargs.get("reply") or {}).get("address")
+        result = real(root, ref, chat_id, **kwargs)
+        if address not in (expected[0]["address"], decision):
+            return result
+        steps.append(address)
+        if address == expected[0]["address"]:
+            project = create_project(root, "new-palette-room")
+            binding = bind_task_to_project(root, "asker", project["id"], origin={"absent": "system"})
+            assert binding["project_chat_id"] == project["chat_id"]
+            steps.append(project["chat_id"])
+        return result
+
+    with monkeypatch.context() as projection:
+        projection.setattr(chat_references, "visible_source_reply", move_between_quotes)
+        during = _shown_replies(*_read(tmp_path), answers)
+
+    assert len(steps) == 3, steps
+    first_address, new_room, second_address = steps
+    assert (first_address, second_address) == (expected[0]["address"], decision)
+    assert _read(tmp_path, around=decision)[1]["anchor"] == {
+        "state": "moved", "row_address": decision, "chat_id": new_room}
+    assert real(tmp_path, None, 1, reply=expected[1]) == expected[1]
+    assert _shown_replies(*_read(tmp_path), answers) == expected
+    assert during == expected  # the same recorded answer remains quotable on either side of the move
+
+
+def test_latest_page_recovers_distinct_generated_reply_after_one_registry_read_miss(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ouroboros import chat_references
+    from ouroboros.project_admission import registry_path
+
+    create_project(tmp_path, "existing-room")
+    originals = [_save(tmp_path, ts=_ts(i), client_message_id=f"draft-{i}", text=f"Please check draft {i}.")[0]
+                 for i in (1, 2)]
+    answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate(originals, start=10)]
+    first, second = [reply for _, reply in answers]
+    assert _shown_replies(*_read(tmp_path), answers) == [first, second]
+    registry = registry_path(tmp_path)
+    real, open_path = chat_references.visible_source_reply, Path.open
+    failures = []
+
+    def open_once_unavailable(path, *args, **kwargs):
+        if path == registry and not failures:
+            failures.append(path)
+            raise PermissionError("Project registry temporarily unavailable")
+        return open_path(path, *args, **kwargs)
+
+    def first_quote_misses_registry(root, ref, chat_id, **kwargs):
+        # The endpoint has already classified and selected this page. Fail one actual file read in the quote only.
+        if (kwargs.get("reply") or {}).get("address") == first["address"]:
+            with monkeypatch.context() as reading:
+                reading.setattr(Path, "open", open_once_unavailable)
+                return real(root, ref, chat_id, **kwargs)
+        return real(root, ref, chat_id, **kwargs)
+
+    with monkeypatch.context() as projection:
+        projection.setattr(chat_references, "visible_source_reply", first_quote_misses_registry)
+        shown = _shown_replies(*_read(tmp_path), answers)
+    assert failures == [registry]
+    assert shown == [{}, second]
+    assert _shown_replies(*_read(tmp_path), answers) == [first, second]
+
+
+@pytest.mark.parametrize("sample", [1, 2, 3], ids=["before", "after-fresh", "after-loan"])
+@pytest.mark.parametrize("filename", ["projects.json", "state.initialized.json"])
+def test_latest_page_uses_strict_reply_read_when_reservation_metadata_is_unavailable(
+    tmp_path, monkeypatch, sample, filename,
+):
+    from pathlib import Path
+
+    from ouroboros import chat_references, projects_registry as projects
+    from ouroboros.launch_roots import witness_path
+
+    create_project(tmp_path, "existing-room")
+    originals = [_save(tmp_path, ts=_ts(i), client_message_id=f"draft-{i}", text=f"Use draft {i}.")[0]
+                 for i in (1, 2)]
+    answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate(originals, start=10)]
+    expected = [reply for _, reply in answers]
+    target = projects._registry_path(tmp_path) if filename == "projects.json" else witness_path(tmp_path)
+    key = ("source_reply_reservations", str(tmp_path))
+    real, identity, stat = chat_references.visible_source_reply, projects._reply_registry_identity, Path.stat
+    samples, failures, shares = [], [], []
+
+    def unavailable(path, *args, **kwargs):
+        if path == target:
+            failures.append(path)
+            raise PermissionError("Reservation metadata temporarily unavailable")
+        return stat(path, *args, **kwargs)
+
+    def observe_identity(root):
+        samples.append(root)
+        if len(samples) == sample:
+            with monkeypatch.context() as injection:
+                injection.setattr(Path, "stat", unavailable)
+                return identity(root)
+        return identity(root)
+
+    def observe_quote(root, ref, chat_id, **kwargs):
+        shown = real(root, ref, chat_id, **kwargs)
+        if (kwargs.get("reply") or {}).get("address") in {reply["address"] for reply in expected}:
+            shares.append(key in kwargs["visibility"])
+        return shown
+
+    monkeypatch.setattr(projects, "_reply_registry_identity", observe_identity)
+    monkeypatch.setattr(chat_references, "visible_source_reply", observe_quote)
+    assert _shown_replies(*_read(tmp_path), answers) == expected
+    assert failures == [target]
+    assert shares == ([True, False] if sample == 3 else [False, True])
+
+
+def test_latest_page_drops_reservation_loan_on_witness_only_reset_between_quotes(tmp_path, monkeypatch):
+    from ouroboros import chat_references, utils
+    from ouroboros.launch_roots import BASIS_KEY, HOME_BASIS, RESETTING, read_witness, witness_path
+    from ouroboros.project_admission import registry_path
+
+    witness = witness_path(tmp_path)
+    utils.atomic_write_json(witness, {"initialization_id": "synthetic-original", "phase": "complete",
+                                      "origin": "fresh", BASIS_KEY: HOME_BASIS})
+    assert read_witness(tmp_path)[0] == "ok"
+    home = create_project(tmp_path, "source-room")
+    originals = [_save(tmp_path, chat_id=home["chat_id"], ts=_ts(i), client_message_id=f"draft-{i}",
+                       text=f"Use draft {i}.")[0] for i in (1, 2)]
+    answers = [_generated_reply(tmp_path, row, at) for at, row in enumerate(originals, start=10)]
+    first, second = [reply for _, reply in answers]
+    assert first["address"] != second["address"]
+    assert _shown_replies(*_read(tmp_path), answers) == [first, second]
+    registry = registry_path(tmp_path)
+    original_registry = (utils.file_identity(registry.stat()), registry.read_bytes())
+    real = chat_references.visible_source_reply
+    steps = []
+
+    def reset_between_quotes(root, ref, chat_id, **kwargs):
+        address = (kwargs.get("reply") or {}).get("address")
+        shown = real(root, ref, chat_id, **kwargs)
+        if address in (first["address"], second["address"]):
+            steps.append(address)
+        if address == first["address"]:
+            utils.atomic_write_json(witness, {
+                "initialization_id": "synthetic-reset", "phase": RESETTING, "origin": "owner_reset",
+                BASIS_KEY: HOME_BASIS,
+            })
+            assert read_witness(tmp_path)[0] == RESETTING
+        return shown
+
+    with monkeypatch.context() as projection:
+        projection.setattr(chat_references, "visible_source_reply", reset_between_quotes)
+        shown = _shown_replies(*_read(tmp_path), answers)
+    assert steps == [first["address"], second["address"]]
+    assert (utils.file_identity(registry.stat()), registry.read_bytes()) == original_registry
+    assert real(tmp_path, None, 1, reply=second) == {}
+    assert shown == [first, {}]
+
+
+@pytest.mark.parametrize("unavailable", ["malformed", "deleting"])
+def test_latest_page_projects_unbound_owner_quote_only_with_a_valid_active_home(tmp_path, unavailable):
+    from ouroboros.project_admission import registry_path
+    from ouroboros.projects_registry import begin_project_deletion
+
+    home = create_project(tmp_path, "source-room")
+    source, address = _save(tmp_path, chat_id=home["chat_id"], ts=_ts(1), client_message_id="layout", text="Use a grid.")
+    answer = _generated_reply(tmp_path, source, 10)
+    assert not source.get("task_id") and answer[1]["address"] == address
+    assert _read(tmp_path, around=address)[1]["anchor"] == {
+        "state": "moved", "row_address": address, "chat_id": home["chat_id"]}
+    assert _shown_replies(*_read(tmp_path), [answer]) == [answer[1]]
+
+    if unavailable == "deleting":
+        begin_project_deletion(tmp_path, home["id"])
+    else:
+        _rewrite(registry_path(tmp_path), lambda data: data["projects"][0].update(working_dir=42))
+    assert _shown_replies(*_read(tmp_path), [answer]) == [{}]
+
+
 def test_a_malformed_unrelated_room_does_not_block_a_healthy_home(tmp_path):
     from ouroboros.projects_registry import _registry_path
     home, other = [create_project(tmp_path, name) for name in ("healthy-home", "broken-neighbour")]

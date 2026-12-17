@@ -337,7 +337,7 @@ class StartIndexForms:
             return  # no reusable witness, and no count of this start to calibrate against
         self.calibration = _calibration_key(identity, self.template)
         rows = comparable_main_density_witnesses(canonical_evidence_root(), self.route_fp, self.model, self.view_kind,
-                                                  estimate_tokens=estimate) if identity else ()
+                                                  estimate_tokens=estimate, calibration=self.calibration) if identity else ()
         reuse = {}
         for row in rows:
             previous = row.get("local_start")

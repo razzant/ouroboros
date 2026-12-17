@@ -171,11 +171,15 @@ def test_refusal_rebinds_its_facts_to_the_account_that_refused(capacity, profile
 
 
 def test_exact_account_density_is_read_from_the_existing_evidence_store(tmp_path, capacity):
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+
     capacity.window = 18000
     evidence = _prime(capacity)
+    tokenizer = target_scope(resolve_target(MODEL))
     ce.record_token_density(tmp_path, MODEL, route_fp=evidence.route_fp,
-                            prompt_chars=400000, prompt_tokens=200000, basis=ce.MAIN_DENSITY_BASIS)
-    density = context_fit._route_calibration_ratio(None, evidence.route_fp, MODEL)
+                            prompt_chars=400000, prompt_tokens=200000, basis=ce.MAIN_DENSITY_BASIS, tokenizer=tokenizer)
+    density = context_fit._route_calibration_ratio(None, evidence.route_fp, MODEL, tokenizer=tokenizer)
     assert density == 2.0
     llm = _LLM()
     content, usage = _call(llm, "full dense source Ж🙂 " * 30)

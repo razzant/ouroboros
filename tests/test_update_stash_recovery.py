@@ -16,13 +16,17 @@ class Crash(BaseException):
     """A process interruption must escape ordinary exception recovery."""
 
 
-def _fixture(tmp_path, monkeypatch, consumer="boot_finalize"):
+def _fixture(tmp_path, monkeypatch, consumer="boot_finalize", *, local_work=None, landed_work=None):
     repo, branch = _init_repo(tmp_path)
     _point_at(monkeypatch, tmp_path, repo, branch)
     _stub_worker_gates(monkeypatch)
     pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    (repo / "a.txt").write_text("owner work\n", encoding="utf-8")
-    (repo / "scratch.txt").write_text("owner scratch\n", encoding="utf-8")
+    if local_work is None:
+        (repo / "a.txt").write_text("owner work\n", encoding="utf-8")
+        (repo / "scratch.txt").write_text("owner scratch\n", encoding="utf-8")
+    else:
+        assert _git(repo, "config", "core.autocrlf", "false").returncode == 0
+        local_work(repo)
     status, sha, error = update_merge.stash_local_changes_for_update("fault-test")
     assert status == "ok" and sha, error
     assert update_merge.create_rescue_local_ref(sha)
@@ -30,6 +34,8 @@ def _fixture(tmp_path, monkeypatch, consumer="boot_finalize"):
           "target_sha": pre, "attempt_id": "fault-test"}
     if consumer in {"boot_finalize", "boot_diverged", "rollback"}:
         (repo / "official.txt").write_text("official\n", encoding="utf-8")
+        if landed_work is not None:
+            landed_work(repo)
         assert _git(repo, "add", "-A").returncode == 0
         assert _git(repo, "commit", "-qm", "official").returncode == 0
         current = _git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -61,6 +67,204 @@ def _drive(consumer, tx):
 def _events(tmp_path):
     path = tmp_path / "data" / "logs" / "supervisor.jsonl"
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("shape", [
+    "text", "tracked", "mixed", "importable", "dotfile", "directory", "symlink", "tracked_symlink",
+    "executable", "collision", "assume_unchanged", "probe_failure", "preapply",
+    "post-checkout", "post-checkout.exe", "filter=unset", "filter=unspecified", "-filter", "fixture-attribute",
+])
+def test_only_proven_inert_stash_can_restore_without_retirement(tmp_path, monkeypatch, shape):
+    from ouroboros.gateway import history_reader
+
+    name = {"importable": "local.PY", "dotfile": ".local.txt", "directory": "nested/note.txt"}.get(
+        shape, "note.txt",
+    )
+
+    def local_work(repo):
+        if shape in {"tracked", "mixed"}:
+            (repo / "a.txt").write_bytes(b"owner edit\n")
+        if shape == "tracked":
+            return
+        path = repo / name
+        if shape == "symlink":
+            try:
+                path.symlink_to("a.txt")
+            except OSError as exc:
+                pytest.skip(f"symlinks unavailable: {exc}")
+            assert _git(repo, "config", "core.symlinks", "true").returncode == 0
+            return
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"local note\n")
+        if shape == "executable":
+            if sys.platform == "win32":
+                pytest.skip("requires Git observing an executable file mode")
+            assert _git(repo, "config", "core.fileMode", "true").returncode == 0
+            path.chmod(0o755)
+
+    def landed_work(repo):
+        if shape == "collision":
+            (repo / name).write_bytes(b"tracked by the update\n")
+        elif shape == "tracked_symlink":
+            try:
+                (repo / "note-alias.txt").symlink_to(name)
+            except (OSError, NotImplementedError) as exc:
+                pytest.skip(f"symlinks unavailable: {exc}")
+            assert _git(repo, "config", "core.symlinks", "true").returncode == 0
+
+    repo, tx = _fixture(tmp_path, monkeypatch, "boot_preapply" if shape == "preapply" else "boot_finalize",
+                        local_work=local_work, landed_work=landed_work)
+    if shape == "tracked_symlink":
+        index = _git(repo, "ls-files", "--stage", "--", "note-alias.txt")
+        assert index.returncode == 0 and index.stdout.startswith("120000 ")
+        status = _git(repo, "status", "--porcelain")
+        assert status.returncode == 0 and not status.stdout  # the alias is tracked, its target is still absent
+    if shape == "assume_unchanged":
+        assert _git(repo, "update-index", "--assume-unchanged", "a.txt").returncode == 0
+        assert _git(repo, "status", "--porcelain").stdout == ""  # silence is not proof of these tracked bytes
+    if shape in {"filter=unset", "filter=unspecified", "-filter", "fixture-attribute"}:
+        info = repo / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        # The driver names are literal attributes; no filter command is configured or run.
+        (info / "attributes").write_bytes(f"{name} {shape}\n".encode("ascii"))
+    hook = None
+    if shape in {"post-checkout", "post-checkout.exe"}:
+        hooks = repo / ".git" / "fixture-hooks"
+        hooks.mkdir()
+        assert _git(repo, "config", "core.hooksPath", ".git/fixture-hooks").returncode == 0
+        hook = hooks / shape
+        hook.write_bytes(b"presence only; not a Git hook program\n")
+    reader = history_reader.HistoryReader()
+    reader.bind(tmp_path / "data")
+    monkeypatch.setattr(history_reader, "reader", reader)
+    expected_retirement = shape not in {"text", "fixture-attribute"}
+    capture, applies = git_ops.git_capture, []
+
+    def observe_apply(cmd, **kwargs):
+        if cmd[1:3] == ["stash", "apply"]:
+            assert reader._stopped is expected_retirement
+            if hook is not None:
+                hook.unlink()  # Presence was enough; do not let Git try to execute it.
+            applies.append(cmd[-1])
+        return capture(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git_capture", observe_apply)
+    failed_probes = []
+    if shape == "probe_failure":
+        bounded = git_ops._run_git_process_bounded
+
+        def fail_index_census(cmd, **kwargs):
+            if {"ls-files", "-v", "-z"}.issubset(cmd) and kwargs.get("text") is False:
+                failed_probes.append(True)
+                return 1, b"", b"could not read the index"
+            return bounded(cmd, **kwargs)
+
+        monkeypatch.setattr(git_ops, "_run_git_process_bounded", fail_index_census)
+
+    result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+
+    assert applies == [tx["stash_sha"]], result
+    assert reader._stopped is expected_retirement
+    assert bool(failed_probes) == (shape == "probe_failure")
+    assert result["stash_restore_status"] == ("preserved" if shape == "collision" else "restored")
+    assert _git(repo, "rev-parse", "rescue-local-" + tx["stash_sha"][:12]).stdout.strip() == tx["stash_sha"]
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == tx["target_sha"]
+    assert (repo / "a.txt").read_text(encoding="utf-8") == ("owner edit\n" if shape in {"tracked", "mixed"} else "base\n")
+    if shape == "symlink":
+        assert (repo / name).is_symlink()
+    elif shape != "tracked":
+        assert (repo / name).read_bytes() == (b"tracked by the update\n" if shape == "collision" else b"local note\n")
+    if shape == "tracked_symlink":
+        assert (repo / "note-alias.txt").readlink().as_posix() == name
+
+
+@pytest.mark.parametrize("boundary", ["retired", "stop_unconfirmed", "crash_at_stop", "marker_write_failed"])
+def test_inert_apply_failure_cannot_clean_until_marker_and_reader_stop_are_proven(tmp_path, monkeypatch, boundary):
+    from ouroboros.gateway import history_reader
+
+    repo, tx = _fixture(tmp_path, monkeypatch, local_work=lambda root: (root / "note.txt").write_bytes(b"owner\n"))
+    note = repo / "note.txt"
+    reader = history_reader.HistoryReader()
+    reader.bind(tmp_path / "data")
+    steps = []
+
+    class ReaderProcess:
+        """Model custody without a PID signal or an actual history process."""
+
+        pid = 123
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            steps.append("stop")
+            marker = update_merge.read_update_tx()["stash_restore"]
+            assert marker["status"] == "cleanup_pending" and marker["apply_returncode"] == 1
+            assert marker["stash_sha"] == tx["stash_sha"] and note.read_bytes() == b"owner\n"
+            if boundary == "crash_at_stop":
+                raise Crash()
+            if boundary == "retired":
+                self.returncode = -9
+
+    reader._own(ReaderProcess())
+    monkeypatch.setattr(history_reader, "reader", reader)
+    capture, write = git_ops.git_capture, update_merge.write_update_tx
+
+    def observe(cmd, **kwargs):
+        if cmd[1:3] == ["stash", "apply"]:
+            steps.append("apply")
+            assert reader.live_children() and not reader._stopped, "the initial apply must try the eligible live path"
+            assert update_merge.read_update_tx()["stash_restore"]["status"] == "applying"
+            assert capture(cmd, **kwargs)[0] == 0 and note.read_bytes() == b"owner\n"
+            # A nonzero result can follow partial writes, so cleanup would be destructive.
+            return 1, "", "injected late apply failure"
+        if cmd[1] in {"reset", "clean", "checkout"}:
+            steps.append(cmd[1])
+            assert update_merge.read_update_tx()["stash_restore"]["status"] == "cleanup_pending"
+            assert not reader.live_children(), "Git mutates only after proven retirement"
+        return capture(cmd, **kwargs)
+
+    def persist(payload):
+        if boundary == "marker_write_failed" and payload.get("stash_restore", {}).get("status") == "cleanup_pending":
+            raise OSError("injected cleanup marker write failure")
+        return write(payload)
+
+    monkeypatch.setattr(git_ops, "git_capture", observe)
+    monkeypatch.setattr(update_merge, "write_update_tx", persist)
+
+    if boundary == "crash_at_stop":
+        with pytest.raises(Crash):
+            update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    else:
+        result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+        assert result["finalized"] is (boundary == "retired"), result
+        if boundary != "retired":
+            assert result["reason"] == "stash_recovery_incomplete"
+
+    if boundary == "retired":
+        assert result["stash_restore_status"] == "preserved" and not note.exists()
+        assert steps == ["apply", "stop", "reset", "clean"]
+    else:
+        if boundary == "marker_write_failed":
+            assert update_merge.read_update_tx()["stash_restore"]["status"] == "applying"
+            assert steps == ["apply"]
+        else:
+            assert update_merge.read_update_tx()["stash_restore"]["status"] == "cleanup_pending"
+            assert steps == ["apply", "stop"]
+        assert note.read_bytes() == b"owner\n"
+        steps.clear()
+        note.write_bytes(b"owner and later edits\n")
+        next_reader = history_reader.HistoryReader()
+        next_reader.bind(tmp_path / "data")
+        monkeypatch.setattr(history_reader, "reader", next_reader)
+        resumed = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+        assert resumed["finalized"] is True and resumed["stash_restore_status"] == "preserved"
+        assert resumed["stash_interrupted"] and not steps and not next_reader._stopped
+        assert note.read_bytes() == b"owner and later edits\n"
+    assert not update_merge.active_update_tx()
+    assert _git(repo, "show", tx["stash_sha"] + "^3:note.txt").stdout == "owner\n"
+    assert _git(repo, "rev-parse", "rescue-local-" + tx["stash_sha"][:12]).stdout.strip() == tx["stash_sha"]
 
 
 @pytest.mark.parametrize("phase", ["boot_preapply", "rollback"])

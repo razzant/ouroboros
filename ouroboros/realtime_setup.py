@@ -318,7 +318,8 @@ def observe_live_input(host, raw_usage):
 def _session_density(host, plan, estimate):
     from ouroboros.capability_evidence import resolve_main_token_density
     return (resolve_main_token_density(host.ctx.drive_root, plan.route_fp, plan.model,
-                                      estimate_tokens=estimate, view_kind=plan.view_kind)
+                                      estimate_tokens=estimate, view_kind=plan.view_kind,
+                                      tokenizer=getattr(plan, "density_scope", ""))
             if host.model.facts.basis == "provider" else (1.0, "cold_estimate"))
 
 
@@ -530,6 +531,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.context_measurement import reclaim_low_water_margin
     from ouroboros.context_window import WindowLimit, WindowRecord, resolve_window
+    from ouroboros.density_identity import realtime_scope
     from ouroboros.llm_attempt import main_context_fit_refusal
 
     plan, facts = host.plan, host.model.facts
@@ -542,7 +544,9 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     scope = host.turn.observation_fingerprint() if observation_fp is None else observation_fp
     record = WindowRecord(scope, total=limit, reserve=reserve,
                           declared=(limit,) if limit else ())
-    plan = replace(plan, route_fp=scope, window_witness_bound=bool(scope), window_record=record, window_tokens=window, status="confirmed" if known else "unprobeable", stale=False,
+    plan = replace(plan, route_fp=scope, window_witness_bound=bool(scope), window_record=record, window_tokens=window,
+                   status="confirmed" if known else "unprobeable", stale=False,
+                   density_scope=realtime_scope(host.turn.route, host.turn.native_model),
                    working_reserve_tokens=facts.working_reserve_tokens, window_basis=facts.basis)
     record = resolve_window(plan, reserve, root=host.ctx.drive_root, bound=plan.window_witness_bound)
     window, known = record.total_equivalent, record.usable is not None

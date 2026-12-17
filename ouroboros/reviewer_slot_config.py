@@ -513,8 +513,7 @@ def _delivery_slot(
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
 
-    # ABI-4: the local-route fact is read off the typed target constructed at
-    # the review seam, not re-derived per model string here.
+    # Only an API row can use the local lane of its resolved typed target.
     return ReviewSlot(
         slot_id=row.slot_id,
         model=row.target_id,
@@ -522,7 +521,8 @@ def _delivery_slot(
         # "this row runs at the caller's order" (clamped into the range while it binds).
         declared_effort=default_effort if _order_applies(row, default_effort) else "",
         role_hint=role_hint,
-        use_local=(row.use_local if row.use_local is not None else resolved_review_model_target(row.target_id).provider_route == "local"),
+        use_local=not row.is_session and (row.use_local if row.use_local is not None else
+                                          resolved_review_model_target(row.target_id).provider_route == "local"),
         route=(ReviewRouteKind.AGENT_SESSION if row.is_session
                else ReviewRouteKind.API_CHAT),
         session_target=row.session_target,

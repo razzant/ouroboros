@@ -11,7 +11,7 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests.test_design_system_gate_browser import open_nav
-from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading
+from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading, settle_frames
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
 from tests.test_window_chrome_browser import record
 
@@ -521,7 +521,14 @@ FOCUS = """(room) => { const scope = room === 'project' ? document.querySelector
     return { name: el.className || el.localName, below: el.getBoundingClientRect().top - bar.bottom }; }"""
 
 
-NOON = datetime(2026, 12, 3, 12, 15, tzinfo=timezone.utc)
+def _fixed_wake(page, transport):
+    # The server checks the deadline against its real clock. Give the browser a
+    # fixed midday tomorrow so the wake is still ahead and on the same displayed day.
+    noon = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=12, minute=15, second=0, microsecond=0)
+    page.clock.set_fixed_time(noon)
+    census = transport.body
+    transport.body = lambda **kwargs: {**census(**kwargs), "bg_consciousness_state": describe_consciousness_state(
+        {"next_wake_at": (noon + timedelta(hours=1)).isoformat()}, True)}
 
 
 # A phone's Project bar leaves 8 px between its capsules, where a finger's press snaps onto a capsule anyway: its narrow
@@ -537,12 +544,8 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
     edges")."""
     page = shell_ui["new_page"](viewport={"width": width, "height": 844}, has_touch=touch, timezone_id="UTC")
     transport = Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
-    # One clock and one next wake, so the consciousness chip says the same words at any hour the suite runs (a wake on
-    # the next day adds its date and widens the chip).
-    page.clock.set_fixed_time(NOON)
     census = transport.body
-    transport.body = lambda **kwargs: {**census(**kwargs), "bg_consciousness_state": describe_consciousness_state(
-        {"next_wake_at": (NOON + timedelta(hours=1)).isoformat()}, True)}
+    _fixed_wake(page, transport)
     if room == "main" and width < 720:
         # A phone's Main bar holds its title, the consciousness chip and Panic nearly edge to edge: the fonts alone decide
         # whether a gap is left between them (a Linux runner's leave none). Its case is a host whose answers carry no
@@ -1725,14 +1728,16 @@ def test_toast_focus_timeout_and_disposal(shell_ui):
 
 
 def test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width(shell_ui):
-    page = shell_ui["new_page"](viewport={"width": 390, "height": 844})
+    page = shell_ui["new_page"](viewport={"width": 390, "height": 844}, timezone_id="UTC")
     transport = Transport(page, activities=[activity("main-work", "thinking")], history={1: reading(14)})
+    _fixed_wake(page, transport)
     page.goto(shell_ui["url"])
     page.wait_for_selector("#page-chat .rw-trigger:not(:disabled)")
-    # Count from the census word on the capsule: its first paint replaces the markup's Connecting…, a new word that is
-    # measured once, and Chromium may draw it seconds after the trigger enables.
+    # The first resize schedules a fit on the following frame. Let it finish before
+    # measuring the three unchanged paints, even when WebKit delays that frame.
     page.wait_for_function("document.querySelector('#page-chat .rw-trigger').title === 'Thinking'")
-    page.wait_for_timeout(400)
+    page.evaluate("() => document.fonts.ready.then(() => true)")
+    settle_frames(page)
     page.evaluate("""() => {
         const badge = document.querySelector('#page-chat .rw-trigger .status-badge');
         const width = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;

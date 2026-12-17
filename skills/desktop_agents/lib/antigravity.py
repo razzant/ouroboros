@@ -246,7 +246,7 @@ _ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant", "SYSTEM_MESSAGE
 
 
 def _turns(rows: list[dict]) -> list[dict]:
-    return [{"role": _ROLES[r["type"]], "at": r.get("created_at", ""), "text": c.redact(r.get("content")),
+    return [{"role": _ROLES[r["type"]], "at": r.get("created_at", ""), "text": c.redact(r.get("content"), None),
              c.OFFSET: r.get(c.OFFSET)}
             for r in rows if r.get("type") in _ROLES and r.get("source") != "SYSTEM_SDK"
             and str(r.get("content") or "").strip()]

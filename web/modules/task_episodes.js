@@ -312,10 +312,11 @@ export function renderEpisodes(el, episodes = [], portal = false) {
  * `meta(record)` paints an earlier episode's facts again once its heading or disclosed content moved: the heading's own words
  * (`episodeHeadingWords`) are not said a second time in the Details beneath it.
  * A released card's work keeps what this chat still holds (`release`): `show(record, options)` places a card again,
- * `expanded(record, open)` restores the Details its reader left, `forget(id)` lets an unheld one go.
+ * `expanded(record, open)` restores the Details its reader left, `forget(id)` lets an unheld one go,
+ * and `protect(node)` checks whether the reader still holds a source-less successor.
  */
 export function createTaskEpisodes({ records, isMain = true, reanchor = () => false, activity = () => null, portals = {}, follow = portals.follow,
-    expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {} }) {
+    expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {}, protect = () => false }) {
     // A host-admitted link never changes. Index it in both directions so a frame looks up its own work only.
     const predecessors = new Map(), successors = new Map();
     /** What still holds a card in its chat: its own rows, its live census row (`activity`), its children, or a run not settled. */
@@ -587,7 +588,13 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
             record.episodeDisclosureDispose?.();
             for (const node of [...(record.episodeHistoryEl?.children || [])]) node.remove();
             const owner = foldedInto(record), place = { reorderExisting: true };
-            if (owner && owner !== record) return () => show(owner); // keeps its place unless sync has a new anchor
+            if (owner && owner !== record) {
+                // An empty historyIds set means the successor had a saved page and already lost all its rows.
+                const details = owner.episodeHistoryEl;
+                const last = details?.children.length === 1 && details.firstElementChild === record.episodeDisclosure;
+                const retire = last && owner.historyIds?.size === 0 && !isPortal(owner) && !held(owner) && !protect(owner.root);
+                return () => retire ? forget(owner.groupId) : show(owner);
+            }
             const earlier = chainOf(record.groupId).map((id) => records.get(id)).findLast((r) => r && r !== record);
             return earlier && (() => (held(earlier) ? (expanded(earlier, unfold(earlier)), show(earlier, place)) : forget(earlier.groupId)));
         },

@@ -494,8 +494,15 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     from ouroboros.gateway.history_reader import reader
 
     # A clean same-tree bootstrap may bind a branch but cannot replace the reader's imports.
-    same_boot_tree = (reason == "bootstrap" and not rc_head and not rc_target and before_head == resolved
-                      and bool(before_head) and _go().git_capture(["git", "status", "--porcelain"])[:2] == (0, ""))
+    same_boot_head = reason == "bootstrap" and not rc_head and not rc_target and bool(before_head) and before_head == resolved
+    boot_status = _go().git_capture(["git", "status", "--porcelain"])[:2] if same_boot_head else None
+    same_boot_tree = boot_status == (0, "")
+    if (boot_status and not boot_status[0] and not same_boot_tree and policy == "rescue_and_reset"
+            and not (pin_bundle_sha or update_intent or target_ref or fetch_remote)):
+        from supervisor.update_candidate import _git_run
+        from supervisor.update_recovery import inert_bootstrap_checkout
+
+        same_boot_tree = inert_bootstrap_checkout(_git_run, _go().current_repo_dir(), branch, before_head)
     if not same_boot_tree and (blocked := reader.retire_for_checkout(_go().current_drive_root())):
         return UnappliedCheckout(False, blocked)
     done: List[str] = []  # tree-mutating commands completed by this call (`_tree_step`)

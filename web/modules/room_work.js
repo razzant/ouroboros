@@ -22,9 +22,9 @@ import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
-import { createHistoryReveal } from './chat_history_reveal.js';
+import { anchorTaskId } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
-import { fmt, tr, tx } from './i18n.js';
+import { catalogChrome, chromeTextSource, fmt, isEnglish, patchChromeAttribute, patchChromeText, refreshScopedChrome, tr, translateNow, translateString, tx } from './i18n.js';
 import { verifiedRunTitle, workTitle } from './task_episodes.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
@@ -171,7 +171,7 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
+    historyReveal: history = null, showLatest = null, search = null,
     episodes: { predecessorOf = () => undefined, successorOf = () => undefined } = {},
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
@@ -182,7 +182,8 @@ export function createRoomWork({
         for (const step of [predecessorOf, successorOf]) for (let at = step(id); at && !ids.has(at); at = step(at)) ids.add(at);
         return ids;
     };
-    const readingEpisodes = anchor => listOf(anchor?.cardChain).flatMap(link => link?.taskId ? [...chained(String(link.taskId))] : []);
+    const readingEpisodes = anchor => [anchorTaskId(anchor), ...listOf(anchor?.cardChain).map(link => link?.taskId)]
+        .flatMap(id => id ? [...chained(String(id))] : []);
     const doc = page.ownerDocument;
     const uid = `room-work-${(sequence += 1)}`;
     const scope = asPanel ? 'project' : 'main';
@@ -320,8 +321,6 @@ export function createRoomWork({
     let navigationIntent = 0;
     const expanded = new Set();  // keys whose details are open (cleared on close)
     const lookups = new Map();   // id -> what a press found for an unloaded row, and for which census facts (cleared on close)
-    const history = historyPager && createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records,
-        present: () => !destroyed && !page.hidden && page.isConnected, surface: surfaceRow });
     const views = new Map();     // key -> painted row
     const detailNames = new Map();
     const detailReads = new Set();
@@ -885,19 +884,12 @@ export function createRoomWork({
         });
     }
 
-    // The word goes whole or not at all (DESIGN "Shell"): shown, measured, dropped when the row would cut it, in one
-    // task so nothing paints between; a preparing turn's start step beside it (the badge's data-step) goes first. The
-    // mark stays and the control's name keeps the whole status. Measured again when the word, step, mark or available
-    // width changes. Remember the capsule's width AFTER fitting, so observing its content-sized box does not feed a
-    // hide/show cycle back into the ResizeObserver.
-    // A Project's name keeps one line (room_work.css). Where the room covers Main (a phone, a finger's docked column) a
-    // name still cut there makes the consciousness chip show its brain alone (its name keeps the whole state); a desk's
-    // panel beside Main keeps the chip's word and the name ellipsizes.
-    // Panic never yields.
-    // In Telegram's shared row (style.css) Main's title also goes whole or not at all, as Ouroboros's card in the sidebar
-    // names it: it wins while it fits whole beside the status's mark; a "Main Chat" that would still be cut gives the
-    // capsule to the room's state, whose word may then come back, whole.
-    let fittedWord = null, fittedWidth = null, fitNeeded = false, narrow = false;
+    // DESIGN "Shell": drop a cut step, then the whole word, in one task before paint. The mark stays and the
+    // control's name keeps the full status. Observe the capsule's width AFTER fitting to avoid a hide/show loop.
+    // A cut Project name drops the chip's word (not its accessible state) only where the room covers Main;
+    // on a desk the name ellipsizes. Panic never yields. In Telegram, if Main's title won't fit beside the mark,
+    // give the capsule to the status and retry its whole word.
+    let fittedInputs = [], fittedWidth = null, fitNeeded = false, narrow = false;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
     // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
@@ -914,14 +906,24 @@ export function createRoomWork({
     }
     function fitWord() {
         if (destroyed) return;
+        fitNeeded = false;
         delete trigger.dataset.word;
         delete trigger.dataset.step;
         if (titleRow) delete titleRow.dataset.title;
         const chip = name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
         if (chip) delete chip.dataset.fit;
-        const cut = () => cuts(statusBadge);
-        if (statusBadge.dataset.step && cut()) trigger.dataset.step = 'off';
-        if (cut()) trigger.dataset.word = 'off';
+        const cut = () => {
+            // Measure the rendered word, not the English waiting for the overlay's next frame.
+            if (statusBadge.statusTitle?.code) refreshScopedChrome(statusBadge);
+            else translateNow(statusBadge.firstChild);
+            return cuts(statusBadge);
+        };
+        let clipped = cut();
+        if (clipped && statusBadge.dataset.step) {
+            trigger.dataset.step = 'off';
+            clipped = cut();
+        }
+        if (clipped) trigger.dataset.word = 'off';
         const mainTitle = !name && inSharedRow() && titleRow?.querySelector('.app-page-title');
         if (mainTitle && cuts(mainTitle)) {
             titleRow.dataset.title = 'off';
@@ -932,6 +934,8 @@ export function createRoomWork({
             chip.dataset.fit = 'mark';
         }
         fittedWidth = titleRow?.clientWidth;
+        refreshTriggerWords();  // Keep the rendered word in its resulting scope as well as its source.
+        fittedInputs = fitInputs();
     }
 
     // In Telegram's shared row (style.css "Telegram's shared row") the bar keeps the room's name and Panic beside
@@ -966,7 +970,7 @@ export function createRoomWork({
     }
 
     function paintTrigger() {
-        const text = [clean(statusBadge.textContent), clean(statusBadge.dataset.step)].filter(Boolean).join(' · ');
+        const step = clean(statusBadge.dataset.step);
         // A Project's list always has its head, the room's whole name, so its title opens it even with no work; a room's
         // commands (Search this chat) open it too; a failed start always has its line and Restart, a start its sentence of
         // what runs, and a socket the server answers around its sentence.
@@ -978,12 +982,11 @@ export function createRoomWork({
         // class name for a second opinion. Before the producer's first answer the room is not online yet: an unknown
         // tone paints as offline.
         const tone = statusBadge.dataset.tone || 'offline';
-        trigger.disabled = !listed;
-        trigger.dataset.tone = tone;
-        trigger.dataset.open = open ? '1' : '0';
-        trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
-        trigger.title = text;  // the whole status, never clipped away (an extra, not the only path)
-        caret.hidden = !listed;
+        if (trigger.disabled !== !listed) trigger.disabled = !listed;
+        if (trigger.dataset.tone !== tone) trigger.dataset.tone = tone;
+        if (trigger.dataset.open !== (open ? '1' : '0')) trigger.dataset.open = open ? '1' : '0';
+        if (trigger.getAttribute('aria-expanded') !== String(open)) trigger.setAttribute('aria-expanded', String(open));
+        if (caret.hidden !== !listed) caret.hidden = !listed;
         // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
         // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
         // Project's, keeps its caret. The ⋯ takes the caret's own slot (room_work.css), so the switch moves nothing and
@@ -1007,15 +1010,36 @@ export function createRoomWork({
         // their shape, and an action only the owner takes keeps the dot.
         const asks = narrow && view.shape === 'dot' && view.hue === 'owner'
             && (tone === 'wait' || ASKS.includes(statusBadge.dataset.amber));
-        question.hidden = !asks;
+        if (question.hidden !== !asks) question.hidden = !asks;
         const reshaped = paintStatusMark(mark, asks ? { shape: 'none' } : view);
         // The owner's move said in words too, where the word does not already say it.
-        const said = amberNote(statusBadge.dataset.amber || '');
-        if (waitNote.textContent !== said) waitNote.textContent = said;
-        waitNote.hidden = !said;
-        // A new word, or a mark of another width beside the same word (the owner's dot for the dots), is measured again.
-        if (text !== fittedWord || reshaped || fitNeeded) { fittedWord = text; fitNeeded = false; fitWord(); }
+        const amber = statusBadge.dataset.amber;
+        const note = catalogChrome(say => amberNote(amber, say));
+        if (waitNote.hidden !== !note.text) waitNote.hidden = !note.text;
+        patchChromeText(waitNote, note.text, note.catalog, note.source);
+        refreshTriggerWords();
+        if (fitNeeded || reshaped || fitInputs().some((value, i) => value !== fittedInputs[i])) fitWord();
+        paintTriggerTitle(step);
         if (!listed && open) close({ restoreFocus: false });
+    }
+
+    // Equal folded words can come from different sources or scopes and differ when unfolded.
+    const fitInputs = () => [chromeTextSource(statusBadge), statusBadge.statusTitle?.code, statusBadge.statusTitle?.source,
+        statusBadge.textContent, statusBadge.className, statusBadge.dataset.step, statusBadge.dataset.tone,
+        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open, caret.hidden];
+    // The overlay doesn't watch the facts, disclosure or fit attributes; only a scoped source needs a recheck.
+    function refreshTriggerWords() {
+        for (const leaf of [statusBadge, waitNote]) { refreshScopedChrome(leaf); refreshScopedChrome(leaf, 'title'); }
+    }
+
+    function paintTriggerTitle(step = clean(statusBadge.dataset.step)) {
+        const badgeWord = clean(chromeTextSource(statusBadge));
+        const { source = null, code } = statusBadge.statusTitle || {};
+        // A title has its own scope. Resolve it now, even when the previous dictionary owned the badge word.
+        if (!step) return patchChromeAttribute(trigger, 'title', source ?? badgeWord, badgeWord, code);
+        // A known whole phrase wins. Otherwise give each part as its producer said it.
+        const label = code ? statusBadge.textContent : isEnglish() ? badgeWord : translateString(badgeWord, statusBadge);
+        patchChromeAttribute(trigger, 'title', source, [clean(label), step].filter(Boolean).join(' · '));
     }
 
     function paintNote() {
@@ -1233,18 +1257,11 @@ export function createRoomWork({
         const intent = ++navigationIntent;
         clearTimeout(backTimer);
         // The reader was following the present: Back is the return to it.
-        if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
-        reading.cancel();
-        // The member card the reader was reading under a team's map shows again first (a later pick may have put it
-        // away), its notes open when a line of them was read (a page read again draws the card folded), so its line
-        // lands exactly.
-        const reshow = () => {
-            const link = anchor.cardChain?.[0], record = records.get(link?.taskId || '');
-            const card = link?.node?.isConnected ? link.node : record?.root;
-            if (!card?.isConnected || !card.matches?.('.chat-live-card.subagent')) return;
-            const notes = anchor.lineKey && record?.root === card ? record.timelineEl : null;
-            surfaceRow(notes && card.contains(notes) ? notes : card);
-        };
+        if (place?.present && showLatest) { backAnchor = backPlace = null; hideBack(); await showLatest(); return; }
+        const claim = reading.claim?.();
+        if (!claim) reading.cancel();
+        const current = () => intent === navigationIntent && (!claim || claim());
+        const retry = () => { live.textContent = 'The earlier reading place could not be read. Try again.'; };
         // The work left went on in a Project after its page was let go: its portal here (its Project's, so a landing
         // opens and reads nothing under it) stands for the saved cards when the work facts tie it to them (a work's first
         // root or current episode, as the room's snapshot lists it or the portal kept it once listed, so also after that
@@ -1261,26 +1278,39 @@ export function createRoomWork({
             const card = found.size === 1 ? records.get([...found][0])?.root : null;
             return card?.dataset?.portal === '1' && drawnCard({ root: card }) ? card : null;
         };
-        // In that order: the passage itself, the work's own portal, the page left read again when it was let go, and only
-        // then a mere neighbour (also when that page cannot be read again: 409, a binding changed the room's view since).
-        const restore = (neighbours = true) => {
-            reshow();
-            return restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-                : restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal, neighbours }) ? 'near' : '';
+        const exact = async () => {
+            if (place?.exact?.() === false) return false; // a surviving key can now show different words
+            const ready = place?.anchor ? await history?.prepareReturn(place, current) : undefined;
+            if (!current() || ready === null) return null;
+            if (ready === 'retry') return ready;
+            return ready !== false && restoreVisibleTimelineAnchor(anchor, { exact: true });
         };
-        let returned = restore(!(place?.cursor && history && place.held?.() === false));
-        if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
-            const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);
-            if (drawn === null) return;
-            if (drawn === false) {  // the read failed for now: Back stays for another try
-                live.textContent = 'The earlier reading place could not be read. Try again.';
-                return;
+        // A mounted passage remains usable even when the pager replaced its chain; a proven moved-work portal
+        // remains a near landing whether or not that old chain is held. Other fallbacks follow a needed replay.
+        let restored = await exact();
+        if (!current() || restored === null) return;
+        if (restored === 'retry') return retry();
+        let returned = restored ? 'exact' : '';
+        const moved = !returned && portal();
+        if (moved && restoreVisibleTimelineAnchor({ node: moved, offset: anchor.cardChain?.at(-1)?.offset ?? anchor.offset },
+            { cardOnly: true })) returned = 'near';
+        if (!returned && (place?.held?.() !== false && place?.exact?.() !== false)
+            && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, neighbours: false })) returned = 'near';
+        if (!returned && place?.cursor && history) {
+            const drawn = await history.revisit(place.cursor, current);
+            if (!current() || drawn === null) return;
+            if (drawn === false) return retry();
+            if (drawn === true) {
+                restored = await exact();
+                if (!current() || restored === null) return;
+                if (restored === 'retry') return retry();
+                if (restored) returned = 'exact';
             }
-            returned = restore();  // drawn again (200), or refused for good ('gone'): what stays loaded
         }
+        if (!returned && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal })) returned = 'near';
         reading.stick = false;
         reading.scroll();
-        backAnchor = null;
+        backAnchor = backPlace = null;
         if (!returned) {
             backLabel.textContent = 'Earlier place is no longer loaded';
             live.textContent = 'The earlier reading place is no longer loaded.';
@@ -1292,12 +1322,11 @@ export function createRoomWork({
     }
 
     // ---- wiring
-    listen(globalThis.window, 'ouro:language-changed', schedule);
-    // Whether a cut Project name takes the chip's word depends on the layout and the input (fitWord), so a switch fits
-    // again; Telegram's shared row comes and goes with the layout and with Telegram's fullscreen (host_telegram.js), and
-    // the consciousness chip's place and Main's title follow it.
-    listen(globalThis.window, 'ouro:layout-changed', () => { fitNeeded = true; schedule(); });
-    listen(globalThis.window, 'ouro:host-chrome', () => { fitNeeded = true; schedule(); });
+    const scheduleFit = () => { fitNeeded = true; schedule(); };
+    // Dictionaries can change a hidden variant; shell changes can also move the chip and Main's title.
+    for (const event of ['ouro:language-changed', 'ouro:layout-changed', 'ouro:host-chrome']) {
+        listen(globalThis.window, event, scheduleFit);
+    }
     // A click with detail 0 is Enter or Space on the focused control: a keyboard open lands in the list.
     listen(trigger, 'click', (event) => { if (open) close(); else openSurface(event?.detail === 0); });
     listen(trigger, 'keydown', (event) => {
@@ -1401,7 +1430,7 @@ export function createRoomWork({
         if (away) { navigationIntent += 1; close({ restoreFocus: false }); showBack(null); }
         trigger.hidden = away;
         placeChip();
-        if (!away) fitWord();
+        if (!away) { refreshTriggerWords(); fitWord(); paintTriggerTitle(); }
     }) : null;
     watcher?.observe(page, { attributes: true, attributeFilter: ['hidden'] });
     const Resize = globalThis.ResizeObserver;
@@ -1409,7 +1438,7 @@ export function createRoomWork({
         if (entries.some(entry => entry.target === bar) || titleRow?.clientWidth !== fittedWidth) {
             // Use the existing paint frame: resizing an observed capsule inside delivery
             // would produce an undelivered-notifications loop warning in WebKit.
-            fitNeeded = true; schedule();
+            scheduleFit();
         } else if (open) schedule();  // another capsule of the bar moved: the open list follows its edges
     }) : null;
     sizer?.observe(bar);

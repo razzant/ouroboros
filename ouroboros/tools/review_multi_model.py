@@ -259,7 +259,7 @@ async def _query_model(
 
         _out_budget = (_review_output_budget() if delegated else review_output_allowance(
             model, **reviewer_window_binding({"slot_id": slot_id, "session_profile": session_profile,
-                                              "use_local": use_local})))
+                                              "use_local": use_local, "subagent_id": subagent_id})))
         request = ReviewRequest(
             surface=surface,
             goal="Run independent multi-model review over the supplied evidence.",
@@ -296,7 +296,7 @@ async def _query_model(
             max_tokens=_out_budget,
             default_temperature=0.2,
             role_hint=TRIAD_ROLE_HINT,
-            use_local=_rev()._cfg.review_model_uses_local(model) if use_local is None else use_local,
+            use_local=not delegated and (_rev()._cfg.review_model_uses_local(model) if use_local is None else use_local),
             route=slot_route,
             session_target=session_target if delegated else "",
             session_profile=session_profile,

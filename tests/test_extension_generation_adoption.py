@@ -458,7 +458,7 @@ def test_a_bound_message_handler_still_meets_its_conversations_author(tmp_path, 
     finally:
         for lease in leases:
             lease.release()
-    assert result["is_error"] is True and "tell_task(task_id='other-author'" in result["result"], result
+    assert result["is_error"] is True and "Task other-author is authoring this conversation" in result["result"], result
     assert prompts == [], "Safety assessed a call the place guard refuses"
 
 

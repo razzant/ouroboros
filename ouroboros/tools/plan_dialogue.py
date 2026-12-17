@@ -443,7 +443,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             # Only the inline projection yields: its complete source stays in task custody.
             bound = (session_limits or {}).get(sid)
             capacity = bound["prompt_budget"] if bound else None
-            resolved = resolve_reviewer_window(slot.model, session=True, **reviewer_window_binding(slot))
+            resolved = resolve_reviewer_window(slot.model, **reviewer_window_binding(slot))
             known = resolved.window_record is not None and resolved.window_record.boundary is not None
             if known:
                 limit = per_slot_input_token_limits([slot.model], context_window=resolved.sizing_window(), slots=[slot],

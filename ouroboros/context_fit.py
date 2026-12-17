@@ -39,7 +39,7 @@ from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _govern
     capture_system_projection, kept_view, predicted_section, projection_fields, redrawn, render_governance, rendered_texts,
     lowered_maps, replay_book_maps, section_views, with_program_history, yield_for_book)
 from ouroboros.reference_books import ReferenceBook
-from ouroboros import context_budget
+from ouroboros import context_budget, density_identity
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_window import WindowRecord, resolve_window, route_observation_scope
 from ouroboros.tool_result_delivery import project_tool_result_batch  # noqa: F401
@@ -134,6 +134,7 @@ class ContextFitPlan:
     window_record: Optional[WindowRecord] = None
     window_witness_bound: bool = True
     route_base_url: str = ""
+    density_scope: str = ""
     account_pin: str = ""  # the profile the role pins ("": Auto, where an answer naming no route names no account)
     window_evidence: Tuple[str, str] = ("", "")  # the start's ``capability_evidence.window_evidence``, for its receipt
     start_tool_schemas_json: Optional[str] = None  # the captured catalog before selecting a mode; None: not captured
@@ -594,7 +595,7 @@ def _route_key(task: Dict[str, Any]) -> Optional[str]:
         if route.get("provider") == "claudexor":
             from ouroboros.response_limits import role_window_declaration
 
-            route.pop("_resolved_target", None)  # the private dispatch snapshot does not identify size
+            route["density_scope"] = density_identity.target_scope(route.pop("_resolved_target", None) or {})
             route["role_window"] = role_window_declaration(route["model"], route["model_role"],
                                                           use_local=route["use_local"], settings=settings)
             return json.dumps(route, sort_keys=True, default=str)
@@ -1363,6 +1364,9 @@ def build_context_fit_plan(
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
+        if (tokenizer := density_identity.route_scope(route, evidence)) != getattr(forms, "density_scope", tokenizer):
+            forms.cold_sample = forms.cold_parts = None
+        forms.density_scope = tokenizer
         forms.model_role = served_work_role(task.get("task_metadata", task.get("metadata")), route.get("model_role") or "main")
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
@@ -1377,13 +1381,15 @@ def build_context_fit_plan(
                                          reasoning_effort=reasoning_effort, chars=True, base_url=base_url, api_surface=api, **observe)
         sendable = min(max(1, (sized[key] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(None, str(evidence.route_fp or ""),
-            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable), effort=reasoning_effort)
+            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable),
+            effort=reasoning_effort, tokenizer=tokenizer)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
-                               window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
-                               known_window=window_record.usable is not None,
+                               window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio, density_scope=tokenizer,
+                               known_window=window_record.usable is not None, cold_sample=getattr(forms, "cold_sample", None),
+                               cold_parts=getattr(forms, "cold_parts", None),
                                sized=(composed, offered, sized[key]), tool_frames=frames, api_surface=api, priced=priced,
-                               walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio,
+                               walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio, tokenizer,
                                        _custom_ladder(provider, reasoning_effort, api), key[3:],
                                        sends_local_copy(provider, base_url), provider == "local"))
 
@@ -1397,8 +1403,7 @@ def build_context_fit_plan(
                 sized=state.sized, tool_frames=state.tool_frames, base_url=base_url, api_surface=state.api_surface, nano_base=nano_base, current_messages=current_messages,
                 ratio=state.ratio, work_room_levels=levels, priced_index_forms=priced,
                 ordinary_start=ordinary_start,
-                cold_parts=getattr(forms, "cold_parts", None) if own_count(
-                    getattr(forms, "cold_sample", None), str(state.evidence.route_fp or ""), reasoning_effort) else None,
+                cold_parts=state.cold_parts if own_count(state.cold_sample, str(state.evidence.route_fp or ""), reasoning_effort) else None,
                 **(observe | options))
         except MinimumViewUnfit as unfit:  # the refusal names its serving program and window in effect
             from ouroboros.context_view_facts import refusal_route
@@ -1561,13 +1566,14 @@ def build_context_fit_plan(
                               for book in core.reference_books for source in (book.entrypoint, *book.chapters)],
     }
     return ContextFitPlan(
-        view_kind=view_kind, cold_sample=getattr(forms, "cold_sample", None),  # carried to this start's first send
+        view_kind=view_kind, cold_sample=state.cold_sample,  # carried to this start's first send
         core_sha256=core_fingerprint(core_payload, core.memory_view),
         preferred_mode=preferred,
         initial_mode=initial_mode,
         model=str(route["model"] or ""),
         provider=str(route["provider"] or ""),
         route_fp=str(evidence.route_fp or ""),
+        density_scope=state.density_scope,
         status="confirmed" if known_window else str(evidence.status or ""),
         stale=False if known_window else bool(evidence.stale),
         window_tokens=window_record.total_equivalent,

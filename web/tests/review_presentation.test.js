@@ -67,6 +67,22 @@ test('task-bound Skill projection uses only the explicit presentation owner', ()
     }), null);
 });
 
+test('Back reopens a saved Skill review and its Record facts without hydrating or toggling it closed', () => {
+    const id = 'task:root:alpha', facts = { dataset: { reviewFacts: id }, open: false };
+    const door = doorStub(), host = { innerHTML: '', addEventListener() {}, querySelectorAll: () => [facts] };
+    const disclosure = {};
+    const controller = createReviewPresentationController({ host, summary: door, disclosure,
+        onHydrate: () => assert.fail('Back uses the review history sources already returned') });
+    const row = groupedSkillRow();
+    const attempts = row.review_group.attempts.map((attempt, i) => ({ ...attempt, history_id: `chat:${i + 100}` }));
+    for (const attempt of attempts) controller.update(reviewGroupFromHistoryRow(groupedSkillRow({ attempts: [attempt] })));
+    assert.deepEqual(controller.groups.get(id).attempts.map(attempt => attempt.historyId), ['chat:100', 'chat:101']);
+    for (let n = 0; n < 2; n++) controller.restoreReading({ group: id, expanded: true, facts: true });
+    assert.equal(disclosure.sectionExpanded, true);
+    assert.deepEqual([...disclosure.expandedGroups], [id]);
+    assert.equal(facts.open, true);
+});
+
 test('Skill subject stays absent unless the canonical source provides it', () => {
     assert.equal(reviewGroupFromHistoryRow(groupedSkillRow()).subjectTaskId, '');
     assert.equal(reviewGroupFromHistoryRow(groupedSkillRow({ subject_task_id: 'child' })).subjectTaskId, 'child');

@@ -85,7 +85,7 @@ def review_native_transcript_bound(
     model_id: str, *, output_reserve: int, use_local: Optional[bool] = None,
     mandatory_read_chars: int = 0,
     model_role: str = "", credential_profile_id: Optional[str] = None,
-    model_route: Optional[dict] = None,
+    model_route: Optional[dict] = None, sized: Optional[int] = None, session: bool = False,
 ) -> int:
     """Character sizing hint for inline versus sourced initial delivery.
 
@@ -97,19 +97,20 @@ def review_native_transcript_bound(
     from ouroboros.reviewer_window import reviewer_context_window, window_scaled_reserves
     from ouroboros.tools.review_helpers import calibrated_input_token_limit, REVIEW_PROMPT_TOKEN_BUDGET
 
-    sized = reviewer_context_window(str(model_id or ""), use_local=use_local,
-                                    model_role=model_role, credential_profile_id=credential_profile_id,
-                                    model_route=model_route)
+    binding = dict(use_local=use_local, model_role=model_role,
+                   credential_profile_id=credential_profile_id, model_route=model_route,
+                   **({"session": True} if session else {}))
+    if sized is None:
+        sized = reviewer_context_window(str(model_id or ""), **binding)
     window = int(sized)  # ``sized`` also carries the account the window was observed on
     if window <= 0:
         return _CHARS_PER_ESTIMATED_TOKEN * REVIEW_PROMPT_TOKEN_BUDGET
     reserve, margin = window_scaled_reserves(
         sized, output_reserve=int(output_reserve or 0), tokenizer_margin=window // 8,
-        model_id=model_id, binding=dict(use_local=use_local, model_role=model_role,
-                                       credential_profile_id=credential_profile_id, model_route=model_route))
+        model_id=model_id, binding=binding)
     capacity = _CHARS_PER_ESTIMATED_TOKEN * max(0, int(calibrated_input_token_limit(
         str(model_id or ""), context_window=sized, output_reserve=reserve,
-        tokenizer_margin=margin, budget_cap=window)))
+        tokenizer_margin=margin, budget_cap=window, binding=binding)))
     return max(0, capacity)
 
 
@@ -142,11 +143,12 @@ def native_mandatory_read_chars(request: Any) -> int:
 
 def native_episode_transcript_bound(request: Any, slot: Any, *, model_route: Optional[dict] = None) -> int:
     """The initial delivery hint of this assignment, never a runtime ceiling."""
+    from ouroboros.reviewer_window import reviewer_window_binding
+
     return review_native_transcript_bound(
         slot.model, output_reserve=int(request.max_tokens or slot.max_tokens),
-        use_local=bool(slot.use_local), mandatory_read_chars=native_mandatory_read_chars(request),
-        model_role=f"reviewer:{slot.slot_id}", credential_profile_id=slot.session_profile,
-        **({"model_route": model_route} if model_route else {}))
+        mandatory_read_chars=native_mandatory_read_chars(request),
+        **{**reviewer_window_binding(slot), "model_route": model_route})
 
 
 def native_mandatory_read_facts(request: Any, bound: int) -> Dict[str, Any]:
@@ -472,14 +474,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
     def _refresh_window(self, model_route: Optional[dict] = None) -> None:
         """Window evidence for the current route, never an assumed send limit."""
-        from ouroboros.reviewer_window import resolve_reviewer_window
+        from ouroboros.reviewer_window import resolve_reviewer_window, reviewer_window_binding
 
         slot = self.assignment.slot
-        self._window = asdict(resolve_reviewer_window(
-            slot.model, use_local=slot.use_local, model_role=f"reviewer:{slot.slot_id}",
-            credential_profile_id=slot.session_profile, model_route=model_route, allow_fetch=False))
-        for key in ("capability_route", "use_local"):  # its route's facts, held by the slot
-            self._window.pop(key, None)
+        facts = asdict(resolve_reviewer_window(
+            slot.model, allow_fetch=False, **{**reviewer_window_binding(slot), "model_route": model_route}))
+        public = ("window_tokens", "status", "stale", "observed_at", "model", "asserted_window_tokens",
+                  "model_route", "window_record")  # never publish private sizing inputs
+        self._window = {key: facts[key] for key in public}
         for key in ("window_tokens", "asserted_window_tokens"):
             self._window[key] = self._window[key] or None
         self._window["status"] = self._window["status"] or "unknown"

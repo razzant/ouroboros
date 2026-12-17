@@ -313,10 +313,9 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     for row in panic_recovery:
         row.update(recovery_rooms[row["task_id"]])
     from ouroboros.gateway.work_projection import works_snapshot
-    publication_roots = set()
-    publication_runs = {}
+    publication = {}
     works = works_snapshot(drive_root, decision_owners, work_facts, complete=census_complete,
-                           bindings=task_bindings, publication_roots=publication_roots, publication_runs=publication_runs,
+                           bindings=task_bindings, publication=publication,
                            questions=decisions["current_questions"], verdicts=verdicts)
     # Registered-project facts (never raise): the compact sidebar list, and the
     # COMPLETE (uncapped, all-status) project chat_ids for the live WS fan-out
@@ -361,10 +360,10 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "runtime_identity": _runtime_repo_identity(st, core),
         "builtin_revision": builtin[1][:8] if builtin else None,
         "jobs": jobs,
-        # Other data roots the census read (a task's ledger root): the next revision probe stamps them too.
-        "roots": sorted({str(facts["budget_drive_root"]) for facts in work_facts.values()
-                         if isinstance(facts, dict) and facts.get("budget_drive_root")} | publication_roots),
-        "member_run_activity": publication_runs,
+        # Prefer the spelling the paused-send read actually used over alternate control-path spellings.
+        "roots": [*publication.get("roots", ()), *(str(facts["budget_drive_root"]) for facts in work_facts.values()
+                                                   if isinstance(facts, dict) and facts.get("budget_drive_root"))],
+        "member_run_activity": publication.get("runs", {}),
         "pending_count": len(PENDING),
         "running_count": len(RUNNING),
         "limit": configured_limit or 0.0,
@@ -399,8 +398,9 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "active_direct_turns": [row for row in direct_turns if row.get("kind") != "presence"],
         "active_chat_activities": activities,
         "active_chat_activities_complete": census_complete,
-        # Off the wire: nothing failed or unexplained (``_gap``) and no expired park's Close is read again.
-        "census_reusable": activity_availability["complete"] and not close_unconfirmed,
+        # Post-probe reads can fail independently of their revision; their reuse witness stays off the wire.
+        "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
+                            and not close_unconfirmed and accounting_available),
         "park_clock_range": (max((limit for limit in park_limits if limit <= observed_at), default=None),
                              min((limit for limit in park_limits if limit > observed_at), default=None)),
         "panic_recovery": panic_recovery,
@@ -690,11 +690,15 @@ def _finishing_reviews(drive_root: Any, row: Dict[str, Any], task_id: str) -> bo
 
 def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = None) -> dict:
     """Census omissions, including a pending row's own Panic hold, not a composed stop overlay."""
+    from ouroboros.usage_origin import payer_root
+
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     continuation = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
     facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "_working_recovery", "title", "suggested_name", "focus",
                                         "root_task_id", "parent_task_id", "original_task_id", "budget_drive_root", "owner_wait",
                                         "_presence_turn", "silence_attention", "lane_wait") if row.get(key)}
+    if not facts.get("budget_drive_root") and (payer := payer_root(row)):
+        facts["model_payer_root"] = payer  # model display only; controls keep their original source
     if (view or {}).get("archive_root_actor"):
         facts["archive_root_actor"] = True  # the first classifier already checked the retry chain
     if pending:
@@ -1044,6 +1048,8 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
 
 def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_facts: Any, task_id: str) -> None:
     """Fold RUNNING route/tier facts, executor and queue custody onto an already-listed direct activity row."""
+    from ouroboros.usage_origin import payer_root
+
     if act is not None:
         from ouroboros.lead_fact import lead_processing_fields
         from ouroboros.task_carrier import carrier_executor, is_live_call
@@ -1059,6 +1065,8 @@ def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_fact
     if work_facts is not None:
         entry = work_facts.setdefault(task_id, {})
         entry["queue_custodied"] = True
+        if act and act.get("phase") in {"budget_paused", "budget_pausing"} and (payer := payer_root(row)):
+            entry["model_payer_root"] = payer
         if type(attempt := row.get("_queue_attempt")) is int and attempt >= 0:
             entry["queue_attempt"] = attempt  # observed RUNNING ordinal, not the physical attempt or a display default
         if row.get("_presence_turn"):

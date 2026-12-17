@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import sys
 import threading
 from concurrent.futures import Future
 from pathlib import Path
@@ -253,6 +255,229 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
             history_reader.READ_PATH.reset(token)
 
     asyncio.run(exercise())
+
+
+@pytest.fixture
+def reader_checkout(tmp_path, isolated_runtime, reader, monkeypatch):  # noqa: F811
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    import server
+    from ouroboros import config, server_restart, startup_historical_audit
+    from ouroboros.gateway import update_progress
+    from ouroboros.gateway.history_attribution import drain
+    from ouroboros.gateway.router import _room_reading_routes
+    from supervisor import git_ops
+    from tests._workspace_git import git, seeded_repository
+    from tests.test_update_dirty_stash import _point_at
+
+    root = isolated_runtime.resolve()
+    # Even callers running just this file must not inherit a real Git index, hooks, or a remote.
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    for key, value in {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_ALLOW_PROTOCOL": "", "HOME": str(root), "USERPROFILE": str(root)}.items():
+        monkeypatch.setenv(key, value)
+    repo = seeded_repository(tmp_path.resolve() / "reader-checkout", {
+        "BIBLE.md": b"Fixture constitution\n", "fixture_runtime.py": b"VALUE = 'original'\n",
+    })
+    branch = git(repo, "symbolic-ref", "--short", "HEAD").decode().strip()
+    _point_at(monkeypatch, root.parent, repo, branch)
+    for module, name, value in (
+        (config, "REPO_DIR", repo), (server, "REPO_DIR", repo), (server, "DATA_DIR", root),
+        (server_restart, "DATA_DIR", root), (git_ops, "BRANCH_STABLE", "fixture-stable"),
+        (git_ops, "REMOTE_URL", ""), (server, "_LAUNCHER_MANAGED", True),
+        (server, "_LAUNCHER_MANAGED_REPO_DIR", str(repo)),
+    ):
+        monkeypatch.setattr(module, name, value)
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
+    monkeypatch.setenv("OUROBOROS_MANAGED_BY_LAUNCHER", "1")
+    monkeypatch.setenv("OUROBOROS_MANAGED_REPO_DIR", str(repo))
+    for key in ("OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_DEPLOYMENT_POLICY", "OUROBOROS_DISABLE_MANAGED_UPDATES"):
+        monkeypatch.delenv(key, raising=False)
+    # Exercise both production boot doors, not a service lifespan, installed smoke, or update feed.
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *_: None)
+    monkeypatch.setattr(server, "_boot_stopping", lambda: False)
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
+    monkeypatch.setattr(server, "_request_restart_exit", lambda: pytest.fail("fixture must not request restart"))
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    outcomes = []
+    monkeypatch.setattr(server.server_boot, "publish_boot_stash_notice", lambda result, **_kw: outcomes.append(result))
+    monkeypatch.setattr(server.server_boot, "run_boot_update_check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_progress, "finalizer_finished", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda **_kw: (True, "fixture"))
+    monkeypatch.setattr(git_ops, "import_test", lambda: {"ok": True})
+    monkeypatch.setattr(server_restart, "restart_preflight", lambda *_: "")  # no legacy store switch in this fixture
+
+    confirm_first_use(root)
+    import_all(root)
+    text = "Synthetic room history: строка"
+    dialogue_store.append(root, "chat", {"direction": "in", "chat_id": 1, "text": text,
+                                        "ts": "2026-11-25T19:00:00Z"})
+    reader.bind(root)  # the lifespan binds the generation before either door or start()
+    spawn, launched = startup_historical_audit.spawn_maintenance_job, []
+    sources = Path(__file__).resolve().parents[1]
+
+    def spawn_in_fixture(data_root, repo_dir, purpose, *, extra_env, **kwargs):
+        assert (data_root, repo_dir, purpose) == (root, repo, history_reader.PURPOSE)
+        # Only import sources come from the code under test. Git, cwd and runtime roots stay disposable.
+        process = spawn(root, repo, purpose, extra_env={**extra_env, "PYTHONPATH": str(sources)}, **kwargs)
+        launched.append(process)
+        return process
+
+    monkeypatch.setattr(startup_historical_audit, "spawn_maintenance_job", spawn_in_fixture)
+
+    def start():
+        reader.start(root, repo, check_checkout=True)
+        # A retired generation refuses a late start synchronously. Observe its real fallback,
+        # rather than waiting for a readiness event it can never publish.
+        if reader._thread is not None:
+            assert reader.ready.wait(8), reader._failure
+        return reader._process
+
+    route, = (route for route in _room_reading_routes(root) if route.path == "/api/chat/history")
+    with TestClient(Starlette(routes=[route])) as client:
+        def get():
+            used = []
+            token = history_reader.READ_PATH.set(used.append)
+            try:
+                result = client.get("/api/chat/history?chat_id=1&reason=navigate")
+            finally:
+                history_reader.READ_PATH.reset(token)
+            assert result.status_code == 200 and any(row.get("text") == text for row in result.json()["messages"])
+            return result.content, used
+
+        try:
+            yield SimpleNamespace(root=root, repo=repo, branch=branch, server=server, reader=reader,
+                                  launched=launched, outcomes=outcomes, get=get, start=start)
+        finally:
+            drain()
+
+
+def _reader_before_checkout(world, start_first):
+    inline, used = world.get()
+    assert used == ["server"] and not world.launched
+    process = world.start() if start_first else None
+    if start_first:
+        assert process is not None and world.get() == (inline, ["child"])
+    return inline, process
+
+
+def _assert_reader_survived(world, inline, previous):
+    process = previous if previous is not None else world.start()
+    body, used = world.get()
+    assert body == inline
+    reader = world.reader
+    if used != ["child"]:
+        assert used == ["server"] and reader._stopped and reader._reported_fallback == "checkout_changing"
+        if previous is None:
+            assert process is None and not world.launched
+        else:
+            assert previous.poll() is not None and world.launched == [previous]
+        raise AssertionError("INERT_READER_RETIRED")
+    assert process is not None and world.launched == [process]
+    assert process.poll() is None and reader.pid == process.pid
+
+
+def _assert_boot_rescue(world, path, data):
+    [rescue] = (world.root / "archive" / "rescue").glob("*/rescue_meta.json")
+    assert (rescue.parent / "untracked" / path.name).read_bytes() == data
+    meta = json.loads(rescue.read_bytes())
+    assert meta["reason"] == "bootstrap" and meta["untracked"]["copied_files"] == 1
+    return rescue.parent
+
+
+@pytest.mark.parametrize("start_first", [True, False], ids=["already-live", "late-start"])
+def test_inert_reader_survives_same_head_bootstrap_rescue(reader_checkout, start_first):
+    from supervisor import update_merge
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    head = git(world.repo, "rev-parse", "HEAD")
+    path, data = world.repo / "owner-note.txt", b"untracked fixture\x00\n"
+    path.write_bytes(data)
+    marker = update_merge._update_tx_marker_path()
+    assert not marker.exists()
+    inline, process = _reader_before_checkout(world, start_first)
+
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert git(world.repo, "rev-parse", "HEAD") == head and not git(world.repo, "status", "--porcelain")
+    assert not path.exists() and not marker.exists()
+    _assert_boot_rescue(world, path, data)
+    _assert_reader_survived(world, inline, process)
+
+
+@pytest.mark.parametrize("start_first", [True, False], ids=["already-live", "late-start"])
+def test_inert_reader_survives_clean_boot_and_managed_stash_restore(reader_checkout, monkeypatch, start_first):
+    from supervisor import update_merge
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    pre = git(world.repo, "rev-parse", "HEAD").decode().strip()
+    name = "owner-note.txt" if sys.platform == "win32" else "owner\nnote.txt"
+    path, data = world.repo / name, b"saved fixture\x00\n"
+    path.write_bytes(data)
+    status, stash, error = update_merge.stash_local_changes_for_update("reader-boot")
+    assert status == "ok" and stash, error
+    assert update_merge.create_rescue_local_ref(stash)
+    git(world.repo, "commit", "-qm", "landed update", "--allow-empty")
+    landed = git(world.repo, "rev-parse", "HEAD").decode().strip()
+    update_merge.write_update_tx({"attempt_id": "reader-boot", "phase": "pending_boot_smoke",
+                                  "pre_update_branch": world.branch, "pre_update_sha": pre,
+                                  "target_sha": landed, "merge_commit": landed,
+                                  "pre_restart_smoke": "passed", "stash_sha": stash})
+    marker = update_merge._update_tx_marker_path()
+    marker_before = marker.read_bytes()
+    inline, process = _reader_before_checkout(world, start_first)
+
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert not path.exists() and marker.read_bytes() == marker_before
+    if start_first:
+        assert world.get() == (inline, ["child"])  # clean bootstrap itself is not the destructive step
+    monkeypatch.setattr(world.server, "_bootstrap_ok", ok)
+    assert world.server._boot_managed_update_tasks()
+    [outcome] = world.outcomes
+    assert outcome.get("finalized") and outcome.get("stash_restore_status") == "restored", outcome
+    assert not marker.exists() and not update_merge.active_update_tx()
+    assert path.read_bytes() == data
+    assert git(world.repo, "rev-parse", "HEAD").decode().strip() == landed
+    assert git(world.repo, "status", "--porcelain", "-z") == b"?? " + os.fsencode(name) + b"\0"
+    assert git(world.repo, "rev-parse", "rescue-local-" + stash[:12]).decode().strip() == stash
+    assert stash.encode() in git(world.repo, "stash", "list", "--format=%H").splitlines()
+    _assert_reader_survived(world, inline, process)
+
+
+def test_mixed_bootstrap_reaps_live_reader_before_reset_and_serves_inline(reader_checkout, monkeypatch):
+    from supervisor import git_ops
+    from tests._workspace_git import git
+
+    world = reader_checkout
+    code, extra = world.repo / "fixture_runtime.py", world.repo / "owner-note.txt"
+    original, changed, data = code.read_bytes(), b"VALUE = 'edited'\n", b"untracked fixture\n"
+    inline, process = _reader_before_checkout(world, True)
+    code.write_bytes(changed)
+    extra.write_bytes(data)
+    run, mutations = git_ops._run_git_resilient, []
+
+    def observe_before_write(cmd, *, cwd, **kwargs):
+        assert Path(cwd).resolve() == world.repo
+        assert process.poll() is not None and not world.reader.live_children()
+        if not mutations:
+            assert code.read_bytes() == changed and extra.read_bytes() == data
+        mutations.append(cmd)
+        return run(cmd, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_git_resilient", observe_before_write)
+    ok, message = world.server._bootstrap_supervisor_repo({})
+    assert ok, message
+    assert mutations and code.read_bytes() == original and not extra.exists()
+    rescue = _assert_boot_rescue(world, extra, data)
+    assert b"+VALUE = 'edited'" in (rescue / "changes.diff").read_bytes()
+    assert not git(world.repo, "status", "--porcelain")
+    assert world.get() == (inline, ["server"]) and world.launched == [process]
 
 
 @pytest.mark.parametrize("review_state", ["open", "closed_local", "previous_session"])

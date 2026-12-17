@@ -124,10 +124,16 @@ def quote_line(quote: Mapping[str, Any]) -> str:
     return f"- quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
 
 
+def page_quotes(entry, gone=(), *, short=False):
+    """Selected (ordinal, quote) pairs. Short forms keep human quotes; None draws the fixed run without quotes."""
+    if gone is not None:
+        for n, quote in enumerate(entry.get("quotes") or ()):
+            if (not short or quote.get("speaker") == "human") and (not gone or f"quote:{entry['id']}:{n}" not in gone):
+                yield n, quote
+
+
 def page_quote_lines(entry, gone=(), *, short=False):
-    """Short story forms retain human quotes until owner; the quote model has no owner flag."""
-    return [quote_line(q) for n, q in enumerate(entry.get("quotes") or ())
-            if (not short or q.get("speaker") == "human") and f"quote:{entry['id']}:{n}" not in gone]
+    return [quote_line(quote) for _, quote in page_quotes(entry, gone, short=short)]
 
 
 def story_quote_rows(snapshot):

@@ -12,8 +12,8 @@ function page(index, { last = 4, messages, chain = 'A' } = {}) {
     };
 }
 
-function harness({ fetch, maxPages = 3, rebaseOlderEdge } = {}) {
-    const calls = [], applied = [], released = [], states = [], protectedIds = new Set();
+function harness({ fetch, maxPages = 3, rebaseOlderEdge, yieldBetweenPages } = {}) {
+    const calls = [], applied = [], released = [], retirements = [], states = [], protectedIds = new Set();
     let live = true;
     const pager = createChatHistoryPager({
         fetchPage: (cursor, options) => {
@@ -21,15 +21,19 @@ function harness({ fetch, maxPages = 3, rebaseOlderEdge } = {}) {
             return fetch ? fetch(cursor, options)
                 : page(Number(cursor.split(':').at(-1)), { chain: cursor.split(':')[1] });
         },
-        applyPage: (messages, descriptor) => applied.push({ messages, ...descriptor }),
-        releasePage: descriptor => released.push(descriptor),
+        applyPage: (messages, descriptor) => {
+            applied.push({ messages, ...descriptor });
+            return { conversation: messages.some(row => !row.is_progress), work: messages.some(row => row.is_progress) };
+        },
+        releasePages: descriptors => { retirements.push(descriptors); released.push(...descriptors); },
         isPageProtected: descriptor => protectedIds.has(descriptor.id),
         isAlive: () => live,
         onState: state => states.push(state),
         maxPages,
         rebaseOlderEdge,
+        yieldBetweenPages,
     });
-    return { pager, calls, applied, released, states, protectedIds, setAlive: value => { live = value; } };
+    return { pager, calls, applied, released, retirements, states, protectedIds, setAlive: value => { live = value; } };
 }
 
 for (const jump of ['around', 'revisit']) test(`partial latest rechains a ${jump} to present-based older paging`, async () => {
@@ -233,7 +237,8 @@ function changedViewPager(fetchAround) {
             if (!options.around) throw refused;
             return fetchAround();
         },
-        applyPage() {}, releasePage() {}, edgeRows: () => [ROW],
+        applyPage(_rows, descriptor) { return { above: descriptor.anchor?.state === 'found' }; },
+        releasePage() {}, edgeRows: () => [ROW],
     });
     pager.acceptRecent(page(0));
     const anchored = { ...page(2, { chain: 'B', messages: [{ history_id: 'chat:1' }, { history_id: 'chat:2' }] }),
@@ -555,4 +560,108 @@ for (const direction of ['recent', 'older', 'newer', 'around', 'revisit']) test(
     assert.equal(h.pager.getState().error, null);
     assert.ok(h.applied.at(-1).window.truncated_by.includes('chat_projection_failed'));
     assert.ok(h.pager.getState().cachedPages.length <= 3);
+});
+
+const note = (index) => ({ history_id: `progress:${index}`, is_progress: true, narration: true });
+const text = (index) => ({ history_id: `chat:${index}`, role: 'user' });
+const chunk = (index, messages, { last = 40, moreInPage = false, chat = { from: 10 } } = {}) => ({
+    ...page(index, { last, messages }), coverage: { spans: { chat } }, ...(moreInPage && { continues_page: true }),
+});
+const at = cursor => Number(cursor.split(':').at(-1));
+
+test('an older gesture crosses a pending 32-chunk narration tail; eviction and cold newer use the whole group', async () => {
+    const releasedWork = [], yielded = [];
+    const h = harness({
+        fetch: cursor => {
+            const i = at(cursor);
+            if (i > 33 || i === 0) return chunk(i, [text(i)]);
+            const notes = Array.from({ length: 200 }, (_, offset) => note(i * 200 + offset));
+            return chunk(i, i === 1 ? [text(1), ...notes] : notes, { moreInPage: i < 33 });
+        },
+        yieldBetweenPages: async () => { yielded.push(h.applied.at(-1).index); },
+    });
+    h.pager.acceptRecent(chunk(0, [text(0)]));
+    await h.pager.edge('older');
+    assert.deepEqual(h.calls.map(call => call.cursor), ['before:A:1'], 'a visible conversation row ends the first gesture');
+    await h.pager.edge('older');
+    assert.deepEqual(h.calls.map(call => at(call.cursor)), Array.from({ length: 34 }, (_, i) => i + 1));
+    assert.equal(yielded.length, 32, 'each intermediate part yields after its atomic application');
+    assert.equal(h.applied.at(-1).messages[0].history_id, 'chat:34');
+    assert.equal(h.pager.getState().cachedPages.length, 35, '35 physical parts, but only three logical groups');
+    await h.pager.edge('older');  // G2 stays. The first page of this view leaves.
+    assert.equal(h.released[0].index, 0);
+    await h.pager.edge('older');  // Every physical part in G1 leaves in the same mutation.
+    releasedWork.push(...h.retirements.at(-1).map(item => item.index));
+    assert.deepEqual(releasedWork, Array.from({ length: 33 }, (_, i) => i + 1));
+    assert.equal(h.pager.pageOf('progress:953'), null, 'a saved cursor is not a held row');
+    const reads = h.calls.length;
+    await h.pager.edge('newer');
+    assert.deepEqual(h.calls.slice(reads).map(call => call.cursor), Array.from({ length: 33 }, (_, i) => `replay:A:${33 - i}`));
+    assert.equal(h.pager.pageOf('progress:953'), 'replay:A:4');
+    assert.equal(h.pager.getState().firstPage.index, 1, 'the returned group is continuous, not an island');
+    const [edge, contiguous] = h.pager.newerEdgeIds();
+    assert.equal(edge.size, 6601);
+    assert.equal(contiguous.has('chat:35'), true);
+    assert.equal(contiguous.has('chat:0'), false, 'a different island is not part of the reading edge');
+});
+
+test('one older gesture finishes what the room owes at its beginning; a narration-only view lands on narration', async () => {
+    for (const narrationOnly of [false, true]) {
+        const chat = narrationOnly ? null : { from: 0 };
+        const h = harness({ fetch: cursor => {
+            const i = at(cursor);
+            return chunk(i, i === 1 && !narrationOnly ? [text(i)] : [note(i)], { last: 3, moreInPage: i < 3, chat });
+        } });
+        h.pager.acceptRecent(chunk(0, [text(0)]));
+        await h.pager.edge('older');
+        assert.deepEqual(h.calls.map(call => at(call.cursor)), narrationOnly ? [1] : [1, 2, 3]);
+        assert.equal(h.pager.getState().canOlder, narrationOnly);
+    }
+});
+
+test('a newly opened progress-only group with work is a bounded landing, while empty groups are walked', async () => {
+    const h = harness({ fetch: cursor => {
+        const i = at(cursor);
+        return chunk(i, i < 3 ? [] : i < 5 ? [note(i)] : [text(i)], { moreInPage: i === 1 || i === 3 });
+    } });
+    h.pager.acceptRecent(chunk(0, [text(0)]));
+    await h.pager.edge('older');
+    assert.deepEqual(h.calls.map(call => at(call.cursor)), [1, 2, 3, 4]);
+    await h.pager.edge('older');
+    assert.equal(h.applied.at(-1).messages[0].history_id, 'chat:5');
+});
+
+test('Retry continues a failed history gesture from that part, and a new navigation drops the old walk', async () => {
+    let fail = true, hold = false, unpause, yielded;
+    const gate = new Promise(resolve => { yielded = resolve; });
+    const h = harness({
+        fetch: (cursor, { around }) => {
+            if (around) return page(0, { chain: 'jump' });
+            const i = at(cursor);
+            if (i === 2 && fail) throw new Error('offline');
+            return chunk(i, i === 3 ? [text(i)] : [note(i)], { moreInPage: i === 1 });
+        },
+        yieldBetweenPages: () => hold ? new Promise(resolve => { unpause = resolve; yielded(); }) : Promise.resolve(),
+    });
+    h.pager.acceptRecent(chunk(0, [text(0)]));
+    assert.equal((await h.pager.edge('older')).status, 'error');
+    assert.equal(h.pager.getState().retryCursor, 'before:A:2');
+    fail = false; hold = true;
+    const retry = h.pager.retry();
+    await gate;  // chunk 2 landed; the rest belongs to this gesture, not the next navigation.
+    assert.equal(h.pager.getState().loading, 'older');
+    await h.pager.around('task:other', () => true);
+    unpause();
+    assert.equal((await retry).status, 'superseded');
+    assert.deepEqual(h.calls.map(call => call.cursor), ['before:A:1', 'before:A:2', 'before:A:2', null]);
+    assert.equal(h.pager.getState().firstPage.requestCursor, 'replay:jump:0');
+    assert.equal(h.pager.getState().error, null);
+});
+
+test('a repeated continuation cursor is a failed step, not an infinite or silently shortened gesture', async () => {
+    const h = harness({ fetch: cursor => ({ ...chunk(1, [note(1)], { moreInPage: true }), next_cursor: cursor }) });
+    h.pager.acceptRecent(chunk(0, [text(0)]));
+    assert.equal((await h.pager.edge('older')).status, 'error');
+    assert.equal(h.applied.length, 1);
+    assert.equal(h.pager.getState().retryCursor, 'before:A:1');
 });

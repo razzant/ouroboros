@@ -100,9 +100,9 @@ export class ElementStub {
             }
             stack.at(-1).appendChild(node);
             if (node.id) this.ownerDocument.byId.set(node.id, node);
-            // Keep figures and labels intact: actions belong to the media item,
-            // and hiding a checkbox label must not hide the whole wait row.
-            if ((stack.length > 1 || ['FIGURE', 'LABEL'].includes(node.tagName)) && !/\/\s*$/.test(attrs)
+            // Preserve the subtrees the client queries: media actions, checkbox labels and the latest button's dot.
+            if ((stack.length > 1 || ['FIGURE', 'LABEL'].includes(node.tagName) || node.classList.contains('chat-scroll-bottom-btn'))
+                && !/\/\s*$/.test(attrs)
                 && !['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META',
                     'PARAM', 'SOURCE', 'TRACK', 'WBR'].includes(node.tagName)) stack.push(node);
         }
@@ -260,7 +260,34 @@ export function layOut(feed) { feed.ownerDocument.laidOut = { feed, top: feed.sc
 let installed = null;  // the frames of the page installDom stands up
 /** The standing page's next frame: what a test reads after it is what that frame painted. */
 export function nextFrame() { installed?.flush(); }
-export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) })) {
+
+// Give the chrome under test real text nodes and a reflected title; do not model the whole browser's mutation stream.
+export function modelChromeOverlay(doc, controls, textControls = []) {
+    const select = doc.body.querySelectorAll.bind(doc.body);
+    doc.body.querySelectorAll = selector => selector === '[placeholder],[title],[aria-label]'
+        ? controls.filter(el => ['placeholder', 'title', 'aria-label'].some(attr => el.hasAttribute(attr))) : select(selector);
+    for (const el of controls) {
+        el.nodeType = 1;
+        const hadTitle = el.title;
+        el.getAttribute = key => el.attributes.get(key) ?? null;
+        Object.defineProperty(el, 'title', { configurable: true,
+            get() { return this.getAttribute('title') ?? ''; }, set(value) { this.setAttribute('title', value); } });
+        if (hadTitle !== undefined) el.title = hadTitle;
+    }
+    for (const el of textControls) {
+        const first = el.textContent;
+        Object.defineProperty(el, 'textContent', { configurable: true,
+            get() { return this.firstChild?.nodeValue || ''; },
+            set(value) {
+                const node = doc.createTextNode(value);
+                Object.defineProperty(node, 'nodeValue', { get() { return this.data; }, set(text) { this.data = text; } });
+                this.replaceChildren(node);
+            } });
+        el.textContent = first;
+    }
+}
+
+export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) }), { windowEvents = false } = {}) {
     const prior = {
         document: globalThis.document, window: globalThis.window,
         sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, fetch: globalThis.fetch,
@@ -316,11 +343,14 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     document.body.appendChild(mount);
     document.byId.set('content', mount);
     const storage = new Map();
+    const events = windowEvents ? new EventTarget() : null;
     globalThis.getComputedStyle = () => ({ lineHeight: '24px', height: '168px', getPropertyValue: () => '7' });
     globalThis.document = document;
     globalThis.window = {
         document, location: { href: 'http://local/' }, history: { replaceState() {} },
-        addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+        addEventListener: events ? events.addEventListener.bind(events) : () => {},
+        removeEventListener: events ? events.removeEventListener.bind(events) : () => {},
+        dispatchEvent: events ? events.dispatchEvent.bind(events) : () => {},
         // An engine that supports what the page asks. This stub has no layout (every box is drawn the same at any scroll):
         // the reading owner, which keeps the reader's place in every engine (chat_reading_position.js), reads a row's place
         // as where it is drawn plus the scroll, so a test whose reader scrolls a feed with a place kept lays it out first.

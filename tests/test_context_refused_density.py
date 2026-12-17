@@ -75,7 +75,7 @@ def _real_plan(*, preferred="low", window=LIMIT, book_chars=0):
     plan = _plan(preferred=preferred, window=window)
     core = context_fit.ContextCore("", "", "", "x" * book_chars, "", "", plan.user_content_json,
                                    development_required=bool(book_chars))
-    return replace(plan, core=core)
+    return replace(plan, core=core, density_scope="tokenizer-v1:endpoint:synthetic")
 
 
 def _refused_capture(estimate, *, route="route-a"):
@@ -382,6 +382,8 @@ def test_refusal_measurement_keeps_its_source_label_in_retained_capsules(tmp_pat
     assert len(cc._atomic_units(folded)) == 1  # the real reader still accepts the retained capsule
     from dataclasses import asdict
 
+    from jsonschema.exceptions import ValidationError
+
     from ouroboros.tools.vision_process import _read_receipt, _restore_capture
     from ouroboros.usage_ledger import _validate_candidate_facts
 
@@ -393,10 +395,14 @@ def test_refusal_measurement_keeps_its_source_label_in_retained_capsules(tmp_pat
     _validate_candidate_facts(raw, 1)
     receipt = _read_receipt({"receipt_id": "same", "capture": raw, "custody": None}, "same")
     assert _restore_capture(receipt["capture"]) == captured
-    for key in ("prompt_tokens_exact", "context_window_tokens_exact"):
+    for invalid in ({"density_scope": 1}, {"extra_field": None}):
+        with pytest.raises(ValidationError):
+            _read_receipt({"receipt_id": "same", "capture": {**raw, **invalid}, "custody": None}, "same")
+    for key in ("prompt_tokens_exact", "context_window_tokens_exact", "density_scope"):
         raw.pop(key)  # a receipt already retained by the old producer
     assert _restore_capture(_read_receipt({"receipt_id": "same", "capture": raw, "custody": None}, "same")["capture"]) == captured
-    exact = replace(captured, prompt_tokens_exact=0, context_window_tokens_exact=16_384)
+    exact = replace(captured, prompt_tokens_exact=0, context_window_tokens_exact=16_384,
+                    density_scope="tokenizer-v1:endpoint:synthetic")
     wire = json.loads(json.dumps({"receipt_id": "same", "capture": asdict(exact), "custody": None}))
     assert _restore_capture(_read_receipt(wire, "same")["capture"]) == exact
 
@@ -1279,7 +1285,7 @@ def test_a_renewal_publishes_the_seed_its_known_window_holds_without_the_handboo
     book = required_book_addition(plan, "low") if book else 0
     if density > 1:  # the route's witness at the seed's size: what the next round's admission reads
         ce.record_token_density(tmp_path, plan.model, prompt_chars=80_000, prompt_tokens=26_200, route_fp=plan.route_fp,
-                                basis=ce.MAIN_DENSITY_BASIS, view_kind=plan.view_kind)
+                                basis=ce.MAIN_DENSITY_BASIS, view_kind=plan.view_kind, tokenizer=plan.density_scope)
     core = 20_000 + 4 * book // 5  # ``book`` tokens of the kept text are the handbook's
     limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, [_kept(core), *_exchange(8_000)],
                                              capacity=capacity, book=book, density=density, plan=plan)
@@ -1728,7 +1734,8 @@ def _witness(limit_ctx, root, size, density=1.31):
     """A fresh main-density witness of this route: a request of ``size`` estimated tokens, ``density`` tokens each."""
     plan = limit_ctx.context_fit_plan
     ce.record_token_density(root, plan.model, prompt_chars=4 * size, route_fp=plan.route_fp,
-                            prompt_tokens=round(size * density), basis=ce.MAIN_DENSITY_BASIS, view_kind=plan.view_kind)
+                            prompt_tokens=round(size * density), basis=ce.MAIN_DENSITY_BASIS, view_kind=plan.view_kind,
+                            tokenizer=plan.density_scope)
 
 
 @pytest.mark.parametrize("witness,renews,judged", [

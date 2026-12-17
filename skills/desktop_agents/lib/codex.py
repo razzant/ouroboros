@@ -31,6 +31,7 @@ keeps its own sandbox, tool policy and approval mode (the letter grants nothing)
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -233,18 +234,33 @@ def _media(row: dict) -> bool:
 
 
 def _turns(rows: list[dict]) -> list[dict]:
-    """The chat's words: every assistant row, and every user row but Codex's own context (one the person typed as
-    such context's exact words is still theirs)."""
+    """The chat's words: every assistant row, every user row but Codex's own context (one the person typed as
+    such context's exact words is still theirs), and each ``request_user_input_async`` card with its questions and
+    options, under its call id: the person's reply comes later as their own input, naming that id and the
+    question's number."""
     turns, typed = [], {_typed(row) for row in rows}
     for row in rows:
-        payload = _payload(row)
+        payload, where = _payload(row), {"at": row.get("timestamp", ""), c.OFFSET: row.get(c.OFFSET)}
         role = payload.get("role")
         if row.get("type") == "response_item" and payload.get("type") == "message" and role in ("user", "assistant"):
             text = c.text_of(payload.get("content"))
             if text.strip() and (role == "assistant" or text in typed or not _context(payload)):
-                turns.append({"role": role, "at": row.get("timestamp", ""), "text": c.redact(text),
-                              c.OFFSET: row.get(c.OFFSET)})
+                turns.append({"role": role, "text": c.redact(text, None), **where})
+        elif row.get("type") == "response_item" and payload.get("type") == "function_call" and payload.get(
+                "name") == "request_user_input_async":
+            asked = _json_object(payload.get("arguments")).get("questions")
+            questions = ({"id": n, "question": q.get("title"), "options": q.get("options")}
+                         for n, q in enumerate(asked if isinstance(asked, list) else []) if isinstance(q, dict))
+            turns.append({**c.card(questions, title=f"request_user_input_async {payload.get('call_id')}"), **where})
     return turns
+
+
+def _json_object(text: Any) -> dict:
+    try:
+        found = json.loads(str(text or ""))
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 def state_of(rows: list[dict]) -> str:

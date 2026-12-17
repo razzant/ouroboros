@@ -23,7 +23,7 @@ from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, R
 from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
-from ouroboros.claudexor_model_recovery import capture_flags, lookup_credit_operation
+from ouroboros.claudexor_model_recovery import capture_flags, lookup_credit_operation, operation_dispatch_facts
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
@@ -1038,15 +1038,31 @@ class _ModelInvocation:
             custody["reason"] = error.code if isinstance(error, ClaudexorUnavailable) else type(error).__name__
         return custody
 
+    def _result_rejection(self, result: dict) -> str | None:
+        """Classify transport rejection once for reply delivery and density evidence."""
+        problem = result.get("problem") or {}
+        if (result.get("outcome") == "failed" or self.detail.get("state") == "cancelled"
+                or not isinstance(problem, dict) or _processing_failure(result)):
+            return "operation"
+        return None if isinstance(result.get("message"), dict) else "message"
+
     def extract_usage(self, result: dict) -> tuple[dict, float | None, bool]:
         usage, cost, final = _usage(result, effort_request_facts(self.target, self.payload))
         usage.update(self.credit_observation)
-        # Settlement reads this row before the caller decides anything, and the
-        # density witness must know whose tokenizer it measured: a generation
-        # another model produced teaches nothing about the requested one. The
-        # ENGINE decided that, here as everywhere; the host compares no models.
+        # A received refusal still carries usage and price, but cannot teach
+        # density. The engine owns substitution; matching route fields qualify
+        # density only, and only for a reply this transport can return.
         if substitution_fact(result):
             usage["claudexor"] = {"served_other_model": True}
+        elif self._result_rejection(result) is None and isinstance(route := result.get("route"), dict):
+            from ouroboros.density_identity import remote_engine_scope
+
+            engine = self.target.get("_density_engine")
+            # A route receipt from a newly pointed engine still belongs to that send, not its old fit's key.
+            same_engine = not self.target.get("connection") or (
+                bool(engine) and engine == remote_engine_scope(getattr(self.gateway, "engine_ref", None)))
+            usage["_density_route_confirmed"] = same_engine and (route.get("source"), route.get("model")) == (
+                self.target.get("source"), self.target.get("resolved_model"))
         if "processing" not in usage and self.target.get("processing_preference"):
             options = self.payload.get("options") or {}
             usage["processing"] = {
@@ -1076,7 +1092,7 @@ class _ModelInvocation:
                      claudexor={"operation_id": self.operation_id, "model_role": self.role,
                                 "requested_profile": str((self.payload.get("account") or {}).get("profileId") or ""),
                                 **({CREDIT_ADMISSIONS: copy.deepcopy(usage[CREDIT_ADMISSIONS])} if CREDIT_ADMISSIONS in usage else {}),
-                                **_dispatch_facts(self.payload, self.detail, result),
+                                **operation_dispatch_facts(self.payload, self.detail, result),
                                 "route": copy.deepcopy(route), "cost_evidence": copy.deepcopy(result.get("cost")),
                                 "outcome": result.get("outcome"), "problem": copy.deepcopy(result.get("problem")),
                                 "requested_options": copy.deepcopy(self.payload.get("options") or {}),
@@ -1097,7 +1113,8 @@ class _ModelInvocation:
             error.model_result = copy.deepcopy(result)
             error.route = copy.deepcopy(route)
             raise
-        if result.get("outcome") == "failed" or self.detail.get("state") == "cancelled" or _processing_failure(result):
+        rejection = self._result_rejection(result)
+        if rejection == "operation":
             problem = ({"code": "model_operation_cancelled", "message": "The engine cancelled this model operation."}
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
             identity = {"model_role": self.role, "operation_id": self.operation_id, "route": route}
@@ -1114,7 +1131,7 @@ class _ModelInvocation:
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
             raise self.bind_credit_error(error)
         message = result.get("message")
-        if not isinstance(message, dict):
+        if rejection == "message":
             error = ClaudexorModelError(result.get("problem") or {
                 "code": "response_rejected", "message": "The terminal provider response contained no usable model message."},
                 model_role=self.role, operation_id=self.operation_id, route=route)
@@ -1172,23 +1189,6 @@ class _ModelInvocation:
             gateway, self.gateway = self.gateway, None
         if gateway is not None:
             gateway.close()
-
-
-def _dispatch_facts(payload: dict, detail: dict, result: dict) -> dict:
-    """What the engine's own operation record says of this send's account and start, beside the round's receipt: the
-    profile the send preferred, the engine's ``routing.selectionReason``, and ``engine_until_dispatch_ms``, the time
-    until dispatch started by the engine's record (``startedAt`` to ``dispatch.startedAt``; the dispatch mark precedes
-    the vendor request's bytes, so it is no wire time). An absent field adds nothing."""
-    from ouroboros.deadline_utils import parse_deadline_ts
-
-    preferred = (payload.get("account") or {}).get("preferredProfileId")
-    reason = (result.get("routing") or detail.get("routing") or {}).get("selectionReason")
-    started, dispatched = (parse_deadline_ts(value) for value in (detail.get("startedAt"),
-                                                                    (detail.get("dispatch") or {}).get("startedAt")))
-    return {**({"preferred_profile": str(preferred)} if preferred else {}),
-            **({"selection_reason": reason} if isinstance(reason, str) and reason else {}),
-            **({"engine_until_dispatch_ms": round((dispatched - started).total_seconds() * 1000)}
-               if started and dispatched and dispatched >= started else {})}
 
 
 def _reset_native(payload: dict, error: ClaudexorModelNotDispatched, invocation: _ModelInvocation) -> dict | None:

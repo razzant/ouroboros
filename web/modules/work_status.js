@@ -14,7 +14,7 @@
 import { paintCardModel } from './card_model.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
 import { syncStandardRetry } from './standard_retry.js';
-import { fmt, tr, tx } from './i18n.js';
+import { catalogChrome, fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
 import { activeModelWaits } from './model_wait.js';
@@ -202,18 +202,18 @@ export function deadlineExpiredIn(data, taskId) {
 }
 
 /** A work's or a room's one short word, from its activity, transition and exact call (the cards' chip words). */
-export function activityWord(state = {}) {
-    if (deadlineExpiredState(state)) return deadlineExpiredWord();
+export function activityWord(state = {}, say) {
+    if (deadlineExpiredState(state)) return deadlineExpiredWord(say);
     switch (state.activity) {
     case 'working':
-        if (state.transition === 'finalizing') return chipWord('finalizing');
-        if (state.transition === 'pausing') return chipWord('pausing');
-        return chipWord(CALL_WORDS[state.call] || 'working');
-    case 'queued': return chipWord('queued');
-    case 'waiting': return asked(state) ? chipWord('ownerWait') : chipWord('waiting');
-    case 'paused': return chipWord('paused');
+        if (state.transition === 'finalizing') return chipWord('finalizing', say);
+        if (state.transition === 'pausing') return chipWord('pausing', say);
+        return chipWord(CALL_WORDS[state.call] || 'working', say);
+    case 'queued': return chipWord('queued', say);
+    case 'waiting': return chipWord(asked(state) ? 'ownerWait' : 'waiting', say);
+    case 'paused': return chipWord('paused', say);
     case 'idle': return 'Online';
-    default: return chipWord('unconfirmed');
+    default: return chipWord('unconfirmed', say);
     }
 }
 
@@ -305,6 +305,10 @@ function tailWords(tails) {
  *  sentence (a Pause that declared nobody) says nothing, and the words a Pause recorded are its author's, whoever
  *  declared it: only the frame before them is translated. */
 export function reasonText(reason) {
+    return renderReason(reason, tr);
+}
+
+function renderReason(reason, sayFixed) {
     if (!reason || typeof reason !== 'object') return '';
     const code = String(reason.code || '');
     const text = typeof reason.text === 'string' ? reason.text : code;
@@ -322,7 +326,7 @@ export function reasonText(reason) {
     }
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
-    return tr(`work.because.${code}`, text);
+    return sayFixed(`work.because.${code}`, text);
 }
 
 /** For a queued work's details: the id of the work it stands behind and the folder the scheduler recorded, by its
@@ -429,7 +433,8 @@ export const roomAmber = (room) => (!room?.amber || (room.activity === 'waiting'
 
 /** The amber mark said in words, for the room's accessible name: the colour is never the only way it is told. An
  *  unanswered question nobody waits on is never said as a wait. */
-export const amberNote = (kind) => (kind === 'question' ? tr('work.amber.question', 'A question waits for your answer')
+const translateAmber = tr;
+export const amberNote = (kind, tr = translateAmber) => (kind === 'question' ? tr('work.amber.question', 'A question waits for your answer')
     : kind === 'unanswered' ? tr('work.amber.unanswered', 'An unanswered question is here')
         : kind === 'delivery' ? tr('work.amber.delivery', 'An answer here was recorded; its delivery is unknown')
             : kind === 'action' ? tr('work.amber.action', 'Something here waits for you') : '');
@@ -452,29 +457,39 @@ export function roomStatusView(state, {
 } = {}) {
     const view = (kind, text, tone, mark, extra = {}) => ({ kind, text, tone, mark, owner: false, amber: '', ...extra });
     if (!connected) {
-        return view('offline', 'Reconnecting…', 'offline', 'ring', serverAnswers ? {
-            step: tr('work.server_answers.step', 'server answers'),
-            title: tr('work.server_answers', 'The server answers, but live updates cannot connect.') } : {});
+        if (!serverAnswers) return view('offline', 'Reconnecting…', 'offline', 'ring');
+        const { text: step, source: stepSource } = catalogChrome(tr => tr('work.server_answers.step', 'server answers'));
+        const { text: title, source: titleSource, catalog: titleCatalog } = catalogChrome(tr => tr('work.server_answers', 'The server answers, but live updates cannot connect.'));
+        return view('offline', 'Reconnecting…', 'offline', 'ring', {
+            step, stepSource, title, titleSource, ...(titleCatalog ? { titleCatalog } : {}) });
     }
     const room = state?.room || IDLE_ROOM;
     const mark = String(room.mark || 'none');
     const turn = { owner: list(room.turn).length > 0, amber: roomAmber(room) };
     // Catch-up is visible without hiding an unanswered question the room already knows about.
     if (catchingUp) return view('starting', 'Updating…', 'updating', 'ring', turn);
-    if (room.activity !== 'working' && sending) return view('thinking', chipWord('sending'), 'live', 'moving', turn);
+    const readWord = (say) => (stopping && room.activity === 'working'
+        ? chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling', say)
+        : room.activity !== 'working' && sending ? chipWord('sending', say) : activityWord(room, say));
+    const active = (kind, tone, shape, speaking = false) => {
+        const { text, source: wordSource, catalog: wordCatalog } = catalogChrome(readWord);
+        const reason = speaking ? list(roomSpeaker(room, state?.works, text)?.because)[0] : null;
+        let stepSource;
+        const step = reason && renderReason(reason, (code, english) => { stepSource = english; return tr(code, english); });
+        return view(kind, text, tone, shape, { ...turn, ...(wordCatalog ? { wordCatalog, wordSource } : {}),
+            ...(step ? { step, wordSource, stepSource } : {}) });
+    };
+    if (room.activity !== 'working' && sending) return active('thinking', 'live', 'moving');
     switch (room.activity) {
     case 'working': {  // a Pause still settling keeps the neutral ink; its mark moves while work stops
-        const word = stopping ? chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling') : activityWord(room);
-        const step = !stopping && room.call === 'preparing'
-            ? reasonText(list(roomSpeaker(room, state?.works, word)?.because)[0]) : '';
-        return view('thinking', word, room.transition === 'pausing' && !stopping ? 'held' : 'live',
-            stopping ? 'moving' : mark, step ? { ...turn, step } : turn);
+        return active('thinking', room.transition === 'pausing' && !stopping ? 'held' : 'live', stopping ? 'moving' : mark,
+            !stopping && room.call === 'preparing');
     }
-    case 'queued': return view('thinking', activityWord(room), 'queued', mark, turn);
+    case 'queued': return active('thinking', 'queued', mark);
     // The owner's own question says itself: the word takes the amber ink, beside the owner's dot.
-    case 'waiting': return view('online', activityWord(room), asked(room) ? 'wait' : 'held', mark, turn);
-    case 'paused': return view('online', activityWord(room), 'held', mark, turn);
-    case 'unknown': return view('online', activityWord(room), 'unknown', mark, turn);  // a listed turn still waits
+    case 'waiting': return active('online', asked(room) ? 'wait' : 'held', mark);
+    case 'paused': return active('online', 'held', mark);
+    case 'unknown': return active('online', 'unknown', mark);  // a listed turn still waits
     // A room at rest keeps the owner's turn: a question of an ended work still waits there, while the host starts too.
     default: return ready ? view('online', 'Online', 'online', mark, turn)
         : { ...view('starting', 'Starting…', 'starting', 'none', turn), ...startingStatus(boot) };

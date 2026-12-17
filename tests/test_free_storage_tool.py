@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +36,8 @@ def _request(owner: FreeSpace, root: Path, repo: Path, **kwargs):
 def test_the_minds_request_frees_what_the_owners_press_would_and_keeps_the_rest_with_reasons(tmp_path, monkeypatch, run_first):
     """Whichever ends first, the run or the preview thread that started it, the receipt carries the preview."""
     root = tmp_path / "data"
+    # The preview also lists unregistered copies outside the data root, including other tests' leftovers.
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "worktrees"))
     probes = _drives(root, [("done", "direct", "completed", OLD), ("live", "direct", "completed", OLD, True),
                             ("kept", "headless", "completed", OLD)])
     assert owner_keep.set_owner_keep(root, "kept", keep=True, source={"basis": "test"})["keep"] is True
@@ -645,8 +647,20 @@ def test_page_address_survives_a_run_settling_before_the_first_poll(tmp_path, mo
     plan = other(dry_run=True, wait_sec=8)["receipt"]["page"]["plan"]
     _join(owner)
     runs = []
+    published, write = Future(), receipts.write_receipt
 
-    def before_poll(_event):
+    def publish(path, row, **options):
+        result = write(path, row, **options)
+        if path == root and options.get("page_only") and result != "busy":
+            published.set_result(row["request_id"])
+        return result
+
+    monkeypatch.setattr(receipts, "write_receipt", publish)
+
+    def before_poll(event):
+        # Commit the page before admitting the run. A PERSIST writer can rightly block
+        # admission. The caller still polls only after the run could have evicted its page.
+        assert published.result(timeout=5) == event["request_id"]
         runs.append(other(plan_id=plan, items=["direct:one"], wait_sec=8))
         _join(owner)
 

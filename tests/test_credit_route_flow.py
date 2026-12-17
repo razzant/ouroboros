@@ -28,8 +28,10 @@ from ouroboros import (
     usage_store,
 )
 from ouroboros import usage_accounting as money
+from ouroboros.density_identity import target_scope
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.llm_claudexor import ClaudexorModelError
+from ouroboros.llm_routing import resolve_target
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, task_model_binding
 from ouroboros.settings_integrity import task_settings_snapshot
 from ouroboros.task_results import write_task_result
@@ -300,6 +302,14 @@ def test_context_fit_reads_exact_credit_catalog_before_text_send(setup, monkeypa
     assert sent_model == model and body["creditApproval"] == approval
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": pin}
     assert wire.credit_models[-1] == model and len(wire.credit_models) == (3 if case == "cached-refusal" else 2)
+    # The same returned answer witnesses its tokenizer and the credit selection, not a price.
+    tokenizer = target_scope(resolve_target(plan.model))
+    capture = money.last_physical_attempt_capture()
+    (row,) = attempt_rows_in_start_order(root)
+    assert tokenizer and capture.density_scope == tokenizer and capture.attempt_id == row["attempt_id"]
+    assert (row["state"], row["credit_operation_id"], row["credit_admissions"], row["cost_usd"]) == (
+        "settled", "op-0", [wire.admissions["op-0"]], None,
+    )
 
 
 @pytest.mark.parametrize("case", [
@@ -565,6 +575,9 @@ def test_failed_raw_reviewer_keeps_the_verified_credit_selection_during_money_re
         return complete(*args, **kwargs)
 
     def observe_with_busy_ledger(observer, error):
+        # A rejected reply still carries its bill but cannot qualify a density sample.
+        assert error.physical_attempt_capture.density_scope == ""
+
         def fail_display_read(_root, *, allow_stale=False):
             assert allow_stale is True
             contended.append(error.physical_attempt_capture.attempt_id)

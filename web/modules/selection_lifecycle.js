@@ -1,4 +1,6 @@
 // One shell-level owner for stale document selection. Content remains selectable.
+import { restoreFocusWithoutReveal } from './scroll_fade.js';
+
 const EDITABLE = 'textarea, [contenteditable="true"], input:not([type]), input[type="text"], '
     + 'input[type="search"], input[type="url"], input[type="email"], input[type="tel"], '
     + 'input[type="password"], input[type="number"], input[type="date"]';
@@ -95,6 +97,100 @@ const RETAINED_SELECTION_RELEASED = 'ouro:retained-selection-released';
 export function notifyRetainedSelectionReleased(doc) {
     // Let the shell restore the native range (or finish the pointer press) before resuming writes.
     queueMicrotask(() => doc?.dispatchEvent?.(new Event(RETAINED_SELECTION_RELEASED)));
+}
+
+// A focused text control keeps its own caret; Chromium mirrors it into the
+// document Selection, so clearing and rebuilding document ranges around a
+// timeline move collapses that caret (a typed wait-picker draft lost its
+// selection on every reconnect). While such a control is focused, the document
+// ranges are that mirror: leave them alone and restore the control's caret.
+function textControlCaret(active) {
+    const tag = String(active?.tagName || active?.nodeName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return null;
+    try {
+        const { selectionStart, selectionEnd, selectionDirection } = active;
+        if (selectionStart == null || selectionEnd == null) return null;
+        return { selectionStart, selectionEnd, selectionDirection: selectionDirection || 'none' };
+    } catch {
+        return null; // input types without a caret (number, email, ...) throw on read
+    }
+}
+
+function restoreTextControlCaret(active, caret) {
+    if (!caret || typeof active?.setSelectionRange !== 'function') return;
+    try {
+        active.setSelectionRange(caret.selectionStart, caret.selectionEnd, caret.selectionDirection);
+    } catch {
+        // The control changed type or lost its value between capture and restore.
+    }
+}
+
+const selectedRanges = selection => Array.from({ length: selection?.rangeCount || 0 }, (_, i) => selection.getRangeAt(i));
+
+/** The focus, caret and selection a move of mounted nodes would lose, kept to give back after it. Reading the
+ * selection lays the page out in Chromium: a write that moves nothing keeps nothing. */
+export function keepSelection(doc) {
+    const active = doc?.activeElement;
+    const caret = textControlCaret(active);
+    const selection = caret ? null : doc?.getSelection?.();
+    // Sample the native selection once for the whole write. Reading it between card draws forces layout.
+    const liveRanges = selectedRanges(selection);
+    const ranges = liveRanges.map(range => [range.startContainer, range.startOffset, range.endContainer, range.endOffset]);
+    const endpoints = ranges.length === 1 && selection.anchorNode && selection.focusNode
+        ? [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset] : null;
+    return { active, caret, selection, ranges, endpoints, liveRanges };
+}
+
+const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
+export function restoreSelection(doc, scope, saved, partial = false) {
+    const { active, caret, selection, ranges, endpoints } = saved;
+    if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
+    if (caret) restoreTextControlCaret(active, caret);
+    const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
+    if (!connected.length) return;
+    // Moving a selected node can collapse the old ranges. Restoration installs new ones.
+    saved.liveRanges = null;
+    if (endpoints && typeof selection.setBaseAndExtent === 'function') return selection.setBaseAndExtent(...endpoints);
+    selection.removeAllRanges();
+    for (const [start, from, end, to] of connected) {
+        const range = doc.createRange();
+        range.setStart(start, from); range.setEnd(end, to); selection.addRange(range);
+    }
+}
+
+/** A focus or noncollapsed range in this scope, including a retained room selection. A range can cross a row without
+ * either endpoint being inside it. Test against the mounted nodes before writing, without reading their geometry. */
+export function heldWithin(scope, saved, retained) {
+    const { active } = saved;
+    const focused = active && scope.contains(active) ? active : null;
+    const ranges = (saved.liveRanges ??= selectedRanges(saved.selection)).filter(range => !range.collapsed);
+    for (const [start, from, end, to] of (retained || []).filter(intactRange)) {
+        const range = scope.ownerDocument.createRange();
+        range.setStart(start, from); range.setEnd(end, to);
+        if (!range.collapsed) ranges.push(range);
+    }
+    const owned = ranges.filter(range => range.intersectsNode?.(scope));
+    return focused || owned.length ? node => Boolean(node && (focused && node.contains(focused)
+        || owned.some(range => range.intersectsNode(node)))) : null;
+}
+
+/** A burst of focus transitions during a native focus change must be read after the destination is known. */
+export function bindInteractionRelease(scope, retry) {
+    const doc = scope.ownerDocument;
+    const events = ['selectionchange', 'visibilitychange', RETAINED_SELECTION_RELEASED];
+    let pending = false, disposed = false;
+    const focusOut = () => {
+        if (pending) return;
+        pending = true;
+        queueMicrotask(() => { pending = false; if (!disposed) retry(); });
+    };
+    for (const event of events) doc.addEventListener(event, retry);
+    scope.addEventListener('focusout', focusOut);
+    return () => {
+        disposed = true;
+        for (const event of events) doc.removeEventListener(event, retry);
+        scope.removeEventListener('focusout', focusOut);
+    };
 }
 
 // Rich text replacement waits for both the document Selection and the room's retained copy of it.

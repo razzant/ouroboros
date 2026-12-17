@@ -64,6 +64,18 @@ def cyber_review_authority() -> bool:
 DENSITY_PROBE_SAMPLE_CHARS = 80_000
 
 
+def review_token_density(model_id: str, window: int, *, binding: Optional[dict] = None,
+                         drive_root: Any = None) -> tuple[float, str]:
+    """Read the governing density from the same tokenizer binding as the sizing window."""
+    from ouroboros.capability_evidence import canonical_evidence_root, resolve_review_token_density
+    from ouroboros.reviewer_window import reviewer_tokenizer
+
+    return resolve_review_token_density(
+        drive_root if drive_root is not None else canonical_evidence_root(), model_id,
+        tokenizer=reviewer_tokenizer(model_id, window, **(binding or {}))[0],
+    )
+
+
 def calibrated_input_token_limit(
     model_id: str,
     *,
@@ -72,6 +84,8 @@ def calibrated_input_token_limit(
     tokenizer_margin: int,
     budget_cap: int = REVIEW_PROMPT_TOKEN_BUDGET,
     drive_root: Any = None,
+    binding: Optional[dict] = None,
+    density: Optional[float] = None,
 ) -> int:
     """Density-calibrated estimated-token INPUT cap inside ``context_window``.
 
@@ -79,19 +93,18 @@ def calibrated_input_token_limit(
     allowed: the prompt-size SSOT (``budget_cap``), the density form
     ``(window − output_reserve) / density``, and the historical absolute-margin form
     ``window − output_reserve − tokenizer_margin``. The review reducer uses the
-    densest fresh EXACT-MODEL witness with its safety factor (it may undercut the
-    cold 1.65 floor), else the floor — never another model's witness; the
-    absolute-margin form remains an independent upper bound."""
+    densest fresh witness of the seat's tokenizer route with its safety factor
+    (it may undercut the cold 1.65 floor), else the floor; the
+    absolute-margin form remains an independent upper bound. A caller reporting
+    density can pass the value it read via ``review_token_density`` for this seat."""
     if context_window <= 0:
         # Unknown provider capacity leaves the caller's existing input budget
         # intact. Zero is absence of evidence, not a zero-token provider limit.
         return int(budget_cap)
-    from ouroboros.capability_evidence import resolve_review_token_density
     from ouroboros.reviewer_window import reviewer_input_limit
 
-    density, _ = resolve_review_token_density(
-        drive_root if drive_root is not None else review_drive_root(None), model_id
-    )
+    if density is None:
+        density, _ = review_token_density(model_id, context_window, binding=binding, drive_root=drive_root)
     usable = reviewer_input_limit(context_window, output_reserve)
     return min(
         budget_cap,

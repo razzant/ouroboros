@@ -111,7 +111,11 @@ def test_one_author_names_task_and_allows_current_or_idle(published_tool, places
     name, tool = published_tool("message", target="room", conversation="room", thread="thread")
     authors = {"service:account:C2:T": "other"}
     monkeypatch.setattr(guard.conversation_lease, "live_author", lambda key, **kw: authors.get(key, ""))
-    assert "tell_task(task_id='other'" in guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool)
+    refusal = guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool)
+    assert "Task other is authoring this conversation" in refusal
+    assert "This call sent nothing" in refusal
+    assert "releases the conversation" in refusal and "reread" in refusal and "latest messages" in refusal
+    assert "tell_task" not in refusal and not getattr(ctx, "_place_message_calls", ())
     assert guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "else"}, ext_tool=tool) == ""
     ctx.task_id = "other"
     assert guard.dispatch_refusal(ctx, name, {"room": "C2", "thread": "T"}, ext_tool=tool) == ""
@@ -128,7 +132,7 @@ def test_a_declared_generic_send_meets_the_place_guards_as_a_message(published_t
     assert "Quiet is Silent" in guard.dispatch_refusal(ctx, name, send("C1"), ext_tool=tool)
     authors = {"service:account:C2:0": "other"}
     monkeypatch.setattr(guard.conversation_lease, "live_author", lambda key, **kw: authors.get(key, ""))
-    assert "tell_task(task_id='other'" in guard.dispatch_refusal(ctx, name, send("C2"), ext_tool=tool)
+    assert "Task other is authoring this conversation" in guard.dispatch_refusal(ctx, name, send("C2"), ext_tool=tool)
     rows[0] = replace(rows[0], state="active")
     assert guard.dispatch_refusal(ctx, name, {"path": "pins.add", "body": {"channel": "C2"}}, ext_tool=tool) == ""
     authors.clear()  # the send now passes and the turn's record keeps the declared words
@@ -174,7 +178,7 @@ def test_broad_place_uses_resolved_account_for_author_lease(published_tool, tmp_
     lease = PresenceTurnGate(state_root=tmp_path / "state").acquire("service:resolved-account:C2:T")
     lease.bind_author("author")
     try:
-        assert "tell_task(task_id='author'" in guard.dispatch_refusal(ctx, name, args, ext_tool=tool)
+        assert "Task author is authoring this conversation" in guard.dispatch_refusal(ctx, name, args, ext_tool=tool)
         assert _only(guard.call_place_facts(ctx, name, args, ext_tool=tool))["conversation_key"] == (
             "service:resolved-account:C2:T")
         ctx.task_id = "author"
@@ -566,7 +570,7 @@ def test_a_group_address_meets_its_place_and_only_words_take_an_author(published
             refusal = guard.dispatch_refusal(ctx, name, call, ext_tool=tool)
         finally:
             lease.release()
-        assert (f"tell_task(task_id={author!r}" in refusal) is refused and (refusal == "") is not refused, refusal
+        assert (f"Task {author} is authoring this conversation" in refusal) is refused and bool(refusal) is refused, refusal
     facts = guard.call_place_facts(ctx, name, {**args, "emitted": "E1"}, ext_tool=tool)
     rows = {row["place_id"]: row for row in facts["places"]}
     assert (rows[made["Peer"].place_id]["effects"], rows[made["Peer"].place_id]["conversation_keys"]) == (["write"], [])

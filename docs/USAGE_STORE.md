@@ -164,17 +164,23 @@ Money and displays share rows. For a published store, `allow_stale` shares its
 250 ms lock allowance across cold readiness, the metadata read and transaction
 entry, then reports contention as unavailable. `read_usage_records` serves audit/export only;
 `test_bulk_readers_are_called_only_by_the_audit_and_the_export` in
-`tests/test_usage_store.py` pins its call sites. Consciousness selects
-roots by `(category, ts_last)` and window rows by `(root, ts_last)`, never lifetime
-history. The open-set indexes (`_usage_open_sets.py`) distinguish:
+`tests/test_usage_store.py` pins its call sites. Consciousness discovers roots
+by `(category, ts_last_epoch)` and reads their 24-hour rows by `(root_task_id,
+ts_last_epoch)` in bounded groups to reduce statement count. Attribution
+uses the stored binding, else the first root attempt or, failing that, the
+first tree attempt. An oversized capture splits within the same transaction;
+an unreadable single root still fails the read. After release, decode in root
+then sequence order for the same money reduction. The open-set indexes
+(`_usage_open_sets.py`) distinguish:
 
 - Terminal maintenance: recoverable rows and `Txn.dirty_owners()`. The working
-  index skips non-attempts, review custody, `system:*` without task results, and
-  abandoned engine rows with current terminal/gone recovery. Import, writes and
-  optional boot maintenance stamp the open-row hint; stale or missing hints fall
-  back to the recovery record. The hint is not exported and changes no amount,
-  late-receipt right or custody.
-  Raw credit review recovery instead seeks exact attempt IDs in `raw_credit_review_recovery`,
+  index skips non-attempts, review custody, `system:*` scopes without a task result,
+  and abandoned engine rows with current terminal/gone recovery. Import and writes stamp
+  the hint; optional boot maintenance refreshes it from open engine rows. Older
+  writers advancing the revision invalidate it. Without a matching hint or the
+  index, reads use the recovery record. The hint is not exported and changes
+  no amount, late-receipt right or task custody.
+- Raw credit review recovery seeks exact attempt IDs in `raw_credit_review_recovery`,
   owed before approval freezes. `terminal_cost_reconciliation` observes them after
   the task settles and releases live ownership, without a review-history scan or
   verdict/ACK change. The request manifest keeps the first bound selection with its operation ID
@@ -182,9 +188,15 @@ history. The open-set indexes (`_usage_open_sets.py`) distinguish:
   Lookup misses defer by `recovery.due_at` (honoring a
   later `Retry-After`); a confirmed unsupported catalog can defer until the engine
   descriptor changes. Neither ends unknown spend or licenses a resend.
-- Root admission: a partial root index seeks possible handoffs (dispatched or
-  unresolved), with the old open index as fallback. Open member links include
-  reserved and abandoned rows tying damaged records to the tree; sleep needs only links.
+- A partial root index seeks possible handoffs (dispatched or unresolved),
+  falling back to the old open index. Paused cards batch sends per owned
+  payer (queue row, else metadata, else local). A display reads only published
+  auxiliary ledgers. The attempt and member reads for one payer share a lock
+  deadline, including splits to isolate bad rows. Keep completed selections
+  and report gaps. Retry transient failures on the next poll; a foreign root
+  or a malformed stored send need not force a rebuild at the same revision.
+  Admission also reads open member links, including reserved and abandoned
+  rows tying damaged records to the tree; sleep needs only links.
 - Receiver repair: addressed by PID at worker exit, by root on Continue, or
   across possible receivers at boot. Abandonment does not retire a bound receiver.
 - Remote stops: both partitions of the same index, without the cost filter or

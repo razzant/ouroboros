@@ -14,6 +14,7 @@ import {
 import { REUSABLE_TASK_IDS } from '../modules/task_control_menu.js';
 
 const chatSource = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
+const statusSource = readFileSync(new URL('../modules/chat_status.js', import.meta.url), 'utf8');
 
 const live = (id, extra = {}) => ({ id, finished: false, isSubagent: false, connected: true, ...extra });
 
@@ -131,11 +132,12 @@ test('the replay batch no longer bypasses the status reducer', () => {
     // panel-boot seed — which asks the same producer over the server's room, so a
     // late panel says Starting… until the host is ready (В9) — plus its own
     // definition. The replay-batch "Working..." write and the literal 'Online' seed are gone.
-    const calls = chatSource.match(/setStatus\(/g) || [];
+    assert.doesNotMatch(chatSource, /setStatus\(/);
+    const calls = statusSource.match(/setStatus\(/g) || [];
     assert.equal(calls.length, 3);
-    assert.match(chatSource, /const derived = deriveChatStatus\(\);\s*setStatus\(derived\);/);
-    assert.match(chatSource, /const seed = deriveChatStatus\(\);\s*if \(ws\.isConnected\?\.\(\)\) setStatus\(seed\);/);
-    assert.doesNotMatch(chatSource, /setStatus\('online', 'Online'\)/);
+    assert.match(statusSource, /const derived = deriveChatStatus\(\);\s*setStatus\(derived\);/);
+    assert.match(statusSource, /const seed = deriveChatStatus\(\);\s*if \(ws\.isConnected\?\.\(\)\) setStatus\(seed\);/);
+    assert.match(chatSource, /seedStatus\(\);/);
     // The reducer still runs unconditionally right after the replay dispatch, so
     // a replayed unfinished foreground card reaches the badge through it.
     const replayEnd = fn.lastIndexOf('_historyReplayActive = false;');

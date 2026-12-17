@@ -22,7 +22,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing, routing_wait
+from ouroboros import task_pacing, routing_wait, density_identity
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target, _refusal_window, lapse_round_refusal,
@@ -477,7 +477,7 @@ def _rebind_context_fit_plan(
     from ouroboros.capability_evidence import carried_model_route, evidence_model_route
     from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, own_count,
                                        estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
-    from ouroboros.context_window import estimator_ratio, native_load_window_binding, resolve_window, route_window_kwargs
+    from ouroboros.context_window import native_load_window_binding, resolve_window, route_window_kwargs
 
     role = model_role or getattr(plan, "model_role", "main")
     shown_mode = start_mode or getattr(plan, "initial_mode", None)
@@ -503,15 +503,14 @@ def _rebind_context_fit_plan(
         route, evidence = _failed_route_evidence(task)
     plan, start_mode = first_contact_route(plan, start_mode, route, tools._ctx, messages)  # an unsent start hint
     # Account/server changes have their own anchors and durable window observations.
-    scope = route.get("window_observation_fp", evidence.route_fp)
+    scope, tokenizer = route.get("window_observation_fp", evidence.route_fp), density_identity.route_scope(route, evidence)
     anchor, _accepted = main_input_anchor(getattr(tools._ctx, "_accumulated_usage", None), SimpleNamespace(
-        model=str(route.get("model") or model), provider=str(route.get("provider") or ""), route_fp=scope))
+        model=str(route.get("model") or model), provider=str(route.get("provider") or ""), route_fp=scope, density_scope=tokenizer))
     preferred = preferred_mode or getattr(plan, "preferred_mode", "")
     preferred = preferred if preferred in {"low", "max", "nano"} else "max"
     output_reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local", use_local)), evidence=evidence)
     bound = bool(scope) and (route.get("provider") != "claudexor" or bool((route.get("options") or {}).get("account_fingerprint")))
     window = resolve_window(evidence, output_reserve, bound=bound, observation_fp=scope, load=(route.get("_resolved_target") or {}).get("requested_load_window"))  # before density: it caps the key
-    window_tokens, known_window = window.total_equivalent, window.usable is not None
     shape = {"provider": str(route.get("provider") or ""),  # the request as the next send shapes it, as a round measures it
              "reasoning_effort": str((getattr(tools._ctx, "active_effort", "") if reasoning_effort is None
                                       else reasoning_effort) or ""), "base_url": str(route.get("base_url") or ""),
@@ -522,32 +521,33 @@ def _rebind_context_fit_plan(
             (model, shape["provider"]) != (previous.model, previous.provider) or bool(shown_mode and shown_mode != mode)))))
     schemas, note = trials(mode).price() if trials else (tool_schemas, [])
     fit_rows = [*messages, *note] if note else messages
-    ratio, carried = anchor.density if anchor is not None else _route_calibration_ratio(
-        None,  # canonical evidence root (one observation store)
-        str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),
-        min(estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape), window.usable or math.inf),
-        view_kind=plan.view_kind, sample=previous.cold_sample, effort=shape["reasoning_effort"]), None  # at the size that can be sent
-    if anchor is not None and route_window_kwargs(evidence)["window_basis"] != "estimator":  # that stays raw, as in a round
-        ratio, carried = anchor.view_terms(estimate_context_prompt_tokens(  # the view sized below, not the one last shown
-            plan.reproject_transcript(fit_rows, mode), schemas, **shape))
+    sample = previous.cold_sample if tokenizer == getattr(previous, "density_scope", "") else None
+    ratio, carried = 1.0, None
+    if route_window_kwargs(evidence)["window_basis"] != "estimator":  # estimated windows already use fit units
+        raw = estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape)
+        ratio, carried = anchor.view_terms(raw) if anchor is not None else (_route_calibration_ratio(
+            None, str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),  # canonical root
+            min(raw, window.usable or math.inf), view_kind=plan.view_kind, sample=sample,
+            effort=shape["reasoning_effort"], tokenizer=tokenizer), None)
     rebound = replace(
-        plan, cold_sample=own_count(previous.cold_sample, getattr(evidence, "route_fp", ""), shape["reasoning_effort"]),
+        plan, cold_sample=own_count(sample, getattr(evidence, "route_fp", ""), shape["reasoning_effort"]),
         preferred_mode=preferred,
         model=str(route.get("model") or model),
         provider=shape["provider"],
         route_api_surface=shape["api_surface"],
         start_reasoning_effort=shape["reasoning_effort"],
         route_fp=str(getattr(evidence, "route_fp", "") or ""),
+        density_scope=tokenizer,
         status=str(getattr(evidence, "status", "") or ""),
         stale=bool(getattr(evidence, "stale", False)),
         model_role=task["model_role"],
         requested_load_window=window.load,
         model_route=evidence_model_route(evidence, str(route.get("model") or model)) if route.get("provider") == "claudexor" else {},
         evidence_source=str(getattr(evidence, "source", "") or ""),
-        **route_window_kwargs(evidence), window_record=window, window_tokens=window_tokens,  # with its own frame
+        **route_window_kwargs(evidence), window_record=window, window_tokens=window.total_equivalent,  # with its own frame
         window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
     ).reproject_for_route(  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
-        window_tokens=window_tokens, known_window=known_window, ratio=estimator_ratio(evidence, ratio), admitted=True,
+        window_tokens=window.total_equivalent, known_window=window.usable is not None, ratio=ratio, admitted=True,
         measured_input_tokens=carried, input_anchor=anchor if carried is not None else None,
         output_reserve=output_reserve, tool_schemas=tool_schemas, start_mode=start_mode, current_messages=messages,
         room_if_narrowed=True, telling_floor=True, reasoning_effort=shape["reasoning_effort"], restoring_held=restoring_held,
@@ -973,9 +973,9 @@ def _dispatch_round_model(
         for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY, REQUIRED_BOOK_UNFIT_KEY):  # an answer ends the refusal
             ctx.accumulated_usage.pop(key, None)
         sent = admitted.get(capture.candidate_raw_sha256) if getattr(capture, "state", "") in {"settled", "dispatched"} else None
-        record_input_anchor(ctx.accumulated_usage, ctx.context_fit_plan, round_idx=ctx.round_idx,
-                            rewrite_epoch=rewrite_epoch(ctx.tools._ctx), estimate_tokens=sent, candidate=capture,
-                            start_price=start_prices.get(getattr(capture, "candidate_raw_sha256", None)))
+        ctx.context_fit_plan = record_input_anchor(
+            ctx.accumulated_usage, ctx.context_fit_plan, round_idx=ctx.round_idx, rewrite_epoch=rewrite_epoch(ctx.tools._ctx),
+            estimate_tokens=sent, candidate=capture, start_price=start_prices.get(getattr(capture, "candidate_raw_sha256", None)))
     else:  # the provider may still have read this input: then the next request departs from it, before a rebind moves a row
         count_processed_send(ctx)
     if deferral is not None and deferral.fact and result[0] is None:

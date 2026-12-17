@@ -605,7 +605,21 @@ def test_what_is_said_in_a_call_never_takes_its_openings_facts_as_its_own(tmp_pa
     assert rows["Yes, the agenda first."]["place_history"] == {"kind": "message", "delivery_state": "authored"}
     stored = {entry.row["text"]: entry.row for entry in dialogue_store.iter_rows(tmp_path, "chat")}
     # The old row is never rewritten: its stored order is the opening's, so a room read by time still reads it there.
-    assert stored["An earlier caption"]["source_order"] == stored["joined the call"]["source_order"]
+    legacy_order = stored["An earlier caption"]["source_order"]
+    assert legacy_order == stored["joined the call"]["source_order"]
+    assert "reading_at" not in rows["An earlier caption"]  # a stored-order room uses ts
+    imported_at = (sent - timedelta(minutes=1)).isoformat()
+    _log_dialogue(tmp_path, direction="in", chat_id=task["chat_id"], user_id=1, text="Imported context", task=task,
+                  event=door._event_from_task(task), task_id=task["id"], client_message_id="imported-context",
+                  ts=imported_at, historical_import={"authorship": "participant", "received_at": sent.isoformat()})
+    with TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(tmp_path))])) as history:
+        chronological = history.get("/api/chat/history", params={"chat_id": task["chat_id"]}).json()
+    assert chronological["coverage"]["spans"]["chat"]["chain"].startswith("dialog-chrono-")
+    rows_in_order = [row["text"] for row in chronological["messages"]]
+    assert rows_in_order.index("An earlier caption") < rows_in_order.index(said)
+    caption = next(row for row in chronological["messages"] if row["text"] == "An earlier caption")
+    assert caption["reading_at"] == legacy_order["time"] != caption["ts"]
+    assert "sent_at" not in caption["place_history"]
     assert "Ann renamed the room to Launch review" in dialogue_text(stored["joined the call"])
     assert [dialogue_text(stored[words]) for words in (said, "An earlier caption")] == [said, "An earlier caption"]
     assert door.call_utterance(stored[said]) and not door.call_utterance(stored["joined the call"])

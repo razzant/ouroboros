@@ -183,7 +183,7 @@ def test_existing_density_rung_keeps_frozen_binding_and_does_not_swallow_typed_e
     monkeypatch.setattr(llm_observability, "chat_observed", refuse)
     with pytest.raises(ClaudexorModelError) as raised:
         ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "sample",
-                                   task_id="test", call_type="test", source="test",
+                                   task_id="test", call_type="test", tokenizer="tokenizer-v1:claudexor:fixture",
                                    model_role="reviewer:frozen", model_account_override="account-b")
     assert raised.value is error and len(seen) == 1
     assert seen[0]["model_role"] == "reviewer:frozen" and seen[0]["model_account_override"] == "account-b"
@@ -191,13 +191,19 @@ def test_existing_density_rung_keeps_frozen_binding_and_does_not_swallow_typed_e
 
 def test_density_after_owner_model_switch_is_never_written_under_the_old_model(tmp_path, monkeypatch):
     from ouroboros import llm_observability
+    from ouroboros.density_identity import target_scope
+    from tests.test_review_density_probe_gate import _CountingTransport, _scope
 
-    monkeypatch.setattr(ce, "resolve_review_token_density", lambda *_a, **_kw: (1.65, "cold"))
-    writes = []
-    monkeypatch.setattr(ce, "record_token_density", lambda _root, model, **kwargs: writes.append((model, kwargs)))
-    monkeypatch.setattr(llm_observability, "chat_observed", lambda *_a, **_kw: ({"content": "OK"}, {
-        "prompt_tokens": 42, "resolved_model": "stale-display", "model_role_route": {"model": "openai::different"}}))
-    outcome = ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "sample",
-                                          task_id="test", call_type="test", source="test")
-    assert outcome == "unrecorded" and len(writes) == 1
-    assert writes[0][0] == ce._normalized_density_model("openai::different")
+    scoped = target_scope({"provider": "claudexor", "source": "test-source", "resolved_model": MODEL.split("=")[1]})
+    switched = _CountingTransport(tmp_path, transient_first=False)
+
+    def chat(_client, **kwargs):
+        msg, usage = switched.chat(**{**kwargs, "model": "openai/different"})
+        return msg, {**usage, "resolved_model": "stale-display", "model_role_route": {"model": "openai::different"}}
+
+    monkeypatch.setattr(llm_observability, "chat_observed", chat)
+    outcome = ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "z" * 80_000,
+                                          task_id="test", call_type="test", tokenizer=scoped)
+    assert outcome == "unrecorded" and switched.sends == ["openai/different"]
+    assert ce.resolve_review_token_density(tmp_path, MODEL, tokenizer=scoped)[1] == "cold_conservative"
+    assert ce.resolve_review_token_density(tmp_path, "openai/different", tokenizer=_scope("openai/different"))[1] == "measured"
