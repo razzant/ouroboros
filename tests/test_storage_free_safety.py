@@ -736,6 +736,25 @@ def test_a_whole_copy_saved_but_never_marked_is_saved_afresh_and_goes(copies, mo
     assert ("late.tmp" in _released_ignored(copies)) is (meanwhile == "ignored_file")
 
 
+def test_a_copy_whose_identity_could_not_be_measured_is_neither_marked_nor_touched_until_it_can(copies, monkeypatch):
+    """A mark without the checkout's identity could never be retried: the pass names the hold and the next one measures."""
+    from ouroboros import worktree_removal
+
+    path = _working_copy(copies)
+
+    def unmeasured(*_args, **_kwargs):
+        raise OSError(errno.EMFILE, "too many open files")
+
+    with monkeypatch.context() as busy:
+        busy.setattr(worktree_removal, "candidate_subject", unmeasured)
+        reasons: dict = {}
+        report = sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
+                                  reasons=reasons)
+        assert (report["removed"], reasons) == (0, {str(path): "capture_unproven"})
+    assert "retiring" not in sw._record_at(path, copies[0]) and (path / "new.txt").is_file()
+    assert _sweep(copies) == [1, {}] and not path.exists()
+
+
 def test_the_owners_free_and_the_background_pass_meet_on_one_copy(copies, monkeypatch):
     """Free takes the copy while the pass waits for its record: one removal, one save. A Free stopped midway leaves a
     remnant its own next preview offers and the pass of another process finishes, from the first save."""

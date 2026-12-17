@@ -643,9 +643,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         # after a rollback to it a remnant it captures again never lands on this save.
         tag = "copy-" + hashlib.sha256(f"{path}:{row.get('branch') or ''}:{row.get('created_at')}".encode("utf-8", "replace")).hexdigest()[:12]
         retirement: Dict[str, Any] = {"source_tag": tag, "keep_branch": kb, "saved": {}}
-        if prepare:  # before the capture: an index changed meanwhile fails a retry, never passes it
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):  # unmeasured holds only an interrupted removal
-                retirement["subject"] = worktree_removal.candidate_subject(row, path)
+        if prepare:  # before the capture: an index changed meanwhile fails a retry; unmeasured holds the copy unmarked
+            retirement["subject"] = worktree_removal.candidate_subject(row, path)
         if not unique_paths and not ignored and not has_commits and not kb:
             return {"remove": True, "keep_branch": False, "reason": "no_unique_work", **({"retirement": retirement} if prepare else {})}
         for rel in unique_paths:
