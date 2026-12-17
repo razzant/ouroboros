@@ -1865,7 +1865,8 @@ def test_a_schedule_template_cannot_carry_a_tier_and_its_occurrence_takes_the_ro
                                                                                                "tier": "fast"}}}}
     with TestClient(app) as schedules:
         refused = schedules.post("/api/schedules", json=body)
-        assert refused.status_code == 400 and "reserved" in refused.text, refused.text
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"].endswith("metadata contains host-owned fields: processing")
         body["task"]["metadata"] = {}
         accepted = schedules.post("/api/schedules", json=body)
     assert accepted.status_code == 200, accepted.text
