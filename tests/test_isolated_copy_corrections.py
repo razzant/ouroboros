@@ -94,7 +94,7 @@ def finish_native(case, task, status="completed"):
 @pytest.mark.parametrize("decision", ["apply", "reject"])
 @pytest.mark.parametrize("evidence_state", ["saved", "changed", "uncaptured"])
 def test_native_disposition_retains_named_evidence_under_custody(case, monkeypatch, decision, evidence_state):
-    from ouroboros import delegate_custody_current as current, headless
+    from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_named_evidence import saved_named_evidence
     from ouroboros.review_checking import EVIDENCE_DIRNAME
     from ouroboros.task_results import load_task_result, write_task_result
@@ -1124,7 +1124,7 @@ def test_running_native_own_apply_is_current_at_its_terminal(case, monkeypatch, 
     capture debt with a fresh version beside the in-flight gap, so the parent's first integrate applies;
     no step repeats the run's apply."""
     import json
-    from ouroboros import delegate_custody_current as current, headless
+    from ouroboros import delegate_custody_current as current
     from ouroboros.task_results import load_task_result
     from ouroboros.tools import subagent_integration as si
 
@@ -2035,7 +2035,7 @@ def test_a_copy_whose_removal_began_is_no_source_for_a_late_result(case, monkeyp
     """A removal cut off midway leaves part of the helper's tree: a late apply into it would publish what the removal
     took as the helper's own deletions, and the parent's copy of those files would go. It is refused before any effect;
     rejecting the run and integrating the result published before the removal work as ever."""
-    from ouroboros import delegate_custody_current as current, headless
+    from ouroboros import delegate_custody_current as current
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
 
