@@ -3095,7 +3095,7 @@ def test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover(tmp_pa
     tip = "a" * 40
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies))
     monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda *_: [])
-    monkeypatch.setattr(worktree_removal, "candidate_subject", lambda *_: {"checkout": "a double: these copies have no Git link"})
+    monkeypatch.setattr(worktree_removal, "candidate_subject", lambda *_a, **_kw: {"checkout": "a double: these copies have no Git link"})
     for name in names:
         path = copies / name
         path.mkdir(parents=True)

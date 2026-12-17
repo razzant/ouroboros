@@ -1070,7 +1070,7 @@ def test_empty_unborn_dispatch_preserves_the_apply_door_but_refuses_a_late_split
 
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_late_apply_crash_keeps_unknown_even_when_tree_can_be_read(case, monkeypatch, after_effect):
-    from ouroboros import delegate_custody_current as current, headless
+    from ouroboros import delegate_custody_current as current
     from ouroboros.task_results import load_task_result
     from ouroboros.tools import subagent_integration as si
     folder, task, entry = late_native_case(case)
