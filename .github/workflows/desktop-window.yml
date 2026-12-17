@@ -35,5 +35,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          .venv/Scripts/python.exe -I -S scripts/safe_test.py --timeout 950 -- .venv/Scripts/python.exe -m pytest -p no:cacheprovider -v -rs --timeout=300 --tb=short tests/test_query_data_sql_phases.py tests/test_chat_logs_ui.py | tee "$RUNNER_TEMP/sql-results.txt"
-          grep -F 'test_snapshot_query_releases_source_before_check_and_writer_progresses[WAL] PASSED' "$RUNNER_TEMP/sql-results.txt"
+          .venv/Scripts/python.exe -I -S scripts/safe_test.py --timeout 950 -- .venv/Scripts/python.exe -m pytest -p no:cacheprovider -vv --color=no -rs --timeout=300 --tb=short tests/test_query_data_sql_phases.py tests/test_chat_logs_ui.py --ci-evidence-dir="$RUNNER_TEMP/checked"
+          python - <<'PYTHON'
+          import json, os, pathlib
+          data = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "checked/results.json").read_bytes())
+          ids = {r["nodeid"] for r in data["reports"] if r["phase"] == "call" and r["outcome"] == "passed" and not r.get("is_subtest")}
+          for journal in ("name", "PERSIST", "WAL"):
+              assert f"tests/test_query_data_sql_phases.py::test_snapshot_query_releases_source_before_check_and_writer_progresses[{journal}]" in ids, journal
+          print(len(ids), "passed, including the writer overlap under all three journal modes")
+          PYTHON
