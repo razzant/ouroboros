@@ -4,7 +4,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, PREVIEW_SCOPE, restoreDom, toastMessages } from './chat_dom_fixture.js';
+import { paintLatestButton } from '../modules/chat_status.js';
+import { applyPayload, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { installDom, modelChromeOverlay, PREVIEW_SCOPE, restoreDom, toastMessages } from './chat_dom_fixture.js';
 
 const TS = '2026-09-12T12:00:00.000Z';
 const row = (id, text) => ({
@@ -19,7 +21,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 
 // Every history read parks until the test answers it, so the DOM can be read
 // while the request is provably still in flight.
-function fixture(t, options = {}) {
+function fixture(t, { windowEvents = false, ...options } = {}) {
     const reads = [];
     const handlers = new Map();
     const { prior, mount } = installDom(async (url) => {
@@ -31,7 +33,7 @@ function fixture(t, options = {}) {
             http: (status, reason_code) => resolve({ ok: false, status, json: async () => ({ error: `HTTP ${status}`, reason_code }) }),
             drop: () => reject(new TypeError('Failed to fetch')),
         }));
-    });
+    }, { windowEvents });
     const priorSocket = globalThis.WebSocket;
     const priorError = console.error;
     const logged = [];
@@ -135,6 +137,123 @@ test('↓ waits through a store upgrade instead of fading in and out as Retry; a
     const failing = f.instance.refreshHistory({ revision: 3 });
     await settle(); f.reads[4].http(500); await failing;
     assert.deepEqual(drawn(), [true, 'Retry loading latest messages'], 'an ordinary failed read still names Retry on ↓');
+});
+
+test('equivalent latest pages do not rewrite ↓ labels, flags or dot; changed history still shows Retry', async t => {
+    const f = fixture(t);
+    const arrow = globalThis.document.byId.get('chat-scroll-bottom');
+    const refresh = async (revision, answer) => {
+        const promise = f.instance.refreshHistory({ revision });
+        await settle();
+        answer(f.reads.at(-1));
+        await promise;
+    };
+    const samePage = read => read.ok(page([row('chat:10', 'Painted answer')]));
+    await refresh(1, samePage);
+    const writes = [];
+    const set = arrow.setAttribute.bind(arrow);
+    arrow.setAttribute = (key, value) => { writes.push(key); set(key, value); };
+    let title = arrow.title;
+    Object.defineProperty(arrow, 'title', {
+        get: () => title, set: value => { writes.push('title'); title = value; },
+    });
+    const dot = arrow.querySelector('.chat-scroll-activity-dot');
+    let hidden = dot.hidden;
+    Object.defineProperty(dot, 'hidden', {
+        get: () => hidden, set: value => { writes.push('dot.hidden'); hidden = value; },
+    });
+    assert.equal(hidden, true, 'no unread arrival has set the dot');
+    await refresh(2, samePage);
+    assert.deepEqual(writes, []);
+    await refresh(3, read => read.http(500));
+    assert.equal(arrow.getAttribute('aria-label'), 'Retry loading latest messages');
+    assert.equal(arrow.title, 'Retry loading latest messages');
+    assert.equal(arrow.getAttribute('aria-busy'), 'false');
+    assert.equal(arrow.classList.contains('visible'), true);
+});
+
+test('↓ follows the imported visibility scope without rewriting quiet labels or the dot, then restores English', async t => {
+    const f = fixture(t);
+    const arrow = document.byId.get('chat-scroll-bottom');
+    const paint = f.instance.refreshHistory({ revision: 1 });
+    await settle();
+    f.reads[0].ok(page([row('chat:10', 'Painted answer')]));
+    await paint;
+    modelChromeOverlay(document, [arrow]);
+    const source = 'Scroll to latest message';
+    const scope = '.chat-scroll-bottom-btn.visible';
+    const baseClosest = arrow.closest.bind(arrow);
+    arrow.closest = selector => selector === scope && arrow.classList.contains('visible') ? arrow : baseClosest(selector);
+    const drawn = () => [arrow.classList.contains('visible'), arrow.getAttribute('aria-label'), arrow.title];
+    const dot = arrow.querySelector('.chat-scroll-activity-dot');
+    const show = (visible, newActivity = false) => paintLatestButton(arrow, dot, { visible, busy: false, retry: false, newActivity });
+    try {
+        applyPayload({ language: 'fr', entries: {
+            [`${source}${SCOPE_SEPARATOR}${scope}`]: { text: 'Dernier message', provenance: 'imported' },
+        } });
+        assert.deepEqual(drawn(), [false, source, source], 'the incomplete dictionary has no unscoped entry');
+        show(true);
+        assert.deepEqual(drawn(), [true, 'Dernier message', 'Dernier message'], 'visibility alone activates the scoped import');
+        const writes = [];
+        const set = arrow.setAttribute.bind(arrow);
+        arrow.setAttribute = (attr, value) => { writes.push(attr); set(attr, value); };
+        show(true);
+        assert.deepEqual(writes, [], 'the same scope and the same history do not mutate labels');
+        show(false);
+        assert.deepEqual(drawn(), [false, source, source], 'leaving the scope drops the scoped translation');
+        show(true);
+        assert.deepEqual(drawn(), [true, 'Dernier message', 'Dernier message']);
+    } finally { applyPayload({ language: 'en' }); }
+    assert.deepEqual(drawn(), [true, source, source], 'switching languages restores both English sources');
+    show(true, true);
+    assert.equal(dot.hidden, false, 'new activity shows the dot');
+    assert.equal(arrow.getAttribute('aria-label'), 'New activity — scroll to latest message');
+    show(false);
+    assert.equal(dot.hidden, true, 'clearing the activity hides the dot');
+});
+
+test('the mounted ↓ follows layout and host chrome events without a resize, scroll or new read', async t => {
+    const f = fixture(t, { windowEvents: true });
+    const draw = async (revision, answer) => {
+        const paint = f.instance.refreshHistory({ revision });
+        await settle(); answer(f.reads.at(-1)); await paint;
+    };
+    await draw(1, read => read.ok(page([row('chat:10', 'Painted answer')])));
+    await draw(2, read => read.http(500));
+    const arrow = document.byId.get('chat-scroll-bottom'), root = document.documentElement;
+    modelChromeOverlay(document, [arrow]);
+    const source = 'Retry loading latest messages';
+    const stacked = '[data-layout="stack"] .chat-scroll-bottom-btn', fullscreen = '[data-telegram-fullscreen="active"] .chat-scroll-bottom-btn';
+    const closest = arrow.closest.bind(arrow);
+    arrow.closest = selector => ((selector === stacked && root.dataset.layout === 'stack')
+        || (selector === fullscreen && root.dataset.telegramFullscreen === 'active')) ? root : closest(selector);
+    const drawn = () => [arrow.classList.contains('visible'), arrow.getAttribute('aria-label'), arrow.title];
+    const fr = { language: 'fr', entries: {
+        [`${source}${SCOPE_SEPARATOR}${fullscreen}`]: { text: 'Réessayer en plein écran' },
+        [`${source}${SCOPE_SEPARATOR}${stacked}`]: { text: 'Réessayer sur mobile' },
+    } };
+    try {
+        applyPayload(fr);
+        assert.deepEqual(drawn(), [true, source, source]);
+        root.dataset.layout = 'stack';
+        window.dispatchEvent(new Event('ouro:layout-changed'));
+        assert.deepEqual(drawn(), [true, 'Réessayer sur mobile', 'Réessayer sur mobile']);
+        root.dataset.telegramFullscreen = 'active';
+        window.dispatchEvent(new Event('ouro:host-chrome'));
+        assert.deepEqual(drawn(), [true, 'Réessayer en plein écran', 'Réessayer en plein écran']);
+        delete root.dataset.telegramFullscreen;
+        window.dispatchEvent(new Event('ouro:host-chrome'));
+        assert.deepEqual(drawn(), [true, 'Réessayer sur mobile', 'Réessayer sur mobile']);
+        delete root.dataset.layout;
+        window.dispatchEvent(new Event('ouro:layout-changed'));
+        assert.deepEqual(drawn(), [true, source, source]);
+        assert.equal(f.reads.length, 2);
+
+        f.instance.destroy();
+        root.dataset.layout = 'stack';
+        window.dispatchEvent(new Event('ouro:layout-changed'));
+        assert.deepEqual(drawn(), [true, source, source], 'destroy removes the layout listener');
+    } finally { applyPayload({ language: 'en' }); }
 });
 
 test('closing a migrating chat cancels its automatic retry', async t => {

@@ -11,10 +11,10 @@ import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
-import { installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
+import { installDom, modelChromeOverlay, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
-import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, currentPayload, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
 import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
@@ -853,7 +853,7 @@ test('on a phone-width bar a preparing room drops its start step before its word
     for (const rule of ['.status-badge[data-step]:not([data-step=""])::after { content: " · " attr(data-step); }',
         '.rw-trigger[data-step="off"] .status-badge::after { content: none; }',
         '.rw-trigger[data-word="off"] .status-badge { display: none; }']) assert.ok(css.includes(rule), rule);
-    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }), { windowEvents: true });
     let work, resized = null;
     try {
         globalThis.ResizeObserver = class { constructor(fn) { resized = fn; } observe() {} disconnect() {} };
@@ -866,24 +866,25 @@ test('on a phone-width bar a preparing room drops its start step before its word
         const badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
         // Those rules at 7 px a character: the step shows unless the control drops it, the word unless the control
         // drops it whole, and the badge clips at the width the bar leaves it.
-        let space = 600;
+        let space = 600, measured = 0;
         const shown = () => {
             const off = badge.parentNode.dataset;
             if (off.word === 'off') return '';
             return badge.textContent + (badge.dataset.step && off.step !== 'off' ? ` · ${badge.dataset.step}` : '');
         };
-        Object.defineProperty(badge, 'scrollWidth', { get: () => 7 * shown().length });
+        Object.defineProperty(badge, 'scrollWidth', { get: () => { measured += 1; return 7 * shown().length; } });
         Object.defineProperty(badge, 'clientWidth', { get: () => Math.min(7 * shown().length, space) });
         Object.defineProperty(titleRow, 'clientWidth', { get: () => space });
-        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page),
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find(el => el.classList.contains('rw-trigger'));
-        const paint = (state) => {
-            const view = roomStatusView(state);
+        const paint = (state, options) => {
+            const view = roomStatusView(state, options);
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
+            badge.statusTitle = view.stepSource ? { source: `${view.wordSource} · ${view.stepSource}` } : null;
             work.update(); nextFrame();
             return [shown(), trigger.title];
         };
@@ -899,7 +900,101 @@ test('on a phone-width bar a preparing room drops its start step before its word
         // A room without a step is fitted by its word alone.
         assert.deepEqual(paint(workState([], room('working'))), ['Working', 'Working']);
         assert.deepEqual(resize(40), ['', 'Working']);
-    } finally { work?.destroy(); restoreDom(prior); }
+        resize(600);
+        paint(preparing);
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        const badgeTitle = 'Preparation details';
+        badge.title = badgeTitle;
+        const wordScope = '.rw-trigger[data-word="off"]', stepScope = '.rw-trigger[data-step="off"]';
+        const closest = trigger.closest.bind(trigger);
+        trigger.closest = selector => ((selector === wordScope && trigger.dataset.word === 'off')
+            || (selector === stepScope && trigger.dataset.step === 'off')) ? trigger : closest(selector);
+        const badgeScope = `${stepScope} .status-badge`, hiddenBadgeScope = `${wordScope} .status-badge`;
+        const openBadgeScope = `.rw-trigger[data-open="1"]:not([data-step="off"]) .status-badge`;
+        const badgeClosest = badge.closest.bind(badge);
+        badge.closest = selector => ((selector === badgeScope && trigger.dataset.step === 'off')
+            || (selector === hiddenBadgeScope && trigger.dataset.word === 'off')
+            || (selector === openBadgeScope && trigger.dataset.open === '1' && trigger.dataset.step !== 'off'))
+            ? badge : badgeClosest(selector);
+        const entries = {
+            [`${whole}${SCOPE_SEPARATOR}${wordScope}`]: { text: 'Aucun mot affiché', provenance: 'imported' },
+            [`${whole}${SCOPE_SEPARATOR}${stepScope}`]: { text: 'Étape masquée', provenance: 'imported' },
+            [whole]: { text: 'Préparation complète' },
+            [`Preparing${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'En cours' },
+            [`${badgeTitle}${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'Détails de l’étape masquée' },
+        };
+        applyPayload({ language: 'fr', revision: 1, entries });
+        const writes = [];
+        const set = trigger.setAttribute.bind(trigger);
+        trigger.setAttribute = (attr, value) => { if (attr === 'title') writes.push(value); set(attr, value); };
+        assert.deepEqual(resize(60), ['En cours', 'Étape masquée'], 'the 56 px scoped word fits; the 63 px wide word does not');
+        assert.equal(badge.title, 'Détails de l’étape masquée');
+        const fittedLabel = badge.firstChild;
+        work.update(); nextFrame();
+        assert.equal(badge.firstChild, fittedLabel, 'an equal paint preserves the fitted translation');
+        assert.deepEqual(resize(190), ['En cours', 'Étape masquée'], 'the full phrase is 196 px, not 189 px');
+        assert.deepEqual(resize(40), ['', 'Aucun mot affiché']);
+        assert.deepEqual(resize(60), ['En cours', 'Étape masquée']);
+        assert.deepEqual(resize(600), [whole, 'Préparation complète']);
+        assert.equal(badge.title, badgeTitle);
+        assert.deepEqual(writes, ['Étape masquée', 'Aucun mot affiché', 'Étape masquée', 'Préparation complète']);
+
+        assert.deepEqual(resize(190), ['En cours', 'Étape masquée']);
+        const beforeRevision = measured;
+        applyPayload({ language: 'fr', revision: 2, entries: { ...entries, Preparing: { text: 'Prêt' },
+            [`Preparing${SCOPE_SEPARATOR}${openBadgeScope}`]: { text: 'Préparation' } } });
+        assert.equal(badge.textContent, 'En cours', 'the dictionary still says the same thing in the folded scope');
+        assert.equal(measured, beforeRevision, 'the language event only schedules the fit');
+        nextFrame();  // No resize and no status update: take the language event alone.
+        assert.deepEqual([shown(), trigger.title, badge.title], ['Prêt · Building context', 'Préparation complète', badgeTitle]);
+        assert.equal(measured, beforeRevision + 1, 'the 161 px whole label fits on the first measure');
+        resized([{ target: titleRow }]); // The content-sized capsule can report its own fitted width.
+        work.update(); nextFrame();
+        assert.equal(measured, beforeRevision + 1, 'a matching resize delivery and equal poll do not refit');
+        trigger.click();
+        assert.equal(shown(), 'En cours', 'the open scope makes the full label too wide again');
+        work.close();
+        assert.equal(shown(), 'Prêt · Building context', 'closing the list retries fit even with the same folded word');
+
+        applyPayload({ language: 'fr', entries: {
+            Preparing: { text: 'En route' },
+            [`Preparing${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'Préparation en cours' },
+        } });
+        assert.equal(resize(600)[0], 'En route · Building context');
+        assert.equal(resize(90)[0], '', 'the longer scoped word does not fit even though the ordinary word does');
+        assert.equal(resize(150)[0], 'Préparation en cours');
+        assert.equal(resize(600)[0], 'En route · Building context');
+
+        applyPayload({ language: 'fr', entries: {
+            [`Working${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            [`Sending${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            Sending: { text: 'Envoi' },
+        } });
+        const working = workState([], room('working'));
+        paint(working);
+        assert.equal(resize(40)[0], '', 'Working is wider than the bar');
+        assert.equal(badge.textContent, 'Actif');
+        const beforeSend = measured;
+        assert.equal(paint(workState(), { sending: true })[0], 'Envoi', 'the same hidden translation cannot mask a new source');
+        assert.equal(measured, beforeSend + 1, 'the shorter ordinary translation fits, with the same live dots');
+
+        applyPayload({ language: 'fr', entries: {
+            [`Working${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            Sending: { text: 'Envoi' },
+        } });
+        paint(working);
+        assert.equal(shown(), '', 'Working still clips with its original hidden scope');
+        assert.equal(badge.textContent, 'Actif');
+        const beforeLiteral = measured;
+        assert.equal(paint(workState(), { sending: true })[0], 'Envoi', '35 px fits on the first paint without a scoped Sending entry');
+        assert.equal(measured, beforeLiteral + 1);
+        assert.equal(trigger.dataset.word, undefined);
+        const fittedNode = badge.firstChild, titlesAfterFit = writes.length;
+        work.update(); nextFrame();
+        assert.equal(measured, beforeLiteral + 1, 'an equal poll does not measure again');
+        assert.equal(badge.firstChild, fittedNode, 'an equal poll keeps the translated word in its node');
+        assert.equal(writes.length, titlesAfterFit, 'an equal poll does not rewrite the title');
+    } finally { applyPayload({ language: 'en' }); work?.destroy(); restoreDom(prior); }
 });
 
 // A Project's bar and its room, as app.js and chat.js mount them: the name in the title row, the consciousness chip,

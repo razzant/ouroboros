@@ -54,27 +54,28 @@ export function updateLiveCardCount(record) {
     }
     if (shown.textContent !== notes) shown.textContent = notes;
 }
+const translateChip = tr;
 const CHIP = {
-    finalizing: () => tr('task.chip.finalizing', 'Finalizing…'),
-    cancelling: () => tr('task.chip.cancelling', 'Cancelling…'),
-    paused: () => tr('task.chip.paused', 'Paused'),
-    pausing: () => tr('task.chip.pausing', 'Pausing…'),
-    waiting: () => tr('task.chip.waiting', 'Waiting'),
-    unconfirmed: () => tr('task.chip.activity_unconfirmed', 'Activity unconfirmed'),
+    finalizing: (tr = translateChip) => tr('task.chip.finalizing', 'Finalizing…'),
+    cancelling: (tr = translateChip) => tr('task.chip.cancelling', 'Cancelling…'),
+    paused: (tr = translateChip) => tr('task.chip.paused', 'Paused'),
+    pausing: (tr = translateChip) => tr('task.chip.pausing', 'Pausing…'),
+    waiting: (tr = translateChip) => tr('task.chip.waiting', 'Waiting'),
+    unconfirmed: (tr = translateChip) => tr('task.chip.activity_unconfirmed', 'Activity unconfirmed'),
     waitingAccess: () => tr('task.chip.waiting_for_access', 'Waiting for access'),
-    working: () => tr('task.chip.working', 'Working'),
-    preparing: () => tr('task.chip.preparing', 'Preparing'),
-    sending: () => tr('task.chip.sending', 'Sending'),
-    rejoining: () => tr('task.chip.rejoining', 'Rejoining'),
-    thinking: () => tr('task.chip.thinking', 'Thinking'),
-    queued: () => tr('task.chip.queued', 'Queued'),
-    ownerWait: () => tr('task.chip.waiting_for_answer', 'Waiting for your answer'),
+    working: (tr = translateChip) => tr('task.chip.working', 'Working'),
+    preparing: (tr = translateChip) => tr('task.chip.preparing', 'Preparing'),
+    sending: (tr = translateChip) => tr('task.chip.sending', 'Sending'),
+    rejoining: (tr = translateChip) => tr('task.chip.rejoining', 'Rejoining'),
+    thinking: (tr = translateChip) => tr('task.chip.thinking', 'Thinking'),
+    queued: (tr = translateChip) => tr('task.chip.queued', 'Queued'),
+    ownerWait: (tr = translateChip) => tr('task.chip.waiting_for_answer', 'Waiting for your answer'),
     ownerHurry: () => tr('task.chip.owner_hurry_applied', 'Owner hurry applied'),
     background: () => tr('task.fact.in_background', 'in background'),
 };
 
-/** One chip word by its name (the room and the work rows say the cards' own words). */
-export const chipWord = (name) => CHIP[name]?.() || '';
+/** One chip word by its name; the room bar can carry its source and ownership. */
+export const chipWord = (name, say) => CHIP[name]?.(say) || '';
 
 // A census pause says its word alone: who or what holds the work is its reason, said beside the word on the work's
 // line (work_status.workLine); the census's `owner` cause cannot even tell the owner's Pause from Ouroboros's. A cold

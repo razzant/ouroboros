@@ -1,9 +1,27 @@
 // Paints one room's status badge and fallback typing mark from current facts.
 // History row writes stay synchronous and ordered while room-wide status and work-list updates wait for the outer write.
 import { isForegroundLiveCard } from './chat_activity.js';
+import { patchChromeAttribute, patchChromeText, refreshScopedChrome } from './i18n.js';
 import { measure } from './layout_batch.js';
 import { statusMarkHtml } from './status_mark.js';
 import { ownStopPress, roomStatusView } from './work_status.js';
+
+// ↓: navigation, coalesced remote activity (not a live region), and busy/Retry for the present read (style.css).
+export function paintLatestButton(button, dot, { visible, busy, retry, newActivity }) {
+    if (button.classList.contains('visible') !== visible) button.classList.toggle('visible', visible);
+    const label = busy ? 'Loading latest messages…' : retry ? 'Retry loading latest messages'
+        : newActivity ? 'New activity — scroll to latest message' : 'Scroll to latest message';
+    patchChromeAttribute(button, 'aria-label', label);
+    patchChromeAttribute(button, 'title', label);
+    patchChromeAttribute(button, 'aria-busy', String(busy));
+    if (dot && dot.hidden !== !newActivity) dot.hidden = !newActivity;
+    refreshLatestLabels(button);
+}
+
+export function refreshLatestLabels(button) {
+    refreshScopedChrome(button, 'aria-label');
+    refreshScopedChrome(button, 'title');
+}
 
 export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCardRecords,
     pendingSubmissions, catchingUp, isAway, withStableViewport, paintRoomWork }) {
@@ -23,21 +41,32 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
         if (!historyRoomUpdate) paintRoomWork();
     }
 
-    function setStatus({ kind, text, step = '', tone, mark, owner, amber, title = '' }) {
+    function setStatus({ kind, text, wordSource = text, wordCatalog, step = '', stepSource,
+        tone, mark, owner, amber, title = '', titleSource = null, titleCatalog }) {
         // Replay frames never touch the badge; the outer history write paints it once.
         if (!statusBadge) return;
-        statusBadge.className = `status-badge ${kind}`;
-        statusBadge.textContent = text;
-        statusBadge.title = title; // a failed boot step's cause, or the server-answers sentence; empty otherwise
-        Object.assign(statusBadge.dataset, { tone, mark, owner: owner ? '1' : '', amber, step });
+        const className = `status-badge ${kind}`;
+        if (statusBadge.className !== className) statusBadge.className = className;
+        const data = statusBadge.dataset;
+        for (const [key, value] of Object.entries({ tone, mark, owner: owner ? '1' : '', amber, step })) {
+            if (data[key] !== value) data[key] = value;
+        }
+        patchChromeText(statusBadge, text, wordCatalog, wordSource);
+        patchChromeAttribute(statusBadge, 'title', titleSource, title, titleCatalog);
+        statusBadge.statusTitle = step || wordCatalog ? {
+            source: step ? (stepSource ? `${wordSource} · ${stepSource}` : null) : wordSource,
+            code: wordCatalog,
+        } : null;
         updateRoomWork();
     }
 
     // The server's room under this client's own facts.
     function deriveChatStatus() {
         const state = workState();
-        return roomStatusView(state, { connected: ws.isConnected ? ws.isConnected() : true,
-            serverAnswers: ws.serverAnswersWhileDown?.() === true, catchingUp: catchingUp(),
+        // stay() precedes resume(): the room's paused view hides both facts even on a healthy page socket.
+        const socket = ws.socket ?? ws;
+        return roomStatusView(state, { connected: socket.isConnected ? socket.isConnected() : true,
+            serverAnswers: socket.serverAnswersWhileDown?.() === true, catchingUp: catchingUp(),
             ready: hostStart.ready(),
             boot: hostStart.status().bootPhase,
             sending: pendingSubmissions.size > 0, stopping: ownStopPress(state, liveCardRecords) });
@@ -109,6 +138,8 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
 
     return {
         mountTyping, syncChatStatus, updateRoomWork, withHistoryRoomUpdate,
+        // The markup's Connecting… is already overlay chrome; a language payload is not a connection observation.
+        retranslateStatus: () => { if (statusBadge?.dataset.tone) syncChatStatus(); },
         historyUpdating: () => Boolean(historyRoomUpdate),
         noteHistoryActivity: () => { historyRoomUpdate.activity = true; },
         measureTimelinePin(read, apply) {

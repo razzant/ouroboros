@@ -450,6 +450,44 @@ const inMoscow = (t, at) => {
     process.env.TZ = 'Europe/Moscow';
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at) });
 };
+
+test('an unchanged Projects poll leaves keyed rows alone; the same row is dated again after midnight', (t) => {
+    inMoscow(t, '2026-11-28T20:59:00Z');
+    const { nav, list, feed } = listOf(t);
+    feed.splice(0, feed.length, { id: 'g', name: 'Garden notes', chat_id: 31,
+        last_message_at: '2026-11-28T20:40:00Z', last_message_source: 'message' });
+    nav.paint();
+    nav.patch();  // The list creates the row; its first state patch supplies the facts under test.
+    const button = list.querySelector('.nav-project-row');
+    const says = button.querySelector('.nav-project-says');
+    const time = button.querySelector('.nav-project-time');
+    const names = [];
+    const kinds = [];
+    const set = button.setAttribute.bind(button);
+    button.setAttribute = (key, value) => { if (key === 'aria-label') names.push(value); set(key, value); };
+    let title = button.title;
+    Object.defineProperty(button, 'title', {
+        get: () => title, set: value => { names.push(value); title = value; },
+    });
+    says.dataset = new Proxy(says.dataset, {
+        set(target, key, value) { kinds.push(value); return Reflect.set(target, key, value); },
+    });
+    assert.equal(time.textContent, '23:40');
+    nav.patch();
+    assert.deepEqual(names, []);
+    assert.deepEqual(kinds, []);
+    t.mock.timers.setTime(Date.parse('2026-11-28T21:01:00Z'));
+    nav.patch();
+    assert.equal(list.querySelector('.nav-project-row'), button);
+    assert.equal(time.textContent, 'Yesterday');
+    assert.deepEqual(names, [], 'the accessible timestamp still names the same dated moment');
+    nav.patch({ byChat: new Map([['31', { mark: 'moving', word: 'Working', label: 'Working' }]]) });
+    assert.equal(says.textContent, 'Working');
+    assert.deepEqual(kinds, ['live']);
+    assert.match(button.getAttribute('aria-label'), /^Garden notes · Working · Last message /);
+    assert.equal(button.title, button.getAttribute('aria-label'));
+});
+
 test('an answer that could not read every row keeps the rows it omits, says so, and never claims no match', async (t) => {
     inMoscow(t, '2026-11-28T20:40:00Z');  // Saturday 23:40 in Moscow
     const old = (id, name) => ({ id, name, chat_id: 80 + id.length, last_message_at: '2026-01-05T10:00:00Z' });
