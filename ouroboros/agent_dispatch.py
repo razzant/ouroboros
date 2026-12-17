@@ -91,7 +91,7 @@ def executor_blocked_outcome(
 ) -> Tuple[str, Dict[str, Any]]:
     """The terminal ``(text, usage)`` of a child the host could not start: one notice for API and session rows.
 
-    Deliberately NOT a fallback: the task ends unrun and typed, having spent nothing. The text says why (the cause,
+    Deliberately NOT a fallback: the task ends unrun and typed, with any diagnostic cost gap kept. The text says why (the cause,
     the producer's detail, the reset instant, #1241) and names the alternatives recorded at this refusal, not ranked
     and not checked. Their rows stay whole in the usage and in the task's recorded ``subagent_availability``, which
     ``task_id`` (the refused task) lets the text address exactly; the owner's descriptions of them are resident in
@@ -133,7 +133,10 @@ def executor_blocked_outcome(
         + (f" It resets at {decision.reset_at}." if decision.reset_at else "")
         # The producer's own words (a refused snapshot provision names the lock holder), not only a code (#1241).
         + (f" {availability['detail']}" if availability.get("detail") else "")
-        + " The task was NOT run and spent nothing; the host did not substitute another model, route or substrate."
+        + (" The task was NOT run; the engine's diagnostic cost is unknown."
+           if (availability.get("claim_resolution") or {}).get("cost_kind") == "unknown"
+           else " The task was NOT run and spent nothing;")
+        + " the host did not substitute another model, route or substrate."
         + (" By itself this says nothing about whether its route is available or needs a new sign-in; this subagent "
            "can be scheduled again once the cause above is cleared." if unsent
            else " Configured alternatives at this refusal (not ranked, availability not checked; descriptions in "

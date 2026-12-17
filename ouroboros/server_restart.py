@@ -220,12 +220,14 @@ def _started_restart_work() -> dict:
 
 def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
     """Run the owner restart operation with an optional transport notice."""
+    from supervisor.update_quiz_turn import checkout_reads_quiz_interval
     with capture_history_handoff() as handoff:
         ok, restart_msg = _safe_restart_serialized(ctx.safe_restart, reason="owner_restart",
                                                    unsynced_policy="rescue_and_reset")
     if not ok:
         handoff.resume_inline()
         return False, restart_msg
+    quiz_reader = checkout_reads_quiz_interval(DATA_DIR, getattr(ctx, "REPO_DIR", None))
     from supervisor.workspace_preparation import pause_admission, resume_admission
 
     # Before this Restart's own restrictions exist: a launch or Resume already writing its marks hands over
@@ -236,7 +238,7 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
         from supervisor.restart_returns import prepare_forwarding_owner_restart
         with restart_schedule_transaction(DATA_DIR):  # before this door displaces it: what an unread queue is owed
             transaction = prepare_forwarding_owner_restart(DATA_DIR)
-            _LAST_RETURN_TX["id"] = transaction["transaction_id"]
+            _LAST_RETURN_TX.update(id=transaction["transaction_id"], quiz_reader=quiz_reader)
             _OWNER_STOP_BEGAN.set()
             try:
                 record_restart(DATA_DIR, new=True)
@@ -323,38 +325,19 @@ def _owned_live_task_ids(ctx: Any, *, saved_pauses: bool = False) -> list:
 
 
 def _stop_owned_work(ctx: Any) -> list:
-    """The owner's manual Restart: stop what this generation owns, then let it re-exec.
+    """Manual Restart after the checkout gate and durable door: stop once, never veto.
 
-    Runs AFTER the checkout gate and the durable restart door, so nothing
-    here can veto: an unconfirmed step is a critical diagnostic with custody
-    retained, and the next generation's startup custody sweep reconciles the
-    remainder. Its caller paused admission before that door
-    (``pause_admission``), so no launch is left between its marks and its worker.
-    First prepare the retained-return transaction: native saved work returns only
-    after its fresh acknowledgment, while prior holds stay. Record cancel intents for owned
-    live ids outside that return set and the saved pauses, then ``kill_workers`` with ``retain_saved_work``,
-    ``preserve_pending``, preserved owner waits and ``reconcile_delegate_custody=False``. Tasks actually
-    settled record the typed ``owner_restart`` cause (an earlier Stop keeps its own). External
-    runs gain no adoption authority from native continuation: every kept task's (returned, or a saved
-    pause such as a sleep) own delegated runs end with the abrupt-loss verdict (``end_task_runs``), the
-    stopped tasks' through the public owner-gone seam, both over the attach-only
-    gateway, and finally the generation's one bounded stop of its owned processes
-    (``stop_owned_work``), which the teardown and the restart watcher later join.
-    The shared Claudexor daemon is KEPT (owner 3A, 2026-11-06): Restart restarts
-    Ouroboros, other programs' runs on the engine are untouched, and the teardown's
-    one pin rule (``_stop_owned_daemon_for_new_pin``) replaces the engine only for
-    a forward pin; the engine's own restart is the Accounts action. Nothing here
-    calls ``ensure_owned_gateway``: a stop admits nothing and never starts or
-    repairs the engine; every transport only attaches.
-
-    Returns the owned live task ids it addressed — captured ONCE, before the stop makes them unreadable —
-    so the caller can tell the owner what was stopped instead of claiming a task was stopped when nothing was running.
-    """
+    Admission is paused. Return named saved work only with fresh exit acknowledgment; retain prior pauses and
+    withheld quiz openings without minting cancel intent. Cancel other owned live work with its typed reason.
+    Native handoff never lends a delegated run: both end-run paths attach only, and the shared engine is kept
+    except for the next pin's separate rule. Unconfirmed custody stays for boot. Return the one cancel census."""
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
     from ouroboros.owned_shutdown import begin_owned_stop
     from supervisor.restart_retention import census_without_saved_pauses
+    from supervisor.update_quiz_turn import requires_quiz_reader
+    from supervisor.workers import direct_chat_turns
 
     _OWNER_STOP_BEGAN.set()  # owner Rollback/Apply Update also restart as the owner, but never get here
     begin_owned_stop(DATA_DIR, cause="owner_restart")  # the grace starts here; cause and every pending stop are recorded before its waits
@@ -363,7 +346,12 @@ def _stop_owned_work(ctx: Any) -> list:
     _LAST_RETURNING.update(returning)
     # owner 2026-10-08 (quiz d2f7532b): this Restart returns saved work instead of stopping it
     census = _owned_live_task_ids(ctx, saved_pauses=True)  # the kept saved pauses too: their runs end below
-    stopped = [task_id for task_id in census_without_saved_pauses(census, DATA_DIR) if task_id not in returning]
+    withheld = set()
+    if _LAST_RETURN_TX.get("quiz_reader") is False:
+        withheld = {tid for tid, meta in dict(ctx.RUNNING or {}).items()
+                    if isinstance(meta, dict) and requires_quiz_reader(meta.get("task"))}
+        withheld.update(task["id"] for task in direct_chat_turns() if requires_quiz_reader(task) and task.get("id"))
+    stopped = [tid for tid in census_without_saved_pauses(census, DATA_DIR) if tid not in returning | withheld]
     for task_id in stopped:
         try:
             request_cancel(DATA_DIR, task_id, reason="Owner restart", source="owner_restart",
@@ -415,13 +403,19 @@ def _prepare_owner_restart_returns(ctx: Any) -> tuple:
         from ouroboros.owner_wait import prepare_owner_wait_handoffs
         from supervisor.queue import name_queue_returns
         from supervisor.restart_retention import prepare_restart_returns
+        from supervisor.update_quiz_turn import requires_quiz_reader
         from supervisor.workers import direct_chat_turns
 
-        transaction_id = _LAST_RETURN_TX["id"]
-        owner_waits = prepare_owner_wait_handoffs(DATA_DIR, ctx.RUNNING, transaction_id, include_sleep=False)
-        returning = prepare_restart_returns(DATA_DIR, dict(ctx.RUNNING or {}),
+        transaction_id, quiz_reader = _LAST_RETURN_TX["id"], _LAST_RETURN_TX.get("quiz_reader")
+        running, direct = dict(ctx.RUNNING or {}), direct_chat_turns()
+        owner_waits = prepare_owner_wait_handoffs(DATA_DIR, {
+            tid: meta for tid, meta in running.items() if quiz_reader is not False or not (
+                isinstance(meta, dict) and requires_quiz_reader(meta.get("task")))
+        }, transaction_id, include_sleep=False,
+            direct=[task for task in direct if quiz_reader is not False or not requires_quiz_reader(task)])
+        returning = prepare_restart_returns(DATA_DIR, running,
                                             name_queue_returns(None, "owner_restart"),  # its own rows, under Q
-                                            transaction_id=transaction_id, direct=direct_chat_turns(),
+                                            transaction_id=transaction_id, direct=direct, quiz_reader=quiz_reader,
                                             owner_wait_ids=owner_waits)
         _LAST_RETURN_TX["id"] = transaction_id
         return returning | owner_waits, owner_waits
@@ -957,10 +951,12 @@ def _perform_supervisor_restart(server,
 
 
 def _finish_supervisor_restart(server, ctx):
+    from supervisor.update_quiz_turn import planned_update_quiz_return
+    apply_return, quiz_reader = planned_update_quiz_return()
     cleanup_status, cleanup_reason = server._begin_task_teardown(restart_requested=True)
     server._planned_delegate_restart_transaction_id = ""
     planned_handoffs: set[str] = set()
-    restart_transaction_id = server.uuid.uuid4().hex
+    restart_transaction_id = apply_return or server.uuid.uuid4().hex
     named = ""  # the transaction this door named its returns into; a failed naming adds no late names either
     try:
         from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
@@ -972,10 +968,8 @@ def _finish_supervisor_restart(server, ctx):
         owner_waits = prepare_owner_wait_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING, restart_transaction_id)
         planned_handoffs = prepare_planned_restart_handoffs(ctx.DRIVE_ROOT, ctx.RUNNING,
             restart_transaction_id=restart_transaction_id, additional_task_ids=owner_waits, reserve_only=True)
-        # The planned restart also returns active work and the runnable queue (#1563);
-        # the off-loop schedule duty admits nothing after this copy.
-        prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, name_queue_returns(ctx.PENDING, "planned_restart"),
-                                transaction_id=restart_transaction_id,
+        cut = name_queue_returns(ctx.PENDING, "planned_restart", update_return_id=apply_return)
+        prepare_restart_returns(ctx.DRIVE_ROOT, ctx.RUNNING, cut, transaction_id=restart_transaction_id, quiz_reader=quiz_reader,
                                 direct=direct_chat_turns(), owner_wait_ids=owner_waits, delegate_ids=planned_handoffs)
         server._planned_delegate_restart_transaction_id = named = restart_transaction_id
     except Exception:

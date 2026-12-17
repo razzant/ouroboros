@@ -345,7 +345,8 @@ def test_a_later_word_of_my_human_earns_a_waiting_call_one_new_reading(superviso
                                                                            "targets": {}})
     reply = {"place_id": "p", "text": "Atlas passed 70 and 95.", "request_id": "r-1"}
     issue = lambda n: {**reply, "request_id": f"r-{n}"} if gate else reply
-    word = lambda n: {"source": "owner_mailbox", "content": f"Note {n}.", "msg_id": f"chat 1 / m-{n}"}
+    word = lambda n: {"source": "owner_mailbox", "mail_kind": "owner_text", "content": f"Note {n}.",
+                      "msg_id": f"chat 1 / m-{n}", "ts": _at(n)}
 
     def check(n):
         h.later()
@@ -367,11 +368,22 @@ def test_a_later_word_of_my_human_earns_a_waiting_call_one_new_reading(superviso
         ok, message = check(6)
         assert not ok and message.startswith("⚠️ SAFETY_UNAVAILABLE") and "ask your human privately" in message
         assert "keeps this circle apart" not in message and len(h.calls) == 3
-        card = f"Send this?\n{line}\n{reply['text']}\n1. Send it"
-        h.ctx._owner_directives.append({"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q-1",
-                                        "reply_to": {"address": "quiz q-1 of task work", "text": card}})
+        from ouroboros import owner_quiz
+        from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, late_quiz_input
+
+        question = f"Send this?\n{line}\n{reply['text']}"
+        with monkeypatch.context() as clock:
+            clock.setattr(owner_quiz, "utc_now_iso", lambda: _at(2))
+            owner_quiz.record_asked(h.ctx.drive_root, h.ctx.task_id, quiz_id="q-1", question=question,
+                                    options=["Send it", "Do not send it"])
+            block = owner_quiz.record_answered(h.ctx.drive_root, h.ctx.task_id, quiz_id="q-1", option_index=0,
+                                               request_id="press-q-1")["block"]
+        decision = late_quiz_input({"task_id": h.ctx.task_id, "quiz_id": "q-1"}, block)
+        assert decision[ANSWER_ACCEPTED_AT] == block["answered_at"] == _at(2)
+        h.ctx._owner_directives.append({**decision, "msg_id": "quiz_answer:work:q-1", "ts": _at(3)})
         ok, message = check(7)
         assert ok and "(q-1), without a reading" in message and len(h.calls) == 3
+        assert h.events[-1]["type"] == "safety_sent_without_assessment" and h.events[-1]["released_by"] == "owner_card"
         return
     h.ctx._owner_directives.append(word(2))  # lands in the step that got the verdict
     ok, message = h.module.check_safety("place_reply", issue(6), ctx=h.ctx)

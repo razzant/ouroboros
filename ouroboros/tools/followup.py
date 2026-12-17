@@ -53,6 +53,7 @@ from ouroboros.tools.control_routing import OWN_TIME_WAIT_NOTE
 from ouroboros.deadline_utils import naive_instant, parse_deadline_ts
 from ouroboros.dialogue_provenance import presence_caller_binding, presence_root_carrier, presence_root_relation
 from ouroboros.project_facts import placed_project_id
+from ouroboros.schedule_contract import CARRIED_PLACE_CAPTURE_SHA, PLACE_CAPTURE_SHA, inherited_place_capture_sha
 from ouroboros.settings_scales import EFFORT_SCALE, requested_effort
 from ouroboros.tools.arg_feedback import ignored_argument_note
 from ouroboros.tools.registry import ToolContext, ToolEntry
@@ -934,6 +935,7 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
             record["task"]["metadata"]["owner_corpus"] = corpus
     contract = getattr(ctx, "task_contract", None)
     carrier = presence_root_carrier(metadata_src, task_contract=contract)
+    carrier.pop(CARRIED_PLACE_CAPTURE_SHA, None)  # a schedule writes proof on its definition, not in the template
     # The resource choice rides BY VALUE (#1315); start_task's opt-out names the Project the author is in now (moved too).
     placed = str(placed_project_id(ctx) or "") if workspace.lower() == "none" and not carrier else ""
     if workspace:
@@ -945,10 +947,7 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     # The same Presence carrier a promote keeps: a speaker's metadata, or the binding a
     # promoted descendant root acts for; the ceiling rides by value and no Project is chosen,
     # so no room's default rides either (an older record's is ignored: ``task_project_membership``).
-    # A new root authors its own objective, context and acceptance premises;
-    # only the origin's authority and general constraints survive by value. The
-    # origin's own predecessor is not this root's: it reads its direct origin
-    # only (``tool_access.scheduled_origin``, #1488), never a second hop.
+    # A new root authors its own assignment; it reads only its direct origin (``tool_access.scheduled_origin``, #1488).
     if carrier and isinstance(contract, dict):
         record["task"]["metadata"].update(carrier)
         record["task"]["task_contract"] = {
@@ -969,7 +968,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
             writer_kind=writer_kind, declare=mine,
             writer_metadata={**writer_metadata, **({"owner_basis": owner_basis} if owner_basis else {})},
             reason=f"follow-up registered by task {task_id}",
-            host_followup={"followup_origin": origin, "followup_relation": relation},
+            host_followup={"followup_origin": origin, "followup_relation": relation, **({PLACE_CAPTURE_SHA: capture}
+                            if carrier.get("presence") and (capture := inherited_place_capture_sha(metadata_src)) else {})},
             # Host-authored provenance of a NAMED continuation (never payload/prose):
             # it keeps a consciousness follow-up out of the spontaneous-start cap.
             continuation_of=None if mine else {"task_id": task_id, "root_task_id": str(root_task_id or "") or task_id})

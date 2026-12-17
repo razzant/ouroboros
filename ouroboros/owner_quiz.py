@@ -97,6 +97,17 @@ def proven_publication(block: Any) -> Optional[int]:
     return chat if type(chat) is int and block.get("publication_evidence") in _PUBLICATION_WITNESSES else None
 
 
+def accepted_telegram_surface(block: Dict[str, Any]) -> Dict[str, str]:
+    """The winning answer's native bot and private chat, distinct from its card's publication room."""
+    surface = block.get("answer_surface") if block.get("answer_source") == "skill:telegram" else None
+    if not isinstance(surface, dict) or surface.get("kind") != "telegram":
+        return {}
+    chat, bot = (str(surface.get(key) or "") for key in ("conversation_id", "bot_id"))
+    if not (bot.isdigit() and chat.lstrip("-").isdigit()):  # as recorded by gateway.task_decision._answer_surface
+        return {}
+    return {"kind": "telegram", "conversation_id": chat, "bot_id": bot}
+
+
 def delivery_dismissed(block: Any) -> bool:
     """The owner removed an accepted answer of unknown delivery from current questions: nothing
     was delivered or resent, and the answer, its unknown outcome and its history stay."""
@@ -713,6 +724,15 @@ def record_answered(
     - no index and no comment → ``error="answer_empty"`` (an answer that says
       nothing is not an answer).
     """
+    # Take the shared chat stream coordinate *before* the decision, outside the task write. Both the card's room
+    # and a separately bound answer surface use this coordinate. Forwarding can be delayed; provider times can differ.
+    from ouroboros.dialogue_store import stream_end
+    from ouroboros.store import StoreError
+
+    try:
+        chat_start = stream_end(drive_root, "chat")
+    except (OSError, StoreError):
+        chat_start = None  # keep the answer; a deferred first turn must report the gap, never guess a position
     stamp = utc_now_iso()
     outcome: Dict[str, Any] = {}
 
@@ -743,7 +763,7 @@ def record_answered(
             outcome.update({"ok": False, "error": "option_out_of_range", "state": state})
             return _KEEP
         block.update({
-            "state": STATE_ANSWERED, "answered_at": stamp,
+            "state": STATE_ANSWERED, "answered_at": stamp, "answer_chat_start": chat_start,
             "request_id": str(request_id or ""),
             "answer_source": str(answer_source or "web"), **({"answer_surface": dict(answer_surface)} if answer_surface else {}),
             "delivery": _delivery_debt(task_id, quiz_id, "answer"),

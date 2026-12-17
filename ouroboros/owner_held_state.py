@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import logging
 
+from ouroboros.answer_facts import AFTER_ANSWER, waiting_answer_context, with_answer_limits
 from ouroboros.chat_chain import _FULL_DIGEST, row_address
 from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, REPLY_SOURCE_SHA_KEY
 
@@ -12,6 +13,35 @@ _MAPS = ("held_owner_messages", "open_relays")
 DIRECT = "_owner_direct_delivery"  # this work's own accepted chat input; never follows the quote to another work
 REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped with carried when relaying the row
 ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
+
+
+def post_answer_context(ctx):
+    """Read the accepted answer intervals this work holds by value, without consulting a room."""
+    from ouroboros.owner_words import FIELD
+
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    held = getattr(ctx, "_held_owner_messages", None)
+    return waiting_answer_context(metadata, metadata.get(FIELD), metadata.get("owner_corpus"),
+                                  tuple(held.values()) if isinstance(held, dict) else ())
+
+
+def stored_answer_context(record, task_id):
+    """One persisted projection of restrictive evidence and interval completeness, with no new store read."""
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ, continued_answer_metadata
+    from ouroboros.owner_words import FIELD
+
+    gaps = []
+    metadata, held = record.get("metadata") or {}, record.get("held_owner_messages") or {}
+    if not (isinstance(metadata, dict) and isinstance(held, dict)):
+        return [], True
+    metadata = continued_answer_metadata(record, task_id, metadata, gaps)
+    local = waiting_answer_context(metadata) if not gaps else []
+    incomplete = bool(gaps or (WAITING_ANSWER_SEQ in metadata and len(local) != len(metadata["late_answer"][AFTER_ANSWER])))
+    if gaps:  # an unverified inline copy is not evidence of the opening's missing interval
+        metadata = {key: value for key, value in metadata.items() if key != "late_answer"}
+    return waiting_answer_context(metadata, record.get(FIELD, metadata.get(FIELD)),
+                                  metadata.get("owner_corpus") or record.get("owner_corpus"),
+                                  tuple(held.values())), incomplete
 
 
 def uncarried(row) -> dict:
@@ -29,12 +59,13 @@ def held_copy(row, root):
 
 def owner_source_row(row) -> dict:
     """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
+    from ouroboros.answer_facts import REBUILT_ANSWER_STAMP
     from ouroboros.place_arrivals import SourceProjection
 
     if isinstance(row, SourceProjection):
         row = row.source_body
     return {key: value for key, value in uncarried(row).items() if key not in {
-        "_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card", "_owner_corpus_copy"}}
+        "_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card", "_owner_corpus_copy", AFTER_ANSWER, REBUILT_ANSWER_STAMP}}
 
 
 def owner_row_identity(row) -> dict:
@@ -192,6 +223,7 @@ def merge_row(old, new):
         return new
     if standing(old) > standing(new):
         old, new = new, old
+    new = with_answer_limits(new, old.get(AFTER_ANSWER))
     prior, current = old.get("carried"), new.get("carried")
     first, latest = _reply_receipt(prior), _reply_receipt(current)
     if (old.get("_owner_source_root") == new.get("_owner_source_root")

@@ -122,10 +122,12 @@ def test_omitted_and_empty_selection_keep_the_canonical_body_and_touch_no_import
     omitted = _start(docs.ctx)
     empty = _start(docs.ctx, attachment_paths=[])
     assert omitted["status"] == empty["status"] == "started", (omitted, empty)
+    # Each fresh start checks the operations catalog for start claims, even without documents.
+    assert [call[0] for call in docs.engine.calls] == ["operations", "run"] * 2
     first, second = (call[2] for call in docs.engine.of("run"))
     assert "attachments" not in first and first == second
-    assert docs.engine.of("import") == docs.engine.of("operations") == []
-    assert "documents" not in omitted and not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
+    assert "documents" not in omitted and "documents" not in empty
+    assert not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
 
 
 def test_selected_document_is_imported_once_and_rides_the_recorded_run_body(docs):

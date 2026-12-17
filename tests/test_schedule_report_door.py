@@ -525,31 +525,45 @@ def test_a_cold_return_accepts_the_existing_selection_without_a_repeated_call(tm
     assert usage["wake_silent"] is True
 
 
-def test_the_schedulers_own_admission_of_an_older_template_confirms_its_run(q, monkeypatch, held):  # noqa: F811
+@pytest.mark.parametrize("has_origin", [True, False], ids=["host-followup", "unproven-template"])
+def test_the_schedulers_own_admission_of_an_older_template_confirms_its_run(q, monkeypatch, held, has_origin):  # noqa: F811
     """A template saved by an older Presence follow-up (its speaker and frozen ceiling by value) goes through the
-    real occurrence protocol; the task it admits binds the door from that receipt and ends as a quiet record."""
+    real occurrence protocol. The route and receipt let it end quietly; neither attests the old event.
+    The same template without the follow-up's origin must not acquire a Place or its report door."""
+    from ouroboros.safety_evidence import call_sources
     from ouroboros.tools.registry import ToolContext
 
     monkeypatch.setattr("supervisor.queue_schedules.in_worker_process", lambda: False)
 
+    speaker = {**SPEAKER, "observed_text": "Please check the report.",
+               "event": {**SPEAKER["event"], "source_event_id": "report-request", "account_id": "acct", "thread_id": ""}}
     template = {"type": "task", "text": "Check the reference report.", "chat_id": 1,
-                "metadata": {"presence": SPEAKER, "resource_intent": {"kind": "system_repo"}},
+                "metadata": {"presence": speaker, "resource_intent": {"kind": "system_repo"}},
                 "task_contract": {"capability_ceiling": ceiling()}}
     q.queue.upsert_scheduled_task(
         {"id": SCHEDULE, "name": "Glossary check", "enabled": True, "source": "task_followup",
          "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"}, "task": template},
-        writer_kind="consciousness", writer_metadata={"presence": SPEAKER},
+        writer_kind="consciousness", writer_metadata={"presence": speaker},
         host_followup={"followup_relation": {"kind": "independent"},
-                       "followup_origin": {"task_id": "", "root_task_id": ""}})
+                       "followup_origin": ({"task_id": "place-origin", "root_task_id": "place-origin"}
+                                           if has_origin else {})})
     q.queue.check_scheduled_tasks()
     q.queue.check_scheduled_tasks()
     [task] = q.pending
-    assert "capability_ceiling" in task["task_contract"] and task["metadata"]["presence"]["place_id"] == "place-1"
     registry = ToolRegistry(repo_dir=q.root, drive_root=q.root)
     ctx = ToolContext(repo_dir=q.root, drive_root=q.root, task_id=task["id"], task_contract=task["task_contract"],
                       task_metadata={**task["metadata"], "root_task_id": task["root_task_id"],
                                      "delegation_role": task["delegation_role"]})
     registry.set_context(ctx)
+    sources = call_sources([], task["metadata"], [])
+    assert not any("event" in row for row in sources)
+    if not has_origin:
+        assert "presence" not in task["metadata"]
+        assert getattr(ctx, "_schedule_door", None) is None
+        assert registry.get_schema_by_name("presence_finish") is None
+        return
+    assert "capability_ceiling" in task["task_contract"] and task["metadata"]["presence"] == speaker
+    assert any(row["source"] == "schedule_place_gap" for row in sources)
     assert ctx._schedule_door["token"] == task["metadata"]["schedule_occurrence"]["token"]
     safety_calls(monkeypatch)
     asked, replies = [], iter([{"content": REPORT}, door(answer_sha256=SELECTOR)])

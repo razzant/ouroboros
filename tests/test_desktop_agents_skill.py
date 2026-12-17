@@ -3777,11 +3777,11 @@ def _receipt(argv, recipient=None):
                                                     "messageId": "m-1"}}}).encode()
 
 
-def _wrapped(letter, sender="system"):
+def _wrapped(letter, sender="system", *, priority="MESSAGE_PRIORITY_HIGH"):
     """How Antigravity records a message ``agentapi send-message`` delivered (synthetic values, its exact shape)."""
     return ("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as "
             "important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] "
-            f"timestamp=2001-02-03T04:05:06Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={letter}\n"
+            f"timestamp=2001-02-03T04:05:06Z sender={sender} priority={priority} content={letter}\n"
             "</SYSTEM_MESSAGE>")
 
 
@@ -3873,6 +3873,316 @@ def test_antigravity_answers_only_from_a_transcript_read_to_its_end_and_keeps_al
 
     monkeypatch.setattr(c, "jsonl_after", rotate_after_read)
     assert ag.progress(mark, "x", "agy-1")[:2] == ("ambiguous", None)
+
+
+@pytest.fixture
+def antigravity_restart(skill, home, monkeypatch):
+    ag, c = skill.antigravity, skill.common
+    conv, corr = "test-restart", "dag-0123456789ab"
+    _antigravity(home, (conv, "Synthetic chat", "", 3, 50, "", "CASCADE_RUN_STATUS_IDLE", 0, 0))
+    monkeypatch.setattr(skill.connect, "sidecar_registered", lambda _: True)
+    monkeypatch.setattr(ag, "_launch_state", lambda _: ("ready", (1, "test-secret", ag.SIDECAR_PROTOCOL)))
+    log = ag.transcript(conv)
+    log.parent.mkdir(parents=True)
+    _rollout(log, {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "step_index": 2,
+                   "content": "Previous answer."})
+    letter = c.signed_text("Check the example.", room="Main", corr_id=corr, hop=1,
+                           program="antigravity", session_id=conv, workspace="/example")
+    ours = {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "step_index": 3, "content": _wrapped(letter)}
+    notice = {**ours, "step_index": 4, "content": _wrapped(
+        "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a "
+        "subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please "
+        "check on status and restart as needed.", priority="MESSAGE_PRIORITY_LOW")}
+    answer = {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "step_index": 5,
+              "content": "Example checked."}
+
+    def mark():
+        row, refusal, held = ag.target(conv, home / "state")
+        assert row and not refusal and not held
+        return {**ag.watermark(row), "letter_sha256": c.letter_digest(letter)}
+
+    def watch(mark):
+        return ag.progress(json.loads(json.dumps(mark)), corr, conv)
+
+    def status(value, busy=0):
+        with contextlib.closing(sqlite3.connect(ag.app_dir() / "conversation_summaries.db")) as conn, conn:
+            conn.execute("UPDATE conversation_summaries SET status = ?, not_fully_idle = ? WHERE conversation_id = ?",
+                         (value, busy, conv))
+
+    return SimpleNamespace(log=log, ours=ours, notice=notice, answer=answer, mark=mark, watch=watch, status=status)
+
+
+@pytest.mark.parametrize("reading", ["whole", "pages", "growing"])
+def test_antigravity_restart_notice_preserves_reply(antigravity_restart, skill, monkeypatch, reading):
+    chat = antigravity_restart
+    mark = chat.mark()
+
+    def pending(mark):
+        state, text, recorded = chat.watch(mark)
+        assert (state, text) == ("running", None)
+        return recorded
+
+    if reading == "pages":
+        read_after = skill.common.jsonl_after
+
+        def one_row(path, offset):
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                width = len(handle.readline())
+            return read_after(path, offset, max_bytes=width or 1)
+
+        monkeypatch.setattr(skill.common, "jsonl_after", one_row)
+        _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+        mark = pending(pending(mark))
+    elif reading == "growing":
+        _rollout(chat.log, chat.ours)
+        mark = pending(mark)
+        assert pending(mark) == mark  # no complete next step yet
+        with chat.log.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(chat.notice))
+        assert pending(mark) == mark  # the writer still owes the newline
+        with chat.log.open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+        mark = pending(mark)
+        assert pending(mark) == mark
+        _rollout(chat.log, chat.answer)
+    else:
+        _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+    assert chat.watch(mark)[:2] == ("replied", "Example checked.")
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-preamble", "quote", "trailing-space", "non-utc", "invalid-date", "sender", "priority", "body-tail",
+    "different-reason", "unfinished", "source", "type", "ordinary-sdk", "person", "peer", "tool-between", "gap",
+    "skipped-step", "unfinished-letter", "quoted-letter", "auto-resume", "gap-after-notice",
+    "notice-before-letter", "two-notices", "letter-again-first", "letter-again-later", "text-before-notice",
+])
+def test_antigravity_restart_notice_keeps_other_boundaries(antigravity_restart, skill, case):
+    chat = antigravity_restart
+    ours, notice, answer, mark = chat.ours, chat.notice, chat.answer, chat.mark()
+    text = notice["content"]
+    person = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": text}
+    tool = {"type": "RUN_COMMAND", "source": "MODEL", "status": "DONE", "content": "Tool output."}
+    rows = {
+        "wrong-preamble": ({**notice, "content": text.replace("The following", "A note")},),
+        "quote": ({**notice, "content": f"Quoted notice: {text}"},),
+        "trailing-space": ({**notice, "content": text + "\n"},),
+        "non-utc": ({**notice, "content": text.replace("06Z", "06+00:00")},),
+        "invalid-date": ({**notice, "content": text.replace("02-03", "02-30")},),
+        "sender": ({**notice, "content": text.replace("sender=system", "sender=user")},),
+        "priority": ({**notice, "content": text.replace("PRIORITY_LOW", "PRIORITY_HIGH")},),
+        "body-tail": ({**notice, "content": text.replace("as needed.", "as needed. More.")},),
+        "different-reason": ({**notice, "content": text.replace("server restart", "a timeout")},),
+        "auto-resume": ({**notice, "content": text.replace("If you want", "Please resume your work. If you want")},),
+        "skipped-step": (notice,),
+        "unfinished": ({**notice, "status": "RUNNING"},),
+        "source": ({**notice, "source": "SYSTEM_SDK"}, notice),
+        "type": ({**notice, "type": "TOOL_RESULT"}, notice),
+        "ordinary-sdk": ({**notice, "source": "SYSTEM_SDK"},),
+        "person": (notice, person),
+        "peer": (notice, {**ours, "content": _wrapped("A different letter.")}),
+        "tool-between": (tool, notice),
+        "gap": ([], notice),
+        "two-notices": (notice, notice),
+        "letter-again-first": (ours, notice),
+        "letter-again-later": (notice, ours),
+        "text-before-notice": ({**answer, "content": "First words."}, notice),
+    }
+    if case == "notice-before-letter":
+        _rollout(chat.log, notice, ours, notice, answer)
+    elif case == "unfinished-letter":
+        _rollout(chat.log, {**ours, "status": "RUNNING"}, notice, answer)
+    elif case == "quoted-letter":
+        _rollout(chat.log, {**ours, "content": "A quote: " + ours["content"]}, notice, answer)
+    elif case == "gap-after-notice":
+        _rollout(chat.log, ours, notice)
+        state, _, mark = chat.watch(mark)
+        assert state == "running"
+        _rollout(chat.log, {**answer, "step_index": 6})
+    else:
+        # A duplicate index would itself withhold the reply, hiding a broken input boundary.
+        first = 5 if case == "skipped-step" else 4
+        tail = ({**row, "step_index": i} if isinstance(row, dict) else row
+                for i, row in enumerate((*rows[case], answer), first))
+        _rollout(chat.log, ours, *tail)
+    if case in ("source", "type"):
+        assert skill.antigravity._canonical_body(rows[case][0], "LOW") is None
+    expected = {"ordinary-sdk": ("replied", "Example checked."), "text-before-notice": ("replied", "First words.")}
+    assert chat.watch(mark)[:2] == expected.get(case, ("ambiguous", None))
+
+
+@pytest.mark.parametrize("reason", ["busy", "unknown", "null-idle-flag", "missing-anchor", "old-mark", "partial-line"])
+def test_antigravity_restart_notice_requires_a_proven_idle_anchor(antigravity_restart, reason):
+    chat = antigravity_restart
+    if reason == "busy":
+        chat.status("CASCADE_RUN_STATUS_IDLE", busy=1)
+    elif reason == "unknown":
+        chat.status("UNKNOWN_IDLE")
+    elif reason == "null-idle-flag":
+        chat.status("IDLE", busy=None)
+    elif reason == "missing-anchor":
+        chat.log.rename(chat.log.with_name("early-missing.jsonl"))
+    elif reason == "partial-line":
+        with chat.log.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "USER_INPUT", "content": "Concurrent input."}))
+    mark = chat.mark()
+    chat.status("CASCADE_RUN_STATUS_IDLE")  # idle when we collect the answer in every case
+    if reason == "old-mark":
+        mark.pop("pre_send_state", None)
+        _rollout(chat.log, chat.ours)
+        state, _, mark = chat.watch(mark)
+        assert state == "running"
+    else:
+        if reason == "partial-line":
+            with chat.log.open("a", encoding="utf-8") as handle:
+                handle.write("\n")
+        _rollout(chat.log, chat.ours)
+    _rollout(chat.log, chat.notice, chat.answer)
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("status,busy", [("UNKNOWN_IDLE", 0), ("IDLE", None), ("IDLE", 1)])
+def test_antigravity_restart_waits_for_idle_between_fragments(antigravity_restart, status, busy):
+    chat = antigravity_restart
+    mark = chat.mark()
+    _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+    chat.status(status, busy)
+    state, text, mark = chat.watch(mark)
+    assert (state, text) == ("running", None)
+    _rollout(chat.log, {**chat.answer, "step_index": 6, "content": "Second fragment."})
+    chat.status("IDLE")
+    assert chat.watch(mark)[:2] == ("replied", "Example checked.\nSecond fragment.")
+
+
+@pytest.mark.parametrize("prior", [{"type": "USER_INPUT", "source": "USER_EXPLICIT"}, {"status": "RUNNING"},
+                                   {"step_index": 1}],
+                         ids=["unanswered", "interrupted", "missing-step"])
+def test_antigravity_restart_needs_a_finished_previous_reply(antigravity_restart, prior):
+    chat = antigravity_restart
+    chat.log.write_bytes(b"")
+    _rollout(chat.log, {**chat.answer, "content": "Previous turn.", "step_index": 2, **prior})
+    mark = chat.mark()
+    _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["together", "newline-first"])
+def test_antigravity_restart_keeps_an_incomplete_anchor_closed(antigravity_restart, split):
+    chat = antigravity_restart
+    chat.log.write_bytes(chat.log.read_bytes().rstrip(b"\r\n"))
+    mark = chat.mark()
+    with chat.log.open("ab") as handle:
+        handle.write(b"\n")
+    if split:
+        state, _, mark = chat.watch(mark)
+        assert state == "queued" and mark["offset"] == chat.log.stat().st_size
+    _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("earlier", [{"type": "USER_INPUT", "content": "Other input.", "step_index": 3}, []],
+                         ids=["input", "gap"])
+def test_antigravity_restart_anchor_keeps_activity_during_target_lookup(antigravity_restart, skill, monkeypatch, earlier):
+    ag, chat = skill.antigravity, antigravity_restart
+    start, summaries = chat.log.stat().st_size, ag._summaries
+
+    def concurrent(*args, **kwargs):
+        # The completed fragment alone would make this look like a clean anchor on the next read.
+        _rollout(chat.log, earlier, {**chat.answer, "step_index": 4, "content": "Other turn's first fragment."})
+        return summaries(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ag, "_summaries", concurrent)
+        mark = chat.mark()
+    assert mark["offset"] == start
+    state, _, mark = chat.watch(mark)
+    assert state == "queued" and mark["offset"] == chat.log.stat().st_size
+    _rollout(chat.log, {**chat.ours, "step_index": 5}, {**chat.notice, "step_index": 6},
+             {**chat.answer, "step_index": 7})
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_antigravity_restart_watcher_returns_only_its_own_reply_once(antigravity_restart, skill, monkeypatch,
+                                                                   tmp_path, other):
+    chat, sent, returned = antigravity_restart, [], []
+
+    def send(row, text, **kwargs):
+        sent.append(text)
+        return skill.common.DELIVERED_WAITING, "accepted"
+
+    monkeypatch.setattr(skill.antigravity, "send", send)
+    service = skill.service.Service(tmp_path / "state", late_result=lambda r: returned.append(r) or (200, {"ok": True}))
+    service.port = 1  # publish a fixture epoch; the transport above stays entirely in memory
+    service._open_epoch()
+    monkeypatch.setattr(service, "_live_epoch", lambda: service.epoch)
+    ctx = _ReturningCtx()
+    result = service.send(ctx, "antigravity", "test-restart", "Check the example.", wait_sec=0)
+    corr = result["correlation_id"]
+    assert len(sent) == 1 and result["status"] == "delivered_waiting", result
+    _rollout(chat.log, {**chat.ours, "content": _wrapped(sent[0])}, chat.notice)
+    service.watch_once()
+    assert not returned and service.outbox.get(corr)["state"] == "waiting_reply"
+    if other:
+        _rollout(chat.log, {**chat.ours, "step_index": 5})
+    _rollout(chat.log, {**chat.answer, "step_index": 6 if other else 5})
+    service.outbox.transition(corr, expires_at="2000-01-01T00:00:00+00:00")  # final look, even during backoff
+    service.watch_once()
+    assert service.watch_once() == 0 and len(sent) == 1
+    assert service.outbox.get(corr)["status"] == ("reply_ambiguous" if other else "delivered_replied")
+    assert [(r["call_ref"], r["report_id"], r["text"]) for r in returned] == (
+        [] if other else [(ctx.call_ref, corr, "Example checked.")])
+
+
+def test_antigravity_restart_rotation_before_the_letter_preserves_an_ordinary_reply(antigravity_restart):
+    chat = antigravity_restart
+    mark = chat.mark()
+    chat.log.rename(chat.log.with_name("old.jsonl"))
+    _rollout(chat.log, chat.ours, chat.answer)
+    assert chat.watch(mark)[:2] == ("replied", "Example checked.")
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["replace", "truncate"])
+@pytest.mark.parametrize("restart", [True, False], ids=["notice", "ordinary"])
+def test_antigravity_restart_rotation_during_read_before_letter(antigravity_restart, skill, monkeypatch,
+                                                               replace, restart):
+    chat, read = antigravity_restart, skill.common.jsonl_after
+    mark = chat.mark()
+    _rollout(chat.log, {"type": "USER_INPUT", "content": "Concurrent input."})
+
+    def rotate(path, offset):
+        if replace:
+            result = read(path, offset)
+            path.rename(path.with_name("retired.jsonl"))
+            path.touch()
+            return result
+        path.write_bytes(b"")
+        return read(path, offset)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(skill.common, "jsonl_after", rotate)
+        state, text, mark = chat.watch(mark)
+    assert (state, text, mark["offset"], mark["mixed"]) == ("queued", None, 0, True)
+    _rollout(chat.log, chat.ours, *([chat.notice] if restart else []), chat.answer)
+    assert chat.watch(mark)[:2] == (("ambiguous", None) if restart else ("replied", "Example checked."))
+
+
+@pytest.mark.parametrize("change", ["replaced-before-letter", "replaced-after-letter", "truncated-after-notice"])
+def test_antigravity_restart_notice_requires_transcript_continuity(antigravity_restart, change):
+    chat = antigravity_restart
+    mark = chat.mark()
+    if change != "replaced-before-letter":
+        _rollout(chat.log, chat.ours)
+        if change == "truncated-after-notice":
+            _rollout(chat.log, chat.notice)
+        state, _, mark = chat.watch(mark)
+        assert state == "running"
+    if change == "truncated-after-notice":
+        chat.log.write_text("", encoding="utf-8")
+    else:
+        chat.log.rename(chat.log.with_name("replaced.jsonl"))
+        _rollout(chat.log, chat.ours, chat.notice, chat.answer)
+    assert chat.watch(mark)[:2] == ("ambiguous", None)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the stand-in agentapi is a POSIX script")

@@ -654,7 +654,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission,
     )
 
-    close_repo_writer_admission(f"managed_update:{reason}")
+    import uuid
+
+    restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
+    close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
     blocked = drain_repo_writers()
     if blocked:
@@ -671,14 +674,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
         return [f"saved_work_handoff:{type(exc).__name__}: {exc}"]
     preserve_running_task_ids: set[str] = set()
     return_ids: set[str] = set()
-    if reason != "manual_rollback":
+    if restart_transaction_id:
         try:
-            import uuid
-
             from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
             from ouroboros.owner_wait import prepare_owner_wait_handoffs
 
-            restart_transaction_id = uuid.uuid4().hex
             owner_wait_ids = prepare_owner_wait_handoffs(
                 DRIVE_ROOT, worker_state.RUNNING, restart_transaction_id,
             )
@@ -694,9 +694,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
             # The update's restart returns active work and the runnable queue (#1563), its list taken once the
             # durable admissions already writing settled; it names no RETURNS_NAMED (#2799).
             return_ids = returns.prepare_restart_returns(
-                DRIVE_ROOT, worker_state.RUNNING, name_queue_returns(worker_state.PENDING),
+                DRIVE_ROOT, worker_state.RUNNING,
+                name_queue_returns(worker_state.PENDING, update_return_id=restart_transaction_id),
                 transaction_id=restart_transaction_id, direct=worker_state.direct_chat_turns(),
-                owner_wait_ids=owner_wait_ids, delegate_ids=preserve_running_task_ids)
+                owner_wait_ids=owner_wait_ids, delegate_ids=preserve_running_task_ids, quiz_reader=False)
         except Exception as exc:
             open_repo_writer_admission()
             log.warning("Managed update owner-wait handoff preparation failed", exc_info=True)
@@ -735,7 +736,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
     update_returns["quiesced"] = not blockers
-    if not blockers and reason != "manual_rollback":  # a helper started after the returns were named (#3192);
+    if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
         returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
@@ -1018,7 +1019,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         write_update_tx,
     )
     from supervisor.update_recovery import assisted_dispatch_refusal
-    from supervisor.workers import close_repo_writer_admission, kill_workers_for_update
+    from supervisor.workers import handoff_repo_writer_admission, kill_workers_for_update
 
     branch = BRANCH_DEV
     base_sha = str(plan.get("base_sha") or "")
@@ -1095,7 +1096,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         "resolution_attempts": 0,
         **({"failed_update_ref": prior_attempt_ref} if prior_attempt_ref else {}),
     })
-    close_repo_writer_admission(assisted_writer_gate_reason(tx))
+    handoff_repo_writer_admission(assisted_writer_gate_reason(tx), replacing="managed_update:smart")
     if not ensure_assisted_resolver_ready(base_sha):
         blockers = kill_workers_for_update(
             result_reason="Assisted update resolver did not become ready.",
@@ -1237,6 +1238,9 @@ def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONRes
         )
     tx["pre_restart_smoke"] = "passed"
     write_update_tx(tx)
+    from supervisor.update_quiz_turn import bind_apply_quiz_reader
+
+    bind_apply_quiz_reader(merge_commit)
     return _restart_response(request, strategy="auto_merge", plan=plan)
 
 
@@ -1500,6 +1504,9 @@ def _apply_replace_recovery_fenced(
                 )
             tx["pre_restart_smoke"] = "passed"
             write_update_tx(tx)
+        from supervisor.update_quiz_turn import bind_apply_quiz_reader
+
+        bind_apply_quiz_reader(expected_target_sha)
         return _restart_response(request, strategy="replace", plan=plan2,
                                  keep_branch=str(payload.get("keep_branch") or ""), handoff=handoff)
     except Exception as exc:

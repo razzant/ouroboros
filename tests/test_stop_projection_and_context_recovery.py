@@ -122,6 +122,7 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
         "promotion_intent": {"huge": "b" * 50000},
         "mutation_evidence": {"huge": "c" * 50000}, "plan_record": {"huge": "d" * 50000},
         "held_owner_messages": [{"text": "e" * 50000}], "work_order_room_words": "f" * 50000,
+        "_update_quiz_post_answer": {"rows": [{"text": "limit" * 10000}]},
         "park_task": {"text": "g" * 50000},
         "budget_pause": {"state": "paused", "reason": "budget", "park_task": {"text": "h" * 50000}},
         "metadata": {
@@ -139,7 +140,7 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     assert compact["metadata"]["continuation"] == {"predecessor_task_id": "p0"}
     assert "park_task" not in compact["budget_pause"] and "input_manifest" not in compact["metadata"]
     for dropped in ("promotion_intent", "mutation_evidence", "plan_record",
-                    "held_owner_messages", "work_order_room_words", "park_task"):
+                    "held_owner_messages", "_update_quiz_post_answer", "work_order_room_words", "park_task"):
         assert dropped not in compact
     assert "wake_observation" not in compact["metadata"] and "task_contract" not in compact["metadata"]
 

@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import build_task_contract, normalize_allowed_resources
 from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
-from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS
+from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, without_place_carrier
 from ouroboros.utils import atomic_write_json, in_worker_process, read_json_dict, utc_now_iso
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from supervisor.schedule_time import (
@@ -613,10 +613,8 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
         owner_chat_id = None
     session_id = str(template.get("session_id") or f"schedule-{record.get('id') or task_id}")
     raw_metadata = template.get("metadata") if isinstance(template.get("metadata"), dict) else {}
-    metadata = {
-        key: value for key, value in dict(raw_metadata).items()
-        if key not in RESERVED_TEMPLATE_FIELDS
-    }
+    metadata = without_place_carrier(record, {  # a Presence carrier is the host's alone to give a run
+        key: value for key, value in dict(raw_metadata).items() if key not in RESERVED_TEMPLATE_FIELDS})
     task = {
         "id": task_id,
         "type": "task",

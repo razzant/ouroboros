@@ -134,7 +134,7 @@ def _marks_text(marks: List[Dict[str, Any]], part=_rendered) -> str:
     for mark in marks:
         entry = [f"- [{mark['scope']}; {mark['room']}] " + _indented(mark["text"]).lstrip()
                      + f" — marked by {mark['by']} on {mark['date']}; target {mark['target']}; "
-                     + (f"also shown after a task's first call matching {mark['anchor']}; " if mark.get("anchor") else "")
+                     + (f"tied to {mark['anchor']}; " if mark.get("anchor") else "")
                      + f"id {mark['id']}"]
         if mark.get("quote"):
             entry.append(f"{INDENT}quote: " + _indented(mark["quote"]).lstrip())

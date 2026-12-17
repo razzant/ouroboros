@@ -147,8 +147,9 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # #5459 updates only review_reference on the two aliases: a linked record is required, and an unsent
     # start or the first Light reading may cost.
     # #5098 changes only the vcs_restore description and the help for confirm and paths.
+    # Both aliases describe per-call tests and the paths of overridden index entries when paths are omitted.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "2b4c2f073ccef8c5f1ae1463e1ecca116f2991cc05ed3904178656e6a7f8ded5"
+        "6cb2ada75e158fd3d55db5a8b1b716c654fcc927794473f2ab4d8983031470ce"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

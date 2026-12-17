@@ -198,8 +198,8 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     stops its run; only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). A start whose
     answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
     there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
-    one-file copy goes, here and, once the session ended there, on the host the way every staged copy is retired
-    (``remote_retirement.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
+    one-file copy goes here; a claimed start's proven refusal leaves its permission and staged copy to ordinary
+    maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
     import pathlib
     import shutil
     import subprocess
@@ -209,7 +209,9 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     from ouroboros import config, remote_deadline, remote_engines, remote_stops
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody import TERMINAL_STATES  # the engine's own terminal words
+    from ouroboros.delegate_engine_claims import armed, start_claim_policy
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_pause import OwnerPauseRefused, run_operation
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     invocation = f"test-{uuid.uuid4().hex[:12]}"
@@ -243,29 +245,45 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
               "category": "connection_test"}
     operation = UsageScope(task_id=invocation, root_task_id=invocation, category="connection_test",
                            non_task_operation=True, source=remote_stops.SWEEP_OWNED_SOURCE)
-    state, detail, handle = "", {}, {}
-    try:
-        try:  # its durable start intent, before anything leaves (``record_start_requested``)
-            with usage_scope(operation):
-                landed, why = custody.record_start_requested(data, run_id="", **record), ""
+
+    def register():
+        why = ""
+        try:
+            landed = custody.record_start_requested(data, run_id="", **record, **claim_fields)
         except Exception as exc:
             landed, why = False, f" ({type(exc).__name__})"
         if not landed:
-            return {"name": name, "harness": harness, "ok": False, "code": "test_start_unrecorded", "message": (
-                f"This test's start could not be recorded on this computer first{why}, so nothing was sent.")}
+            raise ClaudexorUnavailable("test_start_unrecorded",
+                f"This test's start could not be recorded on this computer first{why}, so nothing was sent.")
+
+    state, detail, handle = "", {}, {}
+    try:
+        # ``gateway`` already handshook this tunnel. A claimed probe publishes inside its send lease.
+        claim_fields, claimed = start_claim_policy(client, first=True)
         try:
-            handle = client.start_run(request, idempotency_key=invocation)
-        except ClaudexorUnavailable as exc:
-            if getattr(exc, "unsent", False):  # this start call never let its POST leave: no session there
+            if claimed:
+                send = armed(data, invocation, invocation, client.start_run, first=True, required=True, register=register)
+                with usage_scope(operation):
+                    handle = run_operation(operation, send, request, idempotency_key=invocation)
+            else:
+                with usage_scope(operation):
+                    register()
+                handle = client.start_run(request, idempotency_key=invocation)
+        except (ClaudexorUnavailable, OwnerPauseRefused) as exc:
+            code = getattr(exc, "code", str(exc) or "test_start_held")
+            if code == "test_start_unrecorded":
+                return {"name": name, "harness": harness, "ok": False, "code": code, "message": str(exc)}
+            if not claimed and getattr(exc, "unsent", False):
                 remote_stops.resolve_unsent_start(data, record, basis="its start was refused before its POST left",
                                                   expected_phase=None)  # proven by this very call, not by an old read
                 remote_deadline.end(invocation, "test_session")
-            elif getattr(exc, "definite_refusal", False) and not remote_deadline.accepted_job(exc)[0]:
+            elif (not claimed and getattr(exc, "definite_refusal", False)
+                  and not remote_deadline.accepted_job(exc)[0]):
                 custody.emit(data, custody.START_FAILED, {"run_id": "", "task_id": invocation, "project_id": "",
                                                           "invocation_id": invocation, "definite": True,
-                                                          "reason": f"remote_start_refused_{exc.code}"})
+                                                          "reason": f"remote_start_refused_{code}"})
             # Any other answer may hide an accepted start: it stays pending, looked for on its own store by the sweep.
-            return {"name": name, "harness": harness, "ok": False, "code": exc.code, "message": str(exc)[:600],
+            return {"name": name, "harness": harness, "ok": False, "code": code, "message": str(exc)[:600],
                     **_host_copy(client, invocation, handle, ended=False)}
         run = _bind_test_run(data, client, record, handle)
         run_id = str(handle.get("runId") or handle.get("jobId") or "")

@@ -1132,7 +1132,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
 
 def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.Path, task_id: str,
                     unattended: bool = False, on_unavailable: Optional[Callable[[Exception], None]] = None,
-                    deferred: Optional[set] = None) -> Dict[str, Any]:
+                    deferred: Optional[set] = None, decide_claim: bool = False) -> Dict[str, Any]:
     """Settle, at $0, every pending seat whose answer already exists — through the shared
     recorded-actor collector (``review_operation.collect_recorded_review_actor``, the skill
     review's precedent): the live join with the worker that still owns the seat, the settled
@@ -1142,17 +1142,20 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
     a missing checkpoint proves no send only for a session requiring one, after its dispatcher dies.
     Other lost custody stays pending and unresolved (03, D6). Source errors leave the seat pending, not its
     siblings. Contention keeps the after-end pass due; other source errors rest after examination.
-    Only that unattended pass leaves Settings' last execution unchanged."""
+    Only that unattended pass leaves Settings' last execution unchanged. Only the addressed author's
+    tool call may seek a decision on an original start; sender proof and controls still apply."""
     from ouroboros import store
     from ouroboros.review_seat_outcome import raise_review_read_contention
 
     current = dict(record)
+    own_read = decide_claim and not unattended and getattr(ctx, "task_id", None) == task_id
     ledger_seats = {}
     for ask, participant in list(plan_record.pending_participants(record)):
         ask_id, retry_key, seat_id = ask["ask_id"], str(ask.get("retry_key") or ""), participant["seat_id"]
         row = None
         try:
-            row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended)
+            row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended,
+                                           decide_claim=own_read and not participant.get("superseded_operation_ids"))
             needs_refusal = row is None or row.get("operation_state") == "custody_lost" or (
                 row.get("failure_code") == "plan_dispatch_controller_lost_before_checkpoint")
             refusal = {}

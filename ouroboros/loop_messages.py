@@ -223,27 +223,34 @@ def _record_owner_directive(
     stable_id = str(msg_id or "").strip()
     client, room = (str((origin or {}).get(key) or "") for key in ("client_message_id", "chat_id"))  # unique per room
     digest = (origin or {}).get("row_sha256")
+    from ouroboros.answer_facts import accepted_answer_stamp
+    from ouroboros.owner_source import conflicting_living_card_alias, same_answer_submission
     from ouroboros.safety_evidence import trusted_mail_kind
     direct_kind = trusted_mail_kind((origin or {}).get("mail_kind"), source=source) if not carried else ""
+    stamp = accepted_answer_stamp(origin, retained=True)
     for known in directives:
-        if isinstance(known, dict) and (digest or known.get("row_sha256")):
+        if not isinstance(known, dict):
+            continue
+        if digest or known.get("row_sha256"):
             if digest != known.get("row_sha256"):
                 continue
-            if not carried:
-                known.pop("carried", None)
-                if direct_kind and known.get("source") == "owner_mailbox":
-                    known["mail_kind"] = direct_kind
             from ouroboros.delegated_owner_projection import proved_words
             known.update(proved_words(known, words if isinstance(words, str) else content, origin or {}))
-            return
-        if isinstance(known, dict) and ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
+        elif not ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
                 client and str(known.get("client_message_id") or "") == client
                 and room in ("", str(known.get("chat_id") or room)))):
-            if not carried:
-                known.pop("carried", None)
-                if direct_kind and known.get("source") == "owner_mailbox":
-                    known["mail_kind"] = direct_kind
-            return
+            continue
+        elif conflicting_living_card_alias(known, {**(origin or {}), "reply_to": reply_to}):
+            continue
+        if stamp and not same_answer_submission(known, origin or {}):
+            continue  # a delivery alias is not the same accepted answer
+        if not carried:
+            known.pop("carried", None)
+            if direct_kind and known.get("source") == "owner_mailbox":
+                known["mail_kind"] = direct_kind
+        for key, value in stamp.items():
+            known.setdefault(key, value)
+        return
     try:
         frozen_content = json.loads(json.dumps(content, ensure_ascii=False, default=str))
     except (TypeError, ValueError):
@@ -336,7 +343,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
 
     Drafted and continued work seed the retained owner corpus. Ordinary stamped first
     turns are ``initial_user`` (``run_origin``'s ``owner_ingress``). Unstamped turns
-    and host-composed ``ui_control`` turns use ``initial_text``. An agent-note opening stays outside this corpus. A late quiz or
+    and host-composed ``ui_control`` turns use ``initial_text``. An agent-note opening stays outside the corpus. A late quiz or
     living-card press without words is ``owner_press``. A living form with words is
     ``owner_mailbox``. An unavailable living submission or an unresolved late quiz answer
     is ``owner_card_input``. A private Presence quiz with words uses ``owner_quiz_answer``. Confirmed place
@@ -348,11 +355,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
     existing = getattr(ctx, "_owner_directives", None)
     if isinstance(existing, list) and existing:
         return
-    if getattr(ctx, "_admission_author", None):
-        return  # the note is visible in the dialogue, not an opening owner input
-    metadata = getattr(ctx, "task_metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    if program := getattr(ctx, "_admission_author", None):
+        # Safety reads the opening under the recorded program's identity, never as an owner input.
+        content = next((row.get("content") for row in messages
+                        if isinstance(row, dict) and row.get("role") == "user"), None)
+        ctx._program_opening = (program.get("row_address"), content)
+        return
+    from ouroboros.answer_facts import accepted_answer_stamp, answer_source, card_input, unrecorded_entry_input
     from ouroboros.chat_references import corpus_reply_target
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
@@ -363,6 +372,11 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
         place_confirmed_words, reply_target, scheduled_text_items, task_schedule_items,
     )
     from ouroboros.presence_message_facts import place_row_facts
+    from ouroboros.safety_evidence import FOCUS_OPENING
+    from ouroboros.schedule_contract import local_quiz_opening_metadata
+
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = local_quiz_opening_metadata(metadata if isinstance(metadata, dict) else {})
 
     def schedule_text() -> None:  # the schedule this run fired from, then what its tree carried (a helper's field)
         for item in (*scheduled_text_items(metadata, getattr(ctx, "task_contract", None)), *task_schedule_items({"metadata": metadata})):
@@ -374,7 +388,8 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
         # The named owner ingress carries the host-bound answer snapshot: its human words are authority, the card
         # rides beside them; the source-work link in the model's frame and the external request are context.
         _loop()._record_owner_directive(ctx, source=answer_source(answered), content=late_answer_owner_text(answered),
-                                      origin={"source_task_id": late["task_id"], "quiz_id": late["quiz_id"], "ts": answered.get("answered_at")},
+                                      origin={"source_task_id": late["task_id"], "quiz_id": late["quiz_id"], "ts": answered.get("answered_at"),
+                                              **accepted_answer_stamp(answered)},
                                       reply_to=answered_card_reply(answered, late["task_id"]), attachments=answered.get("attachments"))
         return
     author = metadata.get("objective_author")
@@ -399,7 +414,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited") if row.get(key)},
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited") if row.get(key)}, **accepted_answer_stamp(row, retained=True),
                             **({"mail_kind": mail_kind} if mail_kind else {}),
                             **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
@@ -434,7 +449,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 opening_kind = opening_card_mail_kind(submitted)
                 _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
                         reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
-                                                                   **{key: submitted.get(key) for key in ("source_task_id", "quiz_id")},
+                                                                   **{key: submitted.get(key) for key in ("source_task_id", "quiz_id")}, **accepted_answer_stamp(submitted, retained=True),
                                                                    **({"mail_kind": opening_kind} if opening_kind else {})},
                         attachments=submitted.get("attachments"))  # a late answer's Reply files, words or none
                 break
@@ -446,7 +461,8 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 content = metadata["origin_message_text"]
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
-                                            if stamped and door.get("row_sha256") else None,
+                                            if stamped and door.get("row_sha256") else {FOCUS_OPENING: metadata.get(
+                                                "presence_event_identity")} if not stamped and focus else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()

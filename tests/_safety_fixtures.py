@@ -6,6 +6,14 @@ from unittest.mock import Mock
 import pytest
 
 
+def legacy_living_form(value, *, asker="elm-desk", card_id="card_0123456789abcdef"):
+    # Pre-#3769 living_card_input kept values beside their flattened text, with no typed-fields record.
+    return {"source": "owner_mailbox", "content": str(value), "source_task_id": asker,
+            "reply_to": {"address": f"card {card_id} of task {asker}", "author": f"Ouroboros, task {asker}",
+                         "card_id": card_id, "text": "Choose a plot\nSave", "pressed_label": "Save",
+                         "submitted_values": {"plot": value}}}
+
+
 def reset_safety_stores():
     """Forget every work's returned, held and judged calls, in place."""
     from ouroboros import safety_records

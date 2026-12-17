@@ -1478,13 +1478,13 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
         except (ValueError, LookupError) as exc:
             return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)],
                                     effect="No reviewer was dispatched.")
-    try:  # An unreadable record still returns this answer and its cost, with no delivery receipt for it.
-        record = load_record(ledger_root(ctx), str(payload.get("record_id") or "")) if payload.get("record_id") else None
+    deliver = payload.get("durable") is not False or (review_reference is None and not payload.get("reused"))
+    try:
+        record = load_record(ledger_root(ctx), str(payload["record_id"])) if deliver and payload.get("record_id") else None
     except (OSError, ValueError):
         record = None
     # The receipt covers only the rows this text rendered and the verdict a settled result payload named.
-    told = str(payload.get("aggregate") or "") if payload.get("state") == "settled" and str(
-        (payload.get("review_reference") or {}).get("surface") or "") == "result" else ""
+    told = payload.get("aggregate", "") if payload.get("state") == "settled" and (payload.get("review_reference") or {}).get("surface") == RESULT else ""
     return publish_delivery(ctx, text, record, rendered_rows=payload.get("rows") or [],
                             rendered_verdict=told) if record else text
 

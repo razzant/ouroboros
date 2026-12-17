@@ -701,7 +701,7 @@ def _finish_assisted_or_smoke(server, finalize, ready, body_stop, stopping):
             # Between lock acquisitions, Stop and replacement of the exact transaction can still win.
             while not stopping():
                 dispatch = boot.dispatch_status(boot.needs_slot)
-                if dispatch != "waiting" or deferred_resolver_changed(boot):
+                if deferred_resolver_changed(boot) or dispatch != "waiting":
                     clear_assisted_wait(body_stop)
                     ready = dispatch == "ready"
                     break
@@ -712,6 +712,7 @@ def _finish_assisted_or_smoke(server, finalize, ready, body_stop, stopping):
                     return {}, None
         return {}, None
     finally:
+        boot.clear_quiz_wait()
         assisted_boot.reset(token)
 
 

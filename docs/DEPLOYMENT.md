@@ -589,8 +589,10 @@ Supervisor route checks.
   returned DANGEROUS call of any tool through once in Cyber Pro. `release_after_dangerous`: an employee's
   answered card holding the exact words and destination (any other call: the exact call) releases
   a returned DANGEROUS call, which outside that Cyber exit waits for it. `release_unjudged`: the
-  same card releases a call without a verdict. A card may precede the send; it proves no
-  assessment. Closed exits leave a returned call refused, or an unjudged call waiting for a check.
+  same card can release a call without a verdict. Both card exits require a current answer: later or
+  unordered employee input requires a reading; an unavailable checker cannot release a stale card.
+  A card may precede the send; it proves no assessment. Closed exits leave a returned call refused,
+  or an unjudged call waiting for a check.
   Under every list, a later message or card answer of the employee in the same work earns a waiting
   or repeated flagged call one new reading on new evidence, not a release.
   Unretained verdicts still prevent unchecked release in the same context; losing all state

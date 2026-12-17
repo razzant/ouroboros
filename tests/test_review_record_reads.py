@@ -292,7 +292,7 @@ def _seen_at_paid_stamp(monkeypatch, root, seen):
     monkeypatch.setattr(review_state, "mark_review_attempt_paid", stamp)
 
 
-def _first_wave(surface, tmp_path, monkeypatch, *, change_answer=None):
+def _first_wave(surface, tmp_path, monkeypatch, *, change_answer=None, system_index=False):
     """One real wave of ``surface`` through its own entry (the tool for change and result, ``review_skill`` for a skill),
     over the fake physical transport under real custody; ``reference`` is what that entry returned."""
     import ouroboros.review_substrate as substrate
@@ -321,7 +321,7 @@ def _first_wave(surface, tmp_path, monkeypatch, *, change_answer=None):
         ctx = _floor_ctx(tmp_path, monkeypatch)
         root = review_ledger.ledger_root(ctx)
         if surface == "change":
-            project = pathlib.Path(ctx.workspace_root)
+            project = pathlib.Path(ctx.repo_dir if system_index else ctx.workspace_root)
             (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
             shared.git(project, "add", "app.py")
             if change_answer is not None:
@@ -330,13 +330,16 @@ def _first_wave(surface, tmp_path, monkeypatch, *, change_answer=None):
                 change_answer = partial(change_answer, ctx)
             monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=change_answer))
             ask = {"subject": "index", "goal": "Bump", "scope": "app.py"}
+            if system_index:
+                ask["root"] = "system_repo"
         else:
             _produced_answer_protocol(monkeypatch)
             monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
             ask = {"subject": "result", "answer": "FINAL ANSWER: 2"}
         _seen_at_paid_stamp(monkeypatch, root, seen)
         reference = _json(_handle_review_change(ctx, **ask))["review_reference"]
-    return SimpleNamespace(ctx=ctx, root=root, sends=sends, seen=seen, reference=reference)
+    return SimpleNamespace(ctx=ctx, root=root, sends=sends, seen=seen, reference=reference,
+                           ask=None if surface == "skill" else ask)
 
 
 def _successor(ctx):
@@ -1065,6 +1068,129 @@ def test_a_successor_collects_an_adviser_saved_late_from_a_settled_waves_compact
     assert (collected["operation_id"], collected["outcome"]) == (seat["operation_id"], seat["outcome"])
     again, same = read()
     assert same["revision"] == after["revision"] and again["aggregate"] == answer["aggregate"] and "collection_gap" not in again
+
+
+@pytest.mark.parametrize("door", ["skill-full", "skill-record-only", "skill-arrives-on-attach", "skill-review-change-read",
+                                  "skill-review-change-continue", "result-review-change-read", "continue", "identical-system-index"])
+def test_review_read_previews_a_verified_late_adviser_when_ledger_write_fails(tmp_path, monkeypatch, door):
+    from ouroboros import review_history, review_pause, review_waiting
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.review_state import ReviewStateMutation, load_state, update_state
+    from ouroboros.tools import review_collection, skill_exec
+    from ouroboros.tools.review_change import _handle_review_change
+    from tests.test_review_owner_loss_collection import _forget_this_process
+
+    surface = "skill" if door.startswith("skill-") else "result" if door.startswith("result-") else "change"
+    priced_skill = door.startswith("skill-review-change-")
+    if priced_skill:
+        from ouroboros import review_price
+        from tests._contributor_packet_shared import GOLDEN_USAGE
+
+        for slot, usd in (("s1", .20), ("t1", .04), ("t2", 0.0)):
+            monkeypatch.setitem(GOLDEN_USAGE, slot, {**GOLDEN_USAGE[slot], "cost": usd, "cost_final": True})
+        # The usage ledger has a separate $0.10 Light call. Stub the ledger observation, not the pricing or writer.
+        monkeypatch.setattr(review_price, "skill_review_progress", lambda *_a, **_kw: {"total_usd": .34})
+    wave = _first_wave(surface, tmp_path, monkeypatch, system_index=door == "identical-system-index")
+    record_id, author, adviser = wave.reference["record_id"], wave.ctx.task_id, "t1"
+    root, custody = wave.root, custody_root(wave.ctx)
+    prior = review_ledger.load_record(root, record_id)
+    [seat] = [row for row in prior["rows"] if row["seat_id"] == adviser]
+    expected = _producer_words(custody, author, seat)
+    manifest = call_manifest_path(custody, author, f"{seat['operation_id']}_response")
+    unsaved = manifest.rename(manifest.with_suffix(".unsaved"))
+    _reopened(wave, record_id, {adviser})
+    _forget_this_process(SimpleNamespace(ctx=wave.ctx))
+    opened = review_ledger.revise_record(root, record_id, lambda record: {
+        **record, "state": review_ledger.STATE_SETTLED,
+        "rows": [{**row, "additional": True} if row["seat_id"] == adviser else row for row in record["rows"]]})
+    if door == "skill-record-only":
+        def evict(state):
+            state.attempts = [row for row in state.attempts if row.review_record_id != record_id]
+            return ReviewStateMutation(None, changed=True)
+        update_state(root, evict)
+    if surface == "skill":
+        _no_lifecycle(monkeypatch)
+    assert review_ledger.open_additional_seats(opened)
+    reference = review_collection.reference_for(opened) if surface == "skill" else wave.reference
+    reader = wave.ctx
+    if door.endswith("continue"):
+        _tasks(root, author=author)
+        reader = _successor(reader)
+
+    def read():
+        if door.endswith("-read") or priced_skill:
+            return _json(_handle_review_change(reader, review_reference=reference, read=door.endswith("-read")))
+        if door == "identical-system-index":
+            return _json(_handle_review_change(reader, **wave.ask))
+        if surface == "skill":
+            text = skill_exec._handle_review_skill(reader, skill="alpha", review_reference=wave.reference)
+            assert text.startswith("Recorded skill review read at $0"), text
+            return _read_payload(text)[1]
+        return _json(_handle_review_change(reader, review_reference=reference))
+
+    before = read()
+    assert next(row for row in before["rows"] if row["seat_id"] == adviser)["status"] != "responded"
+    if door != "skill-arrives-on-attach":
+        unsaved.rename(manifest)  # the original operation's complete response, not a fake collector result
+    path, write = review_ledger.record_path(root, record_id), review_ledger.write_text_atomic
+    saved, attempts, sends = path.read_bytes(), load_state(root).attempts, list(wave.sends)
+    faults = []
+
+    def fail_write(target, text, *args, **kwargs):
+        if target == path:
+            proposed = json.loads(text)
+            [merged] = [row for row in proposed["rows"] if row["seat_id"] == adviser]
+            assert (merged["operation_id"], merged["outcome"]) == (seat["operation_id"], seat["outcome"])
+            if priced_skill:
+                assert review_ledger.record_cost(proposed["rows"]) == {"usd": .24, "unknown": False}
+                assert proposed["cost"] == {"usd": .34, "unknown": False}
+            faults.append(target)
+            raise OSError("injected late skill adviser ledger write failure")
+        return write(target, text, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        def forbidden(*_a, **_kw):
+            pytest.fail("an unwritten preview must not reconcile or certify delivery")
+        patch.setattr(review_ledger, "write_text_atomic", fail_write)
+        patch.setattr(review_pause, "_settle_left_attempt", forbidden)
+        patch.setattr(review_history, "retain_original_run_answers", forbidden)
+        patch.setattr(review_waiting, "publish_delivery", forbidden)
+        if door == "skill-arrives-on-attach":
+            recorded = review_collection._recorded_producers
+
+            def arrives(*args, **kwargs):
+                prior_read = recorded(*args, **kwargs)
+                unsaved.rename(manifest)
+                return prior_read
+
+            patch.setattr(review_collection, "_recorded_producers", arrives)
+        preview = read()
+
+    assert faults == [path] and path.read_bytes() == saved and load_state(root).attempts == attempts
+    assert preview["durable"] is False and not preview["continuable_seats"]
+    assert "same reference again at $0" in preview["collection_gap"]
+    assert any(reason.startswith("review_ledger_unwritten:") for reason in preview["degraded_reasons"])
+    if priced_skill:
+        assert preview["wave_cost"] == {"usd": .24, "unknown": True}
+    elif surface == "skill":
+        assert preview["skill_review_reference"] == wave.reference
+        assert preview["wave_cost"] == before["wave_cost"]
+    assert preview["review_reference"] == before["review_reference"]
+    assert (preview["aggregate"], preview["quorum"], preview["cost"]) == (before["aggregate"], before["quorum"], before["cost"])
+    [observed] = [row for row in preview["rows"] if row["seat_id"] == adviser]
+    assert (observed["status"], observed["operation_id"], observed["outcome"]) == ("responded", seat["operation_id"], seat["outcome"])
+    retry = read()
+    assert retry["cost"] == {"usd": 0.0, "unknown": False}
+    assert retry.get("durable") is not False and not retry.get("collection_gap") and wave.sends == sends
+    stored = review_ledger.load_record(root, record_id)
+    if priced_skill:
+        assert retry["wave_cost"] == stored["cost"] == {"usd": .34, "unknown": False}
+    assert (stored["state"], stored["verdict"]["aggregate"], stored["verdict"]["quorum"]) == (
+        "settled", opened["verdict"]["aggregate"], opened["verdict"]["quorum"])
+    [collected] = [row for row in stored["rows"] if row["seat_id"] == adviser]
+    assert collected["operation_id"] == seat["operation_id"] and collected["outcome"] == seat["outcome"]
+    assert review_ledger.read_source(root, author, review_ledger.seat_text_source(collected)) == expected
 
 
 def test_an_issued_skill_reuse_reads_an_adviser_the_original_wave_saved_late_and_a_stranger_collects_nothing(

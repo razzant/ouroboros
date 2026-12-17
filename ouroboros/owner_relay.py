@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ouroboros import owner_held_state
+from ouroboros.answer_facts import answer_limits_text, rebuilt_card_frame, with_answer_limits
 from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
 from ouroboros.chat_uploads import NOT_GIVEN as NOT_GIVEN
 from ouroboros.chat_uploads import (
@@ -200,12 +201,13 @@ def held_owner_messages(ctx, *, defer_persist=False) -> dict:
         ctx._held_owner_messages = held
         metadata = getattr(ctx, "task_metadata", None) or {}
         # Continue carries host-retained rows; it does not acquire arbitrary history.
-        inherited = (metadata.get("continuation") or {}).get("owner_sources") or {}
+        from ouroboros.api_continuation import successor_sources
+        inherited = successor_sources(metadata)
         own = owner_held_state.read_held_state(ctx)
         if not hasattr(ctx, "_open_relays"):
             ctx._open_relays = copy.deepcopy(own["open_relays"] if own and "open_relays" in own
                                              else inherited.get("open_relays") or {})
-        held.update(copy.deepcopy(inherited.get("held_owner_messages") or metadata.get("held_owner_messages") or {}))
+        held.update(copy.deepcopy(inherited.get("held_owner_messages") or {}))
         from ouroboros.project_dialogue import resolve_owner_message_source
         from ouroboros.tool_access import canonical_data_root
         if ref := metadata.get("origin_message_ref"):
@@ -296,11 +298,12 @@ def quote_rows(ctx, handles) -> tuple[list, str]:
         rows = _tree_words(ctx)[0]  # already captured words, never a new history read
         captured = {row["ref"]: row for row in rows if row["source"] != REPLY_TARGET}
         targets = _reply_bodies(rows)
-    quotes = []
+    quotes, limits = [], owner_held_state.post_answer_context(ctx)
     for handle in selected:
         row = current[handle]
         source = captured.get(_chat_ref(row) if row.get("client_message_id") else handle, {})
-        quotes.append(owner_quote(root, _with_captured_reply(row, source.get("reply_citation"), targets), address=handle))
+        row = with_answer_limits(_with_captured_reply(row, source.get("reply_citation"), targets), limits)
+        quotes.append(owner_quote(root, row, address=handle))
     return quotes, ""
 
 
@@ -316,20 +319,6 @@ def _with_captured_reply(row: dict, citation, targets: dict) -> dict:
             selection["author"] = original.get("author") or original.get("author_label") or selection["author"]
             return {**row, "_owner_reply_target": selection}
     return row
-
-
-def _rebuilt_card_frame(card: dict, carried: dict) -> str:
-    """Model-visible frame of a rebuilt card: reference body with its provenance note, then this submission's choice."""
-    frame = f"{card.get('author')}: {card['text']}"
-    if card.get("note"):
-        frame += f"\n[Host note: {card['note']}]"
-    if pressed := card.get("pressed_label"):
-        from ouroboros.answer_facts import entry_unrecorded, press_record, pressed_option_record
-        source = carried.get("source")
-        asker = carried.get("source_task_id")
-        frame += "\n" + (press_record(pressed, asker, card=card) if source == "owner_press" and not entry_unrecorded(source, card)
-                         else pressed_option_record(pressed, asker))
-    return frame
 
 
 def owner_quote(root, row: dict, *, address: str = "") -> dict:
@@ -348,7 +337,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row))}
     reply = row.get("_owner_reply_target") or row.get("reply_to")
-    if root and (row.get("late_answer") or isinstance(reply, dict) and reply.get("excerpt")):
+    if root and (any(row.get(k) for k in ("late_answer", "card_press", "card_delivery")) or isinstance(reply, dict) and reply.get("excerpt")):
         quote["owner_row"].setdefault("_owner_source_root", str(root))
     if isinstance(reply, dict) and reply:
         from ouroboros.chat_references import stored_reply
@@ -368,7 +357,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
         if (reading := carried_form_reading(row)).get("source") == OWNER_CARD_INPUT:
             quote.update(input_source=OWNER_CARD_INPUT, text=reading["content"])
         if card.get("text"):  # a reference without a body has no frame
-            quote["question_frame"] = _rebuilt_card_frame(card, carried)
+            quote["question_frame"] = rebuilt_card_frame(card, carried)
         # The envelope drops the row and history reads the quote: a form's card, and the fields it retained, ride on it.
         quote.update({k: copy.deepcopy(card[k]) for k in ("card_id", "submitted_values", "entered_fields", "form") if k in card})
     if living := living_card_input(row, root):
@@ -590,7 +579,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, 
             body += "\n" + citation
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"
-                 + (f"\n[Host note: {card['note']}]" if card.get("note") else "")) if living else _rebuilt_card_frame(card, carried)
+                 + (f"\n[Host note: {card['note']}]" if card.get("note") else "")) if living else rebuilt_card_frame(card, carried)
         body += f"\n[Host question frame]\n{frame}"
     answered, asker = answered_card_source(row, root)
     if isinstance(answered, dict):  # the question it answers, for the model too, under the asking task's name
@@ -601,6 +590,11 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, 
         body += "\n" + attachment_note
     elif row.get("attachments"):
         body += "\n[Host-retained attachments]\n" + json.dumps(row["attachments"], ensure_ascii=False)
+    # The answer's own waiting-period restrictions ride inside the shared internal quote, so every renderer of it
+    # (direct injection, carried catch-up to a running helper, a session's placement frame) keeps them; the visible
+    # relay envelope is built from the quotes' source/text, never from this body, so they stay off the note card.
+    if limits := answer_limits_text(row):
+        body += "\n" + limits
     return body
 
 
@@ -663,7 +657,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     as any row that reached this work (``owner_mailbox.member_carriage``). A ``host_carried`` entry takes the carried
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
-    from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
+    from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
     from ouroboros.tool_access import canonical_data_root
@@ -712,6 +706,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                              "quiz_id": (answered or {}).get("quiz_id") or carried_answer.get("quiz_id"),
                                              "client_message_id": row.get("client_message_id"),
                                              "chat_id": str(_row_chat_id(row)), "ts": row.get("ts"),
+                                             **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
                                              "mail_kind": verified_chat_mail_kind(row, source, living) if addressed else "",
                                              "row_sha256": owner_row_identity(row)["row_sha256"],
                                              "relay_source_root": str(source_root) if source_root and str(source_root) != str(root) else ""},
@@ -723,7 +718,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed, source=cited)
         if source == OWNER_PRESS:
             mark_press_arrival(ctx, messages[-1])
-        delivered.add(index)
+        delivered.add(index)  # the answer's restrictions now ride inside _quote_body's body, not a second message
         if addressed and ctx is not None:
             owner_held_state.record_reply_receipt(ctx, held_owner_messages(ctx).get(address), row, root, source_root)
     note = str(entry.get("text") or "")
@@ -852,7 +847,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     held = held_owner_messages(ctx) if ctx is not None else {}
     enrich = fact_of.get("enrich")
     metadata = getattr(ctx, "task_metadata", None) or {}
-    birth = _field_rows(task_governing_words(metadata)[0]) if enrich else {}
+    birth = _field_rows(task_governing_words({"metadata": metadata})[0]) if enrich else {}
     session = getattr(ctx, "_configured_subagent_route_kind", "") == "agent_session"
     helper = metadata.get("delegation_role") == "subagent" and not session
     state = getattr(ctx, "_historical_author_inputs", None) or {}
@@ -1256,7 +1251,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     that older representation ride beside the row as a passive card reference, never in its hashed answer. A whole
     message the row replies to (``REPLY_ADDRESS``) rides beside it too, by that address with its body where this set
     holds one: what it answers, never part of its address nor any authority."""
-    from ouroboros.answer_facts import card_reference
+    from ouroboros.answer_facts import REBUILT_ANSWER_STAMP, accepted_answer_stamp, card_reference
     from ouroboros.delegated_owner_projection import REPLY_ADDRESS, WORK_CARD_REPLY
     from ouroboros.owner_words import _carried_selection, _reply_body_key
 
@@ -1297,6 +1292,8 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
         if row["source"] == "owner_press" and "shown" not in fact:
             answer["rendered"] = True  # an older inherited field holds only the host's account
         pristine.update(text=fact.get("shown", row["text"]), corpus_answer=answer)
+        if stamp := accepted_answer_stamp(row, retained=True):
+            pristine[REBUILT_ANSWER_STAMP] = stamp
     return owner_row_address(pristine), pristine
 
 

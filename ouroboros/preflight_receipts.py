@@ -1150,9 +1150,26 @@ def commit_test_run(ctx: Any) -> dict:
     return {"outcome": outcome, **(_checkout_comparison(run) if run.get("tested") else {})}
 
 
+def _author_test_choices(exhibit: dict):
+    """The wave's masked selections, including requested modules the runner may have declined.
+    Keep the free-form rationale in the review record instead of copying it on every read."""
+    request = exhibit.get("author_request")
+    if not isinstance(request, dict):
+        return "unrecorded"
+    extra = request.get("extra_tests")
+    if not (type(request.get("skip_tests")) is bool and type(request.get("full_tests")) is bool
+            and isinstance(extra, list) and all(isinstance(path, str) for path in extra)):
+        return "unrecorded"
+    choices = {key: request[key] for key in ("skip_tests", "full_tests", "extra_tests")}
+    if request.get("test_reason"):
+        choices["test_reason_at"] = "preflight_execution.author_request.test_reason"
+    return choices
+
+
 def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     """The exhibit a wave's seats were shown, in brief, for the author's ``commit_reviewed`` result: the gate's
-    status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
+    status and reason, the original author_request choices (test_reason_at points into the referenced record),
+    the runs observed (a gap or a preparation finding is no run), each with its source,
     checkout comparison, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
     observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
     the tasks' evidence the seats were told could not be listed. A passed gate's ``tier`` and ``node_lane`` (its
@@ -1173,7 +1190,8 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
             else "unrecorded")
     passed = exhibit.get("status") == "passed"
     covered = {"tier": str(exhibit.get("tier") or "unrecorded"), "node_lane": lane} if passed else {}
-    summary = {"status": exhibit.get("status") or "unobserved", **covered, **({"gaps": gaps} if gaps else {}),
+    summary = {"status": exhibit.get("status") or "unobserved", "author_request": _author_test_choices(exhibit),
+               **covered, **({"gaps": gaps} if gaps else {}),
                "observed_runs": sum(counts) if isinstance(observed, list) and all(
                    type(count) is int for count in counts) else "unknown",
                "observed": [{**{key: entry[key] for key in ("source", "outcome", "exit", "supervisor_status",

@@ -339,22 +339,35 @@ import threading as _threading
 # Admission and activity registration share this short lock; execution never holds it.
 _repo_writer_gate_lock = _threading.RLock()
 _repo_writer_gate_reason = ""
+_repo_writer_return_id = ""
+_repo_writer_boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None
 
 
-def close_repo_writer_admission(reason: str) -> None:
-    """Stop new in-process chat turns from entering the managed checkout."""
-    global _repo_writer_gate_reason
+def close_repo_writer_admission(reason: str, return_id: str = "", *,
+                               boot_quiz_proof: tuple[object, tuple[str, str, str]] | None = None) -> None:
+    """Close the gate with this Apply's return ID or boot's queue-only proof, if any."""
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
     with _repo_writer_gate_lock:
         _repo_writer_gate_reason = str(reason or "managed update")
+        _repo_writer_return_id, _repo_writer_boot_quiz_proof = return_id, boot_quiz_proof
+
+
+def handoff_repo_writer_admission(reason: str, *, replacing: str) -> None:
+    """Change this Apply's writer fence without losing its return identity or borrowing another door's."""
+    with _repo_writer_gate_lock:
+        if _repo_writer_gate_reason == replacing and _repo_writer_return_id:
+            close_repo_writer_admission(reason, _repo_writer_return_id)
+        else:
+            close_repo_writer_admission(reason)
 
 
 def open_repo_writer_admission(expected_reason: str = "") -> bool:
     """Open the process-local gate, optionally only for the exact current owner."""
-    global _repo_writer_gate_reason
+    global _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof
     with _repo_writer_gate_lock:
         if expected_reason and _repo_writer_gate_reason != expected_reason:
             return False
-        _repo_writer_gate_reason = ""
+        _repo_writer_gate_reason, _repo_writer_return_id, _repo_writer_boot_quiz_proof = "", "", None
     return True
 
 
@@ -376,22 +389,26 @@ def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> 
 
 
 def repo_writer_admission_closed() -> str:
+    return repo_writer_admission_fact()[0]
+
+
+def repo_writer_admission_fact(*, quiz: bool = False) -> tuple[str, str, dict]:
+    """Gate plus its single durable read, or the local latch. An assisted quiz needs both."""
     with _repo_writer_gate_lock:
         reason = _repo_writer_gate_reason
-    if reason:
-        return reason
-    # The in-memory latch disappears on restart; the transaction marker does
-    # not. Let that durable state close the same gate during boot recovery.
+    if reason and not (quiz and reason.startswith("managed_update:assisted:")):
+        return reason, "", {}
     try:
-        from supervisor.update_merge import active_update_tx
+        from supervisor.update_merge import active_update_tx, read_update_tx_strict
 
-        tx = active_update_tx()
-        if tx:
-            return f"managed_update_tx:{tx.get('phase') or 'unknown'}"
+        status, tx = read_update_tx_strict() if quiz else ("", active_update_tx())
+        if tx or status not in ("", "absent"):
+            phase = tx.get("phase") or ("corrupt" if quiz else "unknown")
+            return reason or f"managed_update_tx:{phase}", status, tx
     except Exception:
         log.warning("Could not read durable managed-update admission state", exc_info=True)
-        return "managed_update_tx:unreadable"
-    return ""
+        return "managed_update_tx:unreadable", "unreadable", {}
+    return reason, status, {}
 
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
@@ -415,8 +432,9 @@ def drain_repo_writers(timeout: float = 30.0) -> List[str]:
     return get_direct_activity_registry().wait_until_empty(float(timeout))
 
 
-def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False) -> bool:
-    if not repo_writer_admission_closed():
+def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False,
+                              *, closed_reason: str | None = None) -> bool:
+    if not (repo_writer_admission_closed() if closed_reason is None else closed_reason):
         return True
     try:
         from ouroboros.task_finalization import host_operation_reply_kwargs
@@ -1428,13 +1446,13 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
 
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
-    """Under Q: the pids confirmed dead (their consumers retired) and those whose death is unconfirmed."""
-    dead_pids: set[int] = set()
-    unconfirmed_pids: list[int] = []
+    """Under Q: confirmed dead pids and their exact task slots, plus unconfirmed pids."""
+    dead_pids, unconfirmed_pids, dead_workers = set(), [], set()
     for w in doomed:
         try:
             if w.proc.pid and not w.proc.is_alive():
                 dead_pids.add(int(w.proc.pid))
+                dead_workers.add((w.wid, w.busy_task_id))
                 from supervisor.worker_health import retire_confirmed_worker_consumers
                 retire_confirmed_worker_consumers(w, RUNNING.get(w.busy_task_id))
             else:
@@ -1442,7 +1460,7 @@ def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
         except Exception:
             unconfirmed_pids.append(int(getattr(w.proc, "pid", 0) or 0))
             log.debug("Cannot confirm worker %s dead", w.wid, exc_info=True)
-    return dead_pids, unconfirmed_pids
+    return dead_pids, unconfirmed_pids, dead_workers
 
 
 @_serialized_worker_lifecycle  # one global order, lifecycle before Q: every spawn holds them the same way
@@ -1501,7 +1519,7 @@ def kill_workers(
         # a lane turn admitted during the teardown is spared with the rest.
         spared_rows = _spare_rows_for_stop(lanes, doomed, startup=startup)
         cleared_running = len(RUNNING)
-        dead_pids, unconfirmed_pids = _confirm_dead_slots(doomed)
+        dead_pids, unconfirmed_pids, dead_workers = _confirm_dead_slots(doomed)
         for w in doomed:
             if WORKERS.get(w.wid) is w:
                 WORKERS.pop(w.wid)
@@ -1517,8 +1535,8 @@ def kill_workers(
                 DRIVE_ROOT, owner_restart=hold_never_started or stop_source == "owner_restart")
             retention.park_saved_running_rows(RUNNING, PENDING, preserve_running, DRIVE_ROOT,
                                              sleep_hold_reason=sleep_hold_reason, revoked=revoked)
-            # An application stop keeps rows whose attempt saved work in RUNNING for the next boot.
-            retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT) \
+            retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT, pending=PENDING,
+                dead_workers=dead_workers) \
                 if retain_saved_work else []
             kept_running = preserve_running | set(retained_running_ids)  # neither is interrupted here
             running_task_ids = set(RUNNING) - kept_running
