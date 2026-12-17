@@ -311,7 +311,8 @@ class Feed:
         the engine refused for good is not read again; what it served is shown first (``emit_stream``), the window
         view shows the rest. Its retryable refusal is a failed read: the next beat asks again."""
         from ouroboros import delegate_activity, delegate_progress
-        from ouroboros.execution_domain import run_gateway
+        from ouroboros.execution_domain import run_gateway, run_store_refusal
+        from ouroboros.gateways.claudexor_metadata import endpoint_generation
         from ouroboros.gateways.claudexor_run_events import read_run_events
 
         if journal_refused(entry):
@@ -320,6 +321,11 @@ class Feed:
         try:
             if not transport:  # the run's own engine and transport: a held read never waits for another's
                 transport.append(run_gateway(entry, runtime._gateway))
+            if run_store_refusal(transport[0], entry):
+                endpoint = getattr(transport[0], "_endpoint", None)
+                if getattr(endpoint, "descriptor_path", "") and endpoint_generation(endpoint) is None:
+                    transport.pop().close()  # reconnect only after the descriptor changes
+                return None
             if cursor.seq is None:
                 cursor.seq = delegate_activity.shown_cursor(ctx, entry.task_id, entry.run_id)
             read = read_run_events(transport[0], entry.run_id, after_seq=cursor.seq, through_seq=None,

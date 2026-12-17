@@ -28,10 +28,12 @@ class CostCustody(_CostCustodyRequired, total=False):
     ``unrecorded_run_ids`` names every run without a matching receipt. Its subset
     ``closed_unrecorded_run_ids`` names those whose custody already closed (settled or
     closed absent): no collector writes for them, so their cost is unknown, not pending.
-    Records written before that field lack it; absence keeps their earlier reading.
+    ``closed_unpriced_invocation_ids`` names exact start closures with no run but
+    unknown diagnostic cost. Neither fact keeps accounting open.
     """
 
     closed_unrecorded_run_ids: list[str]
+    closed_unpriced_invocation_ids: list[str]
 
 
 def unavailable_cost_custody() -> CostCustody:
@@ -322,14 +324,14 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
     from ouroboros.delegate_custody_current import task_snapshot
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
 
-    snapshot = {"runs": {}, "pending": [], "status": "available"}
+    snapshot = {"runs": {}, "pending": [], "closed_unpriced": [], "status": "available"}
     if not (task_id or root_task_id):
         return snapshot
     roots = {pathlib.Path(root).resolve(), pathlib.Path(custody_root or root).resolve()}
     deadline = time.monotonic() + USAGE_DISPLAY_LOCK_TIMEOUT_SEC if allow_stale else None
     for address in sorted(roots):
         try:
-            view = task_snapshot(address, task_id, root_task_id=root_task_id,
+            view = task_snapshot(address, task_id, root_task_id=root_task_id, include_closed_cost=True,
                                  **({"review_wave_id": review_wave_id} if review_wave_id else {}),
                                  wait_sec=max(0.0, deadline - time.monotonic()) if deadline is not None else store.STORE_WAIT_SEC)
             for rid, entry in view["runs"].items():
@@ -337,6 +339,7 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
                     snapshot["status"] = "unavailable"  # conflicting custody cannot close money
                 snapshot["runs"][rid] = entry
             snapshot["pending"].extend(view["pending"])
+            snapshot["closed_unpriced"].extend(view.get("closed_unpriced", ()))
         except Exception as exc:
             if store_failures is not None and isinstance(exc, store.StoreError):
                 store_failures.append(exc)
@@ -402,9 +405,26 @@ def with_cost_coverage(summary, joined, *, task_id="", root_task_id=""):
                                           if not is_peer_ref(p.get("engine_ref"))
                                           and selected(p.get("task_id"), p.get("root_task_id"))}),
     }
+    if closed := {iid for iid, task, tree in joined.get("closed_unpriced", ()) if selected(task, tree)}:
+        coverage["closed_unpriced_invocation_ids"] = sorted(closed)
     result = {**summary, "cost_custody": coverage}
     if cost_coverage_open(result):
         result["cost_final"] = False
+    return result
+
+
+def project_cost_breakdown(summary, joined):
+    """A closure without a ledger row still belongs to its task and tree cost views."""
+    from ouroboros._usage_rows import _breakdown_bucket, _with_integrity
+
+    result = with_cost_coverage(summary, joined)
+    gaps = joined.get("closed_unpriced", ())
+    for name, key, owners in (("by_task", "task_id", {task for _, task, _ in gaps}),
+                              ("by_root", "root_task_id", {tree or task for _, task, tree in gaps})):
+        buckets = result[name]
+        result[name] = {owner: with_cost_coverage(
+            buckets[owner] if owner in buckets else _with_integrity(_breakdown_bucket(()), bool(summary.get("integrity_degraded"))),
+            joined, **{key: owner}) for owner in dict.fromkeys((*buckets, *sorted(owners - {""})))}
     return result
 
 
@@ -413,7 +433,7 @@ def cost_coverage_open(summary) -> bool:
     coverage = summary.get("cost_custody") or {}
     return bool(coverage.get("status", "available") != "available"
                 or coverage.get("open_run_ids") or coverage.get("unrecorded_run_ids")
-                or coverage.get("pending_invocation_ids"))
+                or coverage.get("pending_invocation_ids") or coverage.get("closed_unpriced_invocation_ids"))
 
 
 def cost_coverage_pending(summary) -> bool:

@@ -787,6 +787,10 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
                                          record["size"]):
                     raise FileNotFoundError(f"the capture keeps no file of its recorded identity: {kept}")
         return saved
+    from ouroboros.execution_domain import run_store_refusal
+
+    if refusal := run_store_refusal(gateway, entry):  # only a new read needs the engine, not a retained capture
+        raise refusal
     detail = gateway.get_run(entry.run_id)
     product = detail.get("workProduct") or {}
     if product.get("kind") != "files":

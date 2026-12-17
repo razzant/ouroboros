@@ -895,9 +895,11 @@ def test_locate_commit_source_recovers_evicted_free_replay_on_later_drive_withou
     assert locate_commit_source(ctx, ref, record_id=record_id, recover=True) == (None, None)
 
 
-@pytest.mark.parametrize("initial_state", ["pending", "settled"])
+@pytest.mark.parametrize("initial_state,fail_save", [("pending", False), ("settled", False), ("settled", True)],
+                         ids=["pending", "settled", "settled-write-failure"])
 @pytest.mark.parametrize("caller", ["own_changed_index", "continue_successor"])
-def test_pending_additional_adviser_stays_live_for_readonly_collection_without_dispatch(tmp_path, monkeypatch, caller, initial_state):
+def test_pending_additional_adviser_stays_live_for_readonly_collection_without_dispatch(
+        tmp_path, monkeypatch, caller, initial_state, fail_save):
     """Trigger 1 (#2901): a mixed commit wave whose counted seats closed while an additional adviser is still open —
     whether initially ``state=pending`` or ``state=settled`` — must keep read-only collection live through a synthetic
     read-only gateway (no-op before terminal, zero dispatch), surface the adviser's late terminal answer on the same
@@ -1074,6 +1076,41 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         "summary": {"runId": "run-a1", "state": "succeeded", "outputConformance": "passed"},
         "primaryOutput": {"text": terminal_text, "truncated": False},
     }
+    if fail_save:
+        from ouroboros import review_frames, review_waiting
+        from ouroboros.tools import git
+
+        path, write = rl.record_path(world.data, world.record_id), rl.write_text_atomic
+        before_bytes, index = path.read_bytes(), _git(world.repo, "diff", "--cached")
+        faults = []
+
+        def refuse(target, text, *args, **kwargs):
+            if target == path:
+                [adviser] = [s for s in json.loads(text)["rows"] if s["seat_id"] == "a1"]
+                assert (adviser["operation_id"], adviser["status"]) == ("op-a1", "responded")
+                faults.append(target)
+                raise OSError("injected late commit adviser ledger write failure")
+            return write(target, text, *args, **kwargs)
+
+        def no_effect(*_args, **_kwargs):
+            pytest.fail("the unwritten readback must not acknowledge delivery, change the attempt or release frames")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rl, "write_text_atomic", refuse)
+            patch.setattr(review_waiting, "publish_delivery", no_effect)
+            patch.setattr(review_frames, "release_recorded_frames", no_effect)
+            patch.setattr(review_pause, "_settle_left_attempt", no_effect)
+            text = git._commit_reviewed(ctx, review_reference=ref)
+        assert "To land the current candidate" not in text
+        preview = _handback(text)
+        assert faults == [path] and path.read_bytes() == before_bytes
+        assert load_state(world.data).attempts[-1] == saved
+        assert _git(world.repo, "diff", "--cached") == index and _git(world.repo, "rev-list", "--count", "HEAD") == "1"
+        assert preview["durable"] is False and preview["review_reference"] == {**ref, "record_id": world.record_id}
+        assert preview["continuable_seats"] == [] and "same reference again at $0" in preview["collection_gap"]
+        assert a1_said(preview) == ("responded", "op-a1", "scratch_unavailable", False)
+        assert (preview["aggregate"], preview["quorum"], preview["cost"]) == (
+            before_rec["verdict"]["aggregate"], before_rec["verdict"]["quorum"], {"usd": 0.0, "unknown": False})
     settled = collect_commit_reference(ctx, ref)
     assert settled.startswith("Review outcome collected read-only") and "no new reviewer was sent" in settled, settled
     assert "Review outcomes are pending" not in settled, settled
