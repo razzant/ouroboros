@@ -157,6 +157,24 @@ def test_unavailable_fanout_still_publishes_other_known_receipt_facts(tmp_path):
     assert build_swarm_efficiency(SimpleNamespace(drive_root=tmp_path), {"id": "root"}) is None
 
 
+def _list_trace_refs(count):
+    facts = {"execution_id": "exec-root", "forced_finalization": {
+        "source": "provider_outcome_unknown_no_resend", "control_reason": "owner_requested_finalization",
+    }}
+
+    def manifest(call_id, i):
+        return {"path": f"observability/calls/{call_id}.json", "call_id": call_id, "sha256": f"{i:064x}"}
+
+    return facts, {
+        **facts,
+        "llm_call_refs": [{"llm_call_id": f"llm-{i}", "execution_id": "exec-root", "round": i,
+                           "model": "fixture-model", "usable_solve_response": True,
+                           "manifest_ref": manifest(f"llm-{i}", i)} for i in range(count)],
+        "tool_call_refs": [{"call_id": f"tool-{i}", "manifest_ref": manifest(f"tool-{i}", count + i)}
+                           for i in range(count)],
+    }
+
+
 def test_public_list_summarizes_published_receipts_before_copying(tmp_path, monkeypatch):
     from ouroboros import delegate_custody, outcomes, swarm_receipt_sources
     from ouroboros.gateway import tasks
@@ -173,6 +191,8 @@ def test_public_list_summarizes_published_receipts_before_copying(tmp_path, monk
     monkeypatch.setattr(tasks, "public_task_result", clone)  # also catch a clone at the old call site
     lengths, revisions = [], []
     for attempt_count in (10, 300):
+        trace_facts, trace_refs = _list_trace_refs(attempt_count)
+        task_store.patch_document(tmp_path, "root", lambda row: {**row, "trace_refs": trace_refs})
         usage = [{"attempt_id": f"attempt-{i}", "task_id": "root", "physical_context": {"trace": "x" * 1024}}
                  for i in range(attempt_count)]
         monkeypatch.setattr(swarm_receipt_sources, "_usage", lambda *_: (usage, "unknown"))
@@ -193,6 +213,8 @@ def test_public_list_summarizes_published_receipts_before_copying(tmp_path, monk
             clone.assert_called_once()
             assert clone.call_args.args[0]["swarm_receipt"] == summary
             assert "swarm_comparison" not in clone.call_args.args[0]
+            assert clone.call_args.args[0]["trace_refs"] == trace_facts
+            assert "trace_refs" not in listed
             assert listed["swarm_receipt"] == summary and listed["swarm_comparison_omitted"] is True
             lengths.append(len(json.dumps(listed)))
         detail = json.loads(tasks._task_get_response(request).body)
@@ -204,6 +226,7 @@ def test_public_list_summarizes_published_receipts_before_copying(tmp_path, monk
             assert public["result"] == "answer"
         assert detail["swarm_receipt"] == stored["swarm_receipt"]
         assert detail["swarm_comparison"] == stored["swarm_comparison"] == "Authored comparison"
+        assert detail["trace_refs"] == stored["trace_refs"] == trace_refs
         assert "swarm_fanout_rollup" in stored and load_task_result(tmp_path, "root") == stored
     assert len(set(lengths)) == 1
     assert revisions[1] == revisions[0] + 1
@@ -218,6 +241,24 @@ def test_public_list_summarizes_published_receipts_before_copying(tmp_path, monk
     listed = tasks._tasks_list_payload(tmp_path, {"completed"}, 50, False)["tasks"][0]["swarm_receipt"]
     assert listed["revision"] == receipt["revision"] > revisions[1]
     assert listed["refused_starts_count"] == len(receipt["refused_starts"]) == 1
+
+
+def test_public_list_skips_call_trace_copies_without_swarm_evidence(tmp_path, monkeypatch):
+    from ouroboros import outcomes
+    from ouroboros.gateway import tasks
+
+    trace_facts, trace_refs = _list_trace_refs(10)
+    seed_result(tmp_path, "root", {"status": "completed", "result": "answer", "trace_refs": trace_refs})
+    clone = Mock(wraps=outcomes.public_task_result)
+    monkeypatch.setattr(outcomes, "public_task_result", clone)
+    monkeypatch.setattr(tasks, "public_task_result", clone)
+    for wanted in (set(), {"completed"}):
+        clone.reset_mock()
+        [listed] = tasks._tasks_list_payload(tmp_path, wanted, 50, False)["tasks"]
+        clone.assert_called_once()
+        assert clone.call_args.args[0]["trace_refs"] == trace_facts
+        assert "swarm_receipt" not in listed and "trace_refs" not in listed
+    assert load_task_result(tmp_path, "root")["trace_refs"] == trace_refs
 
 
 def test_a_delegated_run_child_is_collected_by_its_run_actor_and_an_unknown_one_stays_missing(tmp_path):

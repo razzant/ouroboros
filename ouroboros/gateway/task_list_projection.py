@@ -1,8 +1,8 @@
 """Compact public projections for ``GET /api/tasks`` list rows and queue snapshots.
 
 Full task envelopes live behind ``GET /api/tasks/{id}`` (``ouroboros tasks show``).
-List rows summarize swarm receipts before the public deep copy, then compact other
-known evidence and custody fields. Queue-only reads skip task results entirely.
+List rows summarize swarm receipts and skip per-call trace arrays before the public
+deep copy, then compact other evidence and custody. Queue-only reads skip task results.
 """
 from __future__ import annotations
 
@@ -150,6 +150,9 @@ def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Di
     if project_public:
         from ouroboros.outcomes import public_task_result
 
+        if isinstance(refs := row.get("trace_refs"), dict):
+            # Keep facts such as forced_finalization for normalization; only the call arrays are bulk.
+            row = {**row, "trace_refs": {k: v for k, v in refs.items() if k not in {"llm_call_refs", "tool_call_refs"}}}
         row = public_task_result(row)
     out: Dict[str, Any] = {}
     for key, value in row.items():
