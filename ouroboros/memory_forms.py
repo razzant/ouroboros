@@ -436,6 +436,15 @@ def list_elements(snapshot):
                 covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
     story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
+    whole_records = {}
+
+    def whole_record(entry):
+        # Share the full rendering within this listing, without changing either rung's traversal.
+        key = id(entry)
+        if key not in whole_records:
+            whole_records[key] = "\n".join(mv._page_lines(entry))
+        return whole_records[key]
+
     work_keys = {key for key, _rows in works(room)}
     steps = {
         "F1": [(r["first"], r["line"], ("" if n else mv._facts_line(room, [r]))
@@ -454,10 +463,10 @@ def list_elements(snapshot):
               + block["F7"] + [(r["address"], r["line"], mv._row_pointer(r, "words")) for r in lane1
                               if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
               + [(ident, row["line"], "") for ident, row in mv.story_quote_rows(snapshot).items()],
-        "F5l": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r, lead=True)) for r in story
-                 if r.get("kind") in ("page", "part", "telling") and not mv.tellings.kept_whole(r)  # a telling by its scope
-                 and r.get("text", "").strip() and not r.get("told_by")],  # (within one conversation as a page) and whose it is
-        "F5": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r)) for r in story
+        "F5l": [(r["id"], whole_record(r), mv._page_short(r, lead=True)) for r in story
+                 if r.get("kind") in ("page", "part", "telling") and not mv.tellings.kept_whole(r)
+                 and r.get("text", "").strip() and not r.get("told_by")],
+        "F5": [(r["id"], whole_record(r), mv._page_short(r)) for r in story
                 if r.get("kind") not in ("legacy", "account") and not mv.tellings.kept_whole(r) and not r.get("told_by")],
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],
         "F5a": [('story', '', '')] if snapshot.story else [],

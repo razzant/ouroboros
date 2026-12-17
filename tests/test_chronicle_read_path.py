@@ -11,8 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain, chronicle_store, memory_inventory
+from ouroboros import chat_chain, chronicle_import, chronicle_store, memory_inventory
 from ouroboros import memory_view as mv
+from ouroboros.chronicle_import import legacy_frontier
 from ouroboros.chronicle_store import ChronicleStore, capture, source_time_span
 from ouroboros.context_timing import measured_sections, section_spans
 from ouroboros.tools.chronicle import page_covers
@@ -505,6 +506,67 @@ def test_a_capture_parses_each_record_once(root):
         store.interpreted(kinds=("page",))
         work = section_spans()["work"]
     assert work["records_parsed"] and not work.get("records_parsed_again")
+
+
+def test_legacy_frontier_reuses_only_its_own_capture(tmp_path, monkeypatch):
+    store, other = ChronicleStore(tmp_path / "first"), ChronicleStore(tmp_path / "other")
+    initial = {"pos": 5, "last_covered": {"ref": ["old", 4]}, "chat_log_signature": {"generation": "old"}}
+    later = {**initial, "pos": 7}
+    assert store.publish([], scan_state={"legacy_frontier": initial, "unrelated_scan": ["keep"]}).ok
+    assert other.publish([], scan_state={"legacy_frontier": {"pos": 12}}).ok
+    reads, read_scan = [], ChronicleStore.scan_state
+
+    def observed(reader):
+        reads.append(reader.data_root)
+        return read_scan(reader)
+
+    monkeypatch.setattr(ChronicleStore, "scan_state", observed)
+    with capture(store.data_root, tail="none"):
+        first = legacy_frontier(store)
+        assert first == initial
+        first["last_covered"]["ref"].append("changed by this reader")
+        first["chat_log_signature"]["generation"] = "changed"
+        assert store.publish([], scan_state={"legacy_frontier": later}).ok
+        assert legacy_frontier(other) == {"pos": 12}
+        with capture(store.data_root, tail="none"):
+            assert legacy_frontier(ChronicleStore(store.data_root)) == initial
+        assert reads == [store.data_root, other.data_root]
+
+    assert legacy_frontier(store) == later
+    with capture(store.data_root, tail="none"):
+        assert legacy_frontier(store) == later
+    assert reads == [store.data_root, other.data_root, store.data_root, store.data_root]
+
+
+def test_legacy_frontier_reparses_pinned_scan_when_copy_recurses(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    initial = {"pos": 5, "chat_log_signature": {"nested": ["original"]}}
+    later = {**initial, "pos": 7}
+    assert store.publish([], scan_state={"legacy_frontier": initial}).ok
+
+    def copy_recursion(_frontier):
+        raise RecursionError("frontier copy exceeded the recursion limit")
+
+    # Inject the new copy failure without relying on the interpreter's stack depth.
+    monkeypatch.setattr(chronicle_import, "deepcopy", copy_recursion, raising=False)
+    with capture(tmp_path, tail="none"):
+        first = legacy_frontier(store)
+        assert first == initial
+        first["chat_log_signature"]["nested"].append("changed by this reader")
+        assert store.publish([], scan_state={"legacy_frontier": later}).ok
+        assert legacy_frontier(store) == initial
+
+    assert legacy_frontier(store) == later
+
+
+def test_legacy_frontier_does_not_hide_malformed_scan(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"legacy_frontier": {"pos": 5}}).ok
+    with capture(tmp_path, tail="none"):
+        monkeypatch.setitem(store._pinned().values, "scan", "{")
+        for _ in range(2):
+            with pytest.raises(json.JSONDecodeError):
+                legacy_frontier(store)
 
 
 def test_a_folded_part_is_parsed_once_in_a_real_capture(root, monkeypatch):
