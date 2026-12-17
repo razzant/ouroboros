@@ -133,10 +133,18 @@ class _CountedReads:
 
     def _counted(self, read):
         def counted(*args, **kwargs):
-            rows = list(read(*args, **kwargs))
-            self.rows += len(rows)
-            return rows
+            rows = read(*args, **kwargs)  # called now: an unresolved bound still raises in the caller's try
+            if iter(rows) is not rows:  # a list (dialogue_store.task_rows) stays the list it returned
+                self.rows += len(rows)
+                return rows
+            return self._each(rows)
         return counted
+
+    def _each(self, rows):
+        """Each row counted before it is handed out: a caller that stops early (``next``) counts what it read."""
+        for row in rows:
+            self.rows += 1
+            yield row
 
     def __getattr__(self, name):
         return getattr(self._module, name)
