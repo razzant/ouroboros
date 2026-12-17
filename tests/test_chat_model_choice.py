@@ -910,7 +910,9 @@ def test_schedule_api_refuses_a_carrier_and_an_ordinary_occurrence_takes_its_roo
         for carrier in ({"lead": LEAD}, {"room_choice": {"model_choice": CHOSEN}}):
             body["task"]["metadata"] = carrier
             refused = schedules.post("/api/schedules", json=body)
-            assert refused.status_code == 400 and "reserved" in refused.text
+            assert refused.status_code == 400, refused.text
+            field, = carrier
+            assert refused.json()["error"].endswith(f"metadata contains host-owned fields: {field}")
         body["task"]["metadata"] = {}
         accepted = schedules.post("/api/schedules", json=body)
     assert accepted.status_code == 200, accepted.text
