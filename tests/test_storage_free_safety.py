@@ -855,6 +855,21 @@ def test_a_survivors_mode_decides_only_where_the_system_holds_one(tmp_path, monk
     assert not survives(0o444, sha256="0" * 64)
 
 
+def test_a_callers_own_runner_also_measures_the_identity(copies):
+    """A caller that owns its Git waits (Free's Stop) hands its runner to the whole first look, the identity included."""
+    from ouroboros import work_domain, workspace_residual as proof
+
+    seen = []
+
+    def run(argv, **options):
+        seen.append(argv)
+        return work_domain.run(argv, **options)
+
+    path = _working_copy(copies)
+    assert proof.plain_copy_verdict(sw._record_at(path, copies[0]), copies[0], prepare=True, run=run)["remove"] is True
+    assert any("symbolic-ref" in argv for argv in seen) and any("status" in argv for argv in seen)
+
+
 @pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
 def test_a_record_taken_between_the_check_and_the_removal_holds_that_copy_alone(copies, monkeypatch, cause):
     """The removal takes the record lock again after the queue probe: busy or unreadable by then, the copy is held by
