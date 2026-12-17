@@ -5,6 +5,7 @@ import { fixture as mediaFixture, NodeStub as MediaNode } from './helpers/media_
 import { ElementStub, installDom, restoreDom } from './chat_dom_fixture.js';
 import { createChatInstance } from '../modules/chat.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
 import { decorateProjectRow } from '../modules/project_answer.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
@@ -520,7 +521,7 @@ test('a complete read that lands while disconnected restores nothing; only the c
     } finally { main.destroy(); restoreDom(env.prior); }
 });
 
-test('a Main question regains its form only after the reopen: no offline pointer or read crossing the close restores it', async t => {
+test('a Main question regains its form only after the reopen and a read fresh enough to cover the latest gap', async t => {
     const original = ElementStub.prototype.querySelector;
     ElementStub.prototype.querySelector = function(selector) {
         return original.call(this, selector) || this.children.map(child => child.querySelector(selector)).find(Boolean) || null;
@@ -536,12 +537,20 @@ test('a Main question regains its form only after the reopen: no offline pointer
         question_rooms: Object.fromEntries([asked, newer].map(row => [row.quiz_id, { state: 'known', chat_id: 12, project_id: 'build' }])),
         owner_quiz: Object.fromEntries(
         [asked, newer].map(row => [row.quiz_id, { ...row, state: 'open', asked_at: row.ts }])) };
-    const reads = [];
+    const reads = [], answers = [];
     let started = 0;
-    const env = installDom(url => String(url) === '/api/tasks/question-task'
-        ? new Promise(resolve => { started += 1; reads.push(() => resolve({ ok: true, json: async () => detail })); })
-        : Promise.resolve({ ok: true, json: async () => (String(url).startsWith('/api/chat/history')
-            ? { messages: [], window: { complete: true } } : {}) }));
+    const env = installDom((url, init) => {
+        if (String(url) === '/api/tasks/question-task') {
+            return new Promise(resolve => { started += 1; reads.push(() => resolve({ ok: true, json: async () => detail })); });
+        }
+        if (String(url) === '/api/decisions' && init?.method === 'POST') {
+            answers.push(JSON.parse(init.body));
+            // A definite refusal keeps the question and draft available for the final census check.
+            return Promise.resolve({ ok: false, status: 422 });
+        }
+        return Promise.resolve({ ok: true, json: async () => (String(url).startsWith('/api/chat/history')
+            ? { messages: [], window: { complete: true } } : {}) });
+    });
     const handlers = new Map();
     let generation = 0;
     const instance = createChatInstance({
@@ -559,13 +568,18 @@ test('a Main question regains its form only after the reopen: no offline pointer
         while (reads.length && count-- > 0) reads.shift()();
         for (let i = 0; i < 8; i += 1) await turn();
     };
-    // A real waiting Project question: the census names it and its activity carries the pointer (gateway/state.py).
+    // The same document clock as /api/state; the observations do not need distinct wall times.
+    const snapshotAt = Date.now();
     const census = (patch = {}) => instance.hydrateStateSnapshot({ current_questions: [asked], current_questions_complete: true,
         main_attention: [], main_attention_complete: true, active_chat_activities_complete: true,
         active_chat_activities: [{ activity_id: 'question-task', chat_id: 12, project_id: 'build',
-            required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, Date.now());
+            required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, snapshotAt, nextRevisionOrder());
+    // Activity still knows the waiting question; the separate question index cannot confirm it.
+    const gap = () => census({ current_questions: [], current_questions_complete: false,
+        current_questions_gaps: [{ reason: 'question_index_unavailable' }] });
     const card = id => find(env.mount, node => node.classList?.contains('chat-quiz-card') && node.dataset.quizId === id);
     const comment = () => card('cached').querySelector('.chat-quiz-comment');
+    const option = () => card('cached').querySelector('.chat-quiz-option');
     const timeline = [];
     const view = stage => timeline.push({ stage, state: card('cached').dataset.state, comment: !comment().disabled, reads: started });
     try {
@@ -579,26 +593,36 @@ test('a Main question regains its form only after the reopen: no offline pointer
         census();  // HTTP still answers while the socket is down, and its pointer's read too
         await land();
         view('offline body');
+        option().click();
         emit('open', { previouslyConnected: true });
         view('reopened, census held');
-        await new Promise(resolve => setTimeout(resolve, 10));  // start a read strictly after the socket opened
         census();
         view('fresh census');
-        // An incomplete census leaves the copy to its own canonical read, still in flight at the next close.
-        census({ current_questions: [], current_questions_complete: false });
+        gap();
         await turn();  // its request leaves before the close
         view('read in flight');
         emit('close');
         emit('open', { previouslyConnected: true });
-        // Connected again, the copy's next pointer reads anew while the older read is still out.
-        census({ current_questions: [], current_questions_complete: false });
+        gap();  // Activity starts a new detail while the pre-close one is still out.
         await land(1);
         view('read begun before the close lands after the reopen');
-        census({ current_questions: [], current_questions_complete: false });
+        gap();  // The new detail is already on the wire when this gap supersedes its proof.
         await turn();
-        view('a further pointer while the newer read is out');
+        view('a newer index gap while the post-reopen read is out');
         await land();
-        view('the read begun after the reopen gives the form back');
+        view('post-reopen read predating the gap cannot restore the form');
+        option().click();
+        assert.deepEqual(answers, [], 'offline and superseded controls send nothing');
+
+        gap();  // A later Activity pointer requests exact detail after the latest gap.
+        await turn();
+        view('fresh exact read in flight with the index still incomplete');
+        await land();
+        view('exact read started after the latest gap restores the form');
+        option().click();
+        await turn();
+        assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
+            [['quiz:question-task:cached', 0]], 'the fresh exact proof suffices to dispatch an answer');
         // A pointer arriving on the reopened socket is a live delivery: nothing was forgotten, so its
         // form needs no canonical read.
         emit('chat', { ...newer, type: 'chat', chat_id: 1, role: 'system', system_type: 'project_question_pointer' });
@@ -611,9 +635,11 @@ test('a Main question regains its form only after the reopen: no offline pointer
             { stage: 'offline body', ...off, reads: 0 }, { stage: 'reopened, census held', ...off, reads: 0 },
             { stage: 'fresh census', ...on, reads: 0 }, { stage: 'read in flight', ...off, reads: 1 },
             { stage: 'read begun before the close lands after the reopen', ...off, reads: 2 },
-            { stage: 'a further pointer while the newer read is out', ...off, reads: 2 },
-            { stage: 'the read begun after the reopen gives the form back', ...on, reads: 2 },
-            { stage: 'fresh census again', ...on, reads: 2 }]);
+            { stage: 'a newer index gap while the post-reopen read is out', ...off, reads: 2 },
+            { stage: 'post-reopen read predating the gap cannot restore the form', ...off, reads: 2 },
+            { stage: 'fresh exact read in flight with the index still incomplete', ...off, reads: 3 },
+            { stage: 'exact read started after the latest gap restores the form', ...on, reads: 3 },
+            { stage: 'fresh census again', ...on, reads: 3 }]);
         assert.equal(live, 'open', 'a live pointer on the reopened socket mounts its own form');
         assert.equal(comment().value, 'Draft kept across the drop');
     } finally { instance.destroy(); restoreDom(env.prior); }
