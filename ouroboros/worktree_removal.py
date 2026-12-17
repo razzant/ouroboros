@@ -301,22 +301,38 @@ def worktree_registration_identity(common: Path, worktree: Path, *, linked_only:
 
 def checkout_identity(path: Path, common: Path, admin: str = "") -> list:
     """Match a linked checkout in both directions; deletion may change the root's directory times. ``admin``: the
-    entry recorded for a checkout whose own link an interrupted removal already deleted; its backlink answers."""
-    root = path.lstat()
+    entry recorded for a checkout whose own link an interrupted removal already deleted; its backlink answers. A
+    work-domain checkout is read by the confined descent and compared by spelling, never resolved here."""
+    from ouroboros import work_domain
+
+    root = work_domain.lstat(path)
     if not stat.S_ISDIR(root.st_mode) or not root.st_ino or _junction(root):
         raise ValueError("not a measurable checkout directory")
-    if admin:
-        if not worktree_registration_identity(Path(admin).parents[1], path, recorded_admin=Path(admin)):
+    if admin or work_domain.is_work(path):
+        recorded = Path(admin) if admin else None
+        bound = worktree_registration_identity(recorded.parents[1] if recorded else common, path, linked_only=True,
+                                               recorded_admin=recorded)
+        if not bound:
             raise ValueError("checkout registration does not match")
-        return [root.st_dev, root.st_ino, 0, 0, admin]
-    admin = worktree_gitdir(path).resolve(strict=True)
-    if not admin.parent.samefile(common / "worktrees") or not (  # one directory, however its project was spelled
-            admin / _worktree_field(admin / "gitdir")).samefile(path / ".git"):
-        raise ValueError("checkout registration does not match")
-    gitfile = (path / ".git").lstat()
+        if recorded:
+            return [root.st_dev, root.st_ino, 0, 0, admin]
+        entry = bound[0]
+    else:
+        entry = worktree_gitdir(path).resolve(strict=True)
+        if not entry.parent.samefile(common / "worktrees") or not (  # one directory, however its project was spelled
+                entry / _worktree_field(entry / "gitdir")).samefile(path / ".git"):
+            raise ValueError("checkout registration does not match")
+    gitfile = work_domain.lstat(path / ".git")
     if not stat.S_ISREG(gitfile.st_mode) or not gitfile.st_ino or _junction(gitfile):
         raise ValueError("not a measurable Git link")
-    return [root.st_dev, root.st_ino, gitfile.st_dev, gitfile.st_ino, str(admin)]
+    return [root.st_dev, root.st_ino, gitfile.st_dev, gitfile.st_ino, str(entry)]
+
+
+def lost_link_admin(row: Dict[str, Any], path: Path) -> str:
+    """The recorded admin entry that answers for a retiring copy whose own Git link its removal already took, else ""."""
+    from ouroboros import work_domain
+
+    return row["retirement"]["subject"]["checkout"][4] if row.get("retiring") and not work_domain.lexists(path / ".git") else ""
 
 
 def _junction(info: os.stat_result) -> bool:
@@ -408,7 +424,7 @@ def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run
     admin entry the record names then answers for it. Deleting ``.gitignore`` turns released entries into untracked
     ones, so a path is judged by what the save says of it, never by the list it now stands in.
     """
-    from ouroboros import workspace_residual as residual
+    from ouroboros import work_domain, workspace_residual as residual
     from ouroboros.work_domain_commands import checkpoint
 
     checkpoint = index_control.checkpoint if index_control else checkpoint
@@ -417,7 +433,7 @@ def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run
         return "capture_incomplete"
     try:
         files, released = residual.saved_capture(data_root, row, proof)
-        admin = "" if os.path.lexists(path / ".git") else proof["subject"]["checkout"][4]
+        admin = lost_link_admin(row, path)
 
         def lasting(subject):  # a restart may renumber devices; a link the removal took has no inode left
             _, root, _, link, registered = subject["checkout"]
@@ -428,7 +444,7 @@ def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run
         work = residual.safe_checkout_work(path, {"git_dir": admin} if admin else None, run=run, index_control=index_control)
         for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}):
             checkpoint()
-            if os.path.lexists(path / rel) and not (
+            if work_domain.lexists(path / rel) and not (
                     _saved_survivor(path / rel, files[rel]) if rel in files else
                     rel in released and residual._ignored_size(path / rel) == released[rel]
                     and not residual.is_nested_repository_entry(path, rel)):

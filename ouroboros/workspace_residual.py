@@ -419,10 +419,11 @@ def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> b
     """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry), or an ignored ``HEAD``
     beside ``objects/`` and ``refs/`` (Git lists a bare repository file by file): held, never released, except in a
     receipted review seat, which goes without it (``prepare_review_seat_release``)."""
+    from ouroboros.work_domain import is_dir, lexists
+
     entry = pathlib.Path(workspace_root) / str(rel_path).rstrip("/")
-    if os.path.lexists(entry / ".git"):
-        return True
-    return entry.name == "HEAD" and (entry.parent / "objects").is_dir() and (entry.parent / "refs").is_dir()
+    return lexists(entry / ".git") or (
+        entry.name == "HEAD" and is_dir(entry.parent / "objects") and is_dir(entry.parent / "refs"))
 
 
 def _branch_may_hold_commits(row: Dict[str, Any], base: str, *, run: Any = None) -> bool:
@@ -476,8 +477,10 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
 
 def _ignored_size(entry: pathlib.Path) -> int:
     """One ``lstat``: a regular file's size or a link's own, 0 for anything else or an entry that cannot be read."""
+    from ouroboros import work_domain
+
     try:
-        seen = entry.lstat()
+        seen = work_domain.lstat(entry)
     except OSError:
         return 0
     return seen.st_size if stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode) else 0
