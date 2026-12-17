@@ -2038,6 +2038,7 @@ def test_a_copy_whose_removal_began_is_no_source_for_a_late_result(case, monkeyp
     from ouroboros import delegate_custody_current as current
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
+    from ouroboros.workspace_copies import copy_apply_refusal
 
     folder, _task, entry = late_native_case(case, original=True)
     data, source, ctx = case[2], case[1], parent_context(case)
@@ -2054,6 +2055,9 @@ def test_a_copy_whose_removal_began_is_no_source_for_a_late_result(case, monkeyp
             trees.prune_orphans(worktree_root=case[3], data_dir=data, retention_days=0, live=lambda _task: False, only={"native"})
     assert trees._record_at(folder, data)["retiring"]
     published = load_task_result(data, "native")["artifacts"]
+    with monkeypatch.context() as elsewhere:  # the caller's own data root answers, not this process's default
+        elsewhere.setenv("OUROBOROS_DATA_DIR", str(data.parent / "another-data"))
+        assert copy_apply_refusal(ctx, folder, []).startswith("COPY_RETIRING")
     out = _integrate_delegated_patch(ctx, entry.run_id, decision=decision, reason="late")
     if decision == "apply":
         assert "removal of this copy has begun" in out and "Integrated" not in out, out

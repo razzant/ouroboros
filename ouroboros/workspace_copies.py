@@ -243,6 +243,7 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     without rebinding the task's workspace. Presence remains an intersection.
     """
     from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tool_access_paths import optional_canonical_data_root
     from ouroboros.presence_authority import presence_ceiling_from_context, presence_ceiling_allows_binding
     from ouroboros.tools.tool_resolution import system_repo_dir_for
     from ouroboros.tools.subagent_integration import _integration_runtime_mode, _capped_self_repo_refusal
@@ -250,7 +251,7 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     try:
-        if why := removal_began(target):
+        if why := removal_began(target, optional_canonical_data_root(ctx)):
             return f"COPY_RETIRING: {why}, so nothing can be applied to it."
         selected = build_resolved_resource_binding(ctx, operation="write", process_cwd=str(target))
         ceiling = presence_ceiling_from_context(ctx)
