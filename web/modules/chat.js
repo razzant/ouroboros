@@ -2094,7 +2094,6 @@ export function createChatInstance({
             pendingLiveEvictions.delete(id);
         }
     }
-    // `requestedAt` dates the question records in these rows.
     function applyHistoryMessages(messages, { archived = false, direction = '', anchor = null, requestedAt, readOrder, quiet, coverage, requestCursor } = {}) {
         let sourceRows = messages;  // even rows withheld from replay carry their exact identity
         const insertions = direction === 'older' || direction === 'around' ? new Map() : null;
@@ -2196,7 +2195,7 @@ export function createChatInstance({
                 for (const msg of messages) {
                     _historyRow = msg;
                     const taskId = msg.task_id || '';
-                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt }); continue; }
+                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt, dispatchOrder: readOrder }); continue; }
                     if (isReplayEvidenceRow(msg)) continue;
                     // Owner-bound reviews attached in pass 1 are not terminal bubbles.
                     if (

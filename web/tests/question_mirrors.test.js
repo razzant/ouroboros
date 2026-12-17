@@ -4,6 +4,7 @@
 // seconds and removes only the Main copy; an answered question never enters Main again.
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 import { NodeStub, fixture, frameBubble, layOut, laidOutFeed, turn } from './chat_decision_fixture.js';
 
 // The rows the producer emits (ouroboros/project_dialogue.py::project_question_pointer): complete
@@ -349,17 +350,22 @@ test('a removed copy stays removed after the bounded memory forgets it: the cano
         // snapshot into an answerable card. Its chip remains a recovery path.
         forget();
         unavailable = true;
-        fx.add({ ...WAITING, quiz_id: 'unreadable' });
+        fx.decision.look();
+        const replay = () => fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'unreadable' },
+            { requestedAt: Date.now(), dispatchOrder: nextRevisionOrder() });
+        replay();
         await turn();
         const unknown = fx.cards()[2];
         assert.equal(unknown.dataset.state, 'unknown');
         assert.ok(options(unknown).every(button => button.disabled));
+        options(unknown)[0].click();
+        assert.equal(fx.calls.length, 0, 'a fresh history response cannot authorize a forgotten form');
         chipOf(unknown).click();
         assert.equal(fx.opened.at(-1).quiz_id, 'unreadable');
         unavailable = false;
         canonical['t-1'].unreadable = 'open';
-        fx.add({ ...WAITING, quiz_id: 'unreadable' });
-        assert.equal(unknown.dataset.state, 'unknown', 'a stale re-delivery cannot unlock the form');
+        replay();
+        assert.equal(unknown.dataset.state, 'unknown', 'a second history read still cannot unlock it itself');
         const bubble = fx.column.children[2];
         fx.decision.releaseViews(bubble); bubble.remove();
         fx.add({ ...WAITING, quiz_id: 'unreadable' });

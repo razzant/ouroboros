@@ -494,6 +494,101 @@ for (const changedLook of ['none', 'during-read', 'after-mount', 'reconnect']) {
     });
 }
 
+for (const scenario of ['fresh history', 'look during history', 'look after history', 'unreadable question',
+    'incomplete form', 'live supersession', 'failed revalidation', 'socket closes', 'foreign history', 'named activity', 'activity without proof']) {
+    test(`Main answer after a reconnect at one millisecond: ${scenario}`, async (t) => {
+        const { ws, open } = socketFixture(t);
+        const css = globalThis.CSS;
+        globalThis.CSS = { escape: String };
+        t.after(() => { globalThis.CSS = css; });
+        const pointer = { role: 'system', system_type: 'project_question_pointer', chat_id: 1,
+            task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7, project_name: 'Alpha',
+            ts: '2023-11-13T00:00:00Z', row_address: 'row:7@2023-11-13T00:00:00Z#111111111111',
+            question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'expired_terminal' };
+        const activity = ['named activity', 'activity without proof'].includes(scenario);
+        if (activity) Object.assign(pointer, { quiz_state: 'open', owner_wait_state: 'waiting' });
+        if (scenario === 'incomplete form') delete pointer.options;
+        if (scenario === 'unreadable question') Object.assign(pointer, { quiz_state: 'unknown', source_status: 'unavailable' });
+        const tr = transport([{ body: FIRST }, { body: { sha: 'same' } }, { hang: 'fetch' }], chatHistory);
+        const wire = tr.fetch, answers = [];
+        let reconnect = false, releaseHistory, historyAt, unavailableDetails = 0;
+        const historyJson = (row, scope = PREVIEW_SCOPE) => ({ ok: true, json: async () => ({
+            ...chatHistory('/api/chat/history'), profile_scope: scope, messages: row ? [row] : [],
+        }) });
+        tr.fetch = (url, init) => {
+            if (String(url).startsWith('/api/chat/history')) {
+                if (!reconnect || activity) return Promise.resolve(historyJson());
+                historyAt = Date.now();
+                return new Promise(resolve => { releaseHistory = () => resolve(historyJson(pointer,
+                    scenario === 'foreign history' ? 'fedcba9876543210' : PREVIEW_SCOPE)); });
+            }
+            if (String(url).startsWith('/api/tasks/project-task')) {
+                unavailableDetails += 1;
+                return Promise.resolve({ ok: false, status: 503 });
+            }
+            if (url === '/api/decisions' && init?.method === 'POST') {
+                answers.push(JSON.parse(init.body));
+                return Promise.resolve({ ok: true, json: async () => ({ ok: true, state: 'answered', answered_index: 0 }) });
+            }
+            return wire(url, init);
+        };
+        const view = roomSocket(ws);
+        const main = mountRoom(t, tr, 1, view);
+        await flush();
+        attachAppState(t, ws, main.stateSnapshots);
+        const frame = body => ws.ws.onmessage({ data: JSON.stringify(body) });
+        const connect = () => { open(); frame({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }); };
+        connect();
+        await flush();
+        ws.ws.close();
+        view.pause(); view.resume(); // app's open listener runs first
+        reconnect = true;
+        const at = Date.now(), card = () => main.chat.page.querySelector('.project-question-card');
+        connect();
+        await flush();
+        assert.equal(tr.calls.length, 3, 'one shared reconnect census');
+        if (!activity) assert.equal(historyAt, at, 'the history GET started alongside the reconnect look');
+        tr.calls[2].release({ sha: 'same', current_questions_complete: scenario !== 'activity without proof',
+            current_questions: scenario === 'activity without proof' ? [] : [pointer], ...(activity && {
+                active_chat_activities: [{ activity_id: pointer.task_id, chat_id: 1, required_question: pointer }],
+            }) });
+        await flush();
+        if (!activity) assert.equal(card(), null, 'the earlier census cannot vouch for a form it did not mount');
+        if (scenario === 'look during history') window.dispatchEvent(new Event('focus'));
+        if (scenario === 'live supersession') frame({ type: 'quiz_state', chat_id: 1,
+            task_id: pointer.task_id, quiz_id: pointer.quiz_id, state: 'superseded' });
+        if (scenario === 'socket closes') ws.ws.close();
+        releaseHistory?.();
+        await flush();
+        if (scenario === 'failed revalidation') {
+            assert.equal(card()?.dataset.state, 'expired_terminal', 'history first offered the form');
+            const refresh = appRefreshProjectsNav(main.stateSnapshots)(true);
+            await flush();
+            assert.equal(tr.calls.length, 4);
+            tr.calls[3].release({ sha: 'same', current_questions: [], current_questions_complete: true });
+            await refresh;
+            await flush();
+            assert.equal(unavailableDetails, 1, 'the newly omitted form was revalidated');
+            assert.equal(card()?.dataset.state, 'unknown');
+        }
+        assert.equal(answers.length, 0, 'reading never submits');
+        if (scenario === 'look after history') window.dispatchEvent(new Event('focus'));
+        if (scenario === 'foreign history') assert.ok(!card(), 'another profile never mounts the form');
+        else if (scenario !== 'socket closes') assert.ok(card(), 'the real chat mounted a question copy');
+        const button = card()?.querySelector('.chat-quiz-option');
+        if (scenario === 'live supersession') assert.equal(card()?.dataset.state, 'superseded', 'history cannot reopen a replaced form');
+        if (scenario === 'socket closes' && button) assert.ok(button.disabled, 'a copy drawn after close stays withheld');
+        button?.click(); button?.click();
+        await flush();
+        const sent = ['fresh history', 'named activity'].includes(scenario);
+        assert.equal(Date.now(), at);
+        assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
+            sent ? [['quiz:project-task:q1', 0]] : [], 'only a current, usable form can dispatch one POST');
+        if (sent) assert.equal(unavailableDetails, 0, 'the exact-question endpoint is down; no extra GET gates this press');
+        if (scenario.startsWith('look ')) assert.equal(unavailableDetails, 1, 'the press required its own read, which got a 503');
+    });
+}
+
 test('the shared version read retries a 503 while the page is hidden and then publishes the recovered census', async (t) => {
     const { ws, open, advance } = socketFixture(t);
     const tr = transport([{ status: 503 }, { body: { ...FRESH, sha: 'current' } }]);
