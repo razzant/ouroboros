@@ -369,6 +369,8 @@ for (const [name, reattach, between] of [
     ['room first', false, 'none'], ['app first', true, 'none'],
     ['an intervening look', true, 'look'], ['a look after recovery', true, 'later-look'],
     ['a newer live answer', true, 'answer'],
+    ['a wait update before the census', true, 'wait-then-census'],
+    ['a wait update before the exact detail', true, 'wait-then-detail'],
     ['a detail refused after the recovery GET', true, 'failed-detail'],
     ['a newer omission followed by a refused detail, despite a repeated omission', true, 'newer-failure'],
     ['an older open detail after a newer gap', true, 'older-positive'],
@@ -378,7 +380,7 @@ for (const [name, reattach, between] of [
         const { ws, open, advance } = socketFixture(t);
         const pointer = { type: 'chat', role: 'assistant', system_type: 'project_question_pointer', chat_id: 1,
             task_id: 'project-task', quiz_id: 'q1', project_id: 'alpha', project_chat_id: 7,
-            project_name: 'Alpha', question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'open' };
+            project_name: 'Alpha', question: 'Take it?', options: ['Yes', 'No'], quiz_state: 'open', wait_for_answer: true };
         const recovering = ['failed-detail', 'newer-failure', 'older-positive', 'older-answer'].includes(between);
         const tr = transport([{ body: FIRST }, { body: { sha: 'same' } },
             ...(recovering ? [{ status: 503 }] : []), { hang: 'fetch' }],
@@ -424,17 +426,25 @@ for (const [name, reattach, between] of [
         if (between === 'look') window.dispatchEvent(new Event('focus'));
         if (between === 'answer') frame({ type: 'quiz_state', task_id: pointer.task_id, quiz_id: pointer.quiz_id,
             chat_id: 1, state: 'answered', answered_index: 1 });
+        if (between.startsWith('wait-then-')) frame({ type: 'quiz_state', task_id: pointer.task_id, quiz_id: pointer.quiz_id,
+            chat_id: 1, state: 'open', wait_for_answer: false });
         if (recovering) {
             await advance(2000);
             assert.equal(tr.calls.length, 4, 'the independent recovery GET started after the exact read');
         }
-        tr.calls.at(-1).release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
+        const block = (state) => ({ task_id: pointer.task_id, owner_quiz: { q1: { ...pointer, state,
+            ...(state === 'answered' && { answered_index: 1 }) } },
+        question_rooms: { q1: { state: 'known', chat_id: pointer.project_chat_id, project_id: pointer.project_id } } });
+        if (between === 'wait-then-detail') completeDetail(block('open'));
+        else tr.calls.at(-1).release({ sha: 'same', current_questions: [pointer], current_questions_complete: true });
         await flush();
         assert.equal(Date.now(), at + (recovering ? 2000 : 0));
         assert.equal(root.querySelector('.project-question-card'), card);
-        const recovered = recovering || between === 'none' || between === 'later-look';
+        const waitUpdate = between.startsWith('wait-then-');
+        const recovered = recovering || between === 'none' || between === 'later-look' || waitUpdate;
         assert.equal(card.dataset.state, recovered ? 'open' : between === 'look' ? 'unknown' : 'answered');
         if (recovered) assert.notEqual(card.dataset.authorityStale, '1');
+        if (waitUpdate) assert.equal(card.querySelector('.chat-quiz-status-text').textContent, 'Unanswered · task continued');
         if (between === 'answer') assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
         if (between === 'later-look') window.dispatchEvent(new Event('focus'));
         if (['newer-failure', 'older-positive'].includes(between)) {
@@ -454,16 +464,13 @@ for (const [name, reattach, between] of [
             }
         }
         if (recovering) {
-            const block = (state) => ({ task_id: pointer.task_id, owner_quiz: { q1: { ...pointer, state,
-                ...(state === 'answered' && { answered_index: 1 }) } },
-            question_rooms: { q1: { state: 'known', chat_id: pointer.project_chat_id, project_id: pointer.project_id } } });
             completeDetail(between === 'older-positive' ? block('open') : between === 'older-answer' ? block('answered') : undefined);
             await flush();
         }
         const beforePress = [card.dataset.state, option().disabled];
         option().click();
         await flush();
-        const sent = ['none', 'failed-detail'].includes(between);
+        const sent = ['none', 'failed-detail'].includes(between) || waitUpdate;
         assert.deepEqual(answers.map(({ decision_id, option_index }) => [decision_id, option_index]),
             sent ? [['quiz:project-task:q1', 0]] : [], 'only proof in the current look can submit without a detail that answers');
         if (between === 'failed-detail') assert.deepEqual([beforePress, detailReads], [['open', false], 1], 'the stale refusal withdrew neither controls nor proof');
@@ -473,8 +480,10 @@ for (const [name, reattach, between] of [
             assert.deepEqual(beforePress, ['answered', true]);
             assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
         }
+        // chat.js already asks for a state refresh on each quiz_state frame. If the original GET
+        // is still in flight (wait-then-detail), that refresh cannot start yet.
         if (between !== 'answer') assert.equal(tr.calls.length, between === 'newer-failure' ? 6 : between === 'older-positive' ? 5
-            : recovering ? 4 : 3, 'no extra state poll was required');
+            : recovering || between === 'wait-then-census' ? 4 : 3, 'only the existing state reads ran');
     });
 }
 

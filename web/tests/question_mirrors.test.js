@@ -721,7 +721,7 @@ test('an answered pointer settles a pending safe copy for five seconds', () => w
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
 
-test('a retained answer cannot be retried from a complete withheld form before its own read', async () => {
+for (const newer of ['none', 'open census', 'census gap', 'closure', 'new socket']) test(`retry of a retained Main answer: ${newer}`, async () => {
     const key = 'ouro_quiz_reply_v1:["t-1","kept"]:attempt';
     const frozen = { request_id: 'original', decision_id: 'quiz:t-1:kept', option_index: 1, comment: 'Keep these words.' };
     const saved = new Map([[key, JSON.stringify({ v: 1, draft: frozen.comment, reason: '', attempt: frozen })]]);
@@ -751,9 +751,109 @@ test('a retained answer cannot be retried from a complete withheld form before i
         fx.cards()[0].querySelector('.chat-quiz-retry').click();
         await turn();
         assert.equal(pending.length, 2, 'explicit retry reads the same question first');
+        const sync = (rows, complete) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
+        if (newer === 'new socket') {
+            fx.decision.setConnected(false);
+            fx.decision.look(true);
+            fx.decision.setConnected(true);
+        }
+        if (['open census', 'new socket'].includes(newer)) sync([{ ...WAITING, quiz_id: 'kept' }], true);
+        if (newer === 'census gap') sync([], false);
+        if (newer === 'closure') fx.decision.applyQuizStateFrame({}, { task_id: 't-1', quiz_id: 'kept', state: 'closed' });
+        assert.deepEqual(fx.calls, [], 'new evidence alone never sends the saved answer');
         pending[1](detail);
         await turn();
-        assert.deepEqual(fx.calls.map(({ init }) => JSON.parse(init.body)), [frozen]);
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, init.body]),
+            ['none', 'open census'].includes(newer) ? [['/api/decisions', 'POST', JSON.stringify(frozen)]] : []);
+    } finally { fx.restore(); }
+});
+
+for (const state of ['open', 'expired_terminal', 'superseded']) test(`an exact press check outlives a live ${state} update`, async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 0]);
+        fx.decision.applyQuizStateFrame({}, { task_id: ROW.task_id, quiz_id: ROW.quiz_id, state, wait_for_answer: false });
+        if (state === 'open') assert.match(text(card, 'chat-quiz-assumption'), /^The wait ended/);
+        else assert.equal(card.dataset.state, state);
+        reads[0](DETAIL({ ...QUESTION(ROW.quiz_id, 'open'), wait_for_answer: true }));
+        await turn();
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, JSON.parse(init.body).decision_id]),
+            state === 'superseded' ? [] : [['/api/decisions', 'POST', 'quiz:t-1:qz-1']]);
+        assert.equal(card.dataset.state, state === 'superseded' ? 'superseded' : 'answered');
+    } finally { fx.restore(); }
+});
+
+test('an earlier exact press check keeps the newer census proof and lifecycle', async () => {
+    const reads = [];
+    let posts = 0;
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)),
+        fetchImpl: async () => ++posts === 1 ? { ok: false, status: 422 }
+            : { ok: true, status: 200, json: async () => ({ ok: true, state: 'answered', answered_index: 1 }) } });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, posts], [1, 0]);
+        fx.decision.look();  // The press may finish; only the new census can prove the new look.
+        fx.decision.syncCurrentQuestions([{ ...WAITING, owner_wait_state: 'resumed' }], true, Date.now(), nextRevisionOrder());
+        reads[0](DETAIL({ ...QUESTION(ROW.quiz_id, 'open'), wait_for_answer: true }));
+        await turn();
+        assert.deepEqual([reads.length, posts], [1, 1]);
+        assert.equal(text(card, 'chat-quiz-status-text'), 'Unanswered · task continued');
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, posts, card.dataset.state], [1, 2, 'answered'],
+            'a new press after a definite refusal can still use the newer proof');
+    } finally { fx.restore(); }
+});
+
+for (const intervening of ['named census', 'census gap', 'gap after omission']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const sync = (rows, complete = true) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
+    const open = DETAIL(QUESTION(ROW.quiz_id, 'open'));
+    try {
+        fx.add(WAITING);
+        sync([]);
+        await turn();
+        assert.equal(reads.length, 1, 'the first omission starts the detail');
+        if (intervening === 'named census') sync([WAITING]);
+        else sync([], false);
+        sync([]);
+        sync([]);
+        if (intervening === 'gap after omission') sync([], false);
+        await turn();
+        assert.equal(reads.length, 1, 'repeated omissions share the in-flight read');
+        reads[0](open);
+        await turn();
+        const [card] = fx.cards();
+        if (intervening !== 'named census') {
+            assert.equal(card.dataset.state, 'unknown');
+            assert.ok(options(card)[0].disabled, 'the stale detail did not restore controls');
+            options(card)[0].click();
+        }
+        assert.equal(fx.calls.length, 0);
+        const followUp = intervening !== 'gap after omission';
+        assert.equal(reads.length, followUp ? 2 : 1, 'only an omission still vouched for gets a fresh detail at settlement');
+        if (!followUp) return;
+        sync([]);
+        await turn();
+        assert.equal(reads.length, 2, 'the fresh read serves subsequent omissions too');
+        reads[1](open);
+        await turn();
+        assert.equal(fx.calls.length, 0, 'revalidation alone sends nothing');
+        options(fx.cards()[0])[0].click();
+        await turn();
+        assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, JSON.parse(init.body).decision_id]),
+            [['/api/decisions', 'POST', 'quiz:t-1:qz-1']]);
     } finally { fx.restore(); }
 });
 
