@@ -301,7 +301,8 @@ def presence_root_carrier(source: Any, *, task_contract: Any = None) -> dict[str
 
     presence = source.get("presence") if isinstance(source, Mapping) else None
     if isinstance(presence, Mapping) and presence:
-        return {"presence": dict(presence)}
+        from ouroboros.presence_message_facts import carried_presence_metadata
+        return carried_presence_metadata(source)
     return presence_binding_authority_metadata(source, task_contract=task_contract)
 
 

@@ -65,7 +65,7 @@ def owners(restart_root, monkeypatch):
     monkeypatch.setattr(owned, "ensure_owned_gateway",
                         lambda **kw: pytest.fail("manual Restart must never ensure (start) the daemon"))
     monkeypatch.setattr(active_activity, "get_direct_activity_registry",
-                        lambda: SimpleNamespace(snapshot=lambda: [{"activity_id": "direct-1"}]))
+                        lambda: SimpleNamespace(snapshot=lambda: [{"activity_id": "direct-1"}], actors=lambda: []))
     monkeypatch.setattr(cancel_intents, "request_cancel",
                         lambda root, task_id, **kw: calls.append(("cancel", task_id, kw)) or {})
     monkeypatch.setattr(custody, "reconcile_orphaned_runs",
@@ -376,7 +376,7 @@ def test_the_restart_notice_claims_a_stopped_task_only_when_one_was_owned(
     sends the settings sentence alone; the stop sentence above is what an owned
     live task earns. The stop sequence itself is unchanged in both branches."""
     monkeypatch.setattr(active_activity, "get_direct_activity_registry",
-                        lambda: SimpleNamespace(snapshot=lambda: []))
+                        lambda: SimpleNamespace(snapshot=lambda: [], actors=lambda: []))
     messages = []
     ctx = _ctx(owners.calls, messages=messages)
 

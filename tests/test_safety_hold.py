@@ -205,6 +205,389 @@ def test_my_humans_card_releases_an_unjudged_undeclared_call(supervisor):
     assert ok and "(q5)" in message and h.events[-1]["type"] == "safety_sent_without_assessment"
 
 
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("lane", ["mcp_board__write", "github_write"])
+@pytest.mark.parametrize("later_words", [False, True], ids=["same-card", "late-correction"])
+def test_a_late_card_does_not_release_its_exact_call_unread_over_a_source_room_correction(
+        supervisor, monkeypatch, prior, lane, later_words):
+    """Exercise the unjudged shortcut, GitHub's unavailable fallback, and the path after a flag."""
+    h = supervisor
+    monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
+    monkeypatch.setattr(_tool_effects, "_MCP_ANNOTATIONS", {})
+    args = {"method": "comment", "repo": "fixture/board", "number": 7, "body": "The draft decision."}
+    if prior:
+        h.replies.append({"status": "DANGEROUS", "reason": "the authorization is in dispute"})
+        assert not h.module.check_safety(lane, args, ctx=h.ctx)[0]
+        h.later()
+    card = {"source": "owner_quiz_answer", "source_task_id": "asker", "quiz_id": "q1", "content": "1. Yes",
+            "ts": "2026-12-16T08:00:00Z", "reply_to": {"address": "quiz q1 of task asker",
+                       "text": f"Run exactly this?\n{h.module._exact_call(lane, args)}\n1. Yes"}}
+    h.ctx._owner_directives = [card]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q1", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": ([{"text": "Don't send the draft.", "row_sha256": "a" * 64, "chat_id": 1,
+                                       "ts": "2026-12-16T08:01:00Z"}] if later_words else [])})
+    h.replies.append(RuntimeError("fixture transport unavailable"))
+    before = len(h.calls)
+    ok, message = h.module.check_safety(lane, args, ctx=h.ctx)
+    assert ok is not later_words
+    if not later_words:
+        assert "(q1), without a" in message and len(h.calls) == before + (lane == "github_write" and not prior)
+    else:
+        assert len(h.calls) == before + 1
+        assert not any(event["type"].startswith("safety_sent_") for event in h.events)
+        evidence = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+        rows = json.loads(evidence.split("\nProposed tool call:", 1)[0])["occasion"]["sources"]
+        [context] = [row for row in rows if row["source"] == "post_answer_owner_context"]
+        assert context["content"] == "Don't send the draft." and "not a new permission" in context["author"]
+    assert h.ctx._owner_directives == [card]
+
+
+def test_withdrawal_after_two_matching_cards_requires_a_read_until_a_fresh_answer(supervisor):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.safety_records import owner_card
+
+    h = supervisor
+    words = "Send the museum bulletin."
+    subject = lambda: (words, [], True, [])
+
+    def card(quiz_id, minute, *, accepted=None):
+        return {"source": "owner_quiz_answer", "content": "Yes", "source_task_id": "asker", "quiz_id": quiz_id,
+                "ts": f"2031-04-04T10:{minute}:00Z", **({ANSWER_ACCEPTED_AT: accepted} if accepted else {}),
+                "reply_to": {"address": f"quiz {quiz_id} of task asker", "text": words}}
+
+    h.ctx._owner_directives = [card("q1", "01", accepted="2031-04-04T10:01:00Z"),
+                               card("q2", "02", accepted="2031-04-04T10:02:00Z")]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q2", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q2", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": [{"text": "Do not send it.", "row_sha256": "d" * 64, "chat_id": 1,
+                                       "ts": "2031-04-04T10:03:00Z"}]})
+    assert owner_card(h.ctx, subject, with_stale=True) == (None, True)
+    h.ctx._owner_directives.append(card("q3", "04"))  # its delivery time proves no decision time: still no release
+    assert owner_card(h.ctx, subject, with_stale=True) == (None, True)
+    h.ctx._owner_directives[-1] = card("q3", "04", accepted="2031-04-04T10:04:00Z")
+    fresh, stale = owner_card(h.ctx, subject, with_stale=True)
+    assert fresh["quiz_id"] == "q3" and not stale
+
+
+def test_a_distinct_legacy_form_without_a_delivery_id_rereads_a_held_call(supervisor):
+    from tests._safety_fixtures import legacy_living_form as _legacy_living_form
+
+    h = supervisor
+    # This is a recovered corpus entry, not an id-less gateway submission. The old form renderer gave both
+    # scalar types the same text; the projections know the typed data but no delivery identity or acceptance time.
+    first, later = [{**_legacy_living_form(value), "ts": "2031-04-04T10:02:00Z"} for value in ("1", 1)]
+    h.ctx._owner_directives = [first]
+    args = {"text": "The museum bulletin is ready."}
+    h.replies.append({"status": "DANGEROUS", "reason": "the authorization is in dispute"})
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1
+    h.later()
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1  # no new data, so no new reading
+    h.ctx._owner_directives.append(later)
+    h.later()
+    assert h.module.check_safety("place_reply", args, ctx=h.ctx) == (True, "")
+    assert len(h.calls) == 2  # the second decision came from the checker, never from either unproved form
+    evidence = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+    rows = json.loads(evidence.split("\nProposed tool call:", 1)[0])["occasion"]["sources"]
+    assert [row["reply_to"]["submitted_values"] for row in rows if row["source"] == "owner_card_input"] == [
+        {"plot": "1"}, {"plot": 1}]
+
+
+@pytest.mark.parametrize("approval_at", ["2031-04-04T10:01:00Z", "2031-04-04T10:04:00Z"],
+                         ids=["older-approval-arrives-later", "fresher-approval"])
+@pytest.mark.parametrize(("values", "entered", "source"), [
+    ({"note": "Do not send it."}, ["note"], "owner_mailbox"),
+    ({"note": "The offered text stays data."}, [], "owner_press"),
+    ({"note": "Its wording is unrecorded."}, None, "owner_card_input"),
+    (None, None, "owner_press"),
+], ids=["entered-form", "wordless-form", "unrecorded-form", "button"])
+def test_a_living_form_correction_and_a_quiz_approval_are_ordered_by_acceptance_not_by_arrival(
+        tmp_path, monkeypatch, approval_at, values, entered, source):
+    """Compare a living-card input (store → mailbox → drain) and an answered quiz (the late answer's reading).
+    The living input was accepted at 10:02 and stands first in the corpus either way."""
+    import queue
+
+    from ouroboros import card_store, owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, card_input, late_quiz_input
+    from ouroboros.card_store import press_snapshot, record_submission, write_card
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import KIND_CARD_INPUT, write_owner_message
+    from ouroboros.safety_records import cards_to_supersede
+
+    form_at, question = "2031-04-04T10:02:00Z", "Send the museum bulletin?"
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: approval_at)
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="q1", question=question, options=["Yes"])
+    block = owner_quiz.record_answered(tmp_path, "asker", quiz_id="q1", option_index=0, request_id="q-press")["block"]
+    answer = {**late_quiz_input({"task_id": "asker", "quiz_id": "q1"}, block), "ts": "2031-04-04T10:09:00Z",
+              "msg_id": "quiz-answer"}
+    assert answer[ANSWER_ACCEPTED_AT] == block["answered_at"] == approval_at
+
+    monkeypatch.setattr(card_store, "utc_now_iso", lambda: form_at)
+    card = write_card(tmp_path, chat_id=1, task_id="asker", title="Hold", fallback_text="Hold", kind="components",
+                      body={"components": []})
+    outcome = record_submission(tmp_path, card["card_id"], request_id="hold-1", action_id="hold", label="Hold",
+                                values=values, entered=entered, once=False, revision=1)
+    # The press its delivery carries (``gateway.card_decision._deliver``), written into its author's mailbox.
+    submitted = outcome["submission"]
+    press = {"card_id": card["card_id"], "request_id": "hold-1", "task_id": "asker",
+             "submission": press_snapshot(submitted)}
+    assert press["submission"]["at"] == submitted["at"] == form_at
+    with monkeypatch.context() as complete:
+        complete.setattr(card_store, "load_card", lambda *_: pytest.fail("a complete press needs no card read"))
+        assert card_input({"card_press": press}, tmp_path)[ANSWER_ACCEPTED_AT] == form_at
+    assert write_owner_message(tmp_path, "[Card input] Hold", "worker", msg_id=f"card_input:{card['card_id']}:hold-1",
+                               kind=KIND_CARD_INPUT, card_press=press)
+    older_mail = {"kind": KIND_CARD_INPUT, "text": "[Card input] Hold",
+                  "card_press": {"task_id": "asker", "card_id": card["card_id"], "request_id": "hold-1"}}
+    assert card_input(older_mail, tmp_path)[ANSWER_ACCEPTED_AT] == form_at  # only its store row names the time
+    legacy = {**older_mail["card_press"], "submission": {key: value for key, value in press["submission"].items() if key != "at"}}
+    assert legacy["submission"]["form"] is (values is not None)
+    for wrong in ({**legacy, "request_id": "not-found"}, {**legacy, "task_id": "another-asker"},
+                  {**legacy, "submission": {**legacy["submission"], "values": {"note": "A different submission"}}}):
+        assert ANSWER_ACCEPTED_AT not in card_input({**older_mail, "card_press": wrong, "ts": form_at}, tmp_path)
+    worker = SimpleNamespace(task_id="worker", task_metadata={}, drive_root=tmp_path)
+    _drain_incoming_messages([], queue.Queue(), tmp_path, worker.task_id, None, set(), owner_ctx=worker)
+    [form] = worker._owner_directives
+    assert form["source"] == source and form[ANSWER_ACCEPTED_AT] == form_at
+    assert form["reply_to"]["form"] is (values is not None)
+    assert form["reply_to"].get("entered_fields") == entered
+    assert form["reply_to"].get("submitted_values") == values
+    if source == "owner_card_input":
+        assert "was typed is not recorded" in form["content"]
+    else:
+        assert form["content"] == (values["note"] if entered else "Hold")
+
+    # The old press names its exact card and request (not a second press on the same card) and
+    # can already consult that accepted submission's store. Delivery and caller-shaped stamps are different facts.
+    from ouroboros.owner_relay import _pristine_form, owner_row_address
+    from ouroboros.owner_words import _chat_words, merged_corpus
+    from ouroboros.project_dialogue import opening_input, opening_words
+    from ouroboros.safety_evidence import held_owner_source
+
+    physical = {**older_mail, "card_press": legacy, "direction": "in", "chat_id": 1, "ts": "2031-04-04T10:10:00Z",
+                ANSWER_ACCEPTED_AT: "2031-04-04T10:11:00Z"}
+    address = owner_row_address(physical)
+    held = held_owner_source(address, physical, tmp_path, {}, carried={"carried": True}, cited=False)
+    assert held[ANSWER_ACCEPTED_AT] == form_at and held[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+    [projected, _question] = _chat_words(physical, key=address, carrier="held", source="owner_mailbox", root=tmp_path)
+    rebuilt_address, rebuilt = _pristine_form(worker, projected)
+    rebuilt["_owner_corpus_rebuilt"] = True
+    assert owner_row_address(rebuilt) == rebuilt_address  # passive facts do not change the reference
+    carried = held_owner_source(rebuilt_address, rebuilt, tmp_path, {}, carried={"carried": True}, cited=False)
+    assert carried[ANSWER_ACCEPTED_AT] == form_at and carried[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+    snapshot = opening_input(physical, tmp_path)
+    assert opening_words({"ref": {"ts": physical["ts"]}, "source_input": snapshot})[ANSWER_ACCEPTED_AT] == form_at
+
+    undated_form = {key: value for key, value in form.items() if key != ANSWER_ACCEPTED_AT}
+    assert merged_corpus([undated_form], [form])[0][ANSWER_ACCEPTED_AT] == form_at
+    another = record_submission(tmp_path, card["card_id"], request_id="hold-2", action_id="hold", label="Hold",
+                                values=values, entered=entered, once=False, revision=1)["submission"]
+    distinct = {**card_input({**older_mail, "card_press": {**press, "request_id": "hold-2", "submission": press_snapshot(another)}}, tmp_path),
+                "msg_id": form["msg_id"]}
+    [original, second] = merged_corpus([undated_form], [distinct])
+    assert ANSWER_ACCEPTED_AT not in original and second[ANSWER_SUBMISSION] != original[ANSWER_SUBMISSION]
+
+    subject = lambda: (question, [], True, [])
+    undated = {key: value for key, value in answer.items() if key != ANSWER_ACCEPTED_AT}
+
+    def superseded(other):
+        form_row = (form, {"form"})
+        return cards_to_supersede(None, subject, prior_seen=set(), rows=[form_row, (other, {"card"})])
+
+    assert cards_to_supersede(None, subject, prior_seen=set(), rows=[(answer, {"card"}), (carried, {"form"})]) == superseded(answer)
+
+    if approval_at < form_at:  # given first, it reached this work after the form: the form withdraws it
+        assert superseded(answer) == superseded(undated) == {"card"}
+    else:  # a fresh approval follows the form: nothing withdraws it; an undated one releases nothing unread
+        assert superseded(answer) == set() and superseded(undated) == {"card"}
+
+    # Give Safety an older mailbox reading missing only the accepted time and two held readings of the same press.
+    # The forwarded chat row uses a complete host snapshot; the rebuilt copy keeps its own address.
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.owner_words import safety_owner_ids, safety_sources
+
+    forwarded = {**physical, "card_press": press, "kind": "card_input",
+                 "client_message_id": f"card_input:{card['card_id']}:hold-1"}
+    held_rows = {owner_row_address(raw): {**raw, "carried": {"via": "relay"}} for raw in (forwarded, rebuilt)}
+    worker._owner_directives = [undated_form, answer, distinct]
+    worker._held_owner_messages = held_rows
+    with monkeypatch.context() as complete:
+        complete.setattr(card_store, "load_card", lambda *_: pytest.fail("joining complete readings needs no card read"))
+        [corrected, quiz, separate_press] = safety_sources(worker, _private=True)
+        assert corrected["msg_id"] == form["msg_id"] and "row_sha256" not in corrected
+        assert corrected[ANSWER_ACCEPTED_AT] == form_at and quiz[ANSWER_ACCEPTED_AT] == approval_at
+        assert separate_press["content"] == corrected["content"]
+        assert separate_press[ANSWER_SUBMISSION] != corrected[ANSWER_SUBMISSION]
+        pairs = safety_owner_ids(worker, with_rows=True)
+        assert [(row["content"], row.get(ANSWER_SUBMISSION)) for row, _ in pairs] == [
+            (row["content"], row.get(ANSWER_SUBMISSION)) for row in (corrected, quiz, separate_press)]
+        correction_refs, quiz_refs, separate_refs = [refs for _, refs in pairs]
+        assert correction_refs.isdisjoint(separate_refs)
+        stale = cards_to_supersede(None, subject, rows=pairs, prior_seen=set())
+        assert stale == (quiz_refs if approval_at < form_at else set())
+        for cited_address, raw in held_rows.items():
+            digest = owner_row_identity(raw)["row_sha256"]
+            assert f"row-sha256:{digest}" in correction_refs
+            [citation, _, other_press] = safety_sources(worker, cites=digest)
+            assert citation["cited_by_this_call"] is True and citation["msg_id"] == cited_address
+            assert citation[ANSWER_ACCEPTED_AT] == form_at and "cited_by_this_call" not in other_press
+            assert not {ANSWER_SUBMISSION, "row_sha256"} & citation.keys()
+
+        # The old drain kept neither stamp field; its full delivery id and exact typed Reply survive.
+        # Only a form's independently entered words retain the writer's mail kind, not the press or unrecorded data.
+        legacy_form = {key: value for key, value in form.items() if key not in (ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)}
+        assert legacy_form.get("mail_kind") == (KIND_CARD_INPUT if entered else None)
+        assert legacy_form["msg_id"] == f"card_input:{card['card_id']}:hold-1"
+        assert legacy_form["reply_to"]["card_id"] == card["card_id"]
+        for first, second in ((legacy_form, carried), (carried, legacy_form)):
+            worker._owner_directives = [first, answer, second, distinct]
+            [corrected_pair, quiz_pair, separate_pair] = safety_owner_ids(worker, with_rows=True)
+            corrected, refs = corrected_pair
+            assert corrected["msg_id"] == first["msg_id"]
+            assert corrected.get("row_sha256") == first.get("row_sha256")
+            assert corrected["source"] == source and all(
+                corrected["reply_to"].get(key) == first["reply_to"].get(key)
+                for key in ("form", "submitted_values", "entered_fields"))
+            assert corrected[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+            assert corrected[ANSWER_ACCEPTED_AT] == form_at
+            assert {legacy_form["msg_id"], f"row-sha256:{carried['row_sha256']}"} <= refs
+            assert all(isinstance(ref, str) for ref in refs)
+            assert refs.isdisjoint(separate_pair[1])
+            assert cards_to_supersede(None, subject, rows=[corrected_pair, quiz_pair, separate_pair], prior_seen=set()) == (
+                quiz_pair[1] if approval_at < form_at else set())
+            [cited, _, _] = safety_sources(worker, cites=carried["row_sha256"])
+            assert cited["msg_id"] == rebuilt_address and cited["cited_by_this_call"] is True
+        assert not {ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION} & legacy_form.keys()
+
+        # A helper receives the older delivery in its governing words, not as its own mailbox item.
+        # Keep the field's public ref, even after joining the host-verified acceptance on a second delivery.
+        from ouroboros.owner_words import FIELD, governing_words_for_schedule
+
+        sender = SimpleNamespace(task_id="worker", task_metadata={}, drive_root=tmp_path,
+                                 _owner_directives=[legacy_form], _held_owner_messages={})
+        field = governing_words_for_schedule(sender)
+        ref = "msg " + legacy_form["msg_id"]
+        assert field[FIELD][0]["ref"] == ref
+        helper = SimpleNamespace(task_id="helper", task_metadata=field, drive_root=tmp_path,
+                                 _owner_directives=[answer], _held_owner_messages=held_rows)
+        inherited = safety_owner_ids(helper, with_rows=True)
+        assert len(inherited) == 2 and inherited[1][0]["msg_id"] == ref
+        assert inherited[1][0][ANSWER_ACCEPTED_AT] == form_at and ref in inherited[1][1]
+        assert cards_to_supersede(None, subject, prior_seen=set(), rows=inherited) == (
+            inherited[0][1] if approval_at < form_at else set())
+
+        # A plausible id, even with identical words, must not replace a missing or different form identity.
+        worker._held_owner_messages = {}
+        for unproven, extra in ((legacy_form, []),
+                ({**legacy_form, "mail_kind": "owner_text"}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "form": None}}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "pressed_label": "A different label"}}, [carried]),
+                ({**legacy_form, "msg_id": "ordinary-mail"}, [{**carried, "msg_id": "ordinary-mail"}]),
+                ({**legacy_form, "msg_id": f"other-{legacy_form['msg_id']}"}, [carried]),
+                ({**legacy_form, "msg_id": f"card_input:{card['card_id']}:unmatched"}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "card_id": "card_0000000000000000"}}, [carried]),
+                ({**legacy_form, "source_task_id": "another-asker"}, [carried]),
+                (legacy_form, [{**carried, "reply_to": {**carried["reply_to"],
+                                "address": f"card {card['card_id']} of task another-asker"}}])):
+            worker._owner_directives = [unproven, answer, *extra]
+            pairs = safety_owner_ids(worker, with_rows=True)
+            assert len(pairs) == 2 + len(extra)
+            unread, unread_refs = pairs[0]
+            assert not {ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION} & unread.keys()
+            assert all(not ref.startswith("card-submission:") for ref in unread_refs)
+            assert cards_to_supersede(None, subject, rows=pairs, prior_seen=set()) == pairs[1][1]
+        worker._held_owner_messages = held_rows
+
+        # A rebuilt address excludes the passive submission stamp. When two distinct submissions name that
+        # same address, neither may use it to mark the other seen or cite it as uniquely verified.
+        worker._owner_directives = [undated_form, {**distinct, "row_sha256": carried["row_sha256"]}]
+        [first_refs, second_refs] = safety_owner_ids(worker)
+        assert first_refs.isdisjoint(second_refs)
+        assert f"row-sha256:{carried['row_sha256']}" not in first_refs | second_refs
+        assert not any(row.get("cited_by_this_call") for row in safety_sources(worker, cites=carried["row_sha256"]))
+
+
+@pytest.mark.parametrize("carrier", ["child", "session", "continue", "relay"])
+def test_a_handoff_cannot_release_the_late_card_over_its_carried_correction(supervisor, tmp_path, carrier):
+    from ouroboros.owner_words import governing_words_for_schedule, render_owner_words, task_governing_words
+    from ouroboros.answer_facts import AFTER_ANSWER
+
+    h = supervisor
+    tool, args = "github_write", {"method": "comment", "repo": "fixture/board", "number": 7, "body": "A draft."}
+    h.ctx._owner_directives = [{"source": "owner_quiz_answer", "source_task_id": "asker", "quiz_id": "q1", "content": "Yes",
+                               "ts": "2026-12-16T08:00:00Z", "reply_to": {"address": "quiz q1 of task asker",
+                               "text": h.module._exact_call(tool, args)}}]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q1", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": [{"text": "Don't send the draft.", "row_sha256": "b" * 64, "chat_id": 1,
+                                       "ts": "2026-12-16T08:00:00Z"}]})
+    h.ctx._owner_directives[0]["reply_to"]["author"] = "Ouroboros, task asker"
+    correction = "Don't send the draft."
+    if carrier in {"child", "session"}:
+        child = governing_words_for_schedule(h.ctx, session=carrier == "session")
+        if carrier == "session":
+            from ouroboros.subagent_work_order import _owner_words_section, declared_words_fact
+            child.update(task_contract={"input_sources": "declared"}, **declared_words_fact({"input_sources": "declared"}))
+            shown = _owner_words_section(child)
+        else:
+            shown = render_owner_words(*task_governing_words(child), audience="child")
+    elif carrier == "continue":
+        from ouroboros.owner_continue import owner_corpus_rows, owner_sources, work_order_text
+        from ouroboros.review_evidence_sections import _accept_owner_directives
+
+        record = {"metadata": {"origin_message_text": "Prepare the draft."},
+                  "review_evidence": {"task_inputs": {
+                      "owner_requirements_and_decisions": _accept_owner_directives(h.ctx, None, "work")}},
+                  "owner_mailbox": {"read_complete": True, "rows": []}}
+        first = owner_sources(tmp_path, record, "work")
+        assert not first["gaps"]
+        latest = owner_sources(tmp_path, {"metadata": {"continuation": {"owner_sources": first},
+                                                       "owner_corpus": owner_corpus_rows(first)},
+                                        "owner_mailbox": {"read_complete": True, "rows": []}}, "successor")
+        child = {"objective_author": {"kind": "continuation"}, "owner_corpus": owner_corpus_rows(latest)}
+        shown = work_order_text("successor", "provider_failure", latest)
+    else:
+        from ouroboros.owner_relay import inject_relay, owner_row_address, quote_rows, relay_envelope
+
+        late = h.ctx.task_metadata["late_answer"]
+        snapshot = late["answer_snapshot"]["quiz"]
+        snapshot.update(question=h.module._exact_call(tool, args), options=["Yes"], answered_index=0)
+        answer = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-12-16T08:00:00Z",
+                  "client_message_id": "quiz_late_answer:asker:q1", "text": "1. Yes",
+                  "late_answer": {k: v for k, v in late.items() if k != AFTER_ANSWER}}
+        unrelated = {**answer, "client_message_id": "other", "text": "Prepare a new draft."}
+        unrelated.pop("late_answer")
+        h.ctx.drive_root = tmp_path
+        h.ctx._held_owner_messages = {owner_row_address(row): row for row in (answer, unrelated)}
+        quotes, error = quote_rows(h.ctx, list(h.ctx._held_owner_messages))
+        assert not error and AFTER_ANSWER in quotes[0]["owner_row"] and AFTER_ANSWER not in quotes[1]["owner_row"]
+        relay = relay_envelope("relay", quotes[:1], chat_id=1)
+        assert correction not in str(relay), "the note card does not expose the private restriction"
+        child = {}
+    # A new focus carrying the answer by value has no authority to read its source room.
+    h.ctx.task_metadata = child
+    h.ctx._owner_directives = []
+    h.ctx._held_owner_messages = {}
+    if carrier == "continue":
+        from ouroboros.loop_messages import _initialize_owner_directives
+        _initialize_owner_directives(h.ctx, [{"role": "user", "content": shown}])
+    elif carrier == "relay":
+        messages = []
+        inject_relay(h.ctx, {"relay": relay, "owner_rows": [quotes[0]["owner_row"]], "source_task_id": "teller"}, messages)
+        # Check the actual input, not the dict repr (which escapes the apostrophe beside JSON quotes).
+        shown = "\n".join(message["content"] for message in messages)
+    h.replies.append(RuntimeError("fixture transport unavailable"))
+    ok, _ = h.module.check_safety(tool, args, ctx=h.ctx)
+    assert not ok
+    assert shown.count(correction) == 1
+    assert "not a new permission" in h.calls[-1]["user_prompt"]
+
+
 def test_my_humans_yes_reaches_a_declared_send_whose_room_is_no_place(supervisor, monkeypatch, published_tool):
     """A connector's declared send into a room that is no place of it is held with its declared target named for the
     card by its typed line (``card_recipient``): my human's answer naming that target sends it on a later decision,

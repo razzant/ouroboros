@@ -415,7 +415,9 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
         preview = ""
     if shown is None and row.get("type") == "quiz" and not body:
         shown = drawn_words(preview)  # its card draws Markdown
+    quiz = row.get("quiz") if row.get("type") in {"quiz", "quiz_answer"} else None
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
+            **({"quiz_id": str(quiz["quiz_id"])} if isinstance(quiz, dict) and quiz.get("quiz_id") else {}),
             **({"program_source": program} if program else {}),
             **({"project_notice": True} if project_notice else {}),
             **({"quote_role": "user"} if chose else {}),
@@ -1129,19 +1131,15 @@ def late_answer_surface(root, late) -> dict:
     """The Telegram bot and chat the owner's late answer came from, as its question's record keeps it
     (``answer_surface``, written with the answer the bundled bridge relayed), marked ``reply``, without an anchor;
     ``{}`` for an answer from anywhere else, and for one recorded before the record kept its surface."""
-    from ouroboros.owner_quiz import late_answer_ref, resolved_late_quiz
+    from ouroboros.owner_quiz import accepted_telegram_surface, late_answer_ref, resolved_late_quiz
 
     ref = late_answer_ref(late)
     try:
         block = resolved_late_quiz(root, ref) if ref else {}
     except (OSError, ValueError, TypeError, StoreError):
         return {}
-    surface = block.get("answer_surface") if block.get("answer_source") == TELEGRAM_SOURCE else None
-    if not (isinstance(surface, dict) and surface.get("kind") == "telegram"
-            and str(surface.get("bot_id") or "").isdigit() and str(surface.get("conversation_id") or "")):
-        return {}
-    return {"kind": "telegram", "conversation_id": str(surface["conversation_id"]), "bot_id": str(surface["bot_id"]),
-            ADDRESS: REPLY_ADDRESS}
+    surface = accepted_telegram_surface(block)
+    return {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
 
 
 def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:

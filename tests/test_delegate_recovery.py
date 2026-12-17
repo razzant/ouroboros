@@ -35,7 +35,10 @@ def _drive_door(tmp_path, monkeypatch, door, *, killed):
         monkeypatch.setattr(server, "_begin_task_teardown", lambda **_k: ("cancelled", "fixture restart"))
         monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
         monkeypatch.setattr(server, "_request_restart_exit", lambda: pytest.fail("no real restart"))
-        monkeypatch.setattr(queue, "name_queue_returns", lambda pending, _reason: pending)
+        def cut(pending, _reason, *, update_return_id):
+            assert not update_return_id  # a self-restart has no Apply admissions to extend
+            return pending
+        monkeypatch.setattr(queue, "name_queue_returns", cut)
         ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=running, PENDING=[],
                               load_state=lambda: {}, safe_restart=lambda **_k: (True, "ok"), kill_workers=killed)
         with pytest.raises(InputReached):

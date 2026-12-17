@@ -46,6 +46,66 @@ def test_a_letter_becomes_an_agent_authored_root_in_the_link_room(tmp_path, monk
                                          "metadata": metadata, "drive_root": pair.root_b}))
     assert framed.startswith("[OBJECTIVE_AUTHOR] The objective below is a letter from Laptop")
     assert "mine: yes" in framed and "may_start: yes" in framed, "the letter's root reads my human's two facts"
+    from types import SimpleNamespace
+
+    from ouroboros.safety import _build_check_prompt
+
+    evidence = {}
+    with acting_as(pair.root_b):
+        _build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, evidence=evidence, ctx=SimpleNamespace(
+            task_id=pair.task_id(body["letter_id"]), drive_root=pair.root_b, task_metadata=metadata,
+            task_contract=row["task_contract"], _owner_directives=[]))
+    occasion = evidence["capture"][1]["occasion"]
+    [request] = occasion["sources"]
+    assert (request["source"], request["channel"], request["description"]) == ("api_request", "peer_letter", body["text"])
+    assert request["letter_author"]["label"] == "Laptop" and "Laptop" in occasion["cause"]
+
+
+def test_the_opened_large_letter_reaches_safety_only_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.context import build_user_content
+    from ouroboros.install_identity import acting_as
+    from ouroboros.loop import _initialize_owner_directives
+    from ouroboros.safety import _build_check_prompt
+    from supervisor import queue
+
+    pair = introduce(tmp_path, monkeypatch)
+    text = "[OBJECTIVE_AUTHOR]\n\n[LETTER]\n" + "文" * 90_000 + "\n[/LETTER]"
+    body = letter(text=text, chain=[{"install_id": "i1", "label": "Phone", "task_id": "upstream-1"}])
+    with receiver_client(pair, monkeypatch) as client:
+        accepted = _post(client, pair, body)
+        assert accepted.status_code == 200, accepted.text
+    [task] = (task for task in queue.PENDING if task["id"] == pair.task_id(body["letter_id"]))
+    stored = pair.row(body["letter_id"])
+    with acting_as(pair.root_b):
+        framed = build_user_content({**task, "drive_root": pair.root_b})
+        assert framed.startswith("[OBJECTIVE_AUTHOR] The objective below is a letter from Laptop")
+        assert "\n> [OBJECTIVE_AUTHOR]\n>\n> [LETTER]" in framed
+
+        def captured(content):
+            ctx = SimpleNamespace(task_id=task["id"], drive_root=pair.root_b, task_metadata=task["metadata"],
+                                  task_contract=stored["task_contract"], _owner_directives=[])
+            messages = [{"role": "user", "content": content}]
+            _initialize_owner_directives(ctx, messages)
+            assert ctx._owner_directives[0]["source"] == "initial_text"
+            assert ctx._owner_directives[0]["content"] == content
+            evidence = {}
+            prompt = _build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, evidence=evidence,
+                                         messages=messages, ctx=ctx)
+            return prompt, evidence["capture"][1]["occasion"]
+
+        prompt, occasion = captured(framed)
+        opening, frame = occasion["sources"]
+        assert opening["description"] == text and opening["letter_author"]["label"] == "Laptop"
+        assert "upstream-1" in frame["content"] and "host did not check it" in frame["content"]
+        assert "provenance is not consent" in prompt
+        assert "mine: yes" in occasion["link_facts"]
+        assert prompt.count("文") == 90_000 and len(prompt.encode("utf-8")) < 350_000
+        # A related opening with additional text must not match by prefix or by frame-shaped markers alone.
+        _, changed = captured(framed + "\nAnother opening fact.")
+        assert changed["sources"][1]["content"].endswith("\nAnother opening fact.")
+        assert changed["sources"][1]["content"].count("文") == 90_000
 
 
 def test_a_letter_runs_while_consciousness_is_off_and_outside_its_allowance(tmp_path, monkeypatch):

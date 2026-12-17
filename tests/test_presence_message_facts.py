@@ -356,6 +356,28 @@ def test_a_quote_alone_is_an_excerpt_under_an_unknown_author_in_the_frame_and_th
         "text": "the line I meant"}
 
 
+def test_a_scheduled_run_labels_its_retained_place_event_as_history_not_a_wake():
+    """A run a schedule started keeps the place event of the run that wrote it. Safety reads that event as history,
+    never as the message that woke this run; a live turn's own event is still its wake."""
+    from ouroboros.presence_message_facts import SCHEDULED_FRAME, captured_occasion, captured_sender, place_occasion
+    from ouroboros.schedule_contract import PLACE_CAPTURE_SHA, place_capture_sha
+
+    presence = {"binding_id": "b" * 32, "observed_text": "Still waiting?",
+                "event": {"source_event_id": "e1", "conversation_key": "k", "message": {}}}
+    live = place_occasion(captured_occasion({"presence": presence, "presence_event_identity": "e1"}), {}, [])
+    assert live["host_frame"] == "the place event captured for this work"
+    assert captured_sender(live["event"]).startswith("a chat event that woke this turn: ")
+    for scheduled in ({"schedule_id": "nightly", "presence": presence},
+                      {"schedule_writer_kind": "", "presence": presence}):
+        scheduled["schedule_occurrence"] = {PLACE_CAPTURE_SHA: place_capture_sha(presence)}
+        retained = place_occasion(captured_occasion(scheduled), scheduled, [])
+        assert retained["host_frame"] == SCHEDULED_FRAME
+        from ouroboros.safety_evidence import with_author
+        said = with_author(retained, scheduled)["author"]
+        assert said.startswith("a chat event retained through scheduled work")
+        assert "woke" not in said
+
+
 def test_a_cut_names_a_reader_that_returns_the_whole_description(focus):
     """The focus frame's cut names the turn's own task record, read through query_data, whole."""
     from ouroboros.tools.registry import ToolContext, ToolRegistry

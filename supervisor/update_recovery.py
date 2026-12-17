@@ -65,6 +65,7 @@ class AssistedAdmission:
     body_stop: Event | None
     pid: int
     proof: tuple[str, str, str] | None = None
+    quiz_wait: tuple[tuple[str, str, str], str] | None = None  # queue-only, not resolver admission
 
 
 @dataclass
@@ -77,10 +78,26 @@ class AssistedBoot:
     expected: tuple[str, str, str] | None = None
     needs_slot: bool = False
     slot_deadline: float | None = None
+    quiz_proof: tuple[AssistedAdmission, tuple[tuple[str, str, str], str]] | None = None
 
-    def defer(self, tx: dict, *, needs_slot: bool = False) -> dict:
+    def defer(self, tx: dict, *, needs_slot: bool = False, quiz_admission: AssistedAdmission | None = None) -> dict:
         self.expected, self.needs_slot = assisted_hold_identity(tx), needs_slot
+        # Only the locked caller that verified MERGE_HEAD and owner control can supply this proof.
+        if (quiz_admission is not None and quiz_admission.body_stop is self.body_stop
+                and self.expected[1] and tx.get("task_id") and not self.stopping()):
+            window = (self.expected, tx["phase"])
+            self.quiz_proof = (quiz_admission, window)
+            quiz_admission.quiz_wait = window
+        else:
+            self.clear_quiz_wait()  # a renewed wait after an unverified control read grants nothing
         return {"finalized": False, "reason": ASSISTED_AWAITS_DISPATCH}
+
+    def clear_quiz_wait(self, *, suspend: bool = False) -> None:
+        """Withdraw intake; only an inconclusive poll keeps the locked proof for revalidation."""
+        if self.quiz_proof is not None:  # touch only the generation this finalizer published to
+            self.quiz_proof[0].quiz_wait = None
+            if not suspend:
+                self.quiz_proof = None
 
     def matches(self, tx: dict) -> bool:
         from supervisor.update_merge import _ASSISTED_PHASES
@@ -155,11 +172,22 @@ def deferred_resolver_changed(boot: AssistedBoot) -> bool:
 
     try:
         status, tx = recovery.read_update_tx_strict()
-        if status == "absent" or (status == "valid" and not boot.matches(tx)):
-            return True
-        return status == "valid" and assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or "")) == "stop"
+        changed = status == "absent" or (status == "valid" and (not boot.matches(tx)
+                    or assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or "")) == "stop"))
     except (OSError, ValueError, RuntimeError):
+        boot.clear_quiz_wait(suspend=True)
         return False  # unknown may not turn a wait into a new attempt or a rollback
+    if changed:
+        boot.clear_quiz_wait()
+    elif status != "valid":
+        boot.clear_quiz_wait(suspend=True)
+    elif boot.quiz_proof is not None:
+        admission, window = boot.quiz_proof
+        if window != (boot.expected, tx["phase"]) or admission is not recovery._server_assisted_authority:
+            boot.clear_quiz_wait()
+        elif admission.quiz_wait is None and not boot.stopping():
+            admission.quiz_wait = window  # resume only the locked proof, never create one from a poll
+    return changed
 
 
 class ProjectionInventoryUnavailable(ValueError):

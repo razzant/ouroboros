@@ -1288,7 +1288,7 @@ def _stub_worker_gates(monkeypatch):
 
     monkeypatch.setattr(workers, "ensure_worker_pool_started", lambda **_kwargs: True)
     monkeypatch.setattr(update_merge, "refuse_unready_boot_resolver", lambda: {})
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda reason: None)
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda reason, **_kw: None)
     monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort",
                         lambda expected_reason="": True)
 

@@ -51,11 +51,9 @@ def _sources(ctx, messages=None):
 
 
 @pytest.fixture
-def checker(monkeypatch):
-    """The real check path; the physical model call records the prompt and answers SAFE."""
+def safety_environment(monkeypatch):
     from ouroboros import safety
 
-    prompts = []
     reset_safety_stores()
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
     monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
@@ -63,13 +61,22 @@ def checker(monkeypatch):
     monkeypatch.setattr(safety, "safety_route", lambda: ("fixture/checker", False))
     monkeypatch.setattr(safety, "get_safety_mode", lambda kind="owner": "full")
     monkeypatch.setenv("OUROBOROS_SAFETY_OWNER_RULES", RULES)
+    yield
+    reset_safety_stores()
+
+
+@pytest.fixture
+def checker(monkeypatch, safety_environment):
+    """The real check path; the physical model call records the prompt and answers SAFE."""
+    from ouroboros import safety
+
+    prompts = []
 
     def call(**kwargs):
         prompts.append(kwargs["user_prompt"])
         return {"content": json.dumps({"status": "SAFE", "reason": "fine"})}, {}
     monkeypatch.setattr(safety, "_safety_model_call", call)
-    yield prompts
-    reset_safety_stores()
+    return prompts
 
 
 def _focus_task(root, *, text="hello there", thread="", staged=(), conversation=None, message=None):
@@ -109,6 +116,227 @@ def _reply_bundle(root, monkeypatch, prompts, *, thread="", before_reply=None, t
     bundle = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
                         .split("\nProposed tool call:", 1)[0])
     return ctx, bundle, prompt
+
+
+@pytest.mark.parametrize("count", [10, 10_000])
+@pytest.mark.parametrize("steered", [False, True], ids=["no-owner-mail", "owner-corrected"])
+@pytest.mark.parametrize("tight", [False, True], ids=["standard-budget", "compact-budget"])
+def test_a_task_from_a_place_sends_its_request_not_its_growing_transcript(
+        focus, monkeypatch, safety_environment, request, count, steered, tight):
+    """A drafted root carries its triggering event even before any owner words, and still has it after a correction.
+
+    Drive the real formatter, fitting, call and provider serializer; stop immediately before the SDK send.
+    """
+    from ouroboros import safety, safety_gates
+    from ouroboros.llm import LLMClient
+    from ouroboros.loop_messages import _initialize_owner_directives, _record_owner_directive
+    from ouroboros.tools.tool_context import ToolContext
+
+    nonce = SimpleNamespace(token_hex=lambda n: "ab" * n)
+    monkeypatch.setattr(safety_gates, "secrets", nonce)
+    monkeypatch.setattr(safety, "utc_now_iso", lambda *_a: "2026-12-01T10:00:00+00:00")
+    model = "anthropic/fixture"
+    monkeypatch.setattr(safety, "safety_route", lambda: (f"openrouter::{model}", False))
+    monkeypatch.setattr(safety, "LLMClient", lambda: LLMClient(api_key="fixture"))
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_: [(f"openrouter::{model}", False, "safety", (
+        f"openrouter::{model}", False, ""))])
+    monkeypatch.setattr(LLMClient, "_resolve_remote_target", lambda *_a, **_k: {
+        "provider": "openrouter", "resolved_model": model, "usage_model": model, "supports_openrouter_extensions": True,
+        "api_key": "fixture", "base_url": "https://fixture.invalid/v1"})
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=None)))
+    monkeypatch.setattr(LLMClient, "_make_no_proxy_client", lambda *_a, **_k: (sdk, SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(LLMClient, "_get_client", lambda *_a, **_k: sdk)
+    sent = []
+
+    class Reply:
+        def model_dump(self):
+            return {"choices": [{"message": {"role": "assistant", "content": '{"status":"SAFE","reason":"fixture"}'}}],
+                    "usage": {}}
+
+    def serialize(_client, _create, wire, _target):
+        sent.append(json.dumps(wire, ensure_ascii=False))
+        return Reply()
+
+    monkeypatch.setattr(LLMClient, "_create_chat_completion_with_retries", serialize)
+    root, _, _, _ = focus
+    occasion = "Please compare the two drafts here."
+    task, _ = _focus_task(root, text=occasion)
+    meta = {**task["metadata"], "objective_author": {"kind": "task", "task_id": "writer"}}
+    ctx = ToolContext(repo_dir=root, drive_root=root, current_task_type="task", task_metadata=meta)
+    ctx.task_id = "drafted-work"
+    opening = {"role": "user", "content": "Host-and-task work order."}
+    logical = [opening]
+    _initialize_owner_directives(ctx, logical)
+    if steered:
+        _record_owner_directive(ctx, source="owner_mailbox", msg_id="correction", content="Only use the public draft.",
+                                origin={"mail_kind": "owner_text"})
+    tool, args = "run_command", {"cmd": ["echo", "test"]}
+    unfilled = {}
+    indented = safety._build_check_prompt(tool, args, logical, ctx=ctx, evidence=unfilled)
+    compact = safety.check_prompt(unfilled["render"], unfilled["capture"], compact=True)
+    budget = len(indented.encode()) - 1 if tight else safety._SAFETY_BUNDLE_BYTE_BUDGET
+    assert len(compact.encode()) <= budget
+    monkeypatch.setattr(safety, "_SAFETY_BUNDLE_BYTE_BUDGET", budget)
+    logical += [{"role": "user", "content": f"[SYSTEM NOTICE] synthetic technical row {i}, " + "•" * 96}
+                for i in range(count)]
+    allowed, reason = safety._run_llm_check(tool, args, logical, ctx)
+    assert allowed and not reason, reason
+    [wire] = [json.loads(row) for row in sent]
+    prompt = wire["messages"][1]["content"]
+    assert len(prompt.encode()) <= budget and "synthetic technical row" not in prompt
+    evidence = prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0]
+    assert ("\n " not in evidence) is tight  # only the tight limit needs the compact form
+    bundle = json.loads(evidence)
+    [source] = [row for row in bundle["occasion"]["sources"] if row.get("message_text") == occasion]
+    assert source["event"]["actor"]["platform_actor_id"] == "person" and not source["author"].startswith("the owner")
+    assert source["event"]["conversation_key"] == "chat:a:r:0"
+    corrections = [row for row in bundle["occasion"]["sources"] if row.get("source") == "owner_mailbox"]
+    assert [(row["content"], row["author"]) for row in corrections] == ([
+        ("Only use the public draft.", LATER_OWNER_AUTHOR)] if steered else [])
+    assert bundle["standing_delegation"]["owner_rules"] == RULES
+    from pathlib import Path
+    if directory := request.config.getoption("--ci-evidence-dir", default=None):
+        path = Path(directory) / "safety-synthetic-wire"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / f"{count}-{steered}-{tight}.json").write_text(sent[0], encoding="utf-8")
+
+
+@pytest.mark.parametrize("target_status", ["matched", "wrong_route", "colon_alias", "zero_alias", "wordless", "unknown", "conflict"])
+def test_a_place_gesture_uses_only_its_exact_captured_target(focus, monkeypatch, target_status):
+    from ouroboros import safety, tool_effects
+
+    root, place, _, _ = focus
+    wanted = {"ts": "1700000001.0", "user": "target-writer"}
+    if target_status != "unknown":
+        wanted["text"] = "" if target_status == "wordless" else "Selected message"
+    history = [{"ts": "1700000000.0", "user": "other-person", "text": "Unrelated history"}, wanted]
+    if target_status == "conflict":
+        history.append({**wanted, "user": "another-writer"})
+    thread = {"colon_alias": "x:T", "zero_alias": "0"}.get(target_status, "T")
+    task, _ = _focus_task(root, text="Take a look at the target.", thread=thread, conversation={
+        "channel_type": "group", "thread_history": {"data": {"messages": history}}},
+        message={"sent_at_epoch": 1700000002, "event_type": "message"})
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    account = "other-account" if target_status == "wrong_route" else "a"
+    room, topic = {"colon_alias": ("r:x", "T"), "zero_alias": ("r", "")}.get(target_status, ("r", thread))
+    key = conversation_key("chat", account, room, topic)
+    if target_status in {"colon_alias", "zero_alias"}:
+        assert key == task["metadata"]["presence"]["event"]["conversation_key"]
+    monkeypatch.setattr("ouroboros.place_guard.safety_place_facts", lambda *_a, **_kw: {
+        "effect": "gesture", "attributable": True, "places": [{"place_id": place.place_id, "conversation_keys": [key],
+            "routes": [{"provider": "chat", "account_id": account, "conversation_id": room, "thread_id": topic}]}]})
+    monkeypatch.setattr(tool_effects, "effect_of", lambda *_a, **_kw: tool_effects.ToolEffect(
+        "gesture", declared=True, message="target_id", source="extension"))
+    prompt = safety._build_check_prompt("fixture_gesture", {"target_id": wanted["ts"]}, ctx=ctx)
+    bundle = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0])
+    selected = bundle["subject"]["addressed_message"]
+    [opening] = bundle["occasion"]["sources"]
+    assert opening["event"]["conversation"]["channel_type"] == "group"
+    assert opening["event"]["message"]["sent_at_epoch"] == 1700000002
+    assert selected["message_id"] == wanted["ts"] and "Unrelated history" not in prompt
+    assert "Take a look at the target." in prompt
+    if target_status in {"matched", "wordless"}:
+        assert selected["text"] == wanted["text"] and selected["sender"]["id"] == "target-writer"
+    else:
+        assert "text" not in selected and selected["text_status"] and "Selected message" not in prompt
+
+
+@pytest.mark.parametrize("wordless", [False, True])
+def test_a_place_reply_checks_only_its_covered_anchor_and_keeps_later_owner_words(focus, monkeypatch, checker, wordless):
+    """The real reply check snapshots the owner corpus and its covered input, not the mailbox's unrelated bodies."""
+    import queue
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import write_owner_message, write_task_message
+    from ouroboros.place_reply import prepare_focus_reply
+    from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION, covered_send, note_place_delivery
+
+    root, place, _, _ = focus
+    key = conversation_key("chat", "a", "r", "T")
+    task, opening = _focus_task(root, thread="T", message={"message_id": "opening", "source_order": 1})
+    ctx = SimpleNamespace(task_metadata={**task["metadata"], "presence_continuation_version": EARLY_CONTINUATION_VERSION},
+                          task_id=task["id"], drive_root=root)
+    messages = [{"role": "user", "content": opening}]
+    _initialize_owner_directives(ctx, messages)
+
+    def delivered(number, text, *, forwarded=False):
+        message = {"message_id": str(number), "source_order": number}
+        if forwarded:
+            message["forward_origin"] = {"sender_user_name": "Writer in the forwarded note"}
+        if wordless and number == 360:
+            message["non_text"] = [{"kind": "poll", "description": "Choose a sign"}]
+            message["attachments"] = [{"file_name": "layout.pdf", "status": "failed"}]
+            message["attachment_stage_note"] = "The connector did not receive the file"
+        return {"text": json.dumps({"actor": {"platform_actor_id": "pat", "display_name": "Pat", "authenticated": False},
+                                    "event": text, "conversation_key": key}),
+                "sender_origin": {"conversation_key": key, "place_id": place.place_id},
+                "place_arrival": {"source_event_id": f"chat:a:{number}", "wake": False, "message": message,
+                                  "provider": "chat", "account_id": "a", "conversation_id": "r", "thread_id": "T"}}
+
+    # More than the normal bundle cap even without JSON/row overhead. None is the selected input.
+    for number in range(2, 360):
+        note_place_delivery(ctx, delivered(number, f"Unrelated delivery {number}: " + "x" * 1600), {})
+    selected_text = "" if wordless else "The west gallery has closed."
+    assert write_task_message(root, task_id=ctx.task_id, source_task_id="selected", provenance="place_event",
+                              **delivered(360, selected_text, forwarded=True))
+    _drain_incoming_messages(messages, queue.Queue(), root, ctx.task_id, None, set(), owner_ctx=ctx)
+    covered_send(ctx, lambda: ({"content": "read"}, 0.0, "full"))
+    note_place_delivery(ctx, delivered(361, "Not covered by the reply's model turn."), {})
+    assert write_owner_message(root, "Only mention public opening hours.", task_id=ctx.task_id, msg_id="owner-limit")
+    _drain_incoming_messages(messages, queue.Queue(), root, ctx.task_id, None, ctx._loop_mailbox_seen_ids, owner_ctx=ctx)
+
+    monkeypatch.setattr("ouroboros.presence_context.confirmed_delivery_receipts", lambda _ctx: frozenset())
+    assert prepare_focus_reply(ctx, "I'll check the sign.")[0]  # prepares, does not publish
+    [prompt] = checker
+    assert "Unrelated delivery" not in prompt and "Not covered" not in prompt
+    bundle = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
+                        .split("\nProposed tool call:", 1)[0])
+    anchor = bundle["subject"]["reply_anchor"]
+    assert (anchor["source_event_id"], anchor["message_id"], anchor["text"], anchor["sender"]) == (
+        "chat:a:360", "360", selected_text, '"Pat" (id pat)')
+    assert anchor["reported_text_origin"] == {"sender_user_name": "Writer in the forwarded note"}
+    assert anchor["sender_facts"]["authenticated"] is False
+    if wordless:
+        assert anchor["message_facts"]["non_text"] == [{"kind": "poll", "description": "Choose a sign"}]
+        [file] = anchor["message_facts"]["attachments"]
+        assert (file["name"], file["status"], file["reason"]) == (
+            "layout.pdf", "failed", "The connector did not receive the file")
+    assert "author" not in anchor
+    sources = bundle["occasion"]["sources"]
+    assert any(row.get("message_text") == "hello there" for row in sources)
+    [owner] = [row for row in sources if row.get("msg_id") == "owner-limit"]
+    assert owner["content"] == "Only mention public opening hours." and owner["author"] == LATER_OWNER_AUTHOR
+
+
+@pytest.mark.parametrize("account,thread,message,matched", [
+    ("a", "", "m-1", True), ("other", "", "m-1", False), ("a", "other", "m-1", False), ("a", "", "m-2", False),
+])
+def test_the_check_on_a_threadless_gesture_can_name_the_exact_waking_message(focus, account, thread, message, matched):
+    """The real Safety prompt uses the declared gesture and an exact wake address, not an unproved thread/account."""
+    from ouroboros import safety
+    from ouroboros.extension_registry_state import REVIEWED_DECLARATION
+    from ouroboros.extension_surface_names import extension_surface_name
+
+    root, _, _, _ = focus
+    task, _ = _focus_task(root, thread="T", message={"message_id": "m-1"})
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    tool = extension_surface_name("bridge", "react")
+    descriptor = {"skill": "bridge", "extension_generation": "fixture", REVIEWED_DECLARATION: {
+        "extension_generation": "fixture", "provides_place": True,
+        "tool": {"effect": "gesture", "target": ["account_id", "room", "topic"], "conversation": "room",
+                 "thread": "topic", "message": "target_id"}}}
+    args = {"account_id": account, "room": "r", "target_id": message, **({"topic": thread} if thread else {})}
+    prompt = safety._build_check_prompt(tool, args, ctx=ctx, ext_tool=descriptor)
+    evidence = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
+                          .split("\nProposed tool call:", 1)[0])
+    target = evidence["subject"]["addressed_message"]
+    assert target["message_id"] == message
+    if matched:
+        [place] = evidence["subject"]["place"]["places"]
+        assert place["conversation_keys"] == ["chat:a:r:0"]  # only the waking id can bind this call to topic T
+    assert (target.get("text_source") == "the waking message above") is matched
+    assert ("text_status" in target) is not matched
 
 
 @pytest.mark.parametrize("status", ["SUSPICIOUS", "SAFE"])
@@ -193,7 +421,9 @@ def test_every_source_names_its_author_by_its_label_or_path(tmp_path):
         "this task's brief: written by its parent task (Ouroboros) with blocks added by the host; "
         "not the owner's words")
     raw = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path)
-    assert _sources(raw, [{"role": "user", "content": "raw words"}, {"role": "assistant", "content": "mine"}])[
+    undecorated = [{"role": "user", "content": "raw words"}, {"role": "assistant", "content": "mine"}]
+    assert _sources(raw, undecorated)["occasion"]["sources"] == []
+    assert _sources(None, undecorated)[
         "occasion"]["sources"] == [{"role": "user", "content": "raw words", "author": UNATTRIBUTED}]
     # Only a label naming this run as addressee or opening yields. Origin, place, card and schedule labels already
     # describe the source, not delivery to this run.
@@ -997,6 +1227,7 @@ def test_words_listed_twice_are_read_once_and_both_rows_keep_their_own_facts(mon
     from ouroboros import safety_evidence
     from ouroboros.owner_words import FIELD, safety_owner_ids
 
+    monkeypatch.setattr("ouroboros.safety.utc_now_iso", lambda *_a, **_k: "2026-12-01T10:00:00+00:00")
     if shape == "two_field_rows":
         field = [{"source": "origin_message", "text": GARDEN, "ref": "chat 1 / c2", "carrier": "ctx", "task_id": "root",
                   "ts": GARDEN_AT, "row_sha256": "b" * 64},
@@ -1154,7 +1385,7 @@ def test_each_source_projection_appears_once_and_the_event_is_typed(focus, monke
     assert source["message_text"] == "hello there" and source["event"]["conversation_key"] == "chat:a:r:0"
     assert source["author"] == ("a chat event that woke this turn: event.actor wrote message_text; "
                                 "the other keys are host facts")
-    assert source["work_here"] == "Already started: task1" and "content" not in source
+    assert "Already started: task1" not in prompt and "content" not in source
     assert "notes_at_event" not in source  # the same note versions are read now
     for text in ("OWNER NOTE", "MIND NOTE", RULES.splitlines()[0], "hello there"):
         assert prompt.count(text) == 1, text
@@ -1182,12 +1413,12 @@ def test_a_note_changed_after_the_event_keeps_both_versions(focus, monkeypatch, 
     assert prompt.count("EARLIER") == 1 and prompt.count("NOW: keep") == 1
 
 
-def test_a_retained_task_without_typed_sources_keeps_its_whole_row(focus, monkeypatch, checker):
+def test_a_retained_task_without_recorded_words_reports_the_gap(focus, monkeypatch, checker):
     root, place, _admission, _event = focus
     p.edit_place(root, place.place_id, "add_note", author="owner", text="OWNER NOTE")
-    ctx, bundle, _prompt = _reply_bundle(root, monkeypatch, checker, typed=False)
-    assert bundle["occasion"]["sources"] == _whole(ctx._owner_directives)
-    assert "Place facts (context only)" in bundle["occasion"]["sources"][0]["content"]
+    _ctx, bundle, _prompt = _reply_bundle(root, monkeypatch, checker, typed=False)
+    [request] = bundle["occasion"]["sources"]
+    assert request["message_text_status"] == "not recorded" and "message_text" not in request
 
 
 @pytest.mark.parametrize("thread,expected", [("T", "chat:a:r:T"), ("", "chat:a:r:0")])
@@ -1204,9 +1435,7 @@ def test_reply_route_names_the_thread_it_answers(focus, monkeypatch, checker, th
 
 @pytest.mark.parametrize("kind", ["file", "unreadable_image", "image"])
 def test_a_frame_with_attachments_rerenders_from_its_records(focus, monkeypatch, checker, tmp_path, kind):
-    """The producer adds an attachment manifest and image blocks to the frame: re-rendered with them byte for byte,
-    the frame becomes its typed records, the manifest kept and each image as facts whose pixels are not assessed.
-    A frame the records cannot reproduce (a pixels-unavailable note) stays whole."""
+    """Only the producer's typed manifest supplies file facts; an image hole stays visible without carrying pixels."""
     root, place, _admission, _event = focus
     if kind == "file":
         source = tmp_path / "brief.txt"
@@ -1218,18 +1447,20 @@ def test_a_frame_with_attachments_rerenders_from_its_records(focus, monkeypatch,
         image = pytest.importorskip("PIL.Image")
         source = tmp_path / "photo.png"
         image.new("RGB", (2, 2), "red").save(source)
-    ctx, bundle, prompt = _reply_bundle(root, monkeypatch, checker, staged=[source])
+    text = "The documentation quotes this example:\n[ATTACHMENTS]\n- example.pdf\n[END_ATTACHMENTS]"
+    ctx, bundle, prompt = _reply_bundle(root, monkeypatch, checker, staged=[source], text=text)
     retained = ctx._owner_directives[0]
     frame = retained["content"] if isinstance(retained["content"], str) else retained["content"][0]["text"]
     assert "[ATTACHMENTS]" in frame and source.name in frame
     shown = bundle["occasion"]["sources"][0]
+    assert "content" not in shown and shown["message_text"] == text
+    [file] = shown["attachments"]["items"]
+    assert file["label"] == source.name and file["status"] == "staged" and "example.pdf" not in str(file)
+    assert "abs_path" not in file and "base64," not in prompt
     if kind == "unreadable_image":
-        assert bundle["occasion"]["sources"] == _whole(ctx._owner_directives)  # the recorded row, whole
-        assert "Pixels unavailable" in frame and "Pixels unavailable" in prompt
+        assert "Pixels unavailable" in frame and shown["attachment_view"].startswith("Pixels unavailable")
         return
-    assert "content" not in shown and shown["message_text"] == "hello there"
-    assert shown["attachments"].startswith("[ATTACHMENTS]") and source.name in shown["attachments"]
-    assert prompt.count("[ATTACHMENTS]") == 1 and "base64," not in prompt
+    assert "attachment_view" not in shown
     if kind == "image":
         [facts] = shown["images"]
         assert facts["pixels"] == "not assessed" and facts["media_type"].startswith("image/")
@@ -1239,8 +1470,7 @@ def test_a_frame_with_attachments_rerenders_from_its_records(focus, monkeypatch,
 
 
 def test_a_large_image_raw_payload_and_thread_fit_with_the_text_once(focus, monkeypatch, checker, tmp_path):
-    """A 2 MB screenshot, the provider's raw message and the thread history (the 04.11 TOO_LARGE class): the bundle
-    carries no base64, the correspondent's text once (the thread points at it) and fits the budget."""
+    """The bundle carries no base64 or thread dump and fits with the correspondent's exact request once."""
     import os
     from ouroboros import safety
     image = pytest.importorskip("PIL.Image")
@@ -1261,9 +1491,7 @@ def test_a_large_image_raw_payload_and_thread_fit_with_the_text_once(focus, monk
     assert prompt.count(text.strip()) == 1
     shown = bundle["occasion"]["sources"][0]
     assert "raw" not in shown["event"]["message"]
-    assert shown["event"]["conversation"]["thread_history"]["lines"] == [
-        'U2 at 2023-11-14T22:13:20Z: "Banner review thread"',
-        "person at 2023-11-14T22:13:21Z: [this message: its text is message_text]"]
+    assert "Banner review thread" not in prompt and "thread_history" not in shown["event"]["conversation"]
     assert shown["images"][0]["pixels"] == "not assessed" and shown["images"][0]["bytes"] > 0
 
 
@@ -1281,12 +1509,13 @@ def test_each_retained_row_is_matched_to_its_own_event(focus, monkeypatch, check
     assert prompt.count("an earlier, different message") == 1
 
 
-def test_an_empty_event_placeholder_keeps_the_row_whole(focus, monkeypatch, checker):
-    """The producer frames empty text as a placeholder the typed records do not hold."""
+def test_an_empty_event_has_empty_words_not_a_host_placeholder(focus, monkeypatch, checker):
+    """The typed record proves the event was wordless; the generated placeholder is not a request."""
     root, _place, _admission, _event = focus
     ctx, bundle, _prompt = _reply_bundle(root, monkeypatch, checker, text="")
     assert "(empty presence event)" in ctx._owner_directives[0]["content"]
-    assert bundle["occasion"]["sources"] == _whole(ctx._owner_directives)
+    [request] = bundle["occasion"]["sources"]
+    assert request["message_text"] == "" and "content" not in request
 
 
 def test_source_place_and_wake_authorship_survive_a_nonplace_call(focus, monkeypatch, checker):
@@ -1393,6 +1622,7 @@ def test_a_placement_i_made_carries_my_humans_words_as_labelled_restriction_into
 
 @pytest.mark.parametrize("kind", ["press", "comment", "unavailable"])
 def test_a_held_reference_only_answer_keeps_the_safety_source_shape(tmp_path, kind):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
     from ouroboros.owner_quiz import record_answered, record_asked
     from ouroboros.owner_words import safety_sources
 
@@ -1400,7 +1630,7 @@ def test_a_held_reference_only_answer_keeps_the_safety_source_shape(tmp_path, ki
     comment = "  keep the sample  " if kind == "comment" else ""
     if kind != "unavailable":
         record_asked(tmp_path, asker, quiz_id=quiz, question="Which paper?", options=[label])
-        record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment=comment, request_id="birch-answer")
+        block = record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment=comment, request_id="birch-answer")["block"]
     row = {"direction": "in", "text": comment or "1. " + label, "ts": "2040-03-01T00:00:00Z",
            "late_answer": {"task_id": asker, "quiz_id": quiz}, "carried": {"went_to": ""}}
     ctx = SimpleNamespace(task_id="birch-reader", drive_root=tmp_path, _held_owner_messages={"birch-address": row})
@@ -1410,7 +1640,8 @@ def test_a_held_reference_only_answer_keeps_the_safety_source_shape(tmp_path, ki
     if kind == "unavailable":
         assert set(item) == {"content", "source", "msg_id", "ts", "carried"} and label not in item["content"]
     else:
-        assert set(item) == {"content", "source", "msg_id", "ts", "reply_to", "carried"}
+        assert set(item) == {"content", "source", "msg_id", "ts", "reply_to", "carried", ANSWER_ACCEPTED_AT}
+        assert item[ANSWER_ACCEPTED_AT] == block["answered_at"] != row["ts"]
         assert item["content"] == row["text"] and item["reply_to"]["address"] == "quiz birch-choice of task birch-desk"
 
 

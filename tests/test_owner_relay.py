@@ -11,7 +11,7 @@ from ouroboros import dialogue_store
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from tests import _dialogue as dialogue_test
-from tests._owner_relay_shared import context
+from tests._owner_relay_shared import context, continuation_metadata
 
 
 def source(tmp_path):
@@ -417,6 +417,44 @@ def test_a_relayed_answer_carries_the_card_it_answers(tmp_path, shape):
     assert ("\n(host record: my human pressed «1. Publish it» and wrote no words; the label is the text of task asker)"
             "\n") in words and "\n1. Publish it\n" not in words
     assert "The label «Publish it» is the text of task asker" in words
+
+
+@pytest.mark.parametrize("accepted_minute,released", [("00", False), (None, False), ("04", True)],
+                         ids=["withdrawal-after-acceptance", "acceptance-time-unknown", "new-approval"])
+def test_relayed_quiz_uses_acceptance_not_the_time_of_its_delivered_copy(tmp_path, accepted_minute, released):
+    from types import SimpleNamespace
+
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.loop_messages import _record_owner_directive
+    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address, relay_envelope
+    from ouroboros.owner_words import FIELD, directive_owner_rows
+    from ouroboros.safety_records import owner_card
+
+    card = {"quiz_id": "q7", "question": "Publish the synthetic draft?", "state": "answered", "answered_index": 0,
+            "answered_after_terminal": True, "options": ["Publish it", "Not now"]}
+    if accepted_minute is not None:
+        card["answered_at"] = f"2026-12-16T10:{accepted_minute}:00Z"
+    answer = {"chat_id": 1, "direction": "in", "ts": "2026-12-16T10:05:00Z", "client_message_id": "owner-answer",
+              "text": "1. Publish it", "late_answer": {"task_id": "asker", "quiz_id": "q7",
+                                                        "answer_snapshot": {"task_id": "asker", "quiz": card}}}
+    receiver = context(tmp_path)
+    receiver.task_id = "receiver"
+    withdrawal = {"source": "owner_mailbox", "content": "Keep the draft private.", "msg_id": "withdrawal",
+                  "origin": {"ts": "2026-12-16T10:02:00Z", "mail_kind": "owner_text"}}
+    _record_owner_directive(receiver, **withdrawal)
+    inject_relay(receiver, {"owner_rows": [answer], "text": "A copy of the answer.", "source_task_id": "teller",
+                           "relay": relay_envelope("quoted", [owner_quote(tmp_path, answer)], chat_id=1)}, [])
+    _, relayed = receiver._owner_directives
+    assert relayed["ts"] == answer["ts"] and relayed["msg_id"] == owner_row_address(answer)
+    assert relayed.get(ANSWER_ACCEPTED_AT) == card.get("answered_at")
+    subject = lambda: (card["question"], [], True, [])
+    assert bool(owner_card(receiver, subject)) is released
+
+    # Replay just the actual governing field into a helper; a newer delivery still does not change the decision clock.
+    field = [r for r in directive_owner_rows(receiver) if r.get("answer_input") or r["source"] == "reply_target"]
+    helper = SimpleNamespace(task_metadata={FIELD: field})
+    _record_owner_directive(helper, **withdrawal)
+    assert bool(owner_card(helper, subject)) is released
 
 
 @pytest.mark.parametrize("shape", ["words", "file_only", "card_answer"])
@@ -1215,7 +1253,7 @@ def test_cross_root_return_reference_survives_continue(tmp_path):
                                           "open_relays": receiver._open_relays,
                                           "owner_mailbox": {"rows": [], "read_complete": True}}, "receiver")
     successor = context(target_root); successor.task_id = "successor"
-    successor.task_metadata = {"continuation": {"owner_sources": sources}}
+    successor.task_metadata = continuation_metadata("receiver", sources)
     held_owner_messages(successor)
     assert _send_user_message(successor, "Done", reply_to_relay="return").startswith("OK:")
     [event] = successor.pending_events
@@ -1307,7 +1345,7 @@ def test_an_answered_relay_stays_closed_when_the_same_continue_successor_starts_
 
     def dispatch():
         ctx = context(tmp_path)
-        ctx.task_id, ctx.task_metadata = "successor", {"continuation": {"owner_sources": sources}}
+        ctx.task_id, ctx.task_metadata = "successor", continuation_metadata("receiver", sources)
         held_owner_messages(ctx)  # this dispatch's first context build
         return ctx
 
@@ -2093,7 +2131,7 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
     binding = project_binding_for_task(tmp_path, task["id"])
     assert binding["source_text_placeholder"] is True and binding["source_projectable"] is True
     assert binding["source_input"] == {"source": "owner_quiz_answer", "source_task_id": "asker-1",
-                                       "content": "", "quiz_id": "q-file"}
+                                       "content": "", "quiz_id": "q-file", "answer_accepted_at": quiz_block["answered_at"]}
     [origin] = project_origin_rows(tmp_path, project["chat_id"])
     assert opening_words(origin)["content"] == "" and opening_words(origin)["source"] == "owner_quiz_answer"
     assert opening_view(origin)["text"] == "" and origin["attachments"][0]["name"] == "counts.csv"
@@ -2164,7 +2202,7 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
         return {
             "direction": "system", "chat_id": 1, "user_id": 0,
             "text": "[Owner quiz answer] Host frame",
-            "ts": "2026-11-20T12:10:00+00:00", "source": "owner_quiz_answer", "task_id": "asker-2",
+            "ts": "2026-11-20T12:11:00+00:00", "source": "owner_quiz_answer", "task_id": "asker-2",
             "client_message_id": f"quiz_answer:asker-2:{block['quiz_id']}", "type": "quiz_answer", "quiz": block,
         }
 
@@ -2202,9 +2240,11 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     assert opening_input(quiz_row({**base_block, "comment": "", "attachments": [ref]}), tmp_path) == {
         "source": "owner_quiz_answer", "source_task_id": "asker-2", "content": "", "quiz_id": "q-canonical",
+        "answer_accepted_at": base_block["answered_at"],
     }
     assert opening_input(captioned_row, tmp_path) == {
         "source": "owner_quiz_answer", "source_task_id": "asker-2", "content": "Check east counts", "quiz_id": "q-cap",
+        "answer_accepted_at": base_block["answered_at"],
     }
 
     # End-to-end explicit owner_source start with a captioned + file quiz_answer row.
@@ -2250,7 +2290,8 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
     binding = project_binding_for_task(tmp_path, task["id"])
     assert not binding.get("source_text_placeholder") and binding["source_projectable"] is True
     assert binding["source_input"] == {"source": "owner_quiz_answer", "source_task_id": "asker-2",
-                                       "content": "Check east counts", "quiz_id": "q-cap"}
+                                       "content": "Check east counts", "quiz_id": "q-cap",
+                                       "answer_accepted_at": base_block["answered_at"]}
     [origin] = project_origin_rows(tmp_path, project["chat_id"])
     assert opening_words(origin)["content"] == "Check east counts" and opening_view(origin)["text"] == "Check east counts"
     assert origin["attachments"][0]["name"] == "east-counts.csv"
@@ -2427,7 +2468,7 @@ def test_a_work_reply_keeps_one_first_answer_across_continue_and_retry(tmp_path,
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     successor = registry._ctx
     successor.task_id, successor.current_chat_id, successor.event_queue = "successor", 1, queue.Queue()
-    successor.task_metadata = {"root_task_id": "successor", "continuation": {"owner_sources": sources}}
+    successor.task_metadata = {"root_task_id": "successor", **continuation_metadata("first-attempt", sources)}
     write_task_result(tmp_path, "successor", "running")
     retry = context(tmp_path)
     retry.task_id, retry.event_queue, retry.task_metadata = "first-attempt", queue.Queue(), {"root_task_id": "first-attempt"}
