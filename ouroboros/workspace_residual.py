@@ -710,14 +710,17 @@ def record_body_candidate_ignored(data_dir: Any, row: Dict[str, Any], verdict: D
 def plain_copy_branch(verdict: Dict[str, Any], row: Dict[str, Any], branch: str, *, root: pathlib.Path,
                       data_dir: Optional[Any], live: Any, reasons: Dict[str, str]) -> Optional[str]:
     """Branch policy for plain-copy retirement: runs under the copy's record lock. VERDICT receives what was judged
-    (its ``retirement``); a refusal names itself in REASONS."""
-    from ouroboros import subagent_worktrees as sw
+    (its ``retirement``); a refusal names itself in REASONS. A copy ``released`` before its term ends only on the same
+    basis read again here (``_retire_worktree`` names any other answer ``changed``)."""
+    from ouroboros import subagent_worktrees as sw, worktree_removal
 
     path = str(row.get("path") or "")
     if not sw._deletable(pathlib.Path(path), root):
         return branch
     if not sw._task_proven_over(str(row.get("task_id") or ""), data_dir, live):
         reasons[path] = "not_proven_over"
+        return None
+    if verdict.get("released") and worktree_removal.early_release(row, data_dir, live, recorded=True) != verdict["released"]:
         return None
     verdict.update(plain_copy_verdict(row, data_dir, prepare=True))
     if not verdict["remove"]:

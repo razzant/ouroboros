@@ -1491,7 +1491,8 @@ def prune_orphans(
 ) -> Dict[str, Any]:
     """Reconcile worktrees on the custody cadence and the owner's free action.
 
-    A plain copy missing or past retention goes only with proof its task is over: its record is terminal, ``live(task_id)``
+    A plain copy missing, past retention or released early (``worktree_removal.early_release``, read again under its
+    custody) goes only with proof its task is over: its record is terminal, ``live(task_id)``
     (the supervisor's probe: True live, False proven not live, None unknown) answers False, no lineage process lives, and
     its unique work is proven saved (``workspace_residual``). Without a probe or with an unknown answer, age alone deletes
     nothing. ``only`` restricts the pass to those task ids (the free action's previewed rows), leaving every other copy
@@ -1536,9 +1537,10 @@ def prune_orphans(
         reasons[str(match.get("path") or "")] = verdict.get("refusal", "changed")
         return None
 
+    members: Dict[str, str] = {}  # each parent line's one judgment in this pass (``session_scratch.line_hold``)
     removed = 0
     for preview in selected:
-        path = str(preview.get("path") or "")
+        path, released = str(preview.get("path") or ""), ()
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):
                 entry = _record_at(path, data_dir, op="prune_orphans")
@@ -1549,12 +1551,12 @@ def prune_orphans(
                     if not verdicts[path]["remove"]:
                         reasons[path] = verdicts[path]["reason"]
                         continue
-                else:
-                    if float(entry.get("created_at") or 0) >= cutoff and work_domain.exists(Path(path)):
-                        continue  # the retention term's wait: no hold
-                    if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
-                        reasons[path] = "not_proven_over"
-                        continue
+                elif float(entry.get("created_at") or 0) >= cutoff and work_domain.exists(Path(path)) and not (
+                        released := worktree_removal.early_release(entry, data_dir, live, members=members)):
+                    continue  # the retention term's wait, which a decided result or a closed line ends: no hold
+                elif not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
+                    reasons[path] = "not_proven_over"
+                    continue
             # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
             if entry.get("kind") != _KIND_BODY_CANDIDATE:
                 try:
@@ -1564,7 +1566,7 @@ def prune_orphans(
                 if answer is not False:
                     reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
                     continue
-            root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {})  # a plain copy's is filled by its check
+            root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {"released": released})  # filled by its check
             holds = partial(body_branch, verdict) if path in verdicts else partial(
                 plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
             removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
