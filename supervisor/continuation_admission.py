@@ -44,7 +44,7 @@ from __future__ import annotations
 import logging
 import pathlib
 from functools import partial
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS as _WORK_CHAIN_MAX_HOPS
 from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
@@ -59,7 +59,7 @@ from supervisor.tree_census import (  # noqa: E402, F401 -- the census's public 
     trees_model_handoffs, writer_facts, writers_unsettled_refusal,
 )
 from ouroboros.work_stop import writer_wait
-from ouroboros.store import StoreError
+from ouroboros.store import StoreBusy, StoreError
 
 
 def _recorded_admission(result: Dict[str, Any], predecessor: str, nonce: str) -> Optional[Dict[str, Any]]:
@@ -234,11 +234,17 @@ def accept_local_choice(q, root, tree, members, ids, decision):
 
 
 class ContinueRefusal(ValueError):
-    """A typed reason a Continue family cannot name or join a room now; ``project_placement.NAMING_REFUSALS`` words it."""
+    """A Continue family cannot name or join a room; a public reason is optional.
 
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
+    ``revision_covered`` is True for a decision from task records, False for a readable pending queue publication
+    (its disk certificate can move without an in-memory queue revision), and None when the snapshot read failed.
+    """
+
+    def __init__(self, reason: str = "", *, detail: str = "", revision_covered: bool | None = True):
+        super().__init__(detail or reason)
+        if reason:
+            self.reason = reason
+        self.revision_covered = revision_covered
 
 
 def _live_predecessor_hint(task_id: str) -> str:
@@ -256,13 +262,13 @@ def _live_predecessor_hint(task_id: str) -> str:
     return ""
 
 
-def _publication_unconfirmed(drive_root: Any, members: dict) -> bool:
-    """One snapshot read off Q. A partial commit may remove the marker before liveness certifies the new bytes."""
+def _publication_unconfirmed(drive_root: Any, members: dict) -> bool | None:
+    """One snapshot read off Q; None means the read failed, not that a readable publication is pending."""
     from ouroboros.queue_observation import load_queue_document, queue_stamp
 
     document = load_queue_document(drive_root)
     if document.get("_snapshot_invalid"):
-        return True
+        return None
     for lane in ("pending", "running"):
         for member in document.get(lane) or ():
             if not isinstance(member, dict) or not isinstance(task := member.get("task"), dict):
@@ -289,11 +295,18 @@ def _stored_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
 def _checked_root(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """A root episode's stored result, ``{}`` when it has none; a row of another task or of a child proves no lineage."""
     if row and (row.get("task_id") != task_id or row.get("parent_task_id")):
-        raise ValueError("unverified Continue root")
+        raise ContinueRefusal(detail="unverified Continue root")
     return row
 
 
-def _root_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
+def _root_result(drive_root: Any, task_id: str, *, classify_invalid_id: bool = False) -> Dict[str, Any]:
+    if classify_invalid_id:
+        from ouroboros.task_results import validate_task_id
+
+        try:
+            validate_task_id(task_id)
+        except ValueError as exc:  # Syntax alone is a settled refusal, independent of the store's readiness.
+            raise ContinueRefusal(detail="unsupported Continue task id") from exc
     return _checked_root(_stored_result(drive_root, task_id), task_id)
 
 
@@ -314,7 +327,7 @@ def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecesso
     if admission is None:
         return None
     if not claim or admission.get("binding") != claim:
-        raise ValueError("unverified Continue admission")
+        raise ContinueRefusal(detail="unverified Continue admission")
     return admission
 
 
@@ -365,34 +378,48 @@ def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = 
     return tuple(chain)
 
 
-def verified_work_episodes(drive_root: Any, task_id: str) -> tuple[str, ...]:
+def verified_work_episodes(
+    drive_root: Any, task_id: str, *, strict: bool = False, observed_origin: str = "",
+    recover_tapped: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+) -> tuple[str, ...]:
     """This episode and its verified Continue family, first root first, for placement (not a display guess).
 
     A member is proved by its own durable ``continuation_admission`` matching its predecessor's hash-bound claim,
     confirmed by the published queue snapshot (``_publication_unconfirmed``); a bound claim alone may lag the
-    publication. Raises ``ContinueRefusal`` while a member's
-    publication is unconfirmed or a successor's claim is recorded but its admission is not (``continuation_pending``),
-    and for a family past the integrity bound; any other unproven lineage is a plain ``ValueError``. A caller's
+    publication. ``ContinueRefusal`` distinguishes unproven lineage, a family past the integrity bound and
+    pending admission from failed reads. Strict display reads propagate failures at valid addresses (even hints);
+    the conversion command keeps its existing treatment of that hint. A caller's
     ``metadata`` only says where to look; the claim decides: an API root names a predecessor only by its caller's words,
     so it stays an origin unless that predecessor's own claim names it. Still unproven, and left an origin: an API
     Continue whose receipt and whose predecessor's claim are both unreadable.
+
+    On a duplicate read's I/O failure, strict display may recover the tapped root's already observed canonical
+    document at its snapshot revision. The other records, publication and the claimed origin still need proof.
     """
     from ouroboros.owner_continue import continued_by_binding
 
-    read, durable = partial(_root_result, drive_root), _durable_admission
-    rows = {task_id: read(task_id)}
+    read, durable = partial(_root_result, drive_root, classify_invalid_id=strict), _durable_admission
+    recovered = False
+    try:
+        tapped = read(task_id)
+    except (OSError, StoreBusy):
+        if not (strict and observed_origin and recover_tapped and (tapped := recover_tapped(task_id))):
+            raise
+        tapped = _checked_root(tapped, task_id)
+        recovered = True
+    rows = {task_id: tapped}
     first, last = task_id, task_id
     while "continuation_admission" in rows[first]:
         admission = rows[first]["continuation_admission"]
         binding = admission.get("binding") if isinstance(admission, dict) else None
         predecessor = binding.get("predecessor_task_id") if isinstance(binding, dict) else None
         if not isinstance(predecessor, str) or not predecessor or predecessor in rows:
-            raise ValueError("unverified Continue ancestry")
+            raise ContinueRefusal(detail="unverified Continue ancestry")
         if len(rows) >= _WORK_CHAIN_MAX_HOPS:
             raise ContinueRefusal("continuation_family_too_long")
         rows[predecessor] = read(predecessor)
         if durable(rows[predecessor], rows[first], predecessor) is None:
-            raise ValueError("unverified Continue admission")
+            raise ContinueRefusal(detail="unverified Continue admission")
         first = predecessor
     metadata = rows[first].get("metadata") if isinstance(rows[first].get("metadata"), dict) else {}
     annotation = metadata.get("continuation")
@@ -401,25 +428,29 @@ def verified_work_episodes(drive_root: Any, task_id: str) -> tuple[str, ...]:
     if hint and hint != first and hint not in rows:
         try:
             named = continued_by_binding(read(hint)).get("successor_task_id") == first
-        except (ValueError, OSError, StoreError):
+        except (ValueError, OSError, StoreError) as exc:
+            if strict and not isinstance(exc, ContinueRefusal):
+                raise
             named = False  # an unreadable record names nothing
         if named:  # its trusted claim names this episode, whose own receipt is not recorded (yet)
             raise ContinueRefusal("continuation_pending")
     if (annotation and not rows[first].get("api_admission")) or (hint and not rows[first]):
-        raise ValueError("legacy Continue ancestry has no admission proof")
+        raise ContinueRefusal(detail="legacy Continue ancestry has no admission proof")
+    if recovered and first != observed_origin:
+        raise ContinueRefusal(detail="the observed work origin does not match the proven family", revision_covered=None)
     while successor := continued_by_binding(rows[last]).get("successor_task_id"):
         if successor in rows:
-            raise ValueError("unverified Continue successor")
+            raise ContinueRefusal(detail="unverified Continue successor")
         child = read(successor)
         if durable(rows[last], child, last) is None:
             if (rows[last].get("continued_by") or {}).get("state") == "admitted":
-                raise ValueError("unverified Continue admission")
+                raise ContinueRefusal(detail="unverified Continue admission")
             break  # claimed, not yet admitted: no member of this work
         if len(rows) >= _WORK_CHAIN_MAX_HOPS:  # only a durable member counts toward the bound
             raise ContinueRefusal("continuation_family_too_long")
         rows[successor], last = child, successor
-    if len(rows) > 1 and _publication_unconfirmed(drive_root, rows):
-        raise ContinueRefusal("continuation_pending")
+    if len(rows) > 1 and (unconfirmed := _publication_unconfirmed(drive_root, rows)) is not False:
+        raise ContinueRefusal("continuation_pending", revision_covered=False if unconfirmed is True else None)
     # Dict insertion is [clicked, nearest predecessor, ..., first, nearest successor, ...].
     return (first, *(tid for tid in rows if tid != first))
 

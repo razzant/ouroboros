@@ -58,10 +58,11 @@ import json
 import os
 import pathlib
 import re
+from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ouroboros.chronicle_store import ChronicleStore, source_time_span
+from ouroboros.chronicle_store import ChronicleStore, capture_memo, source_time_span
 from ouroboros.platform_layer import file_lock_exclusive, file_lock_exclusive_nb, file_unlock
 from ouroboros.utils import assert_test_data_path
 
@@ -153,7 +154,16 @@ def legacy_frontier(store: Any) -> Dict[str, Any]:
     under ``unknown`` the position is the chain end observed at activation. Empty before
     activation.
     """
-    return dict(store.scan_state().get("legacy_frontier") or {})
+    def read_frontier() -> Dict[str, Any]:
+        return dict(store.scan_state().get("legacy_frontier") or {})
+
+    frontier = capture_memo(store.data_root, "legacy_frontier", read_frontier)
+    try:
+        return deepcopy(frontier)
+    except RecursionError:
+        # JSON can decode deeper values than deepcopy can copy. Reparse the same pinned scan,
+        # rather than sharing mutable values or masking a failure in scan_state itself.
+        return read_frontier()
 
 
 def row_lineage(root: Any) -> Dict[str, Any]:

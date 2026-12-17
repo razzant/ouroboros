@@ -36,6 +36,8 @@ def _request(owner: FreeSpace, root: Path, repo: Path, **kwargs):
 def test_the_minds_request_frees_what_the_owners_press_would_and_keeps_the_rest_with_reasons(tmp_path, monkeypatch, run_first):
     """Whichever ends first, the run or the preview thread that started it, the receipt carries the preview."""
     root = tmp_path / "data"
+    # The preview also lists unregistered copies outside the data root, including other tests' leftovers.
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "worktrees"))
     probes = _drives(root, [("done", "direct", "completed", OLD), ("live", "direct", "completed", OLD, True),
                             ("kept", "headless", "completed", OLD)])
     assert owner_keep.set_owner_keep(root, "kept", keep=True, source={"basis": "test"})["keep"] is True

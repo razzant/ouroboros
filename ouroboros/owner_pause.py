@@ -1122,17 +1122,40 @@ def tree_model_custody(root_drive: Any, root_task_id: str, *, include_handoffs: 
     return members, usage_store.decode_attempts(requests) if requests is not None else []
 
 
-def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[str, list]:
+class ModelHandoffDataError(ValueError):
+    """A selection to split. Only a successful single-root capture whose rows fail to decode covers its revision."""
+
+    def __init__(self, *args, covered: bool = False):
+        super().__init__(*args)
+        self.revision_covered = covered
+
+
+def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str], *, allow_stale: bool = False) -> Dict[str, list]:
     """The model requests still awaiting an answer (dispatched, unresolved) of many roots in ONE read: the
     handoffs a display names over every paused tree, one transaction, not one per tree. Admission adds
-    the links in ``tree_model_custody``. Raises when unreadable: unknown, never none."""
+    the links in ``tree_model_custody``. The roster keeps its ordinary read. A display opts into
+    ``allow_stale``: pending history is unavailable, never imported here. Raises on failure: unknown, never none."""
+    import sqlite3
+
     from ouroboros import usage_store
+    from ouroboros.store_capture import can_split_capture
 
     roots = sorted({str(root) for root in root_task_ids})
-    with usage_store.read(root_drive) as txn:
-        captured = txn.handoff_attempt_rows(roots)
+    with usage_store.read(root_drive, allow_stale=allow_stale) as txn:
+        try:
+            captured = txn.handoff_attempt_rows(roots)
+        except sqlite3.DataError as exc:
+            if not can_split_capture(txn.conn, exc):
+                raise
+            # A connection's size limit can prevent capture without proving anything about the stored rows.
+            raise ModelHandoffDataError(str(exc)) from exc
+    try:
+        attempts = usage_store.decode_attempts(captured)
+    except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+        # Valid JSON can still have the wrong shape, a bad number or excessive nesting.
+        raise ModelHandoffDataError(str(exc), covered=len(roots) == 1) from exc
     grouped: Dict[str, list] = {root: [] for root in roots}
-    for attempt in usage_store.decode_attempts(captured):
+    for attempt in attempts:
         grouped.setdefault(str(attempt.get("root_task_id") or ""), []).append(attempt)
     return grouped
 

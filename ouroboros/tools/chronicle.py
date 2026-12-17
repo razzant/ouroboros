@@ -837,14 +837,14 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
         raise ValueError(f"memory node {node_id} not found")
     shown, document = _node_document(store, record, revision)
     read_at = revision or str(store.interpret([record], sources=False)[0].get("revision") or "")
-    from ouroboros.memory_sealing import closure_link, covered_rooms, terminal_links
-    rooms = covered_rooms(root, record)
+    from ouroboros import memory_sealing as sealing, memory_view as mv
+    rooms = sealing.covered_rooms(root, record, make_label=mv.room_labeler)
     if rooms:  # a conversation page: each room it sealed, with the exact reader of its rows there
         document += "\n\nRooms this page covers:\n" + "\n".join(
             f"- {name}: memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"
             for room, name, first, last in rooms)
     acts = not (shown.get("kind") == "telling" and shown.get("status") in ("rejected", "candidate"))
-    links = (terminal_links(root, shown) if acts else []) + closure_link(root, shown)  # a telling that takes nothing links none
+    links = (sealing.terminal_links(root, shown) if acts else []) + sealing.closure_link(root, shown)  # no work links for inactive tellings
     if links:
         document += "\n\nHost-linked terminal facts (outside page coverage):\n" + "\n".join(links)
     told = told_by(store, [shown["id"]]).get(shown["id"]) if shown.get("kind") in _ROOM_KINDS else None

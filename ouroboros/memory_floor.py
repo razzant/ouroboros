@@ -30,6 +30,7 @@ from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ord
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import INDEX_STEPS, WHOLE_OR_OUTLINE_STEPS
@@ -148,7 +149,18 @@ class _Elements:
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
     def __init__(self, listed: List[Tuple[str, str, str, str]], stages):
-        self.priced = tuple((step, ident, view_tokens(whole), view_tokens(short)) for step, ident, whole, short in listed)
+        priced, whole_prices = [], {}
+        for step, ident, whole, short in listed:
+            if step in ("F5l", "F5", "F6g", "F6a"):
+                # The listing keeps shared strings alive across rungs; identity needs no text hashing.
+                key = id(whole)
+                if key not in whole_prices:
+                    whole_prices[key] = view_tokens(whole)
+                whole_price = whole_prices[key]
+            else:
+                whole_price = view_tokens(whole)
+            priced.append((step, ident, whole_price, view_tokens(short)))
+        self.priced = tuple(priced)
         self.listed, self.ids, self.stages = tuple((step, ident) for step, ident, *_ in listed), {}, stages
         for step, ident in self.listed:
             self.ids.setdefault(step, []).append(ident)
@@ -392,18 +404,40 @@ def story_measure(story: Iterable[Mapping[str, Any]], status: Optional[Mapping[s
     story = tuple(story)
     snapshot = mv.MemoryViewSnapshot(spec=mv.ViewSpec("integrator"), store_status={"state": "active"}, frontier={},
                                      story=story, legacy_blocks=dict(status or {}), fallback_refusals=tuple(refusals))
-    return {"tokens": view_tokens(mv.render_story(snapshot)), "unfolded": unfolded_pages(snapshot),
-            "drawn": {str(entry["id"]): drawn_tokens(entry) for entry in story if not entry.get("told_by")}}
+    tokens, unfolded = tokens_of(mv.story_chars(snapshot)), unfolded_pages(snapshot)
+    prices = StoryPrices(snapshot, mv.json_chars)
+    drawn = {}
+    for entry in story:
+        if entry.get("told_by"):
+            continue
+        ident, kind = str(entry["id"]), entry.get("kind")
+        if kind == "legacy":
+            padded = prices.lines(legacy.retold_key(entry), lambda: [legacy.retold_record(entry)])
+            drawn[ident] = tokens_of(padded - 2)  # The run already includes its final LF, unlike the directory entry.
+        else:  # An account's own price excludes its told summary.
+            drawn[ident] = drawn_tokens(entry) if kind == "account" else _whole_record_tokens(prices, entry)
+    return {"tokens": tokens, "unfolded": unfolded, "drawn": drawn}
+
+
+def _whole_record_tokens(prices: StoryPrices, entry: Mapping[str, Any]) -> int:
+    """Price a full ordinary story record with every quote, independently of the last fit's F7 choices."""
+    padded = prices.quoted_lines(("story record", id(entry), "whole"),
+                                 lambda omit, quote_sink=None: mv._page_lines(entry, omit, quote_sink=quote_sink),
+                                 entry, (), short=False)
+    return tokens_of(padded - 2)  # Strip each record's final LF and round before adding it to the room.
 
 
 def unfolded_pages(snapshot: Optional[mv.MemoryViewSnapshot]) -> Dict[str, Any]:
     """My story's pages no part or account holds yet, from the captured snapshot alone: how many, their tokens and
     ``rooms`` as ``[label, tokens, pages]``, the room holding most of them first (where they pile up)."""
     rooms: Dict[str, List[Any]] = {}
-    for entry in snapshot.story if snapshot else ():
+    if snapshot is None:
+        return {"pages": 0, "tokens": 0, "rooms": []}
+    prices = StoryPrices(snapshot, mv.json_chars)
+    for entry in snapshot.story:
         if entry.get("kind") == "page" and not entry.get("told_by"):
             room = rooms.setdefault(str(entry.get("room_id")), [str(entry.get("label") or entry.get("room_id")), 0, 0])
-            room[1] += drawn_tokens(entry)
+            room[1] += _whole_record_tokens(prices, entry)
             room[2] += 1
     ranked = sorted(rooms.values(), key=lambda room: (-room[1], room[0]))
     return {"pages": sum(room[2] for room in ranked), "tokens": sum(room[1] for room in ranked), "rooms": ranked}

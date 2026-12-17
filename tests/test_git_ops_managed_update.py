@@ -655,6 +655,137 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
         assert [step for step in calls if step[0] == "retire_reader"] == reader_steps, status
         assert calls[:len(reader_steps)] == reader_steps, status  # before any Git subprocess, tree steps included
 
+
+@pytest.mark.parametrize("shape", [
+    "inert", "importable", "different_head", "tag_without_branch", "probe_failure", "restart",
+    "clean_armed", "dirty_armed", "post-checkout", "post-checkout.exe",
+])
+def test_checkout_keeps_reader_only_on_the_proven_bootstrap_paths(monkeypatch, tmp_path, shape):
+    from ouroboros.gateway import history_reader
+    from supervisor import update_merge
+    from tests.test_update_dirty_stash import _git as git, _init_repo, _point_at
+
+    repo, branch = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, branch)
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_local_branch": branch})
+    monkeypatch.setattr(git_ops, "_git_network_bounded", lambda *_a, **_kw: pytest.fail("unexpected fetch"))
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = head
+    armed = shape in {"clean_armed", "dirty_armed"}
+    if armed:
+        # This target includes the facts store, so an already-landed Replace
+        # follows the ordinary checkout rather than deferring a store switch.
+        store = repo / "ouroboros" / "store.py"
+        store.parent.mkdir()
+        store.write_bytes(b"# fixture facts store\n")
+        assert git(repo, "add", "--", "ouroboros/store.py").returncode == 0
+        assert git(repo, "commit", "-qm", "landed target").returncode == 0
+        target = git(repo, "rev-parse", "HEAD").stdout.strip()
+        update_merge.write_update_tx({
+            "phase": "pending_boot_smoke", "strategy": "replace", "pre_update_sha": head,
+            "pre_update_branch": branch, "target_sha": target, "merge_commit": target,
+            "pre_restart_smoke": "passed",
+        })
+        git_ops._write_update_intent({"branch": branch, "target_sha": target})
+    elif shape == "different_head":
+        assert git(repo, "checkout", "-qb", "next").returncode == 0
+        (repo / "a.txt").write_bytes(b"new checkout\n")
+        assert git(repo, "commit", "-qam", "next").returncode == 0
+        target = git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert git(repo, "checkout", "-q", branch).returncode == 0
+        branch = "next"
+    elif shape == "tag_without_branch":
+        branch = "tag-only"
+        assert git(repo, "tag", branch).returncode == 0
+        assert git(repo, "show-ref", "--verify", f"refs/heads/{branch}").returncode != 0
+
+    note = repo / ("local.PY" if shape == "importable" else "note.txt")
+    payload = b"owner's rescued bytes\x00\n"
+    if shape != "clean_armed":
+        note.write_bytes(payload)
+
+    hook = None
+    if shape in {"post-checkout", "post-checkout.exe"}:
+        hooks = repo / ".git" / "fixture-hooks"
+        hooks.mkdir()
+        assert git(repo, "config", "core.hooksPath", ".git/fixture-hooks").returncode == 0
+        hook = hooks / shape
+        hook.write_bytes(b"presence only; not a Git hook program\n")
+
+    def rescued_bytes():
+        archive = tmp_path / "data" / "archive" / "rescue"
+        return [copy.read_bytes() for copy in archive.glob(f"*/untracked/{note.name}")]
+
+    expected_rescue = [] if shape == "clean_armed" else [payload]
+    reader = history_reader.HistoryReader()
+    reader.bind(tmp_path / "data")
+    monkeypatch.setattr(history_reader, "reader", reader)
+    expect_retired = shape not in {"inert", "clean_armed"}
+    git_step, observed = git_ops._run_git_resilient, []
+
+    def observe_checkout(cmd, **kwargs):
+        assert reader._stopped is expect_retired  # observe at the write, not just on return
+        if not observed:
+            assert rescued_bytes() == expected_rescue
+            if hook is not None:
+                hook.unlink()  # Presence was enough; do not let Git try to execute it.
+        observed.append(cmd[1])
+        return git_step(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_run_git_resilient", observe_checkout)
+    failed_probes = []
+    if shape == "probe_failure":
+        bounded = git_ops._run_git_process_bounded
+
+        def fail_index_census(cmd, **kwargs):
+            if {"ls-files", "-v", "-z"}.issubset(cmd) and kwargs.get("text") is False:
+                failed_probes.append(True)
+                return 1, b"", b"could not read the index"
+            return bounded(cmd, **kwargs)
+
+        monkeypatch.setattr(git_ops, "_run_git_process_bounded", fail_index_census)
+
+    ok, message = git_ops.checkout_and_reset(
+        branch, reason="restart" if shape == "restart" else "bootstrap", unsynced_policy="rescue_and_reset",
+    )
+
+    assert ok, message
+    assert "clean" in observed and reader._stopped is expect_retired
+    assert bool(failed_probes) == (shape == "probe_failure")
+    assert git(repo, "rev-parse", "HEAD").stdout.strip() == target
+    assert git(repo, "status", "--porcelain").stdout == "" and not note.exists()
+    assert rescued_bytes() == expected_rescue
+    assert (repo / "a.txt").read_text(encoding="utf-8") == ("new checkout\n" if shape == "different_head" else "base\n")
+    if armed:
+        assert not git_ops._read_update_intent()
+        assert update_merge.read_update_tx()["phase"] == "pending_boot_smoke"
+
+
+def test_inert_root_names_keep_newlines_but_require_utf8():
+    from ouroboros.platform_layer import IS_WINDOWS
+    from supervisor.update_recovery import _inert_root_names, _nul_git_rows
+
+    rows = b"note.txt\0" if IS_WINDOWS else b"note.txt\0line\nbreak.txt\0"
+    assert _inert_root_names(_nul_git_rows(rows)) == rows[:-1].decode("utf-8").split("\0")
+    with pytest.raises(UnicodeDecodeError):
+        _inert_root_names(_nul_git_rows(b"bad-\xff.txt\0"))
+
+
+def test_inert_boot_stash_rejects_a_fourth_parent_before_reading_its_paths(tmp_path):
+    from supervisor.update_recovery import inert_boot_stash
+
+    stash = "a" * 40
+    tree_rows = [b"b" * 40] * 3  # An unchanged tracked tree alone does not prove a stash.
+    parent_rows = [oid * 40 for oid in (b"c", b"d", b"e", b"f")]
+
+    def observe_git(argv, **_kwargs):
+        assert argv[3] == "rev-parse", "an unexpected stash shape should not reach the path inventory"
+        rows = tree_rows + (parent_rows if f"{stash}^@" in argv else [])
+        return 0, b"\n".join(rows) + b"\n", b""
+
+    assert not inert_boot_stash(observe_git, tmp_path, stash, "1" * 40)
+
+
 @pytest.fixture
 def verified_remote_checkout(monkeypatch, tmp_path):
     from tests._workspace_git import git_repository
