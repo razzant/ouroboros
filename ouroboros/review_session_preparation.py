@@ -44,6 +44,39 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
     ))
 
 
+# Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
+# declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
+# busy rooms; too low sends more of the discussion by file.
+ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
+# What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
+_POST_OPTIONS_BYTES = 64 * 1024
+# A writable seat's instructions are written at dispatch from its own copy (``review_checking.session_checking``), so
+# a layout made earlier keeps room for them: about 6,000 characters on a frozen tree of this repository
+# (2026-12-17), and some 200 more for each attached exhibit.
+_WRITABLE_INSTRUCTION_CHARS = 16_000
+
+
+def session_instruction_chars(slot: Any) -> int:
+    """The share of a session seat's turn text its instructions take, known before dispatch: the read-only text's
+    own length, or the room kept for a writable seat's."""
+    from ouroboros.review_checking import writable_seat
+    from ouroboros.review_execution import _REVIEW_SESSION_INSTRUCTIONS
+
+    return _WRITABLE_INSTRUCTION_CHARS if writable_seat(slot) else len(_REVIEW_SESSION_INSTRUCTIONS)
+
+
+def _post_body(body: Dict[str, Any]) -> bytes:
+    """The JSON body exactly as the gateway's client encodes it; encoded only, never sent."""
+    import httpx
+
+    return httpx.Request("POST", "http://localhost/", json=body).content
+
+
+def session_post_bytes(prompt: str, instruction_chars: int) -> int:
+    """Layout estimate only. Dispatch measures the final body, including the actual instructions and options."""
+    return len(_post_body({"prompt": prompt})) + instruction_chars + _POST_OPTIONS_BYTES
+
+
 def session_material(surface: str, contract: str, schema: Any, accesses: Any) -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): an agent-session seat's wrapper
     over a placeholder task for each seated access: the work-order frame with ``contract``, the read-only system
@@ -301,34 +334,55 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         facts["first_send_basis"] = "remote_body_unobserved"
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
-    if type(budget) is int and budget >= 0:
+    bounded = type(budget) is int and budget >= 0
+    if bounded:
         facts["input_limit"] = dict(limit)
         if remote:
             run_request["_ordinary_ask_input"] = {"budget": budget, "review_result": True}
             for key in ("prompt_chars", "fits"):
                 facts["input_limit"].pop(key, None)
-        else:
-            if _turn_chars(run_request) > budget:
-                for key in _page_order(run_request):
-                    run_request[key], source, _ = _page_turn_part(run_request, key, invocation.task_id or "review",
-                                                                  str(source_root or facts.get("data_root") or ""))
-                    facts.setdefault("turn_sources", {})[key] = source
-                    if _turn_chars(run_request) <= budget:
-                        break
-                if _turn_chars(run_request) > budget:
-                    raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
-                                                 code="input_too_large")
-                facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+    def set_clock():
+        # Charge preparation (including any paging) before measuring the final fresh body.
+        seconds = first_start_seconds()
+        if seconds is None:
+            seconds = invocation.timeout_sec
+        if seconds is not None:  # no logical window: the engine's run clock stays off
+            run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
+
+    if remote:
+        set_clock()
+    else:
+        # The earlier room fit has already yielded all the history it can. A large operative input or
+        # final checking instructions can still exceed either limit; use the existing exact source path.
+        plan = getattr(invocation, "surface", None) == "plan_review"
+
+        def fits():
+            if bounded and _turn_chars(run_request) > budget:
+                return False
+            set_clock()
+            if plan:
+                from ouroboros.review_thread_continuity import thread_turn_request
+                body = _post_body(thread_turn_request(run_request) if use_thread else run_request)
+                facts.update(first_send_chars=len(body.decode("utf-8")), first_send_bytes=len(body))
+                return len(body) <= ENGINE_POST_BODY_BYTES
+            return True
+
+        if not fits():
+            for key in _page_order(run_request):
+                run_request[key], source, _ = _page_turn_part(run_request, key, invocation.task_id or "review",
+                                                              str(source_root or facts.get("data_root") or ""))
+                facts.setdefault("turn_sources", {})[key] = source
+                if fits():
+                    break
+            else:
+                raise ReviewRouteUnavailable("Review source pointers exceed the transport limit", code="input_too_large")
+            facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        if bounded:
             facts["input_limit"].update(prompt_chars=_turn_chars(run_request), fits=True)
-    # Charge preparation on the slot's clock before sizing and recording this fresh body.
-    seconds = first_start_seconds()
-    if seconds is None:
-        seconds = invocation.timeout_sec
-    if seconds is not None:  # no logical window: the engine's run clock stays off
-        run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
-    if not remote:
-        serialized = json.dumps(run_request, ensure_ascii=False)
-        facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+        if not plan:
+            serialized = json.dumps(run_request, ensure_ascii=False)
+            facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
 
 
@@ -414,9 +468,7 @@ def prepare_review_transfer(gateway, request, invocation_id, facts):
 
 def measure_first_send(facts: Dict[str, Any], body: Dict[str, Any]) -> None:
     """Measure the mapped JSON body by the same encoder as the gateway, not a claimed provider limit."""
-    import httpx
-
-    wire = httpx.Request("POST", "http://localhost/", json=body).content  # encode only; no I/O
+    wire = _post_body(body)
     facts.update(first_send_chars=len(wire.decode("utf-8")), first_send_bytes=len(wire), first_send_basis="remote_http_body")
     limit = facts.get("input_limit")
     if isinstance(limit, dict) and type(limit.get("prompt_budget")) is int:

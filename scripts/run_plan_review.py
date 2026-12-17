@@ -96,6 +96,7 @@ def _context(args: argparse.Namespace):
 
 def _run(args: argparse.Namespace) -> str:
     from ouroboros import plan_record
+    from ouroboros.context_fit import extract_plain_text_from_content
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import plan_ask, plan_review
 
@@ -129,6 +130,10 @@ def _run(args: argparse.Namespace) -> str:
         prepared = plan_ask.prepare_ask(
             ctx, record=plan_record.empty_record(), revision=revision, ask=ask, message=str(args.message or ""),
             attach=attach, reviewer_effort="", state_root=state_root, task_id=task_id)
+        first = prepared.participants[0].seat_id  # its own fitted delivery, the room rows it holds included
+        packet = prepared.delivery["slot_messages"].get(first)
+        sent = ("\n\n".join(extract_plain_text_from_content(message["content"]) for message in packet) if packet
+                else prepared.delivery["slot_session_tasks"][first])
         return "\n".join([
             sep, "PLAN ASK DRY RUN (deliveries assembled; NOTHING dispatched, nothing written)", sep,
             json.dumps({
@@ -137,14 +142,14 @@ def _run(args: argparse.Namespace) -> str:
                                   "host_added": p.host_added} for p in prepared.participants],
                 "not_sendable": prepared.not_sendable,
                 "system_prompt_chars": len(prepared.system_prompt),
-                "content_chars_per_participant": {sid: len(text) for sid, text in prepared.contents.items()},
-                "approx_tokens_per_participant": {sid: (len(prepared.system_prompt) + len(text)) // 4
-                                                  for sid, text in prepared.contents.items()},
+                "send_chars_per_participant": prepared.delivery["slot_prompt_chars"],
+                "approx_tokens_per_participant": {sid: chars // 4
+                                                  for sid, chars in prepared.delivery["slot_prompt_chars"].items()},
+                "room_delivery_per_participant": prepared.delivery["dialogue_delivery"],
                 "attached": [{k: v for k, v in item.items() if k != "text"} for item in prepared.manifest.get("attached") or []],
                 "omissions": prepared.manifest.get("omissions") or [],
             }, ensure_ascii=False, indent=2, default=str),
-            sep, "FIRST PARTICIPANT'S DELIVERY (system prompt, then content)", sep,
-            prepared.system_prompt, "", next(iter(prepared.contents.values()), ""),
+            sep, "FIRST PARTICIPANT'S DELIVERY", sep, sent,
         ])
     write_task_result(drive_root, task_id, "running", root_task_id=task_id, task_attempt=1)
     text = plan_review._handle_plan_task(

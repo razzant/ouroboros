@@ -1205,7 +1205,7 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
 
 def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, operation_id: str,
                               *, controller_known: bool = True, usage_ctx: Any = None, lookup_only: Any = None,
-                              decide_claim: bool = False, prompt_ref: Optional[dict] = None,
+                              decide_claim: bool = False, delivery_status: Any = None, prompt_ref: Optional[dict] = None,
                               raise_source_busy: bool = False) -> Tuple[Any, str]:
     """Attach to a verified seat: only a terminal run or exact closure settles it; missing history proves nothing.
     An unknown controller may still bind a run. Open rows keep their own service gap and lookup-only fence."""
@@ -1251,7 +1251,8 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     if record.get("state") == "failed_definite":
         return _row_actor(slot, operation_id, row, state="not_dispatched",
                           reason="The daemon definitively refused this reviewer's start."), NEVER_DISPATCHED
-    actor = lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=(
+    detail = f"Recorded transport status {delivery_status}. " if type(delivery_status) is int and 400 <= delivery_status < 600 else ""
+    actor = lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=detail + (
         "A start was requested but no run was ever bound to it; its outcome stays unknown and it is never re-posted."))
     actor.operation_state = "custody_lost"  # no worker to wait for; final collection can still close this as unknown
     # Only the seat's own token and the retained exact body let its review's collection replay it.
@@ -1510,9 +1511,7 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
             _observe_retained_observation_usage(root, request, slot, recovered, usage_ctx)
         return recovered, UNAVAILABLE if recovered.operation_state == "custody_lost" else COLLECTED
     identity = controller if isinstance(controller, dict) else (row.get("usage") or {}).get("review_controller")
-    # A row with no controller on record keeps the pre-operation reading (its
-    # worker's custody is gone); a recorded controller that cannot be verified
-    # is not presumed dead.
+    # No controller recorded means legacy loss of custody; an unverifiable controller is not presumed dead.
     state = controller_state(identity) if isinstance(identity, dict) and identity else "dead"
     if unread is not None:
         # The original receipt exists but did not read now: a session observation would re-read the run without
@@ -1523,6 +1522,7 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
     earlier_pending |= bool(recovered and (recovered.usage or {}).get("earlier_answer_read_pending"))
     if earlier_pending or lookup_only or ((decide_claim or state != "alive") and slot.route == "agent_session"):
         return _observe_delegated_review(root, request, slot, row, operation_id, lookup_only=lookup_only, prompt_ref=prompt_ref,
+                                         delivery_status=getattr(recovered, "http_status", None),
                                          controller_known=earlier_pending or state != "unknown", usage_ctx=usage_ctx,
                                          raise_source_busy=raise_source_busy, **({"decide_claim": True} if decide_claim else {}))
     if state in {"alive", "unknown"}:

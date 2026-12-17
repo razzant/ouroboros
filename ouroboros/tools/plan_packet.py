@@ -81,9 +81,11 @@ _ROLE = (
     "world. Before any plan exists, Ouroboros may ask how you read the request. "
     "Ouroboros authors the plan and asks you; it keeps its own judgment and answers you on the "
     "record. Judge the plan against ITS OWN domain with the evidence in front of you; say when the "
-    "direction itself is wrong and what the simpler path to the owner-chosen outcome is. You speak "
-    "for yourself: the host never aggregates the council's replies into a verdict and nobody votes. "
-    "Other participants' answers reach you on later asks; the first ask is blind by construction."
+    "direction itself is wrong and what the strongest other path to the intended outcome is, with "
+    "its consequence. You speak for yourself: the host never aggregates the council's replies into a "
+    "verdict and nobody votes. No answer to the current ask is shown to you: others' answers to "
+    "earlier asks come under THE COUNCIL SO FAR, and earlier opinions may also appear in the "
+    "objective, a Reply or the room."
 )
 
 # The user content's cache-stable prefix ends where the plan begins: the objective, the
@@ -429,8 +431,8 @@ def build_participant_content(
         _PLAN_MARKER + "\n\n" + plan,
         *([snapshot_section] if snapshot_section else []),
         "## THE COUNCIL SO FAR (since the ask you last answered in)\n\n"
-        + (cross_talk if cross_talk else (f"Nothing yet: this is the first ask{' on this plan' if revision is not None else ''} "
-                                          "and every first answer is blind.\n" if first_time else "Nothing was said since your last answer.\n")),
+        + (cross_talk if cross_talk else (f"Nothing yet: this is the first ask{' on this plan' if revision is not None else ''}.\n"
+                                          if first_time else "Nothing was said since your last answer.\n")),
         "## YOUR OPEN OBJECTIONS\n\n" + render_own_objections(own_objections, reading=revision is None),
         "## WHAT OUROBOROS ASKS YOU NOW\n\n"
         + (str(message or "").strip() or f"(no message beyond the {'plan' if revision is not None else 'request'} itself)") + "\n",

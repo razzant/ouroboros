@@ -380,7 +380,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     fact is the task's own declaration (``plan_is_body`` with no paths)."""
     from ouroboros import body_candidate
     from ouroboros.owner_words import objective_author_text
-    from ouroboros.tools.plan_dialogue import attach_own_dialogue, dialogue_slot_inputs, render_dialogue, session_input_limits
+    from ouroboros.tools.plan_dialogue import (
+        RoomReading, attach_own_dialogue, dialogue_slot_inputs, render_dialogue, session_input_limits)
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
     system_root, active_root = planning_roots(ctx)
@@ -402,7 +403,10 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         participant.slot = by_seat.get(participant.seat_id, participant.slot)
     manifest = attachment_manifest(ctx, attach, state_root=state_root, task_id=task_id, system_root=system_root, active_root=active_root)
     manifest = attach_own_dialogue(ctx, state_root, manifest, f"plan-ask-{task_id}-{ask_id}", persist=True)
-    dialogue_section, snapshot_section = render_dialogue(manifest)  # rows before the plan, capture facts after
+    # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
+    # the newest rows it can hold before the plan, and the capture facts after the plan name what it left out.
+    room = RoomReading(manifest["own_dialogue"])
+    dialogue_section, snapshot_section = render_dialogue(manifest, room=room, keep=0)
     try:
         system_prompt, session_prompt = stable_prompts(body=body, system_root=system_root)
     except plan_packet.PlanPacketError as exc:
@@ -443,7 +447,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
             manifest=manifest, slot_messages={sid: slot_messages[sid]} if sid in slot_messages else {},
             native_mandatory_chars=len(system_prompt) + len(contents[sid]), data_root=state_root,
             session_root=str(active_root), task_id=task_id, session_limits={sid: limits[sid]} if sid in limits else {},
-            output_contract=plan_packet.PLAN_REPLY_CONTRACT)
+            output_contract=plan_packet.PLAN_REPLY_CONTRACT, room=room)
         for key in ("slot_messages", "slot_session_tasks", "slot_prompt_chars", "dialogue_delivery", "continuation_restarted"):
             merged[key].update(one.get(key) or {})
         merged["request_policy"] = one.get("request_policy") or merged["request_policy"]

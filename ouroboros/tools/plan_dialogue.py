@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 import pathlib
-from typing import Any
+from bisect import bisect_right
+from functools import cached_property
+from itertools import accumulate
+from typing import Any, Iterator
 
 from ouroboros.dialogue_evidence import own_room_chat, read_room_source, task_room_record
 from ouroboros.owner_words import owner_words_text
@@ -171,11 +174,15 @@ _CONVERSATION_STREAMS = frozenset({"chat", "mailbox", "retained_quiz_projection"
 _ATTACHMENT_NAME_KEYS = ("label", "name", "filename", "original_filename")
 
 
-def _snapshot_rows(own: dict) -> list[tuple[int, dict]]:
-    """``[(line_no, row)]`` over the recorded snapshot bytes. Line 1 is the JSONL header, so
-    the numbers equal the physical lines a ``chat:<id>@<sha256>::lines=A-B`` locator selects."""
-    rows: list[tuple[int, dict]] = []
-    for number, line in enumerate(str(own.get("text") or "").split("\n"), start=1):
+def _snapshot_rows(own: dict) -> Iterator[tuple[int, dict]]:
+    """``(line_no, row)`` over the recorded snapshot bytes, a line at a time: a long room's snapshot
+    is hundreds of megabytes. Line 1 is the JSONL header, so the numbers equal the physical lines a
+    ``chat:<id>@<sha256>::lines=A-B`` locator selects."""
+    text, start, number = str(own.get("text") or ""), 0, 0
+    while start < len(text):
+        end = text.find("\n", start)
+        end = len(text) if end < 0 else end
+        line, start, number = text[start:end], end + 1, number + 1
         if number == 1 or not line:
             continue
         try:
@@ -183,8 +190,7 @@ def _snapshot_rows(own: dict) -> list[tuple[int, dict]]:
         except ValueError:
             continue
         if isinstance(row, dict):
-            rows.append((number, row))
-    return rows
+            yield number, row
 
 
 def _is_conversation(row: dict) -> bool:
@@ -193,6 +199,19 @@ def _is_conversation(row: dict) -> bool:
     system = row.get("direction") == "system" or (row.get("stream") == "mailbox" and row.get("provenance") == "system")
     return str(row.get("stream") or "") in _CONVERSATION_STREAMS and (
         not system or row.get("type") in {"quiz_answer", "quiz_closed"})
+
+
+def _offered(quiz: dict) -> list[dict]:
+    """Each button as its card showed it, ``label — detail`` as the label: a question row keeps both on the
+    option itself, an answer keeps labels with ``option_details`` beside them."""
+    details = quiz.get("option_details") if isinstance(quiz.get("option_details"), list) else []
+    buttons = []
+    for index, option in enumerate(quiz.get("options") if isinstance(quiz.get("options"), list) else []):
+        button = dict(option) if isinstance(option, dict) else {"label": option}
+        detail = str(button.get("detail") or (details[index] if index < len(details) else "") or "").strip()
+        label = str(button.get("label") or "").strip()
+        buttons.append({**button, "label": f"{label} — {detail}" if detail else label})
+    return buttons
 
 
 def _quiz_text(row: dict, *, provenance: bool = False) -> str:
@@ -208,18 +227,19 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         return f"[secret request {qid}] {secret_outcome_summary(quiz)}"  # host metadata: plugin and field ids, never a value
     if row.get("type") == "quiz_answer":
         index = quiz.get("answered_index")
-        # The choice is my human's; an offered option's words are the asking task's, never theirs.
-        # Only the council's snapshot says so: room views keep their bytes (and their cached prefix).
+        # The choice is my human's; an offered option's words, its detail included, are the asking task's,
+        # never theirs. Only the council's snapshot says so and shows the detail: room views keep their bytes
+        # (and their cached prefix).
         label = " (the choice is my human's; the option's words are the asking task's)" if provenance else ""
+        options = [button["label"] for button in _offered(quiz)] if provenance else options
         chosen = (f"chose ({index + 1}) {options[index]}{label}"
                   if isinstance(index, int) and 0 <= index < len(options)
                   else f'own answer: "{quiz.get("comment") or row.get("text") or ""}"')
         comment = str(quiz.get("comment") or "")
         return f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and isinstance(index, int) else "")
-    recommended = quiz.get("recommended_index")
-    listed = " ".join(f"({i}) {label}" for i, label in enumerate(options, start=1))
-    return (f"[question {qid}] {quiz.get('question') or row.get('text') or ''} — options: {listed}"
-            + (f"; recommended ({recommended + 1})" if isinstance(recommended, int) else ""))
+    from ouroboros.answer_facts import question_text
+
+    return question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
 
 
 def _line(number: int, row: dict) -> str:
@@ -249,91 +269,134 @@ def _gap_summary(own: dict) -> str:
     return ", ".join(f"{kind}×{n}" for kind, n in counts.items()) or "none"
 
 
+class RoomReading:
+    """One pass over a recorded room snapshot, shared by every seat and every fit of an ask: the conversation as
+    its numbered lines, the counts of what stays behind the pointer and the source's identity. It lives in memory
+    for that ask; the snapshot itself stays the only stored copy of the room."""
+
+    def __init__(self, own: dict) -> None:
+        self.own, self.numbers, self.lines = own, [], []
+        self.others = self.progress = 0
+        for number, row in _snapshot_rows(own):
+            if _is_conversation(row):
+                self.numbers.append(number)
+                self.lines.append(_line(number, row))
+            else:
+                self.others += 1
+                self.progress += row.get("stream") == "progress"
+        # Characters the newest k conversation lines take, each with its line break.
+        self.newest = [0, *accumulate(len(line) + 1 for line in reversed(self.lines))]
+
+    @cached_property
+    def identity(self) -> dict:
+        from ouroboros.tools.scope_required_sources import source_text_identity
+
+        return source_text_identity(str(self.own.get("text") or "").encode("utf-8"))
+
+    def view(self, keep: int | None = None) -> tuple[str, str, dict]:
+        """The OWN ROOM DIALOGUE section, the OWN ROOM SNAPSHOT section and their facts.
+
+        The first is the conversation as numbered readable lines and rides the packet's
+        cache-stable prefix: its bytes change only when those rows do. The second follows the
+        plan and carries what changes with every capture (the locator and its sha, the counts
+        host rows grow, the gaps, the capture time, what is not inline and where the whole
+        snapshot is read). ``keep`` limits the inline conversation to its NEWEST rows (all
+        when None); every omitted row stays addressable by its snapshot line number.
+        """
+        own, total = self.own, len(self.lines)
+        omitted = 0 if keep is None else total - min(keep, total)
+        first = self.numbers[omitted] if omitted < total else None
+        locator = str(own.get("locator") or f"chat:{own.get('chat_id')}")
+        facts = {"source_sha256": own.get("sha256"), "snapshot_lines": int(own.get("lines") or 0),
+                 "conversation_rows": total, "conversation_inline_rows": total - omitted,
+                 "conversation_first_inline_line": first, "other_rows": self.others}
+        if own.get("gap") or not total + self.others:
+            body = f"Explicit gap: own room source unavailable ({own.get('gap') or 'no snapshot rows'})."
+            return ("## OWN ROOM DIALOGUE (exact recorded snapshot)\n\n" + body + "\n"), "", facts
+        label = own.get("label") or own.get("chat_id")
+        conversation_section = (
+            f"## OWN ROOM DIALOGUE (exact recorded snapshot)\n\nRoom {label} · its conversation as numbered snapshot "
+            "lines (the snapshot itself — locator, counts, capture time, where to read it whole — follows the plan "
+            "under OWN ROOM SNAPSHOT).\n\n"
+            + "\n".join(self.lines[omitted:]) + ("\n\n" if first is not None else "")
+            + "Every inline line carries its snapshot line number, so a gap in the numbering is a row not shown. Both "
+            "speakers keep their source and author; a peer suggestion is not an owner instruction.\n"
+        )
+        header = (f"Room {label} · locator `{locator}` · {facts['snapshot_lines']} snapshot "
+                  f"lines, {own.get('bytes', '?')} bytes · {total} conversation rows, {self.others} other rows · "
+                  f"gaps: {_gap_summary(own)}")
+        cut = (f"; {omitted} earlier conversation rows before line {first} (exact omitted prefix: "
+               f"`{locator}::lines=2-{first - 1}`)" if omitted and first is not None else
+               f"; all {omitted} conversation rows (nothing fit inline; exact omitted prefix: "
+               f"`{locator}::lines=2-{facts['snapshot_lines']}`)" if omitted else "")
+        snapshot_section = (
+            "## OWN ROOM SNAPSHOT (this ask)\n\n" + header + "\n\n"
+            f"Captured {own.get('captured_at') or 'time unavailable'}. "
+            f"Not inline: {self.progress} progress rows and {self.others - self.progress} host rows{cut}. The complete "
+            f"snapshot `{locator}` ({facts['snapshot_lines']} lines) is in task custody: a session reads "
+            f"`{own.get('file') or '(not persisted for this dry run)'}`; a native episode reads "
+            f"read_file(root='artifact_store', path='{(own.get('source_ref') or {}).get('path') or ''}'); a participant "
+            f"without tools asks for lines in prose, naming them (`{locator}::lines=A-B`) — the mind reads every reply "
+            "and can attach them to its next ask. It holds one JSON record per line in time order after a header line, "
+            "and the inline numbers are its line numbers. Read earlier ranges for context or contrary evidence. "
+            "Later messages are not claimed reviewed by this snapshot.\n"
+        )
+        return conversation_section, snapshot_section, facts
+
+
 def dialogue_view(own: dict, keep: int | None = None) -> tuple[str, str, dict]:
-    """The OWN ROOM DIALOGUE section, the OWN ROOM SNAPSHOT section and their facts.
-
-    The first is the conversation as numbered readable lines and rides the packet's
-    cache-stable prefix: its bytes change only when those rows do. The second follows the
-    plan and carries what changes with every capture (the locator and its sha, the counts
-    host rows grow, the gaps, the capture time, what is not inline and where the whole
-    snapshot is read). ``keep`` limits the inline conversation to its NEWEST rows (all
-    when None); every omitted row stays addressable by its snapshot line number.
-    """
-    rows = _snapshot_rows(own)
-    conversation = [(n, row) for n, row in rows if _is_conversation(row)]
-    others = [(n, row) for n, row in rows if not _is_conversation(row)]
-    progress = sum(1 for _n, row in others if row.get("stream") == "progress")
-    inline = conversation if keep is None else conversation[len(conversation) - min(keep, len(conversation)):]
-    omitted = len(conversation) - len(inline)
-    locator = str(own.get("locator") or f"chat:{own.get('chat_id')}")
-    facts = {"source_sha256": own.get("sha256"), "snapshot_lines": int(own.get("lines") or 0),
-             "conversation_rows": len(conversation), "conversation_inline_rows": len(inline),
-             "conversation_first_inline_line": inline[0][0] if inline else None, "other_rows": len(others)}
-    if own.get("gap") or not rows:
-        body = f"Explicit gap: own room source unavailable ({own.get('gap') or 'no snapshot rows'})."
-        return ("## OWN ROOM DIALOGUE (exact recorded snapshot)\n\n" + body + "\n"), "", facts
-    label = own.get("label") or own.get("chat_id")
-    conversation_section = (
-        f"## OWN ROOM DIALOGUE (exact recorded snapshot)\n\nRoom {label} · its conversation as numbered snapshot "
-        "lines (the snapshot itself — locator, counts, capture time, where to read it whole — follows the plan "
-        "under OWN ROOM SNAPSHOT).\n\n"
-        + "\n".join(_line(n, row) for n, row in inline) + ("\n\n" if inline else "")
-        + "Every inline line carries its snapshot line number, so a gap in the numbering is a row not shown. Both "
-        "speakers keep their source and author; a peer suggestion is not an owner instruction.\n"
-    )
-    header = (f"Room {label} · locator `{locator}` · {facts['snapshot_lines']} snapshot "
-              f"lines, {own.get('bytes', '?')} bytes · {len(conversation)} conversation rows, {len(others)} other rows · "
-              f"gaps: {_gap_summary(own)}")
-    cut = (f"; {omitted} earlier conversation rows before line {inline[0][0]} (exact omitted prefix: "
-           f"`{locator}::lines=2-{inline[0][0] - 1}`)" if omitted and inline else
-           f"; all {omitted} conversation rows (nothing fit inline; exact omitted prefix: "
-           f"`{locator}::lines=2-{facts['snapshot_lines']}`)" if omitted else "")
-    snapshot_section = (
-        "## OWN ROOM SNAPSHOT (this ask)\n\n" + header + "\n\n"
-        f"Captured {own.get('captured_at') or 'time unavailable'}. "
-        f"Not inline: {progress} progress rows and {len(others) - progress} host rows{cut}. The complete "
-        f"snapshot `{locator}` ({facts['snapshot_lines']} lines) is in task custody: a session reads "
-        f"`{own.get('file') or '(not persisted for this dry run)'}`; a native episode reads "
-        f"read_file(root='artifact_store', path='{(own.get('source_ref') or {}).get('path') or ''}'); a participant "
-        f"without tools asks for lines in prose, naming them (`{locator}::lines=A-B`) — the mind reads every reply "
-        "and can attach them to its next ask. Later messages are not claimed reviewed by this snapshot.\n"
-    )
-    return conversation_section, snapshot_section, facts
+    """One view of one room; a caller that needs several takes them from one ``RoomReading``."""
+    return RoomReading(own).view(keep)
 
 
-def render_dialogue(manifest: Any) -> tuple[str, str]:
-    """The own room in a packet: the conversation, which precedes the plan, and this ask's
-    snapshot facts with the related rooms (their ``last_active_at`` moves too), which follow it."""
-    conversation, snapshot, _facts = dialogue_view(manifest.get("own_dialogue") or {})
+def render_dialogue(manifest: Any, *, room: RoomReading | None = None, keep: int | None = None) -> tuple[str, str]:
+    """The own room in a packet: the conversation (its ``keep`` newest rows, all when None), which precedes the
+    plan, and this ask's snapshot facts with the related rooms (their ``last_active_at`` moves too), which follow it."""
+    conversation, snapshot, _facts = (room or RoomReading(manifest.get("own_dialogue") or {})).view(keep)
     related = ("## RELATED ROOMS (pointers only; ask in prose for a room you need — the mind can attach "
                "chat:<id>)\n\n" + json.dumps(manifest.get("related_rooms") or [], ensure_ascii=False, default=str) + "\n")
     return conversation, "\n".join(part for part in (snapshot, related) if part)
 
 
-def fit_dialogue_view(packet: str, own: dict, capacity_chars: int, *, measure=len) -> tuple[str, dict]:
-    """Keep the whole conversation when it fits this delivery's actual measure, else the
-    largest NEWEST run of conversation rows, the cut named in the snapshot section with its
-    exact line range (the two sections are refitted together; a packet without both stays as
-    it is). Only the inline conversation yields room; governance, the operative inputs and
-    the pointer stay intact. Progress and host rows are never inline. When even zero rows
-    do not fit, the zero-row view is returned and the over-capacity core is left untrimmed."""
-    full, snapshot, facts = dialogue_view(own)
-    if measure(packet) <= capacity_chars or full not in packet or snapshot not in packet:
-        return packet, facts
+def fit_dialogue_view(packet: str, own: dict, capacity_chars: int, *, measure=len,
+                      room: RoomReading | None = None) -> tuple[str, dict]:
+    """``packet`` with the largest NEWEST run of whole conversation rows its delivery's actual measure holds, and
+    the facts of that final projection. The packet embeds the two room sections with no rows, as an ask renders
+    them once for all its seats, or with every row; they are set together, so a cut is named in the snapshot
+    section with its exact line range, and a packet without both stays as it is. Only the inline conversation
+    yields room: governance, the operative inputs and the pointer stay intact, and progress and host rows are
+    never inline. When even zero rows do not fit, the zero-row view is returned and the over-capacity core is
+    left untrimmed."""
+    room = room or RoomReading(own)
+    for embedded in (0, None):
+        conversation, snapshot, facts = room.view(embedded)
+        if not snapshot:
+            return packet, facts  # an unavailable room has no rows to choose from
+        # A quoted older brief can itself contain the zero-row section. Locate this capture's
+        # digest-bound pointer first, then the section immediately preceding its plan.
+        before, pointer, tail = packet.partition(snapshot)
+        head, dialogue, middle = before.rpartition(conversation)
+        if dialogue and pointer:
+            break
+    else:
+        return packet, {**facts, "conversation_inline_rows": 0, "conversation_first_inline_line": None}
 
-    def selected(keep: int) -> tuple[str, dict]:
-        view, tail, kept = dialogue_view(own, keep)
-        fitted = packet.replace(full, view, 1)
-        return (fitted.replace(snapshot, tail, 1) if snapshot else fitted), kept
+    def shown(keep: int) -> tuple[str, dict]:
+        conversation, snapshot, facts = room.view(keep)
+        return "".join((head, conversation, middle, snapshot, tail)), facts
 
-    low, high = 0, facts["conversation_rows"]
+    # No measure charges less than one unit a character, so the rows' own length bounds the run worth measuring.
+    spare = capacity_chars - measure(head + middle + tail)
+    low, high, fitted = 0, max(0, bisect_right(room.newest, spare) - 1), None
+    count = high  # the longest first: a conversation that fits whole is measured once
     while low < high:
-        count = (low + high + 1) // 2
-        if measure(selected(count)[0]) <= capacity_chars:
-            low = count
+        candidate = shown(count)
+        if measure(candidate[0]) <= capacity_chars:
+            low, fitted = count, candidate
         else:
             high = count - 1
-    return selected(low)
+        count = (low + high + 1) // 2
+    return fitted or shown(0)
 
 
 def session_input_limits(slots: list) -> dict:
@@ -368,28 +431,32 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                          session_task: str, manifest: dict, slot_messages: dict,
                          native_mandatory_chars: int, data_root: Any = "",
                          session_root: str = "", task_id: str = "",
-                         session_limits: dict | None = None, output_contract: str) -> dict:
+                         session_limits: dict | None = None, output_contract: str,
+                         room: RoomReading | None = None) -> dict:
     """Project one participant set's delivery for an ask.
 
     ``output_contract`` is the reply contract the request policy and every retrieving
-    seat's first send carry (``plan_packet.PLAN_REPLY_CONTRACT``).
+    seat's first send carry (``plan_packet.PLAN_REPLY_CONTRACT``). ``room`` is the ask's one
+    reading of ``manifest["own_dialogue"]``, taken here when the caller holds none.
 
     Each slot's fit lands in ``dialogue_delivery``; a session slot with an engine bound also
-    records ``input_limit`` (the bound, the measured ``prompt_chars``, ``fits``).
+    records ``input_limit`` (the bound, the measured turn text as ``prompt_chars``, ``fits``).
     """
     from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, slot_retrieves, slot_is_session
+    from ouroboros.tools.review_brief_coupling import SESSION_INLINE_DIFF_CEILING_CHARS
     from ouroboros.tools.review_synthesis import build_plan_review_messages, per_slot_input_token_limits
     from ouroboros.tools.plan_packet import plan_user_stable_len
-    from ouroboros.tools.scope_required_sources import source_text_identity
 
     contract = str(output_contract)
     from ouroboros.review_native_episode import review_native_transcript_bound, native_landing_at, native_first_send_chars
     from ouroboros.reviewer_window import resolve_reviewer_window, reviewer_window_binding
     from ouroboros.review_execution import _messages_char_count
-    from ouroboros.review_session_preparation import render_review_session_prompt
+    from ouroboros.review_session_preparation import (
+        ENGINE_POST_BODY_BYTES, render_review_session_prompt, session_instruction_chars, session_post_bytes)
     from types import SimpleNamespace
 
     own = manifest.get("own_dialogue") or {}
+    room = room or RoomReading(own)
     messages, tasks, lengths, coverage, restarted = dict(slot_messages), {}, {}, {}, {}
     api = [slot for slot in slots if not slot_retrieves(slot)]
     limits = per_slot_input_token_limits([s.model for s in api], output_reserve=PLAN_REVIEW_MAX_TOKENS,
@@ -398,7 +465,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     # source (never a required manifest, which would order multi-MB reads), so the host's or
     # the harness journal's fold records per-reviewer coverage as a fact.
     observed = ([{"root": "artifact_store", "path": own["source_ref"]["path"], "file": own["file"], "observed_role": ROOM_SNAPSHOT_ROLE,
-                  **source_text_identity(str(own.get("text") or "").encode("utf-8"))}]
+                  **room.identity}]
                 if own.get("source_ref") and own.get("file") else [])
     for slot in slots:
         sid = str(slot.slot_id)
@@ -412,7 +479,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 # Continuation history is already exact; only this turn's new
                 # automatic source can shrink, never its prior paid inputs.
                 total = _messages_char_count(existing)
-                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - total + len(user_content) - len(seat))
+                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - total + len(user_content) - len(seat),
+                                                        room=room)
                 continued = [{**m, "content": view + seat} if i == len(existing) - 1 and m.get("role") == "user" else dict(m)
                              for i, m in enumerate(existing)]
                 if _messages_char_count(continued) <= capacity:
@@ -423,7 +491,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                     existing = None
                     restarted[sid] = "prior_transcript_exceeds_slot_window"
             if not existing:
-                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - len(system_prompt) - len(seat))
+                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - len(system_prompt) - len(seat), room=room)
                 messages[sid] = build_plan_review_messages(system_prompt, view + seat, plan_user_stable_len(view))
             lengths[sid] = _messages_char_count(messages[sid])
         elif not slot_is_session(slot):
@@ -437,25 +505,36 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 return native_first_send_chars(session_root, surface="plan_review", role_hint=slot.role_hint,
                     slot_id=sid, session_task=task, output_contract=contract, task_id=task_id)
             tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own,
-                native_landing_at(bound) - governance_read - 1, measure=first_send)
+                native_landing_at(bound) - governance_read - 1, measure=first_send, room=room)
         else:
-            # Native input capacity and the resolved route window are different facts.
-            # Only the inline projection yields: its complete source stays in task custody.
+            # Three facts bound this layout, none standing in for another: the model's window, the engine's
+            # declared turn text (prompt and instructions) and the bytes its daemon takes in one POST. Only the
+            # inline projection yields to them: its complete source stays in task custody.
             bound = (session_limits or {}).get(sid)
-            capacity = bound["prompt_budget"] if bound else None
             resolved = resolve_reviewer_window(slot.model, **reviewer_window_binding(slot))
             known = resolved.window_record is not None and resolved.window_record.boundary is not None
             if known:
                 limit = per_slot_input_token_limits([slot.model], context_window=resolved.sizing_window(), slots=[slot],
                                                     output_reserve=PLAN_REVIEW_MAX_TOKENS, tokenizer_margin=155_000)
-                capacity = min(capacity, int(limit[sid]) * 4) if capacity is not None else int(limit[sid]) * 4
-            request = SimpleNamespace(surface="plan_review", policy={"output_contract": contract})
-            def session_chars(task):
-                return len(render_review_session_prompt(request, slot, task.strip()))
-            if capacity is not None:
-                tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, capacity, measure=session_chars)
+                capacity = int(limit[sid]) * 4
             else:
-                tasks[sid], coverage[sid] = session_task + seat, dialogue_view(own)[-1]
+                # No window is guessed for a harness that evidences none: its first send keeps the ceiling a
+                # review brief inlines for one, and an over-ceiling core is still sent.
+                capacity = SESSION_INLINE_DIFF_CEILING_CHARS
+            if bound:
+                capacity = min(capacity, bound["prompt_budget"])
+            request = SimpleNamespace(surface="plan_review", policy={"output_contract": contract})
+            instructions = session_instruction_chars(slot)
+            def session_prompt(task):
+                return render_review_session_prompt(request, slot, task.strip())
+            def session_chars(task):
+                return len(session_prompt(task)) + instructions
+            def post_bytes(task):
+                return session_post_bytes(session_prompt(task), instructions)
+            tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, capacity, measure=session_chars, room=room)
+            if post_bytes(tasks[sid]) > ENGINE_POST_BODY_BYTES:  # a wide known window can hold more than one POST
+                tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, ENGINE_POST_BODY_BYTES,
+                                                              measure=post_bytes, room=room)
             coverage[sid].update(window=resolved.sizing_source if known else "unknown", file=own.get("file") or "")
             if bound:
                 coverage[sid]["input_limit"] = {**bound, "prompt_chars": session_chars(tasks[sid]),

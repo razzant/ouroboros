@@ -92,6 +92,32 @@ def test_inline_view_is_the_numbered_conversation(harness):
     assert gap_snapshot == ""
 
 
+def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
+    """A published question keeps a button's detail on the option itself; the accepted answer keeps the labels with
+    ``option_details`` beside them. The council read the first as raw records and the second by its label alone, without
+    the words my human had agreed to. Both stay the asking task's words, and a room view keeps its shorter text."""
+    from ouroboros.tools.plan_dialogue import _quiz_text, attach_own_dialogue, dialogue_view
+
+    detail = "Merge today,\nupdate later."
+    question = {"quiz_id": "q1", "question": "Ship now?",
+                "options": [{"label": "Ship", "detail": detail, "recommended": True}, {"label": "Wait"}]}
+    answer = {"quiz_id": "q1", "state": "answered", "options": ["Ship", "Wait"], "option_details": [detail, ""],
+              "answered_index": 0, "comment": "After the tests."}
+    dialogue_store.append(harness.drive, "chat", {"direction": "out", "chat_id": 1, "ts": "2026-12-01T10:00:00Z",
+                          "type": "quiz", "text": question["question"], "quiz": question})
+    dialogue_store.append(harness.drive, "chat", {"direction": "system", "chat_id": 1, "ts": "2026-12-01T10:01:00Z",
+                          "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "discussion",
+                          "client_message_id": "quiz_answer:discussion:q1", "text": "host frame", "quiz": answer})
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+    view, _snapshot, _facts = dialogue_view(attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)["own_dialogue"])
+    shown = detail.replace("\n", "\n  ")  # a continuation line of the same numbered row
+    assert f"[question q1] Ship now? — options: (1) Ship — {shown} (2) Wait; recommended (1)" in view
+    assert (f"[answer q1] chose (1) Ship — {shown} (the choice is my human's; the option's words are the asking task's) "
+            '— "After the tests."') in view
+    assert _quiz_text({"type": "quiz_answer", "quiz": answer}) == '[answer q1] chose (1) Ship — "After the tests."'
+
+
 @pytest.mark.parametrize("native_hint", [100_000, 1_000])
 def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkeypatch, native_hint):
     from types import SimpleNamespace
@@ -174,8 +200,9 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
 
 
 @pytest.mark.parametrize("use_local", [None, True], ids=["local-main", "explicit-local-hint"])
-def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(harness, monkeypatch, use_local):
-    """Neither a local-only Main nor a stale slot's explicit local hint sizes the delegated session."""
+def test_a_session_with_a_resolved_window_is_fitted_and_without_one_keeps_the_session_ceiling(harness, monkeypatch, use_local):
+    """Neither a local-only Main nor a stale slot's explicit local hint sizes the delegated session. A resolved window
+    does; without one this room, shorter than the ceiling a session's first send keeps, goes whole."""
     from dataclasses import replace
 
     from ouroboros import capability_evidence as ce, config, reviewer_window
@@ -383,6 +410,37 @@ def test_snapshot_qualified_room_keeps_original_gap_disclosure(harness):
     substrate = harness.install({})
     _write(later, ask="council")
     assert "Later room growth" in user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+
+
+def test_a_snapshot_line_number_names_the_same_row_for_every_reader(harness):
+    """A delegated session searches the file, a native seat pages it with ``read_file``, a seat without tools names a
+    ``::lines=`` range. ``read_file`` alone also breaks at U+0085, U+2028 and U+2029, which JSON leaves raw: one such
+    message moved every later row of its page off the number the packet gives. The capture escapes them in the record;
+    the words read back exactly."""
+    from ouroboros import plan_record
+    from ouroboros.review_native_episode import inspection_registry
+    from ouroboros.tools.plan_evidence import resolve_evidence
+
+    said = ["One\u2028two\u2029three\u0085four", 'Кириллица 🐍 and "quotes"\non two lines', "The words asked for"]
+    for second, text in enumerate(said):
+        dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "ts": f"2026-12-01T10:00:0{second}Z", "text": text})
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+    substrate = harness.install({})
+    _write(ctx, ask="council")
+    carrier = plan_record.load_plan_record(harness.drive, ctx.task_id)["asks"][0]["dialogue_ref"]
+    records = read_actor_source_bytes(harness.drive, ctx.task_id, carrier["ref"]).decode("utf-8")
+    assert records.splitlines() == records.split("\n")[:-1]
+    sent = user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+    registry, _ctx, _schemas = inspection_registry(str(harness.workspace), harness.drive, ctx.task_id)
+    for number, text in enumerate(said, start=2):
+        assert f"\n{number} · 2026-12-01T10:00:0{number - 2}Z · User · " in sent
+        cited = resolve_evidence([f"chat:1@{carrier['sha256']}::lines={number}-{number}"], active_root=harness.workspace,
+                                 allowed_roots=[], resolve_chat=plan_chat_reader(harness.drive, ctx.task_id))["attached"][0]["text"]
+        page = registry.execute("read_file", {"root": "artifact_store", "path": carrier["ref"]["path"],
+                                              "start_line": number, "max_lines": 1})
+        assert json.loads(cited)["text"] == text and cited.strip("\n") == records.split("\n")[number - 1]
+        assert cited.strip("\n") in str(page), (number, page)
 
 
 def test_two_asks_over_an_unchanged_conversation_share_the_cached_prefix_and_each_names_its_capture(harness, monkeypatch):

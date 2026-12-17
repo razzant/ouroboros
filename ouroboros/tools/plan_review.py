@@ -119,7 +119,7 @@ _SCHEMA = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "goal": {"type": "string", "description": "The outcome the work serves, in your words (what the owner's ask means)."},
+            "goal": {"type": "string", "description": "Your reading of the original aim. What would change for whom?"},
             "done_when": _DONE_WHEN_SCHEMA,
             "affected_paths": {
                 "type": "array", "items": {"type": "string"},

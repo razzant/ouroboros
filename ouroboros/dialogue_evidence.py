@@ -152,8 +152,8 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                      mailbox_root: Any = None) -> dict | None:
     """Capture all retained room rows, independent of consolidation cursors.
 
-    Every output line is one JSON record. Escaped newlines preserve verbatim
-    message text while making line ranges stable within the captured bytes.
+    Each JSON record occupies one line even for readers that split on Unicode
+    line endings. Decoding it recovers the original text.
     Missing generations remain explicit coverage facts, never invented history.
     """
     from ouroboros.memory import Memory, _history_timestamp
@@ -364,7 +364,9 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
         for name, section in source_coverage.items()
     }
     header = {"chat_id": chat_id, "label": label, "rows": len(unique), "coverage": source_header_coverage}
-    text = "\n".join(json.dumps(row, ensure_ascii=False, default=str) for row in [header, *unique]) + "\n"
+    from ouroboros.tools.plan_evidence import json_record
+
+    text = "\n".join(map(json_record, [header, *unique])) + "\n"
     return {**header, "coverage": source_coverage, "captured_at": utc_now_iso(), "rows": [json.loads(line) for line in text.split("\n")[1:-1]], "text": text,
             "sha256": sha256(text.encode()).hexdigest(), "bytes": len(text.encode())}
 

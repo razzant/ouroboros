@@ -28,6 +28,8 @@ def test_the_stable_prompt_scopes_standing_objections_to_plan_revisions_and_tell
     prompt = plan_packet.build_stable_prompt(checklist_section="x", body=False)
     assert "You are one independent participant of the council that weighs an INTENTION before the work starts" in prompt
     assert "Before any plan exists, Ouroboros may ask how you read the request." in prompt
+    assert "No answer to the current ask is shown to you" in prompt and "blind" not in prompt
+    assert "earlier opinions may also appear in the objective, a Reply or the room" in prompt
     assert "holds the author's final answer" not in prompt and "Review enforcement" not in prompt
     assert ("Only replies to a stored plan revision update standing objections. A reading before any plan neither\n"
             "raises nor withdraws them: put that reading in the JSON object's prose field") in prompt
@@ -92,7 +94,8 @@ def test_first_time_content_is_whole_and_ordered():
     positions = [content.index(marker) for marker in order]
     assert positions == sorted(positions)
     assert "You see this plan for the first time" in content and "a five-slide story" in content and "then the story" in content
-    assert "every first answer is blind" in content and "You have no open objection" in content and "First look." in content
+    assert "Nothing yet: this is the first ask on this plan.\n" in content and "You have no open objection" in content and "First look." in content
+    assert "blind" not in content
     assert plan_packet.plan_user_stable_len(content) == content.index("## THE PLAN")
 
 

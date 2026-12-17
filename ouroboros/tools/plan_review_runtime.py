@@ -783,9 +783,9 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     # Only api_chat rows are sized: a RETRIEVING (agent_session) row's model id is an opaque
     # harness target, not a provider route (`reviewer_window.reviewer_route(session=True)`), and
     # the review organ's convention (triad: "session rows are not constrained by this pack")
-    # is that such a row is never fit-excluded — it retrieves with its own tools. Its inline
-    # conversation is fitted only to an owner-asserted `reviewer:<slot>` window
-    # (`plan_dialogue.dialogue_slot_inputs`); without one the host invents no window.
+    # is that such a row is never fit-excluded — it retrieves with its own tools. Only its inline
+    # conversation is fitted (`plan_dialogue.dialogue_slot_inputs`): to a known window, else to the
+    # session inline ceiling, which is a layout and no claim about the model.
     api_slots = [slot for slot in slots if not slot_retrieves(slot)]
     api_models = [str(getattr(slot, "model", "") or "") for slot in api_slots]
     limits = per_slot_input_token_limits(
