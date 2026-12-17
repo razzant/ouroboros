@@ -350,14 +350,6 @@ def _recorded_fact(receipt_rows: List[Dict[str, Any]], red: Optional[Dict[str, A
     return "; ".join(parts) or "no verification receipt"
 
 
-def _reader_fact(ctx: Any) -> str:
-    from ouroboros.task_results import resolve_ctx_lineage
-
-    lineage = resolve_ctx_lineage(ctx)
-    parent = str(lineage.get("parent_task_id") or "")
-    return "your human" if lineage.get("is_root_task") or not parent else f"parent task {parent}"
-
-
 def _running_children(tools: ToolRegistry, drive_root: Any, task_id: str) -> List[str]:
     """Direct children still running with no decision recorded: they outlive this task's end."""
     from ouroboros.loop_forced_finalization import HANDLED_CHILD_DISPOSITIONS
@@ -441,7 +433,6 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
             *ask, "No confirmed check run or result review followed the last tracked change.",
             f"Changed: {_changed_fact(llm_trace)}.",
             f"Recorded about it: {_recorded_fact(receipt_rows, red)}.",
-            f"This answer is read by: {_reader_fact(tools._ctx)}.",
             "Result review: off on this install (task review mode Off)." if mode == "off" else
             "Result review: none for this answer; this actor has no review_change." if not can_review else
             f"Result review: none for this answer; under {mode.capitalize()} a result review "
@@ -452,7 +443,7 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         lines += [
             *ask, "The last recorded check did not pass, and no recorded check has passed since.",
             f"Check: {_named_red_check(red)}.",
-            f"This answer is read by: {_reader_fact(tools._ctx)}; if you finish now, a clean ending's details will say: "
+            "If you finish now, a clean ending's details will say: "
             f"\"{red_check_phrase({'verification_red': red})}\"",
             "Ways forward: " + ("change the result or the check, or run the check again as it is (verify_and_record); or "
                                 if can_check else "change the result; or ")
