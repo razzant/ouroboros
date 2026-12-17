@@ -1,10 +1,14 @@
 """Resolved Safety Supervisor settings authority and one-time upgrade persistence."""
 
 import os
-from typing import Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
 OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
+SAFETY_RECHECK_MODEL_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK"
+SAFETY_RECHECK_ACCOUNT_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT"
+SAFETY_RECHECK_PROCESSING_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"
+SAFETY_RECHECK_KEYS = (SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY)
 SUPERVISOR_AXES = {OWNER_COVERAGE_KEY: "supervisor", OWN_LIFE_COVERAGE_KEY: "consciousness_supervisor"}
 
 
@@ -29,8 +33,6 @@ def safety_configuration(settings: dict) -> tuple:
 
 
 def _resolved_safety_configuration(values: dict) -> tuple:
-    from ouroboros.configured_subagents import parse_configured_subagents
-    from ouroboros.deployment_policy import checker
     from ouroboros.settings_scales import normalize_safety_mode
     from ouroboros.model_slots import (model_role_option, normalize_model_role_options, safety_route,
                                       MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
@@ -47,21 +49,94 @@ def _resolved_safety_configuration(values: dict) -> tuple:
         saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
         account = saved_accounts.get("safety", "")
     options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
-    raw = values.get("OUROBOROS_SUBAGENTS")
-    recheck = ()
-    if (managed := checker()) is not None:
-        recheck = ("deployment_policy", managed.routes())
-    elif raw:
-        try:
-            catalog = parse_configured_subagents(raw)
-            recheck = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
-                             row.enabled, catalog.enabled) for row in catalog.items if row.rechecks_flags)
-        except ValueError:
-            recheck = ("invalid", str(raw))
+    recheck = _resolved_recheck_signature(values)
     return (model, local, options, recheck,
             normalize_safety_mode(values["OUROBOROS_SAFETY_MODE"]),
             normalize_safety_mode(values["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]),
             str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""))
+
+
+def _resolved_recheck_signature(values: Mapping) -> tuple:
+    """Stable signature of the resolved optional second checker for owner-write comparison, covering deployment policy,
+    dedicated top-level Safety recheck keys, and any legacy subagent mark with its effective placement eligibility."""
+    from ouroboros.configured_subagents import parse_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.remote_placement import second_check_refusal
+
+    if (managed := checker()) is not None:
+        return ("deployment_policy", managed.routes())
+    dedicated = tuple(str(values.get(key) or "").strip() for key in SAFETY_RECHECK_KEYS)
+    legacy = ()
+    if raw := values.get("OUROBOROS_SUBAGENTS"):
+        try:
+            catalog = parse_configured_subagents(raw)
+            legacy = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
+                            row.enabled, catalog.enabled, second_check_refusal(row, values))
+                           for row in catalog.items if row.rechecks_flags)
+        except ValueError:
+            legacy = ("invalid", str(raw))
+    return ("dedicated", dedicated, legacy) if any(dedicated) else legacy
+
+
+def resolve_safety_second_check(settings: Optional[Mapping] = None, *, authored_keys: Optional[Sequence[str]] = None,
+                                declined_ids: Any = (), reader: Any = None) -> dict:
+    """One shared resolution of the optional blind second Safety reader (dedicated top-level keys first; absent an
+    explicit dedicated choice, any legacy enabled ``rechecks_flags`` subagent row). Never mutates settings."""
+    from ouroboros.configured_subagents import normalize_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.loop_routes import route_identity
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.remote_placement import second_check_refusal
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    base = {"active": False, "source": "off", "model": "", "use_local": False,
+            "account": "", "processing": "", "effort": "low", "row_id": "", "refusal": ""}
+    if checker() is not None:
+        return {**base, "source": "deployment_policy"}
+    if settings is None:
+        try:
+            settings = (reader or runtime_catalog_settings)()
+        except (ValueError, SettingsDocumentUnknown) as exc:
+            return {**base, "source": "unreadable",
+                    "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    dedicated_raw = str(settings.get(SAFETY_RECHECK_MODEL_KEY) or "").strip()
+    dedicated_authored = (SAFETY_RECHECK_MODEL_KEY in authored_keys if authored_keys is not None else bool(dedicated_raw))
+    if dedicated_raw:
+        use_local = dedicated_raw.endswith(" (local)")
+        model = dedicated_raw.removesuffix(" (local)") if use_local else dedicated_raw
+        if not use_local and (remote := claudexor_engine(model)):
+            return {**base, "source": "dedicated", "model": model,
+                    "refusal": f"the second check names {remote}, and reads a flagged step only on this computer's engine or a key; nothing was sent"}
+        if declined_ids and route_identity(model, use_local) in declined_ids:
+            return {**base, "source": "dedicated", "model": model, "refusal": "its model declined this check earlier"}
+        return {**base, "active": True, "source": "dedicated", "model": model, "use_local": use_local,
+                "account": str(settings.get(SAFETY_RECHECK_ACCOUNT_KEY) or "").strip(),
+                "processing": str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip(), "effort": "low"}
+    if dedicated_authored:
+        return base
+    raw = settings.get("OUROBOROS_SUBAGENTS")
+    if not raw:
+        return base
+    try:
+        catalog, _ = normalize_configured_subagents(raw)
+    except ValueError as exc:
+        return {**base, "source": "unreadable",
+                "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
+    if row is None:
+        return base
+    if refusal := second_check_refusal(row, settings):
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id, "refusal": refusal}
+    target = str(row.route.target_id or "")
+    use_local = target.endswith(" (local)")
+    model = target.removesuffix(" (local)") if use_local else target
+    if declined_ids and route_identity(model, use_local) in declined_ids:
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id,
+                "refusal": "its model declined this check earlier"}
+    return {**base, "active": True, "source": "legacy_subagent", "model": model, "use_local": use_local,
+            "account": str(row.route.credential_profile_id or ""), "processing": str(row.processing_preference or ""),
+            "effort": str(row.effort or "low"), "row_id": row.subagent_id}
 
 
 def safety_configuration_requires_owner(previous: dict, settings: dict, *, before: dict | None = None,

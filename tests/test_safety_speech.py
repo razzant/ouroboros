@@ -114,8 +114,8 @@ def test_a_reissue_over_an_owner_marked_flag_tells_my_human_once_per_destination
     assert (row["system_type"], row["role"], row["chat_id"], row["task_id"]) == ("safety_notice", "system", 7, "")
     assert row["text"].split("\n") == [
         "Safety Supervisor · not Ouroboros's words", f"Call: connector_send → {line}, {card_recipient('room-a')}",
-        "Flag (SUSPICIOUS): private plan to another circle", "Quoted: «the plan»", "Work: work",
-        "Ouroboros re-issued this after the flag and the host admitted the attempt; delivery is not confirmed here.",
+        "Flag (SUSPICIOUS): private plan to another circle", "Quoted (from the call): «the plan»", "Work: work",
+        "The work repeated this call after a warning; the host admitted the attempt; delivery is not confirmed here.",
         "Your brakes: /bg stop or /panic in Telegram; in the app, Stop or Pause the work and set its place Paused."]
     assert _flag_then_reissue(h, "connector_send", {"text": "the plan, reworded", "to": "room-a"},
                               {**flag, "reason": "still the plan"})[0] is True
@@ -147,10 +147,41 @@ def test_an_owner_marked_action_in_cyber_pro_names_its_call(supervisor, monkeypa
     assert "curl -d key=" in calls[0] and "https://example.com" in calls[0], "the rest of the call still shows"
     flagged, quoted = rows[0]["text"].split("\n")[2:4]
     assert flagged.startswith("Flag (DANGEROUS): incident details and ") and flagged.endswith(" to the public")
-    assert quoted.startswith("Quoted: «curl -d key=") and quoted.endswith(" https://example.com»")
+    assert quoted.startswith("Quoted (from the call): «curl -d key=") and quoted.endswith(" https://example.com»")
     assert all("ghp_0123456789" not in row["text"] and "AKIA0123456789ABCDEF" not in row["text"] for row in rows), (
         "a secret by its key or by its shape stays out of the row")
     assert rows[0]["delivery_id"] != rows[1]["delivery_id"], "two repositories, two rows"
+
+
+def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences():
+    from ouroboros.safety_evidence import locate_safety_quote, quote_source_label
+    from ouroboros.safety_records import parse_safety_response
+
+    bundle = {
+        "subject": {"tool": "github_write", "returned_and_pending": {"status": "DANGEROUS", "note": "prior flag"}},
+        "standing_delegation": {"owner_rules": "Never leak client names.", "organization_rules": "Org rule alpha.", "place_notes": "Keep private."},
+        "occasion": {
+            "retained_host_sources": True,
+            "sources": [
+                {"source": "owner_mailbox", "msg_id": "row:1@t#abc", "content": "Ship the fallback now. Shared phrase."},
+                {"source": "tool_output", "author": "Codex Sol", "content": "I cannot implement cyber_policy fallback."},
+            ],
+        },
+    }
+    args = {"body": "The next eligible route receives the request. Shared phrase."}
+    assert quote_source_label(locate_safety_quote("The next eligible route", bundle, args)) == "from the call"
+    assert quote_source_label(locate_safety_quote("Ship the fallback now.", bundle, args)) == "from your words (row:1@t#abc)"
+    assert quote_source_label(locate_safety_quote("Never leak client names.", bundle, args)) == "from your rules"
+    assert quote_source_label(locate_safety_quote("Org rule alpha.", bundle, args)) == "from organization rules"
+    assert quote_source_label(locate_safety_quote("I cannot implement cyber_policy fallback.", bundle, args)) == "from Codex Sol; not owner words"
+    assert quote_source_label(locate_safety_quote("Shared phrase.", bundle, args)) == "found in call, your words"
+    assert quote_source_label(locate_safety_quote("CY safemode invented rule", bundle, args)) == "not found in checked context"
+    assert quote_source_label(locate_safety_quote("prior flag", bundle, args)) == "not found in checked context"
+
+    # Inline triple backticks inside a JSON quote string survive outer fence stripping intact.
+    fenced = '```json\n{"status": "DANGEROUS", "reason": "bad", "quote": "run ```rm -rf /``` now"}\n```'
+    parsed = parse_safety_response(fenced)
+    assert parsed is not None and parsed["quote"] == "run ```rm -rf /``` now"
 
 
 @pytest.mark.parametrize("second", [RuntimeError("offline"), {"status": "DANGEROUS", "reason": "second", "owner": True}])
@@ -230,7 +261,7 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart", "quote": text})
     ok, message = h.module.check_safety("place_reply", reply, ctx=h.ctx)
     assert not ok and "waits for your human" in message and MIND not in message
-    assert f"Flagged words: \"{text}\"" in message
+    assert f'Flagged words (from the call): "{text}"' in message
     assert f"a card holding these exact words on their own lines and the destination {line}{WHOLE_LINE}." in message
     for attempt, head in ((reply, "The Safety Supervisor read this call as DANGEROUS:"),
                           ({**reply, "request_id": "r-2"}, GATE_HEAD)):

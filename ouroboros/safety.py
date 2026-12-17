@@ -24,13 +24,13 @@ from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost
 from ouroboros.provider_models import provider_for_model
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import SETTINGS_DEFAULTS, runtime_setting
-from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+from ouroboros.settings_integrity import runtime_catalog_settings
 from ouroboros.deployment_policy import (
     RELEASE_AFTER_DANGEROUS, RELEASE_UNJUDGED, REPEAT_AFTER_DANGEROUS, checker, organization_rules, safety_exit_open,
 )
-from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
-from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, call_subject, check_prompt, fit_check_prompt,
-                                      eligible_wake_reading, fit_addressed_wake, held_document as _held_document,
+from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind, resolve_safety_second_check
+from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, attach_quote_sources, call_subject, check_prompt,
+                                      fit_check_prompt, eligible_wake_reading, fit_addressed_wake, held_document as _held_document,
                                       provider_size_refusal, second_check_failure, unparsed_hold)
 from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
     CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
@@ -454,18 +454,22 @@ def _remember(ctx, digest, tool_name, assessment, *, flagged="", gate="", held="
     with _PRIOR_LOCK:
         rows = _PRIOR_VERDICTS.pop(key, {})
         before, call = rows.pop(slot, {}), _authoring_call(ctx)
+        effective = list(assessment.verdicts)
         if observed is not None and before.get("flagged") and before is not observed:  # its step returned it last
             call = before.get("llm_call_id", call)
             if held:
                 rows[slot], _PRIOR_VERDICTS[key] = before, rows
                 return True
             stricter = before["flagged"] == "DANGEROUS" != flagged
-            flagged, read = ("DANGEROUS", before.get("read", "")) if stricter else (flagged, read)
+            if stricter:
+                flagged, read = "DANGEROUS", before.get("read", "")
+                effective = list(before.get("effective") or before.get("verdicts") or ())
             gate, superseded = gate or before.get("gate", ""), {*(superseded or ()), *before.get("superseded_cards", ())}
             owner = owner if owner is None else set(owner) & set((before.get("owner_words") or {}).get("seen", ()))
             flag_snapshot = None  # neither snapshot alone proves a merged verdict current
         rows[slot] = {"digest": digest, "tool": tool_name,
                       "verdicts": coalesce_verdicts(before.get("verdicts", ()), assessment.verdicts),
+                      **({"effective": effective} if effective else {}),
                       **({"flagged": flagged} if flagged else {"held": held} if held else {}),
                       "llm_call_id": call, "task_id": task_id,
                       **({"gate": gate} if gate else {}), **({"read": read} if read else {}),
@@ -1142,9 +1146,13 @@ def _run_llm_check(
             record_skips(None)
             return _hold(ctx, tool_name,
                          "no route of the deployment's Safety Supervisor has its connection's credential")
-    alone, own_failure, own_reply = len(routes) == 1, None, None
+    alone, own_failure, own_reply, declined_ids = len(routes) == 1, None, None, set()
+    from ouroboros.loop_routes import denial_terminal, route_identity
 
     for index, (light_model, _use_local_light, role, binding) in enumerate(routes):
+        if (rid := route_identity(light_model, _use_local_light)) and rid in declined_ids:
+            skipped.append({"model": light_model, "role": role, "error": "declined earlier in this check on another account"})
+            continue
         try:
             if index and time.time() < _CHAIN_STORMS.get(binding, 0.0):
                 raise _SafetyRateLimited("cooling down after this route's own rate-limit storm", latched=True)
@@ -1158,14 +1166,21 @@ def _run_llm_check(
             if not isinstance(error, _SafetyRateLimited) and not model_wait_reason(error):
                 from ouroboros.llm_claudexor import codex_content_policy_denial
                 if codex_content_policy_denial(error):
+                    actual_m, actual_l, _ = _safety_attempt_binding(_safety_attempt_route(error), binding)
+                    if did := route_identity(actual_m, actual_l):
+                        declined_ids.add(did)
+                    err_row = {"model": actual_m, "role": role,
+                               "error": sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")[:300]}
+                    if managed is None and not denial_terminal(ctx) and not alone:
+                        own_failure = own_failure if index else error
+                        skipped.append(err_row)
+                        continue
                     if index:
-                        skipped.append({"model": light_model, "role": role,
-                                        "error": sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")[:300]})
+                        skipped.append(err_row)
                     if skipped:
                         record_skips(None)
-                    if index and own_reply is not None:
-                        light_model, _use_local_light, role, binding = routes[0]
-                        msg, usage = own_reply
+                    if index and own_reply is not None and route_identity(routes[0][0], routes[0][1]) not in declined_ids:
+                        light_model, _use_local_light, role, binding, (msg, usage) = *routes[0], own_reply
                         break
                     use_own = index and fail_open and own_failure is not None
                     return _unanswered(ctx, tool_name, own_failure if use_own else error,
@@ -1197,9 +1212,10 @@ def _run_llm_check(
     else:
         record_skips(None)
         light_model, _use_local_light, role, binding = routes[0]
-        if own_reply is not None:
+        primary_declined = route_identity(light_model, _use_local_light) in declined_ids
+        if own_reply is not None and not primary_declined:
             msg, usage = own_reply  # its error body takes the parse lane, as before
-        elif not model_wait_reason(own_failure):
+        elif primary_declined or not model_wait_reason(own_failure):
             return _unanswered(ctx, tool_name, own_failure, fail_open=fail_open)
         else:
             try:  # its quota or sign-in refusal: the owner question comes after the chain, as Main's does
@@ -1220,9 +1236,9 @@ def _run_llm_check(
         if resumed_lane != binding:
             kwargs["processing"] = route.get("processing_preference")
         light_model, _use_local_light, _ = binding = resumed_lane
-        # The same capture fitted with the instruction included; a retry no lossless form of which fits is held, unsent.
-        repair_prompt, repair = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
-                                                 start=prompt, around=(REPAIR_INSTRUCTION, ""))
+        repair_prompt, repair = (None, "") if route_identity(light_model, _use_local_light) in declined_ids else (
+            fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
+                             start=prompt, around=(REPAIR_INSTRUCTION, "")))
         repair_class, repair_usage = "", None  # the first reading's ``failure_class`` and ``usage`` stay its own
         if repair_prompt is not None:  # a retry is logged and recorded only when its call starts
             log.warning("Safety check returned invalid JSON for %s (class=%s); retrying once with repair prompt",
@@ -1245,47 +1261,30 @@ def _run_llm_check(
                 log.warning("Safety repair retry failed for %s: %s", tool_name, refused.get("reason") or exc, exc_info=not refused)
                 repair = exc  # the retry answered nothing
         if result is None:
-            log.error(f"Safety check returned invalid JSON for {tool_name} (class={repair_class or failure_class}): {raw_content}")
+            log.error("Safety check returned invalid JSON for %s (class=%s, chars=%d)",
+                      tool_name, repair_class or failure_class, len(raw_content))
             _emit_durable_safety_event(ctx, {"type": "safety_parse_failed", "tool": tool_name,
                                              "failure_class": repair_class or failure_class})
             return _hold(ctx, tool_name, **unparsed_hold(failure_class, usage, repair, repair_class=repair_class,
                                                          repair_usage=repair_usage))  # both attempts named
 
-    verdicts, row, failure, second = [{"stage": "first", **result}], None, "", None
-    if result["status"] != "SAFE" and managed is None:  # a deployment's Supervisor decides alone
-        from ouroboros.configured_subagents import normalize_configured_subagents
-        from ouroboros.remote_placement import second_check_refusal
+    verdicts, second = [{"stage": "first", **result}], None
+    sec = (resolve_safety_second_check(declined_ids=declined_ids, reader=runtime_catalog_settings)
+           if result["status"] != "SAFE" and managed is None else None)
+    failure = sec["refusal"] if sec else ""
+    if sec and sec["active"]:  # blind second reading: exact same fitted prompt, no first verdict shown
         try:
-            settings = runtime_catalog_settings()
-            raw = settings.get("OUROBOROS_SUBAGENTS")
-            catalog, _ = normalize_configured_subagents(raw or {"enabled": False, "items": []})
-            row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
-            # It reads where its permission and data stay: its agent on another computer is refused before any send.
-            failure = second_check_refusal(row, settings) if row is not None else ""
-            row = None if failure else row
-        except (ValueError, SettingsDocumentUnknown) as exc:
-            failure = f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"
-    if row is not None:  # its verdict goes compact with the evidence only where the indented form is over the bound
-        second_prompt, over = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt, around=(
-            "You review a flag a first checker raised; overturning it needs a reason.\n", "\nFirst verdict:\n"), verdict=result)
-        light_model = row.route.target_id.removesuffix(" (local)")
-        _use_local_light = row.route.target_id.endswith(" (local)")
-        if second_prompt is None:  # the first verdict stands
-            failure = "its own prompt, the first verdict added, does not fit: " + over["reason"]
-        else:
-            try:
-                msg, usage = call(light_model=light_model, use_local=_use_local_light,
-                    call_type="safety_second_check", user_prompt=second_prompt,
-                    model_role="subagent:" + row.subagent_id, effort=row.effort or "low",
-                    account=row.route.credential_profile_id, processing=row.processing_preference or None,
-                    attempts_limit=1, latch=False, wait_for_resources=False)
-                second = _parse_safety_response(msg.get("content") or "")
-            except Exception as exc:
-                propagate_model_control(exc)  # only Stop or Pause ends it; any other failure is this check's own
-                failure = second_check_failure(exc)
+            msg, usage = call(light_model=sec["model"], use_local=sec["use_local"], call_type="safety_second_check",
+                user_prompt=prompt, model_role=("subagent:" + sec["row_id"]) if sec["row_id"] else "safety_recheck",
+                effort=sec["effort"], account=sec["account"], processing=sec["processing"] or None,
+                attempts_limit=1, latch=False, wait_for_resources=False)
+            second = _parse_safety_response(msg.get("content") or "")
+        except Exception as exc:
+            propagate_model_control(exc)  # only Stop or Pause ends it; any other failure is this check's own
+            failure = second_check_failure(exc)
         if second is not None and (second["status"] != "SAFE" or str(second.get("reason") or "").strip()):
             result = second
-            verdicts.append({"stage": "second", "row_id": row.subagent_id, **result})
+            verdicts.append({"stage": "second", **({"row_id": sec["row_id"]} if sec["row_id"] else {}), **result})
         else:
             failure = failure or second_check_failure(usage=None if second else usage)
     if failure:  # an optional second check that answered nothing leaves the first verdict standing
@@ -1294,13 +1293,13 @@ def _run_llm_check(
             verdicts[-1] = {**verdicts[-1], "owner_unconfirmed": True}
     status, sources, destination = result["status"], None, ""
     if status != "SAFE":  # what a flag's return names, copies and shows: the masked bundle its prompt rendered
-        shown = None
         try:
             shown = _redact_secrets_in_arguments(evidence["capture"][1], configured_secrets=secrets_snap)
+            attach_quote_sources(verdicts, shown, _redact_secrets_in_arguments(arguments, tool_name=tool_name, configured_secrets=secrets_snap))
             sources = returned_sources(shown, ctx=ctx)
+            destination = "\n".join(_destination_lines(shown, evidence.get("place")))
         except Exception:  # a fault never moves the verdict
             log.warning("The Safety return could not name the sources its reading read", exc_info=True)
-        destination = "\n".join(_destination_lines(shown, evidence.get("place")))
     assessment = _Assessment(status == "SAFE", "", status=status, verdicts=verdicts, sources=sources,
                              owners=None if status == "SAFE" else evidence.get("owners"), destination=destination)
     assessment.addressed_wake = bool(addressed)
@@ -1451,7 +1450,8 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
             return True
 
     def overridden(unmade=""):  # the mind's identical repeat, once: its next one is read afresh, still judged
-        tell_owner_over_flag(ctx, tool_name, arguments, subject, basis_row.get("verdicts") or basis, level)
+        tell_owner_over_flag(ctx, tool_name, arguments, subject,
+                             basis_row.get("effective") or basis_row.get("verdicts") or basis, level)
         if level == "DANGEROUS":
             record_dangerous_override(ctx)
         return let_through("safety_sent_despite_check", SafetyNote(

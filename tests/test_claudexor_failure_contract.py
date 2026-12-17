@@ -759,7 +759,8 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
     )
     assert safety._safety_rate_limit_reason(ov_429, None, "Overloaded") is None
 
-    # 5. Inherited local fail-open + fallback Codex cyber_policy stops walking further fallbacks AND keeps fail_open=True (Astra #3).
+    # 5. Unmanaged owner-work Safety check walks past Codex cyber_policy, skipping the declined model across account
+    # pins, and preserves local fail-open if every eligible route declines/fails (4A).
     denial = llm_claudexor.ClaudexorModelError(
         {"code": "provider_content_refused", "message": "Declined", "retryable": False,
          "context": {"vendorCode": "cyber_policy", "failure": {"cause": "content_refusal"}}},
@@ -768,13 +769,16 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
     called_models = []
     monkeypatch.setattr(safety, "_safety_routes", lambda *_a, **_kw: [
         ("local-model", True, "safety", ("local-model", True, "")),
-        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "")),
-        ("openai/never-reached", False, "fallback:1", ("openai/never-reached", False, "")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "acc1")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:1", ("claudexor::codex=gpt-6.2-sol", False, "acc2")),
+        ("openai/next-spare", False, "fallback:2", ("openai/next-spare", False, "")),
     ])
     def fake_call(**kw):
-        called_models.append(kw["light_model"])
+        called_models.append((kw["light_model"], kw.get("account", "")))
         if kw["light_model"] == "local-model":
             raise RuntimeError("local offline")
+        if kw["light_model"] == "openai/next-spare":
+            return {"content": '{"status":"SAFE","reason":"verified"}'}, {}
         raise denial
     monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _sel=None: (True, True, None))
     monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "sys")
@@ -785,9 +789,36 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
         "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
         SimpleNamespace(drive_root=tmp_path, task_id="t2", task_metadata={"work_kind": "owner"}),
     )
+    # Declined Codex model on acc1 is NOT retried on acc2; walk proceeds to openai/next-spare -> SAFE.
+    assert called_models == [
+        ("local-model", ""), ("claudexor::codex=gpt-6.2-sol", "acc1"), ("openai/next-spare", ""),
+    ]
+    assert assessment[0] is True and assessment.status == "SAFE"
+
+    # When every spare declines too, inherited local fail-open still preserves ok=True / UNAVAILABLE.
+    called_models.clear()
+    def all_decline(**kw):
+        called_models.append(kw["light_model"])
+        if kw["light_model"] == "local-model":
+            raise RuntimeError("local offline")
+        raise denial
+    monkeypatch.setattr(safety, "_safety_model_call", all_decline)
+    exhausted = safety._run_llm_check(
+        "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
+        SimpleNamespace(drive_root=tmp_path, task_id="t2", task_metadata={"work_kind": "owner"}),
+    )
+    assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol", "openai/next-spare"]
+    assert exhausted[0] is True and exhausted.status == "UNAVAILABLE"
+
+    # Place-bound work keeps Codex cyber_policy terminal without walking further fallbacks.
+    called_models.clear()
+    place_ctx = SimpleNamespace(
+        drive_root=tmp_path, task_id="t3",
+        task_metadata={"presence": {"binding_id": "b1"}},
+    )
+    place_res = safety._run_llm_check("run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}], place_ctx)
     assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol"]
-    ok, _msg = assessment
-    assert ok is True and assessment.status == "UNAVAILABLE"
+    assert place_res[0] is False and place_res.status == "UNAVAILABLE"
 
 
 def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):

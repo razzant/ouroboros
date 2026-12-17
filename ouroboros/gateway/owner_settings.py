@@ -484,6 +484,9 @@ OWNER_SETTING_WRITERS = {
     "OUROBOROS_SAFETY_MODE": "POST /api/owner/safety-mode",
     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "POST /api/owner/safety-mode",
     "OUROBOROS_MODEL_SAFETY": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "POST /api/owner/safety-model",
     "OUROBOROS_SAFETY_OWNER_RULES": "POST /api/owner/safety-rules",
 }
 

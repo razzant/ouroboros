@@ -318,6 +318,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SAFETY_MODE": "light",
     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
     "OUROBOROS_MODEL_SAFETY": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "",
     "OUROBOROS_SAFETY_OWNER_RULES": "",
     # Safety-supervisor LLM call shaping (v6.54.3 parse-bug fix): a tight output
     # budget + no reasoning keeps the light model from spending its whole budget on
@@ -569,7 +572,9 @@ def retired_setting_keys_notice(dropped: tuple[str, ...]) -> str:
 # write BOTH disk and env, so the owner path is unaffected. Keep-running is consent: absent means not asked yet.
 _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_SAFETY_MODE",
                           "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
-                          "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
+                          "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
+                          "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
+                          "OUROBOROS_DESKTOP_KEEP_RUNNING")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
 # model and tier, which its composer's writers alone save. The ratchets above are

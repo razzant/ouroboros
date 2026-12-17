@@ -839,7 +839,10 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
             raise DeploymentPolicyRefusal(
                 "A connection the organization's Safety Supervisor uses is managed by this deployment's policy "
                 "file; nothing was saved. Use another connection for your own models.")
-        if _second_checkers(written) - _second_checkers(document):
+        if (_second_checkers(written) - _second_checkers(document)
+                or (str(written.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
+                    and str(written.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
+                    != str(document.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip())):
             raise DeploymentPolicyRefusal(
                 "The second check of flagged Safety verdicts is managed by this deployment's policy file: the "
                 "organization's Supervisor decides alone, so no Settings row can take it; nothing was saved.")

@@ -58,8 +58,11 @@ def parse_safety_response(text: str) -> Optional[Dict[str, Any]]:
     with no other key: that string is decoded once, never searched. Otherwise
     None: the caller fails closed.
     """
-    clean = text.replace("```json", "").replace("```", "").strip()
-    candidates = [clean]
+    raw = text.strip()
+    clean = re.sub(r"(?m)^\s*```(?:json)?\s*$", "", raw).strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean).strip()
+    candidates = ([raw] if raw != clean else []) + [clean]
     depth = 0
     start = -1
     in_string = False
@@ -118,7 +121,10 @@ def parse_safety_response(text: str) -> Optional[Dict[str, Any]]:
 def coalesce_verdicts(previous, incoming):
     """Retain distinct evidence in order; repeats carry a count instead of another row."""
     def identity(verdict):
-        return tuple(verdict.get(key) for key in ("stage", "status", "reason"))
+        qs = verdict.get("quote_source")
+        row_key = verdict.get("row_id") if verdict.get("stage") == "second" else None
+        return (*(verdict.get(k) for k in ("stage", "status", "reason", "quote", "owner", "owner_unconfirmed", "model")),
+                row_key, json.dumps(qs, sort_keys=True, ensure_ascii=False) if isinstance(qs, Mapping) else qs)
 
     rows = {identity(verdict): dict(verdict) for verdict in previous}
     for verdict in incoming:
@@ -876,15 +882,18 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
             label = masked(task_presentation_snapshot(root, work, fallback="").get("target_label"))
         except Exception:
             label = ""  # the row outranks its label
+        from ouroboros.safety_evidence import quote_source_label
         quote = masked(final.get("quote"))
+        qsrc = quote_source_label(final.get("quote_source"))
+        qhead = f"Quoted ({qsrc}):" if qsrc else "Quoted:"
         text = "\n".join([
             "Safety Supervisor · not Ouroboros's words",
             call,
             f"Flag ({level}): {masked(final.get('reason'))}",
-            *([f"Quoted: «{quote[:300]}{'…' if len(quote) > 300 else ''}»"] if quote else []),
+            *([f"{qhead} «{quote[:300]}{'…' if len(quote) > 300 else ''}»"] if quote else []),
             f"Work: {label} ({work})" if label else f"Work: {work}",
             *([masked(_mcp_target_line(tool_name))] if exact and tool_name.startswith("mcp_") else []),
-            "Ouroboros re-issued this after the flag and the host admitted the attempt; "
+            "The work repeated this call after a warning; the host admitted the attempt; "
             "delivery is not confirmed here.",
             "Your brakes: /bg stop or /panic in Telegram; "
             "in the app, Stop or Pause the work and set its place Paused."])
@@ -1123,13 +1132,18 @@ def returned_head(level, verdicts, destination="", *, read="", words=False, proc
     """How a returned call opens: nothing ran, the reading (``words``: of these words to this destination, given to
     another call), the words the verdict's own stage flagged, where they would land and what the reading read
     (``read``, from ``returned_sources``); ``process``: how to supply a local source it lacked."""
+    from ouroboros.safety_evidence import quote_source_label
     from ouroboros.safety_gates import LOCAL_SOURCE_REQUEST
 
-    quote = (verdicts[-1].get("quote") if verdicts else "") or ""
+    final = verdicts[-1] if verdicts else {}
+    quote = final.get("quote") or ""
+    qsrc = quote_source_label(final.get("quote_source"))
+    qline = f"\nFlagged words ({qsrc}): {json.dumps(quote, ensure_ascii=False)}" if (quote and qsrc) else (
+        f"\nFlagged words: {json.dumps(quote, ensure_ascii=False)}" if quote else "")
     said = (f"These words to this destination were read {level} in this work" if words
             else f"The Safety Supervisor read this call as {level}")
     return (f"⚠️ SAFETY_RETURNED: not run; nothing was sent or changed. {said}:\n" + reasons(verdicts)
-            + (f"\nFlagged words: {json.dumps(quote, ensure_ascii=False)}" if quote else "")
+            + qline
             + (f"\n{destination}" if destination else "")
             + f"\nIt read {'the call that carried them' if words else 'this call'} "
             + (read or f"and the host's facts about it. {NOT_READ}") + (f" {LOCAL_SOURCE_REQUEST}" if process else ""))
@@ -1142,7 +1156,7 @@ def lent(row, task_id, level) -> list:
     """A kept reading as the checking task may be shown it: its own task's verdicts whole, another task's as its level
     alone; that reading's reasons, quote and sources stay with the task it was read for."""
     if row.get("task_id", task_id) == task_id:
-        return row.get("verdicts") or []
+        return row.get("effective") or row.get("verdicts") or []
     return [{"stage": "another task of this work", "status": row.get("flagged") or level,
              "reason": "its reasons and sources stay with that task"}]
 

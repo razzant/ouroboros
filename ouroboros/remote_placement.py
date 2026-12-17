@@ -330,6 +330,10 @@ def remote_route_error(body: Mapping[str, Any], stored: Optional[Mapping[str, An
             if claudexor_engine(item, use_local=False if network else None):
                 return (f"{key}: a model on another computer is chosen for Main or a room only; this role runs on "
                         "this computer's engine or a key. Nothing was saved.")
+    recheck_key = "OUROBOROS_MODEL_SAFETY_RECHECK"
+    if recheck_key in body and claudexor_engine(str(body.get(recheck_key) or "")):
+        return (f"{recheck_key}: a model on another computer is chosen for Main or a room only; the second check runs "
+                "on this computer's engine or a key. Nothing was saved.")
     raw = body.get(SUBAGENTS_SETTING)
     try:
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
