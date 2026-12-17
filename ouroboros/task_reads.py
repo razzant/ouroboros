@@ -363,6 +363,21 @@ class TaskReads:
                 log.debug("Manifest rows unavailable in %s", key, exc_info=True)
         self._manifests.update({(key, tid): found.get(tid) for tid in wanted})
 
+    @property
+    def effective_read_complete(self) -> bool:
+        """A reusable state needs the selection evidence too. None means unavailable at the pinned revision;
+        an empty list confirms no capture. A replica manifest compared against capture history can depend on
+        filesystem address evidence outside those revisions. History's document-failure flag is unchanged."""
+        from ouroboros.workspace_capture_result import _has_manifest
+
+        if self.failed or None in self._manifests.values() or None in self._ending_words.values():
+            return False
+        canonical = str(self.root)
+        return not any(root != canonical and _has_manifest(rows) and any(
+            row.get("kind") == "workspace_capture_history" and row.get("path")
+            for row in self._manifests.get((canonical, task_id), ()))
+            for (root, task_id), rows in self._manifests.items())
+
     # -- once-per-read facts ----------------------------------------------------------------
     def queue_snapshot(self, root: Any) -> Dict[str, Any]:
         from ouroboros.task_status import _load_queue_snapshot

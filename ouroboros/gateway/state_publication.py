@@ -22,8 +22,8 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``queue``    the queue's revision (``supervisor.queue_publication.queue_revision``, bumped under Q by every
              mark, so a change is seen before the tick publishes it), the PENDING/RUNNING ids and
              each RUNNING row's live model activity, which the documents do not carry;
-``stores``   ``meta.commit_seq`` of the data root's current store and of every other root the last
-             production read (a task's ``budget_drive_root``); ``usage`` the usage ledger's
+``stores``   ``meta.commit_seq`` of the data root's current store and of the last production's
+             owned auxiliary stores (a task's ``budget_drive_root``); ``usage`` the usage ledger's
              ``publication_marker`` of the same roots;
 ``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
 ``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
@@ -46,9 +46,9 @@ mid-production makes the next probe differ: one more production, never a stale b
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
-reports a failed or unconfirmed read (``census_reusable``, #4788): an unchanged revision cannot say what the next
-read finds. A gap the data explains (a turn not written yet, an authority read as invalid) is reused. A store
-that cannot be read is a value (its failure kind): the production reads it as unavailable too.
+or a current/usage revision probe could not read (``census_reusable``, #4788): a failed probe says nothing about
+what a later production can read, even when two probes fail in the same way. A gap covered by the revision
+(a turn not written yet, a send proved malformed), or a stable refusal of another install's payer, can be reused.
 
 Process facts (uptime, workers, supervisor readiness, the boot document, served UI, runtime/context/
 safety modes, effort range) are assembled per request without I/O and spliced in front of the encoded
@@ -95,6 +95,7 @@ class Publication:
     panic_recovery_reason: Optional[str] = "not_ready"  # why not complete (None when complete): see _panic_queue_state
     park_clock_range: tuple[float | None, float | None] = (None, None)
     builtin_revision: Optional[str] = None  # ``served_ui.revision`` as this production read it; None: no ServedUI
+    census_reusable: bool = True  # Only a complete observation of its dependencies can certify the next read.
 
     def covers_clock(self, now: float) -> bool:
         lower, upper = self.park_clock_range
@@ -172,18 +173,63 @@ def _store_revision(root: str) -> Any:
     try:
         with store.open_store(root, write=False) as txn:
             return txn.revision()
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return None
 
 
 def _usage_revision(root: str) -> Any:
-    from ouroboros import usage_store
+    from ouroboros import store, usage_store
+    from ouroboros.store_access import published_usage_reads
 
     try:
+        if published_usage_reads() and store.file_identity(pathlib.Path(root) / usage_store.STORE_REL) is None:
+            return ()  # An absent auxiliary ledger is not a failed marker read; a new file changes the key.
         with usage_store.read(root, allow_stale=True) as txn:
             return tuple(txn.marker())
-    except Exception as exc:
-        return _failure(exc)
+    except Exception:
+        return None
+
+
+def _owned_dependencies(roots, primary: str, *, previously_owned: bool = False) -> tuple[frozenset[str], bool]:
+    """Deduplicate stores by identity without changing the spelling their readers acquire under."""
+    from ouroboros.install_identity import StoreForeign, check_store_root
+
+    owned, seen = set(), {pathlib.Path(primary).resolve(strict=False)}
+    verified = True
+    for root in dict.fromkeys(map(str, roots)):
+        try:
+            identity = pathlib.Path(root).resolve(strict=False)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            check_store_root(root, write=False)
+        except StoreForeign:
+            if previously_owned:
+                verified = False  # The held body may have read it while it was ours.
+        except (OSError, RuntimeError, ValueError):
+            verified = False
+        else:
+            owned.add(root)
+    return frozenset(owned), verified
+
+
+def _ledger_revisions(primary: str, roots) -> tuple:
+    """Probe auxiliary stores passively, under one shared display allowance that every nested acquisition keeps,
+    not a wait per store."""
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store import acquisition_deadline
+    from ouroboros.store_access import acquisition_until, inspect_published_usage, published_transactions
+
+    owned, verified = _owned_dependencies(roots, primary, previously_owned=True)
+    stores = [(primary, _store_revision(primary))]
+    usage = [(primary, _usage_revision(primary))]
+    with published_transactions(), inspect_published_usage(), \
+            acquisition_until(acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)):
+        for root in sorted(owned):
+            stores.append((root, _store_revision(root)))
+            usage.append((root, _usage_revision(root)))
+    return (("stores", tuple(stores) if verified and all(value is not None for _, value in stores) else None),
+            ("usage", tuple(usage) if all(value is not None for _, value in usage) else None))
 
 
 def _dialogue_revision(root: str) -> Any:
@@ -321,12 +367,10 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from supervisor.consciousness_carriers import observed_stop_here
 
-    every = sorted({str(drive_root), *map(str, roots)})
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
     return (
         ("queue", _queue_revision(folder_waits)),
-        ("stores", tuple((root, _store_revision(root)) for root in every)),
-        ("usage", tuple((root, _usage_revision(root)) for root in every)),
+        *_ledger_revisions(str(drive_root), roots),
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
@@ -405,8 +449,9 @@ class Publisher:
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
                       authors=authors, folder_waits=folder_waits),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
-        if (held is not None and held.key == key and held.settings_revision == settings_revision
-                and held.covers_clock(time.time())):
+        probed = ("stores", None) not in key and ("usage", None) not in key
+        if (held is not None and probed and held.census_reusable and held.key == key
+                and held.settings_revision == settings_revision and held.covers_clock(time.time())):
             if not held.member_run_activity:
                 return held
             from ouroboros.delegate_feed import current_activities
@@ -415,15 +460,14 @@ class Publisher:
                 return held
         produced = produce(direct, checkout, authors, folder_waits)
         bindings = produced.pop("task_bindings") or {}
-        if produced.get("census_reusable") is False:  # a census read failed or stayed unconfirmed: never reused (#4788)
-            key = (*key, ("census", _unprovable()))
+        roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
         with self._lock:
             self._generation += 1
             self.productions += 1
             publication = Publication(
                 key=key, generation=self._generation, published_at=time.time(), body=encode(produced["fields"]),
                 bindings=encode(bindings), bindings_revision=str(produced.get("task_bindings_revision") or ""),
-                roots=frozenset(map(str, produced.get("roots") or ())) - {self.drive_root},
+                roots=roots, census_reusable=probed and verified and produced.get("census_reusable") is not False,
                 jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
                 settings_revision=settings_revision,
                 panic_recovery_complete=panic_queue == "ready" and produced.get("panic_recovery_complete") is True,
@@ -462,7 +506,8 @@ class Publisher:
             else:
                 future = flight[1]
             value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
-            if future is begun and (value.panic_recovery_reason == "read_failed" or not value.covers_clock(arrived)):
+            if future is begun and (value.panic_recovery_reason == "read_failed" or not value.census_reusable
+                                    or not value.covers_clock(arrived)):
                 begun = None  # once: another deadline or a persistent failure does not loop
                 continue
             stop = observed_stop_here(self.drive_root)
@@ -493,7 +538,7 @@ _ATTACH_LOCK = threading.Lock()
 def publisher(app_state: Any, drive_root: Any) -> Publisher:
     """The serving app's publisher of ``drive_root``: one per app, so a second app (a test, a new generation's
     app) never reads another's publication; an app without a state object shares nothing."""
-    root = str(pathlib.Path(drive_root).resolve(strict=False))
+    root = str(pathlib.Path(drive_root))  # Match the configured spelling the store and its retirement use.
     if app_state is None:
         return Publisher(root)
     with _ATTACH_LOCK:

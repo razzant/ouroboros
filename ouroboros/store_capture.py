@@ -35,6 +35,14 @@ class CaptureTypeError(ValueError):
     """A captured value the capture cannot carry exactly: a REAL (its column is read outside the aggregate)."""
 
 
+def can_split_capture(conn: sqlite3.Connection, exc: sqlite3.DataError) -> bool:
+    """Retry a smaller selection only for SQLITE_TOOBIG with the original snapshot still open."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is None:  # Python 3.10 supplies only the message.
+        return conn.in_transaction and str(exc) == "string or blob too big"
+    return conn.in_transaction and code == getattr(sqlite3, "SQLITE_TOOBIG", 18)
+
+
 def _refuse_real(literal: str) -> Any:
     raise CaptureTypeError(f"a REAL value ({literal}) cannot travel in a capture: read that column outside it")
 
