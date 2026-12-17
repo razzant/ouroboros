@@ -316,7 +316,7 @@ def test_repeated_generation_signatures_keep_every_alias(tmp_path):
     assert [ds.row_at(tmp_path, "chat", seq).row for seq in first] == [shared, shared] and first == sorted(first)
     second = ds.legacy_candidates(tmp_path, gen, 2)
     assert [row.row["client_message_id"] for row in second] == ["first-second", "second-second"], "chain order"
-    assert ds.resolve_legacy(tmp_path, gen, 2).row == second[0].row and ds.legacy_candidates(tmp_path, gen, 3) == []
+    assert ds.legacy_candidates(tmp_path, gen, 3) == []
     assert ds.legacy_address(tmp_path, second[1].seq) == (gen, 2) and ds.legacy_address(tmp_path, first[1]) == (gen, 1)
     assert ds.legacy_generation(tmp_path, gen)["name"] == "chat_20261001T000000.jsonl", "the first generation, as the chain reader chose"
     for row in second:  # the old reader told the aliases apart by the row's own hash; the candidates let a caller do the same
@@ -428,7 +428,7 @@ def test_a_store_of_another_schema_version_is_refused_and_never_replaced(tmp_pat
     lambda root, row: dp.row_at_ordinal(root, "chat", dp.ordinal_at(root, "chat", row.seq).ordinal),
     lambda root, row: dp.generation_row(root, gen_of(root, "chat_20261016T000000.jsonl"), 0),
     lambda root, row: dp.skipped_between(root, "chat", lower=row.seq),
-    lambda root, row: ds.resolve_legacy(root, gen_of(root, "chat_20261016T000000.jsonl"), 1),
+    lambda root, row: ds.legacy_candidates(root, gen_of(root, "chat_20261016T000000.jsonl"), 1),
 ], 0, 1, 5))
 def test_count_and_address_probes_are_indexed_and_cost_the_same_with_thirty_rooms(tmp_path, monkeypatch, read):
     results, statements = {}, []

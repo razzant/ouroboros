@@ -273,18 +273,18 @@ def _tail_source(root: Any, frontier: Mapping[str, Any]) -> Dict[str, Any]:
             "text_revision": int(ds.meta(root, "chat_text_revision") or 0), "meta": _META_VERSION}
 
 
-def _projected(entries: Iterable[Any]) -> List[List[Any]]:
-    """Rows read now (``chat_chain.iter_stream``), stored form: ``[pos, seq, row_sha256, legacy, meta, terminal]``."""
-    return [[pos, entry.seq, chat_chain.source_row_id(entry.row), None if legacy is None else list(legacy),
-             row_meta(entry.row), terminal_status(entry.row)] for entry, legacy, pos in entries]
+def _projected(entries: Iterable[Any]) -> Iterator[List[Any]]:
+    """Rows read now (``chat_chain.iter_stream``), each as read: ``[pos, seq, row_sha256, legacy, meta, terminal]``."""
+    return ([pos, entry.seq, chat_chain.source_row_id(entry.row), None if legacy is None else list(legacy),
+             row_meta(entry.row), terminal_status(entry.row)] for entry, legacy, pos in entries)
 
 
 def _entry(fact: List[Any]) -> Tuple[int, Dict[str, Any], Dict[str, Any], Optional[str]]:
-    """``(pos, address, meta, terminal)`` of a stored or just projected row: the address its live read gives."""
+    """``(pos, address, meta, terminal)`` of a stored or just projected row: the address its live read gives. The
+    fact is read, never written: its meta is shared with a capture's stored tail and every reader of the tail."""
     pos, seq, sha, legacy, meta, terminal = fact
-    meta = dict(meta)
-    if "source_keys" in meta:  # stored as JSON lists; ``row_meta`` gives tuples
-        meta["source_keys"] = tuple(tuple(key) for key in meta["source_keys"])
+    if "source_keys" in meta:  # stored as JSON lists; ``row_meta`` gives tuples (on a copy)
+        meta = {**meta, "source_keys": tuple(tuple(key) for key in meta["source_keys"])}
     return pos, chat_chain.address_at(meta, seq, legacy, sha=sha), meta, terminal
 
 
@@ -308,7 +308,8 @@ def _tail(root: Any, frontier: Mapping[str, Any]) -> Tail:
 
 @timed_section("memory_view.tail")
 def _read_tail(root: Any, frontier: Mapping[str, Any], *, terminal_only: bool = False) -> Tail:
-    """``_tail``'s read; ``terminal_only`` keeps the rows with a terminal status (the stored ones read alone)."""
+    """``_tail``'s read; ``terminal_only`` keeps the rows with a terminal status (the stored ones read alone). The rows
+    read live are projected as the dialogue gives them, a page at a time: only an extension holds their facts whole."""
     from ouroboros import dialogue_store as ds
 
     store, source = ChronicleStore(root), _tail_source(root, frontier)
@@ -317,15 +318,18 @@ def _read_tail(root: Any, frontier: Mapping[str, Any], *, terminal_only: bool = 
     if held is not None:
         state, stored = held
         anchor = state.get("anchor")
-        live = list(chat_chain.iter_stream(root, lower=anchor[0] if anchor else state["upper"], upper=end))
-        first = live[0][0] if live else None
+        live = chat_chain.iter_stream(root, lower=anchor[0] if anchor else state["upper"], upper=end)
+        first = next(live, (None,))[0] if anchor else None  # the stored prefix's last row, read again
         if anchor is None or (first is not None and [first.seq, chat_chain.source_row_id(first.row)] == anchor):
-            gap = _projected(live[1:] if anchor else live)
-            if state.get("complete") and end > state["upper"]:  # one zero-wait attempt; a busy lock leaves it
+            gap = _projected(live)
+            # One zero-wait attempt, a busy lock leaves it; a passive capture, which stores nothing, makes none.
+            if state.get("complete") and end > state["upper"] and not store._passive_capture():
+                gap = list(gap)
                 store.extend_tail(state, gap, {**state, "upper": end, "anchor": gap[-1][1:3] if gap else anchor})
-            rows = [_entry(fact) for fact in stored + gap if not terminal_only or fact[5] is not None]
+            rows = [_entry(fact) for facts in (stored, gap) for fact in facts
+                    if not terminal_only or fact[5] is not None]
             counted("rows_read", 0 if terminal_only else len(rows))
-            counted("rows_new", 0 if terminal_only else len(gap))
+            counted("rows_new", 0 if terminal_only else len(rows) - len(stored))
             return Tail(rows, bool(state.get("complete")))
     lower = chat_chain.position_boundary(root, source["frontier"])
     rows = [_entry(fact) for fact in _projected(chat_chain.iter_stream(root, lower=lower, upper=end))
@@ -374,14 +378,14 @@ def fill_tail(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
                 continue
             chunk.append(read)
             if len(chunk) == _FILL_ROWS:
-                rows = _projected(chunk)
+                rows = list(_projected(chunk))
                 anchor, new = rows[-1][1:3], {"source": source, "upper": chunk[-1][0].end, "complete": False}
                 if not store.extend_tail(expected, rows, {**new, "anchor": anchor}, replace=replace, wait_sec=10):
                     return {"state": "pending", "items": items}
                 expected, replace, chunk, items = {**new, "anchor": anchor}, False, [], items + len(rows)
                 if should_stop():
                     return {"state": "pending", "items": items}
-        rows = _projected(chunk)
+        rows = list(_projected(chunk))
         done = {"source": source, "upper": end, "anchor": rows[-1][1:3] if rows else anchor, "complete": True}
         if not store.extend_tail(expected, rows, done, replace=replace, wait_sec=10):
             return {"state": "pending", "items": items}

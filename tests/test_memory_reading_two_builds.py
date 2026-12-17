@@ -118,3 +118,57 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     refused = json.loads(_chronicle_write(blind, kind="telling", text="The crates.",
                                           over=[{"to": _addr(later)}, page, {"room_id": alpha, "note_ids": [note]}]))
     assert not refused["ok"] and refused["reason"] == "not_read", refused
+
+
+def test_marks_released_and_set_while_a_build_captures_reach_the_next_build_and_each_capture_is_credited(tmp_path,
+                                                                                                          monkeypatch):
+    """Marks change in both directions while the first build's capture holds its state: one is released and another
+    set. The first build's request carries the marks its capture read, the released one and not the new one; the next
+    build, another capture, carries the new one and not the released one; the reading record credits each capture
+    once, under the identity its own build computed (``core_sha256``)."""
+    from ouroboros import context, memory_view as mv
+    from tests._memory_view_context import world
+
+    env, memory, _rooms = world(tmp_path)
+    root = memory.drive_root
+    store = ChronicleStore(root)
+    store.ensure_activated()
+    target, kept_text, set_text = {"kind": "task", "task_id": "tmain"}, "Mark kept: the crates.", "Mark set: the shelves."
+    kept = store.mark(target, kept_text, shared.MIND, room_id="1")
+    assert kept.ok, kept
+    changed, capture_marks = [], mv._capture_marks
+
+    def marks_held(chronicle, *args, **kwargs):  # inside the build's capture, its marks read: a writer changes them
+        if not changed and chronicle._pinned() is not None:
+            changed.append(ChronicleStore(root).release_mark(kept.record["id"], shared.MIND, "counted").ok)
+            changed.append(ChronicleStore(root).mark(target, set_text, shared.MIND, room_id="1").ok)
+        return capture_marks(chronicle, *args, **kwargs)
+
+    def build():
+        core = context._capture_context_core(env, memory, dict(TASK), None, None)
+        evidence = SimpleNamespace(route_fp="r", status="asserted", stale=False, window_tokens=10_000_000)
+        return context._build_context_fit_plan(env, core, dict(TASK), preferred_mode="max", tool_schemas=None,
+                                               route_resolver=lambda *_a, **_kw: ({"model": "m", "provider": "p"}, evidence))
+
+    usage: dict = {}
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="tmain", current_chat_id=1)
+    ctx._accumulated_usage = usage
+    ctx.active_context_mode = "max"
+
+    def accept(plan):
+        """One accepted request of ``plan``: what it sent, and the reading record after it."""
+        ctx.context_fit_plan = plan
+        sent = plan.messages_for("max")
+        reading.note_view(ctx, usage, sent)
+        return json.dumps(sent, ensure_ascii=False), copy.deepcopy(reading.record_of(ctx, usage))
+
+    with monkeypatch.context() as capturing:
+        capturing.setattr(mv, "_capture_marks", marks_held)
+        one = build()
+    assert changed == [True, True]
+    sent, seen = accept(one)
+    assert kept_text in sent and set_text not in sent and seen["story_view"] == one.core_sha256
+    two = build()
+    sent, after = accept(two)
+    assert set_text in sent and kept_text not in sent and two.core_sha256 != one.core_sha256
+    assert after["story_view"] == two.core_sha256 and accept(two)[1] == after  # credited once, as its own capture
