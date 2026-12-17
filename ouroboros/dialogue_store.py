@@ -1046,6 +1046,19 @@ def last_inbound(root: Any, chat_id: Optional[int], *, before: Optional[int] = N
     return None if record is None else _row(record)
 
 
+def inbound_since(root: Any, chats: Iterable[int], start: int) -> List[Row]:
+    """Named inputs in the selected chats, in one snapshot from the shared cursor."""
+    chats = set(chats)
+    query = (f"{_SELECT} INDEXED BY dialogue_inbound WHERE stream='chat' AND chat_id=? "
+             "AND direction='in' AND seq>=? AND dispatch IS NOT NULL ORDER BY seq")
+    with transaction(root, write=False) as conn:
+        _raise_unimported(_unimported(conn, root, "chat", start, _bound(None)))
+        if _gaps(conn, "chat", start, _bound(None)):
+            raise StoreError("the accepted input interval has unreadable rows")
+        rows = [row for chat in chats for row in conn.execute(query, (chat, start)).fetchall()]
+    return [_row(row) for row in (sorted(rows, key=lambda row: row["seq"]) if len(chats) > 1 else rows)]
+
+
 def newest_owner_candidates(root: Any, *, before: int, limit: int) -> List[Row]:
     """The newest rows below ``before`` across every chat that may be my human's words to me, newest first: untyped
     inbound rows (Main, a room, a bound chat) and card answers and closures (``quiz_answer``, ``quiz_closed``); the

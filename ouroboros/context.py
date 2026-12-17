@@ -187,7 +187,7 @@ def _first_user_content(task: Dict[str, Any], env: Any, *, attachment_facts=None
     content = build_user_content(task if task.get("drive_root") else {**task, "drive_root": env.drive_root},
                                  attachment_facts=attachment_facts)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    late = late_answer_ref(metadata.get("late_answer"))
+    late = None if metadata.get("schedule_id") else late_answer_ref(metadata.get("late_answer"))
     # A late answer's card frame already names each file never received (``quiz_answer_frame``): one renderer.
     framed = bool(late) and resolved_late_quiz(task.get("drive_root") or env.drive_root, late).get("state") == "answered"
     fact = "" if framed else attachment_delivery_block(task.get("attachment_manifest"))

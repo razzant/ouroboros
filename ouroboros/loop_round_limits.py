@@ -326,17 +326,18 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import OWNER_CARD_INPUT, card_input, submission_evidence_lines
+            from ouroboros.answer_facts import (OWNER_CARD_INPUT, accepted_answer_stamp, card_input,
+                                                submission_evidence_lines)
             from ouroboros.owner_words import OWNER_PRESS
             from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
                 if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
-                    dmsg = "\n".join(["[Card input] " + living["content"],
-                                      *submission_evidence_lines(living, opening=True)])
+                    dmsg = "\n".join(["[Card input] " + living["content"], *submission_evidence_lines(living, opening=True)])
                 _loop()._record_owner_directive(
                     owner_ctx, source=living.get("source", "owner_mailbox"), content=living.get("content", dmsg),
-                    origin={**_arrival(received=entry.get("ts")), "source_task_id": living.get("source_task_id"),
+                    origin={**_arrival(received=entry.get("ts")), **accepted_answer_stamp(living, retained=True),
+                            "source_task_id": living.get("source_task_id"),
                             "mail_kind": mailbox_mail_kind(entry, living)},  # its writer's typed kind (never its id or words)
                     reply_to=living.get("reply_to"), msg_id=str(entry.get("msg_id") or ""))
                 _loop()._append_or_merge_user_message(messages, dmsg, slot=owner_ctx, kind=OWNER_WORDS_KIND)
@@ -374,7 +375,6 @@ def _drain_incoming_messages(
                     mark_press_arrival(owner_ctx, messages[-1])
                 ack_content(entry)
                 continue
-            # A late answer keeps the owner's act or words separately from the full stored card frame.
             chats = str(getattr(owner_ctx, "budget_drive_root", "") or "") or drive_root  # the room's rows
             model_msg, card_files = dmsg, False
             if entry.get("late_answer") is not None:
@@ -394,7 +394,7 @@ def _drain_incoming_messages(
             attachment_facts = {}
             owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
                                            attachment_facts=attachment_facts)
-            from ouroboros.answer_facts import row_source
+            from ouroboros.answer_facts import accepted_answer_stamp, row_source
             from ouroboros.delegated_owner_projection import copy_fields
             from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
 
@@ -405,6 +405,7 @@ def _drain_incoming_messages(
                       or reply_target(chats, entry.get("reply_reference")))
             ref = entry.get("origin_message_ref")
             owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
+            accepted = ref.get("ts") if isinstance(ref, dict) and ref.get("row_sha256") and ref.get("client_message_id") == entry.get("client_message_id") else None
             if isinstance(fallback := entry.get("work_reply_fallback"), dict) and fallback:
                 from ouroboros.work_reply import append_fallback_context
                 append_fallback_context(messages, fallback, reply_target=target, reply_reference=entry.get("reply_reference"))
@@ -417,8 +418,8 @@ def _drain_incoming_messages(
                 words=None if living else dmsg,
                 msg_id=str(entry.get("msg_id") or ""),
                 # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
-                origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
-                        "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
+                origin={**_arrival(held or {"ts": accepted}, entry.get("ts"), held=bool(held)), "client_message_id": entry.get("client_message_id"),
+                        "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"), **accepted_answer_stamp(living, retained=True),
                         "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
                 reply_to=target or accepted_work_card(held.get("reply_to") if held else entry.get("reply_reference")) or None,
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
@@ -491,7 +492,7 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
 
 def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     """Record the live answer and its card before delivery; return its input type and held source, if any."""
-    from ouroboros.answer_facts import answer_source, bound_card_facts
+    from ouroboros.answer_facts import accepted_answer_stamp, answer_source, bound_card_facts
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import retain_owner_message
     from ouroboros.owner_words import answered_card_reply
@@ -505,7 +506,7 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     source = answer_source(answer)
     _loop()._record_owner_directive(
         ctx, source=source, content=text, msg_id=str(entry.get("msg_id") or ""),
-        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),  # no held row: its snapshot's facts
+        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"), **accepted_answer_stamp(answer),
                 **_arrival(held, entry.get("ts"), held=True), **({} if held else bound_card_facts(answer, delivery.get("task_id")))},
         reply_to=answered_card_reply(answer, delivery.get("task_id")),
         attachments=answer.get("attachments") if isinstance(answer, dict) else None,  # a Reply's file, words or none
@@ -1012,16 +1013,16 @@ def _loop_exit_after_exception(
     exc: BaseException, ctx: Optional[_RoundLimitContext], exit_ctx: Any, llm_trace: Dict[str, Any],
     transport_episode: Optional[TransportWaitEpisode],
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """A tool admission or budget-pause HOLD can end on the task's own controls
-    OUTSIDE the model-call try. Normalize the physical admission's typed control
-    through the same helper, then rejoin the SAME rails a live wait uses (a
-    truthful no-call deadline/stop terminal), never the generic task exception. An
-    interruption those rails already routed once (the model-call handler re-raises
-    Stop for the supervisor's settlement) and every other exception re-raise with
-    their loop evidence attached."""
+    """Return a refused opening as its own notice. Outside the model-call try, route controls ending tool
+    admission or a budget hold through the same no-call deadline/stop rails as a live wait. Re-raise already
+    routed controls (including Stop for supervisor settlement) and all other errors with their loop evidence."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted, propagate_model_control
+    from supervisor.worker_chat_lane import ConversationRefusal
 
+    if isinstance(exc, ConversationRefusal):
+        exit_ctx.accumulated_usage.update(execution_status="infra_failed", reason_code=exc.code, terminal_origin="host_notice")
+        return exc.owner_text, exit_ctx.accumulated_usage, llm_trace
     if isinstance(exc, PhysicalDispatchInterrupted):
         try:
             propagate_model_control(exc, role="main")

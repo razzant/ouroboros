@@ -1753,12 +1753,12 @@ def _isolate_repo_writer_gate():
         yield
         return
     with workers._repo_writer_gate_lock:
-        saved = workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0]
+        saved = workers._repo_writer_gate_reason, workers._repo_writer_return_id, worker_chat_lane._PROOF_HOLD[0]
     try:
         yield
     finally:
         with workers._repo_writer_gate_lock:
-            workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0] = saved
+            workers._repo_writer_gate_reason, workers._repo_writer_return_id, worker_chat_lane._PROOF_HOLD[0] = saved
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -707,7 +707,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 if "reply_reference" in metadata:
                     message["accepted_reply"] = metadata["reply_reference"]
                 pending_uploads.pop_all()
-                dispatch_accepted_restart(bridge, text, **message)
+                dispatch_accepted_restart(bridge, text, **message, _authenticated_inject=True)
         if not wait_for_response:
             if rejoined:
                 return JSONResponse({"ok": True, "status": "accepted", "rejoined": True, **correlated}, status_code=202)

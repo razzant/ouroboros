@@ -5,9 +5,126 @@ actual actor and selected target before interpreting this exact source.
 """
 from __future__ import annotations
 
+import json
 import pathlib
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
+
+
+def answer_submission_key(card_id: str, request_id: str) -> str:
+    """Identity of a living submission; the digest alone does not prove the store accepted it."""
+    return sha256(json.dumps([card_id, request_id]).encode()).hexdigest()
+
+
+def same_answer_submission(left, right, *, bound=False):
+    """A store-defined submission, or the same full physical row. Never equate delivery aliases or form values."""
+    from ouroboros.answer_facts import ANSWER_SUBMISSION
+    from ouroboros.chat_chain import _FULL_DIGEST
+
+    def decision(row):
+        fact = row.get("answer_input") if isinstance(row.get("answer_input"), Mapping) else row
+        if row.get(ANSWER_SUBMISSION):
+            return (ANSWER_SUBMISSION, row[ANSWER_SUBMISSION])
+        if fact.get("quiz_id") and fact.get("source_task_id"):
+            return ("quiz", fact["source_task_id"], fact["quiz_id"])
+        return ()
+
+    before, after = decision(left), decision(right)
+    if before and after:
+        return before == after
+    cards = [next((view["card_id"] for view in (row, row.get("reply_to"), row.get("answer_input"))
+                   if isinstance(view, Mapping) and view.get("card_id")), None) for row in (left, right)]
+    if all(cards) and cards[0] != cards[1]:
+        return False
+    digest = left.get("row_sha256")
+    return bound or isinstance(digest, str) and digest == right.get("row_sha256") and bool(_FULL_DIGEST.fullmatch(digest))
+
+
+def _safety_submission_key(row, field_answer):
+    """Internal lookup only: the old mailbox writer carried a typed living-card Reply and the full delivery id.
+
+    A legacy key can join only an already-stamped submission for that card, never another legacy key.
+    The lookup key itself never becomes a Safety identity, clock or approval.
+    """
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp
+    from ouroboros.card_store import valid_card_id
+    from ouroboros.owner_mailbox import KIND_CARD_INPUT
+
+    reply = row.get("reply_to")
+    source = row.get("source")
+    if (not isinstance(reply, Mapping) or type(form := reply.get("form")) is not bool or row.get("quiz_id") or
+            not valid_card_id(card_id := reply.get("card_id")) or
+            source not in ("owner_mailbox", OWNER_CARD_INPUT, OWNER_PRESS) or not form and source != OWNER_PRESS):
+        return None
+    # _words_rows puts the author in answer_input and the mailbox id behind row_ref's 'msg ' prefix.
+    # Undo that naming only for this comparison, not on the reader's address or on a raw mailbox id.
+    address, asker = reply.get("address"), (field_answer if field_answer is not None else row).get("source_task_id")
+    stem = f"card {card_id} of task "
+    if (not isinstance(address, str) or not address.startswith(stem) or address == stem or
+            asker is not None and (not isinstance(asker, str) or address != stem + asker)):
+        return None
+    shape = (address, source, form)
+    if token := accepted_answer_stamp(row, retained=True).get(ANSWER_SUBMISSION):
+        return (True, *shape, token)
+    # mailbox_mail_kind marks the form's words, never a wordless action or unknown wording.
+    if (ANSWER_SUBMISSION in row or ANSWER_ACCEPTED_AT in row or row.get("row_sha256") or
+            row.get("mail_kind") != (KIND_CARD_INPUT if source == "owner_mailbox" else None) or not asker):
+        return None
+    msg_id, stem = row.get("msg_id"), f"card_input:{card_id}:"
+    if field_answer is not None:
+        if field_answer.get("card_id") != card_id or not isinstance(msg_id, str) or not msg_id.startswith("msg "):
+            return None
+        msg_id = msg_id.removeprefix("msg ")
+    request = msg_id.removeprefix(stem) if isinstance(msg_id, str) and msg_id.startswith(stem) else ""
+    return (False, *shape, answer_submission_key(card_id, request)) if request and request == request.strip() else None
+
+
+def list_safety_reading(row, target, refs, rows, kept, *, field_answer=None):
+    """Join proven deliveries without reassigning their addresses or allowing a hint to become an alias."""
+    from ouroboros.answer_facts import ANSWER_SUBMISSION, accepted_answer_stamp
+
+    key = _safety_submission_key(row, field_answer)
+    legacy_match = kept.get((not key[0], *key[1:])) if key else None
+    if legacy_match:
+        before, after = legacy_match["reply_to"], row["reply_to"]
+        if any(json.dumps(before[field], sort_keys=True) != json.dumps(after[field], sort_keys=True)
+               for field in ("pressed_label", "submitted_values", "entered_fields") if field in before and field in after):
+            legacy_match = None  # conflicting submission facts do not share the accepted clock
+    prior = legacy_match or next((item for ref in refs if (item := kept.get(ref)) is not None and (
+        not (row.get(ANSWER_SUBMISSION) or item.get(ANSWER_SUBMISSION)) or same_answer_submission(item, row))), None)
+    if prior is None:
+        rows.append(prior := dict(row))
+    elif legacy_match:
+        for name, value in accepted_answer_stamp(row, retained=True).items():
+            prior.setdefault(name, value)  # copy only the existing stamp; the first delivery keeps its own provenance
+    else:
+        merge_safety_reading(prior, row, target)
+        refs = refs if row.get(ANSWER_SUBMISSION) else ()
+    for ref in (*refs, key) if key else refs:
+        if kept.setdefault(ref, prior) is not prior:
+            kept[ref] = None
+    return prior
+
+
+def merge_safety_reading(listed, row, target):
+    """Enrich an already matched listing, without transferring a physical row's provenance to another delivery."""
+    from ouroboros.answer_facts import accepted_answer_stamp, merged_card_reply, preferred_form_reading
+
+    if row.get("row_sha256") and row["row_sha256"] == listed.get("row_sha256"):
+        reading = preferred_form_reading(listed, row)
+        listed.update({key: reading[key] for key in ("source", "content", "reply_to") if key in reading})
+    clock = accepted_answer_stamp(row, retained=True) if same_answer_submission(listed, row) else {}
+    listed.update({key: row[key] for key in ("reply_to", "ts", *clock) if row.get(key) and not listed.get(key)})
+    if (row.get("mail_kind") and not listed.get("mail_kind") and row.get("row_sha256")
+            and all(row.get(key) == listed.get(key) for key in ("row_sha256", "source", "content"))):
+        listed["mail_kind"] = row["mail_kind"]
+    if merged := merged_card_reply(listed.get("reply_to"), row.get("reply_to")):
+        listed["reply_to"] = merged
+    reply = listed.get("reply_to")
+    if (row.get("reply_citation") and not listed.get("reply_citation") and target.get("address")
+            and isinstance(reply, Mapping) and reply.get("address") == target["address"]):
+        listed.update(reply_citation=row["reply_citation"], reply_to=row["reply_to"])
 
 
 def _valid_answered_quiz_block(row: Any) -> dict[str, Any]:
@@ -181,7 +298,7 @@ def start_answer_source(card: dict, row: dict) -> Optional[str]:
 
 def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> Optional[dict]:
     """Read a relay by its exact chat address, or a direct answer by its asker's delivery."""
-    from ouroboros.answer_facts import answer_source, answered_card, answered_card_reply, row_source
+    from ouroboros.answer_facts import AFTER_ANSWER, accepted_answer_stamp, answer_source, answered_card, answered_card_reply, row_source, with_answer_limits
     from ouroboros.chat_chain import resolve_row
     from ouroboros.chat_uploads import answer_evidence
     from ouroboros.owner_relay import owner_row_identity, quotable_owner_row
@@ -253,10 +370,15 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
     if (source := start_answer_source(card, row)) is None:
         return None
     files = answer_evidence(block.get("attachments"))  # the winner's own record, never the carried row's refs
-    return {"source": source, "content": words, "msg_id": msg_id, "source_task_id": asker,
-            **({"attachments": files} if files else {}),
-            **{key: row[key] for key in ("basis", "cited", "row_sha256", "relay_source_root") if row.get(key)},
-            "quiz_id": quiz_id, "card": card, **({"request_id": block["request_id"]} if block.get("request_id") else {})}
+    answer = {"source": source, "content": words, "msg_id": msg_id, "source_task_id": asker,
+              **({"attachments": files} if files else {}),
+              **{key: row[key] for key in ("basis", "cited", "row_sha256", "relay_source_root") if row.get(key)},
+              "quiz_id": quiz_id, "card": card, **accepted_answer_stamp(card),
+              # the card as the answer's reply target, so the answer's own waiting-period restrictions gate and
+              # render for every later reader (Continue's work order and seeded corpus), not only the relay's
+              **({"reply_to": reply} if (reply := answered_card_reply(block, asker)) else {}),
+              **({"request_id": block["request_id"]} if block.get("request_id") else {})}
+    return with_answer_limits(answer, row.get(AFTER_ANSWER))
 
 
 def start_citations(rows: list) -> tuple[list, dict]:

@@ -114,6 +114,64 @@ def test_live_answer_mailbox_failure_then_terminal_recovers_through_accepted_ing
     assert chat_rows(runtime.root)[:len(original_history)] == original_history
 
 
+@pytest.mark.parametrize("mail_time,releases", [(None, False), ("08:01:00", False), ("08:00:00", False), ("07:59:00", True), ("unknown", False)],
+                         ids=["physical-row", "mailbox-only", "tied", "fresh-approval", "unknown"])
+def test_owner_withdrawal_stays_later_than_delayed_live_answer(runtime, monkeypatch, mail_time, releases):
+    from types import SimpleNamespace
+
+    from ouroboros import loop_round_limits, owner_mailbox, owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.review_evidence_sections import _accept_owner_directives
+    from ouroboros.safety_records import owner_card
+
+    prepare(runtime)
+    root, task_id, accepted = runtime.root, runtime.task["id"], "2005-01-01T08:00:00Z"
+    real_log = message_bus.log_chat
+
+    def missing_answer_row(*args, **kwargs):
+        if kwargs.get("record_type") == "quiz_answer":
+            raise OSError("not published yet")
+        return real_log(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(owner_quiz, "utc_now_iso", lambda: accepted)
+        m.setattr(message_bus, "log_chat", missing_answer_row)
+        status, reply = _answer(runtime, "q", request_id="delayed-card", index=1)
+    assert status == 503 and reply["state"] == "answered"
+    when = "08:01:00" if mail_time in (None, "unknown") else mail_time
+    correction = real_log("in", 1, 1, "Don't do it", ts=f"2005-01-01T{when}Z", client_message_id="change-of-mind")
+    ref, _ = owner_row_source(correction)
+    with monkeypatch.context() as m:
+        if mail_time is not None:
+            # Receipt can be delayed past the approval. It must not stand in for the original acceptance.
+            m.setattr(owner_mailbox, "utc_now_iso", lambda: "2005-01-01T08:02:00Z")
+        assert write_owner_message(root, correction["text"], task_id, msg_id="later-withdrawal",
+                                   client_message_id="change-of-mind", origin_message_ref=None if mail_time == "unknown" else ref)
+    due(runtime)
+    assert recover(runtime)["attempted"] == 1
+    ctx = SimpleNamespace(task_id=task_id, drive_root=root, budget_drive_root=str(root), task_metadata={}, _owner_directives=[])
+    real_stamp = loop_round_limits._stamp_row
+    with monkeypatch.context() as m:
+        if mail_time is not None:
+            m.setattr(loop_round_limits, "_stamp_row", lambda owner, row:
+                      None if row.get("msg_id") == "later-withdrawal" else real_stamp(owner, row))
+        _drain_incoming_messages([], queue_module.Queue(), root, task_id, None, set(), owner_ctx=ctx)
+    word, answer = ctx._owner_directives
+    assert word["content"] == correction["text"]
+    assert word.get("ts") == (None if mail_time == "unknown" else correction["ts"])
+    if mail_time == "unknown":
+        assert word["received"] == "2005-01-01T08:02:00Z"
+    # The live answer history is dated at acceptance even when it was written and delivered later.
+    assert answer[ANSWER_ACCEPTED_AT] == accepted == answer["ts"]
+    [captured] = [row for row in _accept_owner_directives(ctx, root, task_id) if row.get("quiz_id") == "q"]
+    assert captured[ANSWER_ACCEPTED_AT] == accepted
+    found, stale = owner_card(ctx, lambda: ("Choose for q?", [], True, []), with_stale=True)
+    assert bool(found) is releases and stale is not releases
+
+
 def test_a_file_alone_answer_whose_first_letter_failed_recovers_with_its_staged_copy(runtime, monkeypatch):
     """The asker's first mailbox write failed: recovery replays the recorded winner (no words, its one file) and the
     letter it writes names a copy that exists in the reader's store."""

@@ -226,3 +226,25 @@ def test_schema_eight_get_is_read_only_and_upgrade_reads_no_bodies(tmp_path, mon
     with client_for(tmp_path) as client, observed_bodies(tmp_path, monkeypatch) as reads:
         assert len(client.get("/api/tasks?status=completed&limit=2").json()["tasks"]) == 2
         assert len(reads) == 2
+
+
+def test_a_list_row_drops_the_schedule_text_copy_and_leaves_the_document_whole(tmp_path):
+    """The schedule text a run holds is detail (``GET /api/tasks/{id}``, Continue); a list row carries neither it nor
+    the owner words it rides beside."""
+    from ouroboros.gateway.task_list_projection import compact_list_row
+
+    text = [{"source": "schedule_text", "content": "Keep the first release out."}]
+    row = {"id": "t", "status": "completed", "delegation_role": "subagent", "parent_task_id": "parent",
+           "governing_schedule_text": text, "metadata": {"label": "nightly", "governing_schedule_text": text,
+                                                        "governing_owner_words": [text]}}
+    assert compact_list_row(row)["metadata"] == {"label": "nightly"}
+    assert "governing_schedule_text" not in compact_list_row(row)
+    seed_result(tmp_path, "t", row)
+    projected = json.loads(task_store.display_documents(tmp_path, ["t"])["t"])
+    assert "governing_schedule_text" not in projected and "governing_schedule_text" not in projected["metadata"]
+    assert projected["metadata"]["label"] == "nightly"
+    with client_for(tmp_path) as client:
+        response = client.get("/api/tasks/t")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+    assert detail["governing_schedule_text"] == detail["metadata"]["governing_schedule_text"] == text

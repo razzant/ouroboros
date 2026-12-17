@@ -437,6 +437,8 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
 
 def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Dict[str, Any]]:
     """Collect the task-local canonical owner corpus without semantic inference."""
+    from ouroboros.answer_facts import accepted_answer_stamp, with_answer_limits
+
     rows: List[Dict[str, Any]] = []
     seen_ids: set[tuple[str, ...]] = set()
     seen_texts: set[str] = set()
@@ -478,7 +480,7 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
         from ouroboros.safety_evidence import trusted_mail_kind
         for item in recorded:
             if isinstance(item, dict):
-                facts = {key: item[key] for key in ("words", "ts", "received") if key in item}
+                facts = {key: item[key] for key in ("words", "ts", "received") if key in item} | accepted_answer_stamp(item, retained=True)
                 if item.get("source") in {"initial_user", "origin_message"} and item.get("carried"):
                     facts["carried"] = True
                 if item.get("attachments"):
@@ -530,8 +532,12 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
                     mail_kind = mailbox_mail_kind(entry, item)
                     add(item["source"], item["content"], str(entry.get("msg_id") or ""),
                         {**{key: item.get(key) for key in ("source_task_id", "quiz_id")},
+                         **accepted_answer_stamp(item, retained=True),
                          **({"mail_kind": mail_kind} if mail_kind else {})},
                         item.get("reply_to"))
         except Exception:
             log.debug("Failed to collect owner mailbox for the owner corpus", exc_info=True)
-    return rows
+    from ouroboros.owner_held_state import post_answer_context
+
+    limits = post_answer_context(ctx)
+    return [with_answer_limits(row, limits) for row in rows]

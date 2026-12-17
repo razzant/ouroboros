@@ -163,6 +163,7 @@ RETURNS_NAMED: Dict[str, str] = {}
 # Its own condition, never Q: a returning stop waits on it outside Q (``settle_durable_admissions``); a capture reads it
 # under Q through that condition, Q first (``queue_publication.admission_saved``).
 DURABLE_ADMISSIONS: Dict[str, str] = {}
+_UPDATE_RETURN_ADMISSION = "_update_return_admission"  # one held row's in-process right to finish saving, not dispatch
 # Under Q: a required host admission whose receipt was written but read back unknown, by its hold's token (its row's id
 # beside it). Its exact receipt is read again off Q (``release_read_receipts``); only its own accepted receipt ends
 # that hold, never while a returning stop's list stands (``_returns_stand``): held when it was taken, a row stays held
@@ -191,7 +192,8 @@ class QueueReturnCut(list):
         self.incomplete = return_selection_during_restore()
 
 
-def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str = "") -> List[Dict[str, Any]]:
+def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str = "", *,
+                       update_return_id: str = "") -> List[Dict[str, Any]]:
     """Copy the queue a returning stop names, once the durable admissions already writing settled
     (``settle_durable_admissions``), in ONE Q step that also leaves the rest out of it (``close_durable_admissions``).
     ``pending`` None copies this queue's own rows (the owner's Restart: a startup door's context carries none).
@@ -200,7 +202,7 @@ def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str
     Restart name later work once more (``restart_retention.name_late_returns``) within what remains of the same wait."""
     settle_durable_admissions()
     with _queue_lock:
-        close_durable_admissions()
+        close_durable_admissions(update_return_id=update_return_id)
         if door:
             RETURNS_NAMED["door"] = door
         return QueueReturnCut(PENDING if pending is None else pending)
@@ -236,14 +238,19 @@ def settle_durable_admissions(*, late: bool = False) -> bool:
     return True
 
 
-def close_durable_admissions() -> List[str]:
+def close_durable_admissions(*, update_return_id: str = "") -> List[str]:
     """Under Q, in the step that takes a returning stop's list: a durable admission still writing misses that list and
     lands no receipt: refused once its withdrawal is saved, else kept under its id and held, never a return the list
     does not name. A row held for an unread receipt (``UNREAD_RECEIPTS``) is in the list held, the same row object: no
     read of its receipt ends that hold while the list stands (``_returns_stand``), so it is neither named after the list
-    was taken nor dispatched past that cutoff, whichever door took it. Returns the durable tokens it closed out."""
+    was taken nor dispatched past that cutoff, whichever door took it. The same Apply can still take an extension
+    from a late quiz answer after its held row and receipt are saved, without waiting for it here. No other door
+    leaves its publication open. Returns the durable tokens it closed out."""
+    extending = {row.get(ADMISSION_RECEIPT_HOLD) for row in PENDING if isinstance(row, dict)
+                 and row.get(_UPDATE_RETURN_ADMISSION) == update_return_id
+                 and not row.get("_terminalization_retry")} if update_return_id else set()
     with _DURABLE_SETTLED:
-        missed = [token for token, state in DURABLE_ADMISSIONS.items() if state == "writing"]
+        missed = [token for token, state in DURABLE_ADMISSIONS.items() if state == "writing" and token not in extending]
         DURABLE_ADMISSIONS.update(dict.fromkeys(missed, "missed"))
     return missed  # no log here: its caller holds Q
 
@@ -774,7 +781,7 @@ _RECORD_TAKEN = {"_admission_blocked": "duplicate_task_id", "_admission_detail":
 
 def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bool = True,
                                    prepare_admission: Optional[Callable[[dict], bool]] = None, durable: bool = False,
-                                   mark: str = "", **enqueue_kwargs: Any) -> Any:
+                                   mark: str = "", update_return_id: str = "", **enqueue_kwargs: Any) -> Any:
     """Admit a host producer's row together with its positive scheduled receipt (``task_admission._host_receipt``).
 
     Optional host preparation runs after queue validation, before any publication; a refusal removes the row no
@@ -792,7 +799,9 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
     (``queue_publication.admission_saved``): a True barrier proves a write, never this row in it. A row a Stop or a
     cancel took meanwhile (gone, or copied into its terminal custody) keeps that record, never this receipt. While it
     writes it is in ``DURABLE_ADMISSIONS``: a returning stop's list waits for it (``name_queue_returns``), and if that
-    list was taken without it, no receipt of it lands (``restart_intake_closed`` once withdrawn); one that would start
+    list was taken without it, no receipt of it lands (``restart_intake_closed`` once withdrawn). ``update_return_id``
+    is the host's exact Apply return for a proven pre-start refusal: that door alone may take its list yet leave this
+    admission writing, to add the saved row to its still-prepared receipt afterwards. One that would start
     after a Restart door named its list (``RETURNS_NAMED``, the owner's door too) is refused before its append, its id
     free for a later start: the list a restart names is the accepted work its answers promised. Its outcome is decided
     in one Q hold ending that state first: no control seeds its card after the read (``ensure_control_task_result``).
@@ -852,6 +861,8 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
             kept = _receipt_answer(admitted, receipt, receipt_required)
         else:
             admitted[ADMISSION_RECEIPT_HOLD] = token  # no worker takes it while the queue is published outside Q
+            if update_return_id:
+                admitted[_UPDATE_RETURN_ADMISSION] = update_return_id  # no snapshot reads this field
             with _DURABLE_SETTLED:
                 DURABLE_ADMISSIONS[token] = "writing"
     if kept is not None:  # queued here, its receipt written or unread: the next publication saves it
@@ -862,6 +873,7 @@ def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bo
         published = _admission_snapshot_confirmed(admitted, "agent_restart_admission")
         with _queue_lock:
             missed = _settle_durable(token) == "missed"  # a returning stop's list was taken without it
+            admitted.pop(_UPDATE_RETURN_ADMISSION, None)
             row = next((row for row in PENDING if isinstance(row, dict) and row.get(ADMISSION_RECEIPT_HOLD) == token
                         and not row.get("_terminalization_retry")), None)  # a copy in a stop's terminal custody is taken
             if row is not None:  # its card is read whether or not it was saved: a control may have seeded it

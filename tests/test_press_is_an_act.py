@@ -154,7 +154,8 @@ def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
 
 
 def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
-    from ouroboros.owner_continue import _card_lines, work_order_text
+    from ouroboros.answer_facts import continued_card_lines as _card_lines
+    from ouroboros.owner_continue import work_order_text
 
     with_card = _card_lines({"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
                              "quiz_id": "q7", "card": PRESS})

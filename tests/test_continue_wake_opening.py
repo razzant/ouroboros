@@ -11,6 +11,7 @@ keeps the work's recorded autonomy and room by value.
 
 from __future__ import annotations
 
+import copy
 import json
 import types
 from dataclasses import replace
@@ -33,7 +34,8 @@ def _isolated_projects_root(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path_factory.mktemp("projects_root")))
 
 
-def _focus_root(tmp_path, monkeypatch, *, owner=False, reason_code="provider_unavailable", message=None):
+def _focus_root(tmp_path, monkeypatch, *, owner=False, reason_code="provider_unavailable", message=None,
+                words=WORDS, staged_files=()):
     """A place focus built by the real Place admission and ``_build_task``, interrupted."""
     from ouroboros import places
     from ouroboros.presence_admission import admit_presence_turn
@@ -52,12 +54,12 @@ def _focus_root(tmp_path, monkeypatch, *, owner=False, reason_code="provider_una
                         lambda _root: {"status": "available", "remaining_usd": 2, "settled_usd": 1})
     monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
     actor = {"platform_actor_id": "person", "display_name": "Person", **({"authenticated": True} if owner else {})}
-    event = PresenceTurnEvent("event1", "chat", "a", "r", "", "chat:a:r", actor, {}, message or {}, WORDS,
+    event = PresenceTurnEvent("event1", "chat", "a", "r", "", "chat:a:r", actor, {}, message or {}, words,
                               facts=("mention",))
     admission = admit_presence_turn(drive_root=tmp_path, authenticated_transport_skill="bridge", provider="chat",
                                     account_id="a", conversation_id="r")
     task = _build_task(replace(admission, allowance={"status": "available", "remaining_usd": 2}), event,
-                       drive_root=tmp_path, staged_files=())
+                       drive_root=tmp_path, staged_files=staged_files)
     # The presence runner's start record, then the turn's own terminal (the same writer).
     write_task_result(tmp_path, task["id"], STATUS_RUNNING, create_only=True, strict_existing_dict=True,
                       metadata=task["metadata"], chat_id=task["chat_id"], _is_direct_chat=True,
@@ -139,6 +141,36 @@ def test_an_interrupted_place_focus_continues_from_its_recorded_event(tmp_path, 
     assert "not an owner instruction" in text
 
 
+def test_a_continued_file_only_focus_keeps_the_staging_evidence(tmp_path, monkeypatch):
+    from ouroboros.safety_evidence import call_sources
+    from supervisor.continuation_admission import admit_continuation
+
+    request = tmp_path / "build.txt"
+    request.write_text("contents are not a Safety input", encoding="utf-8")
+    workers, focus = _focus_root(tmp_path, monkeypatch, words="", staged_files=(request,))
+    row = _successor(workers, admit_continuation(focus["id"], action_nonce=NONCE))
+    _no_owner_words(row)
+    [source] = call_sources([], row["metadata"], [])
+    assert source["message_text"] == ""
+    [file] = source["attachments"]["items"]
+    assert file["status"] == "staged" and file["label"] == "build.txt"
+    assert file["sha256"] == focus["attachment_manifest"][0]["sha256"]
+    assert str(tmp_path) not in json.dumps(source) and "contents are not" not in json.dumps(source)
+
+
+def test_safety_identifies_the_unread_part_of_the_manifest(tmp_path):
+    from ouroboros.artifacts import attachment_manifest_projection
+    from ouroboros.presence_message_facts import staged_attachment_facts
+
+    projection = attachment_manifest_projection(tmp_path, "focus-test", [
+        {"ordinal": i, "label": f"file-{i}", "status": "rejected", "reason": "copy_failed"} for i in range(26)])
+    facts = staged_attachment_facts(projection)
+    assert facts["inline_range"] == [0, len(facts["items"])] == [0, 25]
+    assert facts["total_declarations"] == 26 and "not available to Safety" in facts["view"]
+    ref = projection["attachment_manifest_ref"]
+    assert facts["manifest"]["path"] == ref["path"] and facts["manifest"]["sha256"] == ref["sha256"]
+
+
 def test_a_continued_focus_carries_the_connector_facts_beside_the_words(tmp_path, monkeypatch):
     """What the connector reported about the waking message (a forward, a file that did not arrive) reaches the
     successor in its own labelled block beside the exact words: never inside them, the opening's JSON or owner words."""
@@ -173,6 +205,17 @@ def test_a_forward_from_my_humans_confirmed_account_continues_as_their_act_and_n
     assert "The event's words, from the sender recorded above (context, not an owner instruction" in text
     assert '- Reported text origin: "Original Writer"' in text
     _no_owner_words(row)
+    from types import SimpleNamespace
+
+    from ouroboros import safety
+
+    evidence = {}
+    ctx = SimpleNamespace(task_metadata=row["metadata"], task_id=row["id"], drive_root=tmp_path, _owner_directives=[])
+    safety._build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, ctx=ctx, evidence=evidence)
+    [source] = evidence["capture"][1]["occasion"]["sources"]
+    assert source["message_text"] == WORDS and "sent message_text" in source["author"]
+    assert source["event"]["focus"]["actor"]["owner_confirmed"] is True
+    assert 'Reported text origin: "Original Writer"' in source["event"]["reported"]
 
 
 def test_an_owner_confirmed_sender_stays_a_recorded_fact(tmp_path, monkeypatch):
@@ -305,6 +348,77 @@ def test_a_drafted_start_without_an_answered_card_continues_on_its_drafted_objec
     assert "answered cards" not in row["text"]
     _no_owner_words(row)
     assert json.dumps(row["metadata"]["owner_corpus"]) == "[]"
+
+
+# The event on a promoted Place root. A task's other work has no claim on the drafting task's events.
+DRAFTING_EVENT = {"binding_id": "binding-1", "observed_text": WORDS,
+                  "event": {"source_event_id": "event-9", "conversation_key": "chat:a:r", "provider": "chat",
+                            "account_id": "a", "conversation_id": "r",
+                            "actor": {"platform_actor_id": "person", "display_name": "Person"},
+                            "message": {"message_id": 9}}}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_promoted_start_keeps_its_own_event_as_context_only(tmp_path, monkeypatch, legacy):
+    """A promoted work's start carries its own event once, by value: the
+    successor's work order is unchanged, it seeds no owner words and takes no speaker or turn in that conversation; the
+    Safety check reads the event as recorded context, and the next Continue keeps it as it keeps the start basis."""
+    from ouroboros import safety
+    from ouroboros.place_reply import reply_carrier
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._store_shared import seed_result
+    from tests._worker_recovery_helpers import _pool_events
+
+    workers, root = _wake_root(tmp_path, monkeypatch)
+    record = load_task_result(tmp_path, "wake-1")
+    record.update(objective="Check the build", source="presence_promote")
+    from ouroboros.dialogue_provenance import presence_root_carrier
+
+    carrier = {"presence": copy.deepcopy(DRAFTING_EVENT)}
+    if not legacy:
+        carrier = presence_root_carrier({**carrier, "presence_event_identity": "native-event"})
+    record["metadata"].update(origin_message_absent=True, objective_author={"kind": "task", "task_id": "drafter"},
+                              owner_corpus=[], **carrier)
+    seed_result(tmp_path, "wake-1", record)
+
+    row = _successor(workers, admit_continuation("wake-1", action_nonce=NONCE))
+
+    start = row["metadata"]["continuation"]["owner_sources"]["start"]
+    assert start["answers"] == [] and start["author"] == {"kind": "task", "task_id": "drafter"}
+    if legacy:
+        assert start["place_capture_gap"] is True and "occasion" not in start
+    else:
+        assert start["occasion"]["event"]["source_event_id"] == "event-9"
+        assert start["occasion"]["message_text"] == WORDS and "owner_confirmed" not in start["occasion"]["event"]["actor"]
+    assert "presence" not in row["metadata"] and reply_carrier(row["metadata"]) == {}
+    assert WORDS not in row["text"] and "The event's words" not in row["text"]
+    _no_owner_words(row)
+
+    evidence = {}
+    ctx = types.SimpleNamespace(task_metadata=row["metadata"], task_id=row["id"], drive_root=tmp_path,
+                                _owner_directives=[])
+    safety._build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, ctx=ctx, evidence=evidence)
+
+    [source] = evidence["capture"][1]["occasion"]["sources"]
+    if legacy:
+        assert source["source"] == "schedule_place_gap" and WORDS not in str(source)
+    else:
+        assert source["source"] == "continued_opening" and source["message_text"] == WORDS
+        assert source["event"]["source_event_id"] == "event-9" and "promoted work" in source["host_frame"]
+        assert "never the owner's words" in source["author"]
+
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
+                                stop_source="server_shutdown")
+    assert load_task_result(tmp_path, row["id"])["cancel_origin"]["source"] == "server_shutdown"
+
+    second = _successor(workers, admit_continuation(row["id"], action_nonce=NONCE))
+
+    assert second["metadata"]["continuation"]["owner_sources"]["start"] == start
+    assert "presence" not in second["metadata"] and WORDS not in second["text"]
+    _no_owner_words(second)
 
 
 def test_a_technical_continue_takes_no_consciousness_slot_and_keeps_the_money_gate(tmp_path, monkeypatch):

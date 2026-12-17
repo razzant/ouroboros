@@ -246,6 +246,7 @@ def _chat_record(
         from ouroboros.utils import read_json_dict
 
         root = Path(root)
+        meta = dict(message_meta or {})
         record = {
             "ts": ts or utc_now_iso(),
             "session_id": ((read_json_dict(root / "state" / "state.json") or {})
@@ -261,8 +262,8 @@ def _chat_record(
             "client_message_id": client_message_id,
             "transport": dict(transport or {}),
             "task_id": str(task_id or ""),
+            **({"dequeued_inject": True} if direction == "in" and meta.get("dequeued_inject") is True else {}),
         }
-        meta = dict(message_meta or {})
         author = declared_author(meta) if direction == "in" else {}
         if direction == "in":
             record["message_accepted_at"] = utc_now_iso()
@@ -345,7 +346,8 @@ def _chat_record(
             record["reply_to_relay"] = str(meta["reply_to_relay"])
         if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
             record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
-        if direction == "out" and isinstance(meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
+        if (direction == "out" or direction == "system" and record_type == "restart_notice") and isinstance(
+                meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):
             record["presence_contact"] = dict(meta["presence_contact"])
@@ -794,6 +796,7 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
                             and isinstance(metadata.get("client_surface"), dict) else None),
             message_meta={"attachments": metadata.get("chat_attachments") if isinstance(metadata, dict) else None,
                           "text_placeholder": placeholder, "reply_to": reply,
+                          "dequeued_inject": message.get("_authenticated_inject") is True,  # not an owed dispatch
                           **({"ui_control": control} if control is not None else {})},
         )
         # A best-effort write that kept no row leaves my human's accepted words their identity by value, as every

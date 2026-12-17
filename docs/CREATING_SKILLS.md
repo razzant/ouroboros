@@ -1160,9 +1160,10 @@ contributes:
   holding them once as whole lines and, outside them, exactly the places and addresses the call reaches, a line each
   (`Audience:` and a place's route and place, or another recipient with the account and thread its call names and
   your skill's name, as canonical JSON; no card answers for a broad or blank account; a group address alike after its
-  effect, as `write: {"account_id": "A", "connector": "mail", "conversation_id": "Drafts"}`) runs the call unread,
-  even before a check (one declaring neither: its exact call); the host checks the card was answered, not the answer,
-  and promises no send.
+  effect, as `write: {"account_id": "A", "connector": "mail", "conversation_id": "Drafts"}`) can release the call
+  before a check (one declaring neither: its exact call). Later or unordered owner input requires a reading;
+  an unavailable check cannot release that stale card. The host checks that the card was answered, not what the
+  answer meant, and promises no send.
   Declare `account_id` for multi-account writes:
   an exact account outside all applicable Place scopes remains an ordinary tool target, including in Acts.
   Unresolved targets inside applicable scopes retain the Silent/Paused hold. Use the same canonical account key

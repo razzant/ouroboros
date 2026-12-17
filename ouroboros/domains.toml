@@ -1367,6 +1367,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/worker_assignment.py" = "D08"
 "supervisor/worker_health.py" = "D08"
 "supervisor/worker_chat_lane.py" = "D08"
+"supervisor/update_quiz_turn.py" = "D08"
 "supervisor/conversation_lane.py" = "D08"  # the conversation lane: slots, admission, reserved spare, census rows
 "supervisor/inline_carrier.py" = "D08"  # the two disclosed inline executors (inline_call, inline_degraded)
 "supervisor/worker_pool_lifecycle.py" = "D08"

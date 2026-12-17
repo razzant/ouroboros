@@ -1,10 +1,10 @@
 # Managed Update Rule
 
-Managed updates rewrite the live tree under owner authority. Persist target, writer/local-work custody and resolver/recovery authority before mutation for replay.
+Before an owner-authorized update rewrites the live tree, persist target, writer/local-work custody and resolver/recovery authority for replay.
 
 - Separate the local work branch from the official feed (`ouroboros/update_channels.py`; ARCHITECTURE §8).
 - Preflight shows prose and qualification for exact SHAs (missing checks and accepted FAILs do not veto); Apply binds the SHA pair. Smart, Replace and Restore refuse busy or unread effective index locks before stopping work. Apply fences writers, drains direct turns, stops workers/services and replans. Assisted Apply needs queue custody and a live assignment loop. Boot owns initial spawn; a verified abort may respawn an already started pool before its first tick. Both pre-recovery pools try first-party imports before `worker_ready` only on a Git-verified clean base with a provider, before merge. Reopen on verified abort/rollback or healthy restart; Evolution shares lock/admission.
-- Destructive apply, replace, rollback and materialization refuse turns; in `assisted_resolution`/`committing_assisted`, Main answers but other tasks' repo tools stay refused (`worker_chat_lane.conversation_admitted_during_update`); steer through `tell_task`.
+- No turn runs during apply, replace, rollback or materialization (quiz queue §5). During `assisted_resolution`/`committing_assisted`, Main answers; other tasks' repo tools stay refused (`worker_chat_lane.conversation_admitted_during_update`). Steer via `tell_task`.
 - Stash dirty work outside merge history, then restore. Never automatically drop an update stash, even on success: `rescue-local-*` pins it for Git cleanup. Only Git conflicts invoke the reviewed resolver; filenames create no policy.
 - Persist restoration intent before apply; consume it on completion (restored, preserved or incomplete). Failed persistence keeps the marker; interrupted replay never resets/reapplies over returned or later work (`supervisor/update_merge.py`).
 - Schema 1 is default; stash restoration and rollback with stashed work need schema 2 before checkout: older strict readers refuse interrupted new state without resetting. `stash_restored` records successful apply, never intent. Restart the desktop app, Docker/service or direct server, not its tab; in-app Restart refuses pending restoration.

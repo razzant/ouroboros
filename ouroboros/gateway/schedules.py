@@ -7,7 +7,7 @@ import asyncio
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.dialogue_provenance import PRESENCE_BINDING_RELATION_KEY
+from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, PRESENCE_BINDING_RELATION_KEY
 from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
@@ -71,14 +71,14 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         else:
             return json_error("trigger.type must be cron or once", 400)
         task = body.get("task") if isinstance(body.get("task"), dict) else {}
-        if RESERVED_TEMPLATE_FIELDS & set(task):
-            return json_error("scheduled task templates cannot include workspace/drive fields; use /api/tasks for workspace preflight", 400)
+        if reserved := RESERVED_TEMPLATE_FIELDS & task.keys():
+            return json_error(f"scheduled task template contains host-owned fields: {', '.join(sorted(reserved))}", 400)
         if "metadata" in task and not isinstance(task.get("metadata"), dict):
             return json_error("scheduled task template metadata must be an object", 400)
         metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
         # The relation is this door's refusal, not a reserved template field: the host's own follow-ups keep it.
-        if (RESERVED_TEMPLATE_FIELDS | {PRESENCE_BINDING_RELATION_KEY}) & set(metadata):
-            return json_error("scheduled task template metadata cannot include reserved lineage/workspace fields", 400)
+        if reserved := (RESERVED_TEMPLATE_FIELDS | {PRESENCE_BINDING_RELATION_KEY}) & metadata.keys():
+            return json_error(f"scheduled task template metadata contains host-owned fields: {', '.join(sorted(reserved))}", 400)
         if str(task.get("type") or "task") != "task":
             return json_error("scheduled task templates must use type='task'", 400)
         if "priority" in task:
@@ -96,10 +96,12 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         # This owner door creates Main self-work or the named room's default.
         # Existing followups retain their recorded explicit resource/none intent.
         task = {**task, "metadata": dict(task.get("metadata") or {})}
-        # Who supplied the text and the words a run carried are the host's facts: a GET's copy (or any
-        # caller's) is set aside here and named in the answer; the write derives them from the CURRENT row.
-        ignored = sorted(f"task.metadata.{key}" for key in HOST_ATTESTED_TEMPLATE_FIELDS & set(task["metadata"]))
-        for key in HOST_ATTESTED_TEMPLATE_FIELDS:
+        # Who supplied the text, the words a run carried and a Presence carrier are the host's facts: a GET's copy (or
+        # any caller's) is set aside here and named in the answer; the write derives them from the CURRENT row, so an
+        # edit of a host-written Place follow-up keeps that follow-up's carrier and a new row gets none.
+        host_facts = HOST_ATTESTED_TEMPLATE_FIELDS | {"presence", PRESENCE_BINDING_AUTHORITY_KEY}
+        ignored = sorted(f"task.metadata.{key}" for key in host_facts & set(task["metadata"]))
+        for key in host_facts:
             task["metadata"].pop(key, None)
         new_intent = owner_door_intent(task.get("project_id"))
         enabled = _enabled_value(body)

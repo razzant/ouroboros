@@ -113,9 +113,10 @@ def test_managed_update_quiesce_passes_owner_wait_handoffs(monkeypatch, tmp_path
 
     captured = {}
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: None)
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: captured.update(gate=return_id))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: [])
-    monkeypatch.setattr(owner_wait, "prepare_owner_wait_handoffs", lambda *_args: {"waiting"})
+    monkeypatch.setattr(owner_wait, "prepare_owner_wait_handoffs",
+                        lambda _root, _running, tx: captured.update(handoff=tx) or {"waiting"})
     monkeypatch.setattr(
         delegate_recovery,
         "prepare_planned_restart_handoffs",
@@ -131,6 +132,7 @@ def test_managed_update_quiesce_passes_owner_wait_handoffs(monkeypatch, tmp_path
     blockers = control._quiesce_repo_writers("smart")
 
     assert blockers == ["worker:still-running"]
+    assert captured["gate"] and captured["gate"] == captured["handoff"]
     assert captured["preserve_running_task_ids"] == {"waiting"}
 
 
@@ -145,7 +147,7 @@ def test_manual_rollback_quiesce_keeps_cancellation_semantics(monkeypatch, tmp_p
 
     captured = {}
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: None)
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: captured.update(gate=return_id))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: [])
     monkeypatch.setattr(
         owner_wait, "prepare_owner_wait_handoffs",
@@ -162,6 +164,7 @@ def test_manual_rollback_quiesce_keeps_cancellation_semantics(monkeypatch, tmp_p
         "ouroboros.process_custody.quiesce_custodied_services", lambda *_a: (True, []))
 
     assert control._quiesce_repo_writers("manual_rollback") == []
+    assert captured["gate"] == ""
     assert captured["preserve_running_task_ids"] == set()
     assert captured["terminal_status"] == "interrupted"
 
@@ -178,7 +181,7 @@ def test_failed_owner_wait_handoff_blocks_the_update_instead_of_killing_the_pool
 
     reopened = []
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: None)
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: None)
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: [])
     monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: reopened.append(True))
 

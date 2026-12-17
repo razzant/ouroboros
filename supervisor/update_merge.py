@@ -23,7 +23,7 @@ import pathlib
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.git_observation import local_git_objects
@@ -599,9 +599,12 @@ def _finish_rollback(
     gate_reason = (assisted_writer_gate_reason(tx) if reopen_writer_admission and tx.get("task_id")
                    else "managed_update:rollback")
     try:
-        from supervisor.workers import close_repo_writer_admission
+        from supervisor.workers import handoff_repo_writer_admission
 
-        close_repo_writer_admission(gate_reason)
+        # Only this process's matching Apply owns a return while its marker is being cleared.
+        prior = (gate_reason if tx.get("task_id") else
+                 "managed_update:replace_recovery" if tx.get("strategy") == "replace" else "managed_update:smart")
+        handoff_repo_writer_admission(gate_reason, replacing=prior if reopen_writer_admission else "")
     except Exception:
         return False, "rollback restored the repository but could not close writer admission; " + stash_note
     rescue = tx.get("rollback_rescue") if isinstance(tx.get("rollback_rescue"), dict) else {}
@@ -1046,7 +1049,7 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
                     return _hold_assisted_boot(tx, "No project worker became ready for the saved resolver",
                                                record=False, cause="resolver_slot_unavailable")
                 if dispatch == "waiting":
-                    return boot.defer(tx, needs_slot=needs_slot)
+                    return boot.defer(tx, needs_slot=needs_slot, quiz_admission=_server_assisted_authority if needs_slot else None)
             elif not (supervisor_ready or owner == "pause" or postcommit):
                 return {"finalized": False, "reason": ASSISTED_AWAITS_DISPATCH}
         if _assisted_boot_stopping():
@@ -1091,53 +1094,35 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
             ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
             _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})
             return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
-        has_progress = bool(merge_head)  # accepting "ours" can leave a clean status with a valid merge
-        if has_progress:
-            projecting = tx.get("assisted_recovery_hold") == "projection_pending"
-            if projecting or not tx.get("m0_tree"):
-                if projecting or tx.get("phase") == "materializing_assisted":
-                    try:
-                        ok_bp, _, bp_error = project_version_carriers(str(tx.get("target_sha") or ""), recovering=True)
-                    except ProjectionInventoryUnavailable as exc:
-                        return _hold_assisted_boot(tx, f"Conflict inventory unavailable during VERSION projection: {exc}")
-                    if _assisted_boot_stopping():
-                        return stopped
-                    if not ok_bp:
-                        rb_ok, rb_msg = rollback_managed_update_on_boot("backfill_projection_failed")
-                        _log_supervisor({"type": "managed_update_backfill_projection_failed",
-                                         "error": bp_error, "rollback": rb_msg})
-                        return {"finalized": False, "rolled_back": rb_ok, "msg": bp_error, "stash_note": rb_msg}
-                    if (conflicts := live_unmerged_paths()) is None:  # projection can stage VERSION
-                        return _hold_assisted_boot(tx, "Git could not reread unresolved paths after projecting VERSION")
-                    m0_backfill, m0_err = worktree_snapshot_tree("HEAD")
-                    if m0_backfill:
-                        tx["m0_tree"] = m0_backfill
-                    else:
-                        tx["m0_tree"] = ""
-                        tx["m0_missing_reason"] = f"backfill_snapshot_failed: {m0_err}"
-                else:
-                    # After resolver edits the original mechanical baseline cannot be reconstructed.
-                    tx["m0_tree"] = ""
-                    tx["m0_missing_reason"] = "resumed_with_progress_before_m0_pin"
-            tx["conflict_paths"] = conflicts
-        if not has_progress and (refused := _rematerialize_assisted_on_boot(tx)):
-            return refused
-        if _assisted_boot_stopping():
-            return stopped
-        tx["phase"] = "assisted_resolution"
-        if owner == "pause":
+        projecting = (tx.get("phase") == "materializing_assisted" or tx.get("assisted_recovery_hold") == "projection_pending")
+        with ExitStack() as staging:  # queue-only proof lasts through publication of the new phase
+            if projecting or not merge_head:
+                from supervisor import workers
+
+                gate = assisted_writer_gate_reason(tx)
+                workers.close_repo_writer_admission(gate, boot_quiz_proof=(_server_assisted_authority, _assisted_hold_identity(tx)))
+                staging.callback(workers.open_repo_writer_admission, expected_reason=gate)
+            if merge_head:  # a valid marker can survive even when accepting "ours" left a clean status
+                if refused := _backfill_assisted_on_boot(tx, conflicts, projecting):
+                    return refused
+            elif refused := _rematerialize_assisted_on_boot(tx):
+                return refused
+            if _assisted_boot_stopping():
+                return stopped
+            tx["phase"] = "assisted_resolution"
+            if owner != "pause":
+                tx["resolution_attempts"] = attempts
             _clear_assisted_hold(tx, write=True)
+        if owner == "pause":
             _authorize_assisted_admission(tx)
             return {"finalized": False, "reason": "assisted_precommit_paused"}
-        tx["resolution_attempts"] = attempts
-        _clear_assisted_hold(tx, write=True)
         queued = enqueue_assisted_resolution_task(tx)
         if queued is None:
             ok, msg = rollback_managed_update_on_boot("assisted_resolution_orphaned")
             return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
         resumed = bool(queued)  # unadmitted: tx waits for the next boot
         _log_supervisor({"type": "managed_update_assisted_resumed" if resumed else "managed_update_assisted_resume_unadmitted",
-                         "resolution_attempts": attempts, "preserved_progress": has_progress,
+                         "resolution_attempts": attempts, "preserved_progress": bool(merge_head),
                          **({"progress_rescue_error": tx["progress_rescue_error"]} if tx.get("progress_rescue_error") else {})})
         return {"finalized": False, "resumed": resumed, "resolution_attempts": attempts}
 
@@ -1152,48 +1137,68 @@ def _clear_assisted_hold(tx: Dict[str, Any], *, write: bool = False) -> None:
         _unrecorded_assisted_hold = None
 
 
+def _backfill_assisted_on_boot(tx: dict, conflicts: list[str], projecting: bool) -> dict:
+    if not projecting or (tx.get("m0_tree") and tx.get("assisted_recovery_hold") != "projection_pending"):
+        tx["conflict_paths"] = conflicts
+        if not tx.get("m0_tree"):  # resolver edits can no longer recreate the mechanical baseline
+            tx.update(m0_tree="", m0_missing_reason="resumed_with_progress_before_m0_pin")
+        return {}
+    try:
+        ok, _, error = project_version_carriers(str(tx.get("target_sha") or ""), recovering=True)
+    except ProjectionInventoryUnavailable as exc:
+        return _hold_assisted_boot(tx, f"Conflict inventory unavailable during VERSION projection: {exc}")
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
+    if not ok:
+        rb_ok, rb_msg = rollback_managed_update_on_boot("backfill_projection_failed")
+        _log_supervisor({"type": "managed_update_backfill_projection_failed", "error": error, "rollback": rb_msg})
+        return {"finalized": False, "rolled_back": rb_ok, "msg": error, "stash_note": rb_msg}
+    if (conflicts := live_unmerged_paths()) is None:  # projection can stage VERSION
+        return _hold_assisted_boot(tx, "Git could not reread unresolved paths after projecting VERSION")
+    tree, error = worktree_snapshot_tree("HEAD")
+    tx.update(m0_tree=tree or "", conflict_paths=conflicts)
+    if not tree:
+        tx["m0_missing_reason"] = f"backfill_snapshot_failed: {error}"
+    return {}
+
+
 def _rematerialize_assisted_on_boot(tx: Dict[str, Any]) -> Dict[str, Any]:
-    from supervisor import workers
     from supervisor.worker_chat_lane import preload_owner_control_path
 
-    gate = assisted_writer_gate_reason(tx)
-    workers.close_repo_writer_admission(gate)
+    if refused := refuse_unready_boot_resolver():
+        return refused
+    preload_owner_control_path()
+    stopped = {"finalized": False, "reason": "assisted_boot_stopped"}
+    if _assisted_boot_stopping():
+        return stopped
+    # Keep the old M0 and its rescue pointer until the new baseline is actually captured.
+    tx["assisted_recovery_hold"] = "projection_pending"
     try:
-        if refused := refuse_unready_boot_resolver():
-            return refused
-        preload_owner_control_path()
-        if _assisted_boot_stopping():
-            return {"finalized": False, "reason": "assisted_boot_stopped"}
-        # Keep the old M0 and its rescue pointer until the new baseline is actually captured.
-        tx["assisted_recovery_hold"] = "projection_pending"
-        try:
-            write_update_tx(tx)  # the hold must survive interruption before touching the checkout
-        except (OSError, ValueError, RuntimeError) as exc:
-            return _hold_assisted_boot(tx, f"Could not retain the re-materialization hold: {exc}", record=False)
-        _g.rescue_into_tx(tx, key="progress_rescue", reason="assisted_rematerialize",
-                          context="rematerialize", writer=write_update_tx)
-        if _assisted_boot_stopping():
-            return {"finalized": False, "reason": "assisted_boot_stopped"}
-        try:
-            ok, msg, m0_tree = materialize_assisted_merge_live(
-                str(tx.get("pre_update_branch") or _g.BRANCH_DEV), str(tx.get("local_snapshot") or ""),
-                str(tx.get("target_sha") or ""), str(tx.get("pre_update_sha") or ""), recovering=True)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            return _hold_assisted_boot(tx, f"Could not verify the re-staged merge: {exc}")
-        if _assisted_boot_stopping():
-            return {"finalized": False, "reason": "assisted_boot_stopped"}
-        if not ok:
-            rb_ok, rb_msg = rollback_managed_update_on_boot("assisted_rematerialize_failed")
-            _log_supervisor({"type": "managed_update_assisted_rematerialize_failed",
-                             "materialize_msg": msg, "rollback": rb_msg})
-            return {"finalized": False, "rolled_back": rb_ok, "msg": msg, "stash_note": rb_msg}
-        tx.update(m0_tree=m0_tree, assisted_recovery_hold="git_unverified")  # no need to project this merge again
-        if (conflicts := live_unmerged_paths()) is None:
-            return _hold_assisted_boot(tx, "Git could not read unresolved paths in the re-staged merge")
-        tx["conflict_paths"] = conflicts
-        return {}
-    finally:
-        workers.open_repo_writer_admission(expected_reason=gate)  # only the durable transaction owns the hold now
+        write_update_tx(tx)  # the hold must survive interruption before touching the checkout
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _hold_assisted_boot(tx, f"Could not retain the re-materialization hold: {exc}", record=False)
+    _g.rescue_into_tx(tx, key="progress_rescue", reason="assisted_rematerialize",
+                      context="rematerialize", writer=write_update_tx)
+    if _assisted_boot_stopping():
+        return stopped
+    try:
+        ok, msg, m0_tree = materialize_assisted_merge_live(
+            str(tx.get("pre_update_branch") or _g.BRANCH_DEV), str(tx.get("local_snapshot") or ""),
+            str(tx.get("target_sha") or ""), str(tx.get("pre_update_sha") or ""), recovering=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _hold_assisted_boot(tx, f"Could not verify the re-staged merge: {exc}")
+    if _assisted_boot_stopping():
+        return stopped
+    if not ok:
+        rb_ok, rb_msg = rollback_managed_update_on_boot("assisted_rematerialize_failed")
+        _log_supervisor({"type": "managed_update_assisted_rematerialize_failed",
+                         "materialize_msg": msg, "rollback": rb_msg})
+        return {"finalized": False, "rolled_back": rb_ok, "msg": msg, "stash_note": rb_msg}
+    tx.update(m0_tree=m0_tree, assisted_recovery_hold="git_unverified")  # no need to project this merge again
+    if (conflicts := live_unmerged_paths()) is None:
+        return _hold_assisted_boot(tx, "Git could not read unresolved paths in the re-staged merge")
+    tx["conflict_paths"] = conflicts
+    return {}
 
 
 def managed_assisted_tx_for(

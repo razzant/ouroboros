@@ -772,7 +772,7 @@ def _reset_turn_state(ctx: Any) -> None:
     # Its durable mailbox will deliver those entries to the next real consumer.
     ctx._pending_content_acks, ctx._restore_accepted_owner_mail = [], False
     ctx._restored_owner_revision, ctx._restored_owner_inputs, ctx._restored_held_read_pending = None, None, False
-    ctx._presence_completion, ctx._presence_completion_accepted = None, False
+    ctx._presence_completion, ctx._presence_completion_accepted, ctx._update_quiz_post_answer = None, False, None
     ctx._presence_forced_declaration = ctx._presence_forced_pending = ctx._forced_completion = None
     ctx._completion_request = ctx._completion_selected = ctx._completion_observation = ctx._completion_offered = None
     ctx._completion_conflict, ctx._completion_held_sha256, ctx._acceptance_pending_review_choice = False, "", ""
@@ -838,6 +838,9 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
             append_opening_reply(messages, tools._ctx)
+            from supervisor.update_quiz_turn import append_post_answer_context
+
+            append_post_answer_context(tools._ctx, messages)
             for name in ("_completion_request", "_completion_selected"):
                 request = getattr(tools._ctx, name, None)
                 if isinstance(request, dict) and "answer" in request and not request.get("_answer_route"):
@@ -897,6 +900,20 @@ def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContex
         _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="continuation_route_moved")
         return None  # Its old route cannot own the next probe or repeat.
     return episode
+
+
+def _seal_decision_input(limit: _RoundLimitContext, messages: list, *, opening: bool) -> None:
+    """After compaction, bind the transcript the model, recovery and acceptance will all see."""
+    ctx = limit.tools._ctx
+    ctx.messages = limit.messages = messages  # provider-death finalization salvages the compacted transcript
+    notes_as_input(limit)  # a note saved before notes returned as host rows
+    if opening:
+        from supervisor.update_quiz_turn import append_post_answer_context
+
+        append_post_answer_context(ctx, messages)
+    prepare_acceptance_observation(ctx, limit.llm_trace, limit.incoming_messages, messages)
+    seal_task_transcript(messages)
+    working_checkpoint.save_ready(limit)  # then the content mail it holds is ACKed
 
 
 @avoid_profiles_scoped
@@ -1064,13 +1081,7 @@ def run_llm_loop(
                             tools=tools, drive_root=drive_root, drive_logs=drive_logs,
                             task_id=task_id, round_idx=round_idx, event_queue=event_queue,
                             emit_progress=emit_progress, tool_schemas=tool_schemas))
-                    tools._ctx.messages = messages
-                    limit_ctx.messages = messages  # WA2: provider-death finalize must salvage the COMPACTED transcript
-                    notes_as_input(limit_ctx)  # a note a work saved before notes returned as host rows: after the fold
-
-                    prepare_acceptance_observation(ctx, llm_trace, incoming_messages, messages)
-                    seal_task_transcript(messages)
-                    working_checkpoint.save_ready(limit_ctx)  # then the content mail it holds is ACKed
+                    _seal_decision_input(limit_ctx, messages, opening=round_idx == 1 and not continuation)
 
                     model_call = _RoundModelCallContext(
                         llm=llm, messages=messages, tools=tools, context_fit_plan=context_fit_plan,

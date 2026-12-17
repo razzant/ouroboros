@@ -581,17 +581,17 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     from ouroboros.place_guard import place_evidence, safety_place_facts
     from ouroboros.consciousness_observation_views import mask_wake_opening_questions
     from ouroboros.tool_effects import mcp_sends_as
-    from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, own_repository, with_author
+    from ouroboros import presence_message_facts, safety_evidence
 
-    metadata = getattr(ctx, "task_metadata", None) or {}
+    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
+    metadata = getattr(owners, "task_metadata", None) or {}
     kind = work_kind(metadata)
     focus = metadata.get("focus") or {}
     witnesses = {"witnesses": evidence["place_witnesses"]} if evidence is not None and "place_witnesses" in evidence else {}
     place = safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, **witnesses)
     place_ids = {row["place_id"] for row in place.get("places", []) if row.get("place_id")}
     said, link, letter = letter_evidence(ctx, metadata, place_ids)  # a linked Ouroboros occasioned it: who, link facts now
-    # A focus occasions the work; it does not establish where this call lands.
-    # Only these two built-ins take an actual place reference as their subject.
+    # These built-ins name the place independently of the focus that occasioned the work.
     referenced = arguments.get("place_id") if tool_name in {"configure_presence", "place_reply"} else None
     if referenced and referenced not in place_ids:  # a resolved row already names its place
         place["place_id"] = referenced
@@ -602,22 +602,22 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         place["effect"] = "message"
         if not place.get("targets"):
             place["targets"] = {"destination": arguments.get("destination")}
+    rows, target = safety_evidence.checked_call_evidence(owners, messages, resolved_binding, tool_name=tool_name)
+    sources = safety_evidence.call_sources(rows, metadata, notes)
     occasion = "unknown"
     if metadata.get("schedule_writer_kind"):  # whose work; who supplied its text is its ``schedule_text`` sources' fact
         occasion = metadata["schedule_writer_kind"] + " work's schedule" + (f", work a {said} began" if said else "")
     elif focus:  # read at this check: a confirmation made after the admission ``focus`` records counts
-        from ouroboros.presence_context import focus_owner_now
-        occasion = "confirmed owner account" if focus_owner_now(ctx) else (said or "person in a place")
+        from ouroboros.presence_context import focus_occasion
+        occasion = focus_occasion(ctx, said)
     elif metadata.get("wake_cause") == "own_clock":
         occasion = "own clock"
     elif letter:  # a linked Ouroboros wrote it: an agent author, never my human's door (peer_letters_api)
         occasion = said
     elif kind == "owner":
-        occasion = "owner door"
-    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
-    directives = getattr(owners, "_owner_directives", None)
-    rows, target = checked_call_evidence(ctx if owners is None else owners, messages, resolved_binding, tool_name=tool_name)
-    sources = [with_author(focus_event_source(row, metadata, notes), metadata) for row in rows]  # diet, then author
+        occasion = next(("task API request" if row.get("source") == "api_request" else "continued task API request"
+                         for row in sources if row.get("source") == "api_request" or row.get("kind") == "api_request"), "owner door")
+    addressed = presence_message_facts.place_call_message(ctx, metadata, tool_name, arguments, place, ext_tool)
     secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
     sources, raw_opening = mask_wake_opening_questions(ctx, sources, secrets_snap)
     # Whose credential an MCP call acts with (e.g. a server signed in as my human); connectors carry it per place.
@@ -630,16 +630,15 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "work": {"kind": kind, "label": "linked Ouroboros" if letter else ("your work" if kind == "owner" else "consciousness"),
                  "root_task_id": _root_id(ctx), "task_id": getattr(ctx, "task_id", ""), "runtime_mode": _runtime_mode(ctx),
                  "consciousness_autonomy": metadata.get("consciousness_autonomy"), "now": utc_now_iso("seconds"),
-                 **own_repository(ctx)},
+                 **safety_evidence.own_repository(ctx)},
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
-                     "sources": sources, "retained_host_sources": isinstance(directives, list), **link},
-        "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as,
+                     "sources": sources, "retained_host_sources": bool(owners and rows) or isinstance(getattr(owners, "_owner_directives", None), list), **link},
+        "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as, **addressed,
                     **({"browser_page": browser_page} if browser_page else {}),
                     **({"host_session_facts": host_session} if host_session else {}),
                     **({"returned_and_pending": {"note": _PENDING_NOTE, "status": pending}} if pending else {})},
-        # The acting mind's context reads the same key through the same snapshot (``owner_rules_section``);
-        # a deployment's rules keep their own author, the policy file (``organization_rules_section``).
+        # Same snapshots as owner_rules_section and organization_rules_section; the policy file speaks for the latter.
         "standing_delegation": {"owner_rules": runtime_setting(OWNER_RULES_KEY, ""), "place_notes": notes,
                                 **({"organization_rules": rules} if (rules := organization_rules()) else {})},
     }
@@ -1493,12 +1492,11 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     if flag and same_step:  # the returned decision re-presented, not a later one
         return _Assessment(False, "⚠️ SAFETY_RETURNED: not run. This exact call was returned earlier in this same "
                            f"step; decide in a later step. {close(waits)}", status=level, verdicts=basis)
-    # A later message of my human's earns one new reading before any release; then their answered card releases it; then
-    # the mind's identical repeat, for its own task only (another task's is read afresh when the mind may release).
+    # Later owner input earns a reading before release. Only this task can repeat for itself; another's is read afresh.
     kept_rows = (*gate_rows, *other_flags, prior)
     superseded = _superseded_cards(kept_rows)
     owner_pairs = _owner_rows_with_ids(ctx) if (waits or flag or other or gated) and not same_step else None
-    cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded)
+    cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded, fresh=True)
              if waits and release_dangerous and not same_step else [])
     prior_seen = _owner_seen(kept_rows)
     card = next((row for row, ids in reversed(cards) if not (ids & prior_seen)), cards[-1][0] if cards else None)
@@ -1519,9 +1517,9 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         return waiting(" The host's finalization re-presented this call; only your own later identical call repeats it.")
     if mine and not (reread or renew) and prior.get("generation", "") == generation and claimed():  # else read
         return overridden()
-    # Words or an MCP call no reading judged leave on my human's card where this deployment leaves that release open.
-    if (speech or is_mcp) and release and not judged and not same_step and (found := _owner_card(ctx, subject)):
-        return released(found)
+    card, stale_card = _owner_card(ctx, subject, with_stale=True) if release and not judged and not same_step else (None, False)
+    if card and (speech or is_mcp):  # only a fresh exact answer releases an unjudged call without a reading
+        return released(card)
 
     try:
         narrow = not (host_final or judged or reread) and eligible_wake_reading(ctx)
@@ -1579,11 +1577,17 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         assessment = shared.held(assessment, local, partial(_hold, ctx, tool_name))  # worker: never let through unread
         allowed, message = assessment
     if allowed:  # no reading, let through (``_let_through``); a fail-open's own record is said only now
+        if stale_card:
+            return _hold(ctx, tool_name, "the checker did not read the owner input newer than or unordered with this card")
         return _audited(ctx, assessment, _emit_durable_safety_event)
     cause = getattr(assessment, "cause", "") or message
     # A call no reading judged leaves on my human's card for its exact form (a pre-approved github_write).
-    if release and not judged and not same_step and (found := _owner_card(ctx, subject)):
-        return released(found)
+    if release and not judged and not same_step:
+        card, stale_card = _owner_card(ctx, subject, with_stale=True)
+        if card:
+            return released(card)
+        if stale_card:  # the matching card alone no longer authorizes an unread action
+            return assessment
     if speech or is_mcp:  # a hold on words or on an MCP call binds in every mode
         held = _remember(ctx, digest, tool_name, assessment, held=status or "UNAVAILABLE", observed=prior)
         card = (f"\nOr ask your human privately on a card holding {_card(subject())}: their answer lets the identical "

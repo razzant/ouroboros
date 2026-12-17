@@ -66,10 +66,11 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # The lane's doors admit only (owner decision 1A): the actor and the event bus are the
     # carrier's (``inline_carrier`` reads them for the two inline executors), not this leaf's.
     "supervisor/worker_chat_lane.py": ("supervisor/workers.py", "_pool", frozenset({
-        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_gate_lock", "_repo_writer_gate_reason",
+        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_boot_quiz_proof", "_repo_writer_gate_lock", "_repo_writer_gate_reason",
+        "_repo_writer_return_id",
         "_origin_from_mapping", "_repo_writer_turn_allowed",
         "_report_binding_failure", "load_state",
-        "repo_writer_admission_closed", "send_with_budget",
+        "repo_writer_admission_closed", "repo_writer_admission_fact", "send_with_budget",
         # The Fault boot's recovery turn names the rows the boot holds with saved work (owner 2A).
         "PENDING",
     })),

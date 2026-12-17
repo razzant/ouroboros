@@ -24,6 +24,7 @@ from ouroboros.presence_owner_contact import flush_owner_events
 from ouroboros.tools.registry import ToolContext
 from supervisor import queue as task_queue
 from supervisor import workers
+from tests._owner_relay_shared import continuation_metadata
 from tests.test_place_focus import focus as focus  # fixture
 from tests.test_presence_owner_contact import _answer, _ask, _exercise_related_root, _pooled_metadata, _run
 from tests.test_presence_owner_contact import contact_runtime as contact_runtime  # fixture
@@ -713,7 +714,8 @@ def test_the_recorded_successor_holding_the_answer_starts_it_and_a_card_row_is_a
     monkeypatch.setattr("ouroboros.owner_continue.recorded_continuation",
                         lambda _root, asker, task: (asker, task) == (seen["asker"], "successor"))
     metadata = {"presence_binding_authority": {"binding_id": binding}, "root_task_id": "successor",
-                "delegation_role": "root", "continuation": {"owner_sources": {"held_owner_messages": seen["held"]}}}
+                "delegation_role": "root",
+                **continuation_metadata(seen["asker"], {"held_owner_messages": seen["held"]})}
     events = []
     successor = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=r.root, project_id="",
                                 budget_drive_root=str(r.root), task_id="successor", is_direct_chat=False,
@@ -1156,7 +1158,7 @@ def test_restart_with_retained_approved_private_source_and_earlier_answer_puts_s
             "root_task_id": "restarted-presence",
             "delegation_role": "root",
             "chat_attachment_uploads": [{"upload": "caller-decoy", "name": "caller-decoy.txt"}],
-            "continuation": {"owner_sources": {"held_owner_messages": copy.deepcopy(seen["held"])}},
+            **continuation_metadata(seen["asker"], {"held_owner_messages": copy.deepcopy(seen["held"])}),
         }
         successor = SimpleNamespace(
             pending_events=[], event_queue=None, current_chat_id=1, drive_root=r.root, project_id="",

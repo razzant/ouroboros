@@ -739,12 +739,13 @@ def test_a_resumed_author_covers_only_the_arrivals_its_reentry_note_carries_whol
     def row(number, direction="in", text="", **extra):
         return {"ts": f"2026-10-29T00:00:0{number}+00:00", "chat_id": 7, "direction": direction, "task_id": f"turn-{number}",
                 "text": text or f"words {number}", "client_message_id": f"chat:a:{number}",
-                "transport": {"conversation_key": key, "message": {"message_id": str(number), "source_order": number}},
+                "transport": {"conversation_key": key, "provider": "chat", "account_id": "a", "conversation_id": "r",
+                              "thread_id": "", "message": {"message_id": str(number), "source_order": number}},
                 **extra}
 
     rows = [row(3, text="an older correction " + "x" * 400),  # named by address only: it no longer fits
             row(1, historical_import={"authorship": "person"}), row(4, direction="out"),
-            row(5, type="presence_delivery"), row(6), row(8)]
+            row(5, type="presence_delivery"), row(6), row(8, sender_label="Pat", sender_session_id="p8")]
     monkeypatch.setattr(pc, "_conversation_rows_since", lambda *_a: (rows, []))
     monkeypatch.setattr(pc, "_retain_reentry", lambda *_a, **_kw: "get_task_result(...)")
     monkeypatch.setattr(pc, "_REENTRY_NOTE_CHARS", 700)
@@ -755,9 +756,15 @@ def test_a_resumed_author_covers_only_the_arrivals_its_reentry_note_carries_whol
     author = SimpleNamespace(task_metadata={})
     note = reentry_note(binding, author)
     assert "words 6" in note and "words 8" in note and "an older correction" not in note
-    assert author._presence_delivered == [
+    assert [{key: delivery[key] for key in ("source_event_id", "message", "wake")}
+            for delivery in author._presence_delivered] == [
         {"source_event_id": f"chat:a:{number}", "message": {"message_id": str(number), "source_order": number},
          "wake": False} for number in (6, 8)]
+    from ouroboros.presence_message_facts import captured_target
+
+    target = captured_target({"provider": "chat", "account_id": "a", "conversation_id": "r", "thread_id": ""}, "8", same_route=True,
+                             delivered=author._presence_delivered)
+    assert target["text"] == "words 8" and target["sender"] == '"Pat" (id p8)'
     assert not uncovered_wake(author)  # context, never a reason to reopen a ready final
     metadata = {"presence_continuation_version": 2,
                 "presence": {"event": {"source_event_id": "chat:a:2", "message": {"message_id": "2", "source_order": 2}}}}

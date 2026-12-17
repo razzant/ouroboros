@@ -17,6 +17,7 @@ import pytest
 from ouroboros import budget_pause, working_checkpoint as wc
 from ouroboros.task_results import write_task_result
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests._owner_relay_shared import continuation_metadata
 from tests._store_shared import read_result
 
 
@@ -674,9 +675,9 @@ def test_an_unreadable_record_keeps_a_retry_view_and_no_return_address(tmp_path,
         raise StoreError("reader convoy")
 
     ctx = _registry(tmp_path, monkeypatch, "t-blind", 2)._ctx
-    ctx.task_metadata = {"continuation": {"owner_sources": {
+    ctx.task_metadata = continuation_metadata("t-blind-orig", {
         "held_owner_messages": {"row:1@a": {"text": "the inherited row"}},
-        "open_relays": {"r1": {"relay_id": "r1", "source": {"chat_id": 1}}}}}}
+        "open_relays": {"r1": {"relay_id": "r1", "source": {"chat_id": 1}}}})
     monkeypatch.setattr(task_store, "read_document", unreadable)
     held = owner_relay.held_owner_messages(ctx, defer_persist=True)
     assert held == {"row:1@a": {"text": "the inherited row"}} and list(ctx._open_relays) == ["r1"]
@@ -761,7 +762,8 @@ def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_p
 
     resumed = _registry(tmp_path, monkeypatch, ident, 2)
     ctx, real_read, busy = resumed._ctx, task_store.read_document, [False]
-    ctx.task_metadata = {"delegation_role": "subagent", "held_owner_messages": inherited}
+    ctx.task_metadata = {"delegation_role": "subagent",
+                         **continuation_metadata("t-cold-orig", {"held_owner_messages": inherited})}
 
     def read_document(*args, **kwargs):
         if busy[0]:
