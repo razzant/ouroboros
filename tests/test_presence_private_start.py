@@ -897,7 +897,8 @@ def test_a_file_only_private_answer_starts_the_owners_private_work_and_stages_it
     snapshot = event["origin_message_snapshot"]
     assert snapshot["placeholder_text"] == "(file attached)" and snapshot["projectable"] is False
     assert snapshot["input"] == {"source": "owner_quiz_answer", "source_task_id": seen["tid"],
-                                 "content": "", "quiz_id": seen["qid"]}
+                                 "content": "", "quiz_id": seen["qid"],
+                                 "answer_accepted_at": stored["quiz"]["answered_at"]}
 
     # Measured synthetic file is staged; the place's decoy attachment never rides along.
     for started in (root, project_root):
@@ -941,6 +942,7 @@ def test_a_file_only_private_answer_starts_the_owners_private_work_and_stages_it
         lambda e: e.update(attachment_uploads=[]),
         lambda e: e.update(source_text="fabricated words"),
         lambda e: e["origin_message_snapshot"].pop("placeholder_text"),
+        lambda e: e["origin_message_snapshot"]["input"].update(answer_accepted_at="2026-01-01T00:00:00+00:00"),
         lambda e: e.pop("origin_message_snapshot"),
     ):
         changed = copy.deepcopy(event)
@@ -1026,11 +1028,13 @@ def test_a_private_answer_with_file_opens_first_with_or_without_caption_even_aft
     assert event["source_text"] == expected_source_text
     assert "row_sha256" in event["source_ref"]
     assert event["source_ref"]["text_sha256"] == _text_sha256(expected_source_text)
-    assert private_answer_row(r.root, event["source_ref"])["client_message_id"] == f"quiz_answer:{seen['tid']}:{seen['q2']}"
+    stored = private_answer_row(r.root, event["source_ref"])
+    assert stored and stored["client_message_id"] == f"quiz_answer:{seen['tid']}:{seen['q2']}"
     snapshot = event["origin_message_snapshot"]
     assert snapshot["projectable"] is False and snapshot["attachments"][0]["name"] == "north-bed.csv"
     assert snapshot["input"] == {"source": "owner_quiz_answer", "source_task_id": seen["tid"],
-                                 "content": caption, "quiz_id": seen["q2"]}
+                                 "content": caption, "quiz_id": seen["q2"],
+                                 "answer_accepted_at": stored["quiz"]["answered_at"]}
     if caption:
         assert "placeholder_text" not in snapshot
     else:

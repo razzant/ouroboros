@@ -224,8 +224,8 @@ def _record_owner_directive(
     client, room = (str((origin or {}).get(key) or "") for key in ("client_message_id", "chat_id"))  # unique per room
     digest = (origin or {}).get("row_sha256")
     from ouroboros.answer_facts import accepted_answer_stamp
+    from ouroboros.owner_source import conflicting_living_card_alias, same_answer_submission
     from ouroboros.safety_evidence import trusted_mail_kind
-    from ouroboros.owner_source import same_answer_submission
     direct_kind = trusted_mail_kind((origin or {}).get("mail_kind"), source=source) if not carried else ""
     stamp = accepted_answer_stamp(origin, retained=True)
     for known in directives:
@@ -239,6 +239,8 @@ def _record_owner_directive(
         elif not ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
                 client and str(known.get("client_message_id") or "") == client
                 and room in ("", str(known.get("chat_id") or room)))):
+            continue
+        elif conflicting_living_card_alias(known, {**(origin or {}), "reply_to": reply_to}):
             continue
         if stamp and not same_answer_submission(known, origin or {}):
             continue  # a delivery alias is not the same accepted answer

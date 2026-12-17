@@ -417,9 +417,8 @@ def _planned(conn: sqlite3.Connection, root: Any) -> bool:
 def facts(row: Dict[str, Any]) -> Dict[str, Any]:
     """The columns a row is addressed by, read from the body as every chain reader read them
     (an absent or empty key is ``None``: the partial indexes hold only rows that carry the fact)."""
-    chat_id: Optional[int]
     try:
-        chat_id = int(row["chat_id"]) if row.get("chat_id") not in (None, "") else None
+        chat_id: Optional[int] = int(row["chat_id"]) if row.get("chat_id") not in (None, "") else None
     except (TypeError, ValueError):
         chat_id = None
 
@@ -427,9 +426,8 @@ def facts(row: Dict[str, Any]) -> Dict[str, Any]:
         value = row.get(key)
         return "" if value is None or isinstance(value, (dict, list)) else str(value)
 
-    return {"ts": text("ts"), "chat_id": chat_id, "task_id": text("task_id") or None,
-            "parent_task_id": text("parent_task_id") or None, "root_task_id": text("root_task_id") or None,
-            "subagent_task_id": text("subagent_task_id") or None, "direction": text("direction"),
+    return {"ts": text("ts"), "chat_id": chat_id,
+            **{key: text(key) or None for key in _TASK_KEYS}, "direction": text("direction"),
             "kind": text("type") or None, "client_message_id": text("client_message_id") or None,
             "origin": origin_key(row.get("origin_message_ref")) or None}
 
@@ -583,10 +581,9 @@ def _by_reference(row: Dict[str, Any], body: str) -> Tuple[str, Dict[str, str]]:
         return body, {}
     skeleton = {**row, "transport": {**row["transport"], "conversation": json.loads(thread.skeleton)}}
     try:
-        exact = shared_values.splice(_encoded(skeleton), thread.parts) == body.encode("utf-8")
+        if shared_values.splice(_encoded(skeleton), thread.parts) != body.encode("utf-8"):
+            return body, {}
     except shared_values.SharedValueMissing:  # a value shaped as a reference elsewhere in the row
-        exact = False
-    if not exact:
         return body, {}
     from ouroboros.chat_chain import source_row_id
 
@@ -763,12 +760,10 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             conn.executemany("INSERT OR IGNORE INTO room_appearances (key, stream, seq) VALUES (?, ?, ?)",
                              [(key, stream, seq) for key in keys])
         if stream == "chat" and appearances is not None:
-            for key in (APPEARANCES_MARK, APPEARANCES_COVERED):
+            markers = (APPEARANCES_MARK, APPEARANCES_COVERED)
+            for key in markers if message is None else (*markers, room_messages.THROUGH_KEY):
                 conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
                              (json.dumps(seq + length), key, json.dumps(seq)))
-            if message is not None:
-                conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
-                             (json.dumps(seq + length), room_messages.THROUGH_KEY, json.dumps(seq)))
         conn.execute("UPDATE streams SET next_seq=?, next_ordinal=next_ordinal+1, next_pos=next_pos+? WHERE stream=?",
                      (seq + length, int(counted), stream))
     if stream == "progress" and emit_live:
@@ -908,14 +903,13 @@ def note_dispatched(root: Any, chat_id: Optional[int], client_message_id: str, *
 def defer_dispatch(root: Any, chat_id: int, client_message_id: str, *, dispatcher: str, process: str, claim: str) -> bool:
     """The same dispatcher proves it had no effect: return only its own claim, keeping the accepted input."""
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='pending', "
             "dispatch_input=json_remove(dispatch_input, '$.process', '$.claim') "
             "WHERE stream='chat' AND client_message_id=? AND chat_id=? AND direction='in' AND dispatch='dispatched' "
             "AND json_extract(dispatch_input, '$.dispatcher')=? AND json_extract(dispatch_input, '$.process')=? "
             "AND json_extract(dispatch_input, '$.claim')=?",
-            (client_message_id, chat_id, dispatcher, process, claim))
-        return cursor.rowcount == 1
+            (client_message_id, chat_id, dispatcher, process, claim)).rowcount == 1
 
 
 def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, *, delivery: str = "", claim: str = "") -> bool:
@@ -925,7 +919,7 @@ def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str,
     if not client_message_id or not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='completed', dispatch_input=json_patch("
             "json_object('dispatcher', json_extract(dispatch_input, '$.dispatcher'), "
             "'process', json_extract(dispatch_input, '$.process')), "
@@ -934,8 +928,7 @@ def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str,
             "'claim', json_extract(dispatch_input, '$.claim'))) "
             "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='dispatched' "
             "AND (?='' OR json_extract(dispatch_input, '$.claim')=?)",
-            (delivery, client_message_id, chat_id, claim, claim))
-        return cursor.rowcount == 1
+            (delivery, client_message_id, chat_id, claim, claim)).rowcount == 1
 
 
 def refuse_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, cause: str) -> bool:
@@ -945,11 +938,10 @@ def refuse_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, c
     if not client_message_id or not cause or not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch_input=json_set(coalesce(dispatch_input, '{}'), "
             "'$.refused', ?) WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' "
-            "AND dispatch IN ('dispatched', 'completed')", (cause, client_message_id, chat_id))
-        return cursor.rowcount >= 1
+            "AND dispatch IN ('dispatched', 'completed')", (cause, client_message_id, chat_id)).rowcount >= 1
 
 
 def abandon_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, reason: str) -> bool:
@@ -957,12 +949,11 @@ def abandon_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, 
     if not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='abandoned', "
             "dispatch_input=json_set(coalesce(dispatch_input, '{}'), '$.abandoned', ?) "
             "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='pending'",
-            (reason, client_message_id, chat_id))
-        return cursor.rowcount == 1
+            (reason, client_message_id, chat_id)).rowcount == 1
 
 
 def pending_dispatches(root: Any) -> List[Tuple[Row, Dict[str, Any]]]:
@@ -1311,9 +1302,7 @@ def rows_by_client_id(root: Any, client_message_id: str, *, stream: str = "chat"
     when given (``None`` for rows without one)."""
     if not client_message_id:
         return []
-    where, params = "", ()
-    if chat_id != -1:
-        where, params = " AND chat_id IS ?", (chat_id,)
+    where, params = (" AND chat_id IS ?", (chat_id,)) if chat_id != -1 else ("", ())
     with transaction(root, write=False) as conn:
         records = conn.execute(f"{_SELECT} INDEXED BY dialogue_named WHERE stream=? AND client_message_id=?{where} "
                                "ORDER BY seq DESC LIMIT ?", (stream, client_message_id, *params, limit)).fetchall()
@@ -1596,5 +1585,3 @@ def last_legacy_generation(root: Any, *, gen: str = "", name: str = "") -> Optio
         record = conn.execute(f"SELECT * FROM import_ledger WHERE stream='chat' AND {column}=? "
                               "AND state='done' ORDER BY base DESC LIMIT 1", (value,)).fetchone()
     return None if record is None else dict(record)
-
-

@@ -272,6 +272,31 @@ def test_withdrawal_after_two_matching_cards_requires_a_read_until_a_fresh_answe
     assert fresh["quiz_id"] == "q3" and not stale
 
 
+def test_a_distinct_legacy_form_without_a_delivery_id_rereads_a_held_call(supervisor):
+    from tests._safety_fixtures import legacy_living_form as _legacy_living_form
+
+    h = supervisor
+    # This is a recovered corpus entry, not an id-less gateway submission. The old form renderer gave both
+    # scalar types the same text; the projections know the typed data but no delivery identity or acceptance time.
+    first, later = [{**_legacy_living_form(value), "ts": "2031-04-04T10:02:00Z"} for value in ("1", 1)]
+    h.ctx._owner_directives = [first]
+    args = {"text": "The museum bulletin is ready."}
+    h.replies.append({"status": "DANGEROUS", "reason": "the authorization is in dispute"})
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1
+    h.later()
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1  # no new data, so no new reading
+    h.ctx._owner_directives.append(later)
+    h.later()
+    assert h.module.check_safety("place_reply", args, ctx=h.ctx) == (True, "")
+    assert len(h.calls) == 2  # the second decision came from the checker, never from either unproved form
+    evidence = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+    rows = json.loads(evidence.split("\nProposed tool call:", 1)[0])["occasion"]["sources"]
+    assert [row["reply_to"]["submitted_values"] for row in rows if row["source"] == "owner_card_input"] == [
+        {"plot": "1"}, {"plot": 1}]
+
+
 @pytest.mark.parametrize("approval_at", ["2031-04-04T10:01:00Z", "2031-04-04T10:04:00Z"],
                          ids=["older-approval-arrives-later", "fresher-approval"])
 @pytest.mark.parametrize(("values", "entered", "source"), [

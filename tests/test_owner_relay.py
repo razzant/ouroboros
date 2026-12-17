@@ -2131,7 +2131,7 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
     binding = project_binding_for_task(tmp_path, task["id"])
     assert binding["source_text_placeholder"] is True and binding["source_projectable"] is True
     assert binding["source_input"] == {"source": "owner_quiz_answer", "source_task_id": "asker-1",
-                                       "content": "", "quiz_id": "q-file"}
+                                       "content": "", "quiz_id": "q-file", "answer_accepted_at": quiz_block["answered_at"]}
     [origin] = project_origin_rows(tmp_path, project["chat_id"])
     assert opening_words(origin)["content"] == "" and opening_words(origin)["source"] == "owner_quiz_answer"
     assert opening_view(origin)["text"] == "" and origin["attachments"][0]["name"] == "counts.csv"
@@ -2202,7 +2202,7 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
         return {
             "direction": "system", "chat_id": 1, "user_id": 0,
             "text": "[Owner quiz answer] Host frame",
-            "ts": "2026-11-20T12:10:00+00:00", "source": "owner_quiz_answer", "task_id": "asker-2",
+            "ts": "2026-11-20T12:11:00+00:00", "source": "owner_quiz_answer", "task_id": "asker-2",
             "client_message_id": f"quiz_answer:asker-2:{block['quiz_id']}", "type": "quiz_answer", "quiz": block,
         }
 
@@ -2240,9 +2240,11 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     assert opening_input(quiz_row({**base_block, "comment": "", "attachments": [ref]}), tmp_path) == {
         "source": "owner_quiz_answer", "source_task_id": "asker-2", "content": "", "quiz_id": "q-canonical",
+        "answer_accepted_at": base_block["answered_at"],
     }
     assert opening_input(captioned_row, tmp_path) == {
         "source": "owner_quiz_answer", "source_task_id": "asker-2", "content": "Check east counts", "quiz_id": "q-cap",
+        "answer_accepted_at": base_block["answered_at"],
     }
 
     # End-to-end explicit owner_source start with a captioned + file quiz_answer row.
@@ -2288,7 +2290,8 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
     binding = project_binding_for_task(tmp_path, task["id"])
     assert not binding.get("source_text_placeholder") and binding["source_projectable"] is True
     assert binding["source_input"] == {"source": "owner_quiz_answer", "source_task_id": "asker-2",
-                                       "content": "Check east counts", "quiz_id": "q-cap"}
+                                       "content": "Check east counts", "quiz_id": "q-cap",
+                                       "answer_accepted_at": base_block["answered_at"]}
     [origin] = project_origin_rows(tmp_path, project["chat_id"])
     assert opening_words(origin)["content"] == "Check east counts" and opening_view(origin)["text"] == "Check east counts"
     assert origin["attachments"][0]["name"] == "east-counts.csv"

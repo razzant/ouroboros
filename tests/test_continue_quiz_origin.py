@@ -983,10 +983,11 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
     from supervisor.continuation_admission import _prepare_project_room
 
     typed = {"source": source, "source_task_id": "palette-asker", "quiz_id": CARD["quiz_id"], "pressed": CHOICE,
-             "content": answer_words}
+             "content": answer_words, "answer_accepted_at": c["quiz"]["answered_at"]}
     card = {"address": f"quiz {CARD['quiz_id']} of task palette-asker", "author": "Ouroboros, task palette-asker",
             "text": pressed_option_record(CHOICE, "palette-asker")}
     item = {"source": source, "ts": ref_c["ts"], "content": answer_words, "row_sha256": ref_c["row_sha256"],
+            "answer_accepted_at": typed["answer_accepted_at"],
             "source_task_id": "palette-asker", "quiz_id": CARD["quiz_id"], **({"reply_to": card} if comment else {})}
     view = ({"text": comment, "host_lines": [f"[{card['author']}: the card my human answered, not my human's words; "
                                              f"{card['address']}] {card['text']}"]} if comment

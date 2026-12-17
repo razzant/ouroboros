@@ -250,6 +250,8 @@ RELEASE_INVARIANT_PATHS = frozenset({
     # protected git_ops facade for these leaves (label parity, as above).
     "supervisor/update_recovery.py",
     "supervisor/update_source.py",
+    # This reader determines whether Update can hand an answered task to the next body automatically.
+    "supervisor/update_quiz_turn.py",
 })
 
 PROTECTED_RUNTIME_PATH_PREFIXES = FROZEN_CONTRACT_PATH_PREFIXES

@@ -41,6 +41,214 @@ def same_answer_submission(left, right, *, bound=False):
     return bound or isinstance(digest, str) and digest == right.get("row_sha256") and bool(_FULL_DIGEST.fullmatch(digest))
 
 
+def _corpus_keys(row: Mapping[str, Any]) -> set:
+    """One carried row's identities: client ids are scoped by chat when a carrier names one."""
+    keys = set()
+    if msg_id := str(row.get("msg_id") or "").strip():
+        keys.add(("msg_id", msg_id))
+    if client_id := str(row.get("client_message_id") or "").strip():
+        keys.add(("client_message_id", client_id, str(row.get("chat_id") or "").strip()))
+    return keys or {("words", str(row.get("source") or ""), str(row.get("content") or ""))}
+
+
+def same_corpus_source(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Prefer the complete row identity. Older carriers may name only their delivery or scoped client id."""
+    if left.get("row_sha256") or right.get("row_sha256"):
+        return left.get("row_sha256") == right.get("row_sha256")
+    if left.get("ts") and right.get("ts") and left["ts"] != right["ts"]:
+        return False
+    left_id, right_id = str(left.get("client_message_id") or "").strip(), str(right.get("client_message_id") or "").strip()
+    if left_id and left_id == right_id:
+        left_chat, right_chat = str(left.get("chat_id") or "").strip(), str(right.get("chat_id") or "").strip()
+        return not left_chat or not right_chat or left_chat == right_chat
+    return bool(_corpus_keys(left) & _corpus_keys(right))
+
+
+def _living_card_facts(row: Mapping[str, Any]) -> tuple:
+    fields = row.get("reply_to") or row.get("answer_input")
+    fields = fields if isinstance(fields, Mapping) else {}
+    return (fields.get("card_id"), fields.get("address") or fields.get("reply_address"),
+            row.get("source_task_id") or fields.get("source_task_id"),
+            fields.get("pressed_label"), fields.get("form"), str(row["chat_id"]) if row.get("chat_id") not in (None, "") else "",
+            *(json.dumps(value, sort_keys=True) if (value := fields.get(key)) is not None else None
+              for key in ("submitted_values", "entered_fields")))
+
+
+def original_owner_ts(row: Mapping[str, Any]) -> str:
+    """Only a known original timestamp, not a displayed mailbox receipt."""
+    ts = str(row.get("ts") or "")
+    return "" if row.get("carrier") == "mailbox" or ts.startswith("received ") else ts
+
+
+def legacy_form_variant(row: Mapping[str, Any], *, named: bool) -> tuple | None:
+    """Compare retained sightings of an old form without turning their data or delivery alias into an identity.
+
+    A named sighting's known original time can distinguish it from another under the same weak alias. At the
+    same time and alias the caller still checks for contradictory data. An anonymous sighting can repeat a
+    copy of the same evidence, not another form with the same host-rendered notice. Neither key is stored.
+    """
+    from ouroboros.answer_facts import (
+        ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, has_living_card, unrecorded_form_key,
+    )
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    if (row.get("source") not in (OWNER_CARD_INPUT, OWNER_PRESS, "owner_mailbox")
+            or any(row.get(key) for key in ("row_sha256", "quiz_id", ANSWER_SUBMISSION, ANSWER_ACCEPTED_AT))
+            or str(row.get("msg_id") or "").startswith("row:") or not has_living_card(row) or unrecorded_form_key(row) is None):
+        return None
+    ts = original_owner_ts(row)
+    if ts == row.get("received") or parse_deadline_ts(ts) is None:
+        ts = ""  # Continue's older mailbox projection copied the receipt into both fields.
+    if named:
+        return ("legacy_form_time", ts) if ts else None
+    return ("legacy_form_data", ts, json.dumps((*_living_card_facts(row), row.get("attachments") or []), sort_keys=True))
+
+
+def conflicting_living_card_alias(left: Mapping[str, Any], right: Mapping[str, Any], *, enrich=False) -> bool:
+    """Rule out a weak alias; compare typed data as well before lending a stronger identity."""
+    a, b = _living_card_facts(left), _living_card_facts(right)
+    if not (a[0] or b[0]):
+        return False
+    if (x := original_owner_ts(left)) and (y := original_owner_ts(right)) and x != y:
+        return True
+    if enrich:
+        from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION
+
+        if any(left.get(k) and right.get(k) and left[k] != right[k] for k in (ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)):
+            return True
+    return any(x not in (None, "") and y not in (None, "") and (type(x) is not type(y) or x != y)
+               for x, y in zip(a if enrich else a[:-2], b))
+
+
+def _forwarded_form_receipt(mail, reading):
+    """Pair an exact forward's structural address with facts this or an earlier Continue already read."""
+    from ouroboros.answer_facts import ANSWER_SUBMISSION, living_card_input
+    from ouroboros.card_store import late_press_ref
+
+    chained = mail is None
+    if chained:
+        try:
+            mail = json.loads(reading["exact_row"])
+        except (TypeError, ValueError):
+            return None
+    if (not isinstance(mail, dict) or mail.get("kind") != "owner_text"
+            or not isinstance(alias := mail.get("msg_id"), str) or not alias
+            or (chained and alias != reading.get("msg_id"))):
+        return None
+    if not (press := late_press_ref(mail.get("card_press"))):
+        return None
+    card, request, asker = press["card_id"], press["request_id"], press["task_id"]
+    client = f"card_input:{card}:{request}"
+    if mail.get("client_message_id") != client:
+        return None
+    token = answer_submission_key(card, request)
+    if chained:
+        snapshot, reply = press.get("submission"), reading.get("reply_to")
+        # Older Continue retained the exact mail alongside an already-read form, sometimes before submission stamps.
+        # An old snapshot's empty values also describe buttons; only the retained form reading proves its kind.
+        if (isinstance(reply, Mapping) and reply.get("form") is True
+                and isinstance(values := reply.get("submitted_values"), dict)
+                and reading.get("source_task_id") == asker and reply.get("card_id") == card
+                and reply.get("address") == f"card {card} of task {asker}"
+                and reading.get("client_message_id") in (None, "", client)
+                and reading.get(ANSWER_SUBMISSION, token) == token
+                and (snapshot is None or "form" not in snapshot and
+                     json.dumps([snapshot["label"], snapshot["values"], snapshot.get("entered")], sort_keys=True) ==
+                     json.dumps([reply.get("pressed_label"), values, reply.get("entered_fields")], sort_keys=True))):
+            return (alias, client), {"reply_to": reply, "source_task_id": asker}
+        if snapshot is not None:
+            reading = living_card_input(mail, embedded_only=True)
+    reply = reading.get("reply_to")
+    if (reading.get(ANSWER_SUBMISSION) != token
+            or reading.get("source_task_id") != asker or not isinstance(reply, Mapping) or reply.get("card_id") != card):
+        return None
+    # The displayed timestamp on retained mail belongs to delivery, not the form's original occurrence.
+    return (alias, client), {"reply_to": reply, "source_task_id": asker}
+
+
+def legacy_form_receipt_check(gaps: list[str]):
+    """Compare exact forwards against each dated legacy reading before either is reduced to a listing.
+
+    A later copy can supply the matching client id even if it never changes the displayed row. The delivery
+    alias alone proves neither the link nor a clock. The index is local to this check and alters no source.
+    """
+    readings, receipts = {}, {}
+
+    def record(own, other, key, facts):
+        if any(conflicting_living_card_alias(facts, prior, enrich=True) for prior in other.get(key, ())):
+            gaps.append("owner_message_identity_conflict")
+        own.setdefault(key, []).append(facts)
+
+    def observe(identity, row, mail, *, chained):
+        # Only the exact mailbox pass and a prior Continue's retained rows own this evidence.
+        if (mail is not None or (chained and row.get("exact_row"))) and (receipt := _forwarded_form_receipt(mail, row)):
+            record(receipts, readings, *receipt)
+        if (mail is None and isinstance(identity, tuple) and identity[0]
+                and (alias := row.get("msg_id")) and (client := row.get("client_message_id"))):
+            record(readings, receipts, (alias, client), row)
+
+    return observe
+
+
+def held_card_facts(row: Mapping[str, Any]) -> dict:
+    """Submission facts carried on a held row, without consulting its card store."""
+    from ouroboros.answer_facts import carried_form_reading, living_card_input
+    from ouroboros.chat_chain import _row_chat_id
+
+    return {**(living_card_input(row, embedded_only=True) or carried_form_reading(row)),
+            "chat_id": _row_chat_id(row), "ts": row.get("ts")}
+
+
+def safety_reading_id(row: Mapping[str, Any]) -> str:
+    """Fallback for comparison with prior readings only; neither an address nor an accepted decision."""
+    from ouroboros.project_dialogue import _text_sha256
+
+    key = f"words {_text_sha256(row.get('content'))} {row.get('ts') or ''}"
+    facts = _living_card_facts(row)
+    return f"{key} {sha256(json.dumps(facts).encode()).hexdigest()}" if facts[0] else key
+
+
+def safety_addressed_reading(row: Mapping[str, Any], candidates: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A canonical address can lend its digest only when the retained facts agree."""
+    if len(candidates) != 1:
+        return row
+    digest, sources = next(iter(candidates.items()))
+    readings = [held_card_facts(source) if held else source for source, held in sources]
+    if (any(conflicting_living_card_alias(row, known, enrich=True) for known in readings)
+            or _living_card_facts(row)[0] and not any(_living_card_facts(known)[0] for known in readings)):
+        return row
+    return {**row, "row_sha256": digest}
+
+
+def same_corpus_answer(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Choose one corpus projection without minting an identity or a clock for a legacy delivery."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, unrecorded_form_key
+
+    if same_answer_submission(left, right):
+        return True
+    # A legacy data-only form or explicit button can share a display row; a stamped answer needs the proof above.
+    source = left.get("source")
+    identity_fields = ("row_sha256", ANSWER_SUBMISSION, ANSWER_ACCEPTED_AT, "quiz_id")
+    if (source not in (OWNER_CARD_INPUT, OWNER_PRESS) or right.get("source") != source
+            or any(key in row for row in (left, right) for key in identity_fields)):
+        return False
+    a, b = left.get("reply_to"), right.get("reply_to")
+    if not (isinstance(a, Mapping) and isinstance(b, Mapping) and left.get("source_task_id")
+            and left["source_task_id"] == right.get("source_task_id") and a.get("card_id")
+            and a["card_id"] == b.get("card_id") and a.get("address") == b.get("address")):
+        return False
+    if conflicting_living_card_alias(left, right):
+        return False
+    named = any(str(left.get(key) or "").strip() for key in ("msg_id", "client_message_id"))
+    if source == OWNER_PRESS:
+        label = a.get("pressed_label")
+        return bool(named and a.get("form") is False and b.get("form") is False and a.get("address")
+                    and isinstance(label, str) and label and label == b.get("pressed_label")
+                    and same_corpus_source(left, right))
+    # Python container equality doesn't distinguish JSON true from 1 in a form's submitted data.
+    return same_corpus_source(left, right) if named else left == right and unrecorded_form_key(left) == unrecorded_form_key(right)
+
+
 def _safety_submission_key(row, field_answer):
     """Internal lookup only: the old mailbox writer carried a typed living-card Reply and the full delivery id.
 
@@ -84,6 +292,9 @@ def list_safety_reading(row, target, refs, rows, kept, *, field_answer=None):
     """Join proven deliveries without reassigning their addresses or allowing a hint to become an alias."""
     from ouroboros.answer_facts import ANSWER_SUBMISSION, accepted_answer_stamp
 
+    # A helper's legacy field separates the as-asked card from the delivery, but still names the asking task.
+    if field_answer and field_answer.get("card_id") and field_answer.get("source_task_id") and not row.get("row_sha256"):
+        row = {**row, "source_task_id": field_answer["source_task_id"]}
     key = _safety_submission_key(row, field_answer)
     legacy_match = kept.get((not key[0], *key[1:])) if key else None
     if legacy_match:
@@ -92,7 +303,8 @@ def list_safety_reading(row, target, refs, rows, kept, *, field_answer=None):
                for field in ("pressed_label", "submitted_values", "entered_fields") if field in before and field in after):
             legacy_match = None  # conflicting submission facts do not share the accepted clock
     prior = legacy_match or next((item for ref in refs if (item := kept.get(ref)) is not None and (
-        not (row.get(ANSWER_SUBMISSION) or item.get(ANSWER_SUBMISSION)) or same_answer_submission(item, row))), None)
+        not (row.get(ANSWER_SUBMISSION) or item.get(ANSWER_SUBMISSION) or conflicting_living_card_alias(item, row))
+        or same_answer_submission(item, row))), None)
     if prior is None:
         rows.append(prior := dict(row))
     elif legacy_match:

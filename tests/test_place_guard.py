@@ -1093,22 +1093,30 @@ def test_reply_anchor_is_read_on_its_source_when_the_reply_lands_in_another_conv
     separate from the source: the latest covered request is read on the source route alone, and an anchor recorded on
     any other route stays not established."""
     from ouroboros import place_arrivals, place_guard, place_reply
+    from ouroboros.presence_bindings import conversation_key
     from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION
     from ouroboros.presence_message_facts import place_call_message
+    from ouroboros.presence_runner import PresenceTurnEvent, presence_event_identity
 
     place_guard.places.connect_place(tmp_path, connector="connector", provider="service", account_id="S",
                                      conversation_id="SRC", label="Source", place_id="source")
     monkeypatch.setattr(place_arrivals, "recent_identity", lambda *args: None)
     route = {"transport": "service", "account_id": account, "conversation_id": "OUT", "thread_id": ""}
     place_guard.places._write(tmp_path, "source", lambda old: replace(old, destination=dict(route)))
-    event = {"source_event_id": "e1", "provider": "service", "account_id": "S", "conversation_id": "SRC",
-             "thread_id": "", "conversation_key": "service:S:SRC", "destination": dict(route), "message": {}}
+    wake = PresenceTurnEvent("e1", "service", "S", "SRC", "", conversation_key("service", "S", "SRC"),
+                             {"id": "u1"}, {}, {}, "Any news?")
+    # Keep the empty-account legacy reply destination by value; the identity is for the incoming event, not OUT.
+    event = {key: getattr(wake, key) for key in (
+        "source_event_id", "provider", "account_id", "conversation_id", "thread_id", "conversation_key",
+        "actor", "conversation", "message")}
+    event["destination"] = dict(route)
     later = {"source_event_id": "e2", "provider": "service", "account_id": "S", "conversation_id": anchor_room,
              "thread_id": "", "message": {"message_id": 77, "text": "Still waiting?"},
              "text": "Still waiting?", "actor": {"id": "u1"}}
     metadata = {"presence_continuation_version": EARLY_CONTINUATION_VERSION, "focus": {"place_id": "source"},
-                "presence": {"binding_id": "b" * 32, "place_id": "source", "transport_skill": "connector",
-                             "event": event}}
+                "presence_event_identity": presence_event_identity("source", wake),
+                "presence": {"binding_id": "source", "place_id": "source", "transport_skill": "connector",
+                             "event": event, "observed_text": wake.text}}
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="caller", task_metadata=metadata,
                           _presence_delivered=[later], _presence_covered=1)
     subject = place_reply._reply_subject(place_reply.reply_carrier(metadata), "Answer")
@@ -1119,3 +1127,6 @@ def test_reply_anchor_is_read_on_its_source_when_the_reply_lands_in_another_conv
         assert (shown["source_event_id"], shown["text"]) == ("e2", "Still waiting?")
     else:
         assert shown == {"source_event_id": "e2", "text_status": "not established for this route"}
+    # Same route and covered arrival, but an inherited copy with no native identity or retained proof.
+    unproved = {key: value for key, value in metadata.items() if key != "presence_event_identity"}
+    assert place_call_message(ctx, unproved, "place_reply", subject, facts, None) == {}

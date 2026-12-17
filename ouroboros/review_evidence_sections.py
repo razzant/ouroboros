@@ -435,12 +435,26 @@ def renders_exactly(entry: Any, content: Any, drive_roots: Any, task_id: str) ->
     return False
 
 
+def captured_owner_corpus(result, container, gaps) -> list:
+    """Read the retained capture and report its section gaps before comparing corpus identities."""
+    malformed = "retained_owner_corpus_malformed"
+    evidence = container(result, "review_evidence", dict, malformed)
+    inputs = container(evidence, "task_inputs", dict, malformed)
+    unavailable = container(inputs, "unavailable_sections", list, malformed)
+    if any(not isinstance(section, str) for section in unavailable):
+        gaps.append(malformed)
+    if "owner_requirements_and_decisions" in unavailable:
+        gaps.append("owner_corpus_capture_unavailable")
+    return container(inputs, "owner_requirements_and_decisions", list, malformed)
+
+
 def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Dict[str, Any]]:
     """Collect the task-local canonical owner corpus without semantic inference."""
     from ouroboros.answer_facts import accepted_answer_stamp, with_answer_limits
+    from ouroboros.owner_source import legacy_form_variant
 
     rows: List[Dict[str, Any]] = []
-    seen_ids: set[tuple[str, ...]] = set()
+    seen_ids: set[tuple] = set()
     seen_texts: set[str] = set()
 
     def add(source: str, content: Any, msg_id: str = "", origin: Any = None, reply_to: Any = None,
@@ -449,7 +463,8 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
         if not text.strip() and not dict(exact).get("attachments"):
             return
         # One source is one row: an identified row repeats only a row of one of its ids (a mailbox msg_id, a chat
-        # message's room and client id), never another message in the same words; a row with no id repeats words.
+        # message's room and client id), never another message in the same words. Only ordinary anonymous text
+        # repeats by words alone: an old form's host notice does not describe its typed values.
         client = str((origin or {}).get("client_message_id") or "")
         digest = (origin or {}).get("row_sha256")
         ids = {("row", digest)} if digest else set()
@@ -457,12 +472,6 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
             ids.add(("msg", str(msg_id)))
         if client and not digest:
             ids.add(("client", str((origin or {}).get("chat_id") or ""), client))
-        if ids & seen_ids or (not ids and text in seen_texts):
-            return
-        seen_ids.update(ids)
-        if digest and msg_id:
-            seen_ids.add(("msg", str(msg_id)))  # the exact mailbox may also be read by its delivery id
-        seen_texts.add(text)
         row = {"source": source, "content": text}
         if msg_id:
             row["msg_id"] = str(msg_id)
@@ -473,6 +482,18 @@ def _accept_owner_directives(ctx: Any, drive_root: Any, task_id: str) -> List[Di
         if isinstance(reply_to, dict) and reply_to:  # the message these words reply to, never counted as them
             row["reply_to"] = dict(reply_to)
         row.update(exact)  # ``words``: the exact text a rendered row was delivered as, kept as its recorder wrote it
+        if (variant := legacy_form_variant(row, named=bool(ids))) is not None:
+            sightings = {(key, variant) for key in ids or {()}}
+            if sightings & seen_ids:
+                return
+            seen_ids.update(sightings)
+        elif ids & seen_ids or (not ids and text in seen_texts):
+            return
+        else:
+            seen_texts.add(text)
+        seen_ids.update(ids)
+        if digest and msg_id:
+            seen_ids.add(("msg", str(msg_id)))  # the exact mailbox may also be read by its delivery id
         rows.append(row)
 
     recorded = getattr(ctx, "_owner_directives", None)

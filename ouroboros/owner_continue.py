@@ -40,14 +40,15 @@ from ouroboros.chat_uploads import answer_evidence, stored_refs
 from ouroboros.delegated_owner_projection import (COPY_EVENT, COPY_WORDS, continuation_line, copy_facts, copy_fields,
                                                  finish_spans, remember_span, with_cited_events)
 from ouroboros.owner_quiz import late_answer_owner_text, secret_outcome_block
-from ouroboros.owner_source import (_retained_start_quote as _retained_start_quote, start_answer as _start_answer,
+from ouroboros.owner_source import (_retained_start_quote as _retained_start_quote, legacy_form_receipt_check,
+                                    legacy_form_variant, start_answer as _start_answer,
                                     start_answer_source as _start_answer_source, start_citations as _start_citations)
 from ouroboros.owner_words import (OWNER_CARD_INPUT, OWNER_PRESS, OWNER_SOURCES, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT,
                                    answered_card, answered_card_reply, attachments_line, carded,
                                    reply_target)
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.peer_letters import continued_letter_lines
-from ouroboros.review_evidence_sections import renders_exactly
+from ouroboros.review_evidence_sections import captured_owner_corpus, renders_exactly
 from ouroboros.safety_evidence import closure_notice, mailbox_mail_kind, opening_card_mail_kind, trusted_mail_kind
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_results import require_writable_task_result_schema, stamp_task_result_schema
@@ -143,12 +144,14 @@ def verified_delivery(row: Any) -> Dict[str, str]:
     return fact
 
 
-def row_identity(row: Dict[str, Any]) -> str:
-    """The verified row identity, or the delivery identity kept by an older carrier."""
+def row_identity(row: Dict[str, Any]) -> str | tuple:
+    """The row or delivery identity, qualified for comparisons of unproved legacy form sightings."""
     if row.get("row_sha256"):
         return f"row-sha256:{row['row_sha256']}"
     client = str(row.get("client_message_id") or "")
-    return str(row.get("msg_id") or "") or (f"client {row.get('chat_id') or ''} / {client}" if client else "")
+    alias = str(row.get("msg_id") or "") or (f"client {row.get('chat_id') or ''} / {client}" if client else "")
+    variant = legacy_form_variant(row, named=bool(alias))
+    return (alias, variant) if variant is not None else alias
 
 
 def _same_opening(row, ref, address, original, words, index, *, typed=False):
@@ -721,7 +724,7 @@ def _peer_note_signature(source: Any) -> Dict[str, Any]:
 
 def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str, Any], drives: List[pathlib.Path],
                              rows: List[Dict[str, Any]], gaps: List[str], *, named: Any, keep: Any, fill: Any,
-                             seen: Dict[str, Tuple[str, bool]], original_address: str, limits: list) -> tuple:
+                             seen: Dict[str | tuple, Tuple[str, bool]], original_address: str, limits: list) -> tuple:
     """The predecessor's mailbox rows under the caller's identity rule (``named``): each owner row listed once (``keep``),
     its entry's time in ``ts`` as it always was (the bytes its successor's quotes are built on) and named for what it is,
     the mailbox's receipt (``received``); a repeat shows only its writer's kind beside the listed row (``fill``). Returns
@@ -752,7 +755,7 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
             entry = {**entry, "text": living["content"]}
         files = kind in OWNER_SOURCE_KINDS and (entry.get("attachment_manifest") or "attachment_manifest_ref" in entry)
         if (same := named(msg_id, str(entry.get("text") or ""), kind in OWNER_SOURCE_KINDS,
-                          living or None, mail=entry["_exact_row"])) is not None:
+                          living or None, mail=entry)) is not None:
             if same and files and msg_id not in exact:  # a message an earlier source carried: its files are still ours
                 exact[msg_id] = entry["_exact_row"]
                 attached.append(entry)
@@ -794,19 +797,6 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
                           "provenance": "independent_task" if kind == "relay_entry" else str(entry.get("provenance") or ""),
                           "text": str(entry.get("text") or ""), **_peer_note_signature(entry)})
     return {**agreed, **exact}, attached, quoted, peers
-
-
-def _captured_owner_corpus(result, container, gaps) -> list:
-    """Read the retained capture and report its section gaps before comparing corpus identities."""
-    malformed = "retained_owner_corpus_malformed"
-    evidence = container(result, "review_evidence", dict, malformed)
-    inputs = container(evidence, "task_inputs", dict, malformed)
-    unavailable = container(inputs, "unavailable_sections", list, malformed)
-    if any(not isinstance(section, str) for section in unavailable):
-        gaps.append(malformed)
-    if "owner_requirements_and_decisions" in unavailable:
-        gaps.append("owner_corpus_capture_unavailable")
-    return container(inputs, "owner_requirements_and_decisions", list, malformed)
 
 
 def _apply_answer_limits(openings, original, later, limits):
@@ -884,42 +874,49 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     if original and (original.get("source") != "origin_message" or original.get("input_source") not in (None, OWNER_PRESS, OWNER_CARD_INPUT, "owner_mailbox", "owner_quiz_answer", "origin_message") or
                      not isinstance(original.get("origin_message_ref", {}), dict)):
         gaps.append("original_owner_source_malformed")
-    later: List[Dict[str, Any]] = []
-    later_by_id: Dict[str, Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = {}  # displayed row and original comparison row
-    peers, confirmed = [], []  # other tasks' words (counted, behind a reader); my human's confirmed place words (whole)
+    later, peers, confirmed = [], [], []  # owner inputs, peer words behind a reader, confirmed place words whole
+    later_by_id: Dict[str | tuple, Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = {}  # displayed row and original comparison row
     # The start's answers keep their one identity: a corpus copy is the same message.
-    seen: Dict[str, Tuple[str, bool]] = {identity: (row["content"], True) for row in (openings["start"] or {}).get("answers") or []
-                                        for identity in (row["msg_id"], row_identity(row))}
+    seen: Dict[str | tuple, Tuple[str, bool]] = {identity: (row["content"], True) for row in (openings["start"] or {}).get("answers") or []
+                                                for identity in (row["msg_id"], row_identity(row))}
     seen.update(aliases)
     opening_ref = raw_ref if isinstance(raw_ref := (original or {}).get("origin_message_ref"), dict) else {}
     if opening_ref.get("row_sha256") and has_opening:
         seen[row_identity(opening_ref)] = (original.get("words", original["content"]), True)
-    exact: Dict[str, str] = {}  # this task's own exact rows by msg_id: the mailbox pass fills it after reading drives
+    exact: Dict[str, str] = {}  # this task's own exact rows by delivery key: the mailbox pass fills it after reading drives
     delivery_rows: Dict[str, str] = {}
+    observe_form = legacy_form_receipt_check(gaps)
 
-    def named(identity: str, words: str, owner: bool, corpus: Optional[Dict[str, Any]] = None, *,
-              mail: str = "", raw: Optional[Dict[str, Any]] = None) -> Optional[bool]:
+    def reading(identity, delivery=""):
+        return later_by_id.get(identity) or (not isinstance(identity, tuple) and (
+            later_by_id.get(delivery) or later_by_id.get(delivery_rows.get(identity, "")))) or ({}, None)
+
+    def named(identity: str | tuple, words: str, owner: bool, corpus: Optional[Dict[str, Any]] = None, *,
+              mail: Optional[Dict[str, Any]] = None, raw: Optional[Dict[str, Any]] = None, chained=False) -> Optional[bool]:
         """None on first sight, True on a compatible repeat, False and a gap on conflict. Compare the form data
-        even when two notices have the same text. An exact mailbox line (``mail`` or ``exact``) can verify an
+        even when two notices have the same text. An exact mailbox line can verify an
         older reading of its card against the original row; that row is used for comparison only."""
+        if owner and corpus is not None:
+            observe_form(identity, corpus, mail, chained=chained)
         # A physical row may also have an independent mailbox delivery id. The
         # mailbox pass reads that carrier by its own id, including staged files.
         delivery = (corpus or {}).get("msg_id") if (corpus or {}).get("source") in {"owner_mailbox", OWNER_CARD_INPUT, *CARD_ANSWER_SOURCES} else ""
-        if (delivery and not delivery.startswith("row:") and identity != delivery
+        if (isinstance(identity, str) and delivery and not delivery.startswith("row:") and identity != delivery
                 and delivery_rows.setdefault(delivery, identity) == identity):
-            if delivery in seen and identity not in seen:
-                seen[identity] = seen[delivery]
+            if delivery in seen:
+                seen.setdefault(identity, seen[delivery])
             seen.setdefault(delivery, (words, owner))
             if delivery in exact:
                 exact[identity] = exact[delivery]
+        if isinstance(identity, str) and identity not in seen:
+            identity = delivery_rows.get(identity, identity)
         if not identity or identity not in seen:
             if identity:
                 seen[identity] = (words, owner)
             return None
-        listed, before = (later_by_id.get(identity) or later_by_id.get(delivery or "")
-                          or later_by_id.get(delivery_rows.get(identity, "")) or (None, None))
+        listed, before = reading(identity, delivery or "")
         same_words = seen[identity] == (words, owner)
-        if corpus is not None and listed is not None:
+        if corpus is not None and listed:
             incoming, prior = unrecorded_form_key(corpus), unrecorded_form_key(listed)
             if incoming != prior and (same_words or incoming is not None and prior is not None):
                 gaps.append("owner_message_identity_conflict")
@@ -927,26 +924,26 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
         if same_words:
             return True
         kept = listed if mail else corpus
-        if (line := mail or exact.get(identity)) and kept and seen[identity][1] == owner:
+        if (line := mail["_exact_row"] if mail else exact.get(identity)) and kept and seen[identity][1] == owner:
             twin = json.loads(line)
-            reading = (before if mail else raw) or kept
+            recorded = (before if mail else raw) or kept
             if not mail and isinstance(twin.get("late_answer"), dict) or "words" not in kept and (
-                    recorded_reading(twin, reading, root) or not mail and renders_exactly(twin, kept["content"], drives, task_id)):
+                    recorded_reading(twin, recorded, root) or not mail and renders_exactly(twin, kept["content"], drives, task_id)):
                 return True
         gaps.append("owner_message_identity_conflict")
         return False
 
-    def keep(item: Dict[str, Any], *ids: str, raw: Optional[Dict[str, Any]] = None) -> None:
+    def keep(item: Dict[str, Any], *ids: str | tuple, raw: Optional[Dict[str, Any]] = None) -> None:
         """Carry the projected row; keep its original only in the local identity comparison."""
         later.append(item)
         later_by_id.update(dict.fromkeys(filter(None, ids), (item, raw)))
 
-    def fill(identity: str, delivery: str = "", *, mail_kind: Any = "", delivered: Any = None, copied: Any = None,
+    def fill(identity: str | tuple, delivery: str = "", *, mail_kind: Any = "", delivered: Any = None, copied: Any = None,
              stamp: Any = None) -> None:
         """Fill an exact twin's missing delivery, mail-kind or decision facts without changing the quoted bytes."""
-        if (found := later_by_id.get(identity) or later_by_id.get(delivery) or later_by_id.get(delivery_rows.get(identity, ""))) is None:
+        row, _raw = reading(identity, delivery)
+        if not row:
             return
-        row, _raw = found
         if stamp and not (row.get(ANSWER_SUBMISSION) and stamp.get(ANSWER_SUBMISSION) != row[ANSWER_SUBMISSION]):
             for key, value in stamp.items():
                 row.setdefault(key, value)
@@ -973,15 +970,14 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                 gaps.append(gap)
                 continue
             identity = row_identity(row)
-            if named(identity, row.get("words", row[text_key]), target is later, row, raw=raw) is None:
+            if named(identity, row.get("words", row[text_key]), target is later, row, raw=raw, chained=True) is None:
                 keep(row, identity, raw=raw) if target is later else target.append(row)
     quizzes = result.get("owner_quiz") if isinstance(result.get("owner_quiz"), dict) else {}
 
     def corpus_pass(rows: List[Any], malformed: str, *, carried: bool = False) -> None:
-        """A recorded corpus under the one identity rule (a msg_id, else a client_message_id, names one text): the
-        run's first text is the original's projection; a door row the start carried by value (``carried``) is my
-        human's words unless it repeats that original; a task's words are context and an unknown label is never
-        promoted to owner text."""
+        """Read a recorded corpus under the same row and delivery comparison as a chained record. The run's first
+        text is the original's projection; a door row the start carried by value (``carried``) is my human's words
+        unless it repeats that original. A task's words are context; an unknown label is never promoted to owner text."""
         texts = {True: {row.get("words", row["content"]) for row in later} | {str((original or {}).get("content") or "")},
                  False: {row["text"] for row in peers}}
         for index, row in enumerate(rows):
@@ -993,7 +989,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                 continue
             msg_id, source, text = str(row.get("msg_id") or ""), str(row.get("source") or ""), row["content"]
             words = row.get("words", text)  # the exact text a rendered row was delivered as; the rendering stays
-            client, identity = str(row.get("client_message_id") or ""), row_identity(row)
+            client = str(row.get("client_message_id") or "")
             if source in CORPUS_SCHEDULE_SOURCES:  # the assignment's text, carried whole beside the words, never theirs
                 keep_schedule_text(schedule_text, row)
                 continue
@@ -1038,15 +1034,16 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                 source, text = row["source"], row["content"]
                 words = row.get("words", text)
                 mail_kind = trusted_mail_kind(row.get("mail_kind"), source=source)
+            identity = row_identity(row)
             if (same := named(identity, words, owner, row, raw=raw)) is not None or not identity and words in texts[owner] and not door:
-                if same and owner and row.get("row_sha256"):  # a delivered copy verified its chat row: shown, never adopted
-                    fill(identity, msg_id, delivered={key: row[key] for key in DELIVERED_KEYS if row.get(key)}, stamp=accepted_answer_stamp(row, retained=True))
-                elif same and owner and row.get(COPY_EVENT):  # the event this pass proved for the row a line listed
-                    fill(identity, msg_id, copied=copy_facts(row), stamp=accepted_answer_stamp(row, retained=True))
-                elif same and owner:
-                    fill(identity, msg_id, stamp=accepted_answer_stamp(row, retained=True))
+                if same and owner:
+                    # Show the verified delivery beside its listed twin, or supply the copy event this pass proved.
+                    fill(identity, msg_id, stamp=accepted_answer_stamp(row, retained=True),
+                         delivered={key: row[key] for key in DELIVERED_KEYS if row.get(key)} if row.get("row_sha256") else None,
+                         copied=copy_facts(row) if not row.get("row_sha256") and row.get(COPY_EVENT) else None)
                 continue
-            texts[owner].add(words)
+            if not isinstance(identity, tuple):
+                texts[owner].add(words)
             if owner:
                 ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
                 # An answer to the predecessor's own card reads that card from its own record.
@@ -1089,7 +1086,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
         unread_complete=unread_complete, open_relays=base_relays, gaps=gaps)
     # Recapture missing rows under the same identity rules. Exact mail outranks its presentation; the chat
     # row a delivered copy verified appears beside it (delivered), never in place of its identity.
-    captured = _captured_owner_corpus(result, container, gaps)
+    captured = captured_owner_corpus(result, container, gaps)
     corpus_pass(captured, "retained_owner_corpus_row_malformed")
     limits.extend(waiting_answer_context(metadata, started, captured))
     original, later = _apply_answer_limits(openings, original, later, limits)

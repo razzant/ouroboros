@@ -580,7 +580,7 @@ def test_representative_checkpoint_io_is_measured_not_promised(tmp_path):
           f"parts={stats['parts_written']} encode_ms={stats['encode_ms']} write_ms={stats['write_ms']} total_s={elapsed:.3f}")
 
 
-@pytest.mark.parametrize("start", ["first", "restored", "emptied", "unfrozen", "unusable", "busy",
+@pytest.mark.parametrize("start", ["first", "restored", "emptied", "unfrozen", "unusable", "busy", "busy_unattested",
                                   "helper_saved", "helper_empty", "helper_busy"])
 def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds(tmp_path, monkeypatch, start):
     """#3555: attempt 2 that restores nothing builds its held rows and open relays from its own record before its first
@@ -594,11 +594,11 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     write_task_result(tmp_path, task_id, "running")
     previous = _registry(tmp_path, monkeypatch, task_id, 1)
     previous._ctx._held_owner_messages, previous._ctx._open_relays = dict(kept), dict(relay)
-    if start == "busy":
+    if start in {"busy", "busy_unattested"}:
         previous._ctx._open_relays = {}  # attempt 1 closed the inherited relay's return address
     owner_relay.persist_held_state(previous._ctx)  # the record keeps what attempt 1 retained
     task = {"id": task_id}
-    if start not in {"first", "busy"}:
+    if start not in {"first", "busy", "busy_unattested"}:
         previous._ctx._held_owner_messages, previous._ctx._open_relays = map(dict, parked)  # its checkpoint parks another view
         wc.save_ready(SimpleNamespace(tools=previous, messages=[{"role": "user", "content": "go"}], llm_trace={"tool_calls": []},
                                      accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="no_tool"))
@@ -614,16 +614,16 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     if start.startswith("helper_"):
         registry._ctx.task_metadata = {"delegation_role": "subagent"}
         assert getattr(registry._ctx, "_held_owner_messages", None) is None
-    if start == "busy":
-        registry._ctx.task_metadata = dict(getattr(registry._ctx, "task_metadata", None) or {},
-                                           continuation={"owner_sources": {
-                                               "held_owner_messages": inherited, "open_relays": dict(relay)}})
+    if start in {"busy", "busy_unattested"}:
+        sources = {"held_owner_messages": inherited, "open_relays": dict(relay)}
+        registry._ctx.task_metadata = (continuation_metadata("predecessor", sources) if start == "busy"
+                                       else {"continuation": {"predecessor_task_id": "predecessor", "owner_sources": sources}})
     reads, first = [], {}
     own_state = owner_relay.owner_held_state.read_held_state
 
     def _read(ctx):
         reads.append(1)
-        if start in ("busy", "helper_busy") and len(reads) == 1:
+        if start in ("busy", "busy_unattested", "helper_busy") and len(reads) == 1:
             return None  # the first read is unavailable, not an empty record
         return own_state(ctx)
 
@@ -659,6 +659,8 @@ def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds
     elif start == "busy":
         assert (held, relays) == first["parked"] == ({**kept, **inherited}, {})
         assert first["reads"] == 2  # the retry settled the inherited view against its own record
+    elif start == "busy_unattested":
+        assert (held, relays) == first["parked"] == (kept, {}) and first["reads"] == 2
     elif start.startswith("helper_"):
         assert (held, relays) == first["parked"] == ({**parked[0], **kept}, parked[1])
         assert first["reads"] == (2 if start == "helper_busy" else 1)

@@ -1,15 +1,11 @@
 """How an answered card reads to every reader: my human's press is an act, their words are theirs.
 
-A card's labels and details are the asking task's text, written when it asked. A card the host wrote for that task (a
-secret request, a computer confirmation: ``host_written_card``) holds the program's words instead, and no quote takes
-them as the task's (``question_parts``). A press without words is my human's
-act of choosing one of them, never their words. Its corpus row carries ``owner_words.OWNER_PRESS``: still their
-input (counted by ``owner_input_revision``, owed a reply, carried to the same foci, read by Safety's card check),
-never cited or rendered as their words. Every model-facing text of an answer is built here and names whose text the
-label is: "your text" to the task that asked, "the text of task <asker>" to any other reader (a Continue successor,
-a late-answer head, a relayed or carried quote, consciousness, a reviewer, the room's history row). The chat bubble
-keeps ``{n}. {label}`` for display. Typed words stay verbatim. A press can name prior words by recorded time and address
-(``last_own_words``). The host states who wrote what and when without inferring what the press meant.
+Labels and details belong to the asking task at question time. For host-written cards (secret requests and computer
+confirmations, ``host_written_card``), ``question_parts`` attributes them to the program. A wordless choice is
+``owner_words.OWNER_PRESS``: counted by ``owner_input_revision``, owed a reply, carried to the same foci and read by
+Safety, never rendered or cited as authored words. All model-facing renderings here name the label's author: "your
+text" to the asker, "the text of task <asker>" to every other reader. The bubble's ``{n}. {label}`` is for display.
+Typed words stay verbatim. ``last_own_words`` can identify earlier words by time and address. No meaning is inferred.
 """
 
 from __future__ import annotations
@@ -420,10 +416,10 @@ def unrecorded_entry_input(typed: Mapping) -> dict:
 
 def unrecorded_form_key(row: Mapping) -> tuple[Any, Any, str] | None:
     """Data to compare only after two readings already name one owner input; the host's notice alone omits it."""
-    if row.get("source") != OWNER_CARD_INPUT:
-        return None
     card = _card_fields(row)
-    if isinstance(card.get("entered_fields"), list) or not isinstance(values := card.get("submitted_values"), Mapping):
+    source = row.get("source")
+    if (source != OWNER_CARD_INPUT and not entry_unrecorded(source, card)
+            or isinstance(card.get("entered_fields"), list) or not isinstance(values := card.get("submitted_values"), Mapping)):
         return None
     return (card.get("card_id"), card.get("pressed_label") or card.get("pressed"),
             json.dumps(dict(values), sort_keys=True))
@@ -563,15 +559,20 @@ def word_spans(text: str, target: Mapping) -> tuple[str, ...]:
     return (text,)
 
 
-def living_card_input(row: Any, root: Any = None) -> dict:
+def living_card_input(row: Any, root: Any = None, *, embedded_only: bool = False) -> dict:
     """The submitted values or wordless action and its card. Older mail may carry only the store identity; where its
     store no longer holds the submission, the row's own text stays whole beside the host's notice, as data. A
     snapshot's ``form`` is True for a form and False for a button; an older one without it tells neither apart, so
-    such a press claims neither words nor their absence."""
-    from ouroboros.card_store import living_submission
+    such a press claims neither words nor their absence. ``embedded_only`` compares facts already in memory."""
+    from ouroboros.card_store import late_press_ref, living_submission
     from ouroboros.owner_source import answer_submission_key
 
-    submission = living_submission(row, root)
+    if embedded_only:
+        ref = late_press_ref(_mapping(row).get("card_press")) or {}
+        submission = ((ref["card_id"], ref["task_id"], ref["submission"], ref["request_id"])
+                      if "submission" in ref else None)
+    else:
+        submission = living_submission(row, root)
     if submission is None:
         return {}
     card_id, asker, snap, request = submission
