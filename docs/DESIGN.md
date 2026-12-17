@@ -2907,7 +2907,7 @@ published fact carries one.
 uncontrolled) and reads `fallback from Settings claude-opus-5.5 since 02:14`; what it left (`left gpt-6-astra`) and
 any non-Standard tier follow outside it, parted by gaps, wrapping, never clipped. Its popover says when it left
 and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
-`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, else the
+`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, a refusal in words, else the
 server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
 paid calls until it answers — omitted when the control sets `can_wait: false`, e.g. Presence turns that cannot park on
 a wait card) and **Keep** (the fallback becomes the work's own choice). Amber ends when the server's fact says so,
