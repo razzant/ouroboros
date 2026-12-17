@@ -238,6 +238,37 @@ def test_a_commit_no_branch_holds_returns_from_the_saved_bundle_after_git_collec
     assert _git(copies[1], "show", f"{tip}:work.txt") == "committed\n"
 
 
+@pytest.mark.parametrize("held_by", ["project_moved_onto_it", "newer_project_commit"])
+def test_a_detached_commit_the_project_already_holds_lets_the_copy_go(copies, held_by):
+    """The copy stands on a commit its branch does not name and the project's own branch does: nothing is missing from
+    the project, the other work of the copy is saved, and the copy goes like any other."""
+    path = Path(_copy(copies).path)
+    made_in = path if held_by == "project_moved_onto_it" else copies[1]
+    _git(path, "checkout", "-q", "--detach")
+    (made_in / "work.txt").write_bytes(b"committed\n")
+    _git(made_in, "add", "work.txt")
+    _git(made_in, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work", "--no-verify")
+    tip = _git(made_in, "rev-parse", "HEAD").strip()
+    _git(copies[1], "merge", "-q", "--ff-only", tip)
+    _git(path, "checkout", "-q", "--detach", tip)
+    (path / "late.txt").write_bytes(b"not committed\n")
+    assert _sweep(copies) == [1, {}] and not path.exists()
+    assert b"not committed\n" in _saved(copies).values()
+
+
+def test_a_copy_one_look_missed_is_never_deleted_without_its_save(copies, monkeypatch):
+    """A check that saw no folder saved nothing. If the folder stands when the removal looks again, the pass keeps it
+    and names that; the next pass saves it and it goes."""
+    path, seen = _working_copy(copies), Path.is_dir
+    missed = [path]
+    monkeypatch.setattr(Path, "is_dir", lambda self, **kw: False if self in missed and not missed.remove(self) else seen(self, **kw))
+    reasons: dict = {}
+    report = sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False, reasons=reasons)
+    assert not missed and (report["removed"], reasons) == (0, {str(path): "changed"})
+    assert (path / "new.txt").is_file() and not _saved(copies) and "retiring" not in sw._record_at(path, copies[0])
+    assert _prune(copies)["removed"] == 1 and b"the helper's file\n" in _saved(copies).values()
+
+
 def test_a_file_changed_after_a_good_capture_stays(copies):
     """Edits after capture are auto-captured into sources.sqlite with exact updated bytes before release."""
     from ouroboros import task_source_store as tss

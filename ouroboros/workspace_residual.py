@@ -419,11 +419,10 @@ def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> b
     """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry), or an ignored ``HEAD``
     beside ``objects/`` and ``refs/`` (Git lists a bare repository file by file): held, never released, except in a
     receipted review seat, which goes without it (``prepare_review_seat_release``)."""
-    from ouroboros.work_domain import is_dir, lexists
-
     entry = pathlib.Path(workspace_root) / str(rel_path).rstrip("/")
-    return lexists(entry / ".git") or (
-        entry.name == "HEAD" and is_dir(entry.parent / "objects") and is_dir(entry.parent / "refs"))
+    if os.path.lexists(entry / ".git"):
+        return True
+    return entry.name == "HEAD" and (entry.parent / "objects").is_dir() and (entry.parent / "refs").is_dir()
 
 
 def _branch_may_hold_commits(row: Dict[str, Any], base: str, *, run: Any = None) -> bool:
@@ -477,10 +476,8 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
 
 def _ignored_size(entry: pathlib.Path) -> int:
     """One ``lstat``: a regular file's size or a link's own, 0 for anything else or an entry that cannot be read."""
-    from ouroboros import work_domain
-
     try:
-        seen = work_domain.lstat(entry)
+        seen = entry.lstat()
     except OSError:
         return 0
     return seen.st_size if stat.S_ISREG(seen.st_mode) or stat.S_ISLNK(seen.st_mode) else 0
@@ -617,7 +614,7 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
     if row.get("retiring"):
         if cause := worktree_removal.plain_retry_refusal(row, path, resolved_data, run=run, index_control=index_control):
             return {**keep, "cause": cause}
-        return {"remove": True, "keep_branch": row["retirement"]["keep_branch"], "reason": "retry_retirement"}
+        return {"remove": True, "keep_branch": row["retirement"]["keep_branch"], "reason": "retry_retirement", "retirement": row["retirement"]}
     try:
         work = keep["work"] = safe_checkout_work(path, run=run, index_control=index_control)  # also read by the discard offer
         if not work.get("tip"):

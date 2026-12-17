@@ -1442,8 +1442,7 @@ def remove_worktree(
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
                      reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
-    """Recheck the row and branch under the record and Keep gates; record the verdict's ``retirement`` before any unlink.
-    ``root`` is this copy's own (``_resolve_root`` with its path), the same one ``holds`` judged it by."""
+    """Recheck the row and branch under the gates; mark the verdict's ``retirement`` before any unlink. ``root``: this copy's own."""
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
@@ -1459,11 +1458,12 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 reasons[str(wt_path)] = why
                 return False
             branch = holds(match, branch) if holds else branch
-            if branch is None:
-                return False
-            remove = _deletable(wt_path, root) and work_domain.exists(wt_path)
+            remove = branch is not None and _deletable(wt_path, root) and work_domain.exists(wt_path)
             checkpoint()  # holds and the path proof may finish after Stop
             proof = (verdict or {}).get("retirement")  # none: an explicit teardown or discard, which saved nothing
+            if branch is None or (remove and verdict is not None and not proof and match.get("kind") != _KIND_BODY_CANDIDATE):
+                reasons.setdefault(str(wt_path), "changed")  # its check saw no folder to save, and one stands here now
+                return False
             marking = remove and not match.get("retiring") and (proof or match.get("kind") == _KIND_BODY_CANDIDATE)
             if marking:
                 _put_record({**match, "retiring": True, "retirement": proof}, data_dir, fsync=True)
