@@ -308,8 +308,7 @@ def capture_git_commits(
     try:
         with _private_scratch(path, "obo-residual-bundle-") as private:
             tmp_bundle = private / "commits.bundle"
-            # One packing thread: a save repeated after a later row failed must meet its own bytes.
-            b_res = _git(path, "-c", "pack.threads=1", "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
+            b_res = _git(path, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
             if b_res.returncode != 0:
                 raise ResidualCaptureRefused("commits_unprotected", f"bundle create failed for {rev_spec}")
             _git(path, "bundle", "verify", str(tmp_bundle), env=op_env)
@@ -452,24 +451,24 @@ def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tu
 
 
 def _put_verified_bytes(data_root: pathlib.Path, tid: str, rel_path: str, payload: bytes, *,
-                        source_id: str, c_path: Optional[pathlib.Path], keep_saved: bool = False) -> List[Any]:
+                        source_id: str, c_path: Optional[pathlib.Path]) -> List[Any]:
     from ouroboros import task_source_export, task_source_store as tss
 
     task_source_export.validate_container_namespace(rel_path, RESIDUAL_CATEGORY)
     res = tss.put_source(data_root, tid, rel_path, payload, category=RESIDUAL_CATEGORY,
-                         source_id=source_id, container_path=c_path, conflict_on_diff=keep_saved)
+                         source_id=source_id, container_path=c_path)
     if not tss.verify_source_sha256(data_root, tid, rel_path, res["sha256"], res["size"], container_path=c_path):
         raise ValueError(f"residual readback verification failed: {rel_path}")
     return [str(res["sha256"]), int(res["size"])]
 
 
 def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_path: pathlib.Path, *,
-                       source_id: str, c_path: Optional[pathlib.Path], keep_saved: bool = False) -> Tuple[str, int]:
+                       source_id: str, c_path: Optional[pathlib.Path]) -> Tuple[str, int]:
     from ouroboros import task_source_export, task_source_store as tss
 
     task_source_export.validate_container_namespace(rel_path, RESIDUAL_CATEGORY)
     res = tss.put_source_file(data_root, tid, rel_path, file_path, category=RESIDUAL_CATEGORY,
-                              source_id=source_id, container_path=c_path, conflict_on_diff=keep_saved)
+                              source_id=source_id, container_path=c_path)
     if not tss.verify_source_sha256(data_root, tid, rel_path, res["sha256"], res["size"], container_path=c_path):
         raise ValueError(f"residual blob readback verification failed: {rel_path}")
     return str(res["sha256"]), int(res["size"])
@@ -497,9 +496,8 @@ def capture_workspace_to_container(
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``.
     ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot read)
-    is left out and the others are saved; a write the store refuses still raises. ``saved`` makes this the one save a
-    removal answers to (``saved_capture``): it receives the digest and size of each row the manifest does not name,
-    and a row already saved with other bytes refuses the capture."""
+    is left out and the others are saved; a write the store refuses still raises. ``saved`` receives the digest and
+    size of each row the manifest does not name, for the removal that answers to this save (``saved_capture``)."""
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
@@ -542,19 +540,19 @@ def capture_workspace_to_container(
             r_bytes = _ignored_receipt_bytes(path, ignored)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
 
-        rows, where = {} if saved is None else saved, {"c_path": c_path, "keep_saved": saved is not None}
+        rows = {} if saved is None else saved
         for patch_name, raw_patch in (("tracked.patch", patch_bytes), ("staged.patch", staged_bytes),
                                       ("working.patch", working_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes)):
             if raw_patch:
                 rel = f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}"
-                rows[rel] = _put_verified_bytes(data_root, tid, rel, raw_patch, source_id=f"{source_tag}-{patch_name}", **where)
+                rows[rel] = _put_verified_bytes(data_root, tid, rel, raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path)
         for rel, stage_file, blob_rel in staged_files:
-            sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=utils.path_for_prose(rel)[:160], **where)
+            sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=utils.path_for_prose(rel)[:160], c_path=c_path)
             if (sha, fsize) != (entries[rel]["sha256"], entries[rel]["size"]):
                 raise ValueError(f"staged blob mismatch after verification: {rel}")
-        rows[m_rel] = _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", **where)
+        rows[m_rel] = _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path)
         if r_bytes is not None:
-            rows[receipt_rel] = _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", **where)
+            rows[receipt_rel] = _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", c_path=c_path)
 
     return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_ignored": len(ignored), **({"bundle": bundle_rel} if bundle_rel else {})}
 
@@ -587,8 +585,9 @@ def saved_capture(data_root: pathlib.Path, row: Dict[str, Any], retirement: Dict
 def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False, run: Any = None,
                        index_control: Optional[IndexControl] = None, owed: Any = None) -> Dict[str, Any]:
     """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews).
-    A refusal names its ``reason`` and, when known, the exact ``cause``. ``prepare`` saves the copy's work once and
-    returns the ``retirement`` its record takes before the first unlink; a copy already ``retiring`` is judged by it."""
+    A refusal names its ``reason`` and, when known, the exact ``cause``. ``prepare`` saves the copy's work and returns the
+    ``retirement`` its record takes before the first unlink: an unmarked copy is whole, so each pass saves it afresh; one
+    already ``retiring`` is judged by its save and never captured again."""
     from ouroboros import worktree_removal
     from ouroboros.delegate_custody_reconcile import open_runs
     from ouroboros.headless import current_workspace_manifest

@@ -665,25 +665,24 @@ def _file_digest(path: pathlib.Path) -> Tuple[str, int]:
 
 def put_source(
     drive_root: Any, task_id: str, rel_path: Any, data: bytes, *, category: str,
-    source_id: str, container_path: Any = None, conflict_on_diff: bool = False,
+    source_id: str, container_path: Any = None,
 ) -> Dict[str, Any]:
     """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication.
 
-    An existing identical row is reused without reading it back; ``conflict_on_diff`` refuses to replace a
-    different one (``SourcePathConflict``).
+    An existing identical row is reused without reading it back.
     """
     norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(raw_bytes),
-                            digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes), category=category,
-                            source_id=source_id, container_path=container_path, conflict_on_diff=conflict_on_diff)
+                            digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes),
+                            category=category, source_id=source_id, container_path=container_path)
 
 
 def put_source_file(
     drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path, *, category: str,
-    source_id: str, container_path: Any = None, conflict_on_diff: bool = False,
+    source_id: str, container_path: Any = None,
     digest: Optional[str] = None, size: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Stream ``file_path`` into ``sources.sqlite`` in bounded memory (``conflict_on_diff`` as ``put_source``).
+    """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
 
     A caller that already hashed the file passes ``digest`` and ``size`` and the file is read once more, to chunk
     it (the chunking pass still checks those bytes); otherwise it is hashed here first. Non-checkpoint file sources
@@ -694,7 +693,7 @@ def put_source_file(
         digest, size = _file_digest(src)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_chunks(src), digest=digest, size=int(size),
                             category=category, source_id=source_id, container_path=container_path,
-                            conflict_on_diff=conflict_on_diff, sparse_loose=category != CHECKPOINT_CATEGORY)
+                            sparse_loose=category != CHECKPOINT_CATEGORY)
 
 
 def put_sources(

@@ -3,6 +3,7 @@ record cannot be read, and any byte during a preview."""
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -695,21 +696,44 @@ def test_an_interrupted_removal_holds_by_name_what_its_first_save_does_not_cover
     assert not path.exists() and _saved(copies) == first
 
 
-def test_a_save_never_replaces_a_different_one_and_the_same_one_is_met_again(copies):
-    """A pass that saved but did not get to mark the copy leaves its save: the same tree meets it, another is refused."""
-    from ouroboros import workspace_residual as proof
-
+@pytest.mark.parametrize("meanwhile", ["nothing", "edited", "ignored_file", "repacked"])
+def test_a_whole_copy_saved_but_never_marked_is_saved_afresh_and_goes(copies, monkeypatch, meanwhile):
+    """A pass that ended between the save and the mark unlinked nothing: the tree is whole, so the next pass saves it as
+    it stands now, at the same address, and it goes. Only a marked copy answers to its first save."""
     path = _working_copy(copies)
-    row = sw._record_at(path, copies[0])
-    assert proof.plain_copy_verdict(row, copies[0], prepare=True)["remove"] is True
+    if meanwhile == "repacked":  # Git may pack the same commits into other bytes once the source was repacked
+        _git(path, "checkout", "-q", "--detach")
+        for turn in range(4):
+            for name in range(18):
+                lines = [f"line {line} {line * 7919 % 9973}" for line in range(40 + name)]
+                lines[(name * 3 + turn * 7) % 40] = f"edit {name} {turn}"
+                (path / f"part{name}.txt").write_text("\n".join(lines), encoding="utf-8")
+            _git(path, "add", "-A")
+            _git(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", f"turn {turn}", "--no-verify")
+    put = sw._put_record
+
+    def full(row, *args, **kwargs):
+        if row.get("retiring"):
+            raise OSError(errno.ENOSPC, "no space left for the mark")
+        return put(row, *args, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(sw, "_put_record", full)
+        with pytest.raises(OSError):
+            _prune(copies)
     first = _saved(copies)
-    (path / "a.txt").write_bytes(b"another edit\n")
-    reasons: dict = {}
-    assert sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
-                            reasons=reasons)["removed"] == 0
-    assert reasons == {str(path): "capture_unproven"} and _saved(copies) == first
-    (path / "a.txt").write_bytes(b"the helper's edit\n")
-    assert _prune(copies)["removed"] == 1 and _saved(copies) == first
+    assert first and not sw._record_at(path, copies[0]).get("retiring") and (path / "new.txt").is_file()
+    if meanwhile == "edited":
+        (path / "a.txt").write_bytes(b"another edit\n")
+    elif meanwhile == "ignored_file":
+        (path / "late.tmp").write_bytes(b"late")
+    elif meanwhile == "repacked":
+        _git(copies[1], "gc", "-q", "--prune=now")
+    assert _sweep(copies) == [1, {}] and not path.exists()
+    last = _saved(copies)
+    assert last.keys() >= first.keys() and (meanwhile != "nothing" or last == first)
+    assert (b"another edit\n" in last.values()) is (meanwhile == "edited")
+    assert ("late.tmp" in _released_ignored(copies)) is (meanwhile == "ignored_file")
 
 
 def test_the_owners_free_and_the_background_pass_meet_on_one_copy(copies, monkeypatch):
