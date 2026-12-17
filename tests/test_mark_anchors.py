@@ -239,6 +239,49 @@ def test_an_enable_tools_that_opens_no_marked_schema_leaves_the_mark_for_the_cal
     assert shown[1].startswith("fixture_probe output\n\n⚠️ Mark I tied to fixture_probe (") and "EARLY_LESSON" in shown[1]
 
 
+@pytest.mark.parametrize("case", ["refused-first", "two-schema-reads", "mark-between-opens"])
+def test_each_enable_tools_of_one_batch_carries_the_marks_of_the_schemas_it_opened(tmp_path, monkeypatch, case):
+    """A batch runs every call before any result is delivered: each enable_tools row still carries only the marks of
+    the tools that call opened, and a mark made between two openings meets the later one."""
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    ctx = ctx_for(tmp_path)
+    assert mark(ctx, "PROBE_LESSON", {"tool": "fixture_probe"})["ok"]
+    if case == "two-schema-reads":
+        assert mark(ctx, "OTHER_LESSON", {"tool": "fixture_other"})["ok"]
+    registry = _probe_registry(tmp_path, monkeypatch, ctx)
+    bind_resident_schemas(registry, [registry.get_schema_by_name(name) for name in ("enable_tools", "call_tool")],
+                          gateway=True)
+    node = json.loads(_chronicle_write(ctx, kind="note", text="a later lesson"))["node_id"]
+    batch = {"refused-first": [("enable_tools", {"tools": "no_such_tool"}), ("enable_tools", {"tools": "fixture_probe"})],
+             "two-schema-reads": [("enable_tools", {"tools": "fixture_probe", "schema_only": True}),
+                                  ("enable_tools", {"tools": "fixture_other", "schema_only": True})],
+             "mark-between-opens": [("enable_tools", {"tools": "fixture_probe"}), ("memory_mark", {
+                 "text": "OTHER_LESSON", "node_id": node, "anchor": {"tool": "fixture_other"}}),
+                 ("enable_tools", {"tools": "fixture_other"})]}[case]
+    anchored_note(ctx, "list_files", {})  # a warmed task: the marks are cached before the batch
+    calls = [{"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+             for i, (name, args) in enumerate(batch)]
+    messages, executor = [{"role": "assistant", "content": "", "tool_calls": calls}], StatefulToolExecutor()
+    try:
+        handle_tool_calls(calls, registry, tmp_path / "logs", ctx.task_id, executor, messages,
+                          {"tool_calls": [], "reasoning_notes": []}, lambda _text: None)
+    finally:
+        executor.shutdown()
+    shown = {row["tool_call_id"]: row["content"] for row in messages if row.get("role") == "tool"}
+    first, last = shown["c0"], shown[f"c{len(calls) - 1}"]
+    if case == "refused-first":
+        assert "PROBE_LESSON" not in first and "PROBE_LESSON" in last, shown
+    elif case == "two-schema-reads":
+        assert "PROBE_LESSON" in first and "OTHER_LESSON" not in first, shown
+        assert "OTHER_LESSON" in last and "PROBE_LESSON" not in last, shown
+    else:
+        assert "PROBE_LESSON" in first and "OTHER_LESSON" not in first and "LESSON" not in shown["c1"], shown
+        assert "OTHER_LESSON" in last and "PROBE_LESSON" not in last, shown
+    assert not getattr(ctx, "_schemas_opened", None)  # every opening was taken by its own row
+
+
 @pytest.mark.parametrize("anchored", [False, True], ids=["control", "anchored"])
 def test_a_marked_extension_effect_keeps_its_receipt_for_result_review(tmp_path, monkeypatch, anchored):
     """A mark on an extension action reaches the mind, and result review still reads that call's

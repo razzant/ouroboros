@@ -404,11 +404,14 @@ def _read_schema(registry: "ToolRegistry", ctx: Any, name: str, resident) -> str
 
 
 def _note_opened(ctx: Any, names) -> None:
-    """Names whose schema this enable_tools result shows or loads, kept on the task context for its host note
-    (``mark_anchors.anchored_note`` reads and clears ``_schemas_opened``); never part of the result."""
+    """Names whose schema this enable_tools call shows or loads, kept on the task context under the running call's
+    id for that call's host note (``mark_anchors.anchored_note`` takes its own call's entry of ``_schemas_opened``);
+    never part of the result."""
+    from ouroboros.tool_call_log import current_tool_call_id
+
     if ctx is not None and names:
-        opened = getattr(ctx, "_schemas_opened", None) or set()
-        opened.update(names)
+        opened = getattr(ctx, "_schemas_opened", None) or {}
+        opened.setdefault(current_tool_call_id(), set()).update(names)
         setattr(ctx, "_schemas_opened", opened)
 
 

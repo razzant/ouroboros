@@ -5,9 +5,9 @@ call's arguments must contain, or a file or directory path a call names. The hos
 compares literally and adds the mark's own words, once per task, as a delivery note
 trailing a result the mind is shown (``loop_tool_execution.process_tool_results``): a mark
 tied to a tool alone rides the enable_tools result that shows or loads that tool's schema
-(``tool_discovery`` records the names it opened on the context); any other mark, and a tool
-called without its schema being opened (a standing tool, a direct ``call_tool``), trails the
-first matching call's result. The
+(``tool_discovery`` records the names it opened on the context per call); any other mark,
+and a tool called without its schema being opened (a standing tool, a direct ``call_tool``),
+trails the first matching call's result. The
 batch is measured with it, the trace keeps the clean result beside it as the retained
 producer payload (the ``tool_result`` host-note contract), and the host readers that
 parse a result (acknowledgements, wake exposure, receipts) read it without the note. It
@@ -165,9 +165,10 @@ def _anchored_marks(ctx: Any) -> List[Dict[str, Any]]:
     return marks
 
 
-def anchored_note(ctx: Any, tool: str, args: Any) -> str:
+def anchored_note(ctx: Any, tool: str, args: Any, call_id: str = "") -> str:
     """The host note for the anchored marks this call meets for the first time in the task, or ``""``: for an
-    enable_tools call also the ``{tool}`` marks of the tools whose schema it opened."""
+    enable_tools call also the ``{tool}`` marks of the tools whose schema that call (``call_id``) opened; names
+    recorded outside any call scope (a direct call) go to the first enable_tools row that has none of its own."""
     if ctx is None:
         return ""
     try:
@@ -179,9 +180,10 @@ def anchored_note(ctx: Any, tool: str, args: Any) -> str:
             delivered = set()
             setattr(ctx, _DELIVERED_ATTR, delivered)
         opened = set()
-        if tool == "enable_tools":  # names its call opened (``tool_discovery._note_opened``), taken once
-            opened = getattr(ctx, "_schemas_opened", None) or set()
-            setattr(ctx, "_schemas_opened", None)
+        if tool == "enable_tools":  # names this call opened (``tool_discovery._note_opened``), taken once
+            by_call = getattr(ctx, "_schemas_opened", None) or {}
+            opened = by_call.pop(str(call_id or ""), None) or by_call.pop("", None) or set()
+            setattr(ctx, "_schemas_opened", by_call or None)
         notes = []
         for mark in _anchored_marks(ctx):
             mark_id, anchor = str(mark.get("id") or ""), mark["anchor"]

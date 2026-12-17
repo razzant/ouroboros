@@ -153,8 +153,8 @@ def delivery_notes(ctx: Any, results: Sequence[Mapping[str, Any]]) -> list:
         if batch_member_not_started(row):
             notes.append(DeliveryNote())
             continue  # a placeholder must not consume a one-time mark on the action
-        view = (getattr(row.get("tool_result"), "meta", None) or {}).get("read_view") or {}
-        notes.append(DeliveryNote(anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}), read_contact(
+        view, call = (getattr(row.get("tool_result"), "meta", None) or {}).get("read_view") or {}, row.get("tool_call_id")
+        notes.append(DeliveryNote(anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}, call), read_contact(
             ctx, view["target"]) if ctx is not None and row["fn_name"] == "read_file" and view.get("target") else ""))
     return notes
 
