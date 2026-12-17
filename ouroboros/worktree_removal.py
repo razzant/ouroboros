@@ -430,7 +430,8 @@ def plain_retry_refusal(row: Dict[str, Any], path: Path, data_root: Path, *, run
             checkpoint()
             if os.path.lexists(path / rel) and not (
                     _saved_survivor(path / rel, files[rel]) if rel in files else
-                    rel in released and residual._ignored_size(path / rel) == released[rel]):
+                    rel in released and residual._ignored_size(path / rel) == released[rel]
+                    and not residual.is_nested_repository_entry(path, rel)):
                 return "changed"
         return ""
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):

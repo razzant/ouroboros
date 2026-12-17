@@ -225,6 +225,8 @@ def _put_record(row: Dict[str, Any], data_dir: Optional[Any] = None, fsync: bool
     file = _record_file(row["path"], data_dir)
     file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(file, row, trailing_newline=True, fsync=fsync)
+    if fsync:
+        fsync_folder(file.parent)  # its name too, before anything it explains is deleted
 
 
 def _drop_record(path: Any, data_dir: Optional[Any] = None) -> None:

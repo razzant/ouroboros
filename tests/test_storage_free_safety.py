@@ -634,7 +634,7 @@ def _saved(env, task_id="finished"):
 
 
 def _working_copy(env):
-    """A finished copy with a tracked edit, an untracked file, a link, an ignored file and an untouched tracked file."""
+    """A finished copy with a tracked edit, an untracked file, an ignored file and an untouched tracked file."""
     (env[1] / "still.txt").write_bytes(b"untouched\n")
     _git(env[1], "add", "still.txt")
     _git(env[1], "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "second file")
@@ -643,14 +643,18 @@ def _working_copy(env):
     (path / "a.txt").write_bytes(b"the helper's edit\n")
     (path / "new.txt").write_bytes(b"the helper's file\n")
     (path / "cache.tmp").write_bytes(b"ignored")
-    (path / "link").symlink_to("elsewhere")
     return path
 
 
-@pytest.mark.parametrize("gone", [(), ("a.txt", "new.txt", "link"), ("a.txt", ".gitignore", ".git"), None],
-                         ids=["marked", "work_unlinked", "git_link_unlinked", "all_unlinked"])
+@pytest.mark.parametrize("gone", [(), ("a.txt", "new.txt"), ("link",), ("a.txt", ".gitignore", ".git"), None],
+                         ids=["marked", "work_unlinked", "link_unlinked", "git_link_unlinked", "all_unlinked"])
 def test_a_removal_cut_off_by_a_process_end_finishes_later_with_the_first_save_byte_identical(copies, gone):
     path = _working_copy(copies)
+    if gone == ("link",):  # the one case that needs a symbolic link, which Windows may not grant
+        try:
+            (path / "link").symlink_to("elsewhere")
+        except OSError:
+            pytest.skip("this account may not make symbolic links")
     _sweep(copies, gone, dies=True)
     first, row = _saved(copies), sw._record_at(path, copies[0])
     assert row["retiring"] and set(row["retirement"]["saved"]) == {name for name in first if "/blobs/" not in name}
@@ -658,7 +662,7 @@ def test_a_removal_cut_off_by_a_process_end_finishes_later_with_the_first_save_b
     assert not any(unmarked in name for name in first), "a body that ignores the mark saves a remnant elsewhere"
     assert {b"the helper's edit\n", b"the helper's file\n"} <= set(first.values()) and path.exists() is (gone is not None)
     manifest = next(json.loads(raw) for name, raw in first.items() if name.endswith("/manifest.json"))
-    assert manifest["files"]["link"] == {"type": "symlink", "target": "elsewhere"}
+    assert manifest["files"].get("link") == ({"type": "symlink", "target": "elsewhere"} if gone == ("link",) else None)
     for device in (0, 2):  # the machine restarted meanwhile and numbers its volumes anew
         row["retirement"]["subject"]["checkout"][device] += 1
     sw._put_record(row, copies[0])
@@ -799,6 +803,34 @@ def test_a_save_that_landed_loose_beside_a_damaged_container_finishes_the_remova
         manifest.write_bytes(first[manifest])
     assert _sweep(copies) == [1, {}] and not path.exists()
     assert {file: file.read_bytes() for file in loose.rglob("*") if file.is_file()} == first
+
+
+def test_a_repository_that_took_the_place_of_a_released_entry_holds_the_remnant(copies):
+    """An ignored entry's receipt holds a size alone, and a folder measures as none: a repository made where an empty
+    ignored file stood is held, as it would have been before the save; without it the same remnant goes."""
+    path = _working_copy(copies)
+    (path / "empty.tmp").write_bytes(b"")
+    _sweep(copies, ("a.txt", "empty.tmp"), dies=True)
+    _init_repo(path / "empty.tmp")
+    assert _sweep(copies) == [0, {str(path): "changed"}] and (path / "empty.tmp" / ".git").is_dir()
+    sw._force_rmtree(path / "empty.tmp")
+    assert _sweep(copies) == [1, {}] and not path.exists()
+
+
+def test_the_mark_is_on_disk_by_name_before_the_first_file_goes(copies, monkeypatch):
+    """The record's new bytes are synced with its file; its folder is synced too, so a power cut cannot keep the
+    deletions and lose the mark that explains them."""
+    path, steps = _working_copy(copies), []
+    record, remove, sync = sw._record_file(path, copies[0]), sw._force_rmtree, sw.fsync_folder
+
+    def synced(folder):
+        steps.append((folder, json.loads(record.read_bytes()).get("retiring")))
+        return sync(folder)
+
+    monkeypatch.setattr(sw, "fsync_folder", synced)
+    monkeypatch.setattr(sw, "_force_rmtree", lambda target: steps.append("removal") or remove(target))
+    assert _prune(copies)["removed"] == 1
+    assert steps[:2] == [(record.parent, True), "removal"]
 
 
 @pytest.mark.parametrize("cause", ["record_busy", "record_unreadable"])
