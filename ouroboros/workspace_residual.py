@@ -831,7 +831,8 @@ def discard_unsaved_copy(
     from ouroboros import subagent_worktrees as sw
 
     reasons = {} if reasons is None else reasons
-    path, row, root = str(preview.get("path") or ""), dict(preview), sw._resolve_root(worktree_root)
+    path, row = str(preview.get("path") or ""), dict(preview)
+    root = sw._resolve_root(worktree_root, path)
     if sw._record_at(path, data_dir, op="discard_unsaved") != preview:
         reasons[path] = "changed"
         return False

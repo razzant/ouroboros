@@ -845,7 +845,7 @@ class FreeSpace:
                 if reason == "capture_unproven" and verdict.get("cause"):  # e.g. the folder Git could not list
                     item.cause = verdict["cause"]
                 if reason == "capture_unproven":  # the verdict's Git read, no second listing or size walk (the marker check still walks)
-                    offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False, **inventory)
+                    offer = discard_offer(row, root, live, _resolve_root(None, path), work=verdict.get("work"), walk=False, **inventory)
                     item.manual = None if offer["refusal"] else held_offer(offer)  # for the plan's life: the largest paths only
             groups.append(group)
         self._phase("other_folders")

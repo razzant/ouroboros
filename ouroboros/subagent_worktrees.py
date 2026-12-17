@@ -1426,7 +1426,7 @@ def remove_worktree(
         if (task_id and entry.get("task_id") == str(task_id)) or (want_path and entry.get("path") == want_path):
             match = entry
             break
-    root = _resolve_root(worktree_root, want_path)
+    root = _resolve_root(worktree_root, match["path"] if match else want_path)
     if match is None:
         # Unrecorded path: best-effort directory removal, but ONLY inside the
         # configured worktree root (never an arbitrary path supplied by a caller).
@@ -1440,14 +1440,13 @@ def remove_worktree(
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
                      reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
-    """Recheck the row and branch under the record and Keep gates; record the verdict's ``retirement`` before any unlink."""
+    """Recheck the row and branch under the record and Keep gates; record the verdict's ``retirement`` before any unlink.
+    ``root`` is this copy's own (``_resolve_root`` with its path), the same one ``holds`` judged it by."""
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
     reasons = {} if reasons is None else reasons
     wt_path = Path(match.get("path") or "")
-    if work_domain.is_work(wt_path):
-        root = _resolve_root(root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove_worktree", task_id=str(match.get("task_id") or ""),
                       timeout_sec=lock_wait_sec):
         if _record_at(wt_path, data_dir, op="remove_worktree") != match:
@@ -1511,7 +1510,6 @@ def prune_orphans(
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
     cutoff = age_cutoff(retention)
-    root = _resolve_root(worktree_root)
     chosen = None if only is None else {str(task_id) for task_id in only}
     entries = _records(data_dir, op="prune_orphans")
     scope = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
@@ -1546,7 +1544,6 @@ def prune_orphans(
         reasons[str(match.get("path") or "")] = verdict.get("refusal", "changed")
         return None
 
-    plain_branch = partial(plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
     removed = 0
     for preview in selected:
         path = str(preview.get("path") or "")
@@ -1578,9 +1575,11 @@ def prune_orphans(
             if answer is not False:
                 reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
                 continue
-        holds = partial(body_branch if path in verdicts else plain_branch, verdicts.setdefault(path, {}))
+        root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {})  # a plain copy's is filled by its check
+        holds = partial(body_branch, verdict) if path in verdicts else partial(
+            plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
         removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
-                                         reasons=reasons, verdict=verdicts[path]))
+                                         reasons=reasons, verdict=verdict))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 
