@@ -19,6 +19,14 @@ class DialogueMetaUnreadable(ValueError):
     """Existing cursor or nomination obligations cannot be safely interpreted."""
 
 
+MISSING_CURSOR = "the old cursor file is missing while legacy blocks exist"
+
+
+def missing_cursor(meta: dict[str, Any], *, has_blocks: bool) -> bool:
+    """The legacy writer could publish its first blocks before committing their cursor."""
+    return not meta and has_blocks
+
+
 def parse_meta(raw: bytes) -> dict[str, Any]:
     """The cursor's bytes as an object; unreadable bytes are never an empty cursor.
 
@@ -41,6 +49,12 @@ def parse_meta(raw: bytes) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise DialogueMetaUnreadable("Dialogue meta must be a JSON object")
     _pending(value)  # Corrupt obligations are refused, never read as none.
+    offset = value.get("last_consolidated_offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise DialogueMetaUnreadable("legacy cursor offset is invalid")
+    signature = value.get("chat_log_signature", {})
+    if not isinstance(signature, dict) or not isinstance(signature.get("first_line_sha256", ""), str):
+        raise DialogueMetaUnreadable("legacy cursor generation is invalid")
     return value
 
 

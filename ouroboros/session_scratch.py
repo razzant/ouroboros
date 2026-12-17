@@ -403,6 +403,7 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
     released. An unreadable or malformed record, a foreign, linked or non-directory path, or an
     incomplete removal is ``OSError``: the entry and its pointer wait for the next pass; no temp-root scan, link following or independent sweeper."""
     from ouroboros.force_remove import force_rmtree
+    from ouroboros.session_scratch_removal import remove_nonce_container
     from ouroboros.workspace_preflight import SEAT_SCRATCH_KEY_PREFIX
 
     retained: List[Dict[str, Any]] = []
@@ -411,7 +412,8 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         record = owner / "scratch.json"
         keyed = {"task_id": task_id} if task_id and not owner.name.startswith(SEAT_SCRATCH_KEY_PREFIX) else {}
         try:
-            path = recorded_scratch(record)
+            row = _scratch_record(record)
+            path = _recorded_scratch(record, row)
         except FileNotFoundError:  # a prior pass, or a person, already removed this scratch (never the record)
             continue
         except ScratchIdentityMismatch as exc:  # ownership unproven: kept, and so is its record, never deleted
@@ -430,13 +432,13 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         if hold is not None:
             retained.append({**hold, **keyed, "owner": owner, "path": str(path)})  # another's to keep: never deleted here
             continue
-        if work_domain.is_work(path):  # a work scratch is removed by the work domain, its identity checked above
+        if row.get("schema_version") == 2:
+            remove_nonce_container(path, SCRATCH_MARKER, verify=lambda: _recorded_scratch(record, row))
+        elif work_domain.is_work(path):
             work_domain.remove_tree(path)
-            if work_domain.exists(path):
-                raise OSError(f"session scratch removal incomplete: {path}")
-            continue
-        force_rmtree(path)
-        if os.path.lexists(path):
+        else:
+            force_rmtree(path)
+        if work_domain.lexists(path):
             raise OSError(f"session scratch removal incomplete: {path}")
     for nested in _nested_drives(drive):
         retained += release_session_scratch(nested, owed=owed, task_id=_layout_task(drive, nested), accept=accept)

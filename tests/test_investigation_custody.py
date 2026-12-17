@@ -12,6 +12,7 @@ from ouroboros.delegate_registration_policy import (
     independent_review_without_apply,
 )
 from ouroboros.subagents import delegated_run_shape
+from tests._private_scratch import assert_synthetic_scratch_sent, use_synthetic_temp_parent
 
 
 @pytest.mark.parametrize("facts,possible", [
@@ -507,6 +508,7 @@ def test_fresh_public_start_after_an_unretained_investigation_capture_keeps_evid
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     target, drive, entry, copy, handle = _real_investigation(tmp_path, monkeypatch)
     entry.invocation_id = "original-invocation"
     assert custody.record_started(drive, entry)
@@ -530,6 +532,10 @@ def test_fresh_public_start_after_an_unretained_investigation_capture_keeps_evid
         request, invocation = starts[0]
         assert request["access"] == access
         assert request["mode"] == ("ask" if access == "readonly" else "agent")
+        if access == "full":
+            assert_synthetic_scratch_sent(tmp_path, request)
+        else:  # This catalog does not offer workspace_write auxiliary roots.
+            assert not list((tmp_path / "temp").iterdir())
         runs = custody.replay(drive)
         assert runs["fresh-run"].invocation_id == invocation
         prior = runs[entry.run_id]

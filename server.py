@@ -715,12 +715,13 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             return server_boot.stopped_before_init(_watchdog_stop, BOOT)
         run_startup_phase(_loop_liveness, "startup:custody", _startup_custody_sweep)
         recovered_files = run_startup_phase(_loop_liveness, "startup:task_recovery", lambda: _run_startup_task_recovery(
-            DATA_DIR, REPO_DIR, skip_live_data=_pytest_default_real_data_dir,
-            prior_worker_pids=prior_worker_pids,
+            DATA_DIR, REPO_DIR, skip_live_data=_pytest_default_real_data_dir, prior_worker_pids=prior_worker_pids,
         ))
         _resume_interrupted_project_deletions()
-        run_startup_phase(_loop_liveness, "startup:prune", lambda: _startup_prune_sweeps(recovery_report=recovered_files,
-            saved_queue_gap=saved_queue.set_aside, preserve_task_sources=any(recovered_files[k] for k in ("unresolved", "protected", "errors"))))
+        run_startup_phase(_loop_liveness, "startup:prune", lambda: _startup_prune_sweeps(saved_queue_gap=saved_queue.set_aside,
+            preserve_task_sources=bool(
+            recovered_files.get("script_blockers", recovered_files["unresolved"])
+            or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_sentence(held_saved_work_count(PENDING))  # the last generation's fault, if one
         if restored_pending > 0 or interrupted_running or previous_fault:

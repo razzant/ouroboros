@@ -115,10 +115,14 @@ def terminal_custody_notice_text(result: Dict[str, Any]) -> str:
     return terminal_custody_notice(result, owner_row=True)
 
 
+def result_kept_internal(row: Dict[str, Any]) -> bool:
+    """The saved final text stays internal even if a live message or a host notice went out."""
+    return row.get("wake_silent") is True or schedule_report_run(row)
+
+
 def quiet_finish(row: Dict[str, Any]) -> bool:
     """A silent finish is quiet only when neither the mind nor the host sent a message."""
-    return ((row.get("wake_silent") is True or schedule_report_run(row))
-            and not row.get("owner_message_sent") and not terminal_host_notice_text(row))
+    return result_kept_internal(row) and not row.get("owner_message_sent") and not terminal_host_notice_text(row)
 
 
 def schedule_report_run(row: Dict[str, Any]) -> bool:
@@ -356,6 +360,16 @@ def presence_root_project_room(env_drive_root: Any, task: Dict[str, Any]) -> int
         log.warning("Project room of Presence root %s unreadable; its final stays owed for the room rule",
                     task.get("id"), exc_info=True)
         return None
+
+
+def recovered_final_already_sent(row: dict, event: dict) -> bool:
+    """Use the saved current-attempt receipt even after outbox eviction; neither another room nor an unknown is proof."""
+    from ouroboros.project_completion_facts import projected_delivery
+
+    sent = projected_delivery(row)
+    return (isinstance(sent, dict) and sent.get("state") == "delivered"
+            and type(sent.get("chat_id")) is int and sent["chat_id"] > 0
+            and sent["chat_id"] == event.get("chat_id") and sent.get("delivery_id") == event["delivery_id"])
 
 
 def prepare_terminal_send_event(

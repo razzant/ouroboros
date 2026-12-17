@@ -99,9 +99,9 @@ def test_cancel_file_outage_retains_intent_and_retries_dead_worker(split, monkey
     assert settled_off_loop(s.drive, s.task["id"], s.child)
 
 
-@pytest.mark.parametrize("cascade", [False, True])
-def test_owner_http_stop_over_a_dead_worker_retains_pending_intent(split, monkeypatch, cascade):
-    """A dead worker with unresolved file publication keeps its recorded Stop pending."""
+@pytest.mark.parametrize("case", ["single", "cascade", "early-terminal", "stubborn-worker"])
+def test_owner_http_stop_over_a_dead_worker_retains_pending_intent(split, monkeypatch, case):
+    """A worker or its unfinished terminal files keep Stop pending, even after a completed checkpoint."""
     from starlette.applications import Starlette
     from starlette.routing import Route
     from starlette.testclient import TestClient
@@ -109,14 +109,20 @@ def test_owner_http_stop_over_a_dead_worker_retains_pending_intent(split, monkey
     from ouroboros.gateway.tasks import api_task_cancel
 
     s = split
+    cascade = case != "single"
+    early = case in {"early-terminal", "stubborn-worker"}
     write_task_result(s.child, s.task["id"], "completed", result="Retained child answer")
-    write_task_result(s.drive, s.task["id"], "running")  # a settled row would be completion-wins
+    write_task_result(s.drive, s.task["id"], "completed" if early else "running", child_drive_root=str(s.child))
     app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
     app.state.drive_root = s.drive
     with monkeypatch.context() as fault, TestClient(app) as client:
-        fault.setattr(headless, "write_task_result", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        if case == "stubborn-worker":
+            fault.setattr(s.worker.proc, "terminate", lambda: None)
+            headless.copy_child_task_result(s.drive, s.task)  # ready files are not proof of death
+        else:
+            fault.setattr(headless, "write_task_result", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         response = client.post(f"/api/tasks/{s.task['id']}/cancel", json={"cascade": True} if cascade else {})
-    assert not s.state["alive"], "the worker is already dead while file publication is unresolved"
+    assert s.state["alive"] is (case == "stubborn-worker")
     assert response.status_code == 202, response.text
     intent = cancel_intents.active_intent(s.drive, s.task["id"])
     assert response.json() == {
@@ -125,8 +131,9 @@ def test_owner_http_stop_over_a_dead_worker_retains_pending_intent(split, monkey
         **({"cascade": True} if cascade else {}),
     }
     assert cancel_intents.cancel_pending(s.drive, s.task["id"])
-    assert s.q.cancel_task_custody(s.task["id"]) == s.q.CANCEL_ALREADY_SETTLED
+    assert s.q.drive_cancel_intent_scope(s.task["id"]) == (s.q.CANCEL_CANCELLED if cascade else s.q.CANCEL_ALREADY_SETTLED)
     assert load_task_result(s.drive, s.task["id"])["result"] == "Retained child answer"
+    assert not cancel_intents.cancel_pending(s.drive, s.task["id"])
 
 
 def test_genuinely_ready_current_survives_cancel_byte_identical(split, monkeypatch):

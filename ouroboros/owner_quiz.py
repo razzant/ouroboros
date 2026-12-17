@@ -49,7 +49,7 @@ from __future__ import annotations
 import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import machine_json, utc_now_iso
 from ouroboros.task_store import patch_document
 
 STATE_OPEN = "open"
@@ -79,12 +79,60 @@ def current_question(block: Any) -> bool:
     }
 
 
-def quiz_needs_retention(block: Any) -> bool:
+def quiz_needs_retention(block: Any, address: tuple[str, str] | None = None) -> bool:
     """Canonical question or answer/closure still owing durable delivery evidence; a debt the
     owner removed from current questions (``delivery_dismissed``) is no longer current."""
     return isinstance(block, dict) and (current_question(block) or
         (isinstance(block.get("delivery"), dict) and not question_delivery_settled(block)
-         and not delivery_dismissed(block)))
+         and not delivery_dismissed(block) and not legacy_answer_without_delivery(block, address)))
+
+
+def late_answer_message_id(task_id: str, quiz_id: str) -> str:
+    return f"quiz_late_answer:{task_id}:{quiz_id}"
+
+
+def legacy_delivery_diagnostic(block: dict, address: tuple[str, str] | None = None) -> bool:
+    """Untyped old failure, or the exact fresh-head refusal before ingress could send."""
+    delivery = block.get("delivery")
+    if not isinstance(delivery, dict) or delivery.get("state") != "owed":
+        return False
+    fields = {"state", "reason_code", "failed_at"}
+    retry = {"attempts", "last_attempt_at", "next_retry_at"}
+    reason = delivery.get("reason_code")
+    if reason == "publication_address_unknown":
+        if (not address or not all(address) or block.get("quiz_id") != address[1]
+                or delivery.keys() != fields | retry | {"route", "msg_id", "recipient_task_id"}
+                or (delivery["route"], delivery["msg_id"], delivery["recipient_task_id"])
+                != ("fresh_head", late_answer_message_id(*address), "")):
+            return False
+    elif reason != "quiz_delivery_failed" or delivery.keys() not in (fields, fields | retry):
+        return False
+    try:
+        datetime.datetime.fromisoformat(delivery["failed_at"])
+        if "attempts" in delivery:
+            if type(delivery["attempts"]) is not int or delivery["attempts"] < 1:
+                return False
+            for key in ("last_attempt_at", "next_retry_at"):
+                datetime.datetime.fromisoformat(delivery[key])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def legacy_answer_without_delivery(block: dict, address: tuple[str, str] | None = None) -> bool:
+    """A recorded old answer, optionally with a failed duplicate's diagnostic, grants no replay."""
+    if (block.get("state") != STATE_ANSWERED or not isinstance(block.get("request_id"), str)
+            or not block["request_id"].strip()
+            or ("delivery" in block and not legacy_delivery_diagnostic(block, address))):
+        return False
+    try:
+        datetime.datetime.fromisoformat(block.get("answered_at"))
+    except (TypeError, ValueError):
+        return False
+    if "answered_index" in block:
+        index, options = block["answered_index"], block.get("options")
+        return type(index) is int and isinstance(options, list) and 0 <= index < len(options)
+    return isinstance(block.get("comment"), str) and bool(block["comment"].strip())
 
 
 _PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
@@ -154,18 +202,24 @@ def record_answer_delivery_after_terminal(drive_root: Any, task_id: str, quiz_id
     return dict(_mutate_projection(drive_root, task_id, mutate).get(str(quiz_id)) or {})
 
 
+def _owed_delivery(block: Any) -> Dict[str, Any]:
+    delivery = block.get("delivery") if isinstance(block, dict) else None
+    if not isinstance(delivery, dict) or delivery.get("state") != "owed" or delivery.get("dismissed_at"):
+        return {}
+    kind = delivery.get("kind")
+    if (kind == "publication" and current_question(block)
+            or (block.get("state"), kind) in ((STATE_ANSWERED, "answer"), (STATE_CLOSED, "closure"))):
+        return delivery
+    return {}
+
+
 def quiz_delivery_due(block: Any, *, now: Optional[str] = None) -> bool:
     """Current addressed debt only; the retained chat history is never polled. A debt waiting
     on a fact no retry supplies stays owed and current without automatic attempts: an answer or
     closure address only an import can bind (due again once bound), or an accepted late answer
     whose dispatch witness ended with its process (``late_answer_delivery_unknown``)."""
-    if not isinstance(block, dict) or question_delivery_settled(block) or delivery_dismissed(block):
+    if not (delivery := _owed_delivery(block)):
         return False
-    delivery = block.get("delivery") if isinstance(block.get("delivery"), dict) else {}
-    if delivery.get("state") == "delivered":
-        return False
-    if not delivery:
-        return False  # Legacy schema absence authorizes neither publication nor owner-input replay.
     reason = delivery.get("reason_code")
     if reason == "late_answer_delivery_unknown" or (
             reason == "publication_address_unknown" and delivery.get("kind") != "publication"
@@ -187,13 +241,14 @@ def question_waits(document: Any, *, now: str) -> tuple:
     """
     waits, due = set(), []
     quizzes = document.get("owner_quiz") if isinstance(document, dict) else None
-    for block in quizzes.values() if isinstance(quizzes, dict) else ():
-        if not quiz_needs_retention(block):
+    for quiz_id, block in quizzes.items() if isinstance(quizzes, dict) else ():
+        if not quiz_needs_retention(block, (str(document.get("task_id") or ""), quiz_id)):
             continue
         if current_question(block):
             waits.add("owner_answer")
         delivery = block.get("delivery") if isinstance(block.get("delivery"), dict) else {}
-        if delivery and not question_delivery_settled(block) and not delivery_dismissed(block):
+        if (delivery and not legacy_delivery_diagnostic(block)
+                and not question_delivery_settled(block) and not delivery_dismissed(block)):
             waits.add(str(delivery.get("reason_code") or "delivery_retry"))
             when = str(delivery.get("next_retry_at") or "")
             if when and quiz_delivery_due(block, now=when):
@@ -217,16 +272,13 @@ def claim_quiz_delivery(drive_root: Any, task_id: str, quiz_id: str, *, force: b
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if not block or question_delivery_settled(block) or delivery_dismissed(block):
-            return _KEEP  # a removed unknown is never attempted again, not even by an owner retry
-        delivery = dict(block.get("delivery") or {})
-        if not delivery or delivery.get("state") == "delivered" or (not force and not quiz_delivery_due(block, now=now)):
+        delivery = _owed_delivery(block)
+        if not delivery or (not force and not quiz_delivery_due(block, now=now)):
             return _KEEP
         attempts = max(0, int(delivery.get("attempts") or 0)) + 1
         delay = min(3600, 30 * 2 ** min(attempts - 1, 7))
-        delivery.update(state="owed", attempts=attempts, last_attempt_at=now,
-                        next_retry_at=(datetime.datetime.fromisoformat(now) + datetime.timedelta(seconds=delay)).isoformat())
-        block["delivery"] = delivery
+        block["delivery"] = {**delivery, "attempts": attempts, "last_attempt_at": now,
+                             "next_retry_at": (datetime.datetime.fromisoformat(now) + datetime.timedelta(seconds=delay)).isoformat()}
         claimed.update(block)
         return True
 
@@ -235,16 +287,12 @@ def claim_quiz_delivery(drive_root: Any, task_id: str, quiz_id: str, *, force: b
 
 
 def record_quiz_delivery_failure(drive_root: Any, task_id: str, quiz_id: str, reason: str) -> None:
-    """Keep owed work with a typed cause, never a fabricated success or reset timer."""
+    """Record a failure on existing typed debt; failure alone never authorizes delivery."""
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if not block or question_delivery_settled(block) or delivery_dismissed(block):
+        if not (delivery := _owed_delivery(block)):
             return _KEEP
-        delivery = dict(block.get("delivery") or {})
-        if delivery.get("state") == "delivered":
-            return _KEEP
-        delivery.update(state="owed", reason_code=str(reason), failed_at=utc_now_iso())
-        block["delivery"] = delivery
+        block["delivery"] = {**delivery, "reason_code": str(reason), "failed_at": utc_now_iso()}
         return True
 
     _mutate_projection(drive_root, task_id, mutate)
@@ -315,7 +363,7 @@ def asked_or_full(drive_root: Any, task_id: str, quiz_id: str) -> bool:
 
 def _mutate_projection(
     drive_root: Any, task_id: str,
-    mutator: Callable[[Dict[str, Dict[str, Any]]], Any],
+    mutator: Callable[[Dict[str, Dict[str, Any]]], Any], *, last_word=None,
 ) -> Dict[str, Dict[str, Any]]:
     """Locked writer for the ``owner_quiz`` key only (hurry idiom).
 
@@ -335,7 +383,8 @@ def _mutate_projection(
         # ABI 7.0 (hurry idiom): never write over a row another schema owns;
         # every write stamps the row (stamp-on-write, not a converter).
         require_writable_task_result_schema(current)
-        quizzes = _projection(current.get("owner_quiz"))
+        raw = current.get("owner_quiz")
+        quizzes = _projection(raw)
         outcome = mutator(quizzes)
         if outcome is _KEEP:
             view.update(quizzes)
@@ -347,17 +396,17 @@ def _mutate_projection(
             paired_wait = str(wait.get("quiz_id") or "") if wait.get("state") == "waiting" else ""
             discharged = sorted(
                 (key for key, block in quizzes.items()
-                 if key != paired_wait and not (quiz_needs_retention(block) or keep_allow_card(block) or block.get("computer_offer"))),
+                 if key != paired_wait and not (
+                     quiz_needs_retention(block, (task_id, key)) or keep_allow_card(block) or block.get("computer_offer"))),
                 key=lambda key: str(quizzes[key].get("asked_at") or ""),
             )
             for key in discharged[:max(0, len(quizzes) - _QUIZ_CAP)]:
                 quizzes.pop(key, None)
-        updated = dict(current)
-        updated["owner_quiz"] = quizzes
+        opaque = {key: value for key, value in raw.items() if not isinstance(value, dict)} if isinstance(raw, dict) else {}
         view.update(quizzes)
-        return stamp_task_result_schema(updated)
+        return stamp_task_result_schema({**current, "owner_quiz": {**opaque, **quizzes}})
 
-    patch_document(drive_root, str(task_id), _mutate)
+    patch_document(drive_root, str(task_id), _mutate, last_word=last_word)
     return view
 
 
@@ -462,7 +511,8 @@ def record_asked(
     return dict(view.get(str(quiz_id)) or block)
 
 
-def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int, *, evidence: str = "pre_exposure") -> Dict[str, Any]:
+def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int, *, evidence: str = "pre_exposure",
+                       expected_block: Optional[dict] = None) -> Dict[str, Any]:
     """Bind the final publication destination before exposing any card.
 
     The first durable address wins across stale queued events and task rebinding.
@@ -475,7 +525,8 @@ def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if block is None or "publication_chat_id" in block:
+        if (block is None or "publication_chat_id" in block
+                or (expected_block is not None and machine_json(block) != machine_json(expected_block))):
             return _KEEP
         block.update(publication_chat_id=chat_id, publication_bound_at=utc_now_iso(),
                      publication_evidence=evidence)
@@ -513,7 +564,8 @@ def dismiss_unknown_delivery(drive_root: Any, task_id: str, *, quiz_id: str, req
     return outcome
 
 
-def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str) -> bool:
+def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str, *, verdict: dict,
+                                expected_block: dict) -> bool:
     """An explicit closure whose card no room shows (the publication import found no witness in
     readable, stable history) owes its note nowhere: the debt becomes ``no_target`` with
     ``no_publication_target``, never ``delivered`` and never a guessed room; the closed record
@@ -521,27 +573,40 @@ def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str) -> 
     settled: none is owed (the owner did not close it), it was written (``mailbox_at``), or no work can
     ever hold it (the author's result is truly terminal, a status that never turns back). An answer keeps
     its debt."""
+    from ouroboros.obligations import gap_holds
+    from ouroboros.task_result_schema import task_result_schema_refusal
+
+    key = f"question:{task_id}:{quiz_id}"
     retired: List[str] = []
     letter_owed: List[bool] = []
 
     def mutate(quizzes: Dict[str, Dict[str, Any]], author_gone: bool = False) -> Any:
         block = quizzes.get(str(quiz_id))
-        delivery = dict((block or {}).get("delivery") or {})
+        delivery = (block or {}).get("delivery")
         if (not block or block.get("state") != STATE_CLOSED or "publication_chat_id" in block
+                or not isinstance(delivery, dict) or delivery.get("publication_pending")
+                or machine_json(block) != machine_json(expected_block)
                 or (delivery.get("kind"), delivery.get("state"), delivery.get("reason_code"))
                 != ("closure", "owed", "publication_address_unknown")):
             return _KEEP
         if not (author_gone or block.get("closed_actor") != "owner" or delivery.get("mailbox_at")):
             letter_owed.append(True)
             return _KEEP
-        delivery.update(state=DELIVERY_NO_TARGET, reason_code="no_publication_target", retired_at=utc_now_iso())
-        block["delivery"] = delivery
-        retired.append(str(quiz_id))
+        block["delivery"] = {**delivery, "state": DELIVERY_NO_TARGET,
+                             "reason_code": "no_publication_target", "retired_at": utc_now_iso()}
         return True
 
-    _mutate_projection(drive_root, task_id, mutate)
+    def last_word(txn, current, updated):
+        if (current.get("task_id") != task_id or task_result_schema_refusal(current)
+                or not gap_holds(txn, key, verdict)):
+            return None
+        txn.delete_row("unknowns", key)  # same transaction as the current closure's no_target fact
+        retired.append(quiz_id)
+        return updated
+
+    _mutate_projection(drive_root, task_id, mutate, last_word=last_word)
     if letter_owed and _result_truly_terminal(drive_root, task_id):
-        _mutate_projection(drive_root, task_id, lambda quizzes: mutate(quizzes, author_gone=True))
+        _mutate_projection(drive_root, task_id, lambda quizzes: mutate(quizzes, author_gone=True), last_word=last_word)
     return bool(retired)
 
 

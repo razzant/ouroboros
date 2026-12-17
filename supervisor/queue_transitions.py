@@ -25,6 +25,7 @@ import copy
 import logging
 import pathlib
 import threading
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
@@ -701,25 +702,10 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     return {"ok": True, "task_id": task_id, "same_generation": True}
 
 
-def _live_project_task_ids(
-    drive_root: object, project_id: str, *, roots_only: bool = False,
-    covering: Optional[set] = None,
-) -> list[str]:
-    """Snapshot queued/running tasks associated with one fenced Project.
-
-    ``roots_only`` (GR5-5) keeps only the tasks with NO live ancestor in the
-    associated set — the deletion cascades those roots and their descendants
-    fall with their trees, instead of every child getting a redundant cascade
-    of its own (and its own summary message beside the root's). An orphan
-    child whose ancestors are all settled has no live ancestor in the set, so
-    it stays and gets its own cascade.
-
-    ``covering`` (GR7-3, re-entered cancel passes only) further keeps only the
-    roots that ARE a member of that set or cover one through lineage — a
-    settled root that is merely winding down must not be re-cascaded (each
-    re-mint delivers a duplicate owner summary), while the root over a
-    genuinely stuck/new task still is.
-    """
+def _live_project_tasks(
+    drive_root: object, project_id: str, *, known: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, dict], set[str]]:
+    """One queue census; a still-live legacy descendant keeps observed membership if its ancestor left."""
     from ouroboros.projects_registry import project_task_bindings
 
     q = _queue_module()
@@ -739,7 +725,7 @@ def _live_project_task_ids(
             continue
         by_id[task_id] = task
         lineage = (task_id, str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or ""))
-        if str(task.get("project_id") or "") == project_id or any(
+        if task_id in known or str(task.get("project_id") or "") == project_id or any(
             isinstance(bindings.get(candidate), dict)
             and str(bindings[candidate].get("project_id") or "") == project_id
             for candidate in lineage
@@ -758,24 +744,7 @@ def _live_project_task_ids(
             ):
                 associated.add(task_id)
                 changed = True
-    if roots_only:
-        associated = {
-            task_id for task_id in associated
-            if not _has_live_ancestor_in_set(by_id, task_id, associated)
-        }
-        if covering is not None:
-            associated = {
-                task_id for task_id in associated
-                if task_id in covering or any(
-                    _has_live_ancestor_in_set(by_id, member, {task_id})
-                    for member in covering
-                )
-            }
-    return sorted(
-        associated,
-        key=lambda task_id: bool(str(by_id.get(task_id, {}).get("parent_task_id") or "")),
-        reverse=True,
-    )
+    return by_id, associated
 
 
 def _has_live_ancestor_in_set(
@@ -1353,8 +1322,8 @@ def run_project_deletion(
     q = _queue_module()
     first_pass = True
     try:
+        by_id, live_ids = _live_project_tasks(drive_root, project_id)
         while True:
-            live_ids = _live_project_task_ids(drive_root, project_id)
             if not live_ids:
                 complete_project_deletion(drive_root, project_id)
                 _broadcast_projects_changed(project_id, chat_id)
@@ -1363,34 +1332,26 @@ def run_project_deletion(
             nonsettled_before = {
                 tid for tid in live_ids if not _settled_status(drive_root, tid)
             }
-            # GR5-5: cascade only the LINEAGE ROOTS of the live set — each
-            # root's cascade tears down its whole subtree and delivers the
-            # tree's ONE summary; cascading every child too ran redundant
-            # cascades and delivered per-child summaries beside the root's.
-            # A child whose root intent write failed stays covered by the
-            # next round / the quiescence fail-closed path below.
-            # GR7-3: a RE-ENTERED pass targets only the roots covering the
-            # non-settled members — a settled root winding down is never
-            # re-cascaded (each re-mint would deliver a duplicate summary).
-            for task_id in _live_project_task_ids(
-                drive_root, project_id, roots_only=True,
-                covering=None if first_pass else nonsettled_before,
-            ):
+            # One cascade per lineage root (including an orphan child). On re-entry,
+            # only roots over genuinely live members: winding down earns no new receipt.
+            roots = (tid for tid in live_ids if not _has_live_ancestor_in_set(by_id, tid, live_ids))
+            for task_id in sorted(roots, key=lambda tid: bool(by_id[tid].get("parent_task_id")), reverse=True):
+                if not first_pass and task_id not in nonsettled_before and not any(
+                    _has_live_ancestor_in_set(by_id, member, {task_id}) for member in nonsettled_before
+                ):
+                    continue
                 try:
-                    # Durable intent FIRST (owner batch-4 1=A): a crash between
-                    # here and the settle leaves the watchdog an owner for the
-                    # teardown instead of a live task under a deleted project.
-                    # ``allow_settled_target`` for a settled-but-LIVE root
-                    # (GR6-1c): a durably-completed root still in RUNNING is a
-                    # legitimate cascade root — without the flag no intent is
-                    # minted and a crash leaves its children unfenced.
                     from ouroboros.cancel_intents import SCOPE_CASCADE, request_cancel
-
-                    request_cancel(
+                    record = partial(
+                        request_cancel,
                         drive_root, task_id, reason=f"project {project_id} deleted",
                         source="project_delete", scope=SCOPE_CASCADE,
-                        allow_settled_target=task_has_live_ownership(task_id),
                     )
+                    intent = record()
+                    if intent.get("already_settled"):
+                        if not (task_has_live_ownership(task_id) or task_subtree_is_live(task_id)):
+                            continue
+                        intent = record(allow_settled_target=True)
                 except Exception:
                     # FAIL-CLOSED (AR2-1): no teardown without the durable intent.
                     # The task stays live this round; if the intent write keeps
@@ -1404,7 +1365,7 @@ def run_project_deletion(
                     errors.append(f"{task_id}: cancel_intent_write_failed")
                     continue
                 try:
-                    q.cancel_task_by_id(task_id)
+                    q.cancel_task_by_id(intent["task_id"])
                 except Exception as exc:
                     errors.append(f"{task_id}: {type(exc).__name__}: {exc}")
             first_pass = False
@@ -1415,13 +1376,11 @@ def run_project_deletion(
             # VISIBLY instead of spinning forever.
             wind_down_rounds = 0
             while True:
-                remaining = _live_project_task_ids(drive_root, project_id)
-                if not remaining:
-                    complete_project_deletion(drive_root, project_id)
-                    _broadcast_projects_changed(project_id, chat_id)
-                    return
+                by_id, live_ids = _live_project_tasks(drive_root, project_id, known=live_ids)
+                if not live_ids:
+                    break
                 stuck = {
-                    tid for tid in remaining if not _settled_status(drive_root, tid)
+                    tid for tid in live_ids if not _settled_status(drive_root, tid)
                 }
                 if stuck:
                     if nonsettled_before and stuck >= nonsettled_before:
@@ -1429,13 +1388,13 @@ def run_project_deletion(
                         # re-entering it would loop on the same refusal.
                         detail = "; ".join(errors) if errors else "cancel_task_by_id left tasks live"
                         raise RuntimeError(
-                            f"Project deletion did not quiesce ({', '.join(sorted(remaining))}): {detail}"
+                            f"Project deletion did not quiesce ({', '.join(sorted(live_ids))}): {detail}"
                         )
                     break  # stuck/new non-settled work → re-enter the cancel pass
                 if wind_down_rounds >= _WIND_DOWN_MAX_ROUNDS:
                     detail = "; ".join(errors) if errors else "cancel_task_by_id left tasks live"
                     raise RuntimeError(
-                        f"Project deletion did not quiesce ({', '.join(sorted(remaining))}): "
+                        f"Project deletion did not quiesce ({', '.join(sorted(live_ids))}): "
                         f"settled task(s) never left the live maps after "
                         f"{wind_down_rounds} wind-down re-checks; {detail}"
                     )

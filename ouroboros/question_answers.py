@@ -504,12 +504,13 @@ def _earlier_unsettled(root, asker: str, quiz_id: str, delivery: dict, live_read
 
 def _accepted_late_row(root, asker: str, quiz_id: str, block: dict):
     """The accepted owner-ingress row for this answer's late path, or None (a store that cannot say raises)."""
+    from ouroboros.owner_quiz import late_answer_message_id
     from supervisor import message_bus
 
     chat_id = block.get("publication_chat_id")
     if type(chat_id) is not int:
         return None
-    return message_bus.accepted_chat_message(root, chat_id, f"quiz_late_answer:{asker}:{quiz_id}")
+    return message_bus.accepted_chat_message(root, chat_id, late_answer_message_id(asker, quiz_id))
 
 
 def _late_accepted(root, asker: str, quiz_id: str, block: dict) -> bool:
@@ -610,7 +611,8 @@ def _deliver_answer_unlocked(
     """Core delivery transition once per-question ownership is held (or for protected outcomes)."""
     from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message
     from ouroboros.owner_quiz import (
-        mark_discharged, question_delivery_settled, quiz_states, recorded_answer_frame, secret_outcome_block,
+        late_answer_message_id, mark_discharged, question_delivery_settled, quiz_states, recorded_answer_frame,
+        secret_outcome_block,
     )
     from ouroboros.utils import utc_now_iso
     from supervisor import queue as q
@@ -635,7 +637,7 @@ def _deliver_answer_unlocked(
     pin = _repeat_address(root, files, previous, delivery) if live_pin else None
     # An answer the owner's ingress already accepted keeps that one effect: its retry converges
     # there, never on a Continue admitted since (a press does the same, card_decision._deliver).
-    late_id = f"quiz_late_answer:{asker}:{quiz_id}"
+    late_id = late_answer_message_id(asker, quiz_id)
     accepted = _late_accepted(root, asker, quiz_id, block)
     recipient, task = ("", None) if accepted else reading_recipient(root, asker, live_reader)
     attempted, moved = set(), set()

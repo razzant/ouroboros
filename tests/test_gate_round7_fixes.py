@@ -92,16 +92,23 @@ def _patch_project_registry(monkeypatch):
     return done
 
 
-def _record_mints(monkeypatch):
-    mints: list = []
-    real_mint = ci.request_cancel
+def _record_cancel_requests(monkeypatch):
+    requests: list[tuple[str, str]] = []
+    request_cancel = ci.request_cancel
 
-    def _recording_mint(drive, task_id, **kw):
-        mints.append(str(task_id))
-        return real_mint(drive, task_id, **kw)
+    def record(drive, task_id, **kw):
+        result = request_cancel(drive, task_id, **kw)
+        if result.get("already_settled"):
+            outcome = "settled_probe"
+        elif result.get("request_id") and not result.get("already_requested"):
+            outcome = "minted"
+        else:
+            outcome = "other"
+        requests.append((task_id, outcome))
+        return result
 
-    monkeypatch.setattr(ci, "request_cancel", _recording_mint)
-    return mints
+    monkeypatch.setattr(ci, "request_cancel", record)
+    return requests
 
 
 def test_gr7_3_stuck_nonsettled_task_still_gets_recancelled(qenv, monkeypatch):
@@ -124,7 +131,7 @@ def test_gr7_3_stuck_nonsettled_task_still_gets_recancelled(qenv, monkeypatch):
     }
     write_task_result(qenv.drive, root_id, STATUS_COMPLETED, chat_id=8,
                       result="done; winding down")
-    mints = _record_mints(monkeypatch)
+    requests = _record_cancel_requests(monkeypatch)
 
     sleeps: list = []
 
@@ -146,10 +153,10 @@ def test_gr7_3_stuck_nonsettled_task_still_gets_recancelled(qenv, monkeypatch):
     assert load_task_result(qenv.drive, "w7b-new")["status"] == STATUS_CANCELLED, (
         "GR7-3: the stuck/new non-settled task is still re-cancelled"
     )
-    assert mints.count(root_id) == 1, (
-        "the settled-lingering root is never re-minted by the re-entered pass"
+    assert [outcome for tid, outcome in requests if tid == root_id] == ["settled_probe", "minted"], (
+        "the first pass probes then mints once; wind-down and re-entry do neither again"
     )
-    assert mints.count("w7b-new") >= 1
+    assert ("w7b-new", "minted") in requests
 
 
 # --------------------------------------------------------------------------

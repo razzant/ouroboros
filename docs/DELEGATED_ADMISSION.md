@@ -80,12 +80,11 @@ ignore filter. Where the route's catalog row
 negotiates `accessControl.auxiliaryWritableRoots` (never a guess from a harness name or
 write mechanism) and the start is an Agent `workspace_write` one, the host makes the run's
 short scratch at `<container>/w`, under `test_environment.session_scratch_parent()` (`/var/tmp/obs-<random>`
-on macOS/Linux); [session scratch in PERSISTENCE](PERSISTENCE.md) has its record, identity, in-place
-placement, restoration, removal with the drive's custody trash and what holds it or a kill leaves.
-Scratch and cache `uv`/`pip`/`npm` folders are real, outside Git, never reached through a link.
-The host adds only these workspaces, never containers, markers or records, as
-`execution.auxiliaryWritableRoots`; the binding, a seat's checking text and the facts then
-name that scratch (`workspace_preflight.session_service_directories`).
+on macOS/Linux); [PERSISTENCE](PERSISTENCE.md) owns its lifecycle. Release spends the nonce last;
+a local empty-shell permission refusal gets one identity-checked retry. Unknown shells stay held.
+Scratch and `uv`/`pip`/`npm` caches are real, outside Git and reached without links. Only those
+workspaces, never containers, markers or records, enter `execution.auxiliaryWritableRoots`;
+the binding, seat text and facts name the scratch (`workspace_preflight.session_service_directories`).
 A `full` Agent start, whose rights already reach such a folder, gets the same owned scratch with nothing
 sent: a private copy's (keyed by its snapshot), an in-place run's (`in-place-<invocation>`), or a reviewer seat's,
 never a review thread's turn (its thread owns its clone: by design none is made or fails, `UNOWNED_SCRATCH`).

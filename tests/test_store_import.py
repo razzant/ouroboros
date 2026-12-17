@@ -59,6 +59,25 @@ def rows(path: pathlib.Path, kind: str) -> list:
 
 # ---- publication ------------------------------------------------------------------
 
+def test_failed_initial_result_listing_cannot_publish_an_empty_current_store(tmp_path, monkeypatch):
+    root = fixture_root(tmp_path)
+    before = snapshot(root)
+    scan = os.scandir
+
+    def unreadable(directory):
+        if pathlib.Path(directory) == root / 'task_results':
+            raise PermissionError(errno.EACCES, 'synthetic task-results listing failure', directory)
+        return scan(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'scandir', unreadable)
+        with pytest.raises(store.StoreError, match='task results not readable'):
+            ensure_current_store(root, with_children=False)
+    assert not store.store_path(root).exists() and snapshot(root) == before
+    assert ensure_current_store(root, with_children=False)['results'] == 3
+    assert load(root, 'root1')['status'] == 'running'
+
+
 def test_the_import_publishes_stamps_quarantines_and_covers_child_roots(tmp_path):
     root = fixture_root(tmp_path)
     before = snapshot(root)
@@ -381,6 +400,25 @@ def test_p6_keeps_the_store_only_set_rows_and_moves_only_what_the_old_body_chang
     assert reconcile_legacy(root)["set_rows"] == 0
     with store.open_store(root, write=False) as txn:
         assert set(txn.set_rows("custody_open")) == {"run:r1", "invocation:new", "invocation:old"}
+
+
+def test_cause_owned_unknowns_survive_export_and_legacy_set_edits(tmp_path):
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    o.record_gap(root, "result-read:root1", task_id="root1", reason="StoreBusy")
+    o.record_gap(root, "workspace-admission:root1", task_id="root1", reason="workspace_preparation_admission_uncertain",
+                 preparation_token="kept-token")
+    o.add(root, "unknowns", "task:root1", {"task_id": "root1", "reason": "JSONDecodeError"})
+    before = o.members(root, "unknowns")
+    export_facts(root)
+    path = set_file_path(root, "unknowns")
+    exported = json.loads(path.read_text(encoding="utf-8"))
+    assert exported == before
+    exported.pop("task:root1")  # the older body's one familiar key, not the new causes
+    atomic_write_json(path, exported)
+    write_result(root, result("fresh2"))
+    assert reconcile_legacy(root)["set_rows"] == 1
+    assert o.members(root, "unknowns") == exported
 
 
 def test_a_rebuild_does_not_readmit_a_pending_invocation_the_chain_has_since_bound_or_refused(tmp_path):

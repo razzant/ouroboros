@@ -29,7 +29,7 @@ from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; 
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
     TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
-    schedule_report_run, terminal_incident_view,
+    result_kept_internal, schedule_report_run, terminal_incident_view,
 )
 
 log = logging.getLogger(__name__)
@@ -858,53 +858,52 @@ def build_completed_result_event(
     stored: Optional[Dict[str, Any]],
     *, unreconciled_runs: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build (without sending) the completion-wins ``send_message`` event.
+    """Rebuild the ordinary final, not a Presence reply or a quiet schedule's private report.
 
-    Owed registration precedes settling, so a crash replays instead of losing
-    both. No text, chat or quiet custody means no event; an older schedule's
-    report is its record, never this seam's speech (#3687).
-
-    ``unreconciled_runs``: a completed answer whose teardown left delegated
-    runs open carries the outcome-independent disclosure line on its CUSTODY
-    row, never inside the assistant answer — host words never speak as the
-    model's (issue #1006). The note stays out of the delivery id too: the id
-    digests the CORE answer only, so a replay whose rebuilt note shrank (runs
-    reconciled meanwhile) dedups to the same owed message instead of minting a
-    second one. This also makes the id byte-equal to the natural path's
-    ``final:<tid>:<digest>`` for the same stored answer.
+    Owe before settling; the custody note (#1006) rides outside the text and its id, matching the natural final.
     """
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.task_finalization import presence_root_project_room, recovered_final_already_sent, terminal_custody_notice_text
+
     tid = str(task_id or "").strip()
-    core_text = str((stored or {}).get("result") or "")
-    task_row = task if isinstance(task, dict) and task else dict(stored or {})
-    legacy = schedule_report_run(task_row) or schedule_report_run(stored or {})
-    chat_id = lineage_chat_id(pathlib.Path(drive_root), task_row, tid)
-    quiet = (stored or {}).get("wake_silent") is True or legacy  # its words stay internal; only custody may speak
-    if not tid or not (core_text or quiet) or not chat_id:
+    stored = stored or {}
+    core_text = str(stored.get("result") or "")
+    task_row = {**stored, **(task or {}), "id": tid}
+    quiet = result_kept_internal(stored) or schedule_report_run(task_row)
+    if not tid or not (core_text or quiet):
+        return None
+    # Unknown leaves Stop open for the same room rule to retry; 0 proves no Project, never a Place-room fallback.
+    chat_id = (presence_root_project_room(drive_root, task_row) if is_presence_task(task_row)
+               else lineage_chat_id(pathlib.Path(drive_root), task_row, tid))
+    if chat_id is None:
+        from ouroboros.store import StoreError
+        raise StoreError(f"the Project binding of Presence task {tid} is unavailable")
+    if chat_id == 0:
         return None
     from ouroboros.owner_stop_receipt import terminal_event_fields
-    from ouroboros.task_finalization import terminal_custody_notice_text
     from ouroboros.terminal_time import source_task_attempt
 
     runs = [str(rid) for rid in (unreconciled_runs or []) if str(rid)]
-    custody = terminal_custody_notice_text(stored or {})
+    custody = terminal_custody_notice_text(stored)
     note = unreconciled_runs_note(runs).lstrip("\n")
     if note and any(run not in custody for run in runs):
         custody = "\n\n".join(part for part in (note, custody) if part)
     if quiet and not (core_text := custody):  # a silent wake's or older schedule's row is custody alone
         return None
     # A re-delivered copy that drops markdown renders as a different message.
-    return project_terminal_result_event(
+    event = project_terminal_result_event(
         pathlib.Path(drive_root), task_row, tid, result_text=core_text,
-        terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE if quiet else (stored or {}).get("terminal_origin"),
+        terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE if quiet else stored.get("terminal_origin"),
         base_event={
             "type": "send_message", "chat_id": chat_id, "text": core_text, "format": "markdown",
-            **({"task_attempt": n} if (n := source_task_attempt(stored or {}, recovered=True)) is not None else {}),
+            **({"task_attempt": n} if (n := source_task_attempt(stored, recovered=True)) is not None else {}),
             **({"terminal_custody_notice": custody} if custody and not quiet else {}),
             **({} if quiet else terminal_event_fields(drive_root, tid)),  # Wrap up's receipt row (#1564)
         },
-        provider_notice=str((stored or {}).get("terminal_provider_notice") or ""),
-        provider_cause=str((stored or {}).get("terminal_provider_cause") or "") if not quiet else "",
+        provider_notice=str(stored.get("terminal_provider_notice") or ""),
+        provider_cause=str(stored.get("terminal_provider_cause") or "") if not quiet else "",
     )
+    return None if recovered_final_already_sent(stored, event) else event
 
 
 def project_terminal_result_event(
@@ -1179,7 +1178,7 @@ def _salvage_receipt(preserved_path: str) -> Dict[str, Any]:
     return receipt
 
 
-def _preview_note_line(preserved_path: str, omitted: int) -> str:
+def _preview_note_line(preserved_path: str, omitted: int, *, completed: bool = False) -> str:
     """ONE plain sentence about the preview and where the technical facts live.
 
     Q5=A: path, sha256, byte count, and the children digest belong in the task
@@ -1189,6 +1188,9 @@ def _preview_note_line(preserved_path: str, omitted: int) -> str:
     full copy exists at all — a silently-truncated or silently-unpreserved
     fragment must not read as complete.
     """
+    if completed:
+        return (f"[{omitted} chars omitted from this preview; the full answer is in the task result]"
+                if omitted else "[nothing omitted; this is the completed answer]")
     omitted_text = (
         f"{omitted} chars omitted from this preview" if omitted
         else "nothing omitted — this is the whole salvaged text"
@@ -1354,15 +1356,16 @@ def _persist_cancel_receipt(
                 current.get("cancel_receipt"), dict) else {}
             if block["delivery_id"] != merged.get("delivery_id"):
                 merged.pop("delivered_chat_id", None)
+            if settled_status == "completed":
+                # Completion wins over provisional salvage, including a previously kept receipt.
+                merged.update(salvage=block["salvage"], preview_omitted_chars=preview_omitted)
             for key, value in block.items():
                 if (
                     key == "salvage"
                     and key in merged
                     and not (isinstance(value, dict) and value.get("preserved"))
                 ):
-                    # A replay/rebuild without a REAL salvage (the always-truthy
-                    # {"path":"","preserved":False} placeholder) must not clobber
-                    # a previously persisted preserved-copy fact.
+                    # An empty cancellation rebuild does not erase a kept copy.
                     continue
                 if value or key not in merged:
                     merged[key] = value
@@ -1412,14 +1415,12 @@ def build_unreviewed_salvage_event(
     unreconciled_runs: Optional[List[str]] = None,
     settled_status: str = "",
     delivery_id: str = "",
-    reason_code: str = "",
+    reason_code: str = "", completed_result: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build (without sending) the one salvage/terminal chat message.
 
-    Owed registration precedes settling; no lineage chat means no event. The
-    typed ``settled_status`` chooses completed vs salvage; ``delivery_id`` keeps
-    one Stop identity across replay. Host words form a SYSTEM receipt; technical
-    facts live in the task's ``cancel_receipt`` details, not in the report text.
+    Owe before settling; no lineage chat means no event. ``settled_status`` frames the receipt.
+    ``completed_result`` owns the preview; ``delivery_id`` survives replay. Facts live in ``cancel_receipt``.
     """
     from ouroboros.owner_stop_receipt import terminal_event_fields
     from ouroboros.task_results import STATUS_COMPLETED
@@ -1441,24 +1442,28 @@ def build_unreviewed_salvage_event(
     if not chat_id:
         log.debug("terminal-delivery skipped for %s: no lineage chat", tid)
         return None
-    borrowed = str(task_row.get("id") or task_row.get("task_id") or tid) != tid
-    # A descendant supplies an address, not the report's classification. An ordinary direct row needs no such loan.
-    kept = schedule_report_run(root_row or {}) or (not root_row if borrowed else schedule_report_run(task_row))
-    body = str(salvaged_text or "").strip()
+    routing_id = str(task_row.get("id") or task_row.get("task_id") or tid)
+    # A borrowed address owns no speech facts; only the same attempt can supply legacy schedule geometry.
+    if completed_result is not None:
+        kept = result_kept_internal(completed_result) or (
+            routing_id == completed_result.get("task_id") and schedule_report_run(task_row))
+        body = str(completed_result.get("result") or "")
+    else:
+        kept = schedule_report_run(root_row or {}) or (not root_row if routing_id != tid else schedule_report_run(task_row))
+        body = str(salvaged_text or "").strip()
     preview, omitted = salvage_preview("" if kept else body)
     outcome_text = str(outcome or "stopped")
     descendants = f" {len(children)} descendant task(s) were settled with it." if children else ""
     completed = str(settled_status or "").strip().lower() == STATUS_COMPLETED
     if completed:
-        # Completion-wins (owner 4=A): the kept result is the real answer, not a
-        # salvage — but it still bypassed the normal delivery path, so say so.
+        preserved_path = ""  # a stopped attempt's salvage is not the stored answer
         lines = [f"✅ Task {tid} {outcome_text}." + (" Its completed result is preserved below." if preview else "")
                  + descendants]
     else:
         lines = [f"⚠️ Task {tid} was {outcome_text}." + (
             " Below is the last persisted intermediate model message, preserved WITHOUT review (salvaged "
             "best-effort; NOT a final answer)." if preview else "") + descendants]
-    lines += ["", preview, "", _preview_note_line(preserved_path, omitted)] if preview else [
+    lines += ["", preview, "", _preview_note_line(preserved_path, omitted, completed=completed)] if preview else [
         "", "(its output stays in the task details)" if kept and body else "(no salvageable agent output was found for this task)"]
     # TZ-2 C2: "no salvageable text" never implies "no files": the stat-only store count
     # rides the mutable disclosure (never the content-derived identity), hashes not computed.
@@ -1541,7 +1546,7 @@ def deliver_unreviewed_salvage(
     unreconciled_runs: Optional[List[str]] = None,
     settled_status: str = "",
     delivery_id: str = "",
-    reason_code: str = "",
+    reason_code: str = "", completed_result: Optional[Dict[str, Any]] = None,
     event_queue: Any = None,
 ) -> bool:
     """Enqueue ONE unreviewed-salvage chat message for a cancelled/reaped task.
@@ -1560,6 +1565,7 @@ def deliver_unreviewed_salvage(
         outcome=outcome, salvaged_text=salvaged_text, preserved_path=preserved_path,
         children=children, membership_gap=membership_gap, unreconciled_runs=unreconciled_runs,
         settled_status=settled_status, delivery_id=delivery_id, reason_code=reason_code,
+        completed_result=completed_result,
     )
     if event is None:
         # GR3-1c: a terminal outcome with NO resolvable lineage chat records a

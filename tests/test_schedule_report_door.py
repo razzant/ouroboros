@@ -919,11 +919,62 @@ def test_after_a_busy_bind_each_catalog_read_publishes_the_door_itself(tmp_path,
     assert ctx._schedule_door["root_task_id"] == TASK
 
 
-def test_completion_wins_keeps_only_the_legacy_custody_notice_not_the_report(tmp_path):
-    from supervisor.terminal_delivery import build_completed_result_event
+@pytest.mark.parametrize("placement", ["main", "place", "project"])
+def test_completion_wins_keeps_only_the_legacy_custody_notice_not_the_report(tmp_path, monkeypatch, placement):
+    """The local card shows the audit even when no ordinary send is owed. A proven Project can also
+    receive the custody-only System message; the Place replay has no reply in either case."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_terminal import terminal_custody_disclosure
+    from ouroboros.gateway.history import _assemble_history_response
+    from ouroboros.presence_runner import presence_result_from_stored
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.terminal_projection import settle_terminal_projection
+    from supervisor import events_chat_delivery, terminal_delivery as td
+    from supervisor.cancel_publication import _register_owed_terminal_delivery
+    from tests._cancel_intents_shared import local_answer_host
 
-    stored = {"status": "completed", "result": REPORT, "wake_silent": True,
-              "metadata": run_metadata(), "task_contract": {"capability_ceiling": ceiling()}}
-    event = build_completed_result_event(tmp_path, {"id": TASK, "chat_id": 1}, TASK, stored,
-                                         unreconciled_runs=["run-unsettled"])
-    assert event is not None and "run-unsettled" in event["text"] and REPORT not in event["text"]
+    admitted_room, run_id = (1 if placement == "main" else 810001), "run-unsettled"
+    in_project = placement == "project"
+    project = create_project(tmp_path, "checks", name="Scheduled checks")
+    admit(tmp_path, chat_id=admitted_room)
+    if in_project:
+        bind_task_to_project(tmp_path, TASK, project["id"], project["chat_id"], origin={"absent": "system"})
+    assert custody.emit(tmp_path, custody.STARTED, {"task_id": TASK, "run_id": run_id})
+    audit = terminal_custody_disclosure(tmp_path, TASK)
+    assert audit["unreconciled"] == [run_id]
+    stored = write_task_result(tmp_path, TASK, "completed", _terminal_observed=True, result=REPORT,
+                               wake_silent=True, terminal_origin="model_final", metadata=run_metadata(),
+                               task_contract={"capability_ceiling": ceiling()},
+                               delegate_terminal_reconciliation=audit, delegated_runs_unreconciled=audit["unreconciled"])
+    task = {"id": TASK, "chat_id": admitted_room}
+    host, broadcast = local_answer_host(tmp_path, monkeypatch)
+    assert _register_owed_terminal_delivery(host, task, TASK, stored, deliver=True, unreconciled_runs=[run_id])
+    monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0)
+    owed = td.pending_deliveries(tmp_path, strict=True)
+    if in_project:
+        (notice,) = owed
+        assert (notice["chat_id"], notice["terminal_origin"], notice["role"]) == (
+            project["chat_id"], "host_notice", "system")
+        assert run_id in notice["text"] and REPORT not in notice["text"]
+        assert td.replay_pending_deliveries(tmp_path, event_queue=host.EVENT_Q) == [notice["delivery_id"]]
+        assert events_chat_delivery._handle_send_message(host.EVENT_Q.get_nowait(), host)
+        host.EVENT_Q.release_delivery(notice["delivery_id"])
+    else:
+        assert owed == []
+        assert td.replay_pending_deliveries(tmp_path, event_queue=host.EVENT_Q) == [] and host.EVENT_Q.empty()
+    assert [(f["chat_id"], f["role"], f["content"]) for f in broadcast if f.get("type") == "chat"
+            and f.get("task_id") == TASK] == (
+        [(project["chat_id"], "system", notice["text"])] if in_project else [])
+    place_reply = presence_result_from_stored(stored, TASK)
+    assert (place_reply.outcome, place_reply.text) == ("silent", "")
+
+    settle_terminal_projection(tmp_path, TASK, event_queue=host.EVENT_Q)
+    room = project["chat_id"] if in_project else admitted_room
+    history = _assemble_history_response(tmp_path, room, 50, 200).decode("utf-8")
+    (card,) = [row for row in json.loads(history)["messages"] if row.get("task_id") == TASK
+               and row.get("system_type") == "task_summary" and row.get("historical_terminal")]
+    assert card["schedule_report_only"] is True and card["historical_terminal"]["phase"] == "warn"
+    assert card["delegated_runs_unreconciled"] == [run_id]
+    if placement != "main":  # Main carries the card's replay evidence, not a second chat bubble
+        assert "Some delegated work was never reconciled." in card["text"]
+    assert REPORT not in history
