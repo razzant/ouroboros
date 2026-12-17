@@ -14,7 +14,7 @@ import sys
 import pytest
 
 from ouroboros import body_candidate
-from ouroboros import subagent_worktrees as sw
+from ouroboros import subagent_worktrees as sw, worktree_removal
 from ouroboros.platform_layer import _lock_identity
 from ouroboros.task_results import write_task_result
 
@@ -468,7 +468,9 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
     monkeypatch.setattr(sw, "_force_rmtree", lambda _: None)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _: False)
     monkeypatch.setattr("ouroboros.workspace_residual.plain_copy_verdict",  # this test's subject is the survivor
-                        lambda *_a, **_k: {"remove": True, "keep_branch": False, "reason": "no_unique_work"})
+                        lambda row, *_a, **_k: {"remove": True, "keep_branch": False, "reason": "no_unique_work", "retirement": {
+                            "source_tag": "deep", "keep_branch": False, "saved": {},
+                            "subject": worktree_removal.candidate_subject(row, path)}})
     if kind == "snapshot":
         assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data)["removed"] == []
     else:

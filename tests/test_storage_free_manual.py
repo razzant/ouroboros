@@ -1068,7 +1068,8 @@ def test_a_released_pause_does_not_refuse(copies, monkeypatch):  # noqa: F811
 
 
 def _held_run(**facts):
-    return {"run": SimpleNamespace(**{"task_id": "other", "snapshot_task_id": "", "execution_root": "", "target_root": "", **facts})}
+    return {"run": SimpleNamespace(**{"task_id": "other", "snapshot_task_id": "", "execution_root": "", "target_root": "",
+                                       "settled": True, **facts})}
 
 
 @pytest.mark.parametrize("facts", [{"task_id": "finished"}, {"execution_root": "HERE"}, {"target_root": "HERE/sub"}])
@@ -1079,7 +1080,7 @@ def test_a_held_delegated_run_on_the_task_or_inside_the_copy_stays(copies, monke
     owner = _ready(copies)
     assert _page(owner, copies)["total"] == 1
     bound = {key: value.replace("HERE", str(path)) for key, value in facts.items()}
-    monkeypatch.setattr(current, "held_runs", lambda _root: _held_run(**bound))
+    monkeypatch.setattr(current, "held_runs", lambda _root, *_narrowed: _held_run(**bound))
     _kept_for(owner, copies, path, "in_use")
 
 
@@ -1087,7 +1088,7 @@ def test_a_held_run_of_another_task_elsewhere_does_not_refuse(copies, monkeypatc
     from ouroboros import delegate_custody_current as current
 
     _held(copies)
-    monkeypatch.setattr(current, "held_runs", lambda _root: _held_run(execution_root="/elsewhere/copy"))
+    monkeypatch.setattr(current, "held_runs", lambda _root, *_narrowed: _held_run(execution_root="/elsewhere/copy"))
     assert _page(_ready(copies), copies)["total"] == 1
 
 

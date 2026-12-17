@@ -3082,7 +3082,7 @@ def test_a_stopped_run_whose_own_child_was_not_seen_to_exit_never_says_stopped(t
 ] + [pytest.param(stage, None, id=f"{stage}-confirmed") for stage in ("last_partial", "returned", "interrupted")])
 def test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover(tmp_path, monkeypatch, stage, missing):
     """Run the real preview, copy proof and retirer; only filesystem commands and ownership observations are doubles."""
-    from ouroboros import body_candidate, work_domain
+    from ouroboros import body_candidate, work_domain, worktree_removal
     from ouroboros.storage_free_receipts import read_receipt
     from ouroboros.tools.shell_process import CommandStopped
 
@@ -3095,6 +3095,7 @@ def test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover(tmp_pa
     tip = "a" * 40
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies))
     monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda *_: [])
+    monkeypatch.setattr(worktree_removal, "candidate_subject", lambda *_a, **_kw: {"checkout": "a double: these copies have no Git link"})
     for name in names:
         path = copies / name
         path.mkdir(parents=True)

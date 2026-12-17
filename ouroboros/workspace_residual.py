@@ -3,8 +3,9 @@
 A finished copy (plain copy, body candidate or review seat) is read with plain, isolated Git (one inventory of what is
 unsaved in it); past retention its diffs, commits, modes and non-ignored untracked files are captured into its task's
 ``sources.sqlite`` (SHA-256 verified), and it goes with its Git-ignored content, listed with sizes in the residual
-receipt. What cannot be captured is held and offered to the owner. Preview inspections write zero persistent task
-bytes (safe for ``storage_free`` previews). Also: the bounded adopt-first recovery of a finished child's drive.
+receipt; a plain copy's interrupted removal finishes from that save. What cannot be captured is held and offered to the
+owner. Preview inspections write zero persistent task bytes (safe for ``storage_free`` previews). Also: the bounded
+adopt-first recovery of a finished child's drive.
 """
 
 from __future__ import annotations
@@ -275,8 +276,10 @@ def safe_git_diffs(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = Non
 
 def capture_git_commits(
     path: pathlib.Path, commit_base: str, tip: str, *, git: Optional[Mapping[str, Any]] = None,
+    bundle_base: Optional[str] = None,
 ) -> Tuple[bytes, bytes]:
-    """Capture unpushed commit patches and a verified bundle holding the tip (no ref may protect it)."""
+    """Capture unpushed commit patches and a verified bundle holding the tip (no ref may protect it). ``bundle_base``:
+    the commit the bundle leaves out instead of ``commit_base``, when removing the copy lets Git collect that one."""
     from ouroboros import work_domain
 
     if not commit_base:
@@ -296,11 +299,12 @@ def capture_git_commits(
         raise ResidualCaptureRefused("commits_unprotected", f"commit patches exceed size bound ({rev_spec})")
     if not tip:
         raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
+    floor = commit_base if bundle_base is None else bundle_base
     is_anc = (
-        commit_base != "__root__"
-        and _git(path, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
+        floor not in ("", "__root__")
+        and _git(path, "merge-base", "--is-ancestor", floor, "HEAD", env=op_env, check=False).returncode == 0
     )
-    bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
+    bundle_args = [f"^{floor}", "HEAD"] if is_anc else ["HEAD"]
     try:
         with _private_scratch(path, "obo-residual-bundle-") as private:
             tmp_bundle = private / "commits.bundle"
@@ -447,7 +451,7 @@ def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tu
 
 
 def _put_verified_bytes(data_root: pathlib.Path, tid: str, rel_path: str, payload: bytes, *,
-                        source_id: str, c_path: Optional[pathlib.Path]) -> None:
+                        source_id: str, c_path: Optional[pathlib.Path]) -> List[Any]:
     from ouroboros import task_source_export, task_source_store as tss
 
     task_source_export.validate_container_namespace(rel_path, RESIDUAL_CATEGORY)
@@ -455,6 +459,7 @@ def _put_verified_bytes(data_root: pathlib.Path, tid: str, rel_path: str, payloa
                          source_id=source_id, container_path=c_path)
     if not tss.verify_source_sha256(data_root, tid, rel_path, res["sha256"], res["size"], container_path=c_path):
         raise ValueError(f"residual readback verification failed: {rel_path}")
+    return [str(res["sha256"]), int(res["size"])]
 
 
 def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_path: pathlib.Path, *,
@@ -487,11 +492,12 @@ def _ignored_receipt_bytes(path: pathlib.Path, ignored: List[str]) -> bytes:
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], ignored: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
-    skip_untakeable: bool = False,
+    skip_untakeable: bool = False, bundle_base: Optional[str] = None, saved: Optional[Dict[str, List[Any]]] = None,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``.
     ``skip_untakeable``: an entry it cannot take (a populated gitlink, a folder, a special entry, one it cannot read)
-    is left out and the others are saved; a write the store refuses still raises."""
+    is left out and the others are saved; a write the store refuses still raises. ``saved`` receives the digest and
+    size of each row the manifest does not name, for the removal that answers to this save (``saved_capture``)."""
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
@@ -522,7 +528,7 @@ def capture_workspace_to_container(
                 entries[rel] = info
 
         patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, git=git)
-        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
+        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git, bundle_base=bundle_base)
         bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
         m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
                  "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
@@ -534,44 +540,90 @@ def capture_workspace_to_container(
             r_bytes = _ignored_receipt_bytes(path, ignored)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
 
+        rows = {} if saved is None else saved
         for patch_name, raw_patch in (("tracked.patch", patch_bytes), ("staged.patch", staged_bytes),
                                       ("working.patch", working_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes)):
             if raw_patch:
-                _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path)
+                rel = f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}"
+                rows[rel] = _put_verified_bytes(data_root, tid, rel, raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path)
         for rel, stage_file, blob_rel in staged_files:
             sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=utils.path_for_prose(rel)[:160], c_path=c_path)
             if (sha, fsize) != (entries[rel]["sha256"], entries[rel]["size"]):
                 raise ValueError(f"staged blob mismatch after verification: {rel}")
-        _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path)
+        rows[m_rel] = _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path)
         if r_bytes is not None:
-            _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", c_path=c_path)
+            rows[receipt_rel] = _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", c_path=c_path)
 
     return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_ignored": len(ignored), **({"bundle": bundle_rel} if bundle_rel else {})}
 
 
+def saved_capture(data_root: pathlib.Path, row: Dict[str, Any], retirement: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """The first save of a retiring plain copy, read back whole against the digests its record names: the manifest's
+    row of each path, and the size of each Git-ignored entry the receipt released. A row that does not verify raises."""
+    from ouroboros import task_source_store as tss
+
+    rows, tag = retirement["saved"], retirement["source_tag"]
+    tid, c_path = _container_target(data_root, str(row.get("task_id") or ""), f"{row['path']}:{tag}")
+
+    def verified(rel: str, digest: str, size: int) -> None:
+        if not tss.verify_source_sha256(data_root, tid, rel, digest, size, container_path=c_path):
+            raise ValueError(f"the first save no longer holds {rel}")
+
+    def document(name: str) -> Dict[str, Any]:
+        rel = f"{RESIDUAL_CATEGORY}/{tag}/{name}"
+        return json.loads(tss.get_verified_bytes(data_root, tid, rel, *rows[rel], container_path=c_path)) if rel in rows else {}
+
+    for rel, (digest, size) in rows.items():
+        verified(rel, digest, size)
+    files = document("manifest.json").get("files") or {}
+    for entry in files.values():
+        if entry["type"] == "file":
+            verified(entry["blob"], entry["sha256"], entry["size"])
+    return files, {entry["path"]: entry["size"] for entry in document("residual_receipt.json").get("released_ignored") or ()}
+
+
 def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False, run: Any = None,
-                       index_control: Optional[IndexControl] = None) -> Dict[str, Any]:
-    """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews)."""
+                       index_control: Optional[IndexControl] = None, owed: Any = None) -> Dict[str, Any]:
+    """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews).
+    A refusal names its ``reason`` and, when known, the exact ``cause``. ``prepare`` saves the copy's work and returns the
+    ``retirement`` its record takes before the first unlink: an unmarked copy is whole, so each pass saves it afresh; one
+    already ``retiring`` is judged by its save and never captured again."""
+    from ouroboros import worktree_removal
+    from ouroboros.delegate_custody_reconcile import open_runs
     from ouroboros.headless import current_workspace_manifest
     from ouroboros.subagent_worktrees import _data_dir
     from ouroboros.task_results import load_task_result
+    from ouroboros.test_environment import retention_markers
 
     path, base = pathlib.Path(str(row.get("path") or "")), str(row.get("base_sha") or "")
+    keep: Dict[str, Any] = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
+    resolved_data, result = _data_dir(data_dir), {}
+    if row.get("task_id"):
+        try:
+            result = load_task_result(resolved_data, row["task_id"], strict=True) or {}
+            hold = worktree_removal.custody_hold(row, resolved_data, result, open_runs, owed)
+        except Exception:
+            log.debug("What holds copy %s could not be read", path, exc_info=True)
+            hold = "record_unreadable"
+        if hold:
+            return {**keep, "reason": hold}
     if not path.is_dir():
         return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base, run=run), "reason": "checkout_missing"}
-    keep: Dict[str, Any] = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
+    if result.get("native_capture_pending"):
+        return keep  # the task still owes a capture of this tree
+    if row.get("retiring"):
+        if cause := worktree_removal.plain_retry_refusal(row, path, resolved_data, run=run, index_control=index_control):
+            return {**keep, "cause": cause}
+        return {"remove": True, "keep_branch": row["retirement"]["keep_branch"], "reason": "retry_retirement", "retirement": row["retirement"]}
     try:
         work = keep["work"] = safe_checkout_work(path, run=run, index_control=index_control)  # also read by the discard offer
         if not work.get("tip"):
             return keep
+        if retention_markers(path):
+            return {**keep, "reason": "retained_process_environment"}
         kb = _branch_may_hold_commits(row, base, run=run)
-        resolved_data = _data_dir(data_dir)
-        result: Dict[str, Any] = {}
         capture_failed = False
         if row.get("task_id"):
-            result = load_task_result(resolved_data, row["task_id"], strict=True) or {}
-            if result.get("native_capture_pending"):
-                return keep
             try:
                 source = current_workspace_manifest(resolved_data, row["task_id"], result)
                 manifest = json.loads(source.read_text(encoding="utf-8"))
@@ -587,8 +639,15 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
             return keep  # the task's own capture failed: its non-ignored work or commits wait for the owner's discard
         if work.get("held_gitlinks"):
             return keep
+        # One slot per copy made. A body that ignores a plain copy's ``retiring`` mark saves by path and branch alone, so
+        # after a rollback to it a remnant it captures again never lands on this save.
+        tag = "copy-" + hashlib.sha256(f"{path}:{row.get('branch') or ''}:{row.get('created_at')}".encode("utf-8", "replace")).hexdigest()[:12]
+        retirement: Dict[str, Any] = {"source_tag": tag, "keep_branch": kb, "saved": {}}
+        if prepare:  # before the capture: an index changed meanwhile fails a retry, never passes it
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):  # unmeasured holds only an interrupted removal
+                retirement["subject"] = worktree_removal.candidate_subject(row, path, run=run)
         if not unique_paths and not ignored and not has_commits and not kb:
-            return {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
+            return {"remove": True, "keep_branch": False, "reason": "no_unique_work", **({"retirement": retirement} if prepare else {})}
         for rel in unique_paths:
             try:
                 st = (path / rel).lstat()  # the leaf itself: a link is captured as a link, wherever it points
@@ -600,14 +659,16 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 return keep  # the capture cannot read it: the owner's discard names it
         if not prepare:
             return {"remove": True, "keep_branch": kb, "reason": "auto_capture_ready", "residual_ignored": ignored}
-        tag = hashlib.sha256(f"{path}:{row.get('branch') or ''}".encode("utf-8", "replace")).hexdigest()[:12]
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
-        capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=f"copy-{tag}", commit_base=c_base)
-        return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture}
+        capture = capture_workspace_to_container(
+            resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=tag, commit_base=c_base,
+            bundle_base=None if kb else row.get("target_head"),  # the branch goes: Git may collect the copy's own base
+            saved=retirement["saved"])
+        return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture, "retirement": retirement}
     except Exception as exc:
         log.debug("Work of copy %s could not be auto-captured or verified", path, exc_info=True)
         if getattr(exc, "reason", "") == "unlistable_directory":  # the folder Git could not list is what holds it
-            return {**keep, "unlistable_directory": str(exc)}
+            return {**keep, "cause": "unlistable_directory", "unlistable_directory": str(exc)}
         return keep
 
 
@@ -646,23 +707,27 @@ def record_body_candidate_ignored(data_dir: Any, row: Dict[str, Any], verdict: D
         log.warning("Body candidate receipt of ignored entries not recorded for %s", row.get("path"), exc_info=True)
 
 
-def plain_copy_branch(row: Dict[str, Any], branch: str, *, root: pathlib.Path, data_dir: Optional[Any], live: Any) -> Optional[str]:
-    """Branch policy for plain-copy retirement: runs under the copy's record lock."""
+def plain_copy_branch(verdict: Dict[str, Any], row: Dict[str, Any], branch: str, *, root: pathlib.Path,
+                      data_dir: Optional[Any], live: Any, reasons: Dict[str, str]) -> Optional[str]:
+    """Branch policy for plain-copy retirement: runs under the copy's record lock. VERDICT receives what was judged
+    (its ``retirement``); a refusal names itself in REASONS."""
     from ouroboros import subagent_worktrees as sw
 
-    if not sw._deletable(pathlib.Path(str(row.get("path") or "")), root):
+    path = str(row.get("path") or "")
+    if not sw._deletable(pathlib.Path(path), root):
         return branch
     if not sw._task_proven_over(str(row.get("task_id") or ""), data_dir, live):
+        reasons[path] = "not_proven_over"
         return None
-    verdict = plain_copy_verdict(row, data_dir, prepare=True)
-    if not verdict.get("remove"):
+    verdict.update(plain_copy_verdict(row, data_dir, prepare=True))
+    if not verdict["remove"]:
+        reasons[path] = verdict.get("cause") or verdict["reason"]
         return None
-    return "" if verdict.get("keep_branch") else branch
+    return "" if verdict["keep_branch"] else branch
 
 
 def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional[Any], live: Any, root: pathlib.Path) -> str:
-    from ouroboros import body_candidate, owner_keep, owner_pause, subagent_worktrees as sw, worktree_removal
-    from ouroboros.delegate_custody import custody_log_unreadable
+    from ouroboros import body_candidate, owner_keep, subagent_worktrees as sw, worktree_removal
     from ouroboros.delegate_custody_current import held_runs
     from ouroboros.task_results import load_task_result
     from ouroboros.test_environment import retention_markers
@@ -677,17 +742,9 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
     if owner_keep.is_kept(data, task_id):
         return owner_keep.OWNER_KEEP
     try:
-        doc = load_task_result(data, task_id, strict=True) or {}
-        tree = {task_id, str(doc.get("root_task_id") or (doc.get("metadata") or {}).get("root_task_id") or task_id)}
-        if any(owner_pause.fence_closed(owner_pause.read_fence(data, m)) for m in tree):
-            return "owner_paused"
-        if custody_log_unreadable(data):
-            return "record_unreadable"
-        for run in held_runs(data).values():
-            places = [str(getattr(run, name, "") or "") for name in ("execution_root", "target_root")]
-            if task_id in (run.task_id, getattr(run, "snapshot_task_id", "")) or any(
-                    place and sw._is_within(pathlib.Path(place), path) for place in places):
-                return "custody_held"
+        if hold := worktree_removal.custody_hold(row, data, load_task_result(data, task_id, strict=True) or {},
+                                                 lambda root: held_runs(root).values()):
+            return hold
     except Exception:
         return "record_unreadable"
     if body_candidate._retained_scratch(row, classify=True, record_witness=False) or retention_markers(path):
@@ -705,6 +762,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     again. A bare repository's own layout is refused. WORK is the copy's inventory its verdict just read
     (``plain_copy_verdict``); the discard itself reads it afresh, so a copy that changed since answers a different
     signature, and walks the folders again (``discard_unsaved_copy``)."""
+    from ouroboros import worktree_removal
     from ouroboros.storage import size_paths
     from ouroboros.work_domain_commands import checkpoint
 
@@ -712,7 +770,11 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     if refusal := _discard_refusal(row, path, data_dir, live, root):
         return {"refusal": refusal}
     try:
-        work = work or safe_checkout_work(path, run=run, index_control=index_control)
+        git = None
+        if admin := worktree_removal.lost_link_admin(row, path):  # the entry must still name this folder, or it raises
+            worktree_removal.checkout_identity(path, path, admin)
+            git = {"git_dir": admin}
+        work = work or safe_checkout_work(path, git, run=run, index_control=index_control)
         nested = [rel for rel in work["ignored"] if is_nested_repository_entry(path, rel)]
         if any(not (path / rel).is_dir() for rel in nested):
             return {"refusal": "nested_repository"}
@@ -721,9 +783,9 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
         # repository standing where a tracked file was deleted is listed as both ``name`` and ``name/``.
         unsaved = {rel.rstrip("/") for rel in (
             *work["tracked"], *work["untracked"], *nested,
-            *safe_staged_diverging_paths(path, run=run, index_control=index_control))}
+            *safe_staged_diverging_paths(path, git, run=run, index_control=index_control))}
         keep_branch = _branch_may_hold_commits(row, base, run=run)
-        if not unsaved and base and work["tip"] == base:
+        if not unsaved and base and work["tip"] == base and not row.get("retiring"):  # a held remnant has no other way out
             return {"refusal": "nothing_unsaved"}
         sizes: Dict[str, Optional[int]] = {}
         folders: Dict[str, Optional[int]] = {}
@@ -752,7 +814,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
                 folders[rel] = sizes[rel] = None if whole.get("unreadable") else whole.get("bytes")
             else:
                 sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
-        index = safe_index_path(path, run=run)
+        index = safe_index_path(path, git, run=run)
         sig = hashlib.sha256(json.dumps([work["tip"], _stat_of(path), _stat_of(index), [
             (rel, _stat_of(path / rel)) for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}, key=os.fsencode)
         ]], ensure_ascii=True).encode()).hexdigest()
@@ -775,7 +837,8 @@ def discard_unsaved_copy(
     from ouroboros import subagent_worktrees as sw
 
     reasons = {} if reasons is None else reasons
-    path, row, root = str(preview.get("path") or ""), dict(preview), sw._resolve_root(worktree_root)
+    path, row = str(preview.get("path") or ""), dict(preview)
+    root = sw._resolve_root(worktree_root, path)
     if sw._record_at(path, data_dir, op="discard_unsaved") != preview:
         reasons[path] = "changed"
         return False

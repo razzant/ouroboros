@@ -135,7 +135,8 @@ def write_workspace_patch_artifacts(
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     workspace_copy = metadata.get("workspace_copy") or task.get("workspace_copy") or {}
     file_baseline = metadata.get("file_baseline") or workspace_copy.get("file_baseline") or {}
-    base_sizes = baseline_blob_sizes(root, base_ref, errors=errors)
+    base_entries: Dict[str, str] = {}
+    base_sizes = baseline_blob_sizes(root, base_ref, errors=errors, entries=base_entries)
     source_preimages = workspace_copy.get("received_git_preimages")
     copied = file_baseline.keys() if isinstance(file_baseline, dict) else set()
     selected_files = set(received) | copied
@@ -346,6 +347,7 @@ def write_workspace_patch_artifacts(
         "base_ref": base_ref,
         "base_head": base_head,
         "base_is_empty_tree": base_is_empty_tree,
+        **({"baseline_entries": _captured_base(base_entries, file_changes, changed_tracked, included_untracked, git_received)} if workspace_copy else {}),
         "current_head": current_head or (_GIT_UNBORN_HEAD if base_is_empty_tree else ""),
         "patch_size": total_size,
         "sha256": digest,
@@ -531,14 +533,25 @@ def _git_empty_tree_oid(root: pathlib.Path, errors: List[Dict[str, Any]]) -> str
     return (result.stdout or "").strip()
 
 
-def baseline_blob_sizes(root: pathlib.Path, base_ref: str, *, errors: List[Dict[str, Any]]) -> Dict[str, int]:
-    """The recorded baseline's blobs (symlink entries included), shared by capture and retention."""
+def _captured_base(entries: Dict[str, str], file_changes: List[Dict[str, Any]], *captured: Iterable[str]) -> Dict[str, str]:
+    """What the base held at each captured path; one missing here was absent there. An apply proves drift by it once
+    the copy is retired and Git collected a base only the copy's branch held."""
+    paths = {row["path"] for row in file_changes}.union(*captured)
+    return {rel: entries[rel] for rel in sorted(entries.keys() & paths)}
+
+
+def baseline_blob_sizes(root: pathlib.Path, base_ref: str, *, errors: List[Dict[str, Any]],
+                        entries: Optional[Dict[str, str]] = None) -> Dict[str, int]:
+    """The recorded baseline's blobs (symlink entries included), shared by capture and retention; ``entries`` receives
+    ``<mode> <object>`` of every path in the same listing, a submodule's too."""
     sizes: Dict[str, int] = {}
     for row in _git_bytes(["git", "ls-tree", "-r", "-l", "-z", base_ref, "--"], root, errors=errors).split(b"\0"):
         header, separator, raw_path = row.partition(b"\t")
         fields = header.split()
         if separator and len(fields) == 4 and fields[3].isdigit():
             sizes[raw_path.decode("utf-8", errors="replace")] = int(fields[3])
+        if separator and entries is not None:
+            entries[raw_path.decode("utf-8", "surrogateescape")] = f"{fields[0].decode('ascii')} {fields[2].decode('ascii')}"
     return sizes
 
 

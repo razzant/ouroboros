@@ -2028,3 +2028,63 @@ def test_the_copy_door_reads_the_dispatchers_protected_rule(tmp_path, monkeypatc
     effective = "light" if capped else mode
     assert protected_write_admitted(effective, acting=True, grant=grant) is admitted
     assert protected_write_admitted(effective, acting=False, grant=False) is (effective in ("pro", "cyber_pro"))
+
+
+@pytest.mark.parametrize("decision", ["apply", "reject"])
+def test_a_copy_whose_removal_began_is_no_source_for_a_late_result(case, monkeypatch, decision):
+    """A removal cut off midway leaves part of the helper's tree: a late apply into it would publish what the removal
+    took as the helper's own deletions, and the parent's copy of those files would go. It is refused before any effect;
+    rejecting the run and integrating the result published before the removal work as ever."""
+    from ouroboros import delegate_custody_current as current
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.subagent_integration import _integrate_delegated_patch
+    from ouroboros.workspace_copies import copy_apply_refusal
+
+    folder, _task, entry = late_native_case(case, original=True)
+    data, source, ctx = case[2], case[1], parent_context(case)
+    (source / "a.txt").write_bytes(b"the parent's own unstaged edit\n")
+
+    def cut(path):
+        for name in ("a.txt", "original.txt"):
+            (path / name).unlink()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as removal:
+        removal.setattr(trees, "_force_rmtree", cut)
+        with pytest.raises(KeyboardInterrupt):
+            trees.prune_orphans(worktree_root=case[3], data_dir=data, retention_days=0, live=lambda _task: False, only={"native"})
+    assert trees._record_at(folder, data)["retiring"]
+    published = load_task_result(data, "native")["artifacts"]
+    with monkeypatch.context() as elsewhere:  # the caller's own data root answers, not this process's default
+        elsewhere.setenv("OUROBOROS_DATA_DIR", str(data.parent / "another-data"))
+        assert copy_apply_refusal(ctx, folder, []).startswith("COPY_RETIRING")
+    out = _integrate_delegated_patch(ctx, entry.run_id, decision=decision, reason="late")
+    if decision == "apply":
+        assert "removal of this copy has begun" in out and "Integrated" not in out, out
+        assert current.run(data, entry.run_id).patch_disposed != "applied"
+    else:
+        assert "Rejected" in out, out
+    assert not (folder / "late.txt").exists() and load_task_result(data, "native")["artifacts"] == published
+    out = _integrate_subagent_patch(ctx, task_id="native")
+    assert "✅ Integrated" in out, out
+    assert (source / "original.txt").read_bytes() == b"native original edit\n"
+    assert (source / "a.txt").read_bytes() == b"the parent's own unstaged edit\n"
+    assert "a.txt" not in git(source, "diff", "--cached", "--name-only").decode()
+
+
+def test_a_publication_still_owed_never_captures_a_copy_whose_removal_began(case, monkeypatch):
+    from ouroboros import headless
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.subagent_integration import _integrate_delegated_patch
+
+    folder, _task, entry = late_native_case(case)
+    with monkeypatch.context() as publish:
+        publish.setattr(headless, "write_workspace_patch_artifacts",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError("publication unavailable")))
+        assert "✅ Integrated" in _integrate_delegated_patch(parent_context(case), entry.run_id)
+    row = trees._record_at(folder, case[2])
+    trees._put_record({**row, "retiring": True}, case[2])
+    assert "removal of this copy has begun" in headless.refresh_native_capture(case[2], "native")
+    assert load_task_result(case[2], "native")["native_capture_pending"]
+    trees._put_record(row, case[2])
+    assert "refreshed" in headless.refresh_native_capture(case[2], "native")

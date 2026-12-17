@@ -1,4 +1,5 @@
 """Task-owned current-tree copies across source identity and both apply levels."""
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +45,70 @@ def test_current_staged_unstaged_new_and_binary_inputs_return_only_child_delta(c
     assert (source / "new.txt").read_bytes() == b"new parent input\n"
     assert git(source, "rev-parse", "HEAD") == head
     assert git(source, "diff", "--cached", "--name-only").splitlines() == [b"a.txt", b"picture.bin"]
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_a_result_still_returns_after_its_copy_went_and_git_collected_the_dirty_base(case, monkeypatch, drift):
+    """A copy of a dirty source starts from a commit only its own branch holds. Once the copy is retired Git may collect
+    it: the capture's own record of that base then proves drift, for the patch and for file results, a new file's
+    absence included."""
+    _, source, data, _ = case
+    monkeypatch.setattr("ouroboros.workspace_patch_capture._PATCH_FILE_REFERENCE_BYTES", 64)
+    (source / "data.bin").write_bytes(b"a\x00" * 64)
+    git(source, "add", "data.bin")
+    git(source, "commit", "-qm", "large file")
+    (source / "a.txt").write_bytes(b"base\nparent unstaged\n")
+    folder, task = admit(case, "child", "parent")
+    (folder / "a.txt").write_bytes(b"base\nparent unstaged\nchild\n")
+    (folder / "data.bin").write_bytes(b"b\x00" * 64)
+    (folder / "new.bin").write_bytes(b"child\x00image")
+    _, manifest = publish_capture(data, task)
+    assert {row["path"]: row["before"] is None for row in manifest["file_output_changes"]} == {"data.bin": False, "new.bin": True}
+    base = task["workspace_copy"]["baseline_sha"]
+    assert trees.prune_orphans(retention_days=0, data_dir=data, live=lambda _task: False)["removed"] == 1 and not folder.exists()
+    git(source, "reflog", "expire", "--expire=now", "--all")
+    git(source, "gc", "-q", "--prune=now")
+    assert subprocess.run(["git", "cat-file", "-e", base], cwd=source, capture_output=True).returncode != 0
+    if drift:
+        (source / "a.txt").write_bytes(b"base\nparent moved on\n")
+    out = _integrate_subagent_patch(parent_context(case), task_id="child")
+    assert ("source files changed since copy: a.txt" in out) if drift else ("✅ Integrated" in out), out
+    assert "The copy" not in out and ("The patch is retained." in out) is drift, "the copy has gone"
+    assert (source / "a.txt").read_bytes() == (b"base\nparent moved on\n" if drift else b"base\nparent unstaged\nchild\n")
+    assert (source / "data.bin").read_bytes() == (b"a\x00" if drift else b"b\x00") * 64
+    assert (source / "new.bin").exists() is not drift and (drift or (source / "new.bin").read_bytes() == b"child\x00image")
+
+
+def test_the_recorded_base_of_a_file_result_answers_only_once_git_cannot(case, monkeypatch):
+    """While Git can read the base commit, its own answer checks the recorded side; a base it collected is answered by
+    the capture's record, which must name the path as the result does."""
+    from ouroboros.workspace_file_outputs import file_output_changes, prepare_file_outputs
+
+    _, source, data, _ = case
+    monkeypatch.setattr("ouroboros.workspace_patch_capture._PATCH_FILE_REFERENCE_BYTES", 64)
+    (source / "data.bin").write_bytes(b"other\x00" * 64)
+    git(source, "add", "data.bin")
+    git(source, "commit", "-qm", "another base")
+    other = git(source, "rev-parse", "HEAD").decode().strip()
+    (source / "data.bin").write_bytes(b"a\x00" * 64)
+    git(source, "commit", "-qam", "the base")
+    folder, task = admit(case, "child", "parent")
+    (folder / "data.bin").write_bytes(b"b\x00" * 64)
+    published, manifest = publish_capture(data, task)
+    rows, recorded = file_output_changes(manifest, published), manifest["baseline_entries"]
+    base, gone = task["workspace_copy"]["baseline_sha"], "1" * len(other)
+    assert [row["path"] for row in rows] == ["data.bin"] == list(recorded)
+
+    def prepared(baseline, entries):
+        with prepare_file_outputs(rows, source, baseline_sha=baseline, baseline_entries=entries) as outputs:
+            return outputs.paths
+
+    assert prepared(base, recorded) == prepared(gone, recorded) == ["data.bin"]
+    with pytest.raises(ValueError, match="baseline mismatch"):
+        prepared(other, recorded)
+    for entries in (None, {}):
+        with pytest.raises(subprocess.CalledProcessError):
+            prepared(gone, entries)
 
 
 def test_nested_copy_sees_parent_work_and_bubbles_child_delta(case):

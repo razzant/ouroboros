@@ -225,6 +225,8 @@ def _put_record(row: Dict[str, Any], data_dir: Optional[Any] = None, fsync: bool
     file = _record_file(row["path"], data_dir)
     file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(file, row, trailing_newline=True, fsync=fsync)
+    if fsync:
+        fsync_folder(file.parent)  # its name too, before anything it explains is deleted
 
 
 def _drop_record(path: Any, data_dir: Optional[Any] = None) -> None:
@@ -1258,8 +1260,6 @@ def provision_payload_snapshot(
         baseline_sha = _git(wt_path, "rev-parse", "HEAD", env=env).stdout.strip()
         baseline_tree = _git(wt_path, "rev-parse", "HEAD^{tree}", env=env).stdout.strip()
         manifest_raw = _git(wt_path, "ls-tree", "-r", "-z", baseline_tree, env=env).stdout
-        import hashlib
-
         manifest_digest = hashlib.sha256(
             manifest_raw.encode("utf-8", errors="surrogateescape")).hexdigest()
         if payload_content_hash(target) != source_hash:
@@ -1428,7 +1428,7 @@ def remove_worktree(
         if (task_id and entry.get("task_id") == str(task_id)) or (want_path and entry.get("path") == want_path):
             match = entry
             break
-    root = _resolve_root(worktree_root, want_path)
+    root = _resolve_root(worktree_root, match["path"] if match else want_path)
     if match is None:
         # Unrecorded path: best-effort directory removal, but ONLY inside the
         # configured worktree root (never an arbitrary path supplied by a caller).
@@ -1442,14 +1442,12 @@ def remove_worktree(
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
                      reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
-    """Recheck the row and branch under the record and Keep gates."""
+    """Recheck the row and branch under the gates; mark the verdict's ``retirement`` before any unlink. ``root``: this copy's own."""
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
     reasons = {} if reasons is None else reasons
     wt_path = Path(match.get("path") or "")
-    if work_domain.is_work(wt_path):
-        root = _resolve_root(root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove_worktree", task_id=str(match.get("task_id") or ""),
                       timeout_sec=lock_wait_sec):
         if _record_at(wt_path, data_dir, op="remove_worktree") != match:
@@ -1460,29 +1458,31 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 reasons[str(wt_path)] = why
                 return False
             branch = holds(match, branch) if holds else branch
-            if branch is None:
-                return False
-            remove = _deletable(wt_path, root) and work_domain.exists(wt_path)
+            remove = branch is not None and _deletable(wt_path, root) and work_domain.exists(wt_path)
             checkpoint()  # holds and the path proof may finish after Stop
-            marking = remove and match.get("kind") == _KIND_BODY_CANDIDATE and not match.get("retiring")
+            proof = (verdict or {}).get("retirement")  # none: an explicit teardown or discard, which saved nothing
+            if branch is None or (remove and verdict is not None and not proof and match.get("kind") != _KIND_BODY_CANDIDATE):
+                reasons.setdefault(str(wt_path), "changed")  # its check saw no folder to save, and one stands here now
+                return False
+            marking = remove and not match.get("retiring") and (proof or match.get("kind") == _KIND_BODY_CANDIDATE)
             if marking:
-                _put_record({**match, "retiring": True, "retirement": (verdict or {}).get("retirement")}, data_dir, fsync=True)
+                _put_record({**match, "retiring": True, "retirement": proof}, data_dir, fsync=True)
             try:
                 checkpoint()
             except BaseException:
                 if marking:  # only this checkpoint precedes all deletion; a partial tree is not resumable
                     _put_record(match, data_dir, fsync=True)
                 raise
+            reasons[str(wt_path)] = "other"
             if remove:
-                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
                 checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
-            from ouroboros import body_candidate
-            body_candidate.discard_scratch(match)  # an own-body copy's sibling process environment, unless retained
             if not _remove_paths(Path(match.get("git_dir") or match.get("repo_dir") or "."), wt_path,
                                  branch, allowed_root=root):
-                _mark_removal_failed(match, data_dir)  # the directory survived: record and pin stay
+                _mark_removal_failed(match, data_dir)  # the directory survived: record, pin and environment stay
                 return False
+            from ouroboros import body_candidate
+            body_candidate.discard_scratch(match)  # the gone copy's sibling process environment, unless retained
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(match, _data_dir(data_dir))
     reasons.pop(str(wt_path), None)
@@ -1512,16 +1512,16 @@ def prune_orphans(
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
     cutoff = age_cutoff(retention)
-    root = _resolve_root(worktree_root)
     chosen = None if only is None else {str(task_id) for task_id in only}
     entries = _records(data_dir, op="prune_orphans")
-    selected = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
-                and (chosen is None or str(entry.get("task_id") or "") in chosen)
-                and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)
-                and not worktree_removal.unchanged(entry)]
+    scope = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
+             and (chosen is None or str(entry.get("task_id") or "") in chosen)
+             and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)]
+    selected = [entry for entry in scope if not worktree_removal.unchanged(entry)]
+    reasons.update((str(entry["path"]), "other") for entry in scope  # a failed removal not tried again here is still held
+                   if only_rows is None and worktree_removal.unchanged(entry))
     for entry in entries:
-        previewed = (only_rows or {}).get(str(entry.get("path") or ""))
-        if previewed is not None and previewed != entry:
+        if (only_rows or {}).get(str(entry.get("path") or ""), entry) != entry:  # previewed, and another record now
             reasons[str(entry["path"])] = "changed"
     if not selected:
         return {"removed": 0, "kept": len(entries)}
@@ -1549,7 +1549,6 @@ def prune_orphans(
     removed = 0
     for preview in selected:
         path = str(preview.get("path") or "")
-        branch = str(preview.get("branch") or "")
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):
                 entry = _record_at(path, data_dir, op="prune_orphans")
@@ -1566,21 +1565,22 @@ def prune_orphans(
                     if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
                         reasons[path] = "not_proven_over"
                         continue
-        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:
+            # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
+            if entry.get("kind") != _KIND_BODY_CANDIDATE:
+                try:
+                    answer = live(str(entry.get("task_id") or ""))
+                except Exception:
+                    answer = None  # unknown queue ownership still retains the copy
+                if answer is not False:
+                    reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
+                    continue
+            root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {})  # a plain copy's is filled by its check
+            holds = partial(body_branch, verdict) if path in verdicts else partial(
+                plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
+            removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
+                                             reasons=reasons, verdict=verdict))
+        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:  # at either look; the next pass decides
             reasons[path] = "record_busy" if isinstance(exc, WorktreeOpsLockBusy) else "record_unreadable"
-            continue  # busy or unreadable: the next pass decides
-        # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
-        if entry.get("kind") != _KIND_BODY_CANDIDATE:
-            try:
-                answer = live(str(entry.get("task_id") or ""))
-            except Exception:
-                answer = None  # unknown queue ownership still retains the copy
-            if answer is not False:
-                reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
-                continue
-        removed += bool(_retire_worktree(entry, root, data_dir, branch, reasons=reasons, verdict=verdicts.get(path),
-                                       holds=partial(body_branch, verdicts[path]) if path in verdicts else partial(
-                                           plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False)))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 
