@@ -93,7 +93,7 @@
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat_status.js",
     "kind": "contains",
-    "value": "return roomStatusView(state, { connected: ws.isConnected ? ws.isConnected() : true,\n            serverAnswers: ws.serverAnswersWhileDown?.() === true, catchingUp: catchingUp(),\n            ready: hostStart.ready(),"
+    "value": "const socket = ws.socket ?? ws;\n        return roomStatusView(state, { connected: socket.isConnected ? socket.isConnected() : true,\n            serverAnswers: socket.serverAnswersWhileDown?.() === true, catchingUp: catchingUp(),\n            ready: hostStart.ready(),"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
