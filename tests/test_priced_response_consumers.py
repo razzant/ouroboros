@@ -221,6 +221,7 @@ def test_review_preserves_response_custody_after_actual_price_settlement(isolate
 def test_terminal_local_rejection_keeps_its_existing_provider_error_policy():
     from ouroboros.llm_stream import RejectedProviderStream
     from ouroboros.review_custody import _ReviewAttemptHistory, _attach_worker_exception_facts, finalize_review_actor
+    from ouroboros.review_records import ReviewActorRecord
     from ouroboros.usage_accounting import PhysicalAttemptCapture
 
     failure = RejectedProviderStream("complete but unusable")
@@ -234,7 +235,7 @@ def test_terminal_local_rejection_keeps_its_existing_provider_error_policy():
     assert not outcome_unknown_on_chain(ModelWaitInterrupted("finalize_requested", cause=failure))
     assert attempt_custody_event_fields(failure)["stream_incomplete"] is True
     assert loop_llm_call.classify_llm_exception(failure).kind == "provider_error"
-    actor = SimpleNamespace(status="error", operation_state="settled")
+    actor = ReviewActorRecord(slot_id="first", model="fixture", status="error", operation_state="settled")
     _attach_worker_exception_facts(actor, failure)
     finalize_review_actor(actor, operation_id="review-rejected")
     assert actor.operation_state == "settled"
