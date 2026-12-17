@@ -459,18 +459,18 @@ rebinding) is not told apart either.
 
 ## Extra CA Certificates
 
-Ouroboros verifies its own provider calls (OpenRouter, OpenAI-compatible endpoints,
-Anthropic, GigaChat, model catalogs and Provider Test) against the `certifi`
-bundle, and its remote MCP servers against what httpx trusts by default (`certifi`,
-or the file or directory `SSL_CERT_FILE` or `SSL_CERT_DIR` names), never the
-operating-system store. A deployment behind a TLS-inspecting
-proxy, or one that talks to an endpoint signed by a CA these lack (for
-example the Russian Trusted Root CA behind GigaChat or a bank's MCP server), sets
-`OUROBOROS_EXTRA_CA_BUNDLE` to a PEM file holding the missing CA certificates.
-The file is added on top of the defaults, so every other provider keeps working;
-an unreadable file or one without certificates (for example, a revocation list
-alone) fails the call instead of silently falling back to the defaults. In Docker,
-mount the file and pass the setting:
+For a TLS-inspecting proxy or an endpoint signed by a CA the defaults lack (for
+example, GigaChat's Russian Trusted Root CA), set **Settings → Host computer →
+Advanced → Extra certificate bundle**. Otherwise leave the field empty. Enter the
+full path to a regular PEM file with plain `CERTIFICATE` blocks and no byte-order
+mark, and keep it in place. Use certificates only from an organization you trust:
+affected clients can trust this CA for any HTTPS host. The bundle adds to
+`certifi` for provider calls (including model catalogs, Test, pricing and capability
+probes) and to httpx's default trust for HTTPS MCP and the app's pinned Node and
+Claudexor downloads (`SSL_CERT_FILE` or `SSL_CERT_DIR` when set, otherwise `certifi`).
+These clients do not read the OS store. Certificate and hostname checks stay on;
+an unreadable file or one with no certificates (such as a revocation list alone)
+fails the affected call. In Docker, mount the file and pass the same setting:
 
 ```bash
 docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
@@ -478,39 +478,56 @@ docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
   -e OUROBOROS_EXTRA_CA_BUNDLE=/certs/extra-ca.pem image
 ```
 
-`run` is a one-off session (no restart policy; memory stays in the recipe's volumes);
-for the background service, put the same mount and variable under `services.image` in
-a Compose override file passed as a second `-f`, with absolute paths (relative paths
-in an override resolve against the first file's directory). A Settings save during such
-a session keeps the certificate path, so a later start without the mount fails provider
-calls until Extra certificate bundle is cleared in Settings → Host computer → Advanced
-or the mount is back; a different bundle saved earlier likewise wins over the flag until
-it is cleared or pointed at the mounted file. A lasting service therefore takes the
-override file.
+`run` is one-off (no restart policy; memory stays in the volumes). For a lasting
+service put the mount and variable under `services.image` in a Compose override
+passed as a second `-f`. Use an absolute path inside the container. Only an explicit
+save of this setting overrides the launch value; saving other settings leaves it
+inherited. Clearing the field overrides the launch value with no extra bundle.
+Undoing a change from an inherited value restores inheritance. Keep the mount in
+place while it supplies the configured file.
 
-On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
-provider calls (model requests, model catalogs, Provider Test, pricing and
-capability probes) and remote MCP servers at `https` addresses: their listing, calls and Test, and
-their sign-in (discovery, registration, code exchange, refresh and revocation). Certificate
-and hostname checks stay on. Behind a TLS-inspecting proxy the file verifies the server as the
-proxy presents it; the hop to a proxy reached over `https` keeps httpcore's certifi check, so
-the file can help with the server's certificate, not with the proxy's own. A server at an `http` address never reads the
-file, nor does its sign-in, even with an `https` authorization server. A saved path serves at once
-the listing, Test and sign-in steps of the Settings page and of the browser's return page, and
-new tasks; a task already running keeps the value it started with, and a path written into the
-settings file by hand takes effect after a restart. Changing only the TLS path relists the enabled `https` servers. An enabled local
-(stdio) server given the setting through `env_from_settings` receives the literal value;
-a change to that value relists all enabled servers, including `http` and `stdio`. A skill
-that uses the setting updates its catalog as for any change to its settings. Replacing the
-file's contents under an unchanged path takes effect at the next connection, so press
-Refresh on a server whose listing already failed. An unusable file, or a certificate refused
-while connecting, stops a sign-in step before anything changes at the provider: its words give
-the next step, the path, host and OpenSSL's text wait under Details, and the page the browser
-came back to offers Finish sign-in for that same return once it is fixed; sign-out still forgets
-the local tokens. Everything else keeps its own
-trust store: `git`, `uv`, `pip`, the Claudexor engine and its runtime downloads, the Telegram
-skill, local (stdio) MCP servers, skills' own service sign-ins, the web-search scraper and
-the browsers.
+**After saving or undoing:** Provider Test and HTTPS MCP listing, Test and sign-in
+use the current path at once, including on the browser's return page. New tasks
+take it; running tasks keep their starting path. Hand-editing the settings file
+needs a restart for the running host's settings. The next app download of a
+missing pinned Node or Claudexor archive reads the current setting; build fetches
+do not use it. A path change relists enabled HTTPS MCP servers, or all enabled
+servers if a local stdio server takes the literal setting via `env_from_settings`.
+Skills using it update their catalogs as for other settings changes. Provider
+and HTTPS MCP clients pick up a replacement at the same path on the next
+connection: press Refresh if listing failed.
+
+**HTTPS MCP:** the extra trust covers listing, calls, Test and sign-in (discovery,
+registration, code exchange, refresh and revocation). An HTTP server and its
+sign-in never use it, even with an HTTPS authorization server. The file verifies
+the server as a TLS-inspecting proxy presents it, not an HTTPS proxy's own hop
+(httpcore keeps its certifi check). An unreadable file or refused certificate stops
+the sign-in step before the provider changes anything. Details give the path,
+host and OpenSSL error; once fixed, use Finish sign-in on the same return page.
+Sign-out still forgets local tokens.
+
+**Claudexor:** Ouroboros reads the path when starting its own local engine, never on
+attach. Use **Restart Claudexor** on a provider page under **Subscriptions** in
+**Accounts and keys** to apply the change. Restarting the app can leave the engine running.
+A bad PEM can block a needed download; an installed runtime can start without it.
+**Diagnostics** reports which environment variables were set or kept and why the
+file was refused, if applicable. This is shown only for a live engine started by
+this server process. It can be absent after an app restart; **Restart Claudexor**
+checks the current setting on a fresh engine start.
+
+`NODE_EXTRA_CA_CERTS` serves Node and its programs, including installers; Codex
+can read `CODEX_CA_CERTIFICATE` when building a client. Explicit Node or Codex
+variables win even if empty; a nonempty `SSL_CERT_FILE` also takes precedence over
+this setting for Codex. The status describes the launch environment, not proof
+that a harness used it: for example, Claudexor 6.7.0 did not forward the bundle to
+clean Codex sessions or sign-in.
+
+Other paths use their own trust configuration: browser traffic, Live Conversation,
+skill installation, the Telegram skill, skills' own service sign-ins, the web-search
+scraper, `git`, `uv`, `pip`, and local stdio MCP servers unless explicitly passed the
+setting, as does the Chromium download for the built-in browser.
+`claudexor remote install` has its own downloads for the other server; they are
+separate from the app's pinned downloads.
 
 ## Deployment Policy File
 

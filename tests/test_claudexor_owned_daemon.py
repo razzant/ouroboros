@@ -2713,6 +2713,87 @@ class _UnpublishedChild:
         self.terminated += 1
 
 
+def test_extra_ca_status_belongs_to_the_child_we_spawn_not_the_engine_we_attach_to(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_ca as ca, claudexor_runtime as runtime, config, process_custody
+    from tests._throwaway_ca import throwaway_ca
+
+    data_dir = tmp_path / "data"
+    _point_owned_home(monkeypatch, data_dir / "claudexor", data_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    certificate = str(throwaway_ca(tmp_path)[0])
+    config.SETTINGS_PATH.write_text(config.serialize_settings({ca.KEY: certificate}), encoding="utf-8")
+    monkeypatch.setenv(ca.NODE, "")
+    monkeypatch.delenv(ca.CODEX, raising=False)
+    monkeypatch.delenv(ca.SSL_FILE, raising=False)
+    monkeypatch.setattr(runtime, "get_runtime_manager", lambda: SimpleNamespace(status=lambda **_: {}))
+    monkeypatch.setattr(owned.OwnedClaudexorDaemon, "_classify_liveness", lambda self: (None, "running", ""))
+    child = _UnpublishedChild(424244)
+    spawned = []
+
+    def spawn(_command, *, env, on_spawn, **_kwargs):
+        spawned.append(env)
+        on_spawn(child)
+        return child
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    manager = owned.OwnedClaudexorDaemon()
+    selected = SimpleNamespace(command=["fixture-node"], version="6.7.0", build_sha="fixture", source="download")
+    manager._spawn(selected, manager._generation)
+    assert len(spawned) == 1 and spawned[0][ca.NODE] == "" and spawned[0][ca.CODEX] == certificate
+    status = manager.status_dict()
+    assert status["self_started"] and status["extra_ca"] == {"given": [ca.CODEX], "kept": [ca.NODE]}
+    attached = owned.OwnedClaudexorDaemon().status_dict()
+    assert attached["state"] == "running" and not attached["self_started"] and attached["extra_ca"] is None
+    child.terminate()
+    assert manager.status_dict()["extra_ca"] is None and len(spawned) == 1
+
+
+def test_extra_ca_status_observes_the_published_child_once_before_custody(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_ca, claudexor_exit_facts, claudexor_runtime, process_custody
+
+    class SpawnLock:
+        held = False
+
+        def __enter__(self):
+            assert not self.held, "status cannot wait for the ongoing start"
+            self.held = True
+
+        def __exit__(self, *_exc):
+            self.held = False
+
+    manager = owned.OwnedClaudexorDaemon()
+    manager._lock = SpawnLock()
+    ca = {"given": [claudexor_ca.NODE], "kept": []}
+    monkeypatch.setattr(claudexor_ca, "engine_trust", lambda _env: ca)
+    monkeypatch.setattr(owned, "owned_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(owned, "_daemon_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(owned, "_write_ownership_marker", lambda: None)
+    monkeypatch.setattr(owned, "_descriptor_identity", lambda: None)
+    monkeypatch.setattr(manager, "_classify_liveness", lambda: (None, "not_provisioned", ""))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(status=lambda **_: {}))
+    monkeypatch.setattr(owned.served_runtime, "accounts_view", lambda runtime, **_: (runtime, {}))
+    monkeypatch.setattr(claudexor_exit_facts, "engine_status_facts", lambda *_: {})
+    polls = iter((None, 0))  # live at the first observation, exited at the next
+    child = SimpleNamespace(pid=424244, poll=lambda: next(polls))
+
+    def spawn(_command, *, on_spawn, **_kwargs):
+        on_spawn(child)
+        assert manager._lock.held  # still inside spawn, before the custody record can finish
+        status = manager.status_dict()
+        assert (status["self_started"], status["extra_ca"]) == (True, ca)
+        return child
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    selected = SimpleNamespace(command=["fixture-node"], version="fixture", build_sha="fixture", source="download")
+    manager._spawn(selected, manager._generation)
+    status = manager.status_dict()
+    assert (status["self_started"], status["extra_ca"]) == (False, None)
+
+
 def test_a_live_startup_survives_its_callers_wait_until_explicit_stop(
         monkeypatch, tmp_path):
     """Wait expiry preserves the live child; explicit Stop owns termination."""

@@ -699,7 +699,7 @@ test('a partial gap names EVERY facet it lost, and protects only what it kept', 
         { error: 'HTTP 503' }));
     assert.equal(mixed.tone, 'error');
     assert.match(mixed.text, /Could not read your agent accounts \(HTTP 503\)/);
-    assert.match(mixed.text, /your subscription limits were never checked/);
+    assert.match(mixed.text, /Your subscription limits were not read for this view/);
     assert.match(mixed.text, /Your agents were read normally/);
 
     // Nothing read OK at all: no reassurance is appended, because there is
@@ -707,7 +707,7 @@ test('a partial gap names EVERY facet it lost, and protects only what it kept', 
     const none = serviceBannerLine(fakeStore(
         { catalog: 'failed', accounts: 'failed', quota: 'not_read' }));
     assert.match(none.text, /agents and agent accounts/);
-    assert.match(none.text, /your subscription limits were never checked/);
+    assert.match(none.text, /Your subscription limits were not read for this view/);
     assert.doesNotMatch(none.text, /were read normally/);
 });
 
@@ -715,8 +715,8 @@ test('a partial gap obeys the SAME fault precedence as a total one', () => {
     // The full-gap and partial-gap branches are one decision, and fixing only
     // one half is how this class survives to the next review. The backend
     // stamps `reads` per facet on every answer, so a mixed verdict is an
-    // ordinary state — this is exactly the shape that produces one, at which point a muted "these were
-    // never asked · the rest read normally" would quietly swallow a runtime that
+    // ordinary state — this is exactly the shape that produces one, at which point a muted gap
+    // beside a successful read could quietly swallow a runtime that
     // needs repair.
     const broken = { daemon: { state: 'stale', runtime: { state: 'error', last_error: 'checksum' } } };
 
@@ -737,7 +737,7 @@ test('a partial gap obeys the SAME fault precedence as a total one', () => {
     const healthy = serviceBannerLine(fakeStore(
         { catalog: 'ok', accounts: 'not_read', quota: 'not_read' }));
     assert.equal(healthy.tone, 'muted');
-    assert.match(healthy.text, /agent accounts and subscription limits were never checked/);
+    assert.match(healthy.text, /agent accounts and subscription limits were not read for this view/);
 });
 
 // ---------------------------------------------------------------------------

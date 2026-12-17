@@ -431,19 +431,10 @@ export function statusUnavailableNote(readState, {
         };
     }
     if (readState === READ_NOT_READ) {
-        // "NOT ASKED" is what this state actually establishes, and it is the
-        // only cause this sentence may name. Saying "the daemon is not running"
-        // asserted a diagnosis the read state does not carry: a runtime that
-        // needs repair, a foreign daemon on the stale port and an ownership
-        // problem all land here too, and once the backend stamps `reads`
-        // per facet a RUNNING daemon can leave one facet unasked. The banner
-        // above (and only it) explains WHY nobody asked.
+        // Neither an unasked nor a superseded read can vouch for the current value.
         return {
             tone: 'muted', action: null,
-            text: `Ouroboros’s agent daemon was not asked, so your ${subject} were never `
-                + 'checked. Nothing below is missing or wrong — your saved choices are '
-                + 'unchanged, and the daemon is asked again on the next login or '
-                + 'delegated run.',
+            text: `Your ${subject} were not read for this view. Your saved choices are unchanged.`,
         };
     }
     if (readState === READ_FAILED) {
@@ -976,7 +967,8 @@ export function createClaudexorStatusStore({
 
     /** Explicit lifecycle act, never polling. Full reads and wake/restart serialize;
      *  passive observations remain independent and merge by facet ticket.
-     *  A refusal leaves the held snapshot and read error alone. The account panel
+     *  A refusal leaves the held snapshot and read error alone. A confirmed stop
+     *  with no usable status retires the old startup facts and reads again. The account panel
      *  keeps the act's error until the daemon really answers (`daemonAnswered`).
      *  @returns {Promise<{ok: boolean, error: string, httpStatus?: number, data?: Object}>}
      */
@@ -988,6 +980,7 @@ export function createClaudexorStatusStore({
         const pendingRead = inner.inFlight;
         inner.wakeInFlight = (async () => {
             let outcome;
+            let readAfterRestart = false;
             try {
                 if (pendingRead) await pendingRead.then(() => {}, () => {});
                 const stamp = observations.ticket();
@@ -1010,13 +1003,25 @@ export function createClaudexorStatusStore({
                 } else {
                     outcome = {
                         ok: false,
-                        error: String((body && body.error)
+                        error: String(body?.error || (restarting && data?.error)
                             || (resp && resp.ok
                                 ? 'the status answer could not be understood'
                                 : `HTTP ${resp ? resp.status : 'error'}`)),
                         httpStatus: resp ? resp.status : 0,
                         data: body,
                     };
+                    const stop = body?.restart?.stop;
+                    if (restarting && resp?.ok && (stop === 'stopped' || stop === 'nothing_to_stop')) {
+                        // The former child's startup facts cannot stand for this one, even if the new start failed.
+                        if (inner.snapshot?.daemon) inner.snapshot = { ...inner.snapshot,
+                            daemon: { ...inner.snapshot.daemon, extra_ca: null } };
+                        inner.everSettled = true;
+                        inner.snapshotHasModels = false;
+                        inner.error = outcome.error;
+                        inner.errorStamp = observations.ticket();
+                        inner.generation += 1;
+                        readAfterRestart = true;
+                    }
                 }
             } catch (err) {
                 outcome = { ok: false, error: String(err?.message || err || 'request failed') };
@@ -1029,11 +1034,11 @@ export function createClaudexorStatusStore({
                 // wake; re-arming only on success left a visible panel with no
                 // timer after a refusal — it could never notice the daemon
                 // coming up on its own.
-                if (outcome.ok) notify();
+                if (outcome.ok || readAfterRestart) notify();
                 armPoll();
-                // A store already upgraded to model discovery must not keep
-                // serving the wake's model-less snapshot: follow up once.
-                if (outcome.ok && inner.includeModels) startRead(true);
+                // Recover the missing status, or restore model discovery after a model-less answer.
+                // Join any read a listener began; the lifecycle POST is never replayed here.
+                if (readAfterRestart || (outcome.ok && inner.includeModels)) void refresh();
             }
             return outcome;
         })();
@@ -1432,3 +1437,26 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}, form
 // Ordinary consumers supply English to the DOM overlay; the login card formats before writing its volatile slot.
 const preparationEnglish = (text, values = {}) => Object.entries(values)
     .reduce((line, [key, value]) => line.replace(`{${key}}`, () => value), text);
+
+// Fixed startup reasons from claudexor_ca.py. Never echo an unrecognized refusal value.
+const EXTRA_CERTIFICATE_REFUSAL_WORDS = new Map([
+    ['not_a_full_path', 'This is a relative path. Enter the full path to the PEM file in Settings.'],
+    ['file_unreadable', 'Could not read the PEM file. Check that it exists and is readable.'],
+    ['not_a_certificate_file', 'Could not read the file as a PEM certificate bundle. Re-export the CA certificates as PEM.'],
+    ['unsupported_block', 'The file contains an unsupported block. Re-export it with only CERTIFICATE blocks.'],
+    ['byte_order_mark', 'The PEM file contains a UTF-8 marker (BOM). Save it as UTF-8 without a BOM.'],
+    ['not_plain_certificate', 'A CERTIFICATE block is missing or malformed. Re-export the CA certificates as standard PEM.'],
+    ['check_unavailable', 'Could not check the bundle at startup. Verify the bundle setting, then restart Claudexor to retry.'],
+]);
+
+const EXTRA_CERTIFICATE_VARIABLES = ['NODE_EXTRA_CA_CERTS', 'CODEX_CA_CERTIFICATE', 'SSL_CERT_FILE'];
+
+/** What our own start gave or kept; an attach, a stop or no setting claims nothing. */
+export function extraCertificateDiagnostic(ca) {
+    const names = (value) => Array.isArray(value) ? EXTRA_CERTIFICATE_VARIABLES.filter((name) => value.includes(name)) : [];
+    const kept = names(ca?.kept);
+    const detail = ca?.refused
+        ? EXTRA_CERTIFICATE_REFUSAL_WORDS.get(ca.refused) ?? 'The reason is unknown. Check the Extra certificate bundle in Settings.'
+        : names(ca?.given).filter((name) => name !== 'SSL_CERT_FILE').map((name) => `Given as ${name}.`).join(' ');
+    return [detail, kept.length ? `Kept from the environment: ${kept.join(', ')}.` : ''].filter(Boolean).join(' ');
+}

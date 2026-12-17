@@ -369,18 +369,19 @@ def test_every_default_has_one_effect_without_changing_actor_snapshot_policy():
     original_restart = {"OUROBOROS_SERVER_HOST", "OUROBOROS_HOST_SERVICE_PORT",
                         "OUROBOROS_UI_DIR", "OUROBOROS_SKILLS_REPO_PATH", "LOCAL_MODEL_SOURCE", "LOCAL_MODEL_FILENAME",
                         "LOCAL_MODEL_PORT", "LOCAL_MODEL_N_GPU_LAYERS", "LOCAL_MODEL_CONTEXT_LENGTH", "LOCAL_MODEL_CHAT_FORMAT"}
-    classes = {"now", "next_call", "next_wake", "next_task", "restart", "local_model"}
+    classes = {"now", "next_call", "next_wake", "next_task", "next_task_engine", "restart", "local_model"}
     for key in SETTINGS_DEFAULTS:
         effect = setting_effect(key)
         assert effect in classes, key
         live, later = _effect_buckets([key])
         assert bool(live) == (effect in {"now", "next_call"}), key
-        assert bool(later) == (effect in {"next_wake", "next_task"}), key
+        assert bool(later) == (effect in {"next_wake", "next_task", "next_task_engine"}), key
         assert _next_task_setting(key) == (key not in original_live | original_restart | {"OUROBOROS_RUNTIME_MODE"}), key
     assert setting_effect("UNRECOGNIZED_KEY") == "next_task"
     assert setting_effect("OUROBOROS_SAFETY_OWNER_RULES") == "next_task"
     assert setting_effect("OUROBOROS_NETWORK_PASSWORD") == "now"
     assert setting_effect("OUROBOROS_FINALIZATION_GRACE_SEC") == "now"
+    assert setting_effect("OUROBOROS_EXTRA_CA_BUNDLE") == "next_task_engine"  # new tasks, and the engine's next own start
     assert setting_effect("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS") == "now"
 
 

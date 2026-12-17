@@ -2,7 +2,7 @@
 
 I configure provider routes, model roles, context mode, budgets and paths. Each has one home and default, projected here from `config.SETTINGS_DEFAULTS`. Owner edits commit through `gateway/owner_settings.py`. Environment, defaults and policy normalization determine the effective value from stored settings.
 
-`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10 invariant 3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
+`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock; leaves own defaults and vocabularies (§10 invariant 3). `settings_scales.setting_effect` owns UI timing (§3, outside actor snapshots); `update_channels.py` owns update defaults.
 
 Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/Ouroboros`). A direct server defaults `REPO_DIR` to its checkout; with only `APP_ROOT`, it refuses (`AmbiguousDataRoot`) if `~/Ouroboros/data` may contain memory. `resolve_port_file` relocates only the hosting root's port file. Unset work roots follow the initialization witness basis (`home` = `~/Ouroboros`, `app_root` = `APP_ROOT`); an `unknown` basis refuses (`WorkRootUnavailable`) while the two candidates differ. `settings.json` under the data root requires its lock for writes. `secret_masking.py` repairs only disk-recognized placeholders before env precedence, never real env credentials. Under `OUROBOROS_SETTINGS_SHA256`, `settings_integrity.py` treats the isolated child's seeded snapshot as an owner-authored trust root: reads verify every byte without a sibling lock and all writers refuse.
 
@@ -68,7 +68,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | GIGACHAT_BASE_URL | `https://api.giga.chat/v1` | Base URL |
 | GIGACHAT_VERIFY_SSL_CERTS | `true` | TLS check |
 | GIGACHAT_PROFANITY_CHECK | "" | Profanity passthrough |
-| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM: providers, HTTPS MCP |
+| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM (§6.6, DEPLOYMENT) |
 | ANTHROPIC_API_KEY | "" | Direct-Anthropic key |
 | MINIMAX_API_KEY | "" | MiniMax key |
 | MINIMAX_REGION | "" | Region (empty = `global_en`) |

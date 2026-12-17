@@ -38,6 +38,7 @@ from urllib.parse import urlparse
 from ouroboros.claudexor_node_seed import (
     bundled_node, free_generation_index, generation_roots, is_seed_record, node_record, seed_node,
 )
+from ouroboros.claudexor_ca import downloads_trust
 from ouroboros.utils import replace_atomic
 from ouroboros.verified_download import fetch_exact_file as _fetch_exact_file
 from ouroboros.verified_download import verify_exact_file as _verify_exact_file
@@ -328,16 +329,15 @@ def verify_node_archive(
     )
 
 
-
-
 def fetch_runtime_archive(
-    pin: ClaudexorRuntimePin, destination: "str | pathlib.Path"
+    pin: ClaudexorRuntimePin, destination: "str | pathlib.Path", *, extra_ca: bool = False
 ) -> pathlib.Path:
     """Atomically fetch the exact archive; an existing valid file wins.
 
     ``destination`` is the final file path, not a directory.  The response may
     follow the release CDN's redirects because exact size and SHA-256 bind the
     admitted bytes.  A failed download never replaces a valid cache entry.
+    ``extra_ca``: the app's own download, not a build's, also trusts the owner's extra certificates.
     """
     pin.validate()
     return _fetch_exact_file(
@@ -349,14 +349,14 @@ def fetch_runtime_archive(
         failure_code="runtime_download_failed",
         label="managed runtime",
         timeout_sec=_DOWNLOAD_TIMEOUT_SEC,
-        error_type=ClaudexorRuntimeError,
+        error_type=ClaudexorRuntimeError, trust=downloads_trust if extra_ca else None,
     )
 
 
 def fetch_node_archive(
     artifact: NodeRuntimeArtifact, destination: "str | pathlib.Path"
 ) -> pathlib.Path:
-    """Atomically fetch one exact platform Node archive."""
+    """Atomically fetch one exact platform Node archive; only the app fetches one, so the owner's extra certificates too."""
     artifact.validate()
     return _fetch_exact_file(
         url=artifact.archive_url,
@@ -367,7 +367,7 @@ def fetch_node_archive(
         failure_code="runtime_node_download_failed",
         label="managed Node",
         timeout_sec=_DOWNLOAD_TIMEOUT_SEC,
-        error_type=ClaudexorRuntimeError,
+        error_type=ClaudexorRuntimeError, trust=downloads_trust,
     )
 
 
@@ -1403,7 +1403,7 @@ class ClaudexorRuntimeManager:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-        return fetch_runtime_archive(pin, cache), "download"
+        return fetch_runtime_archive(pin, cache, extra_ca=True), "download"
 
     def _promote_archive(
         self, pin: ClaudexorRuntimePin, archive: pathlib.Path, archive_source: str
