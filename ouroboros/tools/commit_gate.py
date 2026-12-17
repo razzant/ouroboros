@@ -1020,9 +1020,9 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
         bind_panel(ctx, panel)
 
 
-_AUTHOR_CHOICE = ("Could a cheaper remedy drop a guarantee you added and still meet the goal? Test options are per call: "
+_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Test options are per call: "
                   "on author continuation, omitting skip_tests keeps normal pre- and post-commit tests in scope. See "
-                  "tests_exhibit.author_request for original choices, not proof of execution. ")
+                  "tests_exhibit.author_request for original choices. test_reason_at is in the review record. ")
 COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "
                       "commit tool and omit author_disposition. The reviewer continues on its frozen subject in the "
                       "same paid gate if the reviewed bytes are staged, otherwise read-only.")
@@ -1304,7 +1304,7 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
 def _landing_advice(note: str) -> str:
     """How a read-back's candidate lands; a drift note is an observation, not a staging decision."""
     advice = ("To land the current candidate, continue with this review_reference and an author_disposition. "
-              "Omitting paths selects the reviewed files. Name any others in paths.")
+              "Omitting paths selects reviewed paths and any index entries this review restored, minus unchanged paths.")
     return (f"{note} {advice} If staging refuses a replacement, set the newer edit aside to keep the staged "
             "version or repeat with stage_working_files=true for the working file.") if note else advice
 

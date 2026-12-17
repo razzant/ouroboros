@@ -1378,10 +1378,11 @@ def _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
     return payload["tests_exhibit"], commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"]
 
 
-def test_the_author_can_recover_the_waves_test_choices_on_both_returns(candidate, monkeypatch):
+def test_the_author_can_recover_the_waves_test_choices_on_both_returns(tmp_path, monkeypatch):
     """A masked request is neither proof nor the current call's settings, even on a passing wave."""
     from ouroboros.preflight_receipts import with_author_request
 
+    candidate = ToolContext(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data", task_id="inline-task")
     module = "tests/test_indirect.py"
     private = str(candidate.repo_dir / "notes.txt")
     candidate._commit_test_words = {"extra_tests": [module, private], "test_reason": "long rationale " * 800}
@@ -1391,7 +1392,7 @@ def test_the_author_can_recover_the_waves_test_choices_on_both_returns(candidate
     for result in _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
         request = result["author_request"]
         assert result["status"] == "passed" and request["skip_tests"] is True and request["full_tests"] is False
-        assert request["extra_tests"] == [module, "<repository>/notes.txt"]
+        assert request["extra_tests"] == [module, f"<repository>{os.sep}notes.txt"]
         assert request["test_reason_at"] == "preflight_execution.author_request.test_reason"
         assert "long rationale" not in str(result) and "private detail" not in str(result)
     full = with_author_request({"status": "not_run"}, candidate, skip_tests=False)

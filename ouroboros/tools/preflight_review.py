@@ -264,7 +264,7 @@ _PREFLIGHT_DESCRIPTION = (
     "worktree via review_change(subject=worktree, surface=preflight, reviewers=[reviewer]), also used by "
     "commit_reviewed(preflight_reviewer=...). Informational, never a gate or an answer for the commit panel; "
     "unchanged worktree reuses its settled record free; a new look spends the paid code-review allowance "
-    "review_change and the commit panel share. No tests here. Commit test choices apply per call. "
+    "review_change and the commit panel share. No tests here. commit_reviewed runs applicable tests. "
     "deterministic_only=True requires source=worktree|index and returns free release diagnostics plus a separately "
     "labelled worktree book balance instead. Returns a review record or the free diagnostic JSON."
 )
@@ -279,7 +279,7 @@ _REVIEW_STATUS_DESCRIPTION = (
     "only); beside the current task's code-review status in this checkout (no task_id, or its own), this work's paid "
     "code-review allowance (`code_review_allowance`: one count for its task tree and the Continue episodes it "
     "continues, across every checkout, copy and repository); "
-    "and next_step. Commit test choices apply per call. Use include_raw=true for the attempt's full per-actor evidence (triad_raw_results, "
+    "and next_step. Use include_raw=true for the attempt's full per-actor evidence (triad_raw_results, "
     "scope_raw_result)."
 )
 

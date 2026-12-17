@@ -1168,7 +1168,8 @@ def _author_test_choices(exhibit: dict):
 
 def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     """The exhibit a wave's seats were shown, in brief, for the author's ``commit_reviewed`` result: the gate's
-    status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
+    status and reason, the original author_request choices (test_reason_at points into the referenced record),
+    the runs observed (a gap or a preparation finding is no run), each with its source,
     checkout comparison, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
     observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
     the tasks' evidence the seats were told could not be listed. A passed gate's ``tier`` and ``node_lane`` (its
