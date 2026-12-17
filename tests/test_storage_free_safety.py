@@ -745,6 +745,66 @@ def test_the_owners_free_and_the_background_pass_meet_on_one_copy(copies, monkey
     assert _sweep(copies) == [1, {}] and _saved(copies, "stopped") == first and not second.exists()
 
 
+@pytest.mark.parametrize("hold", ["owner_paused", "custody_held", "owed_in_copy", "owed_in_environment", "capture_pending", "marker"])
+def test_what_the_owners_discard_refuses_holds_the_automatic_pass_until_it_ends(copies, monkeypatch, hold):
+    """The pass, like the discard, leaves a copy its tree's pause, an open run, owed outputs, an unfinished capture or
+    a retention marker holds; the same copy goes once that ends."""
+    from ouroboros import delegate_custody as custody, owner_pause, test_environment as environment
+    from tests._shared import retire_synthetic_retention
+    from tests.test_body_candidate_retention import owe
+
+    path, done = _working_copy(copies), document("finished", "completed")
+    env = path.with_name(path.name + ".env")
+    if hold == "owner_paused":
+        state = {"state": "paused"}
+        seed_result(copies[0], "finished", {**done, "root_task_id": "the-root"})
+        monkeypatch.setattr(owner_pause, "read_fence", lambda _root, task: dict(state) if task == "the-root" else {})
+        end, cause = (lambda: state.update(state="released")), "owner_paused"
+    elif hold == "custody_held":
+        assert custody.record_started(copies[0], custody.RunCustody(run_id="open", task_id="another", target_root=str(path / "sub")))
+        end, cause = (lambda: custody.emit(copies[0], custody.SETTLED, {"run_id": "open", "task_id": "another"})), "custody_held"
+    elif hold.startswith("owed"):
+        declared = owe(copies[0], "another", path if hold == "owed_in_copy" else env)
+        end, cause = declared.unlink, "kept_service_capture_owed"
+    elif hold == "capture_pending":
+        seed_result(copies[0], "finished", {**done, "workspace_root": str(path), "artifact_status": "finalizing"})
+        end = lambda: seed_result(copies[0], "finished", {**done, "workspace_root": str(path), "artifact_status": "ready"})  # noqa: E731
+        cause = "not_proven_over"
+    else:
+        (path / "evidence").mkdir()
+        assert environment.retain_tree(path / "evidence", "kept by a teardown")
+        end = lambda: retire_synthetic_retention(path / "evidence", "kept by a teardown")  # noqa: E731
+        cause = "retained_process_environment"
+
+    def sweep():
+        reasons: dict = {}
+        return sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
+                                reasons=reasons)["removed"], reasons
+
+    assert sweep() == (0, {str(path): cause}) and (path / "new.txt").is_file() and not _saved(copies)
+    view = _preview(_owner({"finished": False}), copies[0], copies[0].parent)
+    assert _group(view, "working_copies")["count"] == 0, "the preview says what the pass does"
+    end()
+    assert sweep() == (1, {}) and not path.exists()
+
+
+def test_the_environment_beside_a_copy_goes_only_after_the_copy_is_gone(copies, monkeypatch):
+    from ouroboros import worktree_removal
+    from ouroboros.test_environment import declare_scratch
+
+    path = _working_copy(copies)
+    env = path.with_name(path.name + ".env")
+    env.mkdir()
+    declare_scratch(env, "body-process", owner=json.dumps({"task_id": "finished", "copy": str(path)}))
+    remove = sw._force_rmtree
+    with monkeypatch.context() as failing:
+        failing.setattr(sw, "_force_rmtree", lambda target: None if target == path else remove(target))
+        assert _prune(copies)["removed"] == 0
+    assert path.is_dir() and env.is_dir()
+    monkeypatch.setattr(worktree_removal, "_failed_here", {})
+    assert _prune(copies)["removed"] == 1 and not path.exists() and not env.exists()
+
+
 # ---- unreadable records and a pure preview ---------------------------------------------------
 
 

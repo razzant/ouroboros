@@ -445,6 +445,30 @@ def _saved_survivor(path: Path, saved: Dict[str, Any]) -> bool:
         (side["mode"] ^ saved["mode"]) & ~(stat.S_IRUSR | stat.S_IWUSR))
 
 
+def custody_hold(row: Dict[str, Any], data_root: Path, result: Dict[str, Any], runs, owed=None) -> str:
+    """Why nothing may remove this plain copy yet: its task or tree is paused, a run of ``runs`` (``data_root`` -> rows)
+    is its task's or works inside it, or a kept service still owes outputs in it or in the ``.env`` that goes with it
+    (``owed``: the debts a listing already read). One list for the automatic pass, Free's preview and the owner's
+    discard; a fact that cannot be read raises."""
+    from ouroboros import owner_pause, subagent_worktrees as sw
+    from ouroboros.delegate_custody import custody_log_unreadable
+    from ouroboros.tools.kept_service_outputs import owed_declarations, owed_output_hold
+
+    task_id, path = str(row.get("task_id") or ""), Path(str(row.get("path") or ""))
+    tree = {task_id, str(result.get("root_task_id") or (result.get("metadata") or {}).get("root_task_id") or task_id)}
+    if any(owner_pause.fence_closed(owner_pause.read_fence(data_root, member)) for member in tree):
+        return "owner_paused"
+    if custody_log_unreadable(data_root):
+        return "record_unreadable"
+    for run in runs(data_root):
+        places = [str(getattr(run, name, "") or "") for name in ("execution_root", "target_root")]
+        if task_id in (run.task_id, getattr(run, "snapshot_task_id", "")) or any(
+                place and sw._is_within(Path(place), path) for place in places):
+            return "custody_held"
+    owed = owed_declarations(data_root) if owed is None else owed
+    return owed_output_hold(data_root, path, owed=owed) or owed_output_hold(data_root, f"{path}.env", owed=owed)
+
+
 def _saved_blob(entry: os.DirEntry, info: os.stat_result, mode: bytes, oid: bytes) -> bool:
     """Exact disk bytes (not Git's clean-filter answer); never open a link or special file as a stream."""
     from ouroboros.work_domain_commands import checkpoint

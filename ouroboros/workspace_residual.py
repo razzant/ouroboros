@@ -582,14 +582,16 @@ def saved_capture(data_root: pathlib.Path, row: Dict[str, Any], retirement: Dict
 
 
 def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False, run: Any = None,
-                       index_control: Optional[IndexControl] = None) -> Dict[str, Any]:
+                       index_control: Optional[IndexControl] = None, owed: Any = None) -> Dict[str, Any]:
     """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews).
     A refusal names its ``reason`` and, when known, the exact ``cause``. ``prepare`` saves the copy's work once and
     returns the ``retirement`` its record takes before the first unlink; a copy already ``retiring`` is judged by it."""
     from ouroboros import worktree_removal
+    from ouroboros.delegate_custody_reconcile import open_runs
     from ouroboros.headless import current_workspace_manifest
     from ouroboros.subagent_worktrees import _data_dir
     from ouroboros.task_results import load_task_result
+    from ouroboros.test_environment import retention_markers
 
     path, base = pathlib.Path(str(row.get("path") or "")), str(row.get("base_sha") or "")
     keep: Dict[str, Any] = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
@@ -597,9 +599,12 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
     if row.get("task_id"):
         try:
             result = load_task_result(resolved_data, row["task_id"], strict=True) or {}
+            hold = worktree_removal.custody_hold(row, resolved_data, result, open_runs, owed)
         except Exception:
-            log.debug("The task of copy %s could not be read", path, exc_info=True)
-            return {**keep, "reason": "record_unreadable"}
+            log.debug("What holds copy %s could not be read", path, exc_info=True)
+            hold = "record_unreadable"
+        if hold:
+            return {**keep, "reason": hold}
     if not path.is_dir():
         return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base, run=run), "reason": "checkout_missing"}
     if result.get("native_capture_pending"):
@@ -612,6 +617,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         work = keep["work"] = safe_checkout_work(path, run=run, index_control=index_control)  # also read by the discard offer
         if not work.get("tip"):
             return keep
+        if retention_markers(path):
+            return {**keep, "reason": "retained_process_environment"}
         kb = _branch_may_hold_commits(row, base, run=run)
         capture_failed = False
         if row.get("task_id"):
@@ -717,8 +724,7 @@ def plain_copy_branch(verdict: Dict[str, Any], row: Dict[str, Any], branch: str,
 
 
 def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional[Any], live: Any, root: pathlib.Path) -> str:
-    from ouroboros import body_candidate, owner_keep, owner_pause, subagent_worktrees as sw, worktree_removal
-    from ouroboros.delegate_custody import custody_log_unreadable
+    from ouroboros import body_candidate, owner_keep, subagent_worktrees as sw, worktree_removal
     from ouroboros.delegate_custody_current import held_runs
     from ouroboros.task_results import load_task_result
     from ouroboros.test_environment import retention_markers
@@ -733,17 +739,9 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
     if owner_keep.is_kept(data, task_id):
         return owner_keep.OWNER_KEEP
     try:
-        doc = load_task_result(data, task_id, strict=True) or {}
-        tree = {task_id, str(doc.get("root_task_id") or (doc.get("metadata") or {}).get("root_task_id") or task_id)}
-        if any(owner_pause.fence_closed(owner_pause.read_fence(data, m)) for m in tree):
-            return "owner_paused"
-        if custody_log_unreadable(data):
-            return "record_unreadable"
-        for run in held_runs(data).values():
-            places = [str(getattr(run, name, "") or "") for name in ("execution_root", "target_root")]
-            if task_id in (run.task_id, getattr(run, "snapshot_task_id", "")) or any(
-                    place and sw._is_within(pathlib.Path(place), path) for place in places):
-                return "custody_held"
+        if hold := worktree_removal.custody_hold(row, data, load_task_result(data, task_id, strict=True) or {},
+                                                 lambda root: held_runs(root).values()):
+            return hold
     except Exception:
         return "record_unreadable"
     if body_candidate._retained_scratch(row, classify=True, record_witness=False) or retention_markers(path):

@@ -60,7 +60,7 @@ GROUPS = (GROUP_WORK_FOLDERS, GROUP_WORKING_COPIES, GROUP_REVIEW_EVIDENCE, GROUP
 _KEPT_REASONS = {
     "results_pending": ("child_result_unadopted", "child_refs_pending", "call_inventory_pending", "call_inventory_changed",
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
-                        "raw_evidence_uncustodied", "service_logs_uncustodied", "artifact_source_missing",
+                        "raw_evidence_uncustodied", "service_logs_uncustodied", "kept_service_capture_owed", "artifact_source_missing",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
                         "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed",
                         "owner_receipt_owed"),
@@ -817,7 +817,7 @@ class FreeSpace:
                                   task=task_id, row=row)
                 item.eligible_after = _eligible_after(max(float(row.get("created_at") or 0), float(row.get("used_at") or 0)), days)
                 over = body_candidate._recorded_terminal(task_id, root) and not body_candidate.live_lineage_processes(
-                    root, task_id) and not body_candidate._capture_owed(row, root, owed)
+                    root, task_id) and not (kind == "body_candidate" and body_candidate._capture_owed(row, root, owed))
                 reason, verdict = "", {}
                 if over and kind == "body_candidate":
                     if body_candidate._retained_scratch(row, classify=True, record_witness=False):
@@ -835,7 +835,7 @@ class FreeSpace:
                             reason = "unproven_excluded_inputs"
                 elif over:
                     over = live(task_id) is False
-                    verdict = plain_copy_verdict(row, root, **inventory) if over else {}
+                    verdict = plain_copy_verdict(row, root, owed=owed, **inventory) if over else {}
                     reason = "" if verdict.get("remove", True) else verdict["reason"]
                     item.cause_path = verdict.get("unlistable_directory")
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now

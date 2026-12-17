@@ -1476,12 +1476,12 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
             if remove:
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
                 checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
-            from ouroboros import body_candidate
-            body_candidate.discard_scratch(match)  # an own-body copy's sibling process environment, unless retained
             if not _remove_paths(Path(match.get("git_dir") or match.get("repo_dir") or "."), wt_path,
                                  branch, allowed_root=root):
-                _mark_removal_failed(match, data_dir)  # the directory survived: record and pin stay
+                _mark_removal_failed(match, data_dir)  # the directory survived: record, pin and environment stay
                 return False
+            from ouroboros import body_candidate
+            body_candidate.discard_scratch(match)  # the gone copy's sibling process environment, unless retained
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(match, _data_dir(data_dir))
     reasons.pop(str(wt_path), None)
