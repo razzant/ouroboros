@@ -170,7 +170,7 @@ def test_a_real_engine_refusal_reaches_the_next_input_with_its_reset_the_prior_e
     from tests.test_llm_claudexor import result
     from tests.test_model_wait_controls import _loop_tools
     from tests.test_quota_rotation_fallback import FALLBACK as API_FALLBACK
-    from tests.test_quota_rotation_fallback import _pool_quota
+    from tests._native_model_testing import _pool_quota
     from tests.test_quota_rotation_fallback import _run as run_main
 
     from ouroboros import context

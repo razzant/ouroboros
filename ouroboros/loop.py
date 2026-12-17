@@ -497,7 +497,7 @@ def _provider_unavailable_result(
     from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
 
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
-                                           compare_output_limit=not is_deadline_exhausted)
+                                           compare_output_limit=not is_deadline_exhausted, recap_round=ctx.round_idx)
     if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
         no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
     quota_terminal = (no_call == "resource_refusal_no_resend"
@@ -892,9 +892,20 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
 
 
 def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContext) -> Any:
-    """A binding move ends only the released continuation, not an unknown operation's custody."""
-    if episode is not None and episode is getattr(error, "released_continuation_episode", None):
-        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="continuation_route_moved")
+    """A binding move ends only the released continuation, not an unknown operation's custody. So does the round's own
+    typed Codex denial (owner, 15.12): the round waits for, probes and redials nothing after it, and the wait a control
+    interrupt ended is not carried into the next probe. Its unknown attempt stays recorded and outstanding; a plain
+    binding move restores none (the released continuation settled it, as before)."""
+    from ouroboros.loop_routes import declined_in_round
+
+    usage = ctx.accumulated_usage
+    moved = episode is not None and episode is getattr(error, "released_continuation_episode", None)
+    denied = episode is not None and declined_in_round(usage, ctx.round_idx)
+    if moved or denied:
+        if denied and episode.outcome_custody and not usage.get("_pending_transport_outcome"):
+            usage["_pending_transport_outcome"] = dict(episode.outcome_custody)  # the attempt's facts stay outstanding
+        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model,
+                            detail="continuation_route_moved" if moved else "denial_round")
         return None  # Its old route cannot own the next probe or repeat.
     return episode
 

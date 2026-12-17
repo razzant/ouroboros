@@ -2280,7 +2280,7 @@ def test_a_forced_answer_shows_the_answer_one_shot_facts_returned_before_replaci
 
 @pytest.mark.parametrize("denied", [True, False], ids=["denial", "ordinary"])
 def test_a_received_codex_denial_buys_the_two_attempt_forced_rail_no_second_send(tmp_path, monkeypatch, denied):
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY
 
     loop, _registry, ctx, _frame = _forced_test_context(tmp_path)
     calls = 0
@@ -2298,7 +2298,7 @@ def test_a_received_codex_denial_buys_the_two_attempt_forced_rail_no_second_send
         ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit")
     assert calls == (1 if denied else 2)  # the ordinary kind keeps today's refresh
     assert text == "fallback"
-    assert ("Codex content-policy denial" in usage.get("terminal_host_notice", "")) is denied
+    assert (CODEX_CONTENT_POLICY_DISPLAY in usage.get("terminal_host_notice", "")) is denied
 
 
 def _seed_work_reply_rows(root, *texts, start=0):
