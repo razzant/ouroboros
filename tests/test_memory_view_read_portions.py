@@ -437,6 +437,11 @@ def test_a_source_pointer_rewritten_while_a_read_of_two_pages_runs_reads_as_it_s
     def rewrite(source_id):
         """The other intake, waiting for no lock: whether it wrote, and the pointer the store holds then."""
         with contextlib.closing(sqlite3.connect(ds.path(tmp_path), timeout=0)) as writer:
+            # PERSIST is connection-local. A default DELETE writer may try to unlink a
+            # journal the store still has open on Windows after it released the read.
+            if journal == "PERSIST":
+                writer.execute("PRAGMA journal_mode=PERSIST")
+            assert writer.execute("PRAGMA journal_mode").fetchone()[0] == journal.lower()
             try:
                 pointer = json.dumps({"place_context_source_ref": {**_SOURCE, "id": source_id}})
                 writer.execute(_POINT, (pointer, arrival))
