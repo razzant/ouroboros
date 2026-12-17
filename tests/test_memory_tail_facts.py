@@ -8,6 +8,7 @@ applied at read. Each test holds the stored answer equal to the rows read live.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
@@ -211,6 +212,36 @@ def test_a_stored_prefix_whose_last_row_no_longer_answers_is_read_live(tmp_path,
     assert mi.rows_after_frontier(tmp_path) == _live(tmp_path) and len(projected) == 10 and mi.tail_owed(tmp_path)
 
 
+def test_a_stored_prefix_whose_last_row_is_gone_is_read_live(tmp_path, monkeypatch):
+    shared.world(tmp_path)
+    _fill(tmp_path)
+    store = ChronicleStore(tmp_path)
+    state = store.tail_state()
+    assert store.extend_tail(state, [], {**state, "anchor": [state["upper"] + 5, "f" * 64]})  # no row is there
+    projected = _projected(monkeypatch)
+    assert mi.rows_after_frontier(tmp_path) == _live(tmp_path) and len(projected) == 10
+
+
+def test_the_rows_after_a_stored_prefix_are_projected_as_they_are_read(tmp_path, monkeypatch):
+    """A reader holds no list of the rows it reads live: each is projected as the dialogue gives it, after the
+    stored prefix's last row read again. Reading them all first held every row's whole body at once."""
+    shared.world(tmp_path)
+    monkeypatch.setattr(mi, "_FILL_ROWS", 4)
+    assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": 4}
+    read, stream = [], cc.iter_stream
+
+    def reading(*args, **kwargs):
+        for entry in stream(*args, **kwargs):
+            read.append(entry)
+            yield entry
+
+    monkeypatch.setattr(cc, "iter_stream", reading)
+    seen = []
+    monkeypatch.setattr(mi, "row_meta", lambda row: seen.append(len(read)) or ROW_META(row))
+    assert mi.rows_after_frontier(tmp_path) == _live(tmp_path)
+    assert seen == [2, 3, 4, 5, 6, 7]  # one row read, one projected
+
+
 def test_after_the_index_is_lost_a_view_reads_live_until_the_job_refills_it(tmp_path, monkeypatch):
     from ouroboros import memory_view as mv
 
@@ -275,6 +306,28 @@ def test_a_place_arrival_whose_source_pointer_lands_after_it_was_stored_reads_as
                    (json.dumps({"place_context_source_ref": {"kind": "place_context", "id": "c1"}}), arrival.seq))
     assert isinstance(ds.row_at(tmp_path, "chat", arrival.seq).row, SourceProjection)
     assert mi.rows_after_frontier(tmp_path) == _live(tmp_path)
+
+
+def test_a_view_captured_inside_a_capture_of_the_whole_tail_leaves_the_tail_it_read_through_an_append(tmp_path,
+                                                                                                     monkeypatch):
+    """A capture holding every stored tail fact (``tail="all"``) stays one state for its readers when a view is
+    captured inside it and a row is appended after: the tail is read once, for the capture and the view inside it, and
+    its reader reading again gets the stored facts, the rows and the terminal rows it read before, neither narrowed nor
+    changed by the view (the readers of a capture share the facts it holds); the next capture reads the appended row."""
+    from ouroboros import chronicle_store, memory_view as mv
+
+    shared.world(tmp_path)
+    assert _fill(tmp_path)["state"] == "done"
+    chronicle, task = ChronicleStore(tmp_path), {"id": "turn0001", "chat_id": 1}
+    source, reads, read = chronicle.tail_state()["source"], [], mi._read_tail
+    monkeypatch.setattr(mi, "_read_tail", lambda *args, **kwargs: reads.append(kwargs) or read(*args, **kwargs))
+    with chronicle_store.capture(tmp_path, tail="all"):
+        held = copy.deepcopy((chronicle.tail_facts(source), mi.rows_after_frontier(tmp_path), mi.terminal_rows(tmp_path)))
+        view = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+        ds.append(tmp_path, "chat", shared.msg("2026-09-10T00:00:00+00:00", "after the view", chat_id=1))
+        assert (chronicle.tail_facts(source), mi.rows_after_frontier(tmp_path), mi.terminal_rows(tmp_path)) == held
+    assert view.active and reads == [{}] and all(held)  # one read of the tail, for the capture and its view
+    assert len(mi.rows_after_frontier(tmp_path)) == len(held[1]) + 1
 
 
 def test_an_unreadable_tail_fact_never_holds_back_the_other_maintenance_jobs(tmp_path, monkeypatch):

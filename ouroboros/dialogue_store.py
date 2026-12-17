@@ -982,35 +982,41 @@ def row_at(root: Any, stream: str, seq: int) -> Optional[Row]:
     return rows_at(root, stream, [seq]).get(int(seq))
 
 
-_PAGE = ("SELECT json_group_array(json_object('stream',stream,'seq',seq,'body',CASE WHEN typeof(body)='text' THEN body "
-         "END,'body_hex',CASE WHEN typeof(body)='blob' THEN hex(body) END,'dispatch',dispatch,'dispatch_input',"
-         "dispatch_input,'length',length)) FROM (SELECT stream,seq,body,dispatch,dispatch_input,length FROM dialogue ")
+_PAGE = ("SELECT CAST(json_group_array(json_object('stream',stream,'seq',seq,'body',CASE WHEN typeof(body)='text' THEN "
+         "body END,'body_hex',CASE WHEN typeof(body)='blob' THEN hex(body) END,'dispatch',dispatch,'dispatch_input',"
+         "dispatch_input,'length',length)) AS BLOB) FROM (SELECT stream,seq,body,dispatch,dispatch_input,length FROM dialogue ")
 
 
-def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> str:
-    """The rows ``where`` selects in ONE step, as one text (``_decoded`` after the transaction closed): every
-    ``sqlite3_step`` releases the GIL, so beside busy threads a page re-queues once, not once per row."""
-    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or "[]"
+def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> bytes:
+    """The rows ``where`` selects in ONE step, as its bytes (a text is as wide as its widest character; ``_decoded``
+    after the transaction closed): every ``sqlite3_step`` releases the GIL, so a page re-queues once, not once per row."""
+    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or b"[]"
 
 
-def _decoded(*pages: str) -> List[Dict[str, Any]]:
+def _decoded(*pages: bytes) -> List[Dict[str, Any]]:
     """The records of captured pages by coordinate (``_row`` takes them as it takes ``sqlite3.Row``)."""
     return sorted((record for page in pages for record in json.loads(page)), key=lambda record: record["seq"])
 
 
-def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[str]:
-    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: one statement, and ONE step, per ``size``
-    coordinates (``size`` + 1 parameters each)."""
+def _records(pages: List[bytes]) -> Iterator[Dict[str, Any]]:
+    """Captured pages' records once their read closed, page by page by coordinate, each page let go before the next."""
+    pages.reverse()  # taken from the end, so linear in the pages
+    while pages:
+        yield from _decoded(pages.pop())
+
+
+def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[bytes]:
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter)."""
     return [_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
             for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size))]
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
-    """The rows at many coordinates in one read (a statement per 500): each row found, by coordinate."""
+    """The rows found at many coordinates, in one read (a statement per 500; each page parsed, then let go)."""
     wanted = sorted({int(seq) for seq in seqs})
     with transaction(root, write=False) as conn:
         pages = _pages_at(conn, stream, wanted)
-    return {record["seq"]: _row(record) for record in _decoded(*pages)}
+    return {record["seq"]: _row(record) for record in _records(pages)}
 
 
 def rows_after(root: Any, stream: str, seq: int, *, limit: int = 1000) -> List[Row]:
@@ -1170,15 +1176,19 @@ def has_probe_rows(root, stream, keys, *, lower, before, seqs=()) -> bool:
         return bool(_probe_seqs(conn, stream, keys, lower=lower, before=before, limit=1, seqs=seqs))
 
 
-def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
-    """``_probe``'s winning rows, decoded after the transaction closed, in its order."""
-    records = {record["seq"]: record for record in _decoded(*pages)}
-    return [_row(records[seq]) for seq in chosen]
+def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
+    """``_probe``'s winning rows in its order once its read closed: a record waits for its turn beside its page only."""
+    records, held, rows = _records(pages), {}, []
+    for seq in chosen:  # in its pages' order; a winner without its row: KeyError after the rows before it, as before
+        while seq not in held and (record := next(records, None)) is not None:
+            held[record["seq"]] = record
+        rows.append(_row(held.pop(seq)))
+    return rows
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
            lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
-           seqs: Iterable[int] = ()) -> Tuple[List[int], List[str]]:
+           seqs: Iterable[int] = ()) -> Tuple[List[int], List[bytes]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
     One statement per column selects, through that column's index, the first ``limit`` coordinates
@@ -1191,9 +1201,9 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
         chosen = max_bytes.take(conn, stream, chosen)
     elif max_bytes is not None:
         chosen = within_bytes(conn, stream, chosen, max_bytes)
-    # Python 3.10 has no getlimit; 999 is the default variable limit at our SQLite 3.24 floor.
+    # 500 coordinates a page at most, as every addressed read (Python 3.10 has no getlimit: 999, our SQLite floor's).
     variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
-    return chosen, _pages_at(conn, stream, chosen, variables - 1)
+    return chosen, _pages_at(conn, stream, chosen, min(500, variables - 1))
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
@@ -1381,7 +1391,7 @@ def legacy_candidates_of(root: Any, pairs: Iterable[Tuple[str, int]]) -> Dict[Tu
             for gen, line, seq in json.loads(listed or "[]"):
                 seqs.setdefault((gen, line), []).append(seq)
         pages = _pages_at(conn, "chat", sorted({seq for listed in seqs.values() for seq in listed}))
-    rows = {record["seq"]: _row(record) for record in _decoded(*pages)}
+    rows = {record["seq"]: _row(record) for record in _records(pages)}
     return {pair: [rows[seq] for seq in sorted(seqs.get(pair, ())) if seq in rows] for pair in wanted}
 
 
