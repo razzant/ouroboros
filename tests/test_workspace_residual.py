@@ -122,6 +122,30 @@ def test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass(tmp_
     assert (load_task_result(canonical, "task-wrap-04") or {}).get("result") == "ANS-4"
 
 
+def test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_still_moves_on(tmp_path, monkeypatch):
+    """The allowance's clock starts with the pass: spent before the first settlement (slow selection, a prefix of
+    holds), the untried first drive must not pin the cursor where the pass began, or a healthy drive beyond one
+    budget never gets its turn (review, 18.12)."""
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # every adoption finds the allowance spent
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(5):
+        tid = f"task-spent-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+    tail = "task-spent-05"  # its answer is already in the canonical store: it needs no adoption
+    (canonical / "task_drives" / tail).mkdir(parents=True)
+    seed_result(canonical, tail, {"id": tail, "task_id": tail, "status": "completed", "result": "ANS-5"})
+    after, pruned = "", []
+    for _pass in range(6):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0, budget=3, after=after)
+        after = report["cursor"]
+        pruned += [row["task_id"] for row in report["pruned"]]
+    assert pruned == [tail]
+
+
 def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
     # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
     assert maintenance.lane_of("child_ref_promotion") == "promotion"
