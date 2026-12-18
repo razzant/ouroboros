@@ -411,7 +411,11 @@ export function initSettings(ctx = {}) {
         if (event.detail?.page === 'settings' && (opening || event.detail.reveal)) return;
         syncLayers();
         if (event.detail?.page !== 'settings') look();
-        else { announce(); ensurePage(); }
+        else {
+            if (places.has(homeEl) && visible(homeEl)) homeEl.scrollTop = places.get(homeEl);
+            announce();
+            ensurePage();
+        }
         tellLive('returned');
     };
     const onVisible = () => (document.hidden ? look() : announce());
@@ -425,6 +429,7 @@ export function initSettings(ctx = {}) {
     // A width that puts the home beside the page, or takes it away: the layers follow, the home comes back where it
     // was left, and reads when it comes on screen.
     const resized = () => {
+        if (!shown()) return;  // Hiding Settings gives it zero width. Keep its layout until it is shown.
         if (panes() !== panesBefore) paint({ quiet: true });
         else {
             placeSearch();
@@ -450,7 +455,11 @@ export function initSettings(ctx = {}) {
     document.addEventListener('visibilitychange', onVisible);
     // Leaving Settings puts every revealed secret away again.
     setBeforePageLeave?.(({ from }) => {
-        if (from === 'settings') resetSecretReveals(page);
+        if (from === 'settings') {
+            // The rail's last scroll event can arrive after the shell has hidden it.
+            if (visible(homeEl)) places.set(homeEl, homeEl.scrollTop);
+            resetSecretReveals(page);
+        }
         return true;
     });
     window.addEventListener('pagehide', (event) => {
