@@ -1209,7 +1209,12 @@ def test_the_bulky_parent_is_linux_only_starts_from_tmp_and_keeps_tmp_whenever_u
     assert test_environment.bulky_temp_parent(mountinfo=chosen) == Path("/somewhere/else")
 
 
-def test_an_alternate_that_cannot_be_allocated_falls_back_once_and_nothing_made_is_moved(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [pytest.param("nonce-open", id="before_open"),
+                                     pytest.param("nonce-fsync", id="after_write"),
+                                     pytest.param("nonce-collision", id="collision"),
+                                     "owner-open", "owner-fsync", "owner-collision", "workspace-mkdir",
+                                     "workspace-collision", "workspace-foreign"])
+def test_an_alternate_that_cannot_be_allocated_falls_back_once_and_nothing_made_is_moved(tmp_path, monkeypatch, failure):
     """``os.access`` cannot see a full or over-quota disk: only the allocation itself falls back, once, to the
     former parent; a failure after it was made, or of the former parent itself, is the caller's."""
     former, full, alternate = tmp_path / "former", tmp_path / "full", tmp_path / "alternate"
@@ -1226,14 +1231,69 @@ def test_an_alternate_that_cannot_be_allocated_falls_back_once_and_nothing_made_
         shutil.rmtree(root.parent)
     monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: alternate)
 
-    def fails(*_args):
-        raise OSError("injected after the allocation")
+    neighbor = alternate / "keep"
+    neighbor.write_bytes(b"another allocation")
+    attempts, evidence, descriptors = [], {}, set()
+    part, fault = failure.split("-")
+    target = {"nonce": test_environment.SCRATCH_CONTAINER_MARKER, "owner": test_environment.PREFLIGHT_OWNER_MARKER,
+              "workspace": test_environment.SCRATCH_WORKSPACE}[part]
+    injected = OSError(f"injected {failure} failure")
+    allocate, open_path, mkdir, fsync = test_environment.bulky_temp_dir, Path.open, Path.mkdir, os.fsync
 
-    with monkeypatch.context() as patch:  # the gate's own first write into its fresh container
-        patch.setattr(test_environment, "write_scratch_marker", fails)
-        with pytest.raises(OSError, match="injected"):
-            test_environment.gate_root(evidence={})
-    assert not list(former.iterdir()) and [path.name[:3] for path in alternate.iterdir()] == ["obs"]
+    def record_allocation(*args, **kwargs):
+        container = allocate(*args, **kwargs)
+        attempts.append(container)
+        return container
+
+    def open_marker(path, mode="r", *args, **kwargs):
+        if mode != "xb" or not attempts or path != attempts[-1] / target:
+            return open_path(path, mode, *args, **kwargs)
+        if fault == "open":
+            raise injected
+        if fault == "collision":
+            path.write_bytes(b"foreign marker")
+        stream = open_path(path, mode, *args, **kwargs)
+        descriptors.add(stream.fileno())
+        return stream
+
+    def sync_marker(fd):
+        if fault == "fsync" and fd in descriptors:
+            raise injected
+        return fsync(fd)
+
+    def mkdir_workspace(path, *args, **kwargs):
+        if part == "workspace" and attempts and path == attempts[-1] / target:
+            if fault == "collision":
+                mkdir(path)
+            else:
+                if fault == "foreign":
+                    (path.parent / "foreign").write_bytes(b"foreign payload")
+                raise injected
+        return mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(test_environment, "bulky_temp_dir", record_allocation)
+        patch.setattr(Path, "open", open_marker)
+        patch.setattr(Path, "mkdir", mkdir_workspace)
+        patch.setattr(test_environment.os, "fsync", sync_marker)
+        with pytest.raises(FileExistsError if fault == "collision" else OSError) as raised:
+            test_environment.gate_root(evidence=evidence)
+    [issued] = attempts
+    assert issued.parent == alternate.resolve() and not evidence and not list(former.iterdir())
+    assert neighbor.read_bytes() == b"another allocation"
+    if fault == "collision":
+        [foreign] = issued.iterdir()
+        assert foreign.name == target
+        if part == "workspace":
+            assert foreign.is_dir() and not list(foreign.iterdir())
+        else:
+            assert foreign.read_bytes() == b"foreign marker"
+    elif fault == "foreign":
+        assert raised.value is injected
+        [foreign] = issued.iterdir()
+        assert foreign.name == "foreign" and foreign.read_bytes() == b"foreign payload"
+    else:
+        assert raised.value is injected and not issued.exists()
     monkeypatch.setattr(test_environment, "default_temp_parent", lambda: full)
     monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: full)
     with pytest.raises(OSError):

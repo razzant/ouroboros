@@ -11,6 +11,7 @@ from ouroboros.review_execution import ReviewRouteKind
 from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
 from ouroboros.review_substrate import run_review_request as _RUN_REVIEW_REQUEST
 from ouroboros.tools.parallel_review import run_parallel_review
+from tests._private_scratch import assert_synthetic_scratch_sent, use_synthetic_temp_parent
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests._review_session_route_shared import (  # noqa: F401 - offline transport fixtures
     FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route,
@@ -234,6 +235,7 @@ def test_new_explicit_commit_review_uses_new_full_roster_and_new_operation(tmp_p
     from ouroboros.reviewer_slot_config import commit_triad_delivery
     from ouroboros.tools.review_multi_model import _query_model
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     repo, drive = tmp_path / "new-repo", tmp_path / "new-data"
     repo.mkdir()
     (repo / "source.py").write_text("SOURCE = 'new review'\n")
@@ -265,6 +267,7 @@ def test_new_explicit_commit_review_uses_new_full_roster_and_new_operation(tmp_p
     assert not payload.get("error"), payload
     requests = [body for gateway in FakeGateway.instances for body in gateway.start_requests]
     assert len(requests) == 1 and requests[0]["access"] == "full"
+    assert_synthetic_scratch_sent(tmp_path, requests[0])
     assert requests[0]["execution"]["workspaceRoot"] != str(repo)
     assert payload["slot_id"] == "new-explicit"
     assert payload["operation_id"] and payload["operation_id"] != "op-old-triad"

@@ -44,6 +44,10 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout
 
 
+def _taskless_preflight(data):
+    return {"task_keep": {"root": str(data.resolve()), "task_id": None}}
+
+
 def test_adopt_first_recovers_unadopted_child_drive_and_respects_budget(tmp_path):
     canonical = tmp_path / "data"
     canonical.mkdir()
@@ -223,7 +227,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     dead_container = dead_w.parent
     _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", "b-dead", str(dead_w / "repo"))
     (dead_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
-        {"pid": 99999999, "birth": "dead", "materializing": False}), encoding="utf-8")
+        {"pid": 99999999, "birth": "dead", "materializing": False, **_taskless_preflight(tmp_path)}), encoding="utf-8")
 
     # The owner is dead, but its add runs in its own session: unmeasured (legacy, or still materializing), it is kept.
     held_adds = []
@@ -231,7 +235,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
         w = test_environment.gate_root()
         _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", f"b-{name}-add", str(w / "repo"))
         (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
-            {"pid": 99999999, "birth": "dead", **phase}), encoding="utf-8")
+            {"pid": 99999999, "birth": "dead", **_taskless_preflight(tmp_path), **phase}), encoding="utf-8")
         held_adds.append(w.parent)
 
     live_w = test_environment.gate_root()
@@ -243,7 +247,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     retained_container = retained_w.parent
     _git(repo, "worktree", "add", "--force", "-B", "b-ret", str(retained_w / "repo"))
     (retained_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
-        json.dumps({"pid": 99999998, "birth": "dead"}), encoding="utf-8",
+        json.dumps({"pid": 99999998, "birth": "dead", **_taskless_preflight(tmp_path)}), encoding="utf-8",
     )
     test_environment.retain_tree(retained_w, "keep w marker")
 
@@ -251,7 +255,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     manual_container = manual_w.parent
     _git(repo, "worktree", "add", "--lock", "--reason", "operator_hold", "-B", "b-op", str(manual_w / "repo"))
     (manual_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
-        json.dumps({"pid": 99999997, "birth": "dead"}), encoding="utf-8",
+        json.dumps({"pid": 99999997, "birth": "dead", **_taskless_preflight(tmp_path)}), encoding="utf-8",
     )
 
     old = time.time() - 7200.0
@@ -260,7 +264,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
 
     walked, walk = [], test_environment.retention_markers
     monkeypatch.setattr(test_environment, "retention_markers", lambda root: walked.append(root) or walk(root))
-    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=tmp_path, min_age_sec=3600.0) == 1
     assert retained_container in walked and live_container not in walked  # a live owner's tree is never walked
     assert not dead_container.exists()
     assert live_container.is_dir()
@@ -287,7 +291,7 @@ def test_an_add_its_dead_owner_never_measured_gone_holds_its_container_in_every_
     def container(phase, lock=None):
         w = test_environment.gate_root()
         (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
-            {"pid": 99999999, "birth": "dead", "repo": str(repo), **phase}), encoding="utf-8")
+            {"pid": 99999999, "birth": "dead", "repo": str(repo), **_taskless_preflight(tmp_path), **phase}), encoding="utf-8")
         if lock is not None:
             _git(repo, "worktree", "add", "-q", "--detach", *(("--lock", "--reason", lock) if lock else ()),
                  str(w / "repo"))
@@ -300,7 +304,7 @@ def test_an_add_its_dead_owner_never_measured_gone_holds_its_container_in_every_
     old = time.time() - 7200.0
     for c in (unregistered, locked, unlocked, not_begun, measured):
         os.utime(c, (old, old))
-    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 2
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=tmp_path, min_age_sec=3600.0) == 2
     assert unregistered.is_dir() and locked.is_dir() and unlocked.is_dir()
     assert not not_begun.exists() and not measured.exists()
     work = test_environment.SCRATCH_WORKSPACE
@@ -846,19 +850,20 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     foreign_c = temp_parent / "obs-preflight-foreign"
     (foreign_c / SCRATCH_WORKSPACE).mkdir(parents=True)
     (foreign_c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
-    (foreign_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
+    (foreign_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
+        {"pid": 99999996, "birth": "dead", **_taskless_preflight(tmp_path)}), encoding="utf-8")
     _git(repo_a, "worktree", "add", "--lock", "--reason", "operator_hold", "-B", "hold-a", str(foreign_c / SCRATCH_WORKSPACE / "repo"))
     gitless = {}
     for name, recorded in (("gitless", {"repo": str(repo_b)}), ("gitless-a", {"repo": str(repo_a)}), ("legacy", {})):
         gitless[name] = c = temp_parent / f"obs-preflight-{name}"
         (c / SCRATCH_WORKSPACE / "repo").mkdir(parents=True)
         (c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
-        (c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999995, "birth": "dead", **recorded}),
-                                                encoding="utf-8")
+        (c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
+            {"pid": 99999995, "birth": "dead", **_taskless_preflight(tmp_path), **recorded}), encoding="utf-8")
     old = time.time() - 7200.0
     for c in (foreign_c, *gitless.values()):
         os.utime(c, (old, old))
-    assert test_evidence.sweep_abandoned_preflight_trees(repo_b, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo_b, data_root=tmp_path, min_age_sec=3600.0) == 1
     assert foreign_c.is_dir() and (foreign_c / SCRATCH_WORKSPACE / "repo").is_dir()
     assert not gitless["gitless"].exists()
     # Repo B's list cannot answer for repo A's (or an unrecorded) registration under the same temp parent.
@@ -1858,7 +1863,8 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
             test_evidence.stamp_preflight_owner(w.parent)
         elif owner:
             (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
-                json.dumps({"pid": 99999996, "birth": "dead", "repo": str(repo)}), encoding="utf-8")
+                json.dumps({"pid": 99999996, "birth": "dead", "repo": str(repo), **_taskless_preflight(tmp_path)}),
+                encoding="utf-8")
         for reason in reasons:
             assert test_environment.retain_tree(w.parent, reason)
         return w.parent
@@ -1877,7 +1883,7 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
         os.utime(c, (day_old, day_old))
     os.utime(young, (two_hours, two_hours))
 
-    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=tmp_path, min_age_sec=3600.0) == 1
     assert not swept.exists()
     held = {young: reaped[:1], kept: (reaped[0], "explicit preflight debug retention"),
             diagnostic: ("explicit diagnostic destination inside scratch: KEY",),
@@ -1904,7 +1910,7 @@ def test_dead_owner_preflight_sweep_keeps_registrations_without_a_gitfile(tmp_pa
         w = test_environment.gate_root()
         container, wt = w.parent, w / "repo"
         (container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps({
-            "pid": 99999996, "birth": "dead", "repo": str(origin), "materializing": False}),
+            "pid": 99999996, "birth": "dead", "repo": str(origin), "materializing": False, **_taskless_preflight(tmp_path)}),
             encoding="utf-8")
         _git(origin, "worktree", "add", "-q", "--detach", "--lock", "--reason", lock, str(wt))
         return container, wt
@@ -1930,7 +1936,7 @@ def test_dead_owner_preflight_sweep_keeps_registrations_without_a_gitfile(tmp_pa
         os.utime(container, (old, old))
 
     try:
-        removed = test_evidence.sweep_abandoned_preflight_trees(repo)
+        removed = test_evidence.sweep_abandoned_preflight_trees(repo, data_root=tmp_path)
         assert removed == 1, {str(container): container.exists() for container in (*held, removable)}
         assert not removable.exists()
         assert all(container.is_dir() for container in held)

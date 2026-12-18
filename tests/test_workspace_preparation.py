@@ -538,11 +538,126 @@ def test_crash_after_admission_entry_stays_unresolved_and_is_never_refused(env):
     assert report["uncertain"] == ["crash2"] and report["settled"] == []
     row = env.row("crash2")
     assert row["status"] == STATUS_REQUESTED and "admission_outcome" not in row  # absence of PENDING proves nothing
-    assert obligations.members(env.data, "unknowns")["task:crash2"]["reason"] == prep.ADMISSION_UNCERTAIN
+    assert obligations.members(env.data, "unknowns")["workspace-admission:crash2"]["reason"] == prep.ADMISSION_UNCERTAIN
     assert pathlib.Path(left["resource"]["path"]).is_dir() and env.pending_ids() == []
     write_task_result(env.data, "crash2", "cancelled", result="owner Stop settled it")
     prep.recover_interrupted_preparations(env.data)
-    assert "task:crash2" not in obligations.members(env.data, "unknowns")
+    assert "workspace-admission:crash2" not in obligations.members(env.data, "unknowns")
+
+
+@pytest.mark.parametrize("evidence", ["missing", "quarantined", "interrupted-same", "interrupted-cleared",
+                                     "interrupted-changed", "running", "terminal", "new-claim-race"])
+def test_workspace_admission_gap_requires_a_current_positive_witness(tmp_path, monkeypatch, evidence):
+    from ouroboros import obligations, store_import
+    from tests._store_shared import seed_result
+
+    tid, key = "preparing", "workspace-admission:preparing"
+    old_marker = {"token": "a" * 32, "phase": "admitting"}
+    seed_result(tmp_path, tid, {"status": STATUS_REQUESTED, prep.MARKER: old_marker})
+    obligations.record_gap(tmp_path, key, task_id=tid, reason=prep.ADMISSION_UNCERTAIN,
+                           phase="admitting", preparation_token=old_marker["token"])
+    obligations.record_gap(tmp_path, f"result-read:{tid}", task_id=tid, reason="StoreBusy")
+    before = obligations.members(tmp_path, "unknowns")
+    if evidence in {"missing", "quarantined"}:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.delete_task(tid)
+            if evidence == "quarantined":
+                txn.set_meta(store_import.OCCUPIED, {tid: "quarantined_before_import"})
+        assert obligations.read_gap_task(tmp_path, tid) == (None, None)
+    else:
+        status = "interrupted" if evidence.startswith("interrupted") else "running" if evidence == "running" else "completed"
+        marker = {**old_marker, "token": "different-admission"} if evidence == "interrupted-changed" else old_marker
+        seed_result(tmp_path, tid, {"status": status, **({} if evidence == "interrupted-cleared" else {prep.MARKER: marker})})
+
+    if evidence == "new-claim-race":
+        retire = obligations.retire_gaps
+
+        def replace_claim(root, proofs):
+            assert [proof[0] for proof in proofs] == [key]  # there really was a candidate retirement
+            obligations.record_gap(root, key, task_id=tid, reason=prep.ADMISSION_UNCERTAIN,
+                                   phase="admitting", preparation_token=old_marker["token"])
+            return retire(root, proofs)
+
+        monkeypatch.setattr(obligations, "retire_gaps", replace_claim)
+
+    prep._retire_resolved_gaps(tmp_path)
+    after = obligations.members(tmp_path, "unknowns")
+    assert after[f"result-read:{tid}"] == before[f"result-read:{tid}"]  # same task, different owner and cause
+    if evidence in {"missing", "interrupted-changed", "running", "terminal"}:
+        assert key not in after
+    elif evidence == "new-claim-race":
+        assert after[key]["claim"] != before[key]["claim"]
+    else:
+        assert after[key] == before[key]
+
+
+@pytest.mark.parametrize("refusal", ["initial-read-error", "body-missing", "index-missing", "bad-body", "bad-id", "trimmed-id",
+                                    "bad-token", "bad-phase", "new-without-claim", "legacy-bad-claim"])
+def test_workspace_admission_absence_keeps_inconclusive_proof(tmp_path, monkeypatch, refusal):
+    from ouroboros import obligations
+    from tests._store_shared import seed_result, unreadable_result
+
+    tid = {"bad-id": "bad/id", "trimmed-id": " preparing "}.get(refusal, "preparing")
+    key = f"{'task' if refusal == 'legacy-bad-claim' else 'workspace-admission'}:{tid}"
+    facts = {"task_id": tid, "reason": prep.ADMISSION_UNCERTAIN,
+             "phase": prep.COPYING if refusal == "bad-phase" else prep.ADMITTING,
+             "preparation_token": ["not a nonce"] if refusal == "bad-token" else "a" * 32}
+    if refusal == "new-without-claim":
+        obligations.add(tmp_path, "unknowns", key, facts)
+    elif refusal == "legacy-bad-claim":
+        obligations.add(tmp_path, "unknowns", key, {**facts, "claim": None})
+    else:
+        obligations.record_gap(tmp_path, key, **facts)
+    before = obligations.members(tmp_path, "unknowns")
+    if refusal in {"body-missing", "index-missing", "bad-body"}:
+        seed_result(tmp_path, tid, {"status": "completed"})
+        with store.open_store(tmp_path, write=True) as txn:
+            if refusal == "body-missing":
+                txn.conn.execute("DELETE FROM task_bodies WHERE task_id=?", (tid,))
+            elif refusal == "index-missing":
+                txn.conn.execute("DELETE FROM tasks WHERE task_id=?", (tid,))
+            else:
+                txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id=?", ('{"not_task_data":true}', tid))
+    elif refusal == "initial-read-error":
+        unreadable_result(monkeypatch, tid, root=tmp_path)  # no row, but the initial strict read fails
+
+    prep._retire_resolved_gaps(tmp_path)
+    assert obligations.members(tmp_path, "unknowns") == before
+
+
+@pytest.mark.parametrize("arrival", ["new-claim", "index-only", "body-only", "occupied"])
+def test_workspace_admission_absence_is_rechecked_with_the_claim(tmp_path, monkeypatch, arrival):
+    from ouroboros import obligations, store_import
+    from tests._store_shared import seed_result
+
+    tid, key = "preparing", "workspace-admission:preparing"
+    facts = {"task_id": tid, "reason": prep.ADMISSION_UNCERTAIN, "phase": prep.ADMITTED, "preparation_token": "a" * 32}
+    obligations.record_gap(tmp_path, key, **facts)
+    before = obligations.members(tmp_path, "unknowns")[key]
+    retire = obligations.retire_workspace_admission_gaps
+    observations = []
+
+    def arrive(root, proofs, **kwargs):
+        observations.extend(proofs)
+        if arrival == "new-claim":
+            obligations.record_gap(root, key, **facts)
+        else:
+            if arrival in {"index-only", "body-only"}:
+                seed_result(root, tid, {"status": "interrupted", prep.MARKER: {"token": "b" * 32}})
+            with store.open_store(root, write=True) as txn:
+                if arrival == "occupied":
+                    txn.set_meta(store_import.OCCUPIED, {tid: "quarantined_before_import"})
+                elif arrival == "index-only":
+                    txn.conn.execute("DELETE FROM task_bodies WHERE task_id=?", (tid,))
+                else:
+                    txn.conn.execute("DELETE FROM tasks WHERE task_id=?", (tid,))
+        return retire(root, proofs, **kwargs)
+
+    monkeypatch.setattr(obligations, "retire_workspace_admission_gaps", arrive)
+    prep._retire_resolved_gaps(tmp_path)
+    assert observations == [(key, before, obligations.ABSENT_GAP_TASK)]
+    after = obligations.members(tmp_path, "unknowns")[key]
+    assert (after != before) is (arrival == "new-claim")
 
 
 def test_recovery_leaves_a_live_preparation_alone(env):
@@ -636,7 +751,7 @@ def test_unreadable_receipt_keeps_queue_custody_and_recovery_never_refuses_it(en
         queue.PENDING.clear()  # a restart that never persisted the row: still not proof it was unsent
     report = prep.recover_interrupted_preparations(env.data)
     assert report["uncertain"] == ["unc1"] and "admission_outcome" not in env.row("unc1")
-    assert "task:unc1" in obligations.members(env.data, "unknowns")
+    assert "workspace-admission:unc1" in obligations.members(env.data, "unknowns")
 
 
 def test_restart_without_preparation_markers_changes_nothing(env):
