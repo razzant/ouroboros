@@ -1154,6 +1154,7 @@ def test_recorded_review_collection_resolves_only_the_admitted_exact_claim(tmp_p
     pytest.param("", "unknown", id="claim-still-unavailable"),
     pytest.param("", "accepted", id="claim-accepted-unretained"),
     pytest.param("", "plan-refused", id="closed-plan-keeps-prompt-page"),
+    pytest.param("", "plan-unknown", id="pending-plan-keeps-transport-status"),
 ])
 def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path, monkeypatch, reset_at, ending):
     """A real HTTP 429 supplies the reset; cold collection of an unresolved claim can still report its status
@@ -1176,7 +1177,7 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
 
     close_during_send = ending in {"closed", "plan-refused"}
-    surface = "plan_review" if ending == "plan-refused" else SURFACE
+    surface = "plan_review" if ending.startswith("plan-") else SURFACE
     token, operation, code = "quota-invocation", "quota-review-operation", "subscription_window_exhausted"
     ctx, engine = _ctx(tmp_path), ClaimEngine(tmp_path)
     request = ReviewRequest(task_id=COLLECT_TASK, surface=surface, goal="Read the original subject",
@@ -1234,6 +1235,23 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
 
     custody._CUSTODY.clear()  # recover from durable request, failure and claim, not the live exception or run cache
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    if ending == "plan-unknown":
+        from ouroboros.plan_record import empty_record, participant_patch
+        from ouroboros.tools.plan_review import render_record
+        from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+        seat = {**row, "seat_id": slot.slot_id, "status": "pending"}
+        pending = collect_plan_participant(tmp_path, COLLECT_TASK, {"retry_key": request.retry_key}, seat, usage_ctx=ctx)
+        facts = plan_participant_observation(pending)
+        update = participant_patch(seat, facts)
+        assert set(update) == {"error"} and update["error"].startswith("Recorded transport status 429. ")
+        assert not participant_patch({**seat, **update}, facts)
+        assert not participant_patch({**seat, "operation_id": "a later operation"}, facts)
+        assert not participant_patch({**seat, "status": "answered"}, facts)
+        ask = {"ask_id": "a1", "revision": None, "participants": [{**seat, **update}]}
+        assert "dispatch not confirmed (Recorded transport status 429." in render_record({**empty_record(), "asks": [ask]}, {})
+        assert engine.creates == [(token, engine.store, body)]
+        return
     if ending == "plan-refused":
         from ouroboros.plan_record import participant_patch
         from ouroboros.tools.plan_review_runtime import _plan_row_from_actor

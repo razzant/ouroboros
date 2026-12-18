@@ -360,11 +360,16 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
             and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
         return None  # without its outcome, a reserved address proves neither a send nor a loss while its dispatcher may live
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
+        if actor.get("operation_id") != participant["operation_id"]:
+            return None
+        usage = actor.get("usage") or {}
+        delivery = {}
         if ((participant.get("room_delivery") or {}).get("conversation_inline_rows")
-                and actor.get("operation_id") == participant["operation_id"]
-                and _actor_prompt_paged(actor.get("usage") or {}, slot_is_session(slot))):
-            return {"operation_id": actor["operation_id"], "prompt_paged": True, "room_delivery_only": True}
-        return None  # still running or deferred to its controller
+                and _actor_prompt_paged(usage, slot_is_session(slot))):
+            delivery["prompt_paged"] = True
+        if usage.get("engine_claim") == "unknown" and actor.get("error"):
+            delivery["error"] = actor["error"]  # a recorded cause can precede the engine's decision
+        return {"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None
     return _plan_row_from_actor(actor, slot)
 
 
@@ -548,7 +553,7 @@ _PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "a
 
 def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Project the actor's receipts, or a pending read gap with only the facts it observed."""
-    if row.get("room_delivery_only"):
+    if row.get("delivery_only"):
         return {**row, "status": "pending"}
     if row.get("operation_state") == "custody_lost" and row.get("failure_code") == UNREAD_OUTCOME:
         # An unread outcome supplies no new metadata, reply or cost. Keep the facts of the original send.

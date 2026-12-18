@@ -911,8 +911,12 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     room = _paged_room(participant, facts.get("prompt_paged"))
     same_operation = bool(facts.get("operation_id")) and facts["operation_id"] == participant.get("operation_id")
     room_observation = {"prompt_paged": True, **room} if room and same_operation else {}
-    if facts.get("room_delivery_only"):
-        return room_observation if participant["status"] == "pending" else {}
+    if facts.get("delivery_only"):
+        if not same_operation or participant["status"] != "pending":
+            return {}
+        if awaits_dispatch(participant) and facts.get("error") and participant.get("error") != facts["error"]:
+            return {**room_observation, "error": facts["error"]}
+        return room_observation
     if room:
         facts = {**facts, **room}
     pending = facts.get("status") == "pending"

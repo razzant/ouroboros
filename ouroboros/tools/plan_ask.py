@@ -1182,7 +1182,7 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
         try:
             row = collect_plan_participant(state_root, task_id, ask, participant, usage_ctx=ctx, unattended=unattended,
                                            decide_claim=own_read and not participant.get("superseded_operation_ids"))
-            needs_refusal = row is None or row.get("operation_state") == "custody_lost" or (
+            needs_refusal = row is None or row.get("delivery_only") or row.get("operation_state") == "custody_lost" or (
                 row.get("failure_code") == "plan_dispatch_controller_lost_before_checkpoint")
             refusal = {}
             if needs_refusal and can_recover_initial_refusal(participant):

@@ -424,6 +424,8 @@ def test_an_admitted_ask_places_the_copy_its_session_reads_and_a_preview_places_
     places the room once and fits the session it sends to that copy; the API seat keeps the delivery and the request
     the ask was admitted with."""
     ctx = _managed_room(harness, monkeypatch)
+    # Both captures include their time in the API request. Vary only the session placement.
+    monkeypatch.setattr("ouroboros.dialogue_evidence.utc_now_iso", lambda: "2026-12-17T10:01:00Z")
     preview = _prepared(harness, ctx, place_copies=False)
     assert work.imports == [] and work.owners == []
     sent = _prepared(harness, ctx)
