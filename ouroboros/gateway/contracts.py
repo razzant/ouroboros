@@ -600,12 +600,12 @@ class ProjectCreateRequest(TypedDict, total=False):
     """POST /api/projects body (v6.59.0). ONE source: ``path`` (attach an existing
     owner folder; optional ``init_git`` attach-snapshot commit — never auto-init),
     ``git_url`` (server-side clone, typed ``auth_required`` on credential failure),
-    ``with_workspace`` (genesis provision), or none (file-less project).
-    ``name``-only creation derives a filesystem id."""
+    ``with_workspace`` (genesis) or none. ``name`` alone derives a filesystem id."""
 
     id: str  # ``project_id`` is accepted as an alias
     name: str
     path: str
+    from_picker: bool  # the server's canonical listing path, to be checked again on save
     init_git: bool
     git_url: str
     with_workspace: bool
@@ -675,14 +675,14 @@ class TaskNamedOutbound(WorkTitleField):
 
 
 class ErrorResponse(TypedDict):
-    """A refusal: ``error`` is a code or sentence; ``code`` or ``reason_code`` types it when present.
-    A Resume ``503`` marked ``resume_refused: true`` is the supervisor's own refusal of that attempt
-    (including ``root_accounting_unavailable``; ``message`` says why; a record may already be written).
-    An unmarked Resume ``503`` is unknown."""
+    """``error`` is a code or sentence. A Resume 503 with ``resume_refused: true`` is the supervisor's
+    refusal (including ``root_accounting_unavailable``; ``message`` says why; a record may exist).
+    An unmarked Resume 503 is unknown."""
 
     error: str
     code: NotRequired[str]
     reason_code: NotRequired[str]
+    error_code: NotRequired[str]
     message: NotRequired[str]
     resume_refused: NotRequired[Literal[True]]
 

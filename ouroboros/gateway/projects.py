@@ -15,7 +15,8 @@ from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from ouroboros.gateway._helpers import (
-    json_exception, request_drive_root, request_profile_scope, request_repo_dir, run_sync_to_completion,
+    UTF8JSONResponse, json_error, json_exception, request_drive_root, request_profile_scope, request_repo_dir,
+    run_sync_to_completion,
 )
 from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
 
@@ -210,9 +211,9 @@ async def _new_room_settings() -> dict | JSONResponse:
 async def api_projects_create(request: Request) -> JSONResponse:
     """POST /api/projects — create a project from one of FOUR sources (v6.59.0):
 
-    - ``path=``       attach an existing owner folder (validated on the RESOLVED
-                      realpath; optional ``init_git`` makes an attach-snapshot
-                      commit — NEVER auto-init without the flag);
+    - ``path=``       attach an existing owner folder, validated by local realpath or
+                      held descriptors for mapped paths. Explicit ``init_git``
+                      can create an attach-snapshot commit;
     - ``git_url=``    server-side clone into the durable projects root (atomic
                       tmp→rename, non-interactive, typed ``auth_required``);
     - ``with_workspace`` provision a fresh genesis folder (pre-v6.59 behavior);
@@ -273,7 +274,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             raw_id = project_id_from_display_name(name)
         if not raw_id:
             return JSONResponse({"error": "id or name is required"}, status_code=400)
-        attach_path = str(body.get("path") or "").strip()
+        attach_path = str(body.get("path") or "")
         git_url = str(body.get("git_url") or "").strip()
         with_workspace = bool(body.get("with_workspace"))
         no_folder = body.get("no_folder") is True
@@ -314,29 +315,39 @@ async def api_projects_create(request: Request) -> JSONResponse:
         init_git_skipped: list = []
         init_git_warnings: list = []
         if attach_path:
+            from ouroboros.project_folder import picker_path_refusal
             from ouroboros.project_sources import (
                 attach_snapshot_init,
                 validate_attach_path,
             )
-            from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+            from ouroboros.work_domain import WorkDomainUnsettled
+            from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
-            resolved, error = validate_attach_path(
-                attach_path, system_repo_dir=repo_dir, drive_root=drive_root
+            from_picker = body.get("from_picker") is True
+            resolved, error = await asyncio.to_thread(
+                validate_attach_path, attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
             )
+            error = error or picker_path_refusal(attach_path, resolved, from_picker=from_picker)
             if error:
                 return JSONResponse({"error": error}, status_code=400)
-            if bool(body.get("init_git")):
-                # The explicit choice may create a standalone repository inside
-                # an existing one. Validate that resulting worktree geometry.
-                init_error, init_git_skipped = await asyncio.to_thread(attach_snapshot_init, resolved, warnings=init_git_warnings)
-                if init_error:
-                    return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
+            init_git = body.get("init_git") is True
             try:
+                if init_git:
+                    # The explicit choice may create a standalone repository inside
+                    # an existing one. Validate that resulting worktree geometry.
+                    init_error, init_git_skipped = await asyncio.to_thread(
+                        attach_snapshot_init, resolved, warnings=init_git_warnings)
+                    if init_error:
+                        return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
                 resolved = await asyncio.to_thread(
-                    validate_workspace_root, resolved, system_repo_dir=repo_dir, drive_root=drive_root
+                    validate_project_workspace, resolved, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
                 )
             except WorkspaceRootError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+            except WorkDomainUnsettled as exc:
+                return _folder_check_unavailable(exc, snapshot_requested=init_git)
+            if error := picker_path_refusal(attach_path, resolved, from_picker=from_picker):
+                return JSONResponse({"error": error}, status_code=400)
             working_dir, provenance = str(resolved), "attached"
         elif git_url:
             from ouroboros.project_sources import clone_project_repo
@@ -396,10 +407,12 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 # Disclosed omission (P1): credential-shaped files excluded from the
                 # attach snapshot; they stay untracked via .git/info/exclude.
                 payload["init_git_skipped"] = init_git_skipped[:50]
+                payload["init_git_skipped_total"] = len(init_git_skipped)
+                payload["init_git_skipped_truncated"] = len(init_git_skipped) > len(payload["init_git_skipped"])
             # Other open tabs learn of the new project immediately, matching the
             # update/delete/promote siblings (scope r6: creation relied on the 20s poll).
             _broadcast_projects_changed(str(entry.get("id") or ""), entry.get("chat_id"))
-            return JSONResponse(payload)
+            return UTF8JSONResponse(payload)
 
         return await run_sync_to_completion(register)
     except Exception as exc:
@@ -492,9 +505,19 @@ async def api_project_delete(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+def _folder_check_unavailable(exc: OSError, *, snapshot_requested: bool = False) -> JSONResponse:
+    error = f"Project folder could not be checked: {exc}"
+    if snapshot_requested:
+        error = f"A local Git snapshot may already exist. Check the folder before trying again. {error}"
+    return json_error(error, 503, error_code="project_folder_unsettled")
+
+
 async def api_project_folder(request: Request) -> JSONResponse:
     """GET/POST /api/projects/{project_id}/folder — the room's working folder as ``project_folder`` sees it,
-    or one change of it by the owner. A refusal answers its typed ``reason_code``; nothing was written."""
+    or one change of it by the owner. A refusal names its ``reason_code``; an unsettled inspection
+    before writing answers 503 without presenting a folder state."""
+    from ouroboros.work_domain import WorkDomainUnsettled
+
     try:
         from ouroboros import project_folder
         from ouroboros.gateway.project_folder_contracts import ProjectFolderRequest
@@ -515,7 +538,8 @@ async def api_project_folder(request: Request) -> JSONResponse:
             """The change and its broadcast in one worker: a cancelled request still publishes what it changed."""
             outcome = project_folder.change_folder(
                 drive_root, project_id, action=body["action"], expected=body["expected"], actor="owner",
-                repo_dir=repo_dir, path=str(body.get("path") or ""), lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
+                repo_dir=repo_dir, path=str(body.get("path") or ""), from_picker=body.get("from_picker") is True,
+                lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
             if outcome["status"] == "changed":
                 view = outcome["view"]  # None: changed, but the look after it failed (``folder_error``)
                 _broadcast_projects_changed(outcome["receipt"]["project_id"], view["chat_id"] if view else None)
@@ -528,6 +552,8 @@ async def api_project_folder(request: Request) -> JSONResponse:
         view = outcome["view"]  # the change stands even when the look after it failed
         return JSONResponse({"folder": view, "receipt": outcome["receipt"],
                              **({"folder_error": outcome["view_error"]} if view is None else {})})
+    except WorkDomainUnsettled as exc:
+        return _folder_check_unavailable(exc)
     except Exception as exc:
         return json_exception(exc)
 
@@ -542,52 +568,113 @@ def _broadcast_projects_changed(project_id: str, chat_id: Any) -> None:
 
 
 async def api_fs_dirs(request: Request) -> JSONResponse:
-    """GET /api/fs/dirs?path= — owner-facing SERVER-SIDE directory browser for the
-    New Project attach picker (works in web/Docker where no native dialog exists).
-    Lists DIRECTORIES only, confined to the owner's home tree (the same boundary the
-    agent's user_files root uses), never file contents. Defaults to home."""
+    """List server directories for both Project folder forms."""
+    raw = str(request.query_params.get("path") or "")
+    return await run_in_threadpool(_list_project_dirs, raw)
+
+
+def _list_project_dirs(raw: str) -> JSONResponse:
+    import errno
+    import pathlib
+    import stat
+
+    from ouroboros import work_domain
+    from ouroboros.platform_drives import windows_drive_roots
+    from ouroboros.platform_layer import IS_WINDOWS
+    from ouroboros.project_sources import OutsideProjectFolderJail, ProjectFolderBoundary, project_picker_path
+
     try:
-        import pathlib as _pathlib
-
-        from ouroboros.tool_access import path_is_relative_to
-
-        home = _pathlib.Path.home().resolve(strict=False)
-        raw = str(request.query_params.get("path") or "").strip() or str(home)
-        # Confinement is checked BEFORE any existence-dependent response (triad r4:
-        # a strict resolve + 404 first made this an existence oracle for arbitrary
-        # host paths — outside-home must always get the same confined error).
-        base = _pathlib.Path(raw).expanduser().resolve(strict=False)
-        if base != home and not path_is_relative_to(base, home):
-            return JSONResponse({"error": "directory browsing is confined to the home tree"}, status_code=400)
-        if not base.exists():
-            return JSONResponse({"error": f"path does not exist: {raw}"}, status_code=404)
-        if not base.is_dir():
-            return JSONResponse({"error": f"not a directory: {raw}"}, status_code=400)
-        entries = []
-        try:
-            children = sorted(base.iterdir(), key=lambda p: p.name.casefold())
-        except PermissionError:
-            return JSONResponse({"error": f"permission denied: {base}"}, status_code=403)
-        for child in children:
-            try:
-                if not child.is_dir() or child.name.startswith("."):
-                    continue
-            except OSError:
-                continue
-            entries.append({
-                "name": child.name,
-                "path": str(child),
-                "is_git": (child / ".git").exists(),
+        boundary = ProjectFolderBoundary()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return json_exception(exc, status=400)
+    try:
+        managed = boundary.mapped is not None
+        confined = boundary.jail is not None or managed
+        home = pathlib.Path.home()
+        if IS_WINDOWS and raw == "/" and not confined:
+            return JSONResponse({
+                "path": "", "parent": "", "home": str(home), "selectable": False,
+                "dirs": [{"name": drive, "path": drive, "is_git": False} for drive in windows_drive_roots()],
+                "truncated": False,
             })
-        # base is confined to the home tree, so its parent is home or inside home.
-        parent = str(base.parent) if base != home else ""
+
+        base = None  # a managed installation never names the service's own home in an answer
+
+        def shown():
+            return raw or (str(base) if base is not None else "the start folder")
+
+        try:
+            requested = project_picker_path(raw, pasted=True) if raw else None
+            base, info = boundary.inspect(requested if requested is not None else boundary.start(home))
+            if managed:
+                listed = work_domain.entries(base, pinned=True, skip_missing_children=True)
+                children = [base / name for name, kind in listed if kind == "dir"]
+            else:
+                children = list(base.iterdir())
+        except OutsideProjectFolderJail as exc:
+            error = str(exc) if managed else "directory browsing is confined to the configured user files root"
+            return JSONResponse({"error": error}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": f"path does not exist: {shown()}"}, status_code=404)
+        except PermissionError:
+            return JSONResponse({"error": f"permission denied: {shown()}"}, status_code=403)
+        except NotADirectoryError:
+            return JSONResponse({"error": f"not a directory: {shown()}"}, status_code=400)
+        except OSError as exc:
+            status = 400 if exc.errno in (errno.ELOOP, errno.EINVAL) else 403
+            return JSONResponse({"error": f"folder is unavailable: {shown()}"}, status_code=status)
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        entries = []
+        truncated = False
+        for child in sorted(children, key=lambda p: p.name.casefold()):
+            try:
+                if child.name.startswith("."):
+                    continue
+                project_picker_path(str(child))
+                if managed:
+                    if not boundary.allows(child):
+                        continue
+                else:
+                    if not child.is_dir():  # an ordinary file is no folder to resolve
+                        continue
+                    resolved = child.resolve()
+                    project_picker_path(str(resolved))
+                    if not boundary.allows(resolved) or not resolved.is_dir():
+                        continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if len(entries) == 500:
+                truncated = True
+                break
+            try:
+                marker = child / ".git"
+                if managed:
+                    is_git = False
+                    if boundary.allows(marker):
+                        mode = work_domain.lstat(marker, pinned=True).st_mode
+                        is_git = stat.S_ISDIR(mode) or stat.S_ISREG(mode)
+                else:
+                    is_git = (not confined or boundary.allows(marker.resolve())) and marker.exists()
+            except (OSError, RuntimeError, ValueError):
+                is_git = False
+            entries.append({"name": child.name, "path": str(child), "is_git": is_git})
+
+        parent = str(base.parent) if base != base.parent and boundary.allows(base.parent) else ""
+        if not parent and IS_WINDOWS and not confined:
+            parent = "/"
+        try:
+            start = boundary.start(home) if raw else base
+        except ValueError:
+            start = base  # the explicit target was readable even though no start root was
         return JSONResponse({
             "path": str(base),
             "parent": parent,
-            "home": str(home),
-            "dirs": entries[:500],
-            # No-silent-truncation honesty: a >500-child dir tells the UI more exist.
-            "truncated": len(entries) > 500,
+            "home": str(start),
+            "selectable": base != base.parent and not boundary.is_home(base, home, info),
+            "dirs": entries,
+            "truncated": truncated,
         })
     except Exception as exc:
         return json_exception(exc)

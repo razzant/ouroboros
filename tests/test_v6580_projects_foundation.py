@@ -109,7 +109,7 @@ def test_a_git_root_in_another_spelling_is_admitted_only_where_its_volume_keeps_
     monkeypatch.setattr(workspace_admission, "kept_path", lambda path: held
                         if insensitive and evidence == "kept-spelling" and str(path) == str(variant) else path)
     monkeypatch.setattr("ouroboros.workspace_admission.subprocess.run",
-                        lambda args, **kw: subprocess.CompletedProcess(args, 0, f"false\n{held}\n", ""))
+                        lambda args, **kw: subprocess.CompletedProcess(args, 0, f"false\n{held}\n".encode(), b""))
     admit = {"system_repo_dir": tmp_path / "sys", "drive_root": tmp_path / "data"}
     if insensitive:
         assert validate_workspace_root(str(variant), **admit) == variant, "Git's root, in the spelling it was given"

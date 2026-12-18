@@ -205,7 +205,7 @@ def attach_folder(folder: str) -> str:
 
 def _attach_options(folder: str) -> tuple[Option, ...]:
     root = attach_folder(folder)
-    # The write endpoint strips the path, and the JSON wire is UTF-8. Never offer a grant of different bytes.
+    # The write endpoint refuses padded paths, and the JSON wire is UTF-8. Never offer a different folder.
     if root != root.strip() or any(0xD800 <= ord(ch) <= 0xDFFF for ch in root):
         return ()
     from ouroboros.projects_registry import PROJECT_NAME_MAX

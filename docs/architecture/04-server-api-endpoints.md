@@ -240,9 +240,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/projects/from-task` | |
 | POST | `/api/projects/{project_id}/update` | |
 | POST | `/api/projects/{project_id}/delete` | |
-| GET | `/api/projects/{project_id}/folder` | |
+| GET | `/api/projects/{project_id}/folder` | Explicit inspection of one folder, including Git under executor custody if mapped. Never poll for display (DEPLOYMENT “Execution domain”). |
 | POST | `/api/projects/{project_id}/folder` | |
-| GET | `/api/fs/dirs` | |
+| GET | `/api/fs/dirs` | Server directories and Git markers for Projects clients, including over the network (CLIENT_CONTRACT §6). |
 | GET | `/api/chat/history` | |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |

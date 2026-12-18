@@ -51,6 +51,7 @@ class ProjectFolderRequest(TypedDict):
     action: Literal["clear", "choose"]
     expected: str
     path: NotRequired[str]
+    from_picker: NotRequired[bool]  # choose only; path is the canonical address shown by the picker
 
 
 class ProjectFolderReceipt(TypedDict):
@@ -80,14 +81,17 @@ class FsDirsEntry(TypedDict):
 
 
 class FsDirsResponse(TypedDict):
-    """GET /api/fs/dirs — owner-facing directory browser for the New Project attach
-    picker (server-side; works in web/Docker). Directories only, confined to the
-    home tree, never file contents. ``truncated`` is True when the directory holds
+    """GET /api/fs/dirs — owner-facing directory browser shared by both Project folder forms.
+    In a managed execution domain, ``home`` is an available mapped work folder inside the optional
+    user-files jail. Listings and navigation stay within both boundaries. The unconfined Windows
+    drive list has an empty path and is requested with "/".
+    ``selectable`` is false at navigation-only roots. ``truncated`` is True when the directory holds
     more children than the 500-entry cap (no silent truncation)."""
 
     path: str
     parent: str
     home: str
+    selectable: bool
     dirs: List[FsDirsEntry]
     truncated: bool
 

@@ -845,14 +845,9 @@ def _source_roots() -> list:
     letter). An absent root is dropped; a refusal does not prove it absent."""
     if sys.platform != "win32":
         return [os.sep]
-    if hasattr(os, "listdrives"):
-        listed = list(os.listdrives())
-    else:
-        import ctypes
+    from ouroboros.platform_drives import windows_drive_roots
 
-        mask = int(ctypes.windll.kernel32.GetLogicalDrives())  # type: ignore[attr-defined]
-        listed = [f"{chr(ord('A') + bit)}:\\" for bit in range(26) if mask >> bit & 1]
-    return [drive for drive in listed if _answers(drive)]
+    return [drive for drive in windows_drive_roots() if _answers(drive)]
 
 
 def _answers(path) -> bool:

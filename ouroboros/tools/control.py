@@ -228,18 +228,16 @@ def _project_tool_entries() -> List[ToolEntry]:
         ToolEntry("manage_project_folder", {
             "name": "manage_project_folder",
             "description": (
-                "Read or repair a Project's working folder, where its new work starts; the owner's Project menu has "
-                "the same door (Working folder…). action='view' (default) is read-only: the registered folder, what "
-                "one look found (usable; missing; unusable; unset: no choice made, the first started task would "
-                "provision one; none: the recorded No folder), the changes that state offers with what each means "
-                "for the room's queued work, and expected. A change needs that expected and a reason. 'clear' records "
-                "No folder: new work uses its own temporary area and nothing provisions a folder until one is chosen. "
-                "'choose' attaches path, an existing folder that outlasts its tasks. Offered only where the room has "
-                "no usable default (missing, unusable, unset; choose also over No folder): a folder in place is not "
-                "moved here. Nothing is created, copied, restored or deleted. Admitted work keeps the folder it was "
-                "admitted with, through Resume and Continue; only work moved into the room that has not restarted "
-                "since takes the new default at its next start. The host tells nobody of a change: say what you "
-                "changed and why."
+                "Read or repair a Project's working folder, where new work starts (Project menu: Working folder…). "
+                "'view' (default) is read-only. Returns the registered folder, its state (usable, missing, unusable, "
+                "unset: first started task provisions a folder, none: recorded No folder), available actions, "
+                "their effects on queued work, and expected. Changes require expected and a reason. "
+                "'clear' records No folder: new work uses temporary areas until a folder is chosen. "
+                "'choose' attaches an existing durable folder whose resolved path must stay within "
+                "OUROBOROS_USER_FILES_ROOT when configured. Changes require no usable default; over No folder only "
+                "choose is offered. Nothing is created, copied, restored or deleted. Admitted work keeps its folder "
+                "through Resume and Continue. Work that has not restarted since moving into this room takes the "
+                "new default at its next start. Tell the owner what changed and why; the host sends no notice."
             ),
             "parameters": {"type": "object", "properties": {
                 "project_id": {"type": "string"},
@@ -447,7 +445,11 @@ def get_tools() -> List[ToolEntry]:
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
-                    "source": {"type": "string", "description": 'Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at.', "default": ""},
+                    "source": {"type": "string", "description": (
+                        "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. "
+                        "When OUROBOROS_USER_FILES_ROOT is configured, an existing folder must resolve within that root. "
+                        "Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at."
+                    ), "default": ""},
                     **_START_CHOICE_PARAMS,
                     "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
                     # No enum: '' is as good as none here, and Gemini refuses a whole catalogue over an empty enum member.

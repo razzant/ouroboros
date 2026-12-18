@@ -837,7 +837,7 @@ def test_a_moved_git_root_is_admitted_from_its_off_q_file_identity_read(tmp_path
         if args == ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]:
             assert not queue._queue_lock._is_owned()
             assert options["cwd"] == str(alias)
-            return workspace_admission.subprocess.CompletedProcess(args, 0, f"false\n{git_root}\n", "")
+            return workspace_admission.subprocess.CompletedProcess(args, 0, f"false\n{git_root}\n".encode(), b"")
         return original(args, **options)
 
     monkeypatch.setattr(workspace_admission.subprocess, "run", git)

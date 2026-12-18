@@ -761,6 +761,7 @@ class OuroborosAgent:
         # note instead (never a silent repo fallback). Kept resources win (room_lens_applies),
         # and so does the folder the turn's carried basis was admitted with (#2547).
         from ouroboros.workspace_admission import room_chat_lens_dir, room_lens_applies
+        from ouroboros.work_domain import settle as bind_workspace_path
 
         if _resolved_project_id and room_lens_applies(task):
             try:
@@ -778,9 +779,8 @@ class OuroborosAgent:
             drive_root=self.env.drive_root,
             branch_dev=self.env.branch_dev,
             system_repo_dir=self.env.repo_dir,
-            workspace_root=pathlib.Path(task["workspace_root"]).resolve(strict=False)
-            if str(task.get("workspace_root") or "").strip()
-            else None,
+            workspace_root=bind_workspace_path(task["workspace_root"])
+            if str(task.get("workspace_root") or "").strip() else None,
             workspace_mode=str(task.get("workspace_mode") or ""),
             memory_mode=str(task.get("memory_mode") or ""),
             # The payer bound at start: the task's, else this runner's own budget root (empty: the drive is the payer).

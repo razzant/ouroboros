@@ -142,16 +142,16 @@ def _report_unreadable(file: Path, op: str, exc: Exception, data_dir: Optional[A
         log.debug("unreadable-record event append failed", exc_info=True)
 
 
-def _record_name(path: Any) -> str:
+def _record_name(path: Any, *, canonical: bool = False) -> str:
     """A copy's record file stem: its directory name plus a digest of the full path,
     so copies under two worktree roots never share a record."""
-    text = str(Path(str(path)).resolve())
+    text = str(path) if canonical else str(Path(str(path)).resolve())
     digest = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
     return f"{_safe_name(Path(text).name)}-{digest}"
 
 
-def _record_file(path: Any, data_dir: Optional[Any] = None) -> Path:
-    return _records_dir(data_dir) / f"{_record_name(path)}.json"
+def _record_file(path: Any, data_dir: Optional[Any] = None, *, canonical: bool = False) -> Path:
+    return _records_dir(data_dir) / f"{_record_name(path, canonical=canonical)}.json"
 
 
 def _names_copy(row: Any) -> bool:

@@ -50,6 +50,7 @@ from ouroboros.tool_access import (
     canonical_data_root,
     shell_cwd_block_message,
 )
+from ouroboros.tool_access_roots import refuse_unusable_launch_folder
 from ouroboros.launch_custody import (
     _ordinary,
     local_service_log_stamp as _log_stamp,
@@ -658,6 +659,11 @@ def _start_service(
     declared_outputs = [str(item) for item in (outputs or []) if str(item or "").strip()]
     from ouroboros.tools.shell_outputs import _declared_output_baseline, _declared_output_refusal, _prepare_declared_output_context
 
+    if declared_outputs:  # Output preflight may inspect the selected cwd before the executor sees it.
+        try:
+            refuse_unusable_launch_folder(ctx, workdir)
+        except (OSError, ValueError) as exc:
+            return _refused_before_start(ctx, shell_cwd_block_message(ctx, cwd, operation="service", error=exc))
     # A known refusal stops the start; only a baseline that could not be taken lets it proceed, disclosed.
     output_context, output_error = _prepare_declared_output_context(ctx, declared_outputs, workdir)
     if output_error is not None:

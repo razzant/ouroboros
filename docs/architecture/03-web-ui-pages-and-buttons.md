@@ -118,7 +118,7 @@ One click and `move_to_project` share one placement operation per task id (§6 P
 
 #### Project rooms
 
-`room_work.js` shows works, pending sends and cards; no execution or routing. New Project selects No folder, managed genesis, an existing folder or Git URL. `project_folder.js` shares server browsing and access disclosures (§6); deletion never claims early success or deletes files (§6).
+`room_work.js` displays work, pending sends and cards only. New Project offers No folder, managed genesis, existing folder or Git URL. Both dialogs use `project_folder.js`: open, select, confirm. Translate controls, never paths or server errors. Git consent is per selection (CLIENT_CONTRACT §6). Deletion never claims early success or deletes files (§6).
 
 Unread is the room's revision (`visible_revision`; Main `main_visible_revision`, committed with the row) past its shared cursor (`project_seen_revision`/`main_seen_revision`) less `read_ahead_revisions` (CLIENT_CONTRACT §5). `chat_row_placement.js`/`history_paging` keep child words in cards and origin-addressed notices standalone; the read receipt (`project_read_state.js`) requires focused paint (`gateway/ui_preferences.py`). SQL activity keeps bound and owner-created rooms, requires complete import to prove inactivity and names gaps. `composer_draft.js` keys local drafts by origin/profile/room with tab buffers and exact Send/clear.
 

@@ -61,26 +61,26 @@ _WINDOWS_PACKAGE_TOOLS = (
 # memoized in the platform layer.
 _NODE_PROBE_TIMEOUT_SEC = 3.0
 _NODE_DEPENDENT_TOOLS = ("npm", "npx", "pnpm", "yarn")
-_MANIFEST_NAMES = (
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "requirements.txt",
-    "requirements-runtime.lock",
-    "uv.lock",
-    "tox.ini",
-    "go.mod",
-    "Cargo.toml",
-    "Makefile",
-)
+_MANIFEST_TYPES = {
+    "package.json": "node",
+    "pyproject.toml": "python",
+    "setup.py": "python",
+    "setup.cfg": "python",
+    "requirements.txt": "python",
+    "requirements-runtime.lock": "manifest",
+    "uv.lock": "manifest",
+    "tox.ini": "python",
+    "go.mod": "go",
+    "Cargo.toml": "rust",
+    "Makefile": "make",
+}
 
 
 def collect_workspace_preflight(workspace_root: pathlib.Path) -> Dict[str, Any]:
     """Collect a compact, read-only snapshot of a target workspace."""
 
     added_dirs = bootstrap_process_path()
-    root = pathlib.Path(workspace_root).resolve(strict=False)
+    root = work_domain.settle(workspace_root)
     manifests = _collect_manifests(root)
     inferred_tools = sorted(set(_infer_tools_from_manifests(manifests)))
     probe_tools = sorted(set(_platform_curated_tools()).union(inferred_tools))
@@ -598,7 +598,7 @@ def _dependency_files(root: pathlib.Path) -> List[Tuple[str, str]]:
     """``(relative path, sha256)`` of the copy's own manifests and locks, top level and one folder down."""
     from ouroboros.workspace_patch_rules import _ANY_SEGMENT_EXCLUDE_DIRS, _LOCKFILE_MANIFESTS
 
-    names = sorted(set(_MANIFEST_NAMES) | set(_LOCKFILE_MANIFESTS) | set(_LOCKFILE_MANIFESTS.values()))
+    names = sorted(set(_MANIFEST_TYPES) | set(_LOCKFILE_MANIFESTS) | set(_LOCKFILE_MANIFESTS.values()))
     try:
         folders = [root, *sorted(path for path in root.iterdir() if path.is_dir() and not path.is_symlink()
                                  and not path.name.startswith(".") and path.name not in _ANY_SEGMENT_EXCLUDE_DIRS)]
@@ -767,27 +767,27 @@ def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote
             f"{state}): {assigned}.\n")
 
 
-def git_head_basis(root: pathlib.Path) -> Tuple[str, str]:
-    """A readable commit, positively unborn branch, or unknown; a failed probe is never unborn."""
+def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
+    """A readable commit, positively unborn branch, or unknown. An explicit executor probe keeps its unsettled exit."""
     from ouroboros.git_observation import git_output_line, git_reflog_empty
 
-    def probe(*args):  # a work repository's Git and files are the work domain's
-        return work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5)
+    def probe(*args):
+        return (work_probe(["git", *args], root) if work_probe is not None else
+                work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5))
 
     try:
         head = probe("rev-parse", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
             return git_output_line(head.stdout).strip(), "known"
         branch = probe("symbolic-ref", "--quiet", "HEAD")
-        ref = git_output_line(branch.stdout)
-        if branch.returncode or not ref.startswith("refs/heads/"):
-            return "", "unknown"
-        if probe("show-ref", "--verify", "--quiet", ref).returncode == 1:
+        if (not branch.returncode and (ref := git_output_line(branch.stdout)).startswith("refs/heads/") and
+                probe("show-ref", "--verify", "--quiet", ref).returncode == 1):
             history = probe("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
             if history.returncode == 0 and git_reflog_empty(root, git_output_line(history.stdout)):
                 return "", "unborn"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if work_probe is not None and isinstance(exc, work_domain.WorkDomainUnsettled):
+            raise
     return "", "unknown"
 
 
@@ -809,11 +809,21 @@ def _git_snapshot(root: pathlib.Path) -> Dict[str, Any]:
 
 def _collect_manifests(root: pathlib.Path) -> List[Dict[str, Any]]:
     manifests: List[Dict[str, Any]] = []
-    for name in _MANIFEST_NAMES:
+    for name, manifest_type in _MANIFEST_TYPES.items():
         path = root / name
-        if not path.is_file():
+        if work_domain.is_work(path):
+            kind = work_domain.kind(path)
+            if kind == "link":  # Only the executor can say whether the link leads to a regular file.
+                probe = work_domain.run(["test", "-f", str(path)], cwd=root, capture_output=True, timeout=5)
+                if probe.returncode != 1:
+                    probe.check_returncode()
+                    kind = "file"
+            is_file = kind == "file"
+        else:
+            is_file = path.is_file()
+        if not is_file:
             continue
-        entry: Dict[str, Any] = {"path": name, "type": _manifest_type(name), "scripts": []}
+        entry: Dict[str, Any] = {"path": name, "type": manifest_type, "scripts": []}
         if name == "package.json":
             scripts, script_commands = _package_json_scripts(path)
             entry["scripts"] = scripts
@@ -822,20 +832,6 @@ def _collect_manifests(root: pathlib.Path) -> List[Dict[str, Any]]:
             entry["scripts"] = _makefile_targets(path)
         manifests.append(entry)
     return manifests
-
-
-def _manifest_type(name: str) -> str:
-    if name == "package.json":
-        return "node"
-    if name == "go.mod":
-        return "go"
-    if name in {"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "tox.ini"}:
-        return "python"
-    if name == "Cargo.toml":
-        return "rust"
-    if name == "Makefile":
-        return "make"
-    return "manifest"
 
 
 def _platform_curated_tools() -> List[str]:
@@ -851,8 +847,10 @@ def _platform_curated_tools() -> List[str]:
 
 def _package_json_scripts(path: pathlib.Path) -> Tuple[List[str], Dict[str, str]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(work_domain.read_text(path))
+    except (work_domain.WorkDomainRefused, work_domain.WorkDomainUnsettled):
+        raise
+    except (OSError, ValueError, RecursionError):
         return [], {}
     scripts = data.get("scripts") if isinstance(data, dict) else {}
     if not isinstance(scripts, dict):
@@ -865,7 +863,9 @@ def _package_json_scripts(path: pathlib.Path) -> Tuple[List[str], Dict[str, str]
 def _makefile_targets(path: pathlib.Path) -> List[str]:
     out: List[str] = []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = work_domain.read_text(path, errors="replace").splitlines()
+    except work_domain.WorkDomainUnsettled:
+        raise
     except OSError:
         return out
     for line in lines:

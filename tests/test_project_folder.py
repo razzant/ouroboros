@@ -496,6 +496,1240 @@ def client(data, monkeypatch):
         yield test_client
 
 
+def test_create_and_rebind_refuse_roots_and_jail_escapes_before_mutating(client, data, tmp_path, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    paths = [tmp_path.anchor, str(pathlib.Path(tmp_path.anchor) / "..")]
+    if os.name == "nt":
+        paths.append(tmp_path.drive)
+    for path in paths:
+        create = client.post("/api/projects", json={"name": "Root attempt", "path": path, "init_git": True})
+        assert create.status_code == 400 and "filesystem root" in create.json()["error"]
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": path})
+        assert repair.status_code == 400 and "filesystem root" in repair.json()["error"]
+    jail = _folder(tmp_path, "jail")
+    outside = _folder(tmp_path, "outside")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    for path in (outside, outside / "missing"):
+        create = client.post("/api/projects", json={"name": "Escape attempt", "path": str(path), "init_git": True})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(path)})
+        assert create.status_code == repair.status_code == 400
+        assert create.json()["error"] == repair.json()["error"] == "path is outside the configured user files root"
+    assert client.get(endpoint).json()["folder"] == before
+    assert not _events(data)
+
+
+@pytest.fixture
+def managed_picker(tmp_path, monkeypatch):
+    from ouroboros import deployment_policy
+
+    if os.name == "nt":
+        pytest.skip("managed execution requires a POSIX host")
+    first = _folder(tmp_path, "mapped-one")
+    second = _folder(tmp_path, "mapped-two")
+    executor = {"type": "docker_exec", "container_name": "work", "path_mappings": [
+        {"host_path": str(first), "backend_path": "/work/one"},
+        {"host_path": str(second), "backend_path": "/work/two"},
+    ]}
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"version": 1, "execution": {"executor": executor}}), encoding="utf-8")
+    monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
+    monkeypatch.delenv(deployment_policy.GENERATION_ENV, raising=False)
+    deployment_policy.reset_for_tests()
+    yield first, second
+    deployment_policy.reset_for_tests()
+
+
+def test_managed_picker_and_both_saves_use_the_mapping_union(client, data, managed_picker, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    first, second = managed_picker
+    inside = _folder(first, "one")
+    alternate = _folder(second, "two")
+    (inside / ".git").touch()
+    outside = _folder(first.parent, "unmapped")
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+
+    def listing(path=""):
+        response = client.get("/api/fs/dirs", params={"path": str(path)})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    start = listing()
+    assert start["home"] == start["path"] == str(first)
+    assert start["parent"] == "" and start["selectable"]
+    assert listing(inside)["parent"] == str(inside.parent)
+    assert listing(inside.parent)["dirs"] == [{"name": "one", "path": str(inside), "is_git": True}]
+    (inside / ".git").unlink()
+    assert listing(second)["parent"] == ""
+    assert listing(alternate)["path"] == str(alternate)
+
+    for path in (outside, outside / "missing", first / "..", "/"):
+        assert client.get("/api/fs/dirs", params={"path": str(path)}).status_code == 400
+        create = client.post("/api/projects", json={"name": "Refused", "path": str(path), "init_git": True})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(path)})
+        assert create.status_code == repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "refused") is None
+
+    run = _managed_picker_commands(monkeypatch)
+    create = client.post("/api/projects", json={"name": "Mapped", "path": str(inside)})
+    assert create.status_code == 200 and create.json()["project"]["working_dir"] == str(inside)
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(alternate)})
+    assert repair.status_code == 200 and repair.json()["folder"]["folder"] == str(alternate)
+    assert repair.json()["folder"]["state"] == "usable"
+    assert [cwd for argv, cwd in run if argv[:4] == ["env", "LC_ALL=C", "git", "rev-parse"]] == [
+        str(inside), str(alternate), str(alternate),
+    ]
+
+
+def _managed_picker_commands(monkeypatch):
+    """Run real Git in the test fixture, substituting only the executor transport."""
+    import subprocess
+
+    from ouroboros import work_domain
+
+    calls = []
+
+    def run(argv, *, cwd=None, env=None, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout_sec=None, stop=None):
+        calls.append((argv, cwd))
+        translated = [str(work_domain.mapped_host_path(word)) if word.startswith("/work/") else word
+                      for word in argv]
+        child_env = {**os.environ, **(env or {})}
+        if translated[:2] == ["env", "LC_ALL=C"]:
+            translated = translated[2:]
+            child_env["LC_ALL"] = "C"
+        result = subprocess.run(translated, cwd=cwd, input=stdin, stdout=stdout, stderr=stderr,
+                                env=child_env, timeout=timeout_sec)
+        if translated[:2] == ["git", "rev-parse"] and translated[-1] == "--show-toplevel" and result.returncode == 0:
+            has_bare_line = "--is-bare-repository" in translated
+            bare, separator, raw = result.stdout.partition(b"\n") if has_bare_line else (b"", b"", result.stdout)
+            path = os.fsdecode(raw.removesuffix(b"\n"))
+            result.stdout = bare + separator + os.fsencode(work_domain.container_path(path)) + b"\n"
+        result.backend_settled = result.cli_settled = True
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    return calls
+
+
+def test_managed_picker_accepts_configured_alias_in_listing_and_both_saves(client, data, managed_picker, monkeypatch):
+    from ouroboros import deployment_policy, projects_registry
+
+    physical, _ = managed_picker
+    alias = physical.with_name("configured-alias")
+    alias.symlink_to(physical, target_is_directory=True)
+    team = _folder(physical, "team")
+    project = _folder(team, "project")
+    replacement = _folder(team, "replacement")
+    policy_path = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["execution"]["executor"]["path_mappings"][0]["host_path"] = str(alias)
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    deployment_policy.reset_for_tests()
+
+    def alias_of(path):
+        return str(alias / path.relative_to(physical))
+
+    root = client.get("/api/fs/dirs", params={"path": alias_of(physical)})
+    assert root.status_code == 200 and root.json()["path"] == str(physical)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", alias_of(team))
+    for target in (team, project):
+        response = client.get("/api/fs/dirs", params={"path": alias_of(target)})
+        assert response.status_code == 200, response.text
+        assert response.json()["path"] == str(target)
+
+    unrelated_alias = physical.with_name("unconfigured-alias")
+    unrelated_alias.symlink_to(physical, target_is_directory=True)
+    refusals = [client.get("/api/fs/dirs", params={"path": str(path)})
+                for path in (unrelated_alias, unrelated_alias / "missing")]
+    assert [response.status_code for response in refusals] == [400, 400]
+    assert refusals[0].json() == refusals[1].json()
+    assert "outside the deployment's mapped work folders" in refusals[0].json()["error"].lower()
+    with monkeypatch.context() as patch:
+        patch.setenv("OUROBOROS_USER_FILES_ROOT", str(unrelated_alias))
+        assert client.get("/api/fs/dirs").status_code == 400
+
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    expected = client.get(endpoint).json()["folder"]["expected"]
+    calls = _managed_picker_commands(monkeypatch)
+    created = client.post("/api/projects", json={"name": "Alias project", "path": alias_of(project)})
+    assert created.status_code == 200, created.text
+    assert created.json()["project"]["working_dir"] == str(project)
+    changed = client.post(endpoint, json={"action": "choose", "expected": expected, "path": alias_of(replacement)})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["folder"]["folder"] == str(replacement)
+    assert {cwd for _argv, cwd in calls} == {str(project), str(replacement)}
+
+
+@pytest.mark.parametrize("intermediate", [False, True])
+def test_managed_picker_refuses_a_jail_with_a_work_side_link(client, data, managed_picker, monkeypatch, intermediate):
+    from ouroboros import project_sources, projects_registry
+
+    first, second = managed_picker
+    replaced = _folder(first, "team")
+    jail = _folder(replaced, "jail") if intermediate else replaced
+    target = _folder(jail, "project")
+    sibling = _folder(first, "sibling")
+    (first / "folders" / "jail").mkdir()  # an existing target after either replacement
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    start = client.get("/api/fs/dirs").json()
+    assert start["path"] == str(jail) and start["parent"] == ""
+    assert client.get("/api/fs/dirs", params={"path": str(target)}).status_code == 200
+
+    replaced.rename(first / "retired")
+    replaced.symlink_to(first, target_is_directory=True)
+    for candidate in ("", str(jail), str(sibling), str(second)):
+        assert client.get("/api/fs/dirs", params={"path": candidate}).status_code == 400
+    for candidate in (jail, sibling, second):
+        create = client.post("/api/projects", json={"name": "Refused", "path": str(candidate), "init_git": True})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(candidate)})
+        assert create.status_code == repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "refused") is None
+
+
+def test_managed_attach_snapshot_uses_the_work_executor(client, managed_picker, monkeypatch):
+    import subprocess
+
+    from ouroboros import work_domain
+
+    first, _ = managed_picker
+    folder = _folder(first, "Snapshot")
+    (folder / ".env").write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+    secrets = folder / "[draft]"
+    secrets.mkdir()
+    (secrets / ".env").write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+    (folder / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    calls = _managed_picker_commands(monkeypatch)
+    response = client.post("/api/projects", json={"name": "Snapshot", "path": str(folder), "init_git": True})
+    assert response.status_code == 200, response.text
+    assert response.json()["project"]["working_dir"] == str(folder)
+    assert subprocess.check_output(["git", "ls-tree", "--name-only", "HEAD"], cwd=folder).splitlines() == [b"notes.txt"]
+    assert b"/.env\n" in (folder / ".git" / "info" / "exclude").read_bytes()
+    assert subprocess.run(["git", "check-ignore", "--", "[draft]/.env"], cwd=folder).returncode == 0
+    assert subprocess.run(["git", "check-ignore", "--", "d/.env"], cwd=folder).returncode == 1
+    exclude = work_domain.container_path(folder / ".git" / "info" / "exclude")
+    assert any(argv[-1] == exclude for argv, _cwd in calls)
+    assert any("commit" in argv and cwd == str(folder) for argv, cwd in calls)
+
+
+def test_managed_snapshot_sends_large_literal_exclusion_list_on_stdin(managed_picker, monkeypatch):
+    import subprocess
+
+    from ouroboros import config, project_sources, work_domain
+
+    folder = _folder(managed_picker[0], "snapshot")
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "advanced")
+    names = [f"{i:04d}/".encode() + b"x" * 130 + b"/.env" for i in range(1024)]
+    names.extend((b"[draft]*?/--name.env", b"-raw-\xff.env", b':name".env'))
+    payload = b"\0".join(names) + b"\0"
+    assert len(payload) > 128 * 1024
+    calls = []
+
+    def run(argv, *, cwd=None, stdin=None, **_kwargs):
+        calls.append((argv, cwd, stdin))
+        if "--git-dir=." in argv or "--show-toplevel" in argv:
+            reason = (b"fatal: not a git repository: '.'\n" if "--git-dir=." in argv else
+                      b"fatal: not a git repository (or any of the parent directories): .git\n")
+            result = subprocess.CompletedProcess(argv, 128, b"", reason)
+        else:
+            result = subprocess.CompletedProcess(argv, 0, payload if "diff" in argv else b"", b"")
+        result.backend_settled = result.cli_settled = True
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    error, skipped = project_sources.attach_snapshot_init(folder)
+    assert error == ""
+    assert [name.encode("utf-8", "surrogateescape") for name in skipped] == names
+    [removal] = [(argv, cwd, stdin) for argv, cwd, stdin in calls if "update-index" in argv or "rm" in argv]
+    assert removal == (
+        ["git", "-c", "core.precomposeunicode=false", "update-index", "-z", "--force-remove", "--stdin"],
+        str(folder), payload,
+    )
+    assert [argv[-1] for argv, _cwd, _stdin in calls if argv[0] == "sh"] == [
+        work_domain.container_path(folder / ".git" / "info" / "exclude")
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a filesystem that accepts non-UTF-8 names")
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+def test_create_snapshot_receipt_keeps_posix_filename_bytes(client, data, tmp_path, monkeypatch, mode):
+    import subprocess
+
+    from ouroboros import config, projects_registry
+
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: mode)
+    folder = _folder(tmp_path, "snapshot")
+    raw = b"example-\xff.env"
+    name = os.fsdecode(raw)
+    (folder / name).write_bytes(b"-----BEGIN PRIVATE KEY-----\nsynthetic marker, no key material\n")
+    response = client.post("/api/projects", json={"name": "Snapshot", "path": str(folder), "init_git": True})
+    assert response.status_code == 200, response.text
+    receipt = json.loads(response.content.decode("utf-8"))
+    assert receipt["project"]["created"] and projects_registry.get_project(data, "snapshot")["working_dir"] == str(folder)
+    tracked = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", "HEAD"], cwd=folder)
+    if mode == "advanced":
+        assert [os.fsencode(item) for item in receipt["init_git_skipped"]] == [raw]
+        assert tracked == b"" and b"/" + raw + b"\n" in (folder / ".git" / "info" / "exclude").read_bytes()
+    else:
+        [warning] = receipt["init_git_warnings"]
+        assert warning["advisory"] is True and os.fsencode(warning["path"]) == raw
+        assert tracked == raw + b"\0"
+
+
+def test_local_snapshot_excludes_literal_credentials_and_preserves_existing_index(tmp_path, monkeypatch):
+    import subprocess
+
+    from ouroboros import config, project_sources, work_domain
+
+    folder = _folder(tmp_path, "snapshot")
+    name = "[draft] .env"
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "advanced")
+    (folder / name).write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+    (folder / "[draft].txt").write_bytes(b"-----BEGIN PRIVATE KEY-----\nsynthetic marker, no key material\n")
+    (folder / "d.txt").write_bytes(b"ordinary content\n")
+    git_run = work_domain.run
+
+    def fail_commit(argv, **kwargs):
+        if "commit" in argv:
+            raise subprocess.CalledProcessError(1, argv, stderr=b"commit failed")
+        return git_run(argv, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_domain, "run", fail_commit)
+        assert project_sources.attach_snapshot_init(folder) == ("commit failed", [])
+
+    assert subprocess.run(["git", "check-ignore", "--", name], cwd=folder).returncode == 0
+    assert subprocess.run(["git", "check-ignore", "--", "d .env"], cwd=folder).returncode == 1
+    assert subprocess.check_output(["git", "ls-files", "-z"], cwd=folder) == b"d.txt\0"
+    assert (folder / name).is_file() and (folder / "[draft].txt").is_file()
+    index = folder / ".git" / "index"
+    before = index.read_bytes()
+    error, skipped = project_sources.attach_snapshot_init(folder)
+    assert "no confirmed HEAD commit" in error and not skipped
+    assert index.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows forbids newlines in filenames")
+def test_snapshot_rejects_credential_name_with_newline(tmp_path):
+    import subprocess
+
+    from ouroboros.project_sources import attach_snapshot_init
+
+    (tmp_path / ".env\n!notes").write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+    error, skipped = attach_snapshot_init(tmp_path)
+    assert "newline" in error and not skipped
+    assert subprocess.check_output(["git", "ls-files", "-z"], cwd=tmp_path) == b""
+    assert b"!notes" not in (tmp_path / ".git" / "info" / "exclude").read_bytes()
+
+
+@pytest.mark.parametrize("nested_on_host", [True, False])
+def test_managed_git_metadata_follows_executor_ancestry(client, managed_picker, monkeypatch, nested_on_host):
+    import subprocess
+
+    from ouroboros import deployment_policy, work_domain
+
+    monkeypatch.setenv("LC_ALL", "C")
+    outer, separate = managed_picker
+    inner = _folder(outer, "inner") if nested_on_host else separate
+    backend = "/work/inner" if nested_on_host else "/work/outer/inner"
+    folder = inner / "project"
+    folder.mkdir()
+    (outer / ".git").mkdir()
+    policy_path = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["execution"]["executor"]["path_mappings"] = [
+        {"host_path": str(outer), "backend_path": "/work/outer"},
+        {"host_path": str(inner), "backend_path": backend},
+    ]
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    deployment_policy.reset_for_tests()
+
+    def run(argv, *, cwd, **_kwargs):
+        assert argv[:4] == ["env", "LC_ALL=C", "git", "rev-parse"]
+        assert work_domain.container_path(cwd) == backend + "/project"
+        result = subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository")
+        result.backend_settled = result.cli_settled = True
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    response = client.post("/api/projects", json={"name": "Mapped", "path": str(folder)})
+    if nested_on_host:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 400, response.text
+        assert "Git worktree could not be resolved" in response.json()["error"]
+
+
+@pytest.mark.parametrize("parent_marker", [False, True])
+def test_managed_git_diagnostic_does_not_hide_broken_metadata(client, data, managed_picker, monkeypatch, parent_marker):
+    from ouroboros import projects_registry
+
+    first, _ = managed_picker
+    folder = _folder(first, "work")
+    (first if parent_marker else folder).joinpath(".git").mkdir()
+    _managed_picker_commands(monkeypatch)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    create = client.post("/api/projects", json={"name": "Broken", "path": str(folder)})
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(folder)})
+    for response in (create, repair):
+        assert response.status_code == 400, response.text
+        assert "Git worktree could not be resolved" in response.json()["error"]
+        assert "not a git repository" in response.json()["error"]
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "broken") is None
+
+
+def test_nested_backend_mount_keeps_project_selection_exact(client, data, managed_picker, monkeypatch):
+    from ouroboros import deployment_policy, project_sources, projects_registry, work_domain, workspace_admission
+
+    outer, inner = managed_picker
+    shadowed = outer / "inner"
+    legitimate = inner / "project"
+    shadowed.mkdir()
+    legitimate.mkdir()
+    # This binding predates the nested mount. The registry refuses a new one once the path is shadowed.
+    projects_registry.create_project(data, "legacy", name="Legacy", working_dir=str(shadowed))
+    policy_path = pathlib.Path(os.environ[deployment_policy.POLICY_ENV])
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy["execution"]["executor"]["path_mappings"][1]["backend_path"] = "/work/one/inner"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    deployment_policy.reset_for_tests()
+    monkeypatch.setattr(work_domain, "run_in_work", lambda *_a, **_kw: pytest.fail("Git ran for a shadowed path"))
+
+    endpoint = "/api/projects/room/folder"
+    projects_registry.create_project(data, "room", name="Room")
+    before = client.get(endpoint).json()["folder"]
+    listing = client.get("/api/fs/dirs", params={"path": str(outer)})
+    assert listing.status_code == 200 and listing.json()["dirs"] == []
+    assert client.get("/api/fs/dirs", params={"path": str(shadowed)}).status_code == 400
+    for snapshot in (False, True):
+        create = client.post("/api/projects", json={"name": "Shadowed", "path": str(shadowed), "init_git": snapshot})
+        assert create.status_code == 400 and "shadowed" in create.json()["error"]
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(shadowed)})
+    assert repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "shadowed") is None
+
+    snapshot = client.post("/api/projects", json={"name": "Outer", "path": str(outer), "init_git": True})
+    assert snapshot.status_code == 400 and "replaces host files" in snapshot.json()["error"]
+    assert not (outer / ".git").exists() and not (inner / ".git").exists()
+    assert project_sources.attach_snapshot_init(shadowed)[0]
+
+    with pytest.raises(project_sources.TemporaryCopyRefused, match="shadowed"):
+        projects_registry.create_project(data, "new", name="New", working_dir=str(shadowed))
+    assert client.get("/api/projects/legacy/folder").json()["folder"]["state"] == "unusable"
+    root, error = workspace_admission.resolve_room_workspace(
+        drive_root=data, system_repo_dir=outer.parent / "system", project_id="legacy",
+    )
+    assert not root and "shadowed" in error
+    root, note = workspace_admission.room_chat_lens_dir(data, "legacy")
+    assert not root and "shadowed" in note
+
+    listing = client.get("/api/fs/dirs", params={"path": str(inner)})
+    assert listing.status_code == 200 and listing.json()["dirs"][0]["path"] == str(legitimate)
+    calls = _managed_picker_commands(monkeypatch)
+    create = client.post("/api/projects", json={"name": "Inner", "path": str(legitimate), "init_git": True})
+    assert create.status_code == 200, create.text
+    assert create.json()["project"]["working_dir"] == str(legitimate)
+    assert calls and all(cwd == str(legitimate) for _, cwd in calls)
+    assert (legitimate / ".git" / "HEAD").is_file()
+
+
+@pytest.mark.parametrize("marker,git_missing,accepted", [
+    (None, True, True),
+    ("self", True, False),
+    ("parent", True, False),
+    ("bare", True, False),
+    (None, False, False),
+])
+def test_managed_attach_when_git_cannot_start(client, data, managed_picker, monkeypatch, marker, git_missing, accepted):
+    import subprocess
+
+    from ouroboros import projects_registry, work_domain, workspace_admission
+
+    outer, _ = managed_picker
+    folder = _folder(outer, "project")
+    if marker == "bare":
+        subprocess.run(["git", "init", "-q", "--bare"], cwd=folder, check=True)
+    elif marker:
+        ((folder if marker == "self" else outer) / ".git").touch()
+    def run(argv, **_):
+        if argv[0] == "sh" and git_missing:
+            return subprocess.CompletedProcess(argv, 0, b"git-missing\n", b"")
+        return subprocess.CompletedProcess(argv, 127, b"", b"command failed to start\n")
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(folder)})
+    create = client.post("/api/projects", json={"name": "Project", "path": str(folder)})
+    assert repair.status_code == create.status_code == (200 if accepted else 400)
+    if accepted:
+        assert client.get(endpoint).json()["folder"]["state"] == "usable"
+        assert workspace_admission.resolve_room_workspace(
+            drive_root=data, system_repo_dir=outer.parent / "system", project_id="room",
+        ) == (str(folder), "")
+    else:
+        assert "Git worktree could not be resolved" in create.json()["error"]
+        assert client.get(endpoint).json()["folder"] == before
+
+
+def test_managed_linked_worktree_uses_same_git_for_save_read_and_room_admission(client, data, managed_picker, monkeypatch):
+    import subprocess
+
+    from ouroboros import projects_registry, work_domain, workspace_admission
+
+    first, _ = managed_picker
+    folder = _folder(first, "linked")
+    (folder / ".git").write_text("gitdir: /work/one/repo/.git/worktrees/linked\n", encoding="utf-8")
+    backend_root = work_domain.container_path(folder)
+    calls = []
+
+    def run(argv, *, cwd, **_kwargs):
+        assert argv == ["env", "LC_ALL=C", "git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
+        calls.append(cwd)
+        result = subprocess.CompletedProcess(argv, 0, f"false\n{backend_root}\n".encode(), b"")
+        result.backend_settled = result.cli_settled = True
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(folder)})
+    assert repair.status_code == 200, repair.text
+    assert repair.json()["folder"]["state"] == "usable"
+    create = client.post("/api/projects", json={"name": "Linked", "path": str(folder)})
+    assert create.status_code == 200, create.text
+    for project_id in ("room", create.json()["project"]["id"]):
+        assert client.get(f"/api/projects/{project_id}/folder").json()["folder"]["state"] == "usable"
+        admitted = workspace_admission.resolve_room_workspace(
+            drive_root=data, system_repo_dir=first.parent / "system", project_id=project_id,
+        )
+        assert admitted == (str(folder), "")
+    assert calls == [str(folder)] * 7
+
+
+def test_managed_picker_keeps_folder_when_git_marker_lookup_fails(client, managed_picker, monkeypatch):
+    from ouroboros import work_domain
+
+    first, _ = managed_picker
+    child = first / "child"
+    child.mkdir()
+    marker = child / ".git"
+    marker.touch()
+    original = work_domain.lstat
+
+    def lookup(path, **kwargs):
+        if path == marker:
+            raise PermissionError("Git marker unavailable")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(work_domain, "lstat", lookup)
+
+    response = client.get("/api/fs/dirs")
+    assert response.status_code == 200, response.text
+    assert response.json()["dirs"] == [{"name": "child", "path": str(child), "is_git": False}]
+
+
+def test_only_managed_picker_skips_vanished_children(client, managed_picker, monkeypatch):
+    from ouroboros import work_domain
+
+    first, _ = managed_picker
+    vanished, survivor = first / "vanished", first / "survivor"
+    vanished.mkdir()
+    survivor.mkdir()
+    lstat = work_domain._final_lstat
+
+    def lookup(directory, name):
+        if name == vanished.name and vanished.is_dir():
+            vanished.rmdir()
+        return lstat(directory, name)
+
+    monkeypatch.setattr(work_domain, "_final_lstat", lookup)
+    with pytest.raises(FileNotFoundError):
+        work_domain.entries(first, pinned=True)
+    vanished.mkdir()
+    response = client.get("/api/fs/dirs", params={"path": str(first)})
+    assert response.status_code == 200, response.text
+    assert response.json()["dirs"] == [{"name": "survivor", "path": str(survivor), "is_git": False}]
+    assert client.get("/api/fs/dirs", params={"path": str(vanished)}).status_code == 404
+
+
+def test_managed_picker_skips_an_unreadable_start_mapping(client, managed_picker, monkeypatch):
+    from ouroboros import work_domain
+
+    first, second = managed_picker
+    target = _folder(second, "usable")
+    probe = work_domain.probe_directory
+    entries = work_domain.entries
+    listed = []
+
+    def probe_held(path, **kwargs):
+        if path == first:
+            raise PermissionError("mapping unavailable")
+        return probe(path, **kwargs)
+
+    def list_held(path, **kwargs):
+        listed.append(path)
+        if path == first:
+            raise PermissionError("mapping unavailable")
+        return entries(path, **kwargs)
+
+    monkeypatch.setattr(work_domain, "probe_directory", probe_held)
+    monkeypatch.setattr(work_domain, "entries", list_held)
+    assert client.get("/api/fs/dirs", params={"path": str(first)}).status_code == 403
+    assert client.get("/api/fs/dirs").json()["path"] == str(second)
+    assert client.get("/api/fs/dirs", params={"path": str(target)}).json()["path"] == str(target)
+    assert listed == [first, second, target]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive syntax")
+def test_bare_drive_is_a_navigation_shortcut_only(client, data, tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    drive = tmp_path.drive
+    root = tmp_path.anchor
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    for address in (drive, f'"{drive}"'):
+        opened = client.get("/api/fs/dirs", params={"path": address})
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["path"] == root
+        assert not opened.json()["selectable"]
+    assert client.get("/api/fs/dirs", params={"path": drive + "folder"}).status_code == 400
+    for address in (drive, root, drive + "folder"):
+        assert client.post("/api/projects", json={"name": "Drive", "path": address}).status_code == 400
+        assert client.post(endpoint, json={"action": "choose", "expected": before["expected"],
+                                           "path": address}).status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+
+
+def test_managed_picker_refuses_a_replaced_mapping_root(client, managed_picker):
+    first, second = managed_picker
+    outside = _folder(first.parent, "outside")
+    (outside / "unexpected").mkdir()
+    assert client.get("/api/fs/dirs").json()["path"] == str(first)
+    first.rmdir()
+    first.symlink_to(outside, target_is_directory=True)
+    assert client.get("/api/fs/dirs", params={"path": str(first)}).status_code == 400
+    assert client.get("/api/fs/dirs").json()["path"] == str(second)
+    refusal = client.post("/api/projects", json={"name": "Replaced", "path": str(first), "init_git": True})
+    assert refusal.status_code == 400
+    assert not (outside / ".git").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive availability")
+def test_picker_can_retry_after_an_inaccessible_drive(client, tmp_path, monkeypatch):
+    import errno
+
+    unavailable = pathlib.Path("Z:\\")
+    resolve = type(unavailable).resolve
+
+    def drive_resolve(path, *args, **kwargs):
+        if path == unavailable:
+            raise OSError(errno.ENODEV, "drive is not ready")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setattr(type(unavailable), "resolve", drive_resolve)
+    response = client.get("/api/fs/dirs", params={"path": str(unavailable)})
+    assert response.status_code == 403 and "unavailable" in response.json()["error"]
+    assert client.get("/api/fs/dirs", params={"path": str(tmp_path)}).status_code == 200
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX distinguishes names with trailing spaces")
+def test_picker_refuses_to_rewrite_a_folder_name_before_either_save(client, data, tmp_path, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    plain = _folder(tmp_path, "Notes")
+    spaced = _folder(tmp_path, "Notes ")
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    listing = client.get("/api/fs/dirs", params={"path": str(plain.parent)}).json()
+    assert str(plain) in {entry["path"] for entry in listing["dirs"]}
+    assert str(spaced) not in {entry["path"] for entry in listing["dirs"]}
+    for path in (str(spaced), f'"{spaced}"', str(spaced) + "/"):
+        assert client.get("/api/fs/dirs", params={"path": path}).status_code == 400
+    assert client.post("/api/projects", json={"name": "Refused", "path": str(spaced), "init_git": True}).status_code == 400
+    assert client.post(endpoint, json={"action": "choose", "expected": before["expected"],
+                                       "path": str(spaced)}).status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "refused") is None
+
+
+def test_picker_paste_relative_refusal_and_home_identity(client, data, tmp_path, monkeypatch):
+    import ouroboros.workspace_admission as admission
+
+    home = _folder(tmp_path, "Home")
+    alias = _folder(tmp_path, "Home alias")
+    target = _folder(tmp_path, "Field notes")
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    identity = admission.directory_file_id
+    monkeypatch.setattr(admission, "directory_file_id", lambda path: identity(alias) if path == home else identity(path))
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    result = client.get("/api/fs/dirs", params={"path": f'"{target}"'})
+    assert result.status_code == 200 and result.json()["path"] == str(target)
+    assert client.get("/api/fs/dirs", params={"path": str(alias)}).json()["selectable"] is False
+    refusal = client.post("/api/projects", json={"name": "Home", "path": str(alias), "init_git": True})
+    assert refusal.status_code == 400 and "home directory" in refusal.json()["error"]
+    for relative in ("Notes", "D:folder"):
+        assert client.get("/api/fs/dirs", params={"path": relative}).status_code == 400
+        assert client.post("/api/projects", json={"name": "Relative", "path": relative}).status_code == 400
+
+
+@pytest.mark.parametrize("links", [False, True])
+def test_managed_picker_intersects_jail_and_filters_resolved_links(client, managed_picker, monkeypatch, links):
+    first, second = managed_picker
+    inside = _folder(first, "jail")
+    child = inside / "child"
+    child.mkdir()
+    outside = _folder(first.parent, "outside")
+    marker = outside / "marker"
+    marker.touch()
+    if links:
+        try:
+            (inside / "escape").symlink_to(outside, target_is_directory=True)
+            (child / ".git").symlink_to(marker)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            pytest.skip(f"Windows symlink creation unavailable: {exc}")
+        assert client.get("/api/fs/dirs", params={"path": str(inside / "escape")}).status_code == 400
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(inside))
+    start = client.get("/api/fs/dirs").json()
+    assert start["path"] == str(inside) and start["parent"] == ""
+    assert start["dirs"] == [{"name": "child", "path": str(child), "is_git": False}]
+    assert client.get("/api/fs/dirs", params={"path": str(second)}).status_code == 400
+    assert client.post("/api/projects", json={"name": "Outside jail", "path": str(second)}).status_code == 400
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(first.parent))
+    assert client.get("/api/fs/dirs").json()["path"] == str(first)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(outside))
+    assert client.get("/api/fs/dirs").status_code == 400
+
+
+def test_picker_policy_error_never_falls_back_to_home(client, monkeypatch):
+    from ouroboros import deployment_policy, execution_domain
+
+    def unavailable():
+        raise deployment_policy.DeploymentPolicyError("Test execution policy unavailable")
+
+    monkeypatch.setattr(execution_domain, "current", unavailable)
+    assert client.get("/api/fs/dirs").status_code >= 400
+
+
+def _attach(path, *, system_repo_dir, drive_root, owner_picker=False):
+    from ouroboros import project_sources
+
+    return project_sources.validate_attach_path(str(path), system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                                owner_picker=owner_picker)
+
+
+def test_an_agent_folder_inside_a_mapping_takes_the_held_descent_and_one_outside_stays_a_local_attach(
+        data, managed_picker, monkeypatch):
+    """An agent's ``validate_attach_path`` is no owner picker, yet a folder inside a mapping is the work
+    domain's: looked at by the pinned descent, never resolved or examined by the service."""
+    from ouroboros import project_folder, projects_registry, work_domain
+
+    first, _ = managed_picker
+    inside = _folder(first, "Agents")
+    outside = _folder(first.parent, "outside-agent")
+    roots = {"system_repo_dir": first.parent / "system", "drive_root": data}
+    # Load the administrator's mapping before observing how the service handles an agent's path.
+    assert work_domain.managed()
+    stat = pathlib.Path.stat
+
+    def no_service_stat(self, *args, **kwargs):
+        assert not str(self).startswith(str(first)), f"the service examined the work path {self}"
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", no_service_stat)
+    try:
+        assert _attach(inside, **roots) == (inside, "")
+    finally:
+        monkeypatch.setattr(pathlib.Path, "stat", stat)
+    for refused in (inside / ".." / "Agents", first / "missing" / ".." / "Agents"):
+        assert _attach(refused, **roots) == (None, "path is not usable: ValueError: use a direct path within a mapped work folder")
+    assert _attach(outside, **roots) == (outside, "")  # an unmapped folder stays the agent's ordinary local attach
+
+    # The mind's folder change is the same attach: whitespace names no folder, never the process's own.
+    projects_registry.create_project(data, "room", name="Room")
+    calls = _managed_picker_commands(monkeypatch)
+    expected = _view(data)["expected"]
+    blank = project_folder.change_folder(data, "room", action="choose", expected=expected, actor="ouroboros:task-1",
+                                         repo_dir=REPO, path="  ")
+    assert blank["reason"] == "invalid_folder" and blank["detail"] == "path is required"
+    changed = project_folder.change_folder(data, "room", action="choose", expected=expected, actor="ouroboros:task-1",
+                                           repo_dir=REPO, path=str(inside))
+    assert changed["status"] == "changed" and changed["receipt"]["new"]["working_dir"] == str(inside)
+    assert calls and all(cwd == str(inside) for _argv, cwd in calls)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_agent_folder_change_and_promoted_source_both_honor_the_configured_jail(data, tmp_path, monkeypatch,
+                                                                            request, managed):
+    import ouroboros.config as cfg
+
+    from ouroboros import projects_registry
+    from ouroboros.promotion_source import resolve_promote_source
+
+    root = request.getfixturevalue("managed_picker")[0] if managed else tmp_path
+    jail = _folder(root, "jail")
+    inside = _folder(jail, "inside")
+    outside = _folder(root, "outside")
+    if managed:
+        _managed_picker_commands(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", data / "settings.json")
+    ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=tmp_path / "system")
+    projects_registry.create_project(data, "room", name="Room")
+    view = _view(data)
+    registry = data / "state" / "projects.json"
+    before = registry.read_bytes()
+
+    for target in (outside, outside / "missing"):
+        refused = _change(data, "choose", expected=view["expected"], actor="ouroboros:t", path=str(target))
+        error = "path is outside the configured user files root"
+        assert (refused["status"], refused["reason"], refused["detail"]) == ("refused", "invalid_folder", error)
+        assert resolve_promote_source(ctx, str(target), "blocked") == ("", "", f"attach: {error}", "blocked", False)
+        assert registry.read_bytes() == before and not _events(data)
+    assert _view(data) == view
+
+    changed = _change(data, "choose", expected=view["expected"], actor="ouroboros:t", path=str(inside))
+    assert changed["status"] == "changed" and _view(data)["folder"] == str(inside)
+    assert resolve_promote_source(ctx, str(inside), "promoted") == (str(inside), f"attached {inside}", "", "promoted", True)
+    assert projects_registry.get_project(data, "promoted")["working_dir"] == str(inside)
+
+
+def test_an_address_climbing_through_a_missing_or_plain_name_names_no_folder(client, data, tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    real = _folder(tmp_path, "real")
+    plain = real.parent / "notes.txt"
+    plain.touch()
+    for unreachable in (real.with_name("missing") / ".." / "real", plain / ".." / "real"):
+        assert pathlib.Path(os.path.normpath(unreachable)) == real
+        assert client.get("/api/fs/dirs", params={"path": str(unreachable)}).status_code == 400
+        assert client.post("/api/projects", json={"name": "Climb", "path": str(unreachable)}).status_code == 400
+        assert _attach(unreachable, system_repo_dir=tmp_path / "system", drive_root=data)[0] is None
+    assert projects_registry.get_project(data, "climb") is None
+    walked = real / ".." / "real"
+    listing = client.get("/api/fs/dirs", params={"path": str(walked)})
+    assert listing.status_code == 200 and listing.json()["path"] == str(real)
+    created = client.post("/api/projects", json={"name": "Walked", "path": str(walked)})
+    assert created.status_code == 200 and created.json()["project"]["working_dir"] == str(real)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink target traversal")
+def test_picker_requires_actual_traversal_of_a_symlink_spelling(client, data, tmp_path, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    real = _folder(tmp_path, "real")
+    waypoint = real.with_name("waypoint")
+    waypoint.mkdir()
+    alias = real.with_name("shortcut")
+    alias.symlink_to(waypoint / ".." / real.name, target_is_directory=True)
+    reply = client.get("/api/fs/dirs", params={"path": str(alias)})
+    assert reply.status_code == 200 and reply.json()["path"] == str(real)
+    created = client.post("/api/projects", json={"name": "Healthy alias", "path": str(alias)})
+    assert created.status_code == 200 and created.json()["project"]["working_dir"] == str(real)
+
+    other = _folder(tmp_path, "other")
+    resolve = type(alias).resolve
+    with monkeypatch.context() as patch:
+        patch.setattr(type(alias), "resolve", lambda path, *args, **kwargs:
+                      other if path == alias else resolve(path, *args, **kwargs))
+        mismatch = client.get("/api/fs/dirs", params={"path": str(alias)})
+        assert mismatch.status_code == 400 and "resolved directory" in mismatch.json()["error"]
+
+    waypoint.rmdir()
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *_a, **_kw: pytest.fail("Git was initialized"))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    assert client.get("/api/fs/dirs", params={"path": str(alias)}).status_code == 404
+    create = client.post("/api/projects", json={"name": "Refused", "path": str(alias), "init_git": True})
+    repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(alias)})
+    assert create.status_code == repair.status_code == 400
+    assert client.get(endpoint).json()["folder"] == before
+    assert projects_registry.get_project(data, "refused") is None and not (real / ".git").exists()
+    assert client.get("/api/fs/dirs", params={"path": str(real)}).status_code == 200
+
+
+def test_picker_rejects_outside_ascent_prefixes_before_lookup(client, data, tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+
+    jail = _folder(tmp_path, "jail")
+    target, inside = _folder(jail, "target"), _folder(jail, "inside")
+    outside = _folder(tmp_path, "outside")
+    candidates = [str(prefix / ".." / jail.name / target.relative_to(jail))
+                  for prefix in (outside, outside.with_name("missing"))]
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    for name in ("resolve", "stat"):
+        original = getattr(type(jail), name)
+
+        def guarded(path, *args, original=original, **kwargs):
+            assert str(path) not in candidates and path not in (outside, outside.with_name("missing"))
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(jail), name, guarded)
+    for candidate in candidates:
+        listing = client.get("/api/fs/dirs", params={"path": candidate})
+        create = client.post("/api/projects", json={"name": "Refused", "path": candidate})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": candidate})
+        assert listing.status_code == create.status_code == repair.status_code == 400
+        assert listing.json()["error"] == "directory browsing is confined to the configured user files root"
+        assert create.json()["error"] == repair.json()["error"] == "path is outside the configured user files root"
+    assert client.get(endpoint).json()["folder"] == before and projects_registry.get_project(data, "refused") is None
+    walked = str(inside / ".." / target.name)
+    listed = client.get("/api/fs/dirs", params={"path": walked})
+    assert listed.status_code == 200 and listed.json()["path"] == str(target)
+    changed = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": walked})
+    assert changed.status_code == 200 and changed.json()["folder"]["folder"] == str(target)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path spelling")
+def test_windows_picker_checks_identity_of_case_variant_ascent(client, tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+
+    jail = _folder(tmp_path, "jail")
+    target = _folder(jail, "target")
+    _folder(jail, "inside")
+    alternate = jail.with_name("JAIL")
+    if not alternate.is_dir():
+        pytest.skip("fixture volume distinguishes these case variants")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    walked = str(alternate / "folders" / "inside" / ".." / target.name)
+    listed = client.get("/api/fs/dirs", params={"path": walked})
+    assert listed.status_code == 200 and listed.json()["path"] == str(target)
+
+    identity = workspace_admission.directory_file_id
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path:
+                        (0, 0) if path.parts == alternate.parts else identity(path))
+    refused = client.get("/api/fs/dirs", params={"path": walked})
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "directory browsing is confined to the configured user files root"
+
+
+def test_local_listing_resolves_folders_but_no_plain_file(client, tmp_path, monkeypatch):
+    from ouroboros import deployment_policy
+
+    folder = _folder(tmp_path, "local")
+    child = _folder(folder, "child")
+    plain = child.with_name("notes.txt")
+    plain.touch()
+    monkeypatch.delenv(deployment_policy.POLICY_ENV, raising=False)
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    resolve = pathlib.Path.resolve
+    resolved = []
+
+    def spied(self, *args, **kwargs):
+        resolved.append(self)
+        return resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", spied)
+    listed = client.get("/api/fs/dirs", params={"path": str(plain.parent)})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["dirs"] == [{"name": child.name, "path": str(child), "is_git": False}]
+    assert child in resolved and plain not in resolved
+
+
+def test_an_unavailable_managed_start_does_not_name_service_home(client, managed_picker, monkeypatch):
+    from ouroboros import work_domain
+
+    home = str(pathlib.Path.home())
+
+    def unavailable(*_args, **_kwargs):
+        raise PermissionError(home)
+
+    monkeypatch.setattr(work_domain, "probe_directory", unavailable)
+    refused = client.get("/api/fs/dirs")
+    assert refused.status_code == 400 and home not in refused.json()["error"]
+
+
+def test_an_opt_in_snapshot_never_nests_git_in_a_bare_store_and_still_snapshots_nested_projects(tmp_path):
+    import subprocess
+
+    from ouroboros import project_sources
+
+    store = tmp_path / "store.git"
+    store.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare"], cwd=store, check=True)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=outer, check=True)
+    nested = outer / "nested"  # a project the owner starts inside an existing repository, on purpose
+    nested.mkdir()
+    (nested / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    ordinary = tmp_path / "ordinary"
+    (ordinary / "objects").mkdir(parents=True)
+    (ordinary / "objects" / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    (ordinary / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")  # looks like Git but has no refs
+    refused = project_sources.attach_snapshot_init(store)
+    assert "bare Git repository" in refused[0] and not (store / ".git").exists()
+    metadata = outer / ".git"
+    refused = project_sources.attach_snapshot_init(metadata)
+    assert "Git metadata directory" in refused[0] and not (metadata / ".git").exists()
+    for folder in (nested, ordinary):
+        assert project_sources.attach_snapshot_init(folder) == ("", [])
+        assert subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=folder).splitlines() == (
+            [b"notes.txt"] if folder is nested else [b"HEAD", b"objects/notes.txt"])
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=outer, capture_output=True).stdout.strip() == b"?? nested/"
+
+
+def test_a_managed_opt_in_snapshot_only_probes_a_bare_store(managed_picker, monkeypatch):
+    import subprocess
+
+    from ouroboros import project_sources
+
+    first, _ = managed_picker
+    store = _folder(first, "store.git")
+    subprocess.run(["git", "init", "-q", "--bare"], cwd=store, check=True)
+    calls = _managed_picker_commands(monkeypatch)
+    refused = project_sources.attach_snapshot_init(store)
+    assert "bare Git repository" in refused[0] and not (store / ".git").exists()
+    assert calls == [(["env", "LC_ALL=C", "git", "--git-dir=.", "rev-parse", "--is-bare-repository"], str(store))]
+
+
+@pytest.mark.parametrize("domain", ["local", "managed"])
+@pytest.mark.parametrize("kind", ["committed", "unborn", "plain", "nested"])
+def test_create_with_snapshot_checks_the_selected_git_root(client, data, tmp_path, monkeypatch, request, domain, kind):
+    """A markerless root may already use its parent's Git store. Only an unrelated parent permits a nested init."""
+    from ouroboros.projects_registry import get_project
+    from tests._workspace_git import git, git_repository
+
+    base = request.getfixturevalue("managed_picker")[0] if domain == "managed" else tmp_path.resolve()
+    parent = base / "outer"
+    if kind == "plain":
+        parent.mkdir()
+    else:
+        git_repository(parent, unborn=kind == "unborn")
+    folder = parent / "app"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("New notes\n", encoding="utf-8")
+    existing = kind in {"committed", "unborn"}
+    if existing:
+        git(parent, "config", "core.worktree", "../app")
+        assert pathlib.Path(git(folder, "rev-parse", "--show-toplevel").decode().splitlines()[0]).resolve() == folder
+
+    def parent_git_files():
+        return {file.relative_to(parent): file.read_bytes() for file in (parent / ".git").rglob("*") if file.is_file()}
+
+    before = parent_git_files()
+    calls = _managed_picker_commands(monkeypatch) if domain == "managed" else []
+    assert not (folder / ".git").exists()
+    response = client.post("/api/projects", json={"name": "Snapshot", "path": str(folder), "init_git": True})
+    assert response.status_code == (400 if kind == "unborn" else 200), response.text
+    assert parent_git_files() == before
+    assert (folder / "notes.txt").read_text(encoding="utf-8") == "New notes\n"
+    assert (folder / ".git").exists() is not existing
+    if kind == "unborn":
+        assert "no confirmed HEAD commit" in response.json()["error"]
+        assert get_project(data, "snapshot") is None
+    else:
+        assert response.json()["project"]["working_dir"] == str(folder)
+        assert get_project(data, "snapshot")["working_dir"] == str(folder)
+        assert git(folder, "ls-tree", "-r", "--name-only", "HEAD").splitlines() == ([] if existing else [b"notes.txt"])
+    if domain == "managed":
+        assert all(cwd == str(folder) for _, cwd in calls)
+        assert any("--show-toplevel" in argv for argv, _ in calls)
+        assert any("HEAD^{commit}" in argv for argv, _ in calls) is existing
+        assert any("init" in argv for argv, _ in calls) is not existing
+
+
+def test_http_create_and_rebind_accept_folders_inside_the_configured_jail(client, data, tmp_path, monkeypatch):
+    from ouroboros.projects_registry import get_project
+
+    jail = _folder(tmp_path, "jail")
+    initial = _folder(jail, "initial")
+    replacement = _folder(jail, "replacement")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+
+    created = client.post("/api/projects", json={"name": "In jail", "path": str(initial)})
+    assert created.status_code == 200, created.text
+    project = created.json()["project"]
+    assert project["working_dir"] == str(initial)
+    assert get_project(data, project["id"])["working_dir"] == str(initial)
+
+    initial.rmdir()
+    endpoint = f"/api/projects/{project['id']}/folder"
+    before = client.get(endpoint).json()["folder"]
+    assert before["state"] == "missing"
+    rebound = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(replacement)})
+    assert rebound.status_code == 200, rebound.text
+    assert rebound.json()["folder"]["folder"] == str(replacement)
+    assert get_project(data, project["id"])["working_dir"] == str(replacement)
+
+
+@pytest.mark.parametrize("sibling_id", [(1, 2), None])
+def test_configured_jail_rejects_case_sibling_by_directory_identity(client, data, tmp_path, monkeypatch, sibling_id):
+    from ouroboros import projects_registry, workspace_admission
+
+    jail = _folder(tmp_path, "allowed")
+    inside = jail / "inside"
+    child_link = jail / "child-link"
+    inside.mkdir()
+    child_link.mkdir()
+    marker = inside / ".git"
+    marker.touch()
+    sibling = jail.with_name("ALLOWED")
+    outside = sibling / "inside"
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+
+    # Model Windows path equality on a case-sensitive directory without changing the host volume.
+    path_type = type(jail)
+    resolve = path_type.resolve
+    redirects = {child_link.parts: outside, marker.parts: outside / ".git"}
+
+    def resolve_case_sensitive(path, *args, **kwargs):
+        if path.parts[:len(sibling.parts)] == sibling.parts:
+            return path
+        return redirects.get(path.parts) or resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "resolve", resolve_case_sensitive)
+    monkeypatch.setattr(path_type, "is_relative_to",
+                        lambda path, root: pathlib.PureWindowsPath(path).is_relative_to(pathlib.PureWindowsPath(root)))
+    directory_file_id = workspace_admission.directory_file_id
+
+    def case_sensitive_id(path):
+        if path.parts == sibling.parts:
+            return sibling_id
+        if path.parts == jail.parts:
+            return (1, 1)
+        return directory_file_id(path)
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", case_sensitive_id)
+    projects_registry.create_project(data, "room", name="Room")
+    endpoint = "/api/projects/room/folder"
+    before = client.get(endpoint).json()["folder"]
+    for candidate in (sibling, outside, sibling / "missing"):
+        listing = client.get("/api/fs/dirs", params={"path": str(candidate)})
+        assert listing.status_code == 400
+        assert listing.json()["error"] == "directory browsing is confined to the configured user files root"
+        create = client.post("/api/projects", json={"name": "Escape attempt", "path": str(candidate)})
+        repair = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(candidate)})
+        assert create.status_code == repair.status_code == 400
+        assert create.json()["error"] == repair.json()["error"] == "path is outside the configured user files root"
+    assert client.get(endpoint).json()["folder"] == before
+
+    listing = client.get("/api/fs/dirs").json()
+    assert listing["dirs"] == [{"name": "inside", "path": str(inside), "is_git": False}]
+    assert client.get("/api/fs/dirs", params={"path": str(inside)}).json()["path"] == str(inside)
+    marker.unlink()
+    rebound = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": str(inside)})
+    assert rebound.status_code == 200, rebound.text
+    assert rebound.json()["folder"]["folder"] == str(inside)
+
+
+def test_configured_jail_accepts_posix_case_aliases_by_directory_identity(monkeypatch):
+    from ouroboros import project_sources, workspace_admission
+
+    jail = pathlib.PurePosixPath("/files/Allowed")
+    alias = pathlib.PurePosixPath("/Files/allowed")
+    sibling = pathlib.PurePosixPath("/files/allowed")
+    unrelated = pathlib.PurePosixPath("/other/folder")
+    identities = {jail: (1, 1), alias: (1, 1), sibling: (1, 2), unrelated: (1, 3)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", identities.get)
+
+    within = project_sources.within_project_folder_jail
+    assert within(alias, jail)
+    assert within(alias / "missing", jail)
+    assert within(alias / "project" / ".git", jail)
+    for outside in (jail.parent, sibling, sibling / "missing", unrelated, unrelated / "missing"):
+        assert not within(outside, jail)
+
+
+def test_folder_listing_stops_at_the_physical_jail_root(client, tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+
+    jail = _folder(tmp_path, "allowed")
+    alias = _folder(tmp_path, "alias")
+    child = alias / "child"
+    child.mkdir()
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    directory_file_id = workspace_admission.directory_file_id
+    monkeypatch.setattr(workspace_admission, "directory_file_id",
+                        lambda path: directory_file_id(jail if path == alias else path))
+
+    listing = client.get("/api/fs/dirs", params={"path": str(child)})
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["parent"] == str(alias)
+    root = client.get("/api/fs/dirs", params={"path": listing.json()["parent"]})
+    assert root.status_code == 200, root.text
+    assert root.json()["parent"] == ""
+
+
+def test_folder_listing_stops_at_the_first_eligible_directory_beyond_the_limit(client, tmp_path, monkeypatch):
+    jail = _folder(tmp_path, "jail")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    (jail / ".hidden").mkdir()
+    (jail / "000-file").touch()
+    names = [f"folder-{i:03}" for i in range(500)]
+    for name in reversed(names):
+        (jail / name).mkdir()
+    (jail / names[0] / ".git").touch()
+    exact = client.get("/api/fs/dirs").json()
+    assert exact["truncated"] is False
+
+    (jail / "folder-500").mkdir()
+    (jail / "folder-501").mkdir()
+    path_type = type(jail)
+    resolve = path_type.resolve
+    expected_stop = jail / "folder-500" / ".git"
+    later = jail / "folder-501"
+
+    def bounded_resolve(path, *args, **kwargs):
+        if path == expected_stop or path == later:
+            pytest.fail(f"Unexpected filesystem probe: {path}")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "resolve", bounded_resolve)
+    response = client.get("/api/fs/dirs")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["truncated"] is True
+    assert result["dirs"] == exact["dirs"]
+    assert [row["name"] for row in result["dirs"]] == names
+    assert result["dirs"][0]["is_git"] is True
+
+
+@pytest.mark.parametrize("path", ["~ouroboros_no_such_test_user/docs", "invalid\x00folder"])
+def test_folder_listing_rejects_invalid_paths(client, monkeypatch, path):
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    response = client.get("/api/fs/dirs", params={"path": path})
+    assert response.status_code == 400
+    assert response.json()["error"]
+
+
 def test_the_new_project_dialogs_no_folder_is_recorded_and_an_older_client_keeps_provisioning(client, data):
     from ouroboros.projects_registry import get_project
 

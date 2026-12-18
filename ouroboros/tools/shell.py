@@ -117,6 +117,7 @@ from ouroboros.tool_access import (
     shell_cwd_block_message,
     user_files_path_block_reason,  # noqa: F401
 )
+from ouroboros.tool_access_roots import refuse_unusable_launch_folder
 from ouroboros.utils import safe_relpath  # noqa: F401
 from ouroboros.deadline_utils import deadline_remaining_sec  # noqa: F401
 from ouroboros.workspace_executor import execute as executor_execute
@@ -343,6 +344,8 @@ def _run_shell_impl(
         )
         work_dir = pathlib.Path(binding.target_path)
         cwd_root = binding.root
+        if _resolved_binding is not None:
+            refuse_unusable_launch_folder(ctx, work_dir)
     except (OSError, ValueError) as exc:
         return _pre_spawn_refusal(ctx, shell_cwd_block_message(ctx, cwd, operation="shell", error=exc))
     if not work_dir.exists() or not work_dir.is_dir():

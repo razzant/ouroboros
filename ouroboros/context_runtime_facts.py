@@ -372,29 +372,26 @@ def _project_room_fact(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 # Same resolver the agent uses for the tool lens, so the stated rule
                 # and the actual tool surface cannot diverge (the robot incident).
                 _lens_dir, _room_note = _room_lens(_DATA_DIR, _room_pid, basis=_basis)
-                _lens_active = room_lens_applies(task) and bool(_lens_dir)
-                fact = {
-                    "project_id": _room_pid,
-                    "working_dir": _room_wd,
-                    "rule": (
-                        (
-                            "This room's active_workspace is working_dir for file reads, "
-                            "writes and edits, the default shell cwd, VCS and selected "
-                            "delegation. The tools retain their own requirements and "
-                            "explicit task constraints. Ouroboros governance remains at "
-                            "system_repo; select that root explicitly to work on the body. "
-                            "Direct work and promotion are both available."
-                        )
-                        if _lens_active
-                        else (
-                            "This project has a working folder. Tasks promoted from this room "
-                            "run with it as their active workspace by default; pass "
-                            "workspace='none' to promote a folder-less task."
-                        )
-                    ),
-                }
+                fact = {"project_id": _room_pid, "working_dir": _room_wd}
                 if _room_note:
                     fact["working_dir_warning"] = _room_note
+                    fact["rule"] = (
+                        "Restore the configured folder for work that needs it. Use workspace='none' "
+                        "only to promote a folder-less task."
+                    )
+                elif _lens_dir and room_lens_applies(task):
+                    fact["rule"] = (
+                        "This room's active_workspace is working_dir for file reads, writes and edits, "
+                        "the default shell cwd, VCS and selected delegation. Tools retain their own "
+                        "requirements and explicit task constraints. Ouroboros governance remains at "
+                        "system_repo; select that root explicitly to work on the body. Direct work and "
+                        "promotion are both available."
+                    )
+                else:
+                    fact["rule"] = (
+                        "This project has a working folder. Tasks promoted from this room run with it as "
+                        "their active workspace by default; pass workspace='none' to promote a folder-less task."
+                    )
                 return fact
     except Exception:
         log.debug("Failed to inject project_room working_dir fact", exc_info=True)

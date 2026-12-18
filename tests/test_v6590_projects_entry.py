@@ -1020,7 +1020,8 @@ def test_update_project_provenance_fields_and_tombstone(tmp_path):
 
 # --- fs/dirs confinement ------------------------------------------------------------
 
-def test_api_fs_dirs_confined_to_home(tmp_path):
+@pytest.mark.parametrize("jailed", [False, True])
+def test_api_fs_dirs_starts_at_home_or_jail_and_browses_above_home(tmp_path, monkeypatch, jailed):
     import asyncio
     import json
 
@@ -1030,23 +1031,55 @@ def test_api_fs_dirs_confined_to_home(tmp_path):
         def __init__(self, path=""):
             self.query_params = {"path": path} if path else {}
 
-    # Home itself works, and the honesty marker is present (not silently truncated).
-    resp = asyncio.run(api_fs_dirs(_Req()))
-    payload = json.loads(resp.body)
-    assert payload["path"] == str(pathlib.Path.home().resolve())
-    assert payload["parent"] == ""
-    assert "truncated" in payload and isinstance(payload["truncated"], bool)
-    # Outside-home is refused — and NEVER leaks existence (triad r4: the same
-    # confined 400 for an existing and a nonexistent outside path, no 404 oracle).
-    resp2 = asyncio.run(api_fs_dirs(_Req("/etc")))
-    payload2 = json.loads(resp2.body)
-    assert resp2.status_code == 400 and "confined" in payload2["error"]
-    resp3 = asyncio.run(api_fs_dirs(_Req("/definitely-not-a-real-dir-xyz")))
-    payload3 = json.loads(resp3.body)
-    assert resp3.status_code == 400 and "confined" in payload3["error"]
-    # Inside-home nonexistent still gets an honest 404.
-    resp4 = asyncio.run(api_fs_dirs(_Req(str(pathlib.Path.home() / "no-such-dir-xyz-404"))))
-    assert resp4.status_code == 404
+    # Windows temp directories may themselves be under the user's home.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    jail = tmp_path / "jail"
+    jail.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    if jailed:
+        monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    start = (jail if jailed else home).resolve()
+    target = start / "project"
+    target.mkdir()
+
+    def browse(path=""):
+        response = asyncio.run(api_fs_dirs(_Req(path)))
+        return response.status_code, json.loads(response.body)
+
+    status, payload = browse()
+    assert status == 200 and payload["path"] == str(start)
+    assert payload["selectable"] is jailed
+    assert payload["parent"] == ("" if jailed else str(tmp_path.resolve()))
+    assert payload["dirs"] == [{"name": "project", "path": str(target), "is_git": False}]
+    assert payload["truncated"] is False
+    assert browse(str(target))[1]["selectable"] is True
+    assert browse(str(start / "not-created"))[0] == 404
+    if jailed:
+        # Existing and missing paths outside the jail get the same answer.
+        outside = browse(str(tmp_path))
+        assert outside[0] == 400 and "confined" in outside[1]["error"]
+        assert browse(str(tmp_path / "not-created")) == outside
+        link = jail / "outside-link"
+        try:
+            link.symlink_to(home, target_is_directory=True)
+        except OSError:
+            return  # Windows may require Developer Mode or elevation.
+        assert browse(str(link)) == outside
+        assert browse()[1]["dirs"] == payload["dirs"]
+    else:
+        assert browse(payload["parent"])[1]["selectable"] is True
+        root = str(tmp_path.anchor)
+        status, at_root = browse(root)
+        assert status == 200 and at_root["selectable"] is False
+        if os.name == "nt":
+            assert at_root["parent"] == "/"
+            status, drives = browse(at_root["parent"])
+            assert status == 200 and drives["path"] == "" and drives["selectable"] is False
+            assert root.casefold() in {entry["path"].casefold() for entry in drives["dirs"]}
+        else:
+            assert at_root["parent"] == ""
 
 
 @pytest.mark.parametrize("init_git", [False, True])
@@ -1087,6 +1120,244 @@ def test_api_projects_create_attach_git_is_optional(tmp_path, init_git):
     assert resolve_room_workspace(
         drive_root=data, system_repo_dir=tmp_path / "repo", project_id="plain",
     ) == (str(plain.resolve()), "")
+
+
+@pytest.fixture
+def project_picker_request(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    data, repo = tmp_path / "data", tmp_path / "system"
+    data.mkdir()
+    repo.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+
+    class Request:
+        app = SimpleNamespace(state=SimpleNamespace(drive_root=data, repo_dir=repo))
+        path_params = {"project_id": "picker"}
+
+        def __init__(self, method, body=None, path=""):
+            self.method = method
+            self.body = body
+            self.query_params = {"path": path}
+
+        async def json(self):
+            return self.body
+
+    return Request, data
+
+
+@pytest.mark.parametrize("surface", ["create", "choose"])
+@pytest.mark.parametrize("case", ["unchanged", "replaced", "api_alias", "changed_in_workspace_validation"])
+def test_project_save_keeps_the_picker_address(tmp_path, monkeypatch, project_picker_request, surface, case):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources, workspace_admission
+    from ouroboros.gateway.projects import api_fs_dirs, api_project_folder, api_projects_create
+    from ouroboros.projects_registry import create_project, get_project
+
+    Request, data = project_picker_request
+    picked, other = tmp_path / "picked", tmp_path / "other"
+    picked.mkdir()
+    other.mkdir()
+    reply = asyncio.run(api_fs_dirs(Request("GET", path=str(picked))))
+    assert reply.status_code == 200
+    listing = json.loads(reply.body)
+    assert listing["selectable"] and listing["path"] == str(picked.resolve())
+    body = {"path": listing["path"]}
+    if case != "api_alias":
+        body["from_picker"] = True
+    if surface == "choose":
+        create_project(data, "picker")
+        before = get_project(data, "picker")
+        current = asyncio.run(api_project_folder(Request("GET")))
+        assert current.status_code == 200
+        body.update(action="choose", expected=json.loads(current.body)["folder"]["expected"])
+        endpoint = api_project_folder
+    else:
+        before = None
+        body["id"] = "picker"
+        endpoint = api_projects_create
+
+    if case in {"replaced", "api_alias"}:
+        picked.rmdir()
+        try:
+            picked.symlink_to(other, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory links unavailable: {exc}")
+    if case == "replaced":
+        if surface == "create":
+            body["init_git"] = True
+
+        def stopped_before_git(*args, **kwargs):
+            pytest.fail("stale picker path reached Git")
+
+        monkeypatch.setattr(project_sources, "attach_snapshot_init", stopped_before_git)
+        monkeypatch.setattr(workspace_admission, "validate_project_workspace", stopped_before_git)
+    elif case == "changed_in_workspace_validation":
+        monkeypatch.setattr(workspace_admission, "validate_project_workspace", lambda *a, **kw: other.resolve())
+
+    reply = asyncio.run(endpoint(Request("POST", body)))
+    payload = json.loads(reply.body)
+    saved = get_project(data, "picker")
+    if case in {"unchanged", "api_alias"}:
+        assert reply.status_code == 200 and saved["working_dir"] == str(picked.resolve())
+    else:
+        assert reply.status_code == 400 and "select it again" in payload["error"]
+        if surface == "choose":
+            assert payload["reason_code"] == "invalid_folder"
+        assert saved == before
+
+
+@pytest.mark.parametrize("init_git", [False, True])
+def test_project_create_reports_unsettled_workspace_before_registration(
+    tmp_path, monkeypatch, project_picker_request, init_git,
+):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources, workspace_admission
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.projects_registry import get_project
+    from ouroboros.work_domain import WorkDomainUnsettled
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+
+    def unsettled(*args, **kwargs):
+        raise WorkDomainUnsettled("Git check has not confirmed exit")
+
+    snapshots = []
+
+    def take_snapshot(path, *, warnings):
+        snapshots.append(path)
+        return "", []
+
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", take_snapshot)
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", unsettled)
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": init_git,
+    })))
+    payload = json.loads(reply.body)
+    error = payload["error"]
+    assert reply.status_code == 503 and "has not confirmed exit" in error
+    assert payload["error_code"] == "project_folder_unsettled"
+    lead = "A local Git snapshot may already exist. Check the folder before trying again. "
+    assert error == (lead if init_git else "") + "Project folder could not be checked: Git check has not confirmed exit"
+    assert snapshots == ([picked.resolve()] if init_git else [])
+    assert get_project(data, "picker") is None
+
+
+def test_project_create_reports_unsettled_git_snapshot_before_registration(tmp_path, monkeypatch, project_picker_request):
+    import asyncio
+    import json
+
+    from ouroboros import work_domain, workspace_admission
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.projects_registry import get_project
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    commands = []
+
+    def run_git(argv, **kwargs):
+        commands.append(argv)
+        assert kwargs["cwd"] == str(picked.resolve())
+        if "commit" in argv:
+            raise work_domain.WorkDomainUnsettled("Git commit has not confirmed exit")
+        if "--git-dir=." in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository: '.'\n")
+        if "--show-toplevel" in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository (or any parent): .git\n")
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("unsettled snapshot reached final validation")
+
+    monkeypatch.setattr(work_domain, "run", run_git)
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", unexpected_check)
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": True,
+    })))
+    assert [i for i, command in enumerate(commands) if "commit" in command] == [len(commands) - 1]
+    payload = json.loads(reply.body)
+    error = payload["error"]
+    assert reply.status_code == 503 and "Git commit has not confirmed exit" in error
+    assert payload["error_code"] == "project_folder_unsettled"
+    assert error.startswith("A local Git snapshot may already exist. Check the folder before trying again. ")
+    assert get_project(data, "picker") is None
+
+
+@pytest.mark.parametrize("phase", ["read", "before_clear", "before_choose", "after_choose"])
+def test_project_folder_reports_unsettled_check_at_its_write_boundary(
+    tmp_path, monkeypatch, project_picker_request, phase,
+):
+    import asyncio
+    import json
+
+    from ouroboros import workspace_admission
+    from ouroboros.gateway.projects import api_project_folder
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.work_domain import WorkDomainUnsettled
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    path = str(picked.resolve())
+    already_bound = phase in {"read", "before_clear"}
+    create_project(data, "picker", working_dir=path if already_bound else "")
+    current = asyncio.run(api_project_folder(Request("GET")))
+    assert current.status_code == 200
+    expected = json.loads(current.body)["folder"]["expected"]
+    before = get_project(data, "picker")
+    checks = 0
+
+    def check(folder, **kwargs):
+        nonlocal checks
+        assert pathlib.Path(folder) == picked.resolve()
+        checks += 1
+        if phase == "after_choose" and checks == 1:
+            return picked.resolve()
+        raise WorkDomainUnsettled("Git check has not confirmed exit")
+
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", check)
+    body = {"action": "clear" if phase == "before_clear" else "choose", "expected": expected, "path": path}
+    reply = asyncio.run(api_project_folder(Request("GET" if phase == "read" else "POST", body)))
+    payload = json.loads(reply.body)
+    if phase == "after_choose":
+        assert checks == 2
+        assert reply.status_code == 200 and payload["folder"] is None
+        assert "Git check has not confirmed exit" in payload["folder_error"]
+        assert payload["receipt"]["new"]["working_dir"] == get_project(data, "picker")["working_dir"] == path
+    else:
+        assert checks == 1
+        assert reply.status_code == 503
+        assert payload == {
+            "error": "Project folder could not be checked: Git check has not confirmed exit",
+            "error_code": "project_folder_unsettled",
+        }
+        assert get_project(data, "picker") == before
+
+
+def test_project_create_counts_exclusions_in_the_capped_snapshot_receipt(tmp_path, monkeypatch, project_picker_request):
+    import asyncio
+    import json
+
+    from ouroboros import project_sources
+    from ouroboros.gateway.projects import api_projects_create
+
+    Request, _ = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    skipped = [f"fixture-{i}" for i in range(51)]
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", lambda *a, **kw: ("", skipped))
+    reply = asyncio.run(api_projects_create(Request("POST", {"id": "picker", "path": str(picked.resolve()), "init_git": True})))
+    payload = json.loads(reply.body)
+    assert reply.status_code == 200
+    assert payload["init_git_skipped"] == skipped[:50]
+    assert (payload["init_git_skipped_total"], payload["init_git_skipped_truncated"]) == (51, True)
 
 
 @pytest.mark.parametrize("init_git", [False, True])

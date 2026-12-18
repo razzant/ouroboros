@@ -91,17 +91,19 @@ def git_reflog_empty(repo: Path, address: str) -> bool:
     """Whether Git's absolute reflog address is absent or empty in its own domain."""
     from ouroboros import work_domain
 
-    path = Path(address)
-    if not path.is_absolute():
-        return False
     in_work = work_domain.is_work(repo)
-    if in_work:
-        path = work_domain.mapped_host_path(address)
     try:
-        return not work_domain.read_in_work(path, limit=1, timeout_sec=5) if in_work else path.stat().st_size == 0
+        if in_work:
+            return not work_domain.read_at_work_address(address, limit=1, timeout_sec=5)
+        path = Path(address)
+        return path.is_absolute() and path.stat().st_size == 0
     except FileNotFoundError as exc:
         # A missing executor is not a missing file. The reader names the file only on a settled ENOENT.
-        return not in_work or (exc.filename == str(path) and not getattr(exc, "process_not_started", False))
+        return not in_work or (exc.filename == address and not getattr(exc, "process_not_started", False))
+    except RuntimeError as exc:
+        if in_work and getattr(exc, "process_not_started", None) is True:
+            return False  # The executor refused admission before a read; no evidence about the reflog.
+        raise
 
 
 def numstat_paths(output: Union[str, bytes], command: Sequence[str],

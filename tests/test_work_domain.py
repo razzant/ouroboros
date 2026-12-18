@@ -88,6 +88,98 @@ def _managed(env, monkeypatch, **extra):
 
 
 @posix_host
+@pytest.mark.parametrize("manifests", ["regular", "linked", "executor-readable", "unsettled-package", "unsettled-makefile"])
+def test_workspace_preflight_observes_mapped_manifests(env, monkeypatch, manifests):
+    from ouroboros import workspace_preflight as preflight
+
+    env.manage(section(env, engine=False, path_mappings=[{"host_path": str(env.work), "backend_path": "/work"}]))
+    app = env.work / "app"
+    app.mkdir()
+    contents = {"package.json": b'{"scripts": {"check": "bespoke-check --all"}}', "Makefile": b"check: deps\n\ttrue\n"}
+    for name, text in contents.items():
+        if manifests in {"regular", "executor-readable"}:
+            (app / name).write_bytes(text)
+        else:
+            # These targets exist in the simulated executor namespace only.
+            (app / name).symlink_to(f"/work/shared/{name}")
+    if manifests == "linked":
+        (app / "go.mod").symlink_to("/work/shared/directory")
+        (app / "Cargo.toml").symlink_to("/work/shared/missing")
+
+    calls = []
+    git = {
+        ("git", "rev-parse", "--verify", "HEAD^{commit}"): b"1" * 40 + b"\n",
+        ("git", "rev-parse", "--abbrev-ref", "HEAD"): b"main\n",
+        ("git", "status", "--porcelain=v1", "--untracked-files=all"): b"?? changed.txt\n",
+    }
+
+    def executor(argv, *, cwd=None, **_):
+        command = tuple(argv)
+        calls.append(command)
+        if command in git:
+            assert cwd == str(app)
+            return subprocess.CompletedProcess(argv, 0, git[command], b"")
+        name = pathlib.PurePosixPath(argv[-1]).name
+        assert argv[-1] == f"/work/app/{name}"
+        if argv[:2] == ["test", "-f"]:
+            assert cwd == str(app)
+            return subprocess.CompletedProcess(argv, 0 if name in contents else 1, b"", b"")
+        assert argv[:2] == ["cat", "--"] and cwd is None
+        result = subprocess.CompletedProcess(argv, 0, contents[name], b"")
+        result.backend_settled = (name, manifests) not in {
+            ("package.json", "unsettled-package"), ("Makefile", "unsettled-makefile"),
+        }
+        return result
+
+    def no_local_command(argv, **_):
+        pytest.fail(f"The service ran a command for a mapped preflight: {argv}")
+
+    resolve = pathlib.Path.resolve
+
+    def no_work_resolve(path, *args, **kwargs):
+        assert not path.is_relative_to(app), "The service resolved a mapped workspace path"
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(work_domain, "run_in_work", executor)
+    monkeypatch.setattr(subprocess, "run", no_local_command)
+    monkeypatch.setattr(pathlib.Path, "resolve", no_work_resolve)
+    monkeypatch.setattr(preflight, "bootstrap_process_path", list)
+    monkeypatch.setattr(preflight, "_probe_tools", lambda names: dict.fromkeys(names))
+    if manifests == "executor-readable":
+        confined_parent = work_domain._confined_parent
+
+        def service_read_refused(spelling):
+            if spelling == str(app / "package.json"):
+                raise PermissionError(errno.EACCES, "synthetic service read refusal", spelling)
+            return confined_parent(spelling)
+
+        monkeypatch.setattr(work_domain, "_confined_parent", service_read_refused)
+    if manifests.startswith("unsettled"):
+        with pytest.raises(work_domain.WorkDomainUnsettled, match="exit of its container process group is unconfirmed"):
+            preflight.collect_workspace_preflight(app)
+        return
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        snapshot = preflight.collect_workspace_preflight(app)
+    assert seen == []
+    assert snapshot["workspace_root"] == str(app)
+    assert snapshot["git"]["head"] == "1" * 40 and snapshot["git"]["head_state"] == "known"
+    assert snapshot["git"]["branch"] == "main" and snapshot["git"]["status_porcelain"] == ["?? changed.txt"]
+    assert snapshot["manifests"] == [
+        {"path": "package.json", "type": "node", "scripts": ["check"], "script_commands": {"check": "bespoke-check --all"}},
+        {"path": "Makefile", "type": "make", "scripts": ["check"]},
+    ]
+    assert "bespoke-check" in snapshot["tools"]
+    expected = [
+        ("test", "-f", "/work/app/package.json"), ("cat", "--", "/work/app/package.json"),
+        ("test", "-f", "/work/app/go.mod"), ("test", "-f", "/work/app/Cargo.toml"),
+        ("test", "-f", "/work/app/Makefile"), ("cat", "--", "/work/app/Makefile"),
+    ] if manifests == "linked" else []
+    if manifests == "executor-readable":
+        expected = [("cat", "--", "/work/app/package.json")]
+    assert calls == [*expected, *git]
+
+
+@posix_host
 def test_the_service_performs_no_pathname_effect_on_a_work_tree(env, monkeypatch):
     """Every tool over a managed work repository — write, edit, patch (add, update, delete with its recovery
     copy), read, list (flat and tree), search, Git status, diff and history — works, and the service itself

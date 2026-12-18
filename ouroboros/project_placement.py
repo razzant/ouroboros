@@ -508,15 +508,15 @@ def _unstarted_turn(running: Any, task_id: str) -> dict | None:
 
 def _prepare_moved_turn(drive_root: Any, task: dict, project: dict) -> tuple:
     """Resolve the committed move's resource off Q, before handing the unstarted turn to a carrier."""
-    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+    from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
     from supervisor import workers
 
     pinned, body = keeps_own_resource(drive_root, task)
     workspace = {"root": str(task.get("workspace_root") or ""), "mode": str(task.get("workspace_mode") or "")}
     if not pinned:
         try:
-            folder = validate_workspace_root(project.get("working_dir"), system_repo_dir=workers.REPO_DIR,
-                                             drive_root=drive_root)
+            folder = validate_project_workspace(project.get("working_dir"), system_repo_dir=workers.REPO_DIR,
+                                                drive_root=drive_root)
         except (OSError, RuntimeError) as exc:
             raise WorkspaceRootError("The Project folder could not be verified.") from exc
         workspace = {"root": str(folder or ""), "mode": "external" if folder else ""}
@@ -796,7 +796,7 @@ def keeps_own_resource(drive_root: Any, task: dict) -> tuple[bool, bool]:
 
 def prepare_moved_workspace(drive_root: Any, task: dict, *, repo_dir: Any) -> tuple[str, str, str] | None:
     """Off Q: validate the target read by the chooser, including any Git alias not named by the room."""
-    from ouroboros.workspace_admission import validate_workspace_root
+    from ouroboros.workspace_admission import validate_project_workspace
 
     if "_placement_folder" not in task:
         return None
@@ -808,7 +808,7 @@ def prepare_moved_workspace(drive_root: Any, task: dict, *, repo_dir: Any) -> tu
     if not requested:
         return "", "", ""  # a checked choice of no folder is not a missing check
     try:
-        resolved = validate_workspace_root(requested, system_repo_dir=repo_dir, drive_root=drive_root)
+        resolved = validate_project_workspace(requested, system_repo_dir=repo_dir, drive_root=drive_root)
     except (OSError, RuntimeError, ValueError) as exc:
         return requested, "", str(exc)
     return requested, str(resolved or ""), ""
