@@ -5,9 +5,12 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import quote
 
 import pytest
@@ -1568,3 +1571,554 @@ def test_the_writer_reads_its_row_address_and_appends_under_the_shelf_lock(tmp_p
     assert store.write_knowledge_note(target, "# Locked\n\nSecond.\n", expected_revision=first.revision).ok
     assert seen == [("row address", [target.shelf]), ("append", [target.shelf])]
     assert replaced(tmp_path, history(target)[-1]) == first.text  # the base read under the lock names the row
+
+
+def _resolver_join(target):
+    """Single-shelf reference without candidate filtering, for an exact global topic."""
+    rows = []
+    for path in sorted(target.shelf.rglob("*.md"), key=lambda found: found.relative_to(target.shelf).parts):
+        if path == target.shelf / store.INDEX_FILE:
+            continue
+        topic = path.relative_to(target.shelf).as_posix()[:-3]
+        note = store.read_knowledge_note(address(target.canonical_root, topic))
+        if any((link.get("address") or {}).get("scope") == target.scope
+               and link["address"]["topic"] == target.topic for link in store.knowledge_links(note)):
+            rows.append({"scope": note.address.scope, "topic": topic, "state": note.state})
+    return rows
+
+
+def test_one_cold_read_from_the_start_reads_each_foreign_note_once(tmp_path, monkeypatch):
+    """The backlink walk used to open each file again after collecting navigation rows (#5616)."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    target = address(tmp_path, "target")
+    target.shelf.mkdir(parents=True)
+    target.path.write_text("Target.\n", encoding="utf-8")
+    foreign = []
+    for name, text in (("linker", "[Target](target.md)\n"), ("bystander", "Prose that links nothing.\n")):
+        note = address(tmp_path, name)
+        note.path.write_text(text, encoding="utf-8")
+        foreign.append(note.path)
+    reads = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: reads.append(path) or real(path))
+    reply = tools._knowledge_read(ctx, "target", start_char=0, end_char=1)
+    assert reply.endswith("\n\nT")
+    assert _link_header(reply, "backlinks (readable shelves now)") == [
+        {"scope": "global", "topic": "linker", "state": "active"}]
+    assert [reads.count(path) for path in foreign] == [1, 1], [str(path) for path in reads]
+
+
+def test_a_warm_navigation_read_keeps_foreign_prose_out_of_decoding_and_stays_current(tmp_path, monkeypatch):
+    """Even after ordinary navigation, the old scan treated entire notes as URLs."""
+    import html
+
+    from ouroboros import utils
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    shelf = address(tmp_path, "first").shelf
+    shelf.mkdir(parents=True)
+
+    def note(name, text):
+        path = shelf / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    note("first", "First body.\n")
+    note("second", "Second body.\n")
+    note("linker", "[first](first.md) [second](second.md)\n")
+    note("elsewhere", "An unrelated target.\n")
+    marker = "Посторонняя проза"
+    bystanders = {
+        note("prose", f"{marker} 8% &amp; \\& [внешняя](https://example.invalid/a%25b&c=1#якорь).\n"),
+        note("angle", "[Elsewhere](<elsewhere.md>)\n"),
+        note("external", "[Elsewhere](<https://example.invalid>)\n"),
+        note("section/parent", "[Elsewhere](../elsewhere.md)\n"),
+        note("definition", "See [elsewhere].\n\n[elsewhere]: elsewhere.md\n"),
+        note("stray-marker", "There is a stray ]: in this line, before [an unrelated link](elsewhere.md).\n"),
+    }
+    # Settle the fixtures as in test_knowledge_navigation. Confirm reuse before testing backlinks.
+    monkeypatch.setattr(utils, "_RACY_NS", -2_000_000_000)
+    navigation, real_navigation = [], store.parse_markdown_navigation
+    monkeypatch.setattr(store, "parse_markdown_navigation",
+                        lambda raw, path: navigation.append(Path(path)) or real_navigation(raw, path))
+    view = store.knowledge_index_view(address(tmp_path, "first"))
+    held = len(navigation)
+    assert held == len(list(shelf.rglob("*.md")))
+    assert store.knowledge_index_view(address(tmp_path, "first")) == view and len(navigation) == held
+    decoded, parsed = [], []
+    for module, key in ((store, "unquote"), (store, "_folded"), (html, "unescape")):
+        original = getattr(module, key)
+        monkeypatch.setattr(module, key, lambda value, fn=original: decoded.append(value) or fn(value))
+    real_parse = store.parse_markdown_source
+    monkeypatch.setattr(store, "parse_markdown_source",
+                        lambda raw, path: parsed.append(Path(path)) or real_parse(raw, path))
+    reply = tools._knowledge_read(ctx, "second")
+    assert _link_header(reply, "backlinks (readable shelves now)") == [
+        {"scope": "global", "topic": "linker", "state": "active"}]
+    assert len(navigation) == held
+    (shelf / "linker.md").write_text("Quiet now.\n", encoding="utf-8")
+    note("arrival", "[first](first.md)\n")
+    reply = tools._knowledge_read(ctx, "first")
+    assert _link_header(reply, "backlinks (readable shelves now)") == [
+        {"scope": "global", "topic": "arrival", "state": "active"}]
+    assert bystanders.isdisjoint(parsed), parsed
+    assert not any(marker in value for value in decoded)
+
+
+def test_a_cross_shelf_link_to_an_ordinary_note_never_escalates_to_a_full_parse(tmp_path, monkeypatch):
+    """A project link to another known global note need not trigger a parse of the source."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "child", project_id="p")
+    ctx.budget_drive_root = str(tmp_path)
+    target, bystander = address(tmp_path, "target"), address(tmp_path, "bystander")
+    for note in (target, bystander):
+        note.path.parent.mkdir(parents=True, exist_ok=True)
+        note.path.write_text(f"{note.topic.capitalize()} body.\n", encoding="utf-8")
+    needed, far = address(tmp_path, "needed", "project:p"), address(tmp_path, "far-away", "project:p")
+    needed.path.parent.mkdir(parents=True, exist_ok=True)
+    needed.path.write_text("[Target](../../../memory/knowledge/target.md)\n", encoding="utf-8")
+    far.path.write_text("[Bystander](../../../memory/knowledge/bystander.md)\n", encoding="utf-8")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    monkeypatch.setattr(store, "_BACKLINK_SOURCE_FACTS", OrderedDict())
+    parsed = []
+    real_parse = store.parse_markdown_source
+    monkeypatch.setattr(store, "parse_markdown_source",
+                        lambda raw, path: parsed.append(Path(path)) or real_parse(raw, path))
+    reply = tools._knowledge_read(ctx, "target", scope="global")
+    assert reply.endswith(target.path.read_bytes().decode("utf-8"))
+    assert _link_header(reply, "backlinks (readable shelves now)") == [
+        {"scope": "project:p", "topic": "needed", "state": "active"}]
+    assert needed.path in parsed and far.path not in parsed and bystander.path not in parsed, [str(p) for p in parsed]
+    assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+
+def test_backlink_memo_keeps_hits_when_a_repeated_walk_exceeds_capacity(tmp_path, monkeypatch):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    target = address(tmp_path, "target")
+    target.shelf.mkdir(parents=True)
+    target.path.write_bytes(b"Target.\n")
+    sources = [address(tmp_path, f"source-{i}") for i in range(3)]
+    for source in sources:
+        source.path.write_text(f"[{source.topic}](target.md)\n", encoding="utf-8")
+    memo, parsed = OrderedDict(), []
+    monkeypatch.setattr(store, "_BACKLINK_SOURCE_FACTS", memo)
+    monkeypatch.setattr(store, "_BACKLINK_SOURCE_FACTS_LIMIT", 2)
+    real_parse = store.parse_markdown_source
+    paths = {source.path for source in sources}
+
+    def parse(raw, path):
+        if Path(path) in paths:
+            parsed.append(Path(path))
+        return real_parse(raw, path)
+
+    monkeypatch.setattr(store, "parse_markdown_source", parse)
+    label = "backlinks (readable shelves now)"
+    expected = [{"scope": "global", "topic": source.topic, "state": "active"} for source in sources]
+    assert _link_header(tools._knowledge_read(ctx, "target"), label) == expected
+    assert parsed == [source.path for source in sources]
+    assert len(memo) == 2
+    for _ in range(2):
+        parsed.clear()
+        assert _link_header(tools._knowledge_read(ctx, "target"), label) == expected
+        assert 0 < len(parsed) < len(sources), parsed
+        assert len(memo) == 2
+
+
+def test_backlink_reuse_reads_same_size_and_mtime_edits_and_uses_each_notes_own_address(tmp_path, monkeypatch):
+    shelf = address(tmp_path, "first").shelf
+    (shelf / "nested").mkdir(parents=True)
+    for name in ("first", "nested/first", "other"):
+        (shelf / f"{name}.md").write_bytes(b"Target.\n")
+    sources = (shelf / "source.md", shelf / "nested/source.md", shelf / "overview.md")
+    raw = ("---\narchive: {at: '2026-01-02', reason: superseded}\n---\n"
+           f'[Here](first.md "{tmp_path.name}") [Missing](unwritten.md)\n').encode()
+    for path in sources:
+        path.write_bytes(raw)
+    parsed, real_parse = [], store.parse_markdown_source
+    monkeypatch.setattr(store, "parse_markdown_source", lambda raw, path:
+                        parsed.append(Path(path)) or real_parse(raw, path))
+
+    def backlinks(topic):
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        return _link_header(tools._knowledge_read(ctx, topic), "backlinks (readable shelves now)")
+
+    def row(topic, state):
+        return {"scope": "global", "topic": topic, "state": state}
+
+    first = [row("overview", "active"), row("source", "archived")]
+    nested = [row("nested/source", "archived")]
+    assert backlinks("first") == first
+    # Same bytes parse once for the ordinary sources; the always-active topic's state must stay distinct.
+    cold = [path for path in parsed if path in sources]
+    assert len(cold) == 2 and sources[2] in cold, parsed
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(backlinks, ("nested/first", "first"))) == [nested, first]
+    assert [path for path in parsed if path in sources] == cold, parsed
+
+    info = sources[0].stat()
+    sources[0].write_bytes(raw.replace(b"first.md", b"other.md").replace(b"reason:", b"absent:"))
+    os.utime(sources[0], ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert (sources[0].stat().st_size, sources[0].stat().st_mtime_ns) == (info.st_size, info.st_mtime_ns)
+    assert backlinks("first") == [row("overview", "active")]
+    assert backlinks("other") == [row("source", "active")]
+    assert backlinks("nested/first") == nested
+    assert [path for path in parsed if path in sources] == [*cold, sources[0]], parsed
+
+
+@pytest.mark.parametrize("oversized", [False, True], ids=["parse-recovery", "oversized-projection"])
+def test_backlinks_reparse_after_a_parser_failure_or_an_oversized_projection(tmp_path, monkeypatch, oversized):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    target, source = address(tmp_path, "target"), address(tmp_path, "source")
+    target.shelf.mkdir(parents=True)
+    target.path.write_bytes(b"Target.\n")
+    fragment = "x" * 4200 if oversized else "part"
+    source.path.write_bytes(f'[Target](target.md#{fragment} "{tmp_path.name}")\n'.encode())
+    real_parse, parses = store.parse_markdown_source, 0
+
+    def parse(raw, path):
+        nonlocal parses
+        if Path(path) == source.path:
+            parses += 1
+            if parses == 1 and not oversized:
+                raise ValueError("temporarily unavailable parser")
+        return real_parse(raw, path)
+
+    monkeypatch.setattr(store, "parse_markdown_source", parse)
+    label = "backlinks (readable shelves now)"
+    expected = [{"scope": "global", "topic": "source", "state": "active"}]
+    first = tools._knowledge_read(ctx, "target")
+    if oversized:
+        assert _link_header(first, label) == expected
+    else:
+        assert "[Knowledge backlinks" not in first
+    for _ in range(2):
+        assert _link_header(tools._knowledge_read(ctx, "target"), label) == expected
+    assert parses == (3 if oversized else 2)
+
+
+def _forbid_filesystem_access(patch):
+    """Patch only during the pure join, never during error reporting."""
+    def touched(*args, **kwargs):
+        raise AssertionError("filesystem access while joining a backlink path")
+
+    for name in ("stat", "lstat", "scandir", "readlink", "open"):
+        patch.setattr(os, name, touched)
+    patch.setattr("builtins.open", touched)
+    patch.setattr(Path, "resolve", touched)
+
+
+@pytest.mark.parametrize("relative", [
+    r"..\..\..\memory\knowledge\hub.md",
+    "../go",
+    "hub.md",
+    r"\\same.invalid\kb\memory\knowledge\hub.md",
+    "//same.invalid/kb/memory/knowledge/hub.md",
+], ids=["leading-parents", "parent-then-name", "plain", "same-share", "same-share-decoded"])
+def test_backlink_path_joins_local_and_same_share_destinations_without_filesystem_access(relative, monkeypatch):
+    """Keep the original path (including ..) for resolution after the full parse."""
+    root, parent = PureWindowsPath(r"\\same.invalid\kb"), PureWindowsPath(r"\\same.invalid\kb\projects\p\knowledge")
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, parent, relative)
+    assert joined == parent / PureWindowsPath(relative)
+
+
+@pytest.mark.parametrize("relative", [
+    r"\\foreign.invalid\share\note.md",
+    "//foreign.invalid/share/note.md",
+    r"\\.\COM1",
+    r"\\?\C:\note.md",
+    r"\\foreign.invalid",
+    r"/\foreign.invalid/share/note.md",
+    r"\\?\UNC\foreign.invalid\share\note.md",
+], ids=["foreign-unc", "foreign-unc-decoded", "device", "device-prefixed-local", "partial", "mixed", "extended"])
+def test_backlink_path_refuses_foreign_unc_and_device_destinations_without_filesystem_access(relative, monkeypatch):
+    """Foreign shares and device namespaces are ineligible before filesystem lookup."""
+    root, parent = PureWindowsPath(r"\\same.invalid\kb"), PureWindowsPath(r"\\same.invalid\kb\projects\p\knowledge")
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, parent, relative)
+    assert joined is None
+
+
+def test_backlink_path_preserves_the_configured_windows_drive(monkeypatch):
+    root = PureWindowsPath("C:/data")
+    parent = root / "memory/knowledge"
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        ordinary = store._backlink_path(root, parent, "c:/data/hub.md")
+        extended = store._backlink_path(root, parent, "//?/C:/data/hub.md")
+        extended_device_name = store._backlink_path(root, parent, "//?/C:/data/COM1.md")
+        remote = store._backlink_path(root, parent, "//foreign.invalid/share/hub.md")
+    assert ordinary == root / "hub.md"
+    assert extended == PureWindowsPath("//?/C:/data/hub.md")
+    assert extended_device_name == PureWindowsPath("//?/C:/data/COM1.md")
+    assert remote is None
+
+
+@pytest.mark.parametrize("volume", ["C:/", "//same.invalid/kb/"], ids=["disk", "unc"])
+@pytest.mark.parametrize("relative", [
+    "///data/memory/knowledge/hub.md",
+    "//data//memory/knowledge/hub.md",
+], ids=["three-leading", "two-interior"])
+def test_backlink_path_keeps_rooted_links_only_when_pathlib_keeps_the_local_drive(volume, relative, monkeypatch):
+    root = PureWindowsPath(volume) / "data"
+    parent = root / "memory/knowledge"
+    local = parent / "hub.md"
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, parent, relative)
+    assert joined == (local if parent / relative == local else None)
+
+
+@pytest.mark.parametrize(("relative", "allowed"), [
+    ("aux/../hub.md", True),
+    ("other/../COM1.md", False),
+], ids=["cancelled-device", "surviving-device"])
+def test_backlink_path_checks_dos_devices_after_win32_dot_segment_normalization(relative, allowed, monkeypatch):
+    root = PureWindowsPath("C:/data")
+    parent = root / "memory/knowledge"
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, parent, relative)
+    assert joined == (parent / relative if allowed else None)
+
+
+@pytest.mark.parametrize("relative", [
+    "//foreign.invalid", "//foreign.invalid/", r"\\.\COM1", "COM1.md", "LPT²/note.md",
+], ids=["host-only", "host-only-with-slash", "device-namespace", "device-extension", "device-parent"])
+def test_backlink_path_rejects_incomplete_hosts_and_local_devices(relative, monkeypatch):
+    root = PureWindowsPath("C:/data")
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, root / "memory/knowledge", relative)
+    assert joined is None
+
+
+@pytest.mark.parametrize(("relative", "expected"), [
+    (r"\\same.invalid\данные\memory\..\hub.md", r"\\Same.invalid\Данные\memory\..\hub.md"),
+    (r"\\?\UNC\same.invalid\данные\hub.md", r"\\?\UNC\Same.invalid\Данные\hub.md"),
+    (r"\\same.invalid\данные\Q:leaf.md", r"\\Same.invalid\Данные\Q:leaf.md"),
+    (r"\\same.invalid\данные\COM1.md", r"\\Same.invalid\Данные\COM1.md"),
+], ids=["unc", "extended-unc", "drive-shaped-component", "unc-device-name"])
+def test_backlink_path_reuses_the_trusted_spelling_of_a_unicode_share(relative, expected, monkeypatch):
+    root = PureWindowsPath(r"\\Same.invalid\Данные\data")
+    with monkeypatch.context() as patch:
+        _forbid_filesystem_access(patch)
+        joined = store._backlink_path(root, root / "memory/knowledge", relative)
+    assert joined is not None
+    assert str(joined) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a // path need not be a network share on POSIX")
+def test_a_read_never_resolves_a_foreign_network_destination(tmp_path, monkeypatch):
+    """Keep native resolution inside the fixture, even with a broken backlink guard."""
+    tmp_path = tmp_path.resolve()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    target = address(tmp_path, "target")
+    target.shelf.mkdir(parents=True)
+    target.path.write_text("Target body.\n", encoding="utf-8")
+    (target.shelf / "linker.md").write_text("[Target](target.md)\n", encoding="utf-8")
+    head, tail = target.path.relative_to(target.path.anchor).as_posix().split("/", 1)
+    legacy = {"legacy-a": f"///{head}/{tail}"}
+    ordinary_disk = len(tmp_path.drive) == 2 and tmp_path.drive.endswith(":")
+    if ordinary_disk:
+        legacy["legacy-b"] = f"//{head}//{tail}"
+    for topic, spelling in legacy.items():
+        (target.shelf / f"{topic}.md").write_text(f"[Target]({quote(spelling, safe='')})\n", encoding="utf-8")
+    far = (
+        '[Elsewhere](%2F%2Fforeign.invalid%2Fshare%2Fnote.md "Force a parse") '
+        '[Share](%5C%5Cforeign.invalid%5Cshare%5Cnote.md) '
+        '[Host](%2F%2Fforeign.invalid)\n')
+    if ordinary_disk:
+        far += '[Device](COM1.md "Force a parse")\n'
+    (target.shelf / "far.md").write_text(far, encoding="utf-8")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    native_path = type(tmp_path)
+    real = native_path.resolve
+    sources = [topic for topic, spelling in legacy.items() if target.shelf / spelling == target.path] + ["linker"]
+
+    def guarded(path, *args, **kwargs):
+        if not path.is_relative_to(tmp_path) or "foreign.invalid" in str(path) or path == target.shelf / "COM1.md":
+            raise AssertionError(f"an ineligible backlink address reached Path.resolve: {path}")
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(native_path, "resolve", guarded)
+        replies = [tools._knowledge_read(ctx, "target") for _ in range(2)]
+    for reply in replies:
+        assert reply.endswith(target.path.read_bytes().decode("utf-8"))
+        assert _link_header(reply, "backlinks (readable shelves now)") == [
+            {"scope": "global", "topic": topic, "state": "active"} for topic in sources]
+    assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+
+def test_the_scan_joins_every_source_the_full_resolver_joins_for_odd_spellings(tmp_path):
+    """Let the full parser decide which spellings denote a link; the scan must find all of them."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    hub = address(tmp_path, "hub")
+    hub.shelf.mkdir(parents=True)
+    hub.path.write_text("Hub body.\n", encoding="utf-8")
+    for name, text in {
+        "plain": "[the hub](hub.md) and [elsewhere](other-target.md)\n",
+        "angle": "[the hub](<hub.md>)\n",
+        "section/relative": "[the hub](../hub.md)\n",
+        "percent": "[the hub](hu%62.md)\n",
+        "letter-entity": "[the hub](h&#117;b.md)\n",
+        "escaped-entity": "[x](<h&\\#117;b.md>)\n",
+        "adjacent": "[x](other-target.md)[y](\nhub.md)\n",
+        "code-first": "```\n[x](&#" + "1" * 5000 + ";)\n```\n\n[x](hub.md)\n",
+        "tab-entity": "[the hub](hu&#9;b.md)\n",
+        "spaced": "[x](<hub .md>)\n",
+        "defined": "See [the hub][the-hub].\n\n[the-hub]: hub.md\n",
+        "continued-definition": "See [the hub][the-hub].\n\n[the-hub]:\n  hub.md\n",
+        "collapsed": "[the hub][]\n\n[the hub]: hub.md\n",
+        "nul": "[x]\x00(hub.md)\n",
+        "mention": "The file hub.md is mentioned, without a link.\n",
+        "other": "[elsewhere](other-target.md)\n",
+        "other-target": "Other body.\n",
+    }.items():
+        path = hub.shelf / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    expected = _resolver_join(hub)
+    assert any(row["topic"] == "plain" for row in expected), expected  # the ordinary spelling anchors the truth
+    reply = tools._knowledge_read(ctx, "hub")
+    assert _link_header(reply, "backlinks (readable shelves now)") == expected
+
+
+def test_a_parent_after_an_introduced_directory_resolves_through_its_symlink(tmp_path):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    hub = address(tmp_path, "hub")
+    nested = hub.shelf / "nested"
+    section = hub.shelf / "section"
+    nested.mkdir(parents=True)
+    section.mkdir()
+    hub.path.write_text("Wanted note.\n", encoding="utf-8")
+    (section / "hub.md").write_text("Unrelated note.\n", encoding="utf-8")
+    try:
+        (section / "portal").symlink_to(nested, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+    (section / "linker.md").write_text("[via](portal/../hub.md)\n", encoding="utf-8")
+    expected = _resolver_join(hub)
+    if (section / "portal" / ".." / "hub.md").resolve() == hub.path:
+        assert expected == [{"scope": "global", "topic": "section/linker", "state": "active"}]
+    reply = tools._knowledge_read(ctx, "hub")
+    found = (_link_header(reply, "backlinks (readable shelves now)") if "[Knowledge backlinks" in reply else [])
+    assert found == expected
+
+
+@pytest.mark.parametrize("shortcut", ["go", "../go", "shortcut.md"])
+def test_a_symlinked_name_joins_the_note_it_names_today_and_follows_a_repoint(tmp_path, shortcut):
+    """Repointing a symlink moves the backlink without any changes to the linking source."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    hub = address(tmp_path, "hub")
+    hub.shelf.mkdir(parents=True)
+    hub.path.write_text("Hub body.\n", encoding="utf-8")
+    (hub.shelf / "elsewhere.md").write_text("Elsewhere body.\n", encoding="utf-8")
+    alias = hub.shelf / "alias.md"
+    alias.write_text(f"[the hub]({shortcut})\n", encoding="utf-8")
+    go = hub.shelf / shortcut
+    try:
+        go.symlink_to(hub.path)
+    except OSError as exc:  # Windows needs a privilege or developer mode to create symlinks
+        pytest.skip(f"cannot create a symlink here: {exc}")
+    expected = [{"scope": "global", "topic": "alias", "state": "active"}]
+    assert _resolver_join(hub) == expected
+    assert _link_header(tools._knowledge_read(ctx, "hub"), "backlinks (readable shelves now)") == expected
+    go.unlink()
+    go.symlink_to(hub.shelf / "elsewhere.md")
+    assert "[Knowledge backlinks" not in tools._knowledge_read(ctx, "hub")
+    assert _link_header(tools._knowledge_read(ctx, "elsewhere"),
+                        "backlinks (readable shelves now)") == expected
+
+
+def test_backlink_fan_in_reuses_the_exact_join_but_resolves_each_link(tmp_path, monkeypatch):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, project_id="demo")
+    hub = address(tmp_path, "hub")
+    project = address(tmp_path, "reader", "project:demo")
+    hub.shelf.mkdir(parents=True)
+    project.shelf.mkdir(parents=True)
+    hub.path.write_bytes(b"Hub.\n")
+    elsewhere = hub.shelf / "elsewhere.md"
+    elsewhere.write_bytes(b"Elsewhere.\n")
+    for name in ("a", "b"):
+        (hub.shelf / f"{name}.md").write_bytes(b"[Alias](go)\n")
+    (hub.shelf / "c.md").write_bytes(b"---\narchive: {at: '2026-01-02', reason: old}\n---\n[Direct](hub.md)\n")
+    project.path.write_bytes(b"[Global](../../../memory/knowledge/hub.md)\n")
+    go, alias_resolutions, spellings = hub.shelf / "go", [], []
+    real_resolve, real_spelling = Path.resolve, store.shelf_spelling
+
+    def resolve(path, *args, **kwargs):
+        if path == go:  # Model a repoint between sources without symlink privileges.
+            resolved = hub.path if not alias_resolutions else elsewhere
+            alias_resolutions.append(resolved)
+            return resolved
+        return real_resolve(path, *args, **kwargs)
+
+    def spelling(addr):
+        spellings.append(addr.path)
+        return real_spelling(addr)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(store, "shelf_spelling", spelling)
+    for _ in range(2):
+        alias_resolutions.clear()
+        spellings.clear()
+        reply = tools._knowledge_read(ctx, "hub", scope="global")
+        assert _link_header(reply, "backlinks (readable shelves now)") == [
+            {"scope": "global", "topic": "a", "state": "active"},
+            {"scope": "global", "topic": "c", "state": "archived"},
+            {"scope": project.scope, "topic": project.topic, "state": "active"},
+        ]
+        assert alias_resolutions == [hub.path, elsewhere]
+        assert spellings == [hub.path, hub.path]  # opened note and first successful join
+
+
+def test_backlink_fan_in_does_not_reuse_a_failed_join(tmp_path, monkeypatch):
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    hub = address(tmp_path, "hub")
+    hub.shelf.mkdir(parents=True)
+    hub.path.write_bytes(b"Hub.\n")
+    for name in ("a", "b", "c"):
+        (hub.shelf / f"{name}.md").write_bytes(b"[Hub](hub.md)\n")
+    attempted, real_join = [], store._link_address
+
+    def join(*args):
+        attempted.append(args)
+        if len(attempted) == 1:
+            raise OSError("address temporarily unreadable")
+        return real_join(*args)
+
+    monkeypatch.setattr(store, "_link_address", join)
+    reply = tools._knowledge_read(ctx, "hub")
+    assert _link_header(reply, "backlinks (readable shelves now)") == [
+        {"scope": "global", "topic": topic, "state": "active"} for topic in ("b", "c")]
+    assert len(attempted) == 2  # failed a, then b; only c can reuse b's successful check
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="fork lifecycle is unavailable")
+def test_registered_backlink_memo_fork_hook_replaces_the_lock_and_cache(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    hooks = []
+    spec = importlib.util.spec_from_file_location("_knowledge_fork_probe", store.__file__)
+    isolated = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, isolated)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "register_at_fork", lambda *, after_in_child: hooks.append(after_in_child))
+        spec.loader.exec_module(isolated)
+    [reset] = hooks
+    source = isolated.resolve_knowledge_address(tmp_path, "source")
+    raw = b"[Hub](hub.md)\n"
+    assert isolated._backlink_source_facts(source, raw) == (("hub.md",), "active")
+    lock, cached = isolated._BACKLINK_SOURCE_FACTS_LOCK, isolated._BACKLINK_SOURCE_FACTS
+    with lock:
+        reset()
+        assert isolated._BACKLINK_SOURCE_FACTS_LOCK is not lock
+        assert isolated._BACKLINK_SOURCE_FACTS is not cached and not isolated._BACKLINK_SOURCE_FACTS
+        assert isolated._BACKLINK_SOURCE_FACTS_LOCK.acquire(blocking=False)
+        isolated._BACKLINK_SOURCE_FACTS_LOCK.release()
+        assert isolated._backlink_source_facts(source, raw) == (("hub.md",), "active")
