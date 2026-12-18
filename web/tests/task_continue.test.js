@@ -594,7 +594,7 @@ test('an accepted Continue names the records its census did not wait for in its 
         assert.equal(words, 'Continue did not wait for 1 saved task record that could not be read and that nothing '
             + 'ties to this task (stray-1); whether it belongs here is unknown.');
         assert.equal(tone, 'warn');
-        assert.deepEqual(options, { ttl: 0, dismissLabel: 'Dismiss notice' }, 'kept until the owner dismisses it');
+        assert.deepEqual(options, { ttl: 0, dismissLabel: 'Dismiss notice', translate: false }, 'keep the composed warning until dismissed');
         assert.doesNotMatch(words, /another task|other task|belongs to/);
         // A replay of the same admission answers the same gap.
         assert.equal(await continueTaskAction('gap-root', { storage: memoryStorage(), toast }), 'gap-root-c1');

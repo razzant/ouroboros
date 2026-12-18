@@ -270,7 +270,7 @@ def _passes(meter: Any, srv: Any, client: Any, root: pathlib.Path, stubs: Dict[s
         "state": state,
         "publication": lambda: _publish_as_the_tick_does(queue),
         "assign": assign_tasks,
-        "timeouts": lambda: enforce_task_timeouts(pending_events=()),
+        "timeouts": enforce_task_timeouts,
     })
     return table
 

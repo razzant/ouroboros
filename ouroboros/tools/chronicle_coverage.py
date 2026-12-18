@@ -176,20 +176,25 @@ def record_left(store: ChronicleStore, reading: Any, author: Any, found: Any, wa
 
 
 def _conversation_rows(root: Path, room: str, to_addr: Any) -> Tuple[str, List[Tuple[Dict[str, Any], Dict[str, Any], int, str]]]:
-    """``(conversation key, [(address, row, pos, room)])``: the open rows, up to the row ``to_addr`` names, of every
-    room of that row's conversation (``memory_view_conversations.conversation_of``: a place conversation without its
-    thread; Main and a Project are their own), oldest first; ``room`` is the page's."""
+    """Open rows of every room of the conversation through ``to_addr``'s coordinate, returned in stream order.
+
+    A resumed import can give an earlier coordinate a later stream position. The public bound names the reader's
+    coordinate (as with a room page), while the return order and positions still serve the coverage facts.
+    """
+    from ouroboros.dialogue_positions import chat_coordinates, ordinal_at
     from ouroboros.memory_view_conversations import conversation_of
 
-    bound = chat_chain.stream_position_of(root, to_addr)
-    row, _found = chat_chain.resolve_row(root, to_addr)
-    if bound is None or row is None:
+    row, found = chat_chain.resolve_row(root, to_addr)
+    ordinal = ordinal_at(root, "chat", found["seq"]) if row is not None else None
+    if row is None or ordinal is None or ordinal.pos is None:
         raise ValueError("covers.to names no readable row of this conversation")
     projects = memory_inventory.membership_facts(root).project_chat_ids
-    key = conversation_of(room, [({}, row, bound)], [], projects)[0]
-    picked = [(address, meta, pos, other) for other, entries in memory_inventory.open_rows_by_room(root).items()
-              if conversation_of(other, entries, [], projects)[0] == key
-              for address, meta, pos in entries if pos <= bound]
+    key = conversation_of(room, [({}, row, ordinal.pos)], [], projects)[0]
+    candidates = [(address, meta, pos, other) for other, entries in memory_inventory.open_rows_by_room(root).items()
+                  if conversation_of(other, entries, [], projects)[0] == key
+                  for address, meta, pos in entries]
+    coordinates = chat_coordinates(root, (entry[2] for entry in candidates))
+    picked = [entry for entry in candidates if coordinates[entry[2]] <= found["seq"]]
     if not any(other == room for *_rest, other in picked):
         raise ValueError("a conversation page lives in a room it seals: room_id names a room of that conversation "
                          "with open rows up to covers.to")

@@ -40,7 +40,7 @@ from ouroboros.gateway.history_deliveries import delivery_fields
 from ouroboros.gateway.history_live import LIVE
 from ouroboros.gateway.history_response import make_history_endpoint
 from ouroboros.cost_projection import carry_cost_meta, live_root_cost_projection
-from ouroboros.host_notice import phrase, view as _notice_view
+from ouroboros.host_notice import HISTORY_TEMPLATES, phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
@@ -58,9 +58,9 @@ from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
 log = logging.getLogger(__name__)
 
 
-def notice_view(row):
+def notice_view(row, data_dir):
     live = LIVE.get()
-    return _notice_view(row) if live is None else _notice_view(row, lang=live["language"])
+    return _notice_view(row, drive_root=data_dir, lang=None if live is None else live["language"])
 
 # Hard cap on binding-backed origin rows synthesized per /api/chat/history
 # response (realistically 1-3 per project; the cap keeps the endpoint's
@@ -212,8 +212,8 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
     from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.chat_references import origin_projection
 
-    gaps = set()
-    origin_rows = project_origin_rows(data_dir, thread_id, gaps=gaps)
+    gaps = {}
+    origin_rows = project_origin_rows(data_dir, thread_id, gap_notices=gaps)
     emitted_origins = {m.get("origin_id") for m in human_tail if m.get("origin_id")}
     synthesized: list = []
     omission = {
@@ -259,16 +259,15 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
         if len(synthesized) >= _ORIGIN_SYNTH_CAP:
             omitted = sum(later["origin_id"] not in emitted_origins for later in origin_rows[index + 1:])
             if omitted:
-                text, said = phrase("origin_omission", "{n} more archived Project start message(s) are not shown here; their "
-                                    "full copies are kept: ask in this Project for its retained openings.", n=omitted, details=(
+                text, said = phrase("origin_omission", HISTORY_TEMPLATES["origins_omitted"], n=omitted, details=(
                                     f"room {thread_id}; query_data db='current': SELECT b.task_id, t.text FROM task_bindings b JOIN "
                                     f"binding_texts t ON t.digest=b.text_digest WHERE b.project_chat_id={thread_id} (raw rows "
                                     "include openings this room's visibility rule hides)"))
                 synthesized.append({  # where they are kept is its notice's detail (DESIGN principle 7)
-                    "text": text, **notice_view({"text": text, **said}), **omission, "ts": str(ref.get("ts") or ""),
+                    "text": text, **notice_view({"text": text, **said}, data_dir), **omission, "ts": str(ref.get("ts") or ""),
                 })
             break
-    synthesized.extend({"text": gap, **omission} for gap in sorted(gaps))
+    synthesized.extend({"text": gap, **omission, **notice_view({"text": gap, **gaps[gap]}, data_dir)} for gap in sorted(gaps))
     return synthesized
 
 
@@ -294,7 +293,7 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
 def _history_identity(entry):
     from ouroboros.chat_references import projection_fields
     return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry)),
-            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label") if key in entry}}
+            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default") if key in entry}}
 
 
 _READS = ("task_reads",)  # the request's batch reader inside its result cache (never a task id)
@@ -901,7 +900,7 @@ def _collect_chat_rows(
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
                         "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of") if field in entry})
-            rec.update(notice_view(entry))  # a host notice's step and details, and its line in the install's language
+            rec.update(notice_view(entry, chat_path.parent.parent))
             combined.append(rec)
     except StoreMigrating:
         raise  # the endpoint's own typed 503 (the store is importing), never a disclosed gap
@@ -984,7 +983,7 @@ def _collect_progress_rows(
                 incident = notice.get("provider_incident")
                 if isinstance(incident, str) and incident.strip():
                     rec["completion_notice"] = {"provider_incident": incident}
-            rec.update(notice_view(entry))
+            rec.update(notice_view(entry, progress_path.parent.parent))
             # Keep the event's own attempt, including zero. The executor records it as a string.
             if observation := executor_observation_meta(rec.pop("executor_observation", None), task_id=rec["task_id"], task_attempt=attempt):
                 rec["executor_observation"] = observation
@@ -1072,27 +1071,20 @@ def _fold_task_bound_skill_reviews(combined: list[Dict[str, Any]]) -> list[Dict[
     return [replacements.get(index, row) for index, row in enumerate(combined) if index not in removed]
 
 
-def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
+def _active_lifecycle_row(row_matches_thread, data_dir) -> Optional[Dict[str, Any]]:
     """Synthesize the virtual progress row for an in-flight skill-lifecycle
     operation (or ``None`` when nothing is running)."""
     try:
-        from ouroboros.skill_lifecycle_queue import queue_snapshot
+        from ouroboros.skill_lifecycle_queue import lifecycle_progress_notice, queue_snapshot
 
         live = LIVE.get()
         active = queue_snapshot().get("active") if live is None else live["skill"]
         if isinstance(active, dict) and active.get("status") == "running":
-            label = "stale" if active.get("stale") else "running"
-            said = "" if active.get("error") else str(active.get("message") or "")  # a raw error: its notice's detail
-            text = (
-                f"Skill {active.get('kind') or 'operation'}: `{active.get('target') or 'skill'}`"
-                f" — {label}{f' — {said}' if said else ''}"
-            )
-            lifecycle = dict(active)
-            lifecycle["phase"] = label
             from supervisor.message_bus import notification_chat_route
 
             route = notification_chat_route(active.get("chat_id"), 0)
             chat_id = int(route if route is not None else 0)
+            text, meta = lifecycle_progress_notice(active, "running")
             row = {
                 "text": text,
                 "role": "system", "system_type": "skill_lifecycle",
@@ -1108,14 +1100,11 @@ def _active_lifecycle_row(row_matches_thread) -> Optional[Dict[str, Any]]:
                 "origin_task_id": str(active.get("origin_task_id") or ""),
                 "origin_root_task_id": str(active.get("origin_root_task_id") or ""),
                 "chat_id": chat_id,
-                "lifecycle": lifecycle,
                 "lifecycle_virtual": True,
+                **meta,
             }
-            if active.get("error"):  # the running job's raw error stays behind Details; the skill's name is never translated
-                row["text"], said = phrase("skill_operation_error", f"Skill {active.get('kind') or 'operation'}: `{{target}}` — "
-                                           f"{label}", details=str(active["error"]), target=active.get("target") or "skill")
-                row.update(notice_view({**row, **said}))
             if row_matches_thread(chat_id, row):
+                row.update(notice_view(row, data_dir))
                 return row
     except Exception as exc:
         log.debug("Failed to synthesize active lifecycle history: %s", exc)
@@ -1468,7 +1457,7 @@ def _render_history_response(
     combined.extend(progress_rows)
     candidates = list(combined)
     combined = _fold_task_bound_skill_reviews(combined)
-    lifecycle_row = _active_lifecycle_row(row_matches_thread) if not (cursor or around) or page["after"] else None
+    lifecycle_row = _active_lifecycle_row(row_matches_thread, data_dir) if not (cursor or around) or page["after"] else None
     if lifecycle_row is not None:
         combined.append(lifecycle_row)
     ending_rows = {}

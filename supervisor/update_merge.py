@@ -57,7 +57,7 @@ from supervisor.update_recovery import (
     assisted_authority_fingerprint as assisted_authority_fingerprint, assisted_hold_identity as _assisted_hold_identity,
     ASSISTED_AWAITS_DISPATCH, AssistedAdmission, assisted_boot, resolver_slot_ready,
     assisted_writer_gate_reason_from_metadata as assisted_writer_gate_reason_from_metadata,
-    reestablish_merge_head as reestablish_merge_head,
+    recorded_stash_note, reestablish_merge_head as reestablish_merge_head, stash_recovery_details, stash_restore_disclosure,
 )
 _assisted_head_state = assisted_head_state  # checkout observation calls back through this facade
 
@@ -497,12 +497,13 @@ def rollback_managed_update(
     # may have changed files even when its final marker never reached disk.
     if tx.get("stash_restore"):
         result = restore_stash_with_marker(tx, "rollback_resume")
+        note = stash_recovery_details(tx, result.note)
         rc_h, head, _he = _g.git_capture(["git", "rev-parse", "--verify", "HEAD"])
         rc_b, current_branch, _be = _g.git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
         if rc_h != 0 or head != pre or rc_b != 0 or current_branch != branch:
-            return False, "rollback left the current checkout unchanged after stash recovery; " + result.note
+            return False, "rollback left the current checkout unchanged after stash recovery; " + note
         if not _g._clear_update_intent():
-            return False, "rollback could not clear update intent; " + result.note
+            return False, "rollback could not clear update intent; " + note
         return _finish_rollback(tx, pre, branch, reason, result, reopen_writer_admission)
     # A first rollback's preparation cannot move the checkout. A resumed marker
     # may follow tree effects from an earlier attempt even if this call has run none.
@@ -586,14 +587,14 @@ def _finish_rollback(
 ) -> Tuple[bool, str]:
     """Finish the effect, retaining boot custody until the restored process starts.
     ``in_place``: the checkout was verified already at ``pre``; no rollback command rewrote it."""
+    stash_note = stash_recovery_details(tx, result.note)
     if not result.complete:
-        return False, result.note
+        return False, stash_note
     from supervisor.git_ops_reset import _record_checkout_facts
 
     # The next bootstrap preserves the handoff instead of checking out again.
     # Publish the verified checkout through the same owner as ordinary reset.
     _record_checkout_facts({"current_branch": branch, "current_sha": pre})
-    stash_note = result.note
     # Keep the resolver's immutable release identity if a same-process handoff
     # fails after clearing the tx; its task_done hook can then retry that gate.
     gate_reason = (assisted_writer_gate_reason(tx) if reopen_writer_admission and tx.get("task_id")
@@ -627,7 +628,8 @@ def _finish_rollback(
         # the truthful legacy success flag/OID, never forge success for a handoff.
         handoff = {key: value for key, value in tx.items() if key != "stash_restore"}
         handoff.update(phase=MARKER_CLEANUP_RETRY_PHASE,
-                       gate_blocked_reason="rollback_restart_pending", gate_blocked_detail=stash_note)
+                       gate_blocked_reason="rollback_restart_pending",
+                       gate_blocked_detail=recorded_stash_note(str(tx.get("stash_sha") or ""), stash_note))
         try:
             write_update_tx(handoff)
         except Exception:
@@ -890,11 +892,7 @@ def _complete_stash_recovery(
 ) -> Dict[str, Any]:
     """The three boot completion paths share effect-checked transaction cleanup."""
     restored = restore_stash_with_marker(tx, context)
-    disclosure = ({"stash_note": restored.note, "stash_restore_status": restored.status}
-                  if restored.note else {})
-    if restored.status == "preserved" and tx.get("stash_sha"):  # Q1=C: the exact command; an interrupted apply: look first
-        disclosure.update(stash_command=stash_recovery_command(str(tx["stash_sha"])),
-                          stash_interrupted=bool(restored.evidence.get("interrupted")))
+    disclosure = stash_restore_disclosure(tx, restored)
     if not restored.complete:
         return {"finalized": False, "reason": "stash_recovery_incomplete", **disclosure}
     cleared = clear_update_tx()
@@ -1580,7 +1578,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         # This includes completed rollback crossing a process restart and a replace abandoned before
         # its tree (gate_blocked when 7.7 recorded it): bootstrap kept the files, so ONLY unlink
         # (that replace's intent first), never reset/reapply.
-        stash_note = (str(tx.get("gate_blocked_detail") or "")
+        stash_note = (recorded_stash_note(str(tx.get("stash_sha") or ""), str(tx.get("gate_blocked_detail") or ""))
                       if tx.get("gate_blocked_reason") == "rollback_restart_pending" else "")
         cleared = clear_update_tx() if not abandoned_replace or _g._clear_update_intent() else False
         if cleared is True:

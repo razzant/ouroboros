@@ -13,7 +13,7 @@ _SHARED_REQUIRED = {"type", "role", "mime", "ts"}
 _SHARED_OPTIONAL = set("""
     caption download_url download_url_compat content source sender_label sender_session_id
     client_message_id transport chat_id task_id project_thread row_address row_client_message_id
-    reply_author_label reply_to relay reply_to_relay kind room_revisions
+    reply_author_label reply_author_default reply_to relay reply_to_relay kind room_revisions
 """.split())
 
 

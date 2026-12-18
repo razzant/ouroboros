@@ -1,4 +1,4 @@
-import { tr, fmt } from './i18n.js';
+import { tr, fmt, tx } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { taskPresentation } from './log_events.js';
@@ -258,8 +258,10 @@ export function totalBudgetNow(accounting) {
     const left = accounting && accounting.available !== false ? accounting.remaining_known_usd : null;
     if (typeof left !== 'number' || !Number.isFinite(left)) return { room: null, words: '' };
     return left > 0
-        ? { room: true, words: `The total budget has ${formatLimitUsd(left, accounting.limit_usd, 'left')} left now: Resume continues it.` }
-        : { room: false, words: 'The total budget has nothing left now: raise it in Costs, then Resume.' };
+        ? { room: true, words: fmt('The total budget has {amount} left now: Resume continues it.', {
+            amount: formatLimitUsd(left, accounting.limit_usd, 'left'),
+        }) }
+        : { room: false, words: tx('The total budget has nothing left now: raise it in Costs, then Resume.') };
 }
 
 /** What Resume of a wake held at its daily share may add, as the host estimates it now
@@ -273,12 +275,15 @@ export function wakeResumeRoomWords(snapshot) {
     const more = snapshot?.holdAdditionalUsd;
     if (more === undefined) return '';
     const now = snapshot.holdAvailableUsd;
-    let words = more === null ? 'unknown now' : more > 0 ? formatUsd(more) : 'none';
-    if (more === null && now === 0) words = 'none now, the total budget has nothing left';
-    else if (more > 0 && typeof now === 'number' && now < more) {
-        words += ` from the allowance, ${formatUsd(now)} available now because the total budget has less left`;
+    if (more === null) return now === 0 ? tx('Estimated room on Resume: none now, the total budget has nothing left')
+        : tx('Estimated room on Resume: unknown now');
+    if (more <= 0) return tx('Estimated room on Resume: none');
+    if (typeof now === 'number' && now < more) {
+        return fmt('Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left', {
+            additional: formatUsd(more), available: formatUsd(now),
+        });
     }
-    return `Estimated room on Resume: ${words}`;
+    return fmt('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
 }
 
 /** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the

@@ -48,6 +48,45 @@ def git_output_line(raw: bytes) -> str:
     return raw.removesuffix(ending).decode("utf-8", "surrogateescape")
 
 
+def nul_git_rows(raw: bytes) -> list[bytes]:
+    """Read complete NUL-delimited Git path records, including an empty inventory."""
+    if not isinstance(raw, bytes):
+        raise ValueError("Git path inventory was not returned as bytes")
+    if not raw:
+        return []
+    rows = raw[:-1].split(b"\0")
+    if not raw.endswith(b"\0") or b"" in rows:
+        raise ValueError("incomplete Git path inventory")
+    return rows
+
+
+def git_directory_scan_warning(stderr: str) -> str:
+    """Git can skip directories or rule sources even when a C-locale inventory exits zero."""
+    return next((line for line in stderr.splitlines() if line.startswith((
+        "warning: could not open directory ", "warning: unable to access ", "warning: unable to read ",
+    ))), "")
+
+
+def git_status_args(*, expand_untracked: bool = False) -> tuple[str, ...]:
+    """Override display settings that can hide untracked files; normal keeps collapsed directory rows."""
+    return "status", "--porcelain", "--untracked-files=all" if expand_untracked else "--untracked-files=normal"
+
+
+def git_scan_env() -> dict[str, str]:
+    """Pin the locale of scan diagnostics, including Git's gettext language override."""
+    return host_git_env({**os.environ, "LANGUAGE": "C"})
+
+
+def git_scan_output(stdout: bytes, stderr: bytes) -> tuple[str, str, str]:
+    """Display stdout, stderr and the incomplete-scan warning, independently of the runner's exit code.
+
+    With core.quotePath=false output can contain non-UTF-8 path bytes. Decoded display text does
+    not select files; consumers needing exact paths must request a NUL-delimited inventory.
+    """
+    out, err = (part.decode("utf-8", "backslashreplace") for part in (stdout, stderr))
+    return out, err, git_directory_scan_warning(err)
+
+
 def git_reflog_empty(repo: Path, address: str) -> bool:
     """Whether Git's absolute reflog address is absent or empty in its own domain."""
     from ouroboros import work_domain

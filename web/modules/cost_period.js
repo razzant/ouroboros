@@ -207,7 +207,16 @@ const cellRow = (fields) => ({
 });
 const writeRow = cellRow(['label', 'calls', 'tokens', 'cost']);
 const uncachedRow = cellRow(['label', 'calls', 'tokens']);
-const creditRow = { ...cellRow(['account', 'admissions']), key: (row) => row.key };
+const creditCells = cellRow(['account', 'admissions']);
+const creditRow = {
+    ...creditCells,
+    key: (row) => row.key,
+    make() {
+        const row = creditCells.make();
+        row.children[0].setAttribute('data-i18n-authored', '');
+        return row;
+    },
+};
 const upstreamRow = cellRow(['provider', 'calls', 'cost', 'perM', 'cacheHit']);
 const MORE_MODELS = Symbol('more models');
 

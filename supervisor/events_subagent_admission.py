@@ -15,6 +15,7 @@ import uuid
 from typing import Any, Dict, Optional
 from ouroboros.config import MAX_ACTIVE_SUBAGENTS_HARD_CAP
 from ouroboros.delegate_readonly_inputs import native_selection_block
+from ouroboros.host_notice import phrase
 from ouroboros.subagent_work_order import named_notes_block
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE
 from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES
@@ -175,6 +176,25 @@ def _subagent_scheduled_meta(
     return progress_meta
 
 
+def _scheduled_notice(task_id: str, objective: str, role: str, child: bool, saturated: bool,
+                      queued_cap: Optional[int]) -> tuple[str, dict]:
+    """A queued-card receipt; the role and description belong to its author."""
+    values = {"task_id": task_id, "objective": objective}
+    if child:
+        template = "Scheduled subagent {task_id} ({role}): {objective}" if role else "Scheduled subagent {task_id}: {objective}"
+        if role:
+            values["role"] = role
+        if queued_cap is not None:
+            template += " (queued behind active subagent cap {cap}; it will start when a slot frees)"
+            values["cap"] = queued_cap
+        elif saturated:
+            template += " (the owner's limit of acting tasks is reached; it will start when one is free)"
+    else:
+        template = "Scheduled task {task_id}: {objective}"
+    text, said = phrase("task_scheduled", template, **values)
+    return f"🗓️ {text}", said
+
+
 def _send_subagent_rejection(
     ctx: Any,
     chat_id: int,
@@ -185,6 +205,7 @@ def _send_subagent_rejection(
     role: str,
     status: str,
     detail: str,
+    said: Dict[str, Any],
     configured_subagent: Any = None,
     parent_cognitive_route: Any = None,
 ) -> None:
@@ -197,21 +218,19 @@ def _send_subagent_rejection(
     # Same rule as the scheduled toast: a live progress notice needs a reader.
     if chat_id is None or chat_id == HIDDEN_CHAT_ID:
         return
+    progress_meta = _subagent_rejection_meta(
+        tid, root_task_id=root_task_id, parent_id=parent_id, role=role,
+        status=status, error=detail, configured_subagent=configured_subagent,
+        parent_cognitive_route=parent_cognitive_route,
+    )
+    if "notice" in said:
+        progress_meta.update({"notice": said["notice"]})
     ctx.send_with_budget(
         chat_id,
         "⚠️ " + detail,
         is_progress=True,
         task_id=str(parent_id or tid),
-        progress_meta=_subagent_rejection_meta(
-            tid,
-            root_task_id=root_task_id,
-            parent_id=parent_id,
-            role=role,
-            status=status,
-            error=detail,
-            configured_subagent=configured_subagent,
-            parent_cognitive_route=parent_cognitive_route,
-        ),
+        progress_meta=progress_meta,
         role="system", system_type="subagent_admission_notice")
 
 

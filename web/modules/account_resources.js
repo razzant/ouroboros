@@ -36,7 +36,10 @@ const dateText = value => {
     if (minutes < 1440) return `in ${Math.ceil(minutes / 60)}h`;
     return `on ${new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
 };
-const fact = (label, value, key = '') => `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
+function fact(label, value, key = '', literal = '') {
+    const source = literal ? `<span data-i18n-authored>${esc(literal)}</span>` : '';
+    return `<div class="resource-fact"${key}><dt>${esc(label)}</dt><dd>${esc(value)}${source}</dd></div>`;
+}
 const note = (value, key = '') => value ? `<div class="resource-age"${key}>${esc(value)}</div>` : '';
 const readingKey = (kind, ...ids) => ids.every(Boolean)
     ? ` data-resource-reading="${kind}:${esc(ids.length === 1 ? ids[0] : JSON.stringify(ids))}"` : '';
@@ -223,7 +226,8 @@ function provenanceMarkup(row, payload, resource, action, credits) {
         <dl data-credit-source>${creditSourceMarkup(row, credits)}</dl></details>`;
 }
 
-const creditSourceMarkup = (row, credits) => creditSourceFacts(row, credits).map(([label, value]) => fact(label, value)).join('');
+const creditSourceMarkup = (row, credits) => creditSourceFacts(row, credits)
+    .map(([label, copy, literal]) => fact(label, copy, '', literal)).join('');
 
 function offersMarkup(resource, { known, lastKnown, canReset, action }) {
     const facet = resource?.resets;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { accountCreditsMarkup, confirmAllowCredits, createAccountCreditsStore, creditAccountFor, creditAccounts,
-    creditSourceFacts, CLAUDE_USAGE_URL } from '../modules/account_credits.js';
+    CLAUDE_USAGE_URL } from '../modules/account_credits.js';
 import { accountResourcesMarkup } from '../modules/account_resources.js';
 
 const codex = { harnessId: 'codex', profileId: 'work', mode: 'native_credits', payerId: 'payer-938472',
@@ -45,6 +45,8 @@ test('empty is known, malformed settings are not: no filtering, truthy booleans 
     await gw.store.read();
     assert.equal(gw.store.state.read, 'failed');
     assert.doesNotMatch(gw.html(), />Off<|>On<|data-credit-allow|data-credit-revoke/);
+    assert.match(accountResourcesMarkup(row, null, { credits: gw.store.state }),
+        /<dt>Credit settings<\/dt><dd>Last read failed: Unreadable list of credit settings\.<\/dd>/);
 });
 
 test('native payer has Off/On, while uncertain and old engines do not invent controls', () => {
@@ -265,7 +267,8 @@ test('failed readback keeps its own reason and blocks resending until a successf
     assert.match(gw.html(), /The setting could not be checked again/);
     assert.doesNotMatch(gw.html(), /data-credit-allow/);
     assert.match(gw.html(), /Credit settings could not be read/);
-    assert.deepEqual(creditSourceFacts(row, gw.store.state)[0], ['Credit settings', 'Last read failed: Readback still down']);
+    assert.match(accountResourcesMarkup(row, null, { credits: gw.store.state }),
+        /<dt>Credit settings<\/dt><dd>Last read failed: <span data-i18n-authored>Readback still down<\/span><\/dd>/);
     assert.equal(await gw.store.set(original, true), null);
     await gw.store.read();
     assert.deepEqual(gw.notices, ['read again'], 'the later check that shows the change still tells other windows');
@@ -313,10 +316,11 @@ test('one confirmed save can resolve another row’s pending readback without a 
 test('a definite engine refusal is shown without raw code, and 501 removes write controls', async () => {
     for (const [status, label] of [[403, /administrator/], [401, /Access to this setting was denied/],
         [501, /This engine cannot change credit settings/]]) {
-        const gw = gateway(read(codex), reply(status, {}));
+        const gw = gateway(read(codex), reply(status, { error: 'Opaque refusal from Profile-Example' }));
         await gw.store.read();
         await gw.store.set(gw.here(), true);
         assert.match(gw.html(), label);
+        assert.doesNotMatch(gw.html(), /Profile-Example/);
         assert.equal(buttons(gw.html()).allow, status !== 501);
         assert.deepEqual(gw.methods(), ['GET', 'PATCH']);
     }
@@ -444,4 +448,8 @@ test('credits and included usage are separate facts in the same Resources panel'
     assert.match(html, /data-credit-revoke/);
     assert.ok(html.indexOf('Reset options') < html.indexOf('Credits after included usage'));
     assert.ok(html.indexOf('Credits after included usage') < html.indexOf('Source details'));
+    const blocked = accountResourcesMarkup(row, payload, { credits: { read: 'ok',
+        accounts: [{ ...on, eligible: false, reason: 'provider_spending_blocked' }] } });
+    assert.match(blocked, /<dt>Credit mode<\/dt><dd><span data-i18n-authored>native_credits · provider_spending_blocked<\/span><\/dd>/);
+    assert.match(blocked, /<div class="resource-age">The provider has blocked extra spending\.<\/div>/);
 });

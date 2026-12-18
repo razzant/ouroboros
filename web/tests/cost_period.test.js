@@ -345,6 +345,10 @@ test('credit selections keep separate rows after a payer change and say nothing 
     const body = () => [...table().querySelector('tbody').children];
     const [first, second] = body();
     assert.deepEqual(body().map((row) => row.children[0].textContent), ['codex · work · …aa12123', 'codex · work · …ba12123']);
+    assert.deepEqual(body().map((row) => row.children.map(cell => cell.hasAttribute('data-i18n-authored'))),
+        [[true, false], [true, false]], 'only the account identity bypasses the translation overlay');
+    assert.deepEqual(table().querySelectorAll('th').map(cell => [cell.textContent, cell.closest('[data-i18n-authored]')]),
+        [['Account', null], ['Selections', null]]);
     assert.ok(host.textContent.includes('whether a charge occurred'));
     assert.equal(host.querySelector('.costs-period-note').textContent, 'No entries in the model breakdown for this period.');
     assert.equal(costPeriodPresentation(view).state, 'available');

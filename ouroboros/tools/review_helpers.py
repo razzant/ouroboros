@@ -231,6 +231,7 @@ def emit_review_usage(
         event = {
             "type": "llm_usage",
             "task_id": getattr(ctx, "task_id", "") or "",
+            "ts": utc_now_iso(),  # when the review's call was accounted: the supervisor dates progress by it
             "root_task_id": root_task_id,
             "parent_task_id": parent_task_id,
             "model": "" if session and split is not None else model,

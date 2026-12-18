@@ -1,5 +1,5 @@
 // The Logs task card settles its headline only on the typed task_done frame.
-// The supervisor bus serves control before telemetry, so a task's late tool or
+// Control and telemetry run independently, so a task's late tool or
 // round frame — with its own `done` / `error` phase — can arrive after its
 // task_done. Such a frame stays a timeline row; it neither latches the card
 // mid-task (a finished tool is not a finished task) nor rewrites the settled

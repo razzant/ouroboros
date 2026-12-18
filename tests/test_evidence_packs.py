@@ -715,12 +715,17 @@ class _FakeChild:
         self.pid = 4242
         self.stdout = io.BytesIO(payload)
         self.killed = threading.Event()
+        self.waited = False
 
     def kill(self):
         self.killed.set()
 
     def wait(self):
+        self.waited = True
         return -9 if self.killed.is_set() else 0
+
+    def poll(self):  # like Popen: no exit code before somebody waited for it
+        return self.wait() if self.waited else None
 
 
 def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypatch):

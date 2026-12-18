@@ -371,6 +371,60 @@ def test_automatic_memory_views_show_ordinary_program_words_but_only_locate_a_la
         assert row["agent_note_text"] in explicit
 
 
+@pytest.mark.parametrize("other_room", [False, True], ids=["own", "other"])
+def test_late_letter_pointer_gives_no_sealing_credit_until_the_exact_read_is_delivered(tmp_path, other_room):
+    from dataclasses import replace
+
+    from ouroboros import chat_chain, dialogue_store, memory_reading as reading, memory_view as mv
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.memory_view_job import canonical_view
+    from ouroboros.memory_view_work import model_room
+    from ouroboros.tool_call_log import _ACTIVE_CALL
+    from ouroboros.tools.chronicle import _memory_read, publish_covered_page
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    rooms = shared.world(tmp_path)
+    ordinary = {**_program_row(), "agent_note_text": "An ordinary visible program letter."}
+    late = {**_program_row(late=True), "ts": "2026-11-23T00:03:00Z"}
+    for row in (ordinary, late):
+        dialogue_store.append(tmp_path, "chat", row)
+    focus = rooms["beta"] if other_room else 1
+    task = {"id": "letter-reader", "chat_id": focus}
+    snapshot = mv.capture_memory_view(tmp_path, task, replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(focus)))
+    snapshot = mv.snapshot_from_json(mv.snapshot_json(snapshot))
+    system, data = model_room(snapshot, mv.FULL_VIEW)
+    assert ordinary["agent_note_text"] in data and "Late program message retained" in system
+    assert late["agent_note_text"] not in system + data
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="letter-reader", current_chat_id=focus)
+    ctx.context_fit_plan = SimpleNamespace(
+        core=SimpleNamespace(memory_view=canonical_view(snapshot)),
+        projection=lambda _mode: SimpleNamespace(memory_facts={"floor": {"forms_version": FORMS_VERSION, "addressed": []}}),
+    )
+    reading.note_view(ctx)
+    journal = ChronicleStore(tmp_path)
+    ordinary_addr, late_addr = (chat_chain.format_address(chat_chain.row_address(row)) for row in (ordinary, late))
+    result, covers, *_ = publish_covered_page(tmp_path, journal, shared.MIND, "1", "The visible letter.",
+        {"from": ordinary_addr, "to": late_addr}, reader=ctx)
+    assert result.ok and covers["rows"] == [chat_chain.source_row_id(ordinary)]
+
+    exact = {"from": late_addr, "to": late_addr}
+    call = _ACTIVE_CALL.set({"tool_call_id": "read-late-letter"})
+    try:
+        returned = _memory_read(ctx, room_id="1", rows=True, **exact)
+    finally:
+        _ACTIVE_CALL.reset(call)
+    assert late["agent_note_text"] in returned
+    with pytest.raises(NotShown):
+        publish_covered_page(tmp_path, journal, shared.MIND, "1", "Not shown yet.", exact, reader=ctx)
+    reading.note_view(ctx, messages=[{"role": "tool", "tool_call_id": "read-late-letter", "content": returned}])
+    result, covers, *_ = publish_covered_page(tmp_path, journal, shared.MIND, "1", "The source letter.", exact, reader=ctx)
+    assert result.ok and covers["rows"] == [chat_chain.source_row_id(late)]
+
+
 def test_first_hour_does_not_count_program_mail_as_owner_speech(tmp_path):
     from ouroboros import dialogue_store
 

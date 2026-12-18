@@ -20,9 +20,15 @@ owner modules (e.g. ``update_merge.managed_update_constitution_present``,
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+from functools import cache
+from itertools import product
+from math import prod
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ouroboros.git_observation import git_directory_scan_warning, local_git_objects, nul_git_rows
 from supervisor import git_ops as _g
 from supervisor import update_candidate as _uc
 from supervisor.update_carriers import resolve_carrier_conflicts
@@ -133,6 +139,259 @@ def _release_planning_worktree(tmp_wt: str, ended: bool) -> None:
     shutil.rmtree(os.path.dirname(tmp_wt), ignore_errors=True)
 
 
+_RULE_VIEW_LIMIT = 16  # Independently cover each rule ancestry in the same set of views.
+_RULE_MARKER_WIDTH = 32  # Different from Git's default; reject any literal copy of our framing.
+_RULE_HUNK_MARKERS = {
+    marker * _RULE_MARKER_WIDTH + label: marker
+    for marker, label in ((b"<", b" local"), (b"|", b" base"), (b"=", b""), (b">", b" incoming"))
+}
+
+
+def _rule_choice_slots(paths, *, count_choices=None) -> tuple[dict[bytes, int], list[bytes]]:
+    """Pack choices along each ancestry. A slot plus one is its stride through the shared views."""
+    from supervisor.git_ignore_transition import _fold_path, is_attribute_path, is_ignore_path
+    from supervisor.git_ops_rescue import _transition_git, _transition_rule_file
+
+    repo = Path(_g.REPO_DIR).resolve()
+    git, env = _transition_git(repo)
+    _, excludes = _transition_rule_file(git, repo, env, "core.excludesFile", "ignore")
+    _, attributes = _transition_rule_file(git, repo, env, "core.attributesFile", "attributes")
+    configured = tuple(_fold_path(raw) for raw in (excludes, attributes) if raw)
+    groups: dict[str, list[bytes]] = {}
+    for raw in sorted(paths):
+        name = _fold_path(raw)
+        global_rule = any(name == rule or name.startswith(rule + "/") or rule.startswith(name + "/")
+                          for rule in configured)
+        if global_rule or is_ignore_path(raw) or is_attribute_path(raw):
+            scope = "" if global_rule else name.rpartition("/")[0]
+            groups.setdefault(scope, []).append(raw)
+
+    slots, used, unproved = {}, {}, []
+    for scope, names in sorted(groups.items()):
+        parts = scope.split("/") if scope else ()
+        inherited = prod(used.get("/".join(parts[:depth]), 1) for depth in range(len(parts)))
+        stride = inherited
+        for raw in names:
+            count, complete = count_choices(raw) if count_choices else (2, True)
+            fits = stride * count <= _RULE_VIEW_LIMIT
+            if not complete or not fits:
+                # An empty path denotes repository-wide uncertainty. The late guard
+                # checks the real ignored inventory there, or only below this scope.
+                unproved.append(raw.rpartition(b"/")[0] if scope else b"")
+            if fits:
+                slots[raw] = stride - 1
+                stride *= count
+        used[scope] = stride // inherited
+    return slots, unproved
+
+
+def _resolved_rule_hunk_choices(framed: bytes, actual: bytes, conflicts: int) -> tuple[bytes, ...] | None:
+    """Translate only merge-file's own frames, witnessing every other line in the real merge."""
+    generated, observed = framed.split(b"\n"), actual.split(b"\n")
+    if len(generated) != len(observed):
+        return None
+    sections = [([],)]
+    current = sections[0][0]
+    width, seen = 0, 0
+    for line, real in zip(generated, observed):
+        marker = _RULE_HUNK_MARKERS.get(line.removesuffix(b"\r"))
+        if marker is None:
+            if line != real:
+                return None
+            if current is not None:
+                current.append(line)
+            continue
+        real = real.removesuffix(b"\r")
+        size = len(real) - len(real.lstrip(marker))
+        suffix = real[size:]
+        if marker == b"<":
+            if width:
+                return None
+            width = size
+            seen += 1
+            sections.append(([], []))
+            current = sections[-1][0]
+        framed_line = suffix == b"" if marker == b"=" else suffix.startswith(b" ")
+        if not width or size != width or not framed_line:
+            return None
+        if marker == b"|":
+            current = None
+        elif marker == b"=":
+            current = sections[-1][1]
+        elif marker == b">":
+            width = 0
+            sections.append(([],))
+            current = sections[-1][0]
+    if width or seen != conflicts:
+        return None
+    return tuple(b"\n".join(line for section in choice for line in section) for choice in product(*sections))
+
+
+def _conflicted_rule_hunks(tmp_wt, tree, path, stages, write_git, merge_style_args):
+    """Return ordinary per-hunk resolutions plus their stage data, or unproved when replay differs."""
+    import tempfile
+
+    regular = (b"100644", b"100755")
+    if any(stage not in stages or stages[stage][0] not in regular for stage in (b"2", b"3")):
+        return (), ()  # Only whole-sided choices for deletion and type conflicts.
+    base = stages.get(b"1")
+    oids = (stages[b"2"][1], base[1] if base and base[0] in regular else b"", stages[b"3"][1])
+    names = [oid.decode("ascii") for oid in oids] + [f"{tree}:{os.fsdecode(path)}"]
+    contents = []
+    with local_git_objects():
+        for name in names:
+            if not name:
+                contents.append(b"")  # Git's add/add common base.
+                continue
+            rc, data, error = _uc._git_run(["git", "-C", tmp_wt, "cat-file", "blob", name], text=False)
+            if rc or error:
+                return None, ()
+            contents.append(data)
+    ours, ancestor, theirs, actual = contents
+    if actual in (ours, theirs) and not any(line.startswith(b"<") for line in actual.split(b"\n")):
+        return (), ()  # Whole side, without a possible Git conflict opener.
+    if (base and not oids[1]) or any(
+            line.removesuffix(b"\r") in _RULE_HUNK_MARKERS for data in contents[:3] for line in data.split(b"\n")):
+        return None, ()
+    style_args = merge_style_args()
+    if style_args is None:
+        return None, ()
+    # Lifetime follows the enclosing planning worktree's writer custody.
+    scratch = Path(tempfile.mkdtemp(prefix="rule-hunks-", dir=Path(tmp_wt).parent))
+    inputs = [scratch / label for label in ("local", "base", "incoming")]
+    for name, data in zip(inputs, (ours, ancestor, theirs)):
+        name.write_bytes(data)
+    rc, framed, error = write_git(["git", "-C", tmp_wt, "merge-file", "-p", *style_args,
+                                  f"--marker-size={_RULE_MARKER_WIDTH}", "-L", "local", "-L", "base", "-L",
+                                  "incoming", *map(str, inputs)], text=False)
+    if error or not 1 <= rc <= _RULE_VIEW_LIMIT.bit_length() - 1:
+        return None, ()
+    return _resolved_rule_hunk_choices(framed, actual, rc), (ours, theirs)
+
+
+def _project_rule_choices(tmp_wt, tree, paths, write_git):
+    """Check whole sides as well as combinations taken from the actual merge's conflicting hunks."""
+    options = {}
+
+    @cache
+    def merge_style_args():
+        rc, style, error = _uc._git_run(["git", "-C", tmp_wt, "config", "--get", "merge.conflictStyle"])
+        if rc == 1 and not error:
+            return ()
+        if rc or error:
+            return None
+        style = style.lower()
+        if style == "merge":
+            return ()
+        return (f"--{style}",) if style in ("diff3", "zdiff3") else None
+
+    def load(path):
+        stages = paths[path]
+        whole = [stages.get(stage) for stage in (b"2", b"3")]
+        hunks, side_bytes = _conflicted_rule_hunks(tmp_wt, tree, path, stages, write_git, merge_style_args)
+        # Keep unmaterialized hunk bytes until the ancestry's choice budget is known.
+        options[path] = list(dict.fromkeys(whole + [data for data in (hunks or ()) if data not in side_bytes]))
+        return len(options[path]), hunks is not None
+
+    slots, unproved = _rule_choice_slots(paths, count_choices=load)
+    if not slots:
+        return (), unproved
+    for path in slots:
+        for index, choice in enumerate(options[path]):
+            if isinstance(choice, bytes):
+                rc, blob, _ = write_git(["git", "-C", tmp_wt, "hash-object", "-w", "--stdin", "--no-filters"],
+                                        input_data=choice, text=False)
+                blob = blob.strip()
+                if rc or len(blob) != len(tree):
+                    raise ValueError(f"could not store a conflicted rule projection (Git exit {rc})")
+                options[path][index] = (paths[path][b"2"][0], blob)
+
+    # Reuse the normalized scratch index; it has no remaining consumers.
+    removals = [b"0 " + b"0" * len(tree) + b"\t" + path for path in slots]
+    packed = [(path, slot + 1, options[path]) for path, slot in slots.items()]
+    sides = []
+    for view in range(max(stride * len(choices) for _path, stride, choices in packed)):
+        entries = removals.copy()
+        for path, stride, choices in packed:
+            if entry := choices[view // stride % len(choices)]:
+                mode, blob = entry
+                entries.append(mode + b" " + blob + b"\t" + path)
+        rc, _, _ = write_git(["git", "-C", tmp_wt, "update-index", "-z", "--index-info"],
+                             input_data=b"\0".join(entries) + b"\0", text=False)
+        if rc:
+            raise ValueError(f"could not overlay conflicted ignore rules (Git exit {rc})")
+        rc, side, _ = write_git(["git", "-C", tmp_wt, "write-tree"])
+        if rc or not side:
+            raise ValueError(f"could not write the ignore-rule side (Git exit {rc})")
+        sides.append(side)
+    return tuple(dict.fromkeys(sides)), unproved
+
+
+def _carrier_write_paths(tmp_wt: str, target_sha: str) -> list[bytes]:
+    """Live Q8 can write carriers even when the disposable merged index leaves them absent."""
+    from ouroboros.tools.release_sync import CARRIER_SPAN_PATHS
+
+    rc, rows, _ = _uc._git_run(
+        ["git", "-C", tmp_wt, "ls-tree", "--full-tree", "-z", target_sha, "--", "VERSION"], text=False)
+    if rc:
+        raise ValueError(f"Could not verify the target's VERSION carrier (Git exit {rc}).")
+    return [os.fsencode(path) for path in sorted(CARRIER_SPAN_PATHS)] if rows else []
+
+
+def _ignored_merge_projection(tmp_wt: str, write_git) -> dict[str, Any]:
+    """Capture the disposable merge's tracked paths and rule choices, not the live M0."""
+    rc, rows, _ = _uc._git_run(["git", "-C", tmp_wt, "ls-files", "--unmerged", "-z"], text=False)
+    if rc:
+        raise ValueError(f"could not read the merged index (Git exit {rc})")
+    paths: dict[bytes, dict[bytes, tuple[bytes, bytes]]] = {}
+    for row in nul_git_rows(rows):
+        header, _, path = row.partition(b"\t")
+        mode, oid, stage = header.split()
+        if not path or stage not in (b"1", b"2", b"3"):
+            raise ValueError("Git returned an invalid unmerged index entry")
+        oid_len = len(oid)
+        paths.setdefault(path, {})[stage] = (mode, oid)
+    if not paths:
+        raise ValueError("Git returned no unresolved entries for a conflicting merge")
+    worktree_paths, updates, displaced = [], [], []
+    for path, tips in sorted(paths.items()):
+        modes = {mode for stage, (mode, _) in tips.items() if stage != b"1"}
+        if modes == {b"160000"}:
+            # An uninitialized submodule directory cannot tell Git its HEAD; only its path and mode matter here.
+            _, oid = tips[b"2"] if b"2" in tips else tips[b"3"]
+            updates.extend([b"0 " + b"0" * len(oid) + b"\t" + path, b"160000 " + oid + b"\t" + path])
+            continue
+        try:
+            directory = stat.S_ISDIR(os.lstat(os.path.join(tmp_wt, os.fsdecode(path))).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            directory = False
+        if not directory and b"160000" not in modes:
+            worktree_paths.append(path)
+            continue
+        # Leave any merged children intact, and still check the unresolved leaf for collisions.
+        displaced.append(path)
+        updates.append(b"0 " + b"0" * oid_len + b"\t" + path)
+    if updates:
+        rc, _, _ = write_git(["git", "-C", tmp_wt, "update-index", "-z", "--index-info"],
+                             input_data=b"\0".join(updates) + b"\0", text=False)
+        if rc:
+            raise ValueError(f"could not project conflicted entry types (Git exit {rc})")
+    # Only normalize remaining conflicts. A rebuilt index would miss paths force-added by a parent;
+    # a whole-tree add could refresh otherwise resolved gitlinks from the disposable worktree.
+    if worktree_paths:
+        rc, _, _ = write_git(["git", "--literal-pathspecs", "-C", tmp_wt, "add", "-u",
+                              "--pathspec-from-file=-", "--pathspec-file-nul"],
+                             input_data=b"\0".join(worktree_paths) + b"\0", text=False)
+        if rc:
+            raise ValueError(f"could not project unmerged paths (Git exit {rc})")
+    rc, tree, _ = write_git(["git", "-C", tmp_wt, "write-tree"])
+    if rc or not tree:
+        raise ValueError(f"could not build the merged tree projection (Git exit {rc})")
+    sides, unproved = _project_rule_choices(tmp_wt, tree, paths, write_git)
+    return {"_ignored_merge_tree": tree, "_ignored_conflict_trees": sides,
+            "_ignored_displaced_paths": tuple(dict.fromkeys(displaced + unproved))}
+
+
 def plan_managed_update_merge(
     fetch: bool = False, branch: Optional[str] = None, build: bool = False
 ) -> Dict[str, Any]:
@@ -148,10 +407,13 @@ def plan_managed_update_merge(
     object in the shared DB that survives temp-worktree removal, ready for
     ``apply_managed_merge_update`` to land on the live repo. Dirty local work is used
     only to CLASSIFY conflicts (via the synthetic snapshot); it never enters the built
-    commit — the apply path stashes and restores it (owner decision Q1=C)."""
+    commit — the apply path stashes and restores it (owner decision Q1=C).
+    A conflicting build returns private ``_ignored_merge_tree`` and ``_ignored_conflict_trees``
+    for the pre-apply safety check; the materializer still owns the live M0."""
     import tempfile
 
     from ouroboros.update_channels import get_update_channel
+    from supervisor.git_ops_rescue import ignored_transition_refusal
     from supervisor.update_merge_policy import classify_conflicts
     if reason := _g._update_checkout.boot_checkout_refusal(_g.current_repo_dir()):
         return {"available": False, "kind": "unavailable", "error": reason, "reason": "git_checkout_unverified"}
@@ -236,6 +498,7 @@ def plan_managed_update_merge(
             "available": target_sha != base_sha,
             "kind": "unknown",
             "error": status_error or "git status failed",
+            **({"reason": "ignored_files_at_risk"} if git_directory_scan_warning(status_error) else {}),
             **pins,
         }
     local_dirty_count = len([ln for ln in dirty_out.splitlines() if ln.strip()])
@@ -301,6 +564,8 @@ def plan_managed_update_merge(
         # path stashes first and re-plans from a clean tree).
         local_snapshot = base_sha
         if local_dirty_count:
+            if at_risk := ignored_transition_refusal(None):
+                return {**unknown_offer(at_risk), "reason": "ignored_files_at_risk"}
             local_tree, snapshot_error = _uc.worktree_snapshot_tree("HEAD")
             if not local_tree:
                 return unknown_offer(snapshot_error or "worktree snapshot failed")
@@ -365,28 +630,19 @@ def plan_managed_update_merge(
             )
             ended = True
             if failure is not None:
-                if failure.get("base_conflicts"):
-                    # Exotic but real (e.g. file/directory collisions): the local
-                    # snapshot merged cleanly while the committed base does not.
-                    # Route to the assisted lane with the BASE conflict inventory
-                    # instead of refusing forever with kind=unknown.
-                    base_plan = classify_conflicts(failure["base_conflicts"])
-                    return {
-                        "available": True,
-                        "kind": base_plan["kind"] if base_plan["kind"] != "clean" else "unknown",
-                        "auto_mergeable": False,
-                        "doc_conflict_paths": base_plan["doc_conflict_paths"],
-                        "code_conflict_paths": base_plan["code_conflict_paths"],
-                        "hot_code_paths": base_plan["hot_code_paths"],
-                        "local_dirty_count": local_dirty_count,
-                        "local_snapshot": local_snapshot,
-                        "merge_commit": "",
-                        "carrier_resolved_paths": carrier_resolved,
-                        "recommended_strategy": "assisted",
-                        **pins,
-                    }
-                return unknown_offer(failure.get("error") or "could not build merge commit")
+                if not failure.get("base_conflicts"):
+                    return unknown_offer(failure.get("error") or "could not build merge commit")
+                # Dirty snapshot merged cleanly, but the base re-merge found a real conflict.
+                plan = classify_conflicts(failure["base_conflicts"])
+                kind = str(plan["kind"])
             merge_commit = built
+        projected = {}
+        if build and kind == "conflicting":
+            try:
+                projected = _ignored_merge_projection(tmp_wt, write_git)
+                projected["_ignored_displaced_paths"] += tuple(_carrier_write_paths(tmp_wt, target_sha))
+            except ValueError as exc:
+                return {**unknown_offer(str(exc)), "reason": "ignored_files_at_risk"}
         return {
             "available": True,
             "kind": kind,
@@ -401,6 +657,7 @@ def plan_managed_update_merge(
             # Git owns clean merges. Ouroboros is needed only for a real conflict.
             "recommended_strategy": "auto_merge" if kind == "clean" else "assisted",
             **pins,
+            **projected,
         }
     except Exception as exc:  # pragma: no cover — planning is best-effort
         _g.log.warning("plan_managed_update_merge failed", exc_info=True)

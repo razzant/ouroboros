@@ -36,7 +36,7 @@ from ouroboros.work_stop import (
 log = logging.getLogger(__name__)
 
 
-from supervisor.log_addressing import address_ctx_event as _address_ctx
+from supervisor.log_addressing import TASK_LINEAGE_FIELDS, address_ctx_event as _address_ctx
 from supervisor.log_addressing import address_task_event as _address_task_event
 
 
@@ -51,6 +51,8 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
     # Real-progress signal (activity model): a completed LLM round is genuine work,
     # not just process liveness. Stamp last_progress_at so the timeout enforcer keeps
     # an actively-working task alive (distinct from the 30s liveness heartbeat).
+    # The telemetry lane may serve this row long after the round. Main's control close and usage share the
+    # receipt time; other emitters still use their source event time. The spend record keeps its own date.
     _tid = str(evt.get("task_id") or "")
     _running = getattr(ctx, "RUNNING", None)
     if _tid and isinstance(_running, dict):
@@ -59,19 +61,20 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
         # (`_running[_tid] = _m`) would resurrect a task a cross-thread cancel popped
         # between the get and the write; mutating a popped dict is simply harmless.
         if isinstance(_m, dict):
-            _m["last_progress_at"] = time.time()
+            if type(attempt := evt.get("task_attempt")) is int and attempt >= 0:
+                from supervisor.events_worker_reports import note_progress
+
+                note_progress({"ts": evt.get("response_received_at", evt.get("ts")), "task_attempt": attempt},
+                              _m, clock=time.time)
             # Task-tree attribution: the durable llm_usage row declares
             # root/parent/delegation/lane fields. The worker's per-task endpoint
             # (``log_addressing.task_event_queue``) stamps them by value at the
-            # producer, so a usage row handled after its task left RUNNING (the
-            # telemetry lane is served after control) keeps its attribution;
+            # producer, so usage keeps its attribution whether this thread
+            # handles it before or after the task leaves RUNNING;
             # the RUNNING record only fills a gap an older or partial emitter
             # left (emitter-supplied values win).
             _task = _m.get("task") if isinstance(_m.get("task"), dict) else {}
-            for _field in (
-                "root_task_id", "parent_task_id", "delegation_role",
-                "task_group_id", "requested_model_lane", "effective_model_lane",
-            ):
+            for _field in TASK_LINEAGE_FIELDS:
                 if not evt.get(_field) and _task.get(_field):
                     evt[_field] = str(_task.get(_field))
 
@@ -100,8 +103,9 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
     # (``display_projections``), so N events in one drain cost one ledger render
     # and one STATE_LOCK acquisition, never N. The event row (and its live frame)
     # therefore says ``deferred``, not the outcome of that write.
-    ctx.budget_projection_dirty = True
-    projection_update_status = "deferred"
+    from ouroboros.display_projections import mark_budget_dirty
+
+    mark_budget_dirty(ctx)  # thread-safe: the telemetry thread and the loop both arrive here
     # The same pass re-reads this root's live heartbeat figure (``LIVE_ROOT_COSTS``).
     from ouroboros.cost_projection import LIVE_ROOT_COSTS
     LIVE_ROOT_COSTS.mark(getattr(ctx, "DRIVE_ROOT", None), evt.get("root_task_id") or _tid)
@@ -136,7 +140,8 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
         "model_category": evt.get("model_category", "other"),
         "provider": evt.get("provider") or usage.get("provider", ""),
         "source": evt.get("source", ""),
-        **{key: evt[key] for key in ("llm_call_id", "execution_id", "round_id", "round", "session_id") if key in evt},
+        **{key: evt[key] for key in ("llm_call_id", "execution_id", "round_id", "round", "session_id",
+                                    "task_attempt", "execution_owner", "_is_direct_chat") if key in evt},
         **({"session_id": usage["session_id"]} if "session_id" not in evt and usage.get("session_id") else {}),
         **{key: str(evt[key]) for key in REVIEW_ATTRIBUTION_KEYS if evt.get(key)},  # #807: the review wave/slot
         "cost_estimated": bool(evt.get("cost_estimated") or usage.get("cost_estimated")),
@@ -149,7 +154,7 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
         **({"input_token_usage": input_split} if input_split is not None else {}),
         "prompt_cache_ttl": prompt_cache_ttl,
         "accounting_authority": "physical_attempt_ledger",
-        "projection_update_status": projection_update_status,
+        "projection_update_status": "deferred",
         "ledger_attempt_ids": ledger_attempt_ids,
         **({"chat_id": evt["chat_id"]} if evt.get("chat_id") is not None else {}),
         **({"web_search_sources": web_search_sources} if isinstance(web_search_sources, list) and web_search_sources else {}),

@@ -5,7 +5,6 @@ from __future__ import annotations
 from ouroboros.config import NETWORK_WAIT_BACKOFF_MAX_SEC, get_finalization_grace_sec, runtime_setting  # noqa: F401 - get_finalization_grace_sec: legacy monkeypatch seam
 
 import contextlib
-import hashlib
 import pathlib
 import queue
 import time
@@ -17,7 +16,8 @@ import logging
 from ouroboros import model_concurrency, working_checkpoint
 from ouroboros.llm_observability import (
     SendRefusals, _remember_llm_call as _remember_llm_call, answered_receipt, emit_main_call_state as _emit_main_llm_call_state,
-    emit_main_live_log, emit_main_round_finished, failed_call_last, host_step, persist_observed_call,
+    emit_main_live_log, emit_main_round_finished, failed_call_last, fold_retrieval_usage, host_step,
+    persist_observed_call,
     record_main_request, record_main_response, short_error_text as _short_error_text, solve_send_mark, work_attempt,
 )
 from ouroboros.context_timing import timed
@@ -73,7 +73,6 @@ from ouroboros.utils import (
     emit_log_event,
     has_log_sink,
     sanitize_tool_result_for_log,
-    truncate_review_artifact,
     utc_now_iso,
 )
 
@@ -82,79 +81,6 @@ HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
 # What a Main request asks without a planned raise (``MainFitMeasurement.raised_reply_tokens``): the reserve.
 MAIN_LOOP_MAX_TOKENS = MAIN_REPLY_RESERVE_TOKENS
 
-
-# Preserve native retrieval evidence across calls; add_usage only folds numbers.
-# Counts and capped URLs inform review, without retaining titles or snippets here.
-_RETRIEVAL_URL_CAP = 20
-_RETRIEVAL_URL_CHARS = 200
-
-
-def fold_retrieval_usage(accumulated_usage: Dict[str, Any], usage: Dict[str, Any]) -> None:
-    """Accumulate ONE call's native-retrieval facts onto the running usage dict.
-
-    Bounding here is DISCLOSED, never silent (BIBLE P1), on the same three-part contract
-    as ``_outcome_receipts.disclosed_list_projection``: bounded values, an exact
-    ``urls_omitted`` count, and ``urls_identity_sha256`` over the FULL set — which the
-    reviewer-facing projection in ``review_evidence`` then re-uses through that shared
-    helper. This function cannot BE that helper: it is a streaming accumulator folded
-    once per LLM call over a whole task, so it never holds the complete list the
-    one-shot projection takes as input. What it can share, and does, is the per-string
-    bound (the SSOT ``truncate_review_artifact``, so a clipped URL carries its own
-    omission note instead of being silently shortened) and an O(1)-memory rolling chain
-    hash standing in for the full-set hash."""
-    sources = usage.get("web_search_sources")
-    sources = [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
-    server_tool_use = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), dict) else {}
-    try:
-        requests = int(server_tool_use.get("web_search_requests") or 0)
-    except (TypeError, ValueError):
-        requests = 0
-    if not requests and sources:
-        requests = 1  # provider reported citations without a request counter
-    if not requests and not sources:
-        return
-    record = accumulated_usage.get("retrieval")
-    record = record if isinstance(record, dict) else {"web_search_requests": 0, "source_count": 0, "urls": []}
-    record["web_search_requests"] = int(record.get("web_search_requests") or 0) + requests
-    # Total fetched sources, so a `urls` list clipped at the cap stays disclosed.
-    record["source_count"] = int(record.get("source_count") or 0) + len(sources)
-    urls = record.get("urls")
-    urls = list(urls) if isinstance(urls, list) else []
-    # Dedup keys over the FULL RAW url, one per RETAINED entry (stays O(cap) memory).
-    # Round 3: deduping on the RENDERED value silently lost evidence — two DISTINCT
-    # long URLs sharing the retained prefix and length render byte-identically, so the
-    # second was skipped while `urls_omitted` reported 0, i.e. a fetched URL vanished
-    # from evidence promising an exact omission count (BIBLE P1). Raw keys make a
-    # repeat a true repeat and every distinct URL either carried or counted.
-    seen = record.get("urls_dedup_sha256")
-    seen = list(seen) if isinstance(seen, list) else []
-    omitted = int(record.get("urls_omitted") or 0)
-    identity = str(record.get("urls_identity_sha256") or "")
-    for source in sources:
-        raw = str(source.get("url") or "").strip()
-        if not raw:
-            continue
-        # Rolling chain hash over every fetched URL's RAW value (never the rendered one,
-        # which two distinct URLs can share) in arrival order: an O(1)-memory
-        # durable identity of the FULL set (recomputable from the per-call `llm_response`
-        # observability payloads, which keep the raw `usage`), so the bounded list below
-        # stays checkable against what the model actually fetched.
-        identity = hashlib.sha256(f"{identity}\n{raw}".encode("utf-8")).hexdigest()
-        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        if key in seen:
-            continue  # the SAME url fetched again, already carried in `urls`
-        if len(urls) < _RETRIEVAL_URL_CAP:
-            urls.append(truncate_review_artifact(raw, limit=_RETRIEVAL_URL_CHARS))
-            seen.append(key)
-        else:
-            omitted += 1
-    record["urls"] = urls
-    record["urls_dedup_sha256"] = seen
-    # Exact count of fetched URLs the capped list does NOT carry (repeats among the
-    # omitted are counted each time — the identity hash covers the exact full sequence).
-    record["urls_omitted"] = omitted
-    record["urls_identity_sha256"] = identity
-    accumulated_usage["retrieval"] = record
 
 # Per-class retry policy: TRANSIENT provider failures (finish_reason=null glitches, 429/5xx/overloaded)
 # get a larger same-model attempt budget than permanent classes, because the owner deliberately runs
@@ -1105,6 +1031,10 @@ def _prepare_main_messages(
 
     if local_consideration:
         return vision_routing._rewrite(messages, lambda _: "[Image omitted from local letter consideration.]")
+    # Caption leases use the running ordinal, even on a first turn with no _attempt on its input.
+    if task_attempt is None and task_id and (owner := current_model_wait()) is not None:
+        if getattr(owner, "task_id", None) == task_id and not getattr(owner, "closed", False):
+            task_attempt = owner.attempt
     if fresh_attempt:
         vision_routing.clear_start_captions()
     old = legacy_transport_round(accumulated_usage)
@@ -1217,11 +1147,13 @@ def _refuse_attempt(e: BaseException, attempt: int, quota: Any, prior: Any) -> N
 
 def _handle_main_llm_call_exception(
     error: Exception, ctx: _LlmErrorContext, call_identity: Tuple[Any, ...], *, continuation, attempts, quota,
+    response_received_at: str | None,
 ) -> bool:
     """Close the exact call (its Last call too, once its provider provably answered); decide whether the loop stops."""
     _emit_main_llm_call_state(ctx.event_queue, call_identity, "failed",
                               capture=_own_capture(physical_attempt_capture_from_exception(error), ctx.prior_attempt_id),
-                              processing_last=failed_call_last(error, ctx.accumulated_usage))
+                              processing_last=failed_call_last(error, ctx.accumulated_usage),
+                              response_received_at=response_received_at)
     ctx.accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, None)
     propagate_model_control(error)  # Task control never enters provider fallback/retry.
     repeat = TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
@@ -1369,6 +1301,7 @@ def call_llm_with_retry(
     exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
     for attempt in range(first_attempt, transient_budget):
         quota, request_ref = None, {}
+        response_received_at = None
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") if letter else None) or send_options["model_account_override"]
         if send_refused(accumulated_usage, model, use_local, model_role, owner, round_idx, lambda: _deadline_not_dispatched(
@@ -1468,6 +1401,7 @@ def call_llm_with_retry(
                     physical_context=physical_context, candidate_predicate=candidate_predicate if attempt == 0 else None,
                     physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy,
                     canonical_messages=messages, native_source_target=(drive_root, task_id))
+                response_received_at = utc_now_iso()
             quota = None  # A returned response cannot attest a pre-dispatch refusal.
             physical = _own_capture(last_physical_attempt_capture(), prior)
             included = letter.observe(physical, usage) if letter else None
@@ -1497,12 +1431,14 @@ def call_llm_with_retry(
                 {**usage, "llm_call_id": llm_call_id, "execution_id": execution_id,
                  "round_id": round_id, "round": round_idx},
                 cost, category, provider=provider, source="loop", cost_estimated=cost_estimated,
+                response_received_at=response_received_at,
             )
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
             if local_consideration and not included:
                 attempts.close(None, accumulated_usage)
-                _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical, processing_last=answered_receipt(usage))
+                _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
+                                          processing_last=answered_receipt(usage), response_received_at=response_received_at)
                 return None, cost  # the reply is retained above, but cannot act for the original room
             accumulated_usage["_presence_pre_dispatch_only"] = False  # a response has been received
             _replace_response_meta(response_meta_out, usage, msg, later_output_limit=later_output_limit)
@@ -1516,7 +1452,8 @@ def call_llm_with_retry(
                     content=content, tool_calls=tool_calls, request_ref=request_ref,
                     response_ref=response_ref, transient_budget=transient_budget,
                     context_fit_event_fields=context_fit_event_fields, task_attempt=task_attempt, attempts=attempts)
-                _emit_main_llm_call_state(event_queue, call_identity, "failed", processing_last=answered_receipt(usage))
+                _emit_main_llm_call_state(event_queue, call_identity, "failed", processing_last=answered_receipt(usage),
+                                          response_received_at=response_received_at)
                 if (continuation_retry is None or attempt == first_attempt) and not permanent and attempt < transient_budget - 1 and accumulated_usage.keys().isdisjoint((RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY)):
                     if _sleep_within_deadline(min(2.0 ** attempt, _TRANSIENT_BACKOFF_CAP_SEC), deadline_ts):
                         # Only a glitch that is actually retried asks the gateway for a fresh response.
@@ -1548,13 +1485,14 @@ def call_llm_with_retry(
                 "response_ref": response_ref.get("manifest_ref") if response_ref else None,
             }, {"task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt, "model": display_model},
                 usage=usage, message=msg, context_fit_fields=context_fit_event_fields, rounds=accumulated_usage["rounds"], now=utc_now_iso)
-            _emit_main_llm_call_state(event_queue, call_identity, "finished", capture=physical, processing_last=answered_receipt(usage))
+            _emit_main_llm_call_state(event_queue, call_identity, "finished", capture=physical,
+                                      processing_last=answered_receipt(usage), response_received_at=response_received_at)
             return msg, cost
         except UsageAccountingError as e:  # a known pre-send refusal keeps the letter; any other end retires it
             _refuse_attempt(e, attempt, quota, prior)
             if letter: letter.settle(_own_capture(physical_attempt_capture_from_exception(e), prior))
             attempts.close(None, accumulated_usage)
-            _emit_main_llm_call_state(event_queue, call_identity, "failed")
+            _emit_main_llm_call_state(event_queue, call_identity, "failed", response_received_at=response_received_at)
             return changed_repeat_handover(e, lambda: timeout_repeat_blocked(accumulated_usage))  # others re-raise: Monetary/ledger rails are not provider failures.
         except Exception as e:
             _refuse_attempt(e, attempt, quota, prior)
@@ -1595,6 +1533,7 @@ def call_llm_with_retry(
                     plain_request_follows=bool(letter and not local_consideration and getattr(e, "role_order_unrepaired", False)),
                 ),
                 call_identity, continuation=continuation_retry, attempts=attempts, quota=quota,
+                response_received_at=response_received_at,
             ):
                 break
     return _end_unanswered(accumulated_usage, route_caution, exchange)

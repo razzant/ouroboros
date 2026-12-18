@@ -1268,14 +1268,70 @@ def test_refused_admission_warns_the_verified_phone_even_if_opening_read_failed(
     assert not frame.get("progress_meta", {}).get("about_work_task_id")
 
 
-def test_unverified_queued_quiz_context_prevents_the_first_inference(main_loop):
+@pytest.mark.parametrize("retained_but_unreadable", [False, True])
+def test_unverified_queued_quiz_context_prevents_the_first_inference(main_loop, monkeypatch, retained_but_unreadable):
     from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from supervisor import update_quiz_turn
+    from supervisor.terminal_delivery import delivery_id_for
 
     main_loop.ctx.task_metadata = {WAITING_ANSWER_SEQ: 0, "origin_message_ref": {"chat_id": 1}}
+    if retained_but_unreadable:
+        main_loop.ctx.task_metadata["late_answer"] = {}
+        # Drive an accepted interval with one malformed row through the real consumer after the storage seam.
+        monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *a: [{}])
+        monkeypatch.setattr(update_quiz_turn, "_retain_interval", lambda ctx, binding, rows: {"binding": binding, "rows": rows})
     answer, usage, trace = main_loop.run([])
     assert (usage["reason_code"], usage["terminal_origin"], usage["execution_status"]) == (
         "update_quiz_context_unavailable", "host_notice", "infra_failed")
-    assert "could not check for newer words" in answer and main_loop.inputs == []
+    expected = ("The saved messages could not be read, so the task did not run." if retained_but_unreadable else
+                "Your answer was saved, but the task could not check for newer words. It did not run.")
+    assert answer == expected + " You can write your current instructions in the chat."
+    assert main_loop.inputs == []
+    task = {"id": "authored-main", "chat_id": 1, "_is_direct_chat": True}
+    event = prepare_terminal_send_event(main_loop.ctx.drive_root, task, answer, usage, {"text": answer}, presence=False)
+    assert (event["role"], event["terminal_origin"], event["chat_id"]) == ("system", "host_notice", 1)
+    assert event["delivery_id"] == delivery_id_for(task["id"], answer) and "system_type" not in event
+    assert event["terminal_record"] == event["text"] == event["log_text"] == answer
+    assert event["progress_meta"]["notice"] == {
+        "code": "update_quiz_context_unavailable", "template": answer, "values": {}}
+
+
+def test_queued_quiz_without_its_project_basis_publishes_one_terminal_notice(tmp_path, monkeypatch):
+    from ouroboros import agent_task_pipeline, i18n_memory
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
+    from ouroboros.host_notice import notice_line
+    from supervisor import worker_chat_lane
+    from supervisor.message_ingress import _chat_record
+    from supervisor.terminal_delivery import delivery_id_for
+
+    root = tmp_path
+    task = {"id": "queued-refusal", "chat_id": 81, "project_id": "queued-project", "type": "chat",
+            "text": "Keep it in draft.", "metadata": {WAITING_ANSWER_SEQ: 0}, "_is_direct_chat": True}
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=root, repo_dir=root, drive_path=lambda p: root / p),
+                            memory=None, llm=None, tools=SimpleNamespace(_ctx=None))
+    monkeypatch.setattr(agent_task_pipeline, "_run_post_task_processing_async", lambda *a, **kw: None)
+    with pytest.raises(worker_chat_lane.ConversationRefusal, match="update_quiz_project_unavailable") as refused:
+        worker_chat_lane.prepare_conversation_task(actor, task, root)
+    frames = queue_mod.Queue()
+    worker_chat_lane.refusal_terminal(actor, task, refused.value, frames)
+    [frame] = [event for event in frames.queue if event.get("type") == "send_message"]
+    english = ("The saved answer could not start in its original Project. Check its folder, then write your "
+               "current instructions in the chat.")
+    stored = load_task_result(root, task["id"])
+    assert (stored["status"], stored["reason_code"], stored["result"]) == (
+        "failed", "update_quiz_project_unavailable", english)
+    assert (frame["chat_id"], frame["role"], frame["terminal_origin"]) == (81, "system", "host_notice")
+    assert frame["delivery_id"] == delivery_id_for(task["id"], english) and "system_type" not in frame
+    assert frame["terminal_record"] == frame["text"] == english
+    translated = "Не удалось запустить задачу в исходном проекте."
+    i18n_memory.update_memory(root, "ru", lambda doc: (
+        i18n_memory.apply_generated(doc, {english: {"text": translated}}, model="test"), doc)[1], create=True)
+    _, record = _chat_record(frame["role"], frame["chat_id"], 0, frame["text"], drive_root=root,
+                             message_meta=frame["progress_meta"])
+    assert notice_line(record, "ru", drive_root=root) == translated
+    assert notice_line(record, "en", drive_root=root) == english
+    assert task["text"] == "Keep it in draft."
 
 
 def _seed(runtime):
@@ -1510,14 +1566,15 @@ def test_this_applies_cuts_do_not_revoke_a_deferred_quiz_save_already_in_flight(
 def test_smart_apply_preserves_quiz_deferral_until_the_assisted_resolver_opens_chat(apply_gate, monkeypatch):
     from ouroboros.gateway import control
     from ouroboros.tools import review_admission
-    from supervisor import git_ops, queue_snapshot, update_merge, worker_chat_lane
+    from supervisor import git_ops, git_ops_rescue, queue_snapshot, update_merge, worker_chat_lane
 
     runtime, lane, notices = apply_gate
     root = runtime.root
     _cut(root, runtime)
     tx_seen = {}
     base, target = "a" * 40, "b" * 40
-    plan = {"base_sha": base, "target_sha": target, "local_snapshot": base}
+    plan = {"base_sha": base, "target_sha": target, "local_snapshot": base,
+            "_ignored_merge_tree": "c" * 40, "_ignored_conflict_trees": (), "_ignored_displaced_paths": ()}
     tx = {"phase": "stashing_local_work", "pre_update_sha": base, "pre_update_branch": "ouroboros"}
 
     def answer(quiz_id):
@@ -1542,8 +1599,9 @@ def test_smart_apply_preserves_quiz_deferral_until_the_assisted_resolver_opens_c
         return "resolved-fixture"
 
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", dict)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_args: None)
+    # The synthetic plan has no Git checkout; exercise the resolver and quiz handoff.
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda _branch, _reason: (str(root / "rescue"), ""))
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_a, **_k: "")
     monkeypatch.setattr(control.update_progress, "advance", lambda *_args: None)
     monkeypatch.setattr(queue_snapshot, "saved_queue_ready", lambda: True)
     monkeypatch.setattr(review_admission, "managed_update_wave_estimate", lambda _budget: {})

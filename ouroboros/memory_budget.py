@@ -138,6 +138,7 @@ def _capture(root, settings):
     from ouroboros.chronicle_store import capture as chronicle_capture
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.memory import Memory
+    from ouroboros.memory_inventory import tail_read_plan
     from ouroboros.nano_budget_reference import web_reference_ingress
     from ouroboros.route_choice import following_route
     from ouroboros.routing_wait import routing_contract_for_turn
@@ -170,7 +171,7 @@ def _capture(root, settings):
         capture = {"settings": settings, "baseline_names": {*default_on_names(repo / "skills"), "anti-slop"},
                    "knowledge_stamp": stamp[0], "subagent_catalog": helpers,
                    "baseline_tool_names": set(), "registry": registry}
-        with chronicle_capture(root, tail="terminal", read_only=True):
+        with chronicle_capture(root, tail="terminal", read_only=True, view_plan=tail_read_plan()):
             core = context._capture_context_core(env, memory, task, None, ctx, registry, budget_capture=capture)
         if _memory_revision(root, memory) != stamp:
             raise MeasurementUnavailable("memory_snapshot_changed")

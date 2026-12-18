@@ -758,6 +758,7 @@ def test_restore_after_a_received_owner_restart_keeps_the_older_body_its_restric
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")  # synthetic switch, not a checkout test
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)

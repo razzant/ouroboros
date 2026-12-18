@@ -1560,8 +1560,8 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
       with ×N, first..last timestamps/addresses; different Details/instruction, human repeats,
       signed host words, and agent notes never coalesce.
     - Other conversations show standalone host notices (coalesced) without creating page debt.
-    - memory_reading expands all coalesced positions into order but credits ONLY the shown newest
-      representative in whole_positions (BIBLE P1 whole-read rule); partial sealing recomputes cleanly.
+    - memory_reading credits ONLY the shown newest representative in whole_positions (BIBLE P1
+      whole-read rule); partial sealing recomputes cleanly.
     """
     from ouroboros import host_notice, memory_floor as mf, memory_reading as mr
     from ouroboros import memory_view_conversation_forms as conv_forms
@@ -1727,12 +1727,24 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert drift_a_item["pos"] == drift_a_item["positions"][-1]
     whole_pos = set(mr.whole_positions(snap.room, {}))
     assert drift_a_item["pos"] in whole_pos
+    from tests.test_memory_reading_follows_delivery import _ctx, _room_shown
+
+    reading_context = _ctx(snap)
+    mr.note_view(reading_context)
+    spans = _room_shown(reading_context, "1")["spans"]
+    assert mr.inside(spans, drift_a_item["pos"])
     for earlier_pos in drift_a_item["positions"][:-1]:
         assert earlier_pos not in whole_pos, "unshown coalesced members must not count as read whole"
-    raw_order = [p for it in snap.room["lane1"] for p in (it.get("positions") or (it["pos"],))]
-    spans = mr.runs(raw_order, whole_pos)
-    for earlier_pos in drift_a_item["positions"][:-1]:
-        assert not mr.inside(spans, earlier_pos), "runs() must break at unshown coalesced members"
+        assert not mr.inside(spans, earlier_pos), "the delivered view must leave every omitted occurrence unread"
+
+    [remote_repeat] = [word for word in main_data["rooms"]["1"]["host"] if word.get("occurrences") == 3]
+    reading_context = _ctx(proj_snap)
+    for projected in (reading_context, _ctx(proj_snap, [("F6g", [main_group["key"]])])):
+        mr.note_view(projected)
+        drawn = _room_shown(projected, "1")["drawn"]
+        assert mr.inside(drawn, remote_repeat["pos"])
+        assert not any(mr.inside(drawn, pos) for pos in remote_repeat["positions"][:-1])
+        assert "1" not in mr.stamp(mr.record_of(projected)).get("reads", {})
 
     # 4) Partial seal recomputes cleanly without bridging sealed boundary:
     # Seal through the first owner row (ts 1..4), which covers the 1st of the 3 drift_a rows;
@@ -1756,3 +1768,33 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert text_after.count("Repeated ×2,") == 2  # surviving 2 drift_a + 2 drift_b
     assert "Brand new future host condition without allowlist" in text_after
 
+    from ouroboros.tools.chronicle import publish_covered_page
+
+    # The second occurrence is still open after the first seal; the old projection showed the third alone.
+    journal = ChronicleStore(root)
+    middle, final = (chat_chain.source_row_id(row) for row in (rows[4], rows[7]))
+    result, covers, facts, *_ = publish_covered_page(root, journal, shared.MIND, "1", "The shown drift notice.",
+        {"from": _addr(rows[4]), "to": remote_repeat["address"]}, reader=reading_context)
+    assert result.ok and final in covers["rows"] and middle not in covers["rows"]
+    assert middle not in journal.sealed_row_refs("1") and facts["left_open"]["not shown to this writer whole or read"]
+
+
+def test_read_span_lookup_does_not_walk_the_list_to_construct_an_index():
+    from ouroboros.memory_reading import inside
+
+    class Spans:
+        reads = 0
+
+        def __len__(self):
+            return 4096
+
+        def __getitem__(self, index):
+            if index >= len(self):
+                raise IndexError(index)
+            self.reads += 1
+            return 3 * index, 3 * index + 1
+
+    spans = Spans()
+    assert inside(spans, 3073) and not inside(spans, 3074)
+    assert spans.reads < 32
+    assert inside(spans, 4, starts=range(0, 12288, 3)) and not inside(spans, 5, starts=range(0, 12288, 3))

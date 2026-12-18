@@ -525,6 +525,7 @@ def _kept_alone(q, task_id, claim, stored):
 
 def _finish_replay(q, task_id, claim, stored):
     """The cancelled write committed before an interruption: finish what follows it, once, from that record."""
+    from supervisor.cancel_publication import with_terminal_parent
     from supervisor.ended_work_helpers import stop_closed_runs, stored_helper_lineage
     from supervisor.task_lifecycle import _settle_intent
 
@@ -535,7 +536,8 @@ def _finish_replay(q, task_id, claim, stored):
             q.persist_queue_snapshot(reason="cancel_pending")
         return CANCEL_FAILED
     _settle_intent(q, task_id, outcome=CANCEL_CANCELLED, detail="expired deadline closed", intent=claim)
-    q._emit_cancel_task_done(residual[0] if residual else {**stored_helper_lineage(stored), "id": task_id}, task_id)
+    task = with_terminal_parent(residual[0], stored) if residual else {**stored_helper_lineage(stored), "id": task_id}
+    q._emit_cancel_task_done(task, task_id)
     if residual:
         q.persist_queue_snapshot(reason="cancel_pending")
     return CANCEL_CANCELLED

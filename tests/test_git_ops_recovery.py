@@ -260,7 +260,7 @@ def test_git_capture_default_timeout_is_unbounded(monkeypatch, tmp_path):
     communicate = subprocess.Popen.communicate
 
     def observed(proc, *args, **kwargs):
-        if proc.args[1:] == ["status", "--porcelain"]:
+        if proc.args[1:] == ["status", "--porcelain", "--untracked-files=all"]:
             waits.append((proc, kwargs.get("timeout"), proc in shell_process._active_subprocesses, proc.stdin))
         return communicate(proc, *args, **kwargs)
 
@@ -272,6 +272,58 @@ def test_git_capture_default_timeout_is_unbounded(monkeypatch, tmp_path):
     [(proc, timeout, published, stdin)] = waits
     assert (timeout, published, stdin) == (None, True, None), "unbounded, published, stdin not replaced"
     assert proc not in shell_process._active_subprocesses and shell_process._spawning_subprocesses == 0
+
+
+@pytest.mark.parametrize("stderr, expected", [
+    (b"warning: could not open directory 'notes/': Permission denied\n", 1),
+    (b"warning: an unrelated diagnostic\n", 0),
+])
+@pytest.mark.parametrize("form, untracked", [
+    (["git", "status", "--porcelain"], "--untracked-files=all"),
+    (["git", "--no-optional-locks", "status", "--porcelain"], "--untracked-files=normal"),
+])
+def test_git_status_discloses_an_incomplete_directory_scan(monkeypatch, tmp_path, stderr, expected, form, untracked):
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setenv("LANGUAGE", "de")
+
+    def bounded(cmd, *, timeout, cwd, env, text):
+        assert (cmd, cwd, text) == ([*form, untracked], tmp_path, False)
+        assert env["LANGUAGE"] == env["LC_ALL"] == "C"
+        return 0, b"?? note-\xff\n", stderr
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", bounded)
+    assert git_ops.git_capture(form) == (
+        expected, "" if expected else r"?? note-\xff", stderr.decode().strip(),
+    )
+
+
+def test_git_capture_status_forms_override_display_settings(tmp_path, monkeypatch):
+    """Both status forms override a repo's status.showUntrackedFiles display setting;
+    the active host proof expands every hidden entry while the passive Updates read
+    keeps Git's collapsed directory counters."""
+    repo, _first, _second = _history_repo(tmp_path)
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "notes").mkdir()
+    (repo / "notes" / "draft.txt").write_text("draft\n", encoding="utf-8")
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+
+    assert git_ops.git_capture(["git", "status", "--porcelain"]) == (0, "?? notes/draft.txt", "")
+    assert git_ops.git_capture(["git", "--no-optional-locks", "status", "--porcelain"]) == (0, "?? notes/", "")
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_git_stash_apply_capture_preserves_exit_and_escapes_binary_diagnostics(monkeypatch, tmp_path, returncode):
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    argv = ["git", "stash", "apply", "a" * 40]
+
+    def bounded(cmd, *, timeout, cwd, env, text):
+        assert (cmd, cwd, text) == (argv, tmp_path, False)
+        return returncode, b"dirty: note-\xff\n", b"warning: could not open directory 'notes-\xfe/'\n"
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", bounded)
+    assert git_ops.git_capture(argv) == (
+        returncode, r"dirty: note-\xff", r"warning: could not open directory 'notes-\xfe/'",
+    )
 
 
 @pytest.mark.parametrize(("error_type", "timeout"), [
@@ -580,7 +632,7 @@ def test_supervisor_git_uses_launcher_selected_executable(monkeypatch, chosen_gi
 
 def test_bounded_git_process_kills_tree_and_is_panic_tracked(monkeypatch):
     import ouroboros.platform_layer as platform_layer
-    from ouroboros.tools import shell
+    from ouroboros.tools import shell_process
 
     killed = []
 
@@ -596,7 +648,7 @@ def test_bounded_git_process_kills_tree_and_is_panic_tracked(monkeypatch):
             self.calls = 0
 
         def communicate(self, input=None, timeout=None):
-            assert self in shell._active_subprocesses
+            assert self in shell_process._active_subprocesses
             self.calls += 1
             if self.calls == 1:
                 raise subprocess.TimeoutExpired(["git", "status"], timeout)
@@ -619,7 +671,7 @@ def test_bounded_git_process_kills_tree_and_is_panic_tracked(monkeypatch):
     assert "timed out" in stderr
     assert "partial diagnostic" in stderr
     assert killed == [proc]
-    assert proc not in shell._active_subprocesses
+    assert proc not in shell_process._active_subprocesses
 
 
 def test_rescue_git_capture_bounds_with_rescue_timeout(monkeypatch):

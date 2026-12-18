@@ -1392,30 +1392,35 @@ def _result_entry(root: pathlib.Path, task_id: str) -> dict:
 def stamp_facts(root: Any, task_ids: Iterable[Any], *, rows: Iterable[Any] = ()) -> dict[str, dict]:
     """The host's facts about each task, keyed by task id in the order asked: a page's stamp.
 
-    Per task, first match wins: its terminal projection row, then its host facts row
-    (both among ``rows``, the page's already-read ``(address, row[, pos])`` entries;
-    a repeated row of one task takes the last), then the strict task result (the
-    file never moves), else ``not_recorded``. There is no pass over the chat chain.
+    Prefer a terminal projection to a host facts row among the page's already-read
+    ``(address, row[, pos])`` entries, then the strict task result (the file never moves),
+    then ``not_recorded``. Within a class use the greatest stream position; if the
+    positions tie or either is absent, take the later input. Never scan the chat chain.
     """
-    terminal: dict[str, tuple] = {}
-    host_facts: dict[str, tuple] = {}
+    terminal: dict[str, tuple[int | None, Any, dict]] = {}
+    host_facts: dict[str, tuple[int | None, Any, dict]] = {}
     for entry in rows:
         address, row = entry[0], entry[1]
         task = str(row.get("task_id") or "")
         if row.get("type") != "task_summary" or not task:
             continue
-        if row.get("summary_kind") in _TERMINAL_SUMMARIES:
-            terminal[task] = (address, row)
-        elif row.get("summary_kind") == "host_task_facts":
-            host_facts[task] = (address, row)
+        kind = row.get("summary_kind")
+        if kind in _TERMINAL_SUMMARIES:
+            bucket = terminal
+        elif kind == "host_task_facts":
+            bucket = host_facts
+        else:
+            continue
+        pos = entry[2] if len(entry) >= 3 and isinstance(entry[2], int) else None
+        previous = bucket.get(task)
+        if previous is None or pos is None or previous[0] is None or pos >= previous[0]:
+            bucket[task] = (pos, address, row)
     facts: dict[str, dict] = {}
     for task in dict.fromkeys(str(t) for t in task_ids if str(t or "")):
-        if task in terminal:
-            address, row = terminal[task]
+        latest = terminal.get(task) or host_facts.get(task)
+        if latest is not None:
+            _pos, address, row = latest
             facts[task] = _stamp_entry(task, row, str(row["summary_kind"]), address)
-        elif task in host_facts:
-            address, row = host_facts[task]
-            facts[task] = _stamp_entry(task, row, "host_task_facts", address)
         else:
             facts[task] = _result_entry(pathlib.Path(root), task)
     return facts

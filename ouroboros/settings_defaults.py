@@ -547,23 +547,31 @@ def retired_setting_keys_notice(dropped: tuple[str, ...]) -> str:
     migration notice says which rows run), the successor map by its named settings, and
     the rest as removed without a successor.
     """
+    return " ".join(part["template"].format(**part["values"]) for part in retired_setting_keys_parts(dropped))
+
+
+def retired_setting_keys_parts(dropped: tuple[str, ...]) -> list[dict]:
+    """The settings log and the owner's notice share these words; names of keys are literal."""
     comma = [k for k in dropped if k in RETIRED_COMMA_LIST_SETTING_KEYS]
-    clauses = []
+    clauses: list[tuple[str, dict]] = []
     if comma:
-        clauses.append(
-            "the reviewer comma-lists (%s) are replaced by the review pool — the rows of the "
+        clauses.append((
+            "the reviewer comma-lists ({keys}) are replaced by the review pool — the rows of the "
             "subagent catalog marked Reviewer (OUROBOROS_SUBAGENTS, Settings → Agents); an install "
-            "that carried only the comma keys runs the shipped default reviewer rows" % ", ".join(comma))
+            "that carried only the comma keys runs the shipped default reviewer rows", {"keys": ", ".join(comma)}))
     if named := [k for k in dropped if k in RETIRED_SETTING_SUCCESSORS]:
-        clauses.append("the retirement table names a successor setting: %s" % "; ".join(
-            "%s -> %s" % (k, ", ".join(RETIRED_SETTING_SUCCESSORS[k])) for k in named))
+        clauses.append(("the retirement table names a successor setting: {keys}", {"keys": "; ".join(
+            "%s -> %s" % (k, ", ".join(RETIRED_SETTING_SUCCESSORS[k])) for k in named)}))
     if rest := [k for k in dropped if k not in comma and k not in named]:
-        clauses.append(
-            "the retirement table names no successor setting for %s: they are "
+        clauses.append((
+            "the retirement table names no successor setting for {keys}: they are "
             "removed, not honored — see the release notes for what, if anything, "
-            "replaced them" % ", ".join(rest))
-    return "retired key(s) %s are present in the settings document and are NOT honored; %s" % (
-        ", ".join(dropped), "; ".join(clauses))
+            "replaced them", {"keys": ", ".join(rest)}))
+    head = "retired key(s) {keys} are present in the settings document and are NOT honored;"
+    return [{"template": head if clauses else head + " ", "values": {"keys": ", ".join(dropped)}}, *(
+        {"template": text + (";" if i + 1 < len(clauses) else ""), "values": values}
+        for i, (text, values) in enumerate(clauses)
+    )]
 
 
 # The same keys from the other side: load_settings overlays env onto disk-ABSENT keys, so without this an

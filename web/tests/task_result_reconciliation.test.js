@@ -475,6 +475,36 @@ for (const via of ['live', 'history']) test(`a refusal is its parent's row and l
     } finally {fx.instance.destroy(); restoreDom(fx.prior);}
 });
 
+test('identical refusal wording for two requests stays on their nested parent without ending it', async () => {
+    const fx = makeInstance([]);
+    try {
+        await fx.instance.refreshHistory({revision: 1});
+        const live = fx.handlers.get('chat');
+        live({chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root', content: 'Root still works', ts: '2026-11-22T09:59:00Z'});
+        live(scheduledFrame());
+        live(runningFrame());
+        const parent = fx.card('kid'), ownModel = lineModel(parent);
+        const noteCount = () => parent.querySelector('[data-live-count]').textContent;
+        const refused = {chat_id: 1, role: 'system', system_type: 'subagent_admission_notice', is_progress: true, task_id: 'kid',
+            parent_task_id: 'kid', root_task_id: 'root', delegation_role: 'subagent', subagent_event: 'rejected', status: 'failed',
+            ts: '2026-11-22T10:00:03Z', content: 'The helper pool is full.', notice: {code: 'refusal', template: 'The helper pool is full.'}};
+        live({...refused, subagent_task_id: 'new-a', notice: {...refused.notice, details: 'request A'},
+            requested_executor_route: {kind: 'agent_session', target_id: 'codex=gpt-6'}});
+        assert.equal(noteCount(), '2 notes', 'the admitted parent has its progress and the first refusal');
+        live({...refused, subagent_task_id: 'new-b', notice: {...refused.notice, details: 'request B'},
+            requested_executor_route: {kind: 'agent_session', target_id: 'claude=opus'}});
+        assert.notEqual(parent.dataset.finished, '1');
+        assert.equal(lineModel(parent), ownModel);
+        assert.equal(noteCount(), '3 notes', 'both addressed lines count on their nested parent');
+        assert.equal(fx.card('new-a'), null);
+        assert.equal(fx.card('new-b'), null);
+        fx.handlers.get('log')({chat_id: 1, data: {type: 'task_done', task_id: 'kid', status: 'completed'}});
+        live({...refused, subagent_task_id: 'late', requested_executor_route: {kind: 'agent_session', target_id: 'codex=late'}});
+        assert.equal(parent.dataset.finished, '1');
+        assert.equal(parent, fx.card('kid'));
+    } finally {fx.instance.destroy(); restoreDom(fx.prior);}
+});
+
 // An old record with no selection: its explicit requested text stays (the producer-model test above), but a finished card
 // never answers with its run's observed progress model; that report stays in Details.
 test('a finished card without a selection never answers with its run\'s observed progress model', async () => {
@@ -1436,4 +1466,38 @@ test('a child\'s line qualifiers follow the reader\'s language and repaint on a 
         assert.match(meta(fx.card('kid')), /обновлено /);
         assert.doesNotMatch(meta(fx.card('kid')), /updated /);
     } finally {applyPayload(prior || {language: '', english: true, entries: {}}); fx.instance.destroy(); restoreDom(fx.prior);}
+});
+
+test('a fork card keeps its selected model fact when the run count and the fact label translate together', async () => {
+    const { applyPayload, currentPayload, setMissTransport } = await import('../modules/i18n.js');
+    const prior = currentPayload(), listeners = {};
+    setMissTransport(() => Promise.resolve(null));
+    const fx = makeInstance([], {}, () => { window.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); }; });
+    try {
+        applyPayload({ language: 'en' });
+        await fx.instance.refreshHistory({ revision: 1 });
+        fx.handlers.get('chat')({chat_id: 1, role: 'assistant', task_id: 'root', is_progress: true, content: 'Root works', model: 'gpt-exact'});
+        const card = fx.card('root');
+        card.dataset.taskMap = 'fork';  // mounted map state; the status chip moves the run count into meta
+        const activity = { activity_id: 'root', chat_id: 1, kind: 'managed_task', phase: 'working' };
+        const tails = [{ kind: 'run', state: 'live', code: 'delegated_running', count: 1, ids: ['run'] }];
+        fx.instance.hydrateStateSnapshot({ active_chat_activities: [activity], active_chat_activities_complete: true, supervisor_ready: true,
+            ...projection(1, [work(activity, { tails })], room('working')) }, Infinity, 2);
+        const summary = card.querySelector('[data-live-meta]');
+        assert.match(summary.innerHTML, /1 external run/);
+        const facts = card.querySelector('[data-live-facts]');
+        assert.match(facts.innerHTML, /<dt>Agent model<\/dt><dd>gpt-exact<\/dd>/);
+        const model = () => facts.querySelector('[data-live-fact-key="agent-model"]');
+        const chosen = model(), name = document.createTextNode('gpt-exact');
+        chosen.appendChild(name);  // the fixture's markup setter does not build text nodes
+        const range = { startContainer: name, startOffset: 0, endContainer: name, endOffset: name.data.length };
+        document.getSelection = () => ({ rangeCount: 1, getRangeAt: () => range,
+            anchorNode: name, anchorOffset: range.endOffset, focusNode: name, focusOffset: 0, setBaseAndExtent() {} });
+        applyPayload({ language: 'ru', revision: 1, entries: { 'Agent model': { text: 'Модель агента' },
+            'code:work.because.one_external_run': { text: 'Один внешний запуск' } } });
+        for (const fn of listeners['ouro:language-changed'] || []) fn();
+        assert.match(summary.innerHTML, /Один внешний запуск/);
+        assert.equal(model(), chosen, 'the repaint from followRuns must not replace the selected fact');
+        assert.equal(model().firstChild, name);
+    } finally { applyPayload(prior || { language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });

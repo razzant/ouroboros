@@ -1,7 +1,7 @@
 """The supervisor's display and diagnostic projections, written off its loop by one host duty.
 
-The loop only marks what a turn changed: an ``llm_usage`` event sets the compatibility budget mark
-(``ctx.budget_projection_dirty``) and marks its root in ``LIVE_ROOT_COSTS``; the duty watchdog captures
+Producers only mark what changed: the telemetry consumer's ``llm_usage`` handler calls ``mark_budget_dirty``
+and marks its root in ``LIVE_ROOT_COSTS``; the duty watchdog captures
 an overrun at detection (its duty, running time, thread stack and instant: ``journal_duty_stall``); an
 owner turn's first dispatch is stamped by its observer (``update_generation_facts``). At the end of its
 maintenance look the loop takes what is due (``take``: the marked roots with the RUNNING task carrying
@@ -71,6 +71,7 @@ _CLOSED = threading.Event()  # this lifespan's end took its last pass (``drain``
 _END = threading.Lock()  # held by the drain that takes the last pass: a later drain waits for it, then reads
 _CONTEXT: Any = None  # the bound supervisor loop's event context (``bind``)
 _ACTIVITY_LOCK = threading.Lock()  # memory only; never held over a state write or a wait for LATCH
+_BUDGET_MARK_LOCK = threading.Lock()  # shared by the telemetry consumer, the loop and the projection duty
 # The drain's own warnings are logged on a stop door's thread, which must never wait on a log sink (a write that
 # stalls server.log holds its handler): they leave it through one ordered, bounded handoff, which the door's
 # ``finish_record_handoffs`` waits for inside the same share (``server_control.finish_display_and_socket_lines``).
@@ -318,15 +319,23 @@ def take(ctx: Any) -> Optional[ProjectionWork]:
     return None
 
 
+def mark_budget_dirty(ctx: Any) -> None:
+    """Coalesce a usage observation into this context's next compatibility projection."""
+    with _BUDGET_MARK_LOCK:
+        ctx.budget_projection_dirty = True
+
+
 def _take_budget_mark(ctx: Any) -> Optional[Callable[[], None]]:
-    """The budget mark when it is due (set, and past the retry bound of a failed write), consumed here.
-    The write it returns sets the context's two fields only while its pass holds the latch, and the loop
-    consumes the mark only after taking the latch, so neither overwrites the other's news."""
-    if not getattr(ctx, "budget_projection_dirty", False):
-        return None
-    if time.monotonic() < float(getattr(ctx, "budget_projection_retry_at", 0.0) or 0.0):
-        return None
-    ctx.budget_projection_dirty = False
+    """Take and clear a due mark under the producer's lock, before doing any ledger I/O.
+
+    A mark that arrives during the write stays owed. A failed write rearms it with the retry bound.
+    The caller holds the projection latch, independently of the memory-only mark lock."""
+    with _BUDGET_MARK_LOCK:
+        if not getattr(ctx, "budget_projection_dirty", False):
+            return None
+        if time.monotonic() < float(getattr(ctx, "budget_projection_retry_at", 0.0) or 0.0):
+            return None
+        ctx.budget_projection_dirty = False
 
     def write() -> None:
         now = time.monotonic()
@@ -340,9 +349,10 @@ def _take_budget_mark(ctx: Any) -> Optional[Callable[[], None]]:
             if not written:
                 log.warning("Compatibility budget projection not written (ledger marker unknown or stale); "
                             "retrying in %.0fs", BUDGET_PROJECTION_RETRY_SEC)
-        ctx.budget_projection_retry_at = 0.0 if written else now + BUDGET_PROJECTION_RETRY_SEC
-        if not written:
-            ctx.budget_projection_dirty = True  # owed until a later write lands
+        with _BUDGET_MARK_LOCK:
+            ctx.budget_projection_retry_at = 0.0 if written else now + BUDGET_PROJECTION_RETRY_SEC
+            if not written:
+                ctx.budget_projection_dirty = True
 
     return write
 
@@ -367,7 +377,7 @@ def dispatch(ctx: Any, start: Callable[..., bool], busy: Callable[[Any, float], 
     elif not start(LATCH, DUTY_NAME, project, (work, LATCH, duty_of)):
         LIVE_ROOT_COSTS.restore(work.roots)
         if work.budget is not None:
-            ctx.budget_projection_dirty = True
+            mark_budget_dirty(ctx)
 
 
 def project(work: Optional[ProjectionWork], latch: Any = None,
@@ -499,16 +509,17 @@ def drain(deadline: Optional[float] = None) -> bool:
         with _ACTIVITY_LOCK:
             first = not _CLOSED.is_set()
             _CLOSED.set()
+            ctx = _CONTEXT
         if not first or wait <= 0.0:
             return not LATCH.locked()  # a later call reads what the first left; without a grace no last pass runs
         if not LATCH.acquire(timeout=max(0.0, cutoff - time.monotonic())):
             _DRAIN_LOG.log(log, logging.WARNING,
                            "The display projections' pass outlived its share of the stop grace; it stays unjoined")
             return False
-        budget = _take_budget_mark(_CONTEXT) if _CONTEXT is not None else None
-        activity = _activity_mark(_CONTEXT, draining=True)
+        budget = _take_budget_mark(ctx) if ctx is not None else None
+        activity = _activity_mark(ctx, draining=True)
         while budget is not None or activity is not None or _rows_queued() or update_generation_facts.pending():
-            if not _start_last_pass(ProjectionWork(None, (), budget, activity), cutoff):
+            if not _start_last_pass(ProjectionWork(None, (), budget, activity), cutoff, ctx):
                 return True
             budget, activity = None, None
             if not LATCH.acquire(timeout=max(0.0, cutoff - time.monotonic())):
@@ -521,7 +532,7 @@ def drain(deadline: Optional[float] = None) -> bool:
         _END.release()
 
 
-def _start_last_pass(work: ProjectionWork, cutoff: float) -> bool:
+def _start_last_pass(work: ProjectionWork, cutoff: float, ctx: Any) -> bool:
     """One last pass off the caller's thread, which releases the latch the caller holds when it ends. None starts when
     no time is left to wait for it (``cutoff``) or no thread starts: the latch is released and a taken mark is owed
     again, its work unwritten. False when none started."""
@@ -537,5 +548,5 @@ def _start_last_pass(work: ProjectionWork, cutoff: float) -> bool:
                        "unwritten", exc_info=True)
     LATCH.release()
     if work.budget is not None:
-        _CONTEXT.budget_projection_dirty = True
+        mark_budget_dirty(ctx)
     return False

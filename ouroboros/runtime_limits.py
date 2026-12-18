@@ -66,6 +66,11 @@ SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
 # A returning stop then waits at most this long again, within a grace it began, for the durable host admissions
 # already writing before it takes its list (``queue.settle_durable_admissions``; its later list, the remainder).
 STOP_ADMISSION_DRAIN_SEC = 2.0
+# One window of an update, Replace or Restore door, spent at most twice before any author is interrupted: on
+# the direct turns already running (``workers.drain_repo_writers``), then on the server's own maintenance
+# children it asked to end (``maintenance.child.settle``). Neither wait decides anything by itself: what is
+# still unsettled at its end declines the request with the pool untouched.
+REPO_WRITER_DRAIN_SEC = 30.0
 # A direct Restart's spawned successor (Windows, POSIX exec fallback) starts while its parent still
 # holds the data root: admission waits the same handoff the old port gets (find_free_port), no longer.
 SERVER_ADMISSION_WAIT_SEC = 10.0
@@ -133,12 +138,10 @@ WORKER_READY_MAX_ATTEMPTS = 3
 # One extension for a child that wrote its own entry progress, measured from birth, never from the last poll.
 WORKER_READY_CEILING_SEC = 300.0
 
-# Supervisor loop events phase (structural constants, not env knobs). One pass drains at most
-# this many worker events, and stops once this many seconds have passed (checked between
-# handlers, so a running handler can overrun it), before bridge intake runs, so a producer that
-# keeps the queue non-empty can never hide an owner message; the remainder waits for the next
-# turn and a turn that hit its bound skips the idle sleep, so a backlog still drains at full speed.
-SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 100
+# Bound the manager transfer separately from the supervisor pass. A fast backlog can use
+# several transfers before bridge intake; the time check is between handlers, not preemption.
+SUPERVISOR_EVENT_TAKE_MAX_EVENTS = 100
+SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 500
 SUPERVISOR_EVENT_BATCH_MAX_SEC = 2.0
 # Existing body bookkeeping cadence; unchanged technical debt waits for the next
 # pass while current observation and explicit requests remain independent.

@@ -16,7 +16,7 @@ import { initActivity, liveActivityRowHtml } from '../modules/activity.js';
 import { closeExpiredAction, closeTaskControlMenu } from '../modules/task_control_menu.js';
 import {
     activityWord, clock, emptyWorkState, indexCloseOffers, indexDeadlineExpired, memberDeadlineExpired, memberPaused, reconcileWorkState,
-    syncCardControls, workLine,
+    resayWorkControls, syncCardControls, workLine,
 } from '../modules/work_status.js';
 import { setup as setupDashboard } from './dashboard_dom_fixture.js';
 import { projection, room, work } from './work_fixture.js';
@@ -377,6 +377,40 @@ test('a loaded card\'s Close is the neutral capsule described by its card title,
     offer = { work: null, close: '', resume: false, menu: false, legacy: false };
     sync(rootCard, () => offer);
     assert.equal(one(rootCard.actions, hasData('closeExpiredRun')), null, 'a repaint without the offer removes the mounted button');
+});
+
+test('work-card controls say their labels from the active dictionary without moving the buttons or changing offers', async (t) => {
+    const { applyPayload, currentPayload, withPassiveLookups } = await import('../modules/i18n.js');
+    const prev = currentPayload();
+    const take = (payload) => {
+        const page = globalThis.document;
+        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = page; }
+    };
+    const words = (language, stop, resume, close) => take({ language, entries: {
+        'Stop…': { text: stop }, 'code:task.control.resume': { text: resume }, 'code:task.control.close_expired': { text: close },
+    } });
+    const env = installDom();
+    t.after(() => { take(prev); restoreDom(env.prior); });
+    const root = document.createElement('div');
+    env.mount.append(root);
+    root.querySelector = selector => selector === '[data-cancel-run]' ? one(root, hasData('cancelRun')) : null;
+    const card = { root, groupId: 'held' };
+    const offer = { close: TOKEN, resume: true, menu: true, legacy: false };
+    words('de', 'Stopp…', 'Fortsetzen', 'Schließen');
+    syncCardControls(card, { read: () => offer, actionsOf: () => root, stop() {}, afterAction() {} });
+    const { cancelRunBtn, resumeRunBtn, closeRunBtn } = card;
+    const buttons = [cancelRunBtn, resumeRunBtn, closeRunBtn];
+    const read = () => buttons.map(node => node.textContent);
+    assert.deepEqual(read(), ['Stopp…', 'Fortsetzen', 'Schließen']);
+    resumeRunBtn.focus();
+    closeRunBtn.disabled = true;
+    words('fr', 'Arrêt…', 'Reprendre', 'Fermer');
+    withPassiveLookups(() => resayWorkControls(card));
+    assert.deepEqual(read(), ['Arrêt…', 'Reprendre', 'Fermer']);
+    assert.deepEqual([card.cancelRunBtn, card.resumeRunBtn, card.closeRunBtn], buttons);
+    assert.equal(document.activeElement, resumeRunBtn);
+    assert.equal(closeRunBtn.disabled, true);
+    assert.equal(closeRunBtn.offer, TOKEN);
 });
 
 test('Panic on a partial census applies authoritative expiry from the same response without touching neighbors', async (t) => {

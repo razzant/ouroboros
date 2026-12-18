@@ -18,8 +18,8 @@ Routes:
   bounded, queued for the generator.
 * ``POST /api/ui/i18n/import``      — an enterprise/community memory file (schema 1).
 * ``GET  /api/ui/i18n/export``      — the memory file as a download.
-* ``POST /api/ui/i18n/regenerate``  — drop generated entries (owner and imported stay) and
-  let the generator rebuild.
+* ``POST /api/ui/i18n/regenerate``  — drop generated entries (owner and imported stay), requeue
+  trusted host phrases and catalog keys together, and report offers the queue could not take.
 
 Frames: ``ui_language_changed`` (tag) and ``ui_i18n_updated`` (tag, revision). The posting
 client paints from the POST body; every other client re-reads ``GET /api/ui/i18n`` on
@@ -36,7 +36,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros import i18n_memory as memory
-from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
+from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or, run_sync_to_completion
 from ouroboros.gateway.owner_settings import (
     _owner_audit,
     _owner_read_settings_raw,
@@ -350,19 +350,16 @@ async def api_ui_i18n_export_get(request: Request) -> JSONResponse:
     return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="ouroboros-i18n-{tag}.json"'})
 
 
-async def api_ui_i18n_regenerate_post(request: Request) -> JSONResponse:
-    body = await request_json_or(request, {})
-    if not isinstance(body, dict):
-        return json_error("request body must be a JSON object", 400)
-    drive_root = request_drive_root(request)
+def _regenerate_sync(drive_root: pathlib.Path, body: Dict[str, Any]) -> JSONResponse:
     requested = body.get("language")
     tag = normalize_language_tag(requested) if requested else memory.current_language()
     if not tag or is_english(tag):
         return json_error("nothing to regenerate for English", 400, code="no_memory")
     removed = {"count": 0}
+    host_templates: list[dict] = []
 
     def _reset(doc: Dict[str, Any]) -> Dict[str, Any]:
-        removed["count"] = memory.regenerate_reset(doc)
+        removed["count"] = memory.regenerate_reset(doc, host_templates=host_templates)
         return doc
 
     try:
@@ -371,11 +368,22 @@ async def api_ui_i18n_regenerate_post(request: Request) -> JSONResponse:
         return json_error(f"the stored memory is malformed: {exc}", 409, code="memory_invalid")
     except TimeoutError as exc:
         return json_error(str(exc), 503, code="memory_busy")
+    from ouroboros.ui_translation import requeue_regenerated
+
+    dropped = requeue_regenerated(drive_root, tag, host_templates)
     _announce(drive_root, tag, doc["revision"])
     _notify("regenerate", drive_root, tag)
     return JSONResponse({"ok": True, "language": tag, "revision": doc["revision"], "removed": removed["count"],
+                         **({"host_templates_not_requeued": dropped} if dropped else {}),
                          "stats": memory.stats(doc, source_hashes=_source_hashes(),
                                                pending=memory.pending_count(drive_root, tag, ordinary=True))})
+
+
+async def api_ui_i18n_regenerate_post(request: Request) -> JSONResponse:
+    body = await request_json_or(request, {})
+    if not isinstance(body, dict):
+        return json_error("request body must be a JSON object", 400)
+    return await run_sync_to_completion(_regenerate_sync, request_drive_root(request), body)
 
 
 __all__ = [

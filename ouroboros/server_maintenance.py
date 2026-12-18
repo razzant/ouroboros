@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from ouroboros.server_process import DATA_DIR, _restart_requested, _supervisor_stop, log
-from ouroboros import display_projections
+from ouroboros import display_projections, host_notice
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from ouroboros.utils import utc_now_iso
 
@@ -624,9 +624,8 @@ def _startup_retired_settings_notice(settings: dict) -> None:
     """Tell the OWNER, in their chat, that retired keys in ``settings.json`` are NOT honored.
 
     ``config.normalize_settings_raw`` reports the loss on the module logger only, which an
-    owner who never opens the Logs panel does not see. The dropped sets come from that same
-    read seam (``config.retired_key_sets_seen``), the sentence is the one the log line uses
-    (``settings_defaults.retired_setting_keys_notice``), and the dedupe is durable:
+    owner who never opens Logs does not see. ``config.retired_key_sets_seen`` supplies the keys;
+    the log and chat share their words (``settings_defaults.retired_setting_keys_parts``). Dedupe:
     ``state.json:retired_settings_notified`` keyed by the exact retired-key set, so a
     restart or a supervisor revival never repeats it. Nothing is sent — and nothing
     marked — while no owner chat is bound: the notice waits for the first boot that has
@@ -635,7 +634,7 @@ def _startup_retired_settings_notice(settings: dict) -> None:
     """
     try:
         from ouroboros.config import retired_key_sets_seen
-        from ouroboros.settings_defaults import retired_setting_keys_notice
+        from ouroboros.settings_defaults import retired_setting_keys_parts
         from supervisor.message_bus import send_with_budget
         from supervisor.state import load_state, update_state
 
@@ -649,11 +648,8 @@ def _startup_retired_settings_notice(settings: dict) -> None:
             marker = ",".join(dropped)
             if marker in notified:
                 continue
-            send_with_budget(
-                owner_chat,
-                "⚙️ Settings: " + retired_setting_keys_notice(dropped),
-                role="system", system_type="retired_settings_notice",
-            )
+            text, meta = host_notice.composed("retired_settings_keys", [{"template": "Settings:"}, *retired_setting_keys_parts(dropped)])
+            send_with_budget(owner_chat, f"⚙️ {text}", role="system", system_type="retired_settings_notice", progress_meta=meta)
             update_state(lambda st, key=marker: _mark_retired_settings_notified(st, key))
     except Exception:
         log.debug("retired settings owner notice failed", exc_info=True)
@@ -682,16 +678,19 @@ def environment_retired_review_keys(environ: Dict[str, str] | None = None) -> tu
                  if str(env.get(key) or "").strip())
 
 
-def environment_review_notice(keys: tuple[str, ...]) -> str:
-    """The ONE sentence (log line and owner chat alike) for review keys found in the environment."""
+def environment_review_notice(keys: tuple[str, ...], *, said: bool = False):
+    """The ONE sentence for review keys found in the environment; with ``said``: ``(text, notice)``, for the owner chat row."""
     plural = len(keys) != 1
-    return (
-        f"⚙️ Settings: the process environment sets {', '.join(keys)}, which {'are' if plural else 'is'} no longer "
+    template = (
+        "Settings: the process environment sets {keys}, which " + ("are" if plural else "is") + " no longer "
         "read: the review lanes and the reviewer lists became the review pool — the rows of the subagent "
         "catalog marked “Reviewer” (OUROBOROS_SUBAGENTS, Settings → Agents). "
-        f"{'Those values were' if plural else 'That value was'} not applied; the install's own pool runs. "
-        "To configure the pool from the environment, set OUROBOROS_SUBAGENTS to a catalog with marked rows."
-    )
+        + ("Those values were" if plural else "That value was") + " not applied; the install's own pool runs. "
+        "To configure the pool from the environment, set OUROBOROS_SUBAGENTS to a catalog with marked rows.")
+    if said:
+        text, said = host_notice.phrase("environment_review_keys", template, keys=", ".join(keys))
+        return f"⚙️ {text}", said
+    return "⚙️ " + template.format(keys=", ".join(keys))
 
 
 def _startup_environment_review_notice() -> None:
@@ -717,7 +716,8 @@ def _startup_environment_review_notice() -> None:
         notified = state.get("retired_settings_notified")
         if marker in (notified if isinstance(notified, dict) else {}):
             return
-        send_with_budget(owner_chat, text, role="system", system_type="retired_settings_notice")
+        text, said = environment_review_notice(keys, said=True)
+        send_with_budget(owner_chat, text, role="system", system_type="retired_settings_notice", progress_meta=said)
         update_state(lambda st: _mark_retired_settings_notified(st, marker))
     except Exception:
         log.debug("environment review keys owner notice failed", exc_info=True)
@@ -798,40 +798,44 @@ def _startup_review_pool_notice(settings: dict) -> None:
             if receipts.close_as_history(outcome, document, update_state, digest, record):
                 continue
             in_force = receipts.environment_catalog_in_force(outcome, document, settings)
-            text = (_environment_pool_message(snapshot_path, in_force) if in_force is not None else
-                    owner_message(outcome, snapshot_path, environment_retired_keys=environment_retired_review_keys()))
+            text, meta = (_environment_pool_message(snapshot_path, in_force) if in_force is not None else
+                          owner_message(outcome, snapshot_path, environment_retired_keys=environment_retired_review_keys(), said=True))
             if not text:
                 continue
-            send_with_budget(owner_chat, text, role="system", system_type=REVIEW_POOL_NOTICE_TYPE)
+            send_with_budget(owner_chat, text, role="system", system_type=REVIEW_POOL_NOTICE_TYPE,
+                             **({"progress_meta": meta} if meta else {}))
             receipts.mark_reported(update_state, digest, record)
     except Exception:
         log.debug("review pool migration notice failed", exc_info=True)
 
 
-def _environment_pool_message(snapshot_path: str, catalog_text: str) -> str:
-    """The ONE owner-chat message when the catalog the environment carries, not the factory
-    rows the migration prepared, is the review pool: it names what runs, and says loudly
-    when no row is marked (``pool_empty``: the Main model reviews alone)."""
+def _environment_pool_message(snapshot_path: str, catalog_text: str) -> tuple[str, dict]:
+    """One notice about the actual environment pool. Its raw rows, errors and paths are literal values."""
     from ouroboros import reviewer_slot_config as rs
     from ouroboros.review_pool_migration import ROLLBACK_SENTENCE
 
-    where = (f"Snapshot: {snapshot_path}. {ROLLBACK_SENTENCE}" if snapshot_path
+    where = ("Snapshot: {snapshot}. " + ROLLBACK_SENTENCE if snapshot_path
              else "No snapshot could be written, so there is no rollback source.")
-    head = ("⚙️ Review pool: the subagent catalog set in the environment (OUROBOROS_SUBAGENTS) is in force. "
+    head = ("Review pool: the subagent catalog set in the environment (OUROBOROS_SUBAGENTS) is in force. "
             "This document had no review settings of its own (no authored review lanes, no saved subagent "
             "catalog), so the factory reviewer rows were prepared for it — but a catalog the environment "
             "carries is explicit configuration and runs instead; the factory rows do not.")
     state = rs.review_pool_state(catalog_text)
+    values = {"snapshot": snapshot_path} if snapshot_path else {}
     if state["state"] == "error":
-        body = f"That catalog cannot be read ({state['error']}): no review runs until it is repaired."
+        body = "That catalog cannot be read ({error}): no review runs until it is repaired."
+        values["error"] = state["error"]
     elif state["state"] == "empty":
         body = ("None of its rows is marked “Reviewer”, so the review pool is empty (pool_empty): the Main model "
                 "reviews alone, one model with no second opinion.")
     else:
         rows = rs.review_pool_rows({"OUROBOROS_SUBAGENTS": catalog_text})
-        body = (f"{len(rows)} reviewer rows, {len({row.target_id for row in rows})} distinct models: "
-                + "; ".join(f"{row.slot_id} ({row.target_id})" for row in rows) + ".")
-    return "\n".join([head, body, f"{where} Adjust in Settings → Agents or in the environment."])
+        body = "{n} reviewer rows, {models} distinct models: {rows}."
+        values.update(n=len(rows), models=len({row.target_id for row in rows}),
+                      rows="; ".join(f"{row.slot_id} ({row.target_id})" for row in rows))
+    template = "\n".join([head, body, f"{where} Adjust in Settings → Agents or in the environment."])
+    text, meta = host_notice.phrase("review_pool_environment", template, **values)
+    return f"⚙️ {text}", meta
 
 
 def _prune_event(event_type: str, keys: tuple, **reports: dict) -> None:
@@ -1198,9 +1202,9 @@ def _tick_maintenance_child() -> None:
     thread reads the job facts and spawns its child only when one is due. No argument: the supervisor's patched
     stand-ins and the cost contract call it bare, and a lane no producer asked for reserves no look."""
     from ouroboros.config import REPO_DIR
-    from ouroboros.maintenance import child
+    from ouroboros.server_boot import maintenance_lanes
 
-    child.tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
+    maintenance_lanes().tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
 
 
 class HostDuty(NamedTuple):

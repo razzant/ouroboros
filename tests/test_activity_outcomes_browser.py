@@ -114,6 +114,14 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
         b = box(locator)
         return b["x"] + b["width"] / 2, b["y"] + (b["height"] / 2 if y_offset is None else y_offset)
 
+    def dictionary(entries, language="ru"):
+        page.evaluate("""async ({language, entries}) => {
+            const i18n = await import('/modules/i18n.js');
+            i18n.setMissTransport(() => null);
+            i18n.applyPayload({language, entries: Object.fromEntries(Object.entries(entries)
+                .map(([english, text]) => [english, {text}]))});
+        }""", {"language": language, "entries": entries})
+
     def beside(step):
         expect(menu).to_be_visible()
         t, m = box(trigger), box(menu)
@@ -223,6 +231,23 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
         else:
             assert_hurry(page.mouse.up)
 
+    # Only a label changes: wrapping an earlier item would move Hurry up even when the menu's top stays put.
+    wrap, item = page.locator('[data-task-control="finalize"]'), page.locator(hurry)
+    long_wrap = "Закончить работу с последним ответом для владельца, а затем остановить оставшиеся шаги задачи"
+    trigger.click()
+    before = box(item)
+    page.mouse.move(*point(item))
+    page.mouse.down()
+    dictionary({"Wrap up": long_wrap})
+    frames()
+    expect(wrap).to_have_text("Wrap up")
+    assert box(item) == before
+    assert_hurry(page.mouse.up)
+    trigger.click()
+    expect(wrap).to_have_text(long_wrap)
+    page.keyboard.press("Escape")
+    dictionary({}, "en")
+
     # The button itself can also move before the menu opens. Only a press on the kept button should act.
     details.clear()
     page.mouse.move(*point(trigger, box(trigger)["height"] - 1))
@@ -256,11 +281,7 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
     page.screenshot(path=str(evidence / f"activity-menu-press-{engine}-390.png"))
     translated = ("Не удалось обновить. Показаны ранее загруженные значения; текущее состояние неизвестно и может "
                   "отличаться от того, что происходит сейчас. Откройте раздел «Активность» снова, чтобы повторить попытку.")
-    page.evaluate("""async ([english, text]) => {
-        const i18n = await import('/modules/i18n.js');
-        i18n.setMissTransport(() => null);
-        i18n.applyPayload({language: 'ru', english: false, entries: {[english]: {text}}});
-    }""", [english, translated])
+    dictionary({english: translated})
     for repeated in (False, True):
         moved = repaint(failed=True)
         expect(status).to_have_text(translated)
@@ -364,7 +385,7 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
     trigger.tap()
     beside("before delayed click")
     before_refit = box(menu)
-    item = page.locator(hurry)
+    wrap, item = page.locator('[data-task-control="finalize"]'), page.locator(hurry)
     item.dispatch_event("pointerdown", pointer)
     assert repaint(0) < -2 and box(menu) == before_refit
     item.dispatch_event("pointerup", pointer)
@@ -372,6 +393,26 @@ def _check_activity_reflow(browser, engine, url, evidence, set_clock, carried, a
                            arg=before_refit["y"])
     beside("after fallback moved the menu")
     menu.locator('[data-task-control="stop_now"]').dispatch_event("click", {"detail": 1})
+    expect(menu).to_be_visible()
+    assert not posts, posts
+    assert_hurry(item.tap)
+
+    # Repeat with ONLY an internal item move. The late click goes to the item now under the old point, without a
+    # menu/anchor translation. A guard comparing only the menu's position would send Wrap up (a cancel POST).
+    trigger.tap()
+    menu_top, before = box(menu)["y"], box(item)
+    xy = point(item, 2)
+    item.dispatch_event("pointerdown", pointer)
+    dictionary({"Wrap up": long_wrap})
+    frames()
+    assert box(item) == before
+    page.screenshot(path=str(evidence / f"activity-menu-dictionary-held-{engine}-390.png"))
+    item.dispatch_event("pointerup", pointer)
+    expect(wrap).to_have_text(long_wrap)
+    assert abs(box(menu)["y"] - menu_top) < 0.5 and box(item)["y"] > before["y"] + 2
+    assert wrap.evaluate("(el, [x, y]) => el.contains(document.elementFromPoint(x, y))", xy)
+    page.screenshot(path=str(evidence / f"activity-menu-dictionary-reflow-{engine}-390.png"))
+    wrap.dispatch_event("click", {"detail": 1, "clientX": xy[0], "clientY": xy[1]})
     expect(menu).to_be_visible()
     assert not posts, posts
     assert_hurry(item.tap)

@@ -2026,11 +2026,15 @@ def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root
     monkeypatch.setattr(evolution_lifecycle, "record_evolution_stop_intent", fail_campaign)
     monkeypatch.setattr(state, "update_state", fail_state)
     monkeypatch.setattr(queue, "stop_evolution_tasks", lambda *_: attempts.append("cancel") or {})
-    monkeypatch.setattr(queue, "evolution_stop_report", lambda _: ([], True))
     ctx = SimpleNamespace(DRIVE_ROOT=root, sort_pending=lambda: None, persist_queue_snapshot=lambda **_: None)
-    routing._owner_evolution_stop(ctx, 1)
+    text, status, said = routing._owner_evolution_stop(ctx, 1, said=True)
     assert attempts[:3] == ["campaign", "state", "cancel"]
     assert evolution_lifecycle._STOP_LATCH["stopped"] is True
+    # The owner command's reply: what did not persist stays in it, and it is settled (``completed``) as it always was.
+    assert status == "completed" and text.startswith("🧬 Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start")
+    assert "campaign stop intent (OSError) and runtime state (OSError) did not persist" in text
+    assert said["notice"]["code"] == "evolution_campaign_off" and said["notice"]["values"] == {
+        "campaign_error": "OSError", "reason": "OSError"}
 
 
 def test_the_saved_working_folder_proof_guides_a_repeat_after_the_clear(root, monkeypatch, tmp_path_factory):

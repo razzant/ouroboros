@@ -24,6 +24,7 @@ from ouroboros.gateway.contracts import HTTP_ENDPOINTS, WS_MESSAGE_TYPES
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import (
     _BODY_MEDIA,
+    _strip_qualifier,
     CONTRACT_MODULES,
     contract_document,
     contract_typed_dict,
@@ -51,7 +52,7 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     from ouroboros import host_notice
     from ouroboros.gateway.contracts import ChatOutbound
     from ouroboros.gateway.history_contracts import ChatHistoryMessage, ChatSearchCandidate
-    from ouroboros.gateway.reference_contracts import HostNotice, HostNoticeField
+    from ouroboros.gateway.reference_contracts import HostNotice, HostNoticeField, HostNoticePart, HostNoticeTerm
 
     with TestClient(_contract_app(tmp_path)) as client:
         response = client.get("/api/contract")
@@ -78,6 +79,23 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     assert not notice_schema.get("required"), "every HostNotice field stays optional"
     assert notice_schema["properties"]["template"] == {"type": "string"}
     assert notice_schema["properties"]["values"] == {"type": "object"}
+    assert _strip_qualifier(notice_hints["terms"]) == _strip_qualifier(
+        typing.get_type_hints(HostNoticePart, include_extras=True)["terms"]) == dict[str, HostNoticeTerm]
+    term_types = typing.get_type_hints(HostNoticeTerm, include_extras=True)
+    assert {key: _strip_qualifier(hint) for key, hint in term_types.items()} == {"text": str, "scope": str, "code": str}
+    labels = {"type": "object"}
+    assert notice_schema["properties"]["terms"] == labels
+    assert notice_schema["properties"]["step_text"] == {"type": "string"}
+    part = notice_schema["properties"]["parts"]["items"]
+    assert set(part["required"]) == {"template", "values"}
+    assert part["properties"] == {"template": {"type": "string"}, "values": {"type": "object"}, "terms": labels}
+    from ouroboros.gateway.owner_settings import settings_change_notice
+
+    text, fields = settings_change_notice({"OUROBOROS_MODEL": {"new": "Low"}}, {"actor": "owner"})
+    grouped = host_notice.view({"role": "system", "text": text, **fields}, lang="en")["notice"]
+    assert grouped["parts"][0]["terms"] == {"old": {"text": "not set"}}  # the model name is data
+    assert grouped["line"] == text and not validate_ingress(grouped, HostNotice)
+    assert validate_ingress({**grouped, "parts": [{"template": 3, "values": {}}]}, HostNotice)
     # The real shapes the wire carries: the variable phrase's own producer — the same call history.py makes for
     # an omitted Project origin — fills the row's text with its values and carries the template (what gets
     # translated) beside them (never translated); an older row's plain string carries neither, and the schema

@@ -1296,16 +1296,14 @@ its counted producer sites. Room status carries connection loss; reconnecting ad
 no feed row or counter in Main or a Project (`tests/test_reconnect_feed_browser.py`).
 Only the first open after a reload onto changed code shows `Restart complete`.
 
-Language follows the same line. The install's interface language
-(`OUROBOROS_UI_LANGUAGE`, Settings → Appearance → Language) translates chrome
-and System voice at render from a translation memory the install generated or
-imported, never from a dictionary in the repository: status words, cause
-sentences and question status by their stable code (`tr`), labels and help copy
-by their rendered English (the overlay), a relayed host sentence by its exact
-text (`tx`); a host notice's phrase by its text and its step by its code, joined by the host
-into the one line the window, Telegram and Copy say. Model-authored text, owner-supplied names, logs and code are never
-translated, and durable rows keep the English with their typed codes; a string
-the memory lacks stays English, never blank or guessed.
+Language follows authorship. Settings → Appearance → Language (`OUROBOROS_UI_LANGUAGE`)
+renders chrome and System voice from the install's generated or imported memory,
+never a repository dictionary. Status, cause and question state use stable codes
+(`tr`), labels and help their English (overlay), relayed host sentences exact text
+(`tx`). A notice joins its phrase (fixed text or templates) and step (code) in one
+language, in the host for Telegram and in the window for display and Copy. A new
+dictionary updates the mounted line. Missing words stay English, never blank or guessed. Durable
+rows keep English and codes. Model prose, names, logs and code stay literal.
 
 Authorship also has a time axis. Ouroboros's voice means *the model, now*. Words
 the mind wrote earlier for a later moment (a note left with
@@ -2416,7 +2414,8 @@ words are explained; a folded answer points to its Project. A phone folds the li
 is touched. The host reads the room in bounded pages: a search with no match yet reads on to its first match or the
 room's beginning; `N found` only for the whole room, `N+` while older messages remain (`Search older messages`);
 unreadable or still importing history is said, never "no match". Esc or × closes it and returns the focus, the draft
-untouched; a room leaving the screen closes its search.
+untouched; a room leaving the screen closes its search. When a new dictionary can change the words shown, keep the
+query and focus, clear stale matches and counts, and offer to search again.
 
 ### Skills in the page
 

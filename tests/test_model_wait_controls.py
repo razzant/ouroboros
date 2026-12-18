@@ -666,7 +666,7 @@ def test_web_and_host_wait_decisions_share_saved_replay_and_attempt_fences(live_
             assert saved_bytes is None
 
 
-@pytest.mark.parametrize(("persist_role", "declared"), [(True, True), (False, False)])
+@pytest.mark.parametrize(("persist_role", "declared"), [(True, True), (True, False), (False, False)])
 def test_a_main_model_saved_on_a_wait_card_is_recorded_like_a_settings_save(live_wait, monkeypatch, declared,
                                                                              persist_role):
     """ORDER item 4: the card's saved choice records the writer's receipt as one ``settings_changed`` with the origin
@@ -710,12 +710,16 @@ def test_a_main_model_saved_on_a_wait_card_is_recorded_like_a_settings_save(live
     if declared:
         assert sent == []
     else:
-        from ouroboros.gateway.owner_settings import settings_change_text
-
         [((chat, text), kwargs)] = sent
+        notice = kwargs.pop("progress_meta")["notice"]
         assert chat == 77 and kwargs == {"role": "system", "system_type": "settings_changed"}
-        assert text == settings_change_text(record["changes"], record)  # Main's row says what the record holds
-        assert "openrouter/old-main" in text and MODEL in text and "declared" not in text, text
+        assert notice["code"] == "settings_changed"
+        parts = notice["parts"]
+        model, actor = parts[0], parts[-1]
+        assert (model["template"], model["values"]) == (
+            "Main model: {old} → {new}.", {"old": "openrouter/old-main", "new": MODEL})
+        assert actor["template"] == "Changed outside the app."
+        assert text == " ".join(part["template"].format(**part.get("values", {})) for part in parts)
 
 
 @pytest.mark.parametrize("surface", ["web", "host"])

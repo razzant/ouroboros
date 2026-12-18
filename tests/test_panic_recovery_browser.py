@@ -260,6 +260,37 @@ def wait_settled(page):
 
 
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_language_change_keeps_the_checked_work_and_updates_only_host_words(spa, engine):
+    from playwright.sync_api import expect
+
+    core = FakeCore(works=WORKS[1:3])
+    page, errors = spa(core, theme='light', engine=engine, viewport=PHONE)
+    choice = page.locator(f'{MESSAGE} [data-task-id="task-outline"] input')
+    choice.check()
+    choice.focus()
+    words = {'Stopped by Panic': 'Остановлено кнопкой Panic', 'Choose none': 'Снять выбор', 'System': 'Система',
+             'Choose which to resume. The others stay stopped.': 'Выбери, что возобновить. Остальные задачи останутся на паузе.',
+             '{chosen} of {total} chosen': 'Выбрано: {chosen} из {total}', 'Choose all {total}': 'Выбрать все ({total})',
+             'Resume {n} selected': 'Возобновить выбранные ({n})', 'Main': 'Главное',
+             WORKS[1]['task_name']: 'Do not substitute task names',
+             'Paused at the spending limit. Change the limit if needed, then Resume.': 'Достигнут лимит расходов.'}
+    page.evaluate('''async words => {
+        const {applyPayload} = await import('/static/modules/i18n.js');
+        applyPayload({language:'ru', english:false, revision:2,
+            entries:Object.fromEntries(Object.entries(words).map(([k,text]) => [k,{text,provenance:'owner'}]))});
+    }''', words)
+    expect(page.locator(f'{MESSAGE} strong').first).to_have_text(words['Stopped by Panic'])
+    expect(page.locator(f'{MESSAGE} [data-panic-none]')).to_have_text('Снять выбор')
+    expect(page.locator('.owner-action[data-owner-action="task-budget"]')).to_contain_text('Достигнут лимит расходов.')
+    expect(choice).to_be_focused()
+    expect(choice).to_be_checked()
+    assert rows(page)['task-outline']['name'] == WORKS[1]['task_name']
+    assert page.evaluate(_CONTAINED, MESSAGE) == {'over': [], 'page': True}
+    capture(page, f'panic-locale-{engine}', crop=False)
+    assert not core.posts and not core.stops and not errors
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_two_resume_doors_distinguish_a_refused_503_from_an_unknown_503(spa, engine, tmp_path, monkeypatch):
     from playwright.sync_api import expect
 

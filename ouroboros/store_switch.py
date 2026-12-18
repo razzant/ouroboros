@@ -105,12 +105,12 @@ def startup_notice(root: Any) -> None:
         owner_chat = int(load_state().get("owner_chat_id") or 0)
         if owner_chat and store.store_ready(root):
             report_outcomes(pathlib.Path(root), owner_chat)
-            if notice := store_bindings.owed_notice(root):  # bindings unreadable (a missing return, a failed import): once
-                from ouroboros.host_notice import fields
+            notice, said = store_bindings.owed_notice_parts(root)
+            if notice:
                 from supervisor.message_bus import send_with_budget
 
                 send_with_budget(owner_chat, notice, role="system", system_type="storage_switch_notice",
-                                 require_write=True, progress_meta=fields("task_bindings_unavailable"))
+                                 require_write=True, progress_meta=said)
                 store_bindings.notice_told(root)
     except Exception:
         log.warning("Storage switch notice remains owed", exc_info=True)
@@ -122,6 +122,7 @@ def report_outcomes(root: pathlib.Path, owner_chat_id: int) -> None:
     The caller supplies a bound owner after publication. A failed send remains owed.
     Like other startup notices, a death between sending and marking may repeat a line.
     """
+    from ouroboros.host_notice import VERSION_SWITCH_CAUSES, VERSION_SWITCH_DOORS, VERSION_SWITCH_NO_CAUSE, fields, version_switch_copy
     from supervisor.message_bus import send_with_budget
 
     progress = read_json_dict(root / PROGRESS_REL) or {}
@@ -129,27 +130,20 @@ def report_outcomes(root: pathlib.Path, owner_chat_id: int) -> None:
         # A failure recorded by the previous body also owes its first notice.
         intent = (read_json_dict(root / RECEIPT_REL) or {}).get("intent", {})
         progress["outcomes"] = [{**progress, "intent": intent, "reported": False}]
-    doors = dict(zip(DOORS, ("Rollback", "Agent rollback", "Automatic rollback", "Update")))
-    reasons = {"quiescence_unconfirmed": "the app could not confirm that all running work had stopped",
-               "second_failure": "the export failed twice and was abandoned",
-               "abandonment_resumed": "an interrupted export was abandoned and the current data restored"}
     for outcome in progress.get("outcomes", []):
         if outcome.get("reported"):
             continue
         intent = outcome.get("intent") or {}
-        door = doors.get(intent.get("door"), "Version switch")
+        door = VERSION_SWITCH_DOORS.get(intent.get("door"), "Version switch")
         target = intent.get("target_ref") or intent.get("target_sha") or "the requested version"
         # A typed cause is said in words; no recorded cause at all is the host's own sentence; any other text (Git's
         # output) is the notice's detail, whole, beside the target.
         reason, message = str(outcome.get("reason") or ""), str(outcome.get("message") or "")
-        cause = reasons.get(reason) or ("" if reason or message else "the app stopped before changing versions")
-        raw = "" if reason in reasons else "; ".join(part for part in (reason, message) if part)
+        cause = VERSION_SWITCH_CAUSES.get(reason) or ("" if reason or message else VERSION_SWITCH_NO_CAUSE)
+        raw = "" if reason in VERSION_SWITCH_CAUSES else "; ".join(part for part in (reason, message) if part)
         if len(lines := raw.splitlines()) > 1:  # Git's whole output stays in this outcome's own record, never overwritten
             raw = f"{' '.join(lines[0].split())} (whole message: {PROGRESS_REL}, outcome at {outcome.get('at') or 'unknown'})"
-        msg = f"{door} did not happen{': ' + cause if cause else ''}. The app is running the current version."
-        from ouroboros.host_notice import fields
-
-        send_with_budget(owner_chat_id, msg, role="system", system_type="storage_switch_notice", require_write=True,
+        send_with_budget(owner_chat_id, version_switch_copy(door, cause), role="system", system_type="storage_switch_notice", require_write=True,
                          progress_meta=fields("version_switch_refused", details=f"{door} to {target}" + (f": {raw}" if raw else ""),
                                               step="press_again" if intent.get("door") in ("ui_rollback", "update_replace") else ""))
         outcome["reported"] = utc_now_iso()
@@ -1076,10 +1070,8 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     """The seam at the restart exit. ``cleanup`` is ``server._emergency_process_cleanup``'s
     census: ``worker_exits`` the pool's kill census (``supervisor.workers.last_worker_exit_census``),
     ``live_children`` the handles still alive after it, ``owned_stop`` ``stop_owned_work``'s
-    outcome; an unconfirmed stop in any of them (a missing census included), or ``display_pass_alive``
-    (a display-projection pass, a reader of the stores and writer of ``state.json``, still running past
-    its last pass's share of the grace: ``display_projections.drain``), is a blocker the
-    seam refuses on, never a wait. After that stop the door owner's bounded Git runs as this
+    outcome. Missing or unconfirmed stops and display, telemetry or alarm passes still accessing the
+    stores past their grace block handoff without another wait. The door owner's bounded Git runs as this
     exit's own finalization (``shell_process.exit_finalization``); Panic still ends it. Never raises."""
     root = pathlib.Path(root)
     owner = None
@@ -1091,6 +1083,8 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         ("child_processes_alive", bool(facts.get("live_children"))),
         ("owned_work_unconfirmed", stop.get("state") != "completed" or bool(stop.get("unconfirmed"))),
         ("display_pass_alive", bool(facts.get("display_pass_alive"))),
+        ("telemetry_pass_alive", bool(facts.get("telemetry_pass_alive"))),
+        ("consciousness_pass_alive", bool(facts.get("consciousness_pass_alive"))),
     ) if blocked]
     from supervisor.state_initialization import hand_off_runtime_reset
 

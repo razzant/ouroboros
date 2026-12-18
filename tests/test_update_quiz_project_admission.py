@@ -178,9 +178,54 @@ def test_project_refusal_quotes_only_the_verified_answer(tmp_path, monkeypatch, 
 
     [notice] = [row for row in chat_rows(tmp_path) if row.get("type") == "task_not_started"]
     assert notice["chat_id"] == room and notice["direction"] == "system"
+    expected = "Your answer was saved, but the task was not queued. You can write your current instructions in the chat."
+    assert notice["text"] == expected
+    assert notice["notice"] == {"code": "task_not_started", "template": expected, "values": {}}
     assert quiz.WINDOW not in task["metadata"]
     assert {"about_work_task_id", "task_terminal_status"}.isdisjoint(notice)
     if verified:
         assert notice["reply_to"]["address"] == format_address(origin)
     else:
         assert "reply_to" not in notice
+
+
+@pytest.mark.parametrize("return_id,named,uncertain,expected", [
+    (None, False, False, "Your task is saved and can start once this update finishes."),
+    ("apply", True, False, "Your task is queued for after the update."),
+    ("apply", False, False, "Your task is saved. After the update, check whether it needs Resume."),
+    ("apply", None, False, "Your task is saved. After the update, check whether it needs Resume. "
+                           "Do not resume it on an older version."),
+    ("apply", False, True, "Your answer was saved. It’s unclear whether the task was queued. "
+                           "Check its status after the update."),
+])
+def test_queue_notice_keeps_the_ack_and_carries_the_exact_english_template(
+        tmp_path, monkeypatch, return_id, named, uncertain, expected):
+    from ouroboros import host_notice
+    from supervisor import queue, workers
+
+    sends = []
+    origin = {"chat_id": 1, "client_message_id": "answer", "ts": "2026-01-01T00:00:00Z", "text_sha256": "0" * 64}
+    task = {"id": "waiting", "chat_id": 1, "metadata": {"client_message_id": "answer"}, "origin_message_ref": origin}
+    monkeypatch.setattr(quiz, "_opening", lambda *_: SimpleNamespace(seq=37, row={"client_message_id": "answer"}))
+    monkeypatch.setattr(quiz, "_owner_phone_rooms", lambda *_: {})
+    monkeypatch.setattr(quiz, "_name_late_row", lambda *_: named)
+    monkeypatch.setattr("ouroboros.server_control.panic_termination_requested", lambda: False)
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt",
+                        lambda seed, **kw: {"id": seed["id"], "_admission_uncertain": uncertain})
+    monkeypatch.setattr(workers, "send_with_budget", lambda *args, **kw: sends.append((args, kw)))
+
+    quiz.defer_quiz_turn(tmp_path, task, return_id)
+
+    [(args, send)] = sends
+    assert args == (1, expected)
+    kind = "task_start_unconfirmed" if uncertain else "restart_notice"
+    stamp = {"code": kind, "template": expected, "values": {}}
+    saved_fields = {} if uncertain else {"about_work_task_id": "waiting", "row_client_message_id": "update-quiz-queued:waiting"}
+    assert send == {"task_id": "waiting", "role": "system", "system_type": kind, "require_write": not uncertain,
+                    "local_only": False, "progress_meta": {"client_message_id": "answer", "origin_message_ref": origin,
+                                                            "notice": stamp, **saved_fields}}
+    if uncertain:
+        # This receipt is standalone; two separate occurrences must not collapse in room or wake views.
+        row = {"text": expected, "type": kind, "task_id": "waiting", "notice": stamp}
+        assert host_notice.standalone_host_row(row, {"kind": "host"})
+        assert not host_notice.is_coalescible_machine_notice(row, {"kind": "host"})

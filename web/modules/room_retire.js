@@ -26,29 +26,34 @@
  * saved: `hasPendingWork`, marked `data-pending-work`). Memory grows with the rooms visited, not with the rooms whose
  * work runs. app.js owns when; this owns what leaving and being away are. */
 
-import { notifyRetainedSelectionReleased } from './selection_lifecycle.js';
+import { notifyRetainedSelectionReleased, rangeFromEndpoints } from './selection_lifecycle.js';
 import { heldOwnerReceipt, isRoutingAck, routingAckBubble } from './chat_history_replay.js';
 
 function keptRanges(page) {
     const selection = page.ownerDocument?.getSelection?.();
     const inside = (node) => Boolean(node && page.contains(node));
     if (!selection?.rangeCount || selection.isCollapsed || !inside(selection.anchorNode) || !inside(selection.focusNode)) return null;
-    return Array.from({ length: selection.rangeCount }, (_, index) => {
+    const ranges = Array.from({ length: selection.rangeCount }, (_, index) => {
         const range = selection.getRangeAt(index);
         return [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
     });
+    const [, , end, to] = ranges[0];
+    return { ranges, backward: ranges.length === 1 && selection.anchorNode === end && selection.anchorOffset === to };
 }
 
-function giveBackRanges(page, ranges) {
+function giveBackRanges(page, ranges, backward) {
     const doc = page.ownerDocument;
+    const native = ranges.map(pair => page.contains(pair[0]) && page.contains(pair[2]) && rangeFromEndpoints(doc, pair));
+    // Stale, collapsed or out-of-bounds coordinates cannot hold rich repaint forever. Leave the live selection alone.
+    if (!native.length || native.some(range => !range || range.collapsed)) return true;
     const selection = doc?.getSelection?.();
-    if (!ranges || !selection || !ranges.every(([start, , end]) => start.isConnected && end.isConnected)) return false;
-    selection.removeAllRanges();
-    for (const [start, startOffset, end, endOffset] of ranges) {
-        const range = doc.createRange();
-        range.setStart(start, startOffset);
-        range.setEnd(end, endOffset);
-        selection.addRange(range);
+    if (!selection) return false;
+    if (backward && selection.setBaseAndExtent) {
+        const [start, from, end, to] = ranges[0];
+        selection.setBaseAndExtent(end, to, start, from);
+    } else {
+        selection.removeAllRanges();
+        for (const range of native) selection.addRange(range);
     }
     return selection.rangeCount > 0 && !selection.isCollapsed;
 }
@@ -59,19 +64,20 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
     const forgotten = new Set(); // pids the registry says are going away, until their room is let go
     let turn = 0;
     const rememberSelection = (inst) => {
-        if (inst && !inst.page.hidden) inst.keptRanges = keptRanges(inst.page) || inst.keptRanges;
+        const saved = inst && !inst.page.hidden && keptRanges(inst.page);
+        if (saved) { inst.keptRanges = saved.ranges; inst.keptRangeBackward = saved.backward; }
     };
     const releaseSelection = inst => {
         if (!inst.keptRanges) return;
         inst.keptRanges = null;
+        inst.keptRangeBackward = false;
         notifyRetainedSelectionReleased(inst.page.ownerDocument);
     };
     const restoreSelection = (inst) => {
         if (!inst?.keptRanges) return;
         // The shell first exposes the room and releases its layer's inert. WebKit cannot select inside either.
         if (inst.page.closest?.('[inert]') || inst.page.getClientRects && !inst.page.getClientRects().length) return;
-        if (!inst.keptRanges.every(([start, , end]) => start.isConnected && end.isConnected)
-            || giveBackRanges(inst.page, inst.keptRanges)) releaseSelection(inst);
+        if (giveBackRanges(inst.page, inst.keptRanges, inst.keptRangeBackward)) releaseSelection(inst);
     };
     // A room on screen keeps no copy: its live selection is its own. An ordinary press (selection_lifecycle.js) ends
     // the copies of every shown room; the window shown again (`keepCovered`) those of the rooms no layer covers, as a

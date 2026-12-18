@@ -268,13 +268,18 @@ def test_the_reply_author_label_is_a_published_field_of_live_frames_and_history_
     assert status == 200 and frames and rows
     assert {frame["reply_author_label"] for frame in frames} >= {"You", "Ouroboros", "System"}
     assert {row["reply_author_label"] for row in rows} >= {"You", "Ouroboros", "System"}
+    assert {frame["reply_author_label"] for frame in frames if frame.get("reply_author_default") is True} >= {"You", "Ouroboros", "System"}
+    assert {row["reply_author_label"] for row in rows if row.get("reply_author_default") is True} >= {"You", "Ouroboros", "System"}
     for frame in frames:
         assert not validate_ingress(frame, ChatOutbound), (frame, validate_ingress(frame, ChatOutbound))
     for row in rows:
         assert not validate_ingress(row, ChatHistoryMessage), (row, validate_ingress(row, ChatHistoryMessage))
     assert validate_ingress({**frames[0], "reply_author_label": 3}, ChatOutbound), "typed: a label is a string"
     assert validate_ingress({**rows[0], "reply_author_label": 3}, ChatHistoryMessage)
-    assert "reply_author_label" in typing.get_type_hints(ChatReferenceFields) and "reply_author_label" in ROW_KEYS
+    assert validate_ingress({**frames[0], "reply_author_default": "true"}, ChatOutbound)
+    assert validate_ingress({**rows[0], "reply_author_default": "true"}, ChatHistoryMessage)
+    for field in ("reply_author_label", "reply_author_default"):
+        assert field in typing.get_type_hints(ChatReferenceFields) and field in ROW_KEYS
     web = pathlib.Path(__file__).resolve().parents[1]
     assert "`reply_author_label`" in (web / "docs/CLIENT_CONTRACT.md").read_text(encoding="utf-8")
 

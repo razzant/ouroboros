@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import pathlib
 import logging
 import queue
@@ -19,7 +20,10 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 from ouroboros.context_timing import STEPS as _STEPS, carry_spans, host_step, measured_sections, section_spans, timed
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.anthropic_native_custody import public_custody_projection
-from ouroboros.utils import append_jsonl, emit_cognitive_operation_event, emit_log_event, sanitize_tool_result_for_log, utc_now_iso
+from ouroboros.utils import (
+    append_jsonl, emit_cognitive_operation_event, emit_log_event,
+    sanitize_tool_result_for_log, truncate_review_artifact, utc_now_iso,
+)
 from ouroboros.physical_attempt_context import attempt_fact
 
 
@@ -41,10 +45,12 @@ def short_error_text(value: Any, limit: int = 220) -> str:
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
                         dispatch_evidence: Any = None,
-                        processing_last: Any = NO_NEW_ANSWER) -> None:
+                        processing_last: Any = NO_NEW_ANSWER,
+                        response_received_at: str | None = None) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
     attempt is dispatched, its frames carry its context (``physical_attempt_context.attempt_fact`` of ``capture``),
     and a terminal frame the call's Last call, when its provider answered (``answered_receipt``, ``failed_call_last``).
+    A returned response supplies its own receive time, independent of usability and of telemetry delivery.
     Event delivery failure cannot change the provider loop's send or retry decision."""
     task_id, task_attempt, llm_call_id, execution_id, round_id, call_attempt = identity
     terminal = phase in {"finished", "failed"}
@@ -57,12 +63,14 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
     try:
         timed("event_put", event_queue.put, {
             "type": "main_llm_call_state", "task_id": str(task_id or ""), "task_attempt": task_attempt,
+            "ts": utc_now_iso(),
             "llm_call_id": str(llm_call_id or ""), "execution_id": str(execution_id or ""),
             "round_id": str(round_id or ""), "call_attempt": int(call_attempt), "phase": phase,
             **({"model_activity": activity} if phase == "observed" else {}),
             **({"dispatch_evidence": dispatch_evidence} if phase == "observed" and dispatch_evidence else {}),
             **({"context_attempt": fact} if fact else {}),
             **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
+            **({"response_received_at": response_received_at} if terminal and response_received_at is not None else {}),
         })
     except Exception:
         logging.getLogger(__name__).debug("Failed to emit main LLM call state event", exc_info=True)
@@ -544,6 +552,80 @@ def chat_observed(
     except Exception:
         pass
     return msg, usage
+
+
+# Preserve native retrieval evidence across calls; add_usage only folds numbers.
+# Counts and capped URLs inform review, without retaining titles or snippets here.
+_RETRIEVAL_URL_CAP = 20
+_RETRIEVAL_URL_CHARS = 200
+
+
+def fold_retrieval_usage(accumulated_usage: Dict[str, Any], usage: Dict[str, Any]) -> None:
+    """Accumulate ONE call's native-retrieval facts onto the running usage dict.
+
+    Bounding here is DISCLOSED, never silent (BIBLE P1), on the same three-part contract
+    as ``_outcome_receipts.disclosed_list_projection``: bounded values, an exact
+    ``urls_omitted`` count, and ``urls_identity_sha256`` over the FULL set — which the
+    reviewer-facing projection in ``review_evidence`` then re-uses through that shared
+    helper. This function cannot BE that helper: it is a streaming accumulator folded
+    once per LLM call over a whole task, so it never holds the complete list the
+    one-shot projection takes as input. What it can share, and does, is the per-string
+    bound (the SSOT ``truncate_review_artifact``, so a clipped URL carries its own
+    omission note instead of being silently shortened) and an O(1)-memory rolling chain
+    hash standing in for the full-set hash."""
+    sources = usage.get("web_search_sources")
+    sources = [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+    server_tool_use = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), dict) else {}
+    try:
+        requests = int(server_tool_use.get("web_search_requests") or 0)
+    except (TypeError, ValueError):
+        requests = 0
+    if not requests and sources:
+        requests = 1  # provider reported citations without a request counter
+    if not requests and not sources:
+        return
+    record = accumulated_usage.get("retrieval")
+    record = record if isinstance(record, dict) else {"web_search_requests": 0, "source_count": 0, "urls": []}
+    record["web_search_requests"] = int(record.get("web_search_requests") or 0) + requests
+    # Total fetched sources, so a `urls` list clipped at the cap stays disclosed.
+    record["source_count"] = int(record.get("source_count") or 0) + len(sources)
+    urls = record.get("urls")
+    urls = list(urls) if isinstance(urls, list) else []
+    # Dedup keys over the FULL RAW url, one per RETAINED entry (stays O(cap) memory).
+    # Round 3: deduping on the RENDERED value silently lost evidence — two DISTINCT
+    # long URLs sharing the retained prefix and length render byte-identically, so the
+    # second was skipped while `urls_omitted` reported 0, i.e. a fetched URL vanished
+    # from evidence promising an exact omission count (BIBLE P1). Raw keys make a
+    # repeat a true repeat and every distinct URL either carried or counted.
+    seen = record.get("urls_dedup_sha256")
+    seen = list(seen) if isinstance(seen, list) else []
+    omitted = int(record.get("urls_omitted") or 0)
+    identity = str(record.get("urls_identity_sha256") or "")
+    for source in sources:
+        raw = str(source.get("url") or "").strip()
+        if not raw:
+            continue
+        # Rolling chain hash over every fetched URL's RAW value (never the rendered one,
+        # which two distinct URLs can share) in arrival order: an O(1)-memory
+        # durable identity of the FULL set (recomputable from the per-call `llm_response`
+        # observability payloads, which keep the raw `usage`), so the bounded list below
+        # stays checkable against what the model actually fetched.
+        identity = hashlib.sha256(f"{identity}\n{raw}".encode("utf-8")).hexdigest()
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if key in seen:
+            continue  # the SAME url fetched again, already carried in `urls`
+        if len(urls) < _RETRIEVAL_URL_CAP:
+            urls.append(truncate_review_artifact(raw, limit=_RETRIEVAL_URL_CHARS))
+            seen.append(key)
+        else:
+            omitted += 1
+    record["urls"] = urls
+    record["urls_dedup_sha256"] = seen
+    # Exact count of fetched URLs the capped list does NOT carry (repeats among the
+    # omitted are counted each time — the identity hash covers the exact full sequence).
+    record["urls_omitted"] = omitted
+    record["urls_identity_sha256"] = identity
+    accumulated_usage["retrieval"] = record
 
 
 def _remember_llm_call(

@@ -1466,19 +1466,38 @@ def test_delayed_publication_read_cannot_clear_a_new_handoff(continuing_switch, 
 
 
 @pytest.mark.parametrize("outcome", ["declined", "accepted", "rolled_back", "rollback_unknown", "deferred"])
-def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, monkeypatch, outcome):
+def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, monkeypatch, tmp_path, outcome):
     from ouroboros import store_switch
     from ouroboros.gateway import control
     from supervisor import git_ops, update_merge
+    from tests.test_git_lock_owners import _commit, _git, _repo
 
     world = continuing_switch
     expected = world.get()
-    state, restarts = {}, []
-    plan = {"available": True, "kind": "conflicting", "base_sha": "before", "target_sha": "after"}
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    target = _commit(repo, "replacement", {
+        "ouroboros/store_bindings.py": "# fixture with task bindings\n",
+        "ouroboros/task_source_store.py": "# OBSERVABILITY_BLOB_CATEGORY\n",
+    })
+    _git(repo, "reset", "--hard", base)
+    state, restarts, checkouts = {}, [], []
+    plan = {"available": True, "kind": "conflicting", "base_sha": base, "target_sha": target,
+            "target_ref": "fixture"}
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", world.root)
+
+    def prepare(strategy, *, expected_base_sha, expected_target_sha, arm_intent):
+        assert (strategy, expected_base_sha, expected_target_sha, arm_intent) == ("replace", base, target, False)
+        return True, {"update_intent": {"target_sha": target}}
+
+    def checkout(branch, *, reason, unsynced_policy):
+        checkouts.append((branch, reason, unsynced_policy))
+        return True, "updated"
+
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _arg: None)
-    monkeypatch.setattr(git_ops, "prepare_managed_update", lambda *a, **kw: (True, {"update_intent": {}}))
-    monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *a, **kw: (True, "updated"))
+    monkeypatch.setattr(git_ops, "prepare_managed_update", prepare)
+    monkeypatch.setattr(git_ops, "checkout_and_reset", checkout)
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": outcome == "deferred"})
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "")
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: plan)
@@ -1489,13 +1508,20 @@ def test_replace_resumes_only_its_own_confirmed_continuation(continuing_switch, 
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": not outcome.startswith("roll")})
     monkeypatch.setattr(update_merge, "rollback_managed_update", lambda _why: (outcome == "rolled_back", "restored"))
     monkeypatch.setattr(update_merge, "mark_update_tx_gate_blocked", lambda *a: None)
-    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _why: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(control, "_request_restart", lambda _req: restarts.append(True) or outcome == "accepted")
-    response = control._apply_replace_recovery_fenced(None, expected_base_sha="before", expected_target_sha="after")
+    response = control._apply_replace_recovery_fenced(None, expected_base_sha=base, expected_target_sha=target)
+    assert response.status_code == {"rolled_back": 409, "rollback_unknown": 500}.get(outcome, 200)
+    if outcome == "deferred":
+        assert checkouts == []
+        intent = store_switch.read_switch_intent(world.root)
+        assert (intent["door"], intent["target_sha"], intent["attempt_id"]) == (
+            "update_replace", target, state["attempt_id"],
+        )
+    else:
+        assert checkouts == [(git_ops.BRANCH_DEV, "ui_update_apply", "rescue_and_reset")]
     if outcome in {"accepted", "rollback_unknown"}:
-        assert response.status_code == (200 if outcome == "accepted" else 500)
         assert world.get()[0] == 503 and world.store._HANDED_OFF
     else:
         assert world.get() == expected

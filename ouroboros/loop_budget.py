@@ -112,12 +112,11 @@ def _check_budget_limits(
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
         from ouroboros.consciousness_hold import own_clock_spending_stop
-        from ouroboros.host_notice import STEPS, fields
+        from ouroboros.host_notice import STEPS, fields, fixed_source
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
         own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GLOBAL_EXHAUSTED, "global")
-        phrase = ("Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."
-                  if own_stop else "The total budget is spent, so this task stopped before its next paid call.")
+        phrase = fixed_source("budget_exhausted", 2 if own_stop else 1)
         finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"

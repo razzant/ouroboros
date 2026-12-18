@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { fixture as baseFixture, turn, WS_MSG } from './chat_decision_fixture.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 
 const fixture = options => baseFixture({ isMain: true, ...options });
 const store = () => {
@@ -103,6 +104,52 @@ test('emptying the unsent words releases a refusal about them, as the retired Cl
         assert.equal(card.querySelector('.chat-quiz-feedback').hidden, true, 'nothing left to say takes no line');
         assert.equal(storage.rows.size, 0);
     } finally { fx.restore(); }
+});
+
+test('a mounted quiz rephrases its refusal and recovery actions without touching its draft', async () => {
+    const prior = currentPayload(), events = new EventTarget();
+    const fx = fixture({ events, fetchImpl: async () => ({ ok: false, status: 422, json: async () => ({}) }) });
+    const source = 'Answer not accepted. Your draft is kept; check the question before trying again.';
+    try {
+        applyPayload({ language: 'ru', entries: { [source]: { text: 'Ответ отклонён.' },
+            'Could not record the answer ({status}).': { text: 'Ошибка записи {status}.' }, 'Retry same answer': { text: 'Повторить ответ' } } });
+        const card = fx.decision.buildQuizCard(WS_MSG);
+        edit(card, '  authored draft  '); choose(card); await turn();
+        const entry = field(card), retry = card.querySelector('.chat-quiz-retry'), note = card.querySelector('.chat-quiz-submission-note');
+        assert.equal(note.textContent, 'Ответ отклонён.');
+        assert.equal(fx.toasts.at(-1).text, 'Ошибка записи 422.');
+        assert.equal(retry.textContent, 'Повторить ответ');
+        entry.focus();
+        const calls = fx.calls.length;
+        applyPayload({ language: 'fr', entries: { [source]: { text: 'Réponse refusée.' }, 'Retry same answer': { text: 'Réessayer' } } });
+        events.dispatchEvent(new Event('ouro:language-changed'));
+        assert.equal(note.textContent, 'Réponse refusée.');
+        assert.equal(card.querySelector('.chat-quiz-retry'), retry);
+        assert.equal(retry.textContent, 'Réessayer');
+        assert.equal(field(card), entry);
+        assert.equal(document.activeElement, entry);
+        assert.equal(entry.value, '  authored draft  ');
+        assert.equal(fx.calls.length, calls);
+        assert.deepEqual(pendingMisses(), []);
+    } finally { fx.restore(); applyPayload(prior); }
+});
+
+test('a code-only memory resolves the stable quiz codes, and a pin outranks a reworded English', async () => {
+    const prior = currentPayload(), events = new EventTarget();
+    const fx = fixture({ events, fetchImpl: async () => ({ ok: false, status: 422, json: async () => ({}) }) });
+    const refusal = 'Answer not accepted. Your draft is kept; check the question before trying again.';
+    try {
+        // An install that only ever held the d8347fa8 catalogue keys: nothing is keyed by the sentence's text.
+        applyPayload({ language: 'ru', entries: {
+            'code:quiz.refused': { text: 'Ответ отклонён.', source: refusal, provenance: 'generated' },
+            'code:quiz.retry_same': { text: 'Повторить ответ', provenance: 'owner' } } });
+        const card = fx.decision.buildQuizCard(WS_MSG);
+        edit(card, 'draft'); choose(card); await turn();
+        assert.equal(card.querySelector('.chat-quiz-submission-note').textContent, 'Ответ отклонён.');
+        // The owner's pin answers even though its entry names no source for a reworded English.
+        assert.equal(card.querySelector('.chat-quiz-retry').textContent, 'Повторить ответ');
+        assert.ok(!pendingMisses().includes(refusal), 'a resolved code is not a miss');
+    } finally { fx.restore(); applyPayload(prior); }
 });
 
 test('typing never clears a frozen attempt: an unconfirmed answer keeps its words, note and recovery', async () => {

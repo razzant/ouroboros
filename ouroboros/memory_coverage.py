@@ -14,10 +14,11 @@ no note.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from functools import cache
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from ouroboros.chronicle_rules import own_draft
-from ouroboros.memory_reading import inside, row_keys
+from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row_keys
 
 
 NOTES_LEFT = "notes not shown to this writer whole or read, or of running work"
@@ -31,18 +32,40 @@ class NotShown(ValueError):
         self.left = dict(left)
 
 
-def _shown_row(record: Mapping[str, Any], room: str, entry: Tuple[Any, Mapping[str, Any], int], lane: int) -> bool:
+def _project_chats(root: Any) -> ProjectChats:
+    """At most one reservation lookup per coverage operation, for ambiguous legacy intervals only."""
+    @cache
+    def read():
+        from ouroboros.room_archive import registry_reservations
+        from ouroboros.store import StoreError
+
+        try:
+            return registry_reservations(root)
+        except StoreError:
+            return None  # still allow recorded endpoints, exact reads, and rows that do not depend on reservations
+
+    return read
+
+
+def _shown_row(record: Mapping[str, Any], room: str, entry: Tuple[Any, Mapping[str, Any], int], lane: int,
+               project_chat_ids: ProjectChats) -> bool:
     """A row the writer was shown whole or read: read exactly, my human's row by digest, or (a spoken row) inside a
     span its view drew whole (its own room's ``spans``; another conversation's words drawn whole, ``drawn``) or
     named by an event or thread message it was given. A task row stands in a view only as
     its task's line: it counts when read."""
     entry_room = (record.get("rooms") or {}).get(room) or {}
-    if inside(entry_room.get("read") or (), entry[2]) or str(entry[0].get("row_sha256")) in (entry_room.get("shas") or ()):
+    if str(entry[0].get("row_sha256")) in (entry_room.get("shas") or ()):
         return True
+    exact, pos = entry_room.get("exact") or {}, entry[2]
+    for key in (("read", "spans", "drawn") if lane == 1 else ("read",)):
+        if inside(exact.get(key) or (), pos):
+            return True
+        older = entry_room.get(key) or ()
+        if inside(older, pos) and (inside(older, pos, endpoints_only=True)
+                                   or not needs_exact_span(room, entry, project_chat_ids)):
+            return True
     if lane != 1:
         return False
-    if inside(entry_room.get("spans") or (), entry[2]) or inside(entry_room.get("drawn") or (), entry[2]):
-        return True
     event, keys = row_keys(entry[1])
     return bool(event) and event in (record.get("events") or ()) or bool(set(keys) & set(record.get("messages") or ()))
 
@@ -64,13 +87,14 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if rows or notes else set()
     named = set((covers.get("request") or {}).get("task_ids") or ()) & busy
+    projects = _project_chats(root)
     kept, unread, live = [], [], []
     for entry in rows:
         tasks = {str(entry[1].get(key) or "") for key in ("task_id", "root_task_id")} - {""}
         if tasks & busy or not tasks and named:
             live.append(entry)
         elif record is None or _shown_row(record, rooms.get(entry[0]["row_sha256"], str(room)), entry,
-                                          row_class(entry[1], pos=entry[2], **(lineage or {}))["lane"]):
+                                          row_class(entry[1], pos=entry[2], **(lineage or {}))["lane"], projects):
             kept.append(entry)
         else:
             unread.append(entry)
@@ -90,6 +114,17 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
 
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
+_ReaderRow = TypeVar("_ReaderRow")
+
+
+def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, position: Callable[[_ReaderRow], int]) -> None:
+    """Order left-open reader bounds by physical coordinate, in one lookup for all multi-row groups."""
+    from ouroboros.dialogue_positions import chat_coordinates
+
+    multiple = [group for group in groups if len(group) > 1]
+    coordinates = chat_coordinates(root, (position(row) for group in multiple for row in group))
+    for group in multiple:
+        group.sort(key=lambda row: coordinates[position(row)])
 
 
 def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room: Any, covers: Dict[str, Any],
@@ -109,16 +144,20 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     placed = [(rooms.get(entry[0]["row_sha256"], str(room)), entry) for entry in rows]
     asked = [str(task) for task in (covers.get("request") or {}).get("task_ids") or ()]
-    named = {id(entry): name for name, items in sort_rows(
+    groups = sort_rows(
         root, record, author, placed, lineage, opening,
-        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None).items() for _room, entry in items}
+        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
+    named = {id(entry): name for name, items in groups.items() for _room, entry in items}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
     kept = [entry for entry in rows if named[id(entry)] in (READ, GIST)]
     through = [entry for entry in rows if named[id(entry)] == GIST]
     left: Dict[str, Any] = {}
-    for reason, name in ((UNREAD_LEFT, UNREAD), (RUNNING_LEFT, RUNNING)):
-        items = [(where, entry) for where, entry in placed if named[id(entry)] == name]
+    reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
+    if covers.get("mode") in ("tasks", "conversation"):
+        # Those selectors return stream order. Only their left-open readers need coordinate order.
+        order_reader_groups(root, (items for _, items in reasons), position=lambda item: item[1][2])
+    for reason, items in reasons:
         if items:
             by_room: Dict[str, List[Any]] = {}
             for where, entry in items:
@@ -176,6 +215,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
     gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    projects = _project_chats(root)
     for room, entry in entries:
         address, row, pos = entry
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
@@ -185,7 +225,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
                 (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING
         elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
-              or _shown_row(record, room, entry, cls["lane"])):
+              or _shown_row(record, room, entry, cls["lane"], projects)):
             name = READ
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):

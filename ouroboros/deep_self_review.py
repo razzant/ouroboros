@@ -244,16 +244,20 @@ def deep_review_unavailable_text(reason: str) -> str:
 
 def deep_review_unavailable(reason: str) -> Tuple[str, Dict[str, Any]]:
     """A review that cannot run on the named row: its record and the notice its row says (``_failed``)."""
+    from ouroboros.host_notice import fixed_source
+
     return _failed(deep_review_unavailable_text(reason), reason_code="deep_self_review_unavailable",
-                   phrase="Deep self-review cannot run on this reviewer row.", step="choose_reviewer", details=reason)
+                   phrase=fixed_source("deep_self_review_unavailable"), step="choose_reviewer", details=reason)
 
 
 def deep_review_error(exc: BaseException, usage: Optional[Dict[str, Any]] = None) -> Tuple[str, Dict[str, Any]]:
     """A review an unexpected exception ended: its record keeps the error; its row says the phrase with it behind
     Details (``_failed``)."""
+    from ouroboros.host_notice import fixed_source
+
     raw = f"{type(exc).__name__}: {exc}"
     return _failed(f"Deep self-review failed: {raw}", reason_code="deep_self_review_error", usage=usage,
-                   phrase="Deep self-review stopped on an unexpected error.", details=raw)
+                   phrase=fixed_source("deep_self_review_error"), details=raw)
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +842,7 @@ def _run_retrieving_review(
         gap = str(earlier.get("official_final_unavailable") or "")
         error = f"the report could not be read whole ({gap})" if gap else "empty response"
         _record_execution(slot, usage, status="error", error=error, keep_on=usage_ctx)
+        from ouroboros.host_notice import fixed_source
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
@@ -847,9 +852,9 @@ def _run_retrieving_review(
             hint = earlier_session_report_hint(keep_response() if earlier.get("text") else None,
                                                gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
             return _failed(f"⚠️ Deep self-review: {error}.{hint}", reason_code="deep_self_review_error", usage=usage,
-                           phrase="The deep self-review ended without a readable report.", details=error)
+                           phrase=fixed_source("deep_self_review_error", 1), details=error)
         return _failed("⚠️ Model returned an empty response for the deep self-review.", reason_code="deep_self_review_error",
-                       usage=usage, phrase="The deep self-review ended without a report: its model answered with nothing.",
+                       usage=usage, phrase=fixed_source("deep_self_review_error", 2),
                        details="empty response")
     if delivery == "native_tool_rounds":
         detail = _native_read_coverage(usage, repo_dir)

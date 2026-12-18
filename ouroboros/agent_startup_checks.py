@@ -363,17 +363,20 @@ def check_uncommitted_changes(env: Any) -> Tuple[dict, int]:
     """Warn on dirty worker boot; rescue/reset is supervisor-owned, never worker-owned.
 
     A read only: it takes no optional index lock and removes none, since a lock's
-    age says nothing about whether its writer is still running.
+    age says nothing about whether its writer is still running. A skipped
+    directory or ignore source makes the diagnostic incomplete even at exit zero.
     """
-    from ouroboros.git_observation import host_git_env
+    from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain"],
-            cwd=str(env.repo_dir),
-            capture_output=True, text=True, timeout=10, check=True, env=host_git_env()
+            ["git", "--no-optional-locks", *git_status_args()], cwd=str(env.repo_dir),
+            capture_output=True, timeout=10, check=True, env=git_scan_env(),
         )
-        dirty_files = [l.strip() for l in result.stdout.strip().split('\n') if l.strip()]
+        stdout, _, warning = git_scan_output(result.stdout, result.stderr)
+        if warning:
+            return {"status": "error", "error": warning}, 0
+        dirty_files = [l.strip() for l in stdout.strip().split('\n') if l.strip()]
         if dirty_files:
             log.warning(
                 "Uncommitted changes detected on worker boot; diagnostic-only, "

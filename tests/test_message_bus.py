@@ -377,8 +377,9 @@ def test_send_links_broadcasts_publishes_and_persists_compact_row(monkeypatch, t
     assert topic == event_bus.CHAT_LINKS
     # The phone mirror also receives the stored row's reply address and author label.
     assert set(payload) == {"chat_id", "transport", "title", "actions", "ts", "message_origin", "task_id",
-                            "row_address", "reply_author_label"}
+                            "row_address", "reply_author_label", "reply_author_default"}
     assert payload["reply_author_label"] == live["reply_author_label"] == "Ouroboros"
+    assert payload["reply_author_default"] is live["reply_author_default"] is True
     assert payload["task_id"] == "task-links" and payload["message_origin"] == {}
     assert payload["actions"] == actions
     row = chat_rows(tmp_path)[-1]

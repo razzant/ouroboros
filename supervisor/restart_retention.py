@@ -999,7 +999,7 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     A failed snapshot keeps the gate closed and the same successors for retry.
     """
     global _update_returns
-    from supervisor import queue
+    from supervisor import queue, task_dispatch
     from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact, hold_budget_row
 
     batch = _update_returns
@@ -1036,10 +1036,9 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
         if any(task.get("id") == task_id for task in pending):
             return False  # ambiguous custody must not replace either row
         selected[task_id] = meta
-    # Pause can land after the stop's first retention pass. Its exact authority
-    # wins over returning working state, using the same park seam as shutdown.
-    parked = park_saved_running_rows(selected, pending, (), drive_root)
-    for task_id in parked:
+    # A late exact Pause still wins, using the same park seam as shutdown.
+    first_returned = len(pending)
+    for task_id in park_saved_running_rows(selected, pending, (), drive_root):
         running.pop(task_id, None)
     door = "panic" if panic_recorded(drive_root) else "update_aborted"
     from supervisor.update_quiz_turn import requires_quiz_reader
@@ -1077,6 +1076,8 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
                                             task_attempt=batch["rows"][task_id]["attempt"],
                                             pid=getattr(batch["rows"][task_id]["proc"], "pid", None),
                                             paused_roots=queue.BUDGET_ROOT_FENCES)
+    task_dispatch.restore_progress_ancestors(pending[first_returned:], pending,
+        (row.get("task") for row in running.values() if isinstance(row, dict)))
     # None: the saved queue this process never took into custody stays on disk as it is (durable).
     if queue.publish_queue_snapshot(reason="update_abort_handoff") is False:
         return False
@@ -1577,14 +1578,13 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
                                          if why and tid in promised}, cause)
     recovered: List[Dict[str, Any]] = []
     for task, attempt, root, auto in candidates:
-        task_id = str(task["id"])
         task["_attempt"] = attempt + 1
         task.pop("_owner_wait_resume", None)
         task.pop("_budget_pause_resume", None)
         if not auto:
             hold_budget_row(task, reason=HOLD_SAVED_WORK, result_root=root,
                         detail=f"work saved before the application stopped ({cause}); continues after an explicit Resume",
-                        extra={"root_task_id": str(task.get("root_task_id") or task_id), "door": stop_door or cause})
+                        extra={"root_task_id": str(task.get("root_task_id") or task["id"]), "door": stop_door or cause})
         recovered.append(task)
     return recovered
 

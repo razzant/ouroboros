@@ -2,7 +2,7 @@
 
 import { safeExternalHrefAttr, safeExternalUrl } from './utils.js';
 import { copyTextToClipboard } from './ui_helpers.js';
-import { tr } from './i18n.js';
+import { tr, tx } from './i18n.js';
 import { isRestoringFocus, measureEdges, revealPastFade, syncFoldTabIndex } from './scroll_fade.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { writeUnselected } from './selection_lifecycle.js';
@@ -56,8 +56,9 @@ function renderImageReference({ href, title, tokens, text }) {
     try { address = encodeURI(String(href ?? '')).replace(/%25/g, '%'); } catch { address = ''; }
     const titleAttr = title ? ` title="${attributeText(title)}"` : '';
     return `<span class="md-image-ref" data-md-image-href="${attributeText(address)}"${titleAttr}>`
-        + `<span class="md-image-label">Image${alt ? ': ' : ''}</span>${alt}</span>`;
+        + `<span class="md-image-label"${alt ? ' data-has-alt' : ''}>${escapeText(imageReferenceLabel(Boolean(alt)))}</span>${alt}</span>`;
 }
+const imageReferenceLabel = hasAlt => `${tx('Image')}${hasAlt ? ': ' : ''}`;
 
 // `[words](row:<chat>@<ts>#<hex>)`: a saved row by memory_read's address (chat_chain.parse_address), kept as written:
 // a longer digest names one once the host's read matched it all (chat_history_reveal.js `exact`); only a room follows it.
@@ -215,6 +216,15 @@ function codeLanguage(code) {
     return languageClass.replace(/^language-/, '');
 }
 
+function sayCodeCopy(button) {
+    const label = tr('code.copy_code', 'Copy code');
+    if (button.title !== label) button.title = label;
+    if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
+    if (button.classList.contains('is-copied')) return;
+    const words = button.dataset.codeCopyFailed ? tr('code.copy_failed', 'Copy failed') : tr('code.copy', 'Copy');
+    if (button.textContent !== words) button.textContent = words;
+}
+
 function createCodeBlock(source, language = '') {
     const block = document.createElement('div');
     block.className = 'md-code-block';
@@ -225,9 +235,7 @@ function createCodeBlock(source, language = '') {
     copy.type = 'button';
     copy.className = 'btn btn-ghost btn-sm md-code-copy';
     copy.dataset.codeCopy = '';
-    copy.setAttribute('aria-label', tr('code.copy_code', 'Copy code'));
-    copy.title = tr('code.copy_code', 'Copy code');
-    copy.textContent = tr('code.copy', 'Copy');
+    sayCodeCopy(copy);
     const pre = document.createElement('pre');
     pre.className = 'scroll-fade-x';
     const code = document.createElement('code');
@@ -467,12 +475,28 @@ function initializeMermaid(api) {
     mermaidInitialized = theme;
 }
 
-function degradeMermaid(node, source, message) {
+const diagramFailureWords = reason => reason === 'library'
+    ? tx('Diagram library failed to load.') : tx('Diagram could not be rendered.');
+
+export function resayMarkdownChrome(root) {
+    for (const note of root.querySelectorAll('.md-diagram-error-note[data-diagram-failure]')) {
+        const words = diagramFailureWords(note.dataset.diagramFailure);
+        if (note.textContent !== words) note.textContent = words;
+    }
+    for (const label of root.querySelectorAll('.md-image-ref > .md-image-label')) {
+        const words = imageReferenceLabel(label.hasAttribute('data-has-alt'));
+        if (label.textContent !== words) label.textContent = words;
+    }
+    for (const button of root.querySelectorAll('.md-code-copy')) sayCodeCopy(button);
+}
+
+function degradeMermaid(node, source, reason) {
     const block = createCodeBlock(source, 'mermaid');
     block.classList.add('md-mermaid-error');
     const note = document.createElement('div');
     note.className = 'md-diagram-error-note';
-    note.textContent = message;
+    note.dataset.diagramFailure = reason;
+    note.textContent = diagramFailureWords(reason);
     block.prepend(note);
     node.replaceWith(block);
 }
@@ -504,7 +528,7 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
             // waits on a selection must leave the repaint selector a fence to
             // find, or the epoch it discards takes the fallback with it.
             node.dataset.mermaidSource = source;
-            fail(node, source, 'Diagram could not be rendered.');
+            fail(node, source, 'render');
         } else {
             // Park before awaiting the library: a theme event during its first
             // load must discover this fence and schedule a replacement pass.
@@ -517,7 +541,7 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
     try {
         api = await loadMermaid();
     } catch {
-        for (const node of nodes) fail(node, mermaidSourceOf(node), 'Diagram library failed to load.');
+        for (const node of nodes) fail(node, mermaidSourceOf(node), 'library');
         return;
     }
     if (stale()) return;
@@ -569,7 +593,7 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
             }, stale);
         } catch {
             stage.remove();
-            fail(node, source, 'Diagram could not be rendered.');
+            fail(node, source, 'render');
         }
     }
 }
@@ -791,17 +815,21 @@ export function enhanceChatMarkdown(rootEl, { onDomWrite = writeDirectly, onThem
             // The code block is the anchor: inside the document reader's modal it names the dialog that owns the selection.
             await copyTextToClipboard(code.textContent || '', { anchor: code });
             if (state.destroyed) return;
+            delete button.dataset.codeCopyFailed;
             button.classList.add('is-copied');
             button.textContent = tr('code.copied', 'Copied');
             const timer = setTimeout(() => {
                 state.timers.delete(timer);
                 if (state.destroyed || button.isConnected === false) return;
                 button.classList.remove('is-copied');
-                button.textContent = tr('code.copy', 'Copy');
+                sayCodeCopy(button);
             }, 1200);
             state.timers.add(timer);
         } catch {
-            if (!state.destroyed) button.textContent = tr('code.copy_failed', 'Copy failed');
+            if (!state.destroyed) {
+                button.dataset.codeCopyFailed = '1';
+                button.textContent = tr('code.copy_failed', 'Copy failed');
+            }
         }
     };
     ROOT_STATE.set(rootEl, state);

@@ -270,9 +270,11 @@ def test_destructive_apply_guard_catches_late_mutations(tmp_path, monkeypatch):
     repo, head = _init_repo(tmp_path)
     _point_at(monkeypatch, tmp_path, repo, head)
     pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "config", "status.showUntrackedFiles", "no").check_returncode()
 
     assert update_merge.destructive_apply_guard(head, pre) == ""
     (repo / "late.txt").write_text("late edit\n")
+    assert not _git(repo, "status", "--porcelain").stdout.strip()
     assert "local changes" in update_merge.destructive_apply_guard(head, pre)
     (repo / "late.txt").unlink()
     assert update_merge.destructive_apply_guard(head, pre) == ""
@@ -449,7 +451,7 @@ def test_projection_postcondition_catches_an_unsyncable_carrier(tmp_path, monkey
 def test_restore_with_marker_refuses_a_dirty_tree(tmp_path, monkeypatch):
     """Restoring onto a dirty tree is never safe (a conflicting apply's cleanup
     would wipe whatever made it dirty): the helper preserves the entry and
-    discloses the manual recovery command instead."""
+    identifies it without recommending an unverified apply."""
     repo, head = _init_repo(tmp_path)
     _point_at(monkeypatch, tmp_path, repo, head)
     (repo / "work.txt").write_text("stashed work\n")
@@ -460,7 +462,7 @@ def test_restore_with_marker_refuses_a_dirty_tree(tmp_path, monkeypatch):
 
     note = update_merge.restore_stash_with_marker(tx, "unwind-test").note
 
-    assert "NOT auto-applied" in note and stash_sha[:12] in note
+    assert "NOT auto-applied" in note and stash_sha in note and "git stash apply" not in note
     assert (repo / "late.txt").read_text() == "late human edit\n"
     assert not (repo / "work.txt").exists()  # stayed in the stash, not half-applied
     assert stash_sha in _git(repo, "stash", "list", "--format=%H").stdout
@@ -901,6 +903,41 @@ def test_only_gits_read_of_the_told_base_lets_a_child_warm_its_code(tmp_path, mo
     assert refusal(base) == "merge_head"  # the worktree's own carrier, behind its `.git` file
 
 
+@pytest.mark.parametrize(("diagnostic", "incomplete"), [
+    (b"warning: could not open directory 'unreadable/': Permission denied", True),
+    (b"warning: unable to access '.git/info/exclude': Permission denied", True),
+    (b"warning: unable to read '.gitignore': Permission denied", True),
+    (b"warning: unrelated diagnostic", False),
+])
+def test_clean_base_warm_up_needs_a_complete_status_scan(tmp_path, monkeypatch, diagnostic, incomplete):
+    from supervisor import worker_chat_lane, worker_process
+
+    repo, branch = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, branch)
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setenv("LANGUAGE", "fr")
+    bounded = git_ops._run_git_process_bounded
+
+    def status_with_warning(cmd, **kwargs):
+        if cmd[1:] == ["status", "--porcelain", "--untracked-files=normal"]:
+            assert kwargs["env"]["LANGUAGE"] == "C"
+            assert kwargs["text"] is False
+            return 0, b"", diagnostic + b"\n"
+        return bounded(cmd, **kwargs)
+
+    def warm():
+        assert not incomplete, "an incomplete scan cannot admit the import walk"
+        return []
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", status_with_warning)
+    monkeypatch.setattr(worker_chat_lane, "preload_first_party_code", warm)
+    row = worker_process._warm_own_code(1, base)
+    if incomplete:
+        assert row == {"preload": False, "preload_skipped": f"status_scan_warning: {diagnostic.decode('ascii')}"}
+    else:
+        assert row == {"preload": True, "preload_failed": []}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a newline in a folder name is POSIX's")
 def test_a_newline_in_the_folder_stays_in_the_carrier_path_git_names(tmp_path, monkeypatch):
     """#2988: ``git rev-parse --git-path`` prints a linked worktree's carrier absolutely and unquoted, so a newline
@@ -1166,7 +1203,7 @@ def test_restart_smoke_syncs_dependencies_before_code_checks(monkeypatch):
 
 def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
     import ouroboros.platform_layer as platform_layer
-    from ouroboros.tools import shell
+    from ouroboros.tools import shell_process
 
     killed = []
 
@@ -1180,7 +1217,7 @@ def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
             self.calls = 0
 
         def communicate(self, timeout=None):
-            assert self in shell._active_subprocesses
+            assert self in shell_process._active_subprocesses
             self.calls += 1
             if self.calls == 1:
                 raise subprocess.TimeoutExpired(["python"], timeout)
@@ -1197,7 +1234,8 @@ def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
     assert (result["ok"], result["returncode"]) == (False, 124)
     assert result["stderr"].endswith("process tree exit confirmed")
     assert killed == [proc]
-    assert proc not in shell._active_subprocesses
+    assert proc.calls == 2
+    assert proc not in shell_process._active_subprocesses
 
 
 def test_boot_recovery_diverged_keeps_worker_commit(tmp_path, monkeypatch):

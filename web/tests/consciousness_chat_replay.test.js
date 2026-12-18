@@ -56,7 +56,7 @@ test('the authored summary is the first Details fact on replay, absent on older 
         const findFacts = (node) => Object.hasOwn(node?.dataset || {}, 'liveFacts') ? node : (node?.children || []).map(findFacts).find(Boolean);
         const facts = findFacts(named);
         assert.ok(facts, 'the actual card Details facts');
-        assert.match(facts.innerHTML, /^<div class="chat-live-fact"><dt>In its words<\/dt>/);
+        assert.match(facts.innerHTML, /^<div\b[^>]*\bdata-live-fact-key="wake"[^>]*><dt>In its words<\/dt>/);
         assert.ok(facts.innerHTML.includes(`<span data-i18n-authored>${summary}</span>`));
         assert.doesNotMatch(text(old), /In its words/);
     });
@@ -105,7 +105,7 @@ test('replay: a quiet schedule run is titled by its schedule and says what it di
             const seen = view(feed, 's1');
             assert.equal(seen.title, 'Daily check', 'the authored name from the terminal row or its evidence');
             assert.equal(seen.line, SENTENCE, 'the sentence is the line under the title');
-            assert.match(seen.facts, /^<div class="chat-live-fact"><dt>In its words<\/dt><dd><span data-i18n-authored>Checked the disk/);
+            assert.match(seen.facts, /^<div\b[^>]*\bdata-live-fact-key="wake"[^>]*><dt>In its words<\/dt><dd><span data-i18n-authored>Checked the disk/);
             assert.match(seen.facts, /<dt>Started by<\/dt><dd>Schedule · <span data-i18n-authored>Daily check<\/span><\/dd>/);
         });
     }
@@ -225,7 +225,7 @@ test('replay: a page whose terminal row lies beyond it settles the card from its
         const seen = view(feed, 'p1');
         assert.equal(seen.title, 'Daily check');
         assert.equal(seen.line, SENTENCE);
-        assert.match(seen.facts, /^<div class="chat-live-fact"><dt>In its words<\/dt>/);
+        assert.match(seen.facts, /^<div\b[^>]*\bdata-live-fact-key="wake"[^>]*><dt>In its words<\/dt>/);
         assert.match(seen.facts, /<dt>Started by<\/dt><dd>Schedule · <span data-i18n-authored>Daily check<\/span><\/dd>/);
     });
 });

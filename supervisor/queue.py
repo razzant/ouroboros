@@ -38,7 +38,7 @@ from ouroboros.config import (
 from ouroboros.consciousness_authority import apply_consciousness_authority, is_consciousness_origin
 from ouroboros.contracts.task_contract import attach_task_contract, build_task_contract, normalize_allowed_resources  # noqa: F401
 from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, schedule_slug  # noqa: F401
-from ouroboros.host_notice import with_notice
+from ouroboros.host_notice import fixed_source, with_notice
 from ouroboros.outcomes import terminal_outcome_axes
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso  # noqa: F401
 from supervisor.evolution_lifecycle import (  # noqa: F401 -- public queue API and lazy scheduler dependencies
@@ -1185,6 +1185,8 @@ def _emit_cancel_task_done(
     *,
     cost_fields: Optional[Dict[str, Any]] = None,
     status: str = "cancelled",
+    published_at: Optional[str] = None,
+    presence_waiter_retired: bool = False,
 ) -> None:
     """Emit a task_done event after a cancel so the UI live card resolves.
     Covers both the agent-tool path (_handle_cancel_task) and the HTTP path.
@@ -1194,18 +1196,22 @@ def _emit_cancel_task_done(
     ``cost_fields`` is the caller's accounting authority — a reconstructed
     ledger projection or a CONFIRMED pre-start zero. An absent projection emits
     an honest nullable unknown; the old default fabricated a final $0 for every
-    cancel (Poltergeist A1.10, owner 10=B)."""
+    cancel (Poltergeist A1.10, owner 10=B). ``published_at`` is supplied by the
+    first publisher when it can date a new result's availability, not a replay.
+    ``presence_waiter_retired`` leaves Host/row release to the Stop that already did it."""
     try:
         from supervisor import workers
-        chat_id = int((task or {}).get("chat_id") or 0) if isinstance(task, dict) else 0
+        row = task if isinstance(task, dict) else {}
+        chat_id = int(row.get("chat_id") or 0)
         workers.get_event_q().put({
                 "type": "task_done",
                 "task_id": str(task_id),
                 # The tree identity survives even though the row already left
                 # PENDING/RUNNING: the fence-release seam resolves the root
                 # from the event when the queue no longer holds the task.
-                "root_task_id": str((task or {}).get("root_task_id") or "") if isinstance(task, dict) else "",
-                "task_type": str((task or {}).get("type") or ""),
+                "root_task_id": str(row.get("root_task_id") or ""),
+                **({"parent_task_id": str(row["parent_task_id"])} if row.get("parent_task_id") else {}),
+                "task_type": str(row.get("type") or ""),
                 "chat_id": chat_id,
                 "status": status,
                 "outcome_axes": terminal_outcome_axes(
@@ -1217,7 +1223,9 @@ def _emit_cancel_task_done(
                     # ABI-3: honest name only — the retired alias is read-only.
                     "accounted_upper_bound_usd": None,
                 }),
-                "metadata": (task or {}).get("metadata") if isinstance((task or {}).get("metadata"), dict) else {},
+                "metadata": row["metadata"] if isinstance(row.get("metadata"), dict) else {},
+                **({"ts": published_at} if published_at is not None else {}),
+                **({"_presence_waiter_retired": True} if presence_waiter_retired else {}),
         })
     except Exception:
         log.debug("Failed to emit task_done for cancelled task %s", task_id, exc_info=True)
@@ -1282,7 +1290,7 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         try:
             system_review_row(reviewer)
         except ReviewChangeArgumentError as exc:  # the row's cause is the notice's detail (DESIGN principle 7)
-            send_with_budget(int(target_chat_id), "Deep self-review could not be queued for this reviewer row.", role="system",
+            send_with_budget(int(target_chat_id), fixed_source("deep_self_review_unavailable", 1), role="system",
                              **with_notice(answers, "deep_self_review_unavailable", step="choose_reviewer", details=exc),
                              system_type="deep_self_review_unavailable")
             return None
@@ -1308,7 +1316,7 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         # Restart restores a disabled worker pool and nothing else: a billing,
         # lookup or fence refusal keeps its own reason without that advice.
         restart = admitted["_admission_blocked"] == "worker_pool_unavailable"
-        send_with_budget(int(target_chat_id), "Deep self-review could not be queued.", **with_notice(
+        send_with_budget(int(target_chat_id), fixed_source("deep_self_review_not_admitted"), **with_notice(
             answers, "deep_self_review_not_admitted", step="restart" if restart and not detail else "",
             details=f"{reason}{': ' + detail if detail else ''}"), role="system", system_type="deep_self_review_unavailable")
         return None

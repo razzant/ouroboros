@@ -1202,6 +1202,7 @@ def test_restore_does_not_lend_an_unspent_named_wait_or_delegated_handoff_to_its
         monkeypatch.setattr(control, "_body_refusal", lambda: {})
         monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
         monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")  # no Git in this switch fixture
+        monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
         monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
         monkeypatch.setattr(control, "_quiesce_repo_writers",
                             lambda reason: workers.close_repo_writer_admission(f"managed_update:{reason}") or [])
@@ -1260,11 +1261,21 @@ def test_restore_does_not_lend_an_unspent_named_wait_or_delegated_handoff_to_its
                         with pytest.raises(OSError, match="unknown checkout outcome"):
                             restore()
                     else:
-                        status, _ = restore()
-                        assert status == (500 if door == "inline-unapplied" else 200)
+                        status, payload = restore()
+                        if door == "inline-unapplied":
+                            assert status == 409 and payload == {
+                                "error": "synthetic pre-checkout refusal", "reason": "restore_not_applied",
+                                "outcome": "not_applied",
+                            }
+                        else:
+                            assert status == 200 and payload["status"] == "restart_required"
                     if door == "inline-later-door":
                         assert workers._repo_writer_gate_reason == "managed_update:manual_rollback"
-                        assert restore()[0] == 500  # the second Restore cannot bring back the first proof
+                        status, payload = restore()  # the second Restore cannot bring back the first proof
+                        assert status == 409 and payload == {
+                            "error": "synthetic pre-checkout refusal", "reason": "restore_not_applied",
+                            "outcome": "not_applied",
+                        }
                         assert not workers._repo_writer_gate_reason  # simulate the abort's writer readmission
                         rr.prepare_restart_returns(tmp_path, {}, [], transaction_id="later")
                         assert "carried_from" not in dr.active_restart_transaction(tmp_path)
@@ -1332,6 +1343,7 @@ def test_saved_queue_can_finish_in_the_same_boot_after_the_restore_door_settles(
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: respawned.append(True))
@@ -1371,7 +1383,10 @@ def test_saved_queue_can_finish_in_the_same_boot_after_the_restore_door_settles(
             control.rollback_through_door("previous", door="ui_rollback", request_restart=ask_restart)
     else:
         status, payload = control.rollback_through_door("previous", door="ui_rollback", request_restart=ask_restart)
-        assert status == (500 if failure == "unapplied" else 200), payload
+        # A refusal proved before any checkout effect does not require a restart.
+        assert status == (409 if failure == "unapplied" else 200), payload
+        if failure == "unapplied":
+            assert (payload["reason"], payload["outcome"]) == ("restore_not_applied", "not_applied")
         if status == 200:
             assert payload["status"] == "restart_required" and payload["switch_deferred"] is (failure == "deferred")
     unapplied = failure in {"unapplied", "probe-timeout"}
@@ -1424,6 +1439,7 @@ def test_restore_receipt_fault_before_checkout_respects_writer_readmission(tmp_p
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_: "")
     monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_a, **_kw: pytest.fail("no checkout started"))
@@ -1854,6 +1870,7 @@ def test_restore_fences_legacy_acks_referenced_by_saved_waits(tmp_path, monkeypa
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
@@ -1890,10 +1907,11 @@ def test_restore_fences_legacy_acks_referenced_by_saved_waits(tmp_path, monkeypa
             control.rollback_through_door("previous", door="ui_rollback", request_restart=lambda: True)
     else:
         status, payload = control.rollback_through_door("previous", door="ui_rollback", request_restart=lambda: True)
-        assert status == {"unapplied": 500, "second-fence-fails": 409}.get(outcome, 200)
-        if outcome == "second-fence-fails":
-            assert (payload.get("reason"), payload.get("outcome")) == (
-                "restore_restart_receipt_unavailable", "not_applied")
+        assert status == {"unapplied": 409, "second-fence-fails": 409}.get(outcome, 200)
+        if outcome in {"unapplied", "second-fence-fails"}:
+            assert (payload.get("reason"), payload.get("outcome")) == {
+                "unapplied": ("restore_not_applied", "not_applied"),
+                "second-fence-fails": ("restore_restart_receipt_unavailable", "not_applied")}[outcome]
     assert calls == ([] if outcome == "second-fence-fails" else ["checkout"])
     for name, path in paths.items():
         assert (path.read_bytes() == original[name]) == (name == "unreferenced" or outcome not in {"applied", "unknown"})

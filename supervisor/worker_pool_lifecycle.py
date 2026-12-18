@@ -670,18 +670,9 @@ def _open_ready_slot(
         scope = _drift_notice_scope(owner_chat_id)
         episode = (rel_kind, expected_sha, observed_sha)
         matches_server = bool(server_head and observed_sha and server_head == observed_sha)
-        if rel_kind == "non_descendant":
-            phrase = (
-                "The running checkout is not a descendant of the commit recorded in state, though the worker matches the server and continues working."
-                if matches_server else
-                "A worker's checkout, read after it started, is not a descendant of the commit recorded in state; work continues."
-            )
-        else:
-            phrase = (
-                "The checkout commit recorded in state could not be compared with the running checkout, though the worker matches the server and continues working."
-                if matches_server else
-                "A worker's checkout, read after it started, could not be compared with the commit recorded in state; work continues."
-            )
+        from ouroboros.host_notice import fixed_source
+
+        phrase = fixed_source("worker_checkout_drift", 2 * (rel_kind == "unavailable") + matches_server)
         reason_raw = str(relation.get("relation_error") or relation.get("relation_error_type") or "").strip()
         parts = [
             f"state baseline {expected_sha}" + (f" ({expected_branch})" if expected_branch else ""),
@@ -891,10 +882,10 @@ def _replace_or_park_unready_slot(wid: int, slot: Any, owner_chat_id: int, start
         pool_admission.note_park(slot)  # count this park until the next successful worker_ready
         first_park = pool_admission.parked(_pool().WORKERS.values()) == 1
     if owner_chat_id and first_park:
-        from ouroboros.host_notice import fields
+        from ouroboros.host_notice import fields, fixed_source
 
         _pool().send_with_budget(  # the slot, its attempts and its wait are the notice's details
-            owner_chat_id, "A worker never confirmed it was ready, so its slot is set aside.",
+            owner_chat_id, fixed_source("worker_slot_parked"),
             progress_meta=fields("worker_slot_parked", step="restart", details=(
                 f"worker slot {wid}: {attempt} attempts, {time.time() - started:.0f} s on the last one")),
             role="system", system_type="worker_readiness_notice")

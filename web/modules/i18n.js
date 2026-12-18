@@ -155,7 +155,7 @@ export function pluralSelectMap(tag) {
 // lookup
 // ---------------------------------------------------------------------------
 
-function pluralCategory(n) {
+function pluralCategory(n, storedOnly = false) {
     if (typeof n !== 'number' || !Number.isFinite(n)) return 'other';
     // The memory's own rules first — the same map Python selects with (an imported pack may
     // carry its own); then this engine's CLDR rules; `other` for a language nobody has rules for.
@@ -168,17 +168,17 @@ function pluralCategory(n) {
         const picked = typeof exact === 'string' ? exact : (period ? stored.map[String(value % period)] : undefined);
         if (typeof picked === 'string') return picked;
     }
-    if (!state.plural) return 'other';
+    if (storedOnly || !state.plural) return 'other';
     try { return state.plural.select(value); } catch { return 'other'; }
 }
 
 /** The text an entry yields: `text`, or the plural form `n` selects (then `other`, `many`, first). */
-export function entryText(entry, n) {
+export function entryText(entry, n, { storedOnly = false } = {}) {
     if (!entry || typeof entry !== 'object') return null;
     if (typeof entry.text === 'string') return entry.text;
     const forms = entry.forms;
     if (!forms || typeof forms !== 'object') return null;
-    const category = pluralCategory(n);
+    const category = pluralCategory(n, storedOnly);
     const pick = forms[category] ?? forms.other ?? forms.many ?? Object.values(forms)[0];
     return typeof pick === 'string' ? pick : null;
 }
@@ -254,6 +254,19 @@ function textForKeys(current, earlier, n) {
         ? previous : text;
 }
 
+const scopedKey = (core, scope) => core + SCOPE_SEPARATOR + scope;
+
+const CONTEXT_MODE_STRIP = '.chat-context-strip';
+const contextModeOption = (core) => /^(Max|Low|Nano)$/.test(core) ? `[data-mode="${core.toLowerCase()}"]` : '';
+
+// The two supported scopes of the same mode label use the same order on the live selector
+// and in a detached notice. An arbitrary CSS selector still needs the real element.
+function contextModeScopedEntry(entries, core, option) {
+    const specific = option && entries[scopedKey(core, option)];
+    return specific && !staleCatalog(specific, core) && entryText(specific) !== null
+        ? specific : entries[scopedKey(core, CONTEXT_MODE_STRIP)];
+}
+
 // An earlier rendering of the same chrome competes within each scope, never across
 // scopes. Within that pair, provenance wins; equal sources keep the current key.
 function lookupRenderedString(text, element, entries = state.entries, earlier = '', catalog = null) {
@@ -262,12 +275,17 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
     const core = keyText(parts[2]);
     if (!core) return { text, found: false };
     if (element && (entries !== state.entries || state.scopedSources.has(core) || state.scopedSources.has(earlier))) {
+        const option = contextModeOption(core);
         for (const scope of state.scopes) {
-            const suffix = SCOPE_SEPARATOR + scope;
-            const scoped = textForKeys(entries[core + suffix], earlier && entries[earlier + suffix]);
-            if (typeof scoped === 'string' && matchesScope(element, scope)) {
-                return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
+            const previous = earlier && entries[scopedKey(earlier, scope)];
+            let scoped = textForKeys(entries[scopedKey(core, scope)], previous);
+            if (scoped === null || !matchesScope(element, scope)) continue;
+            const partner = option && (scope === option ? CONTEXT_MODE_STRIP : scope === CONTEXT_MODE_STRIP ? option : '');
+            if (partner && matchesScope(element, partner)) {
+                const entry = contextModeScopedEntry(entries, core, option);
+                scoped = textForKeys(staleCatalog(entry, core) ? null : entry, previous);
             }
+            if (typeof scoped === 'string') return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
         }
     }
     const exact = catalog ? textForKeys(catalog, entries[core]) : textForKeys(entries[core], earlier && entries[earlier]);
@@ -290,6 +308,13 @@ const misses = new Map();
 const reportedAtRevision = new Set();
 let missTimer = null;
 let missTransport = (payload) => apiClient.reportI18nMissing(payload);
+let passiveLookups = 0;
+
+/** Redraw mounted UI synchronously without registering misses. Nested redraws and exceptions restore the caller's scope. */
+export function withPassiveLookups(fn) {
+    passiveLookups++;
+    try { return fn(); } finally { passiveLookups--; }
+}
 
 /** Test seam: replace the transport (default: POST /api/ui/i18n/missing). */
 export function setMissTransport(fn) { missTransport = typeof fn === 'function' ? fn : missTransport; }
@@ -308,7 +333,7 @@ function looksVolatile(text) {
 }
 
 function noteMiss(key, context = {}) {
-    if (state.english || !key || reportedAtRevision.has(key) || misses.has(key)) return;
+    if (passiveLookups || state.english || !key || reportedAtRevision.has(key) || misses.has(key)) return;
     const source = key.startsWith(CODE_PREFIX) ? key : key.split(SCOPE_SEPARATOR)[0];
     if (!key.startsWith(CODE_PREFIX) && (looksVolatile(source) || state.values.has(keyText(source)))) return;  // already a translation
     misses.set(key, { key, context: { ...context, page: pageContext() } });
@@ -344,15 +369,17 @@ const staleCatalog = (entry, english) => entry?.provenance === 'generated' && ty
     && keyText(entry.source) !== keyText(english);
 
 /** A catalog sentence by stable code. `missing` may distinguish a miss from a pin equal to `english`. */
-export function tr(code, english = '', missing = english) {
+export function tr(code, english = '', missing = english, { passive = false } = {}) {
     if (state.english) return english;
     const entry = state.entries[CODE_PREFIX + code];
     const text = entryText(entry);
+    if (passive && typeof text !== 'string') return missing;
     if (typeof text === 'string') {
         // A generated entry remembers the English it translated; a reworded source is a stale
         // miss and the English shows until the generator catches up. An owner's or an import's
         // pin keeps rendering whatever the English says: a pin survives an upstream reword.
         if (staleCatalog(entry, english)) {
+            if (passive) return missing;
             noteMiss(CODE_PREFIX + code, { source: english, stale: true });
             return missing;
         }
@@ -381,15 +408,17 @@ export function catalogChrome(render) {
  * A differently worded label of a shared catalogue code may read that code's pin (even an
  * empty one) or its translation of this exact English. The stronger exact pin wins; a miss
  * is for the sentence, never the code shared with the other labels.
- * Never for model prose or owner-supplied names.
+ * Never for model prose or owner-supplied names. `passive` (a row said again in another language) reports no
+ * miss: saying a mounted row again never queues work for the generator.
  */
-export function tx(text, sharedCode = '') {
+export function tx(text, sharedCode = '', { passive = false } = {}) {
     const source = keyText(text);
     if (!source || state.english) return source;
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
     const found = textForKeys(code, state.entries[source]);
     if (typeof found === 'string') return found;
+    if (passive) return source;
     noteMiss(source, { role: 'host-text' });
     return source;
 }
@@ -404,7 +433,7 @@ function fill(template, params) {
  *  with `{name}` placeholders filled. The key IS the English template unless `template` is given.
  *  A generated entry translates its `source`, else its text key: one written for another English
  *  under this key (a phone's sentence where this template is keyed) is a stale miss, as in `tr`. */
-export function fmt(key, params = {}, template = key) {
+export function fmt(key, params = {}, template = key, { passive = false } = {}) {
     let chosen = template;
     if (!state.english) {
         const entry = state.entries[key];
@@ -414,9 +443,23 @@ export function fmt(key, params = {}, template = key) {
         const other = typeof text === 'string' && entry.provenance === 'generated'
             && keyText(english) !== keyText(template);
         if (typeof text === 'string' && !other) chosen = unsigned(text, template);
-        else noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
+        else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
     return fill(chosen, params);
+}
+
+/** Exact, passive host sentence lookup. A miss can lock the whole notice to English. */
+export function sentence(english, { code, scope, n } = {}) {
+    if (state.english) return english;
+    const core = keyText(english);
+    const entry = state.entries[code ? CODE_PREFIX + code : core];
+    // A stable code selects the catalog; CSS scopes apply to text keys only.
+    const scopedEntry = !code && scope && (scope === CONTEXT_MODE_STRIP
+        ? contextModeScopedEntry(state.entries, core, contextModeOption(core)) : state.entries[scopedKey(core, scope)]);
+    const scoped = staleCatalog(scopedEntry, english) ? null : entryText(scopedEntry);
+    if (typeof scoped === 'string') return unsigned(scoped, english) || null;
+    const text = staleCatalog(entry, english) ? null : entryText(entry, n, { storedOnly: true });
+    return text ? unsigned(text, english) : null;
 }
 
 /** `fmt` written into an element, marked so the overlay leaves the rendered result alone. */

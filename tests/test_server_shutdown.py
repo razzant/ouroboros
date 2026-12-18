@@ -1635,7 +1635,7 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
         def stop(self):
             pass
 
-        def tick(self, now=None):
+        def tick_background(self, now=None, *, stopping=None):
             pass
 
         def notify(self, reason):
@@ -1692,6 +1692,8 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
                         lambda _liveness, stop_event=None: rec.watchdog_stops.append(stop_event))
     monkeypatch.setattr(server, "_process_bridge_updates", lambda _bridge, offset, _ctx, **_kw: offset)
     monkeypatch.setattr(server, "_check_pending_restart_drain", lambda _ctx: True)
+    # These cases drive the main loop only; the event-consumer integration test restores the real starter.
+    monkeypatch.setattr(server, "start_telemetry", noop)
     monkeypatch.setattr(bus_mod, "init", noop)
     monkeypatch.setattr(bus_mod, "LocalChatBridge", _Bridge)
     monkeypatch.setattr(bus_mod, "send_with_budget", lambda chat_id, text, **kw: rec.alerts.append((chat_id, text)))
@@ -1734,6 +1736,268 @@ def _run(rec, server):
     server._run_supervisor({})
     assert rec.ready.is_set() or server._supervisor_error or rec.exit.is_set()  # init reached the loop
     return rec
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_real_loop_intakes_bridge_after_first_handler_while_worker_events_remain(monkeypatch, tmp_path, replay):
+    import server
+    from ouroboros import server_liveness
+    from supervisor import events, message_bus, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    dispatch, make_bridge = events.dispatch_event, message_bus.LocalChatBridge
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])
+    monkeypatch.setattr(events, "dispatch_event", dispatch)
+    bus, bridge, trace = ObservedEventQueue(), make_bridge(), []
+    for n in range(5):
+        bus.put({"type": "control_probe", "n": n})
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: bridge)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10.0)
+
+    def first_handler(event, _ctx):
+        trace.append(("worker", event["n"]))
+        if event["n"] == 0:
+            bridge.enqueue_local_message("owner message")
+            if replay:
+                updates = bridge.get_updates(0, timeout=0)
+                assert bridge.requeue_updates(updates) == 1
+
+    def intake(connected, offset, _ctx, *, timeout):
+        [update] = connected.get_updates(offset, timeout=timeout)
+        trace.append(("inbox", update["message"]["text"], timeout))
+        rec.stop.set()
+        return update["update_id"] + 1
+
+    monkeypatch.setitem(events.EVENT_HANDLERS, "control_probe", first_handler)
+    monkeypatch.setattr(server, "_process_bridge_updates", intake)
+    _run(rec, server)
+    assert trace == [("worker", 0), ("inbox", "owner message", 0)]
+    assert [bus.get_nowait()["n"] for _ in range(4)] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("first_kind,split,tail_polled", [
+    ("send_message", False, True), ("mind_task_control", False, False),
+    ("send_message", True, True), ("mind_task_control", True, True),
+], ids=["combined_progress", "combined_control", "split_progress", "split_control"])
+@pytest.mark.parametrize("late_control", [False, True], ids=["quiet_tail", "control_during_dispatch"])
+def test_real_loop_checks_short_served_pass_before_idling(monkeypatch, tmp_path, first_kind, split, tail_polled, late_control):
+    import server
+    from ouroboros import server_liveness
+    from supervisor import events, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    dispatch = events.dispatch_event
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok", "ok", "stop"])
+    if split:
+        # Keep the telemetry thread stubbed; exercise the real main loop's split branch and queue.
+        monkeypatch.setattr(server, "start_telemetry", lambda *_a, **_kw: SimpleNamespace(splitting=lambda: True))
+    bus, trace, polls = ObservedEventQueue(), [], []
+    for n in range(2):
+        bus.put({"type": first_kind, "task_id": "first", "is_progress": first_kind == "send_message", "n": n})
+
+    def first_handler(evt, _ctx):
+        trace.append(("first", evt["n"]))
+        if late_control and evt["n"] == 0:
+            bus.put({"type": "steer_task", "task_id": "other"})
+
+    take = bus.drain_pass_batch
+
+    def record_take(limit, remaining, *, split_telemetry=False):
+        assert split_telemetry is split
+        batch, left, late = take(limit, remaining, split_telemetry=split_telemetry)
+        polls.append((limit, remaining, len(batch), late))
+        return batch, left, late
+
+    def intake(_bridge, offset, _ctx, *, timeout):
+        trace.append(("wait", timeout))
+        return offset
+
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    monkeypatch.setattr(events, "dispatch_event", dispatch)
+    monkeypatch.setitem(events.EVENT_HANDLERS, first_kind, first_handler)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "steer_task", lambda *_: trace.append(("control", "other")))
+    monkeypatch.setattr(bus, "drain_pass_batch", record_take)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    monkeypatch.setattr(server, "_process_bridge_updates", intake)
+    monkeypatch.setattr(server.time, "sleep", lambda sec: trace.append(("sleep", sec)))
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_TAKE_MAX_EVENTS", 4)
+    monkeypatch.setattr(server_liveness, "time", SimpleNamespace(
+        monotonic=lambda: 10.0, time=time.time, thread_time=time.thread_time,
+    ))
+    _run(rec, server)
+
+    idle = [("wait", 1), ("sleep", 0.5)]
+    expected = [("first", 0), ("first", 1)]
+    expected += [("wait", 0)] if tail_polled and late_control else idle
+    if late_control:
+        expected.append(("control", "other"))
+    assert trace == [*expected, *idle]
+    assert polls == [(4, None, 2, False),
+                     *([(0, 0, 0, late_control)] if tail_polled else []),
+                     (4, None, int(late_control), False),
+                     *([(0, 0, 0, False)] if split and late_control else [])]
+    assert bus.empty()
+
+
+@pytest.mark.parametrize("panic", [False, True])
+def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monkeypatch, tmp_path, panic):
+    import time
+
+    import server
+    from ouroboros import server_control, server_liveness
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor import event_observation, events, events_chat_delivery, message_bus, workers
+
+    dispatch, make_bridge = events.dispatch_event, message_bus.LocalChatBridge
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 4 + ["stop"])
+    bus, bridge, trace = event_observation.ObservedEventQueue(), make_bridge(), []
+    now, waits, takes, restores = [100.0], [], [], []
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time,
+                            thread_time=time.thread_time, sleep=lambda _: None)
+    for module in (server, server_liveness, event_observation):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: bridge)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    monkeypatch.setattr(events, "dispatch_event", dispatch)
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_a: 0)
+    real_take, real_restore = bus.drain_pass_batch, bus.restore_front
+
+    def take(*args, **kwargs):
+        result = real_take(*args, **kwargs)
+        takes.append([envelope[3] for envelope in result[0]])
+        return result
+
+    def restore(seq, **kwargs):
+        assert type(seq) is int, "only the first unserved sequence crosses back to the bus"
+        restores.append(seq)
+        return real_restore(seq, **kwargs)
+
+    def send(_chat_id, text, **kwargs):
+        trace.append((text, now[0]))
+        if text == "step" and now[0] < 100.0 + 0.75 * ACQUISITION_SLICE_SEC:
+            if panic:
+                server_control._restart_stop_requested = True  # Panic already latched by its independent ingress
+            elif len(trace) == 1:
+                bus.put({"type": "steer_task", "task_id": "independent"})
+                bus.put({"type": "send_video", "task_id": "work"})
+            # The real send handler distinguishes this typed pre-effect proof from an exception after send.
+            return {"withheld": "task_room_unreadable", "room_busy": True}
+        return None
+
+    def intake(connected, offset, _ctx, *, timeout):
+        waits.append(timeout)
+        if len(waits) == 2:  # a bridge message arrives part-way through the first bounded wait
+            now[0] += ACQUISITION_SLICE_SEC / 2
+            connected.enqueue_local_message("owner message")
+        elif len(waits) == 3:
+            now[0] += timeout
+        for update in connected.get_updates(offset, timeout=0):
+            trace.append((update["message"]["text"], now[0]))
+            offset = update["update_id"] + 1
+        return offset
+
+    monkeypatch.setattr(message_bus, "send_with_budget", send)
+    monkeypatch.setattr(server, "_process_bridge_updates", intake)
+    monkeypatch.setattr(bus, "drain_pass_batch", take)
+    monkeypatch.setattr(bus, "restore_front", restore)
+    for kind in ("steer_task", "send_video"):
+        monkeypatch.setitem(events.EVENT_HANDLERS, kind, lambda evt, _ctx: trace.append((evt["type"], now[0])))
+    for task_id, text in (("work", "step"), ("other", "untouched")):
+        bus.put({"type": "send_message", "task_id": task_id, "is_progress": True, "text": text, "chat_id": 7})
+
+    _run(rec, server)
+    assert restores == [1]
+    if panic:
+        assert waits == [] and trace == [("step", 100.0)] and takes == [[1, 2]]
+        assert bus.qsize() == 2
+    else:
+        at_retry = 100.0 + ACQUISITION_SLICE_SEC
+        assert waits == [0, ACQUISITION_SLICE_SEC, ACQUISITION_SLICE_SEC / 2, 1]
+        assert trace == [("step", 100.0), ("steer_task", 100.0), ("owner message", 100.0 + ACQUISITION_SLICE_SEC / 2),
+                         ("step", at_retry), ("send_video", at_retry), ("untouched", at_retry)]
+        assert takes == [[1, 2], [3], [], [], [1], [4, 2], []] and bus.empty()
+
+
+def test_the_real_supervisor_does_not_wait_for_a_telemetry_handler(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    import server
+    from ouroboros import server_event_consumers as consumers, store_bindings
+    from supervisor import events, message_bus, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    dispatch = events.dispatch_event
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(consumers, "_TELEMETRY", None)
+    monkeypatch.setattr(consumers, "_TELEMETRY_STOP_MAX_SEC", 5.0)
+    monkeypatch.setattr(events, "dispatch_event", dispatch)
+    monkeypatch.setattr(server, "start_telemetry", consumers.start_telemetry)
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    monkeypatch.setattr(server, "_dialogue_bridge", None)
+    entered, release = threading.Event(), threading.Event()
+    trace = []
+    bus.put({"type": "log_event", "data": {"type": "synthetic_event", "n": 1}})
+    bus.put({"type": "control_probe"})
+
+    def push_log(row):
+        trace.append((row["n"], threading.current_thread().name, store_bindings._ONE_READ.get()))
+        entered.set()
+        release.wait(5)
+
+    def control(_evt, _ctx):
+        if entered.wait(5):
+            trace.append(("control", threading.current_thread().name, store_bindings._ONE_READ.get()))
+
+    def intake(_bridge, offset, _ctx, **_kw):
+        trace.append(("intake", threading.current_thread().name, store_bindings._ONE_READ.get()))
+        rec.stop.set()
+        return offset
+
+    monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: SimpleNamespace(_broadcast_fn=None, push_log=push_log))
+    monkeypatch.setitem(events.EVENT_HANDLERS, "control_probe", control)
+    monkeypatch.setattr(server, "_process_bridge_updates", intake)
+    try:
+        _run(rec, server)
+        assert [id_ for id_, _, _ in trace] == [1, "control", "intake"]
+        assert trace[0][1] == "supervisor-telemetry" and trace[1][1] == threading.current_thread().name
+        assert trace[0][2] is not None and trace[1][2] is not None and trace[0][2] is not trace[1][2]
+        assert trace[2][2] is None and not release.is_set()
+    finally:
+        release.set()
+        assert consumers.finish_telemetry(time.monotonic() + 5)
+
+
+def test_manager_read_failure_reaches_the_main_loop_fault_check(monkeypatch, tmp_path, caplog):
+    import server
+    from ouroboros import server_event_consumers as consumers
+    from supervisor import workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    def broken(*_a, **_k):
+        raise EOFError("Manager connection closed")
+
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 3)
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(consumers, "_TELEMETRY", None)
+    monkeypatch.setattr(bus, "drain_telemetry", broken)
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+
+    def delivered_failure(*args, **kwargs):
+        worker = consumers.start_telemetry(*args, **kwargs)
+        worker.thread.join(5)  # expose the actual failure before the main loop's first health read
+        return worker
+
+    monkeypatch.setattr(server, "start_telemetry", delivered_failure)
+    _run(rec, server)
+    worker = consumers._TELEMETRY
+    assert not worker.thread.is_alive() and not worker.drained
+    assert rec.exit.is_set() and not rec.ready.is_set() and len(rec.backstops) == 1
+    assert "last drain is unconfirmed" in caplog.text and "EOFError" in caplog.text
 
 
 @pytest.mark.parametrize(("places_state", "restored", "fenced", "expected"), [

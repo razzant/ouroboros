@@ -349,6 +349,39 @@ def test_llm_usage_serializer_carries_web_search_sources(tmp_path):
     assert frames == [written]
 
 
+@pytest.mark.parametrize(("proof", "matches"), [
+    ({"task_attempt": 0, "_is_direct_chat": True}, False),
+    ({"task_attempt": 2}, True),
+    ({"task_attempt": True}, False),
+    ({}, False),
+], ids=["delayed-first-direct", "same-attempt", "malformed-attempt", "unknown-attempt"])
+def test_dispatched_usage_keeps_its_producer_attempt_and_cannot_borrow_a_retry_owner(tmp_path, monkeypatch, proof, matches):
+    from types import SimpleNamespace
+    from supervisor import events, events_budget
+
+    (tmp_path / "logs").mkdir()
+    frames = []
+    retry_owner = {"kind": "pooled", "executor": "worker", "task_id": "turn", "task_attempt": 2}
+    meta = {"attempt": 2, "started_at": 100.0, "last_progress_at": 100.0,
+            "task": {"id": "turn", "chat_id": 7, "_execution_owner": retry_owner}}
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"turn": meta}, bridge=SimpleNamespace(push_log=frames.append))
+    monkeypatch.setattr(events_budget, "time", SimpleNamespace(time=lambda: 300.0))
+    # Even an old producer that appears recent by wall-clock time cannot renew a retry's progress.
+    events.dispatch_event({"type": "llm_usage", "task_id": "turn", "chat_id": 7, "ts": 200.0, **proof,
+                           "usage": {"cost": 0.01, "ledger_attempt_ids": ["metered-call"]}}, ctx)
+    row = json.loads((tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8"))
+    assert frames == [row]
+    assert row["cost"] == 0.01 and row["ledger_attempt_ids"] == ["metered-call"]
+    assert ctx.budget_projection_dirty is True and row["chat_id"] == 7
+    assert {key: row[key] for key in proof} == proof
+    assert ("task_attempt" in row) is ("task_attempt" in proof)
+    if matches:
+        assert row["execution_owner"] == retry_owner
+    else:
+        assert "execution_owner" not in row
+    assert meta["last_progress_at"] == (200.0 if matches else 100.0)
+
+
 def test_effort_facts_with_legacy_option_status_survive_logs_without_notices(tmp_path):
     """An old option_status stays in both logs without creating a notice."""
     from types import SimpleNamespace

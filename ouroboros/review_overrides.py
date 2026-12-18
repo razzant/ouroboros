@@ -406,21 +406,29 @@ def landed_outcome(data_dir: Any, commit_sha: str) -> Optional[str]:
 
 
 def landed_line(repo_dir: Any, data_dir: Any, *, base: str, target: str, running: bool) -> str:
+    template, values = landed_line_words(repo_dir, data_dir, base=base, target=target, running=running)
+    return template.format(**values)
+
+
+def landed_line_words(repo_dir: Any, data_dir: Any, *, base: str, target: str, running: bool) -> tuple[str, dict]:
     """The commits of ``base..target`` Git recorded over a FAIL or no verdict, each with its outcome, as one line (""
     when none is known). Only an adoption record's word says running; anything else leaves deployment unconfirmed. A
-    notice never fails over it: an unreadable counter or Git names nothing."""
+    notice never fails over it: an unreadable counter or Git names nothing. Commit identities, recorded outcomes and
+    author dispositions stay literal in the values."""
     landed = _landed_rows(data_dir)
     if not (landed and base and target):
-        return ""
+        return "", {}
     try:
         listed = subprocess.run(["git", "rev-list", str(target), f"^{base}"], cwd=str(repo_dir),
                                 capture_output=True, text=True, check=False, timeout=30)
     except Exception:
         log.debug("Commits landed over a review outcome cannot be named", exc_info=True)
-        return ""
+        return "", {}
     named = [f"{sha[:12]} ({_outcome(landed[sha])})"
              for sha in (listed.stdout.split() if listed.returncode == 0 else []) if sha in landed]
     if not named:
-        return ""
-    return (f"{'Now running' if running else 'Committed'} over a FAIL or no verdict: {', '.join(named)}"
-            + ("." if running else "; deployment unconfirmed, as no record yet binds a running process to them."))
+        return "", {}
+    template = ("Now running over a FAIL or no verdict: {commits}." if running else
+                "Committed over a FAIL or no verdict: {commits}; deployment unconfirmed, as no record yet binds a "
+                "running process to them.")
+    return template, {"commits": ", ".join(named)}

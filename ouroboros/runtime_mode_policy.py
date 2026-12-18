@@ -203,11 +203,10 @@ FROZEN_CONTRACT_PATHS = frozenset({
 # (ouroboros/review.py) only lets shrink and official CI enforces, and the
 # checklist archive is an append-only record whose additions pass commit review.
 
-# The whole git_ops family as ONE derived constant (owner decision, batch 5
-# item 15): the facade plus its G1 leaves. Every protection inventory that
-# covers the parent consumes this set instead of hand-listing the members.
+# The git_ops family covers the facade and its leaves, including the
+# separately named verifier that decides whether rescue may change the tree.
 GIT_OPS_FAMILY_PATHS = frozenset(
-    {"supervisor/git_ops.py"}
+    {"supervisor/git_ops.py", "supervisor/git_ignore_transition.py"}
     | {f"supervisor/git_ops_{leaf}.py" for leaf in ("remotes", "rescue", "reset", "updates")}
 )
 

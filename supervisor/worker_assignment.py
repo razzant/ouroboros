@@ -1235,17 +1235,19 @@ def _assign_before_capacity():
                     },
                 )
                 if st.get("owner_chat_id"):
-                    _pool().send_with_budget(
-                        int(st["owner_chat_id"]),
-                        "🚫 Model budget reached. Queued tasks that need paid model calls are paused before "
+                    from ouroboros.host_notice import phrase
+                    text, said = phrase(
+                        "dispatch_budget_pause", "Model budget reached. Queued tasks that need paid model calls are paused before "
                         "dispatch; work whose next call can still run free continues. Raising the limit does not "
-                        "resume them automatically: Resume continues each one.",
+                        "resume them automatically: Resume continues each one.")
+                    _pool().send_with_budget(
+                        int(st["owner_chat_id"]), f"🚫 {text}", progress_meta=said,
                         role="system", system_type="budget_notice")
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.
 
         # Evolution is hard-blocked in light runtime mode here too: a restored or pre-switch row never runs.
-        from supervisor.evolution_lifecycle import evolution_block_reason
+        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_light_notice
         # Its own cause, never a budget pause the row still carries; its other axes stay.
         def light_mode_cancel(row, fields):
             return {**fields, "outcome_axes": observed_cancel_axes(
@@ -1262,7 +1264,8 @@ def _assign_before_capacity():
                 except Exception:
                     log.debug("Failed to cancel light-mode evolution task %s", tid, exc_info=True)
             if st.get("owner_chat_id"):
-                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, role="system", system_type="evolution_notice")
+                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, progress_meta=evolution_light_notice(),
+                                         role="system", system_type="evolution_notice")
             queue.persist_queue_snapshot(reason="evolution_blocked_light")
 
     if not _assign_returned_turns(queue, remaining, unresolved_invalid_id_set):

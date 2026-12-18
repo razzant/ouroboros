@@ -9,7 +9,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, createTranslator, setMissTransport } from '../modules/i18n.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { syncReviewGateItem } from '../modules/review_gate_card.js';
-import { noteOrigin, paintOrigin, placeOriginParts } from '../modules/task_origin.js';
+import { noteOrigin, paintOrigin, placeOriginParts, resayOrigin } from '../modules/task_origin.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { installCardDom } from './helpers/card_dom.js';
 
@@ -172,7 +172,7 @@ test('live: the card says its origin under its name from the first frame; Detail
         // Its authored parts carry the boundary no translator crosses; the reason is the host's own word.
         assert.deepEqual(f.lineNodes()[0].children.map((span) => Object.hasOwn(span.dataset, 'i18nAuthored')), [true, false, true]);
         const facts = f.facts();
-        assert.ok(facts.includes(`<dt>Started by</dt><dd>Consciousness</dd></div><div class="chat-live-fact"><dt>Place</dt><dd>${authored(PLACE)}</dd>`),
+        assert.ok(facts.replace(/ data-live-fact-key="[^"]+"/g, '').includes(`<dt>Started by</dt><dd>Consciousness</dd></div><div class="chat-live-fact"><dt>Place</dt><dd>${authored(PLACE)}</dd>`),
             'the place rows follow who started it');
         assert.ok(facts.includes('<dt>What called it</dt><dd>Replies in its threads</dd>'));
         assert.ok(facts.includes(`<dt>From</dt><dd>${authored('tern-walker')} · ${authored('4242')}</dd>`));
@@ -249,6 +249,35 @@ function translatorDom(t) {
     t.after(() => dom.restore());
     return doc;
 }
+
+test('a late dictionary updates mounted origin facts without replacing the place or account names', (t) => {
+    const doc = translatorDom(t);
+    t.after(() => applyPayload({ language: 'en', entries: {} }));
+    const card = doc.createElement('div'), anchor = doc.createElement('div');
+    card.className = 'chat-live-card';
+    card.append(anchor);
+    doc.body.append(card);
+    const record = { episodesEl: anchor };
+    noteOrigin(record, { place_origin: ORIGIN });
+    const [place, why, actor] = record.originEl.children;
+    const originalPlace = place.childNodes[0], originalActor = actor.childNodes[0];
+    // The shared stub stores nodeValue; in DOM Text it aliases CharacterData.data.
+    Object.defineProperty(why.firstChild, 'data', { get() { return this.nodeValue; }, set(value) { this.nodeValue = value; } });
+    assert.equal(why.textContent, `in its thread${SEP}`);
+    applyPayload({ language: 'fr', entries: { 'code:places.heard.my_thread': { text: 'dans son fil' },
+        'code:places.wake.my_thread': { text: 'réponses dans ses fils' }, 'code:task.fact.place': { text: 'Lieu' },
+        [PLACE]: { text: 'Do not translate' }, 'tern-walker': { text: 'Do not translate' } } });
+    resayOrigin(record);
+    assert.equal(record.originEl.children[1], why);
+    assert.equal(why.textContent, `dans son fil${SEP}`);
+    assert.equal(place.childNodes[0], originalPlace);
+    assert.equal(actor.childNodes[0], originalActor);
+    assert.equal(place.textContent, `${PLACE}${SEP}`);
+    assert.equal(actor.textContent, 'tern-walker');
+    assert.equal(record.originRows[0][0], 'Lieu');
+    assert.equal(record.originRows[1][1], 'Réponses dans ses fils');
+    assert.match(record.originRows[2][1], /tern-walker.*4242/);
+});
 
 test('under the real translator a place, an account and an id stay as written while the host\'s own words translate', (t) => {
     const doc = translatorDom(t);

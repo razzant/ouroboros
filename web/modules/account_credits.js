@@ -47,7 +47,7 @@ const isTurnOn = account => creditsSwitchable(account) && account.harnessId === 
  *  It follows a confirmed save, or a read after an unconfirmed write that shows a changed setting. */
 export function createAccountCreditsStore({ fetchImpl, onChange = () => {}, onChanged = () => {}, isOpen = () => true,
     lifetimeMs = 30_000 } = {}) {
-    const state = { read: 'unread', client: '', accounts: [], error: '', loading: null, actions: new Map(), writing: false,
+    const state = { read: 'unread', client: '', accounts: [], error: null, loading: null, actions: new Map(), writing: false,
         refreshingResources: false };
     let readAfterResources = false;
     const aborter = new AbortController();
@@ -58,7 +58,7 @@ export function createAccountCreditsStore({ fetchImpl, onChange = () => {}, onCh
     // A current snapshot resolves pending checks without confirming the earlier writes. Return whether
     // it shows a changed or missing setting so a successful save adopting the same snapshot tells peers just once.
     function adopt(snapshot) {
-        Object.assign(state, snapshot, { read: 'ok', error: '' });
+        Object.assign(state, snapshot, { read: 'ok', error: null });
         let changed = false;
         for (const [id, entry] of state.actions) {
             if (entry.needsRead && entry.shown
@@ -76,7 +76,7 @@ export function createAccountCreditsStore({ fetchImpl, onChange = () => {}, onCh
         const loading = (async () => {
             try {
                 const snapshot = creditSnapshot(await request({ cache: 'no-store' }));
-                if (!snapshot) throw new Error('Unreadable list of credit settings.');
+                if (!snapshot) throw Object.assign(new Error(), { unreadable: true });
                 if (!current()) return;
                 if (state.client && snapshot.client !== state.client) state.actions.clear();
                 if (adopt(snapshot)) onChanged();
@@ -85,7 +85,7 @@ export function createAccountCreditsStore({ fetchImpl, onChange = () => {}, onCh
                 if (!current()) return;
                 readAfterResources = false;
                 state.read = [404, 501].includes(error?.status) ? 'unsupported' : 'failed';
-                state.error = String(error?.message || (error?.unreadable ? 'Unreadable list of credit settings.' : error));
+                state.error = error?.unreadable ? { unreadable: true } : { detail: String(error?.message || error) };
             } finally {
                 if (current()) {
                     state.loading = null;
@@ -290,11 +290,17 @@ export async function confirmAllowCredits(row, account, { store, dialogImpl = op
     return (await store.set(account, true, client)) || false;
 }
 
+/** A display label and copy, with an optional verbatim diagnostic beside them. */
 export function creditSourceFacts(row, credits) {
     const account = creditAccountFor(credits?.accounts, row);
     const facts = [];
     if (credits?.read === 'unsupported') facts.push(['Credit settings', 'This engine does not expose them.']);
-    else if (credits?.read === 'failed') facts.push(['Credit settings', `Last read failed${credits.error ? `: ${credits.error}` : ''}`]);
-    if (account) facts.push(['Credit mode', [account.mode, account.reason].filter(Boolean).join(' · ')]);
+    else if (credits?.read === 'failed') {
+        const detail = credits.error?.detail;
+        const copy = credits.error?.unreadable ? 'Last read failed: Unreadable list of credit settings.'
+            : detail ? 'Last read failed: ' : 'Last read failed';
+        facts.push(['Credit settings', copy, detail]);
+    }
+    if (account) facts.push(['Credit mode', '', [account.mode, account.reason].filter(Boolean).join(' · ')]);
     return facts;
 }
