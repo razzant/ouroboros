@@ -1,18 +1,90 @@
-"""Terminal links and covered rooms of authored pages and tellings; they never invent coverage.
+"""Terminal links, covered rooms and the conversation view's projection of sealed rows.
 
 A work that closes with a page or a telling and then finishes writes its final reply and the host's summary after
 that record. Those rows are linked below it (``terminal_links``, ``linked_rows``), never taken into what it seals:
 for a page in its room, for a telling in its home room and in every room it took rows in, each from the room's last
-position its writer recorded there (``metadata.terminal_after_pos``)."""
+position its writer recorded there (``metadata.terminal_after_pos``). View-time row selection changes no seal."""
 from __future__ import annotations
+
+from itertools import chain
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_rules import mapping
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, capture_memo
-from ouroboros.dialogue_provenance import recorded_finality
+from ouroboros.dialogue_provenance import owner_speech, recorded_finality, row_author
 
 _SEAL_FIELDS = ("id", "kind", "room_id", "revision", "author", "metadata", "covers")
 _SEAL_KINDS = ("page", "telling")
+
+
+class LocalSealFacts:
+    """Seals needed by a Main/Project conversation: gists, quiet finishes, label sample and join candidates.
+
+    These rooms cannot become Places. Their view still uses seals for repeats and the later finish/reply join,
+    so remember candidate coordinates on the first pass, then reduce them against the open sequence.
+    """
+
+    def __init__(self):
+        self.gists_and_quiet = {}
+        self.sample = None
+        self.repeats = []
+        self.later = []
+
+    def keep(self, rank, entry, fact, page, meta, pos):
+        row = entry if entry is not None else fact
+        if meta.get("transport") or meta.get("presence_provenance"):
+            self.sample = rank, row
+        if (meta.get("task_id") and meta.get("wake_summary")) or meta.get("quiet_finish") is True:
+            self.gists_and_quiet[rank] = row
+            return
+        source = page if entry is None else entry
+        if digest := meta.get("text_sha256"):
+            self.repeats.append((digest, rank, pos, source))
+        if meta.get("direction") not in ("in", "system") or meta.get("summary_kind"):
+            self.later.append((rank, pos, source))
+
+    def select(self, opened):
+        selected = self.gists_and_quiet.copy()
+        if self.sample is not None:
+            rank, row = self.sample
+            selected[rank] = row
+        if opened:
+            first = min(entry[2] for entry in opened)
+            # Only open recipients need a repeat lookup. A sealed owner row may still be the earlier copy for
+            # someone else. Use the facts in hand: without the Place account snapshot, keep a possible recipient.
+            words = {digest for _, meta, _ in opened if (digest := meta.get("text_sha256"))
+                     and not owner_speech(meta, row_author(meta))}
+            repeats = ((rank, pos, source) for digest, rank, pos, source in self.repeats if digest in words) if words else ()
+            for rank, pos, source in chain(repeats, (row for row in self.later if row[1] > first)):
+                if rank not in selected:
+                    selected[rank] = source if isinstance(source, tuple) else (source, pos)
+        return sorted(selected.items())
+
+
+def materialize_seals(closed, ordered_seals, full):
+    """Resolve only selected handles; partial histories cannot certify bounds for a room join."""
+    need = {}
+    for entries in closed.values():
+        for _rank, row in entries:
+            if len(row) == 2:
+                page, pos = row
+                need.setdefault(page, set()).add(pos)
+    addressed = {page: {fact[0]: memory_inventory._addressed_fact(fact) for fact in page.at_positions(positions)}
+                 for page, positions in need.items()}
+    out = {}
+    for room, entries in closed.items():
+        rows, previous = [], -1
+        ordered = ordered_seals is not None and (full is None or room in full)
+        for rank, row in entries:
+            entry = addressed[row[0]][row[1]] if len(row) == 2 else memory_inventory._addressed_fact(row) if len(row) == 6 else row
+            pos = entry[2]
+            ordered = ordered and previous <= pos
+            previous = pos
+            rows.append(memory_inventory._event_reader_rank(entry, rank))
+        out[room] = rows
+        if ordered_seals is not None:
+            (ordered_seals.add if ordered else ordered_seals.discard)(room)
+    return out
 
 
 def sealing_records(store, story_records=None):
@@ -95,8 +167,7 @@ def writer_terminal_rows(root, starts):
     if not starts:
         return {}
     tasks, first = {task_id for _room, task_id in starts}, min(starts.values())
-    chosen = [(address, meta, pos, status) for address, meta, pos, status in memory_inventory.terminal_rows(root)
-              if pos > first and str(meta.get("task_id") or "") in tasks]
+    chosen = memory_inventory.terminal_rows(root, tasks=tasks, after_pos=first)
     facts, grouped = memory_inventory.membership_facts(root), {}
     # The terminal rows' task lineages in one read a generation, then their rooms.
     facts.rooms.warm({str(meta.get(key) or "") for _address, meta, _pos, _status in chosen

@@ -9,6 +9,7 @@ Main and origin-addressed notices, both in the chain and as synthetic rows.
 """
 from __future__ import annotations
 
+import dataclasses
 import itertools
 
 from ouroboros import chat_chain
@@ -96,6 +97,219 @@ def test_room_sets_equal_the_canonical_room_reader(tmp_path):
     for room in ("1", str(rooms["alpha"]), str(rooms["beta"]), "777", "0"):
         canonical = [pos for _a, _r, pos in chat_chain.iter_room_rows(tmp_path, room)]
         assert canonical and [pos for found, pos in stream if room in found] == canonical, room
+
+
+def _append_stamped_room_rows(root, colliding_chat):
+    """Use the send and completion producers over a physical Telegram turn and a frozen schedule run."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros import room_appearances
+    from ouroboros.chat_references import answer_reference
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.terminal_projection import _project_row
+
+    mid = f"tg:123:{colliding_chat}:20"
+    inbound = shared.msg("2026-09-04T00:00:00+00:00", "From the physical Telegram chat", chat_id=colliding_chat,
+                         client_message_id=mid, source="skill:telegram", role="user", ingress_accepted=True,
+                         transport={"kind": "telegram", "conversation_id": str(colliding_chat), "bot_id": "123"})
+    ds.append(root, "chat", inbound)
+    ref = build_owner_message_ref(chat_id=colliding_chat, client_message_id=mid, ts=inbound["ts"], text=inbound["text"])
+    assert ref
+    meta = {"origin_message_ref": ref}
+    answer_reference(root, meta, "telegram-turn", is_progress=False, chat_id=colliding_chat)
+    assert meta["logical_room_chat_id"] == 1
+    answer = shared.msg("2026-09-04T00:01:00+00:00", "Answer to the physical chat", chat_id=colliding_chat,
+                        direction="out", role="assistant", task_id="telegram-turn", **meta)
+    appearances, _shown_in = room_appearances.write_facts(root, answer)
+    ds.append(root, "chat", answer, appearances=appearances)
+
+    tid = "saved-schedule"
+    run = {"task_id": tid, "status": "completed", "result": "The retained report.",
+           "metadata": {"presence": {"binding_id": "1" * 32, "event": {
+               "provider": "slack", "conversation_key": "slack:acct:C1:0", "conversation_id": "C1"}},
+               "schedule_occurrence": {"schedule_id": "weekly", "token": "slot"}},
+           "task_contract": {"capability_ceiling": {"skill_name": "slack-place"}}}
+    report = {**_project_row(tid, run, {}, {"chat_id": 1}), "ts": "2026-09-04T00:02:00+00:00"}
+    assert report["schedule_report_only"] is True and row_provenance(report) == "place"
+    ds.append(root, "chat", report)
+    return inbound, answer, report
+
+
+def _check_room_readers(root, lower, refs, expected):
+    grouped, counts = mi.open_rows_by_room(root), {}
+    for room, witnesses in expected.items():
+        whole = [(address, pos) for address, _row, pos in chat_chain.iter_room_rows(root, room, lower=lower)]
+        shown = [chat_chain.format_address(address) for address, _pos in whole]
+        assert [ref for ref in shown if ref in refs] == witnesses, room
+        assert [(address, pos) for address, _meta, pos in grouped.get(room, ())] == whole, room
+        counts[room] = len(whole)
+    return counts
+
+
+def test_room_stamps_follow_full_readers_across_tail_metadata_refill(tmp_path, monkeypatch):
+    from ouroboros import memory_view as mv
+    from ouroboros.chronicle_import import legacy_frontier
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.projects_registry import bind_task_to_project
+
+    rooms = shared.world(tmp_path)
+    alpha, beta = str(rooms["alpha"]), str(rooms["beta"])
+    inbound, answer, report = _append_stamped_room_rows(tmp_path, rooms["alpha"])
+    store = ChronicleStore(tmp_path)
+    lower = chat_chain.position_boundary(tmp_path, legacy_frontier(store)["pos"])
+    tail = list(chat_chain.iter_rows(tmp_path, lower=lower))
+    assert [row for _a, row, _pos in tail[-3:]] == [inbound, answer, report]
+    refs = [chat_chain.format_address(address) for address, _r, _p in tail[-3:]]
+    opening_ref, answer_ref, report_ref = refs
+
+    def check(*, filling, moved=False):
+        expected = {"1": [opening_ref, report_ref] if moved else refs, alpha: [],
+                    beta: [answer_ref] if moved else [], "777": [], "0": []}
+        counts = _check_room_readers(tmp_path, lower, refs, expected)
+        for role, room in (("integrator", "1"), ("child", alpha), ("nanny", beta)):
+            spec = dataclasses.replace(mv.ROLE_DEFAULTS[role], room_id=room)
+            view = mv.capture_memory_view(tmp_path, {"id": "reader", "chat_id": int(room)}, spec)
+            assert view.active, view.store_status
+            assert view.room["facts"]["rows"] == counts[room], role
+            if role == "integrator":
+                assert (view.store_status.get("tail_facts") == "filling") is filling
+                words = {row["address"]: row["line"] for row in view.room["lane1"]}
+                assert (answer_ref in words) == (not moved)
+                if not moved:
+                    assert answer["text"] in words[answer_ref]
+                assert [row["first"] for row in view.room["lane2"] if row["task"] == report["task_id"]] == [report_ref]
+        for ref, row in zip(refs, (inbound, answer, report)):
+            assert chat_chain.resolve_row(tmp_path, ref)[0] == row
+
+    check(filling=True)  # no stored tail
+    stamps = {"logical_room_chat_id", "schedule_report_only"}
+    with monkeypatch.context() as old:
+        old.setattr(mi, "_META_VERSION", 15)
+        old.setattr(mi, "_META_FIELDS", tuple(field for field in mi._META_FIELDS if field not in stamps))
+        assert mi.fill_tail(tmp_path, lambda: False) == {"state": "done", "items": len(tail)}
+    v15 = store.tail_state()
+    _, rows = store.tail_facts(v15["source"])
+    assert len(rows) == len(tail) and all(stamps.isdisjoint(row[4]) for row in rows)
+    assert mi.tail_owed(tmp_path)
+    check(filling=True)  # invalid v15 facts are ignored, even before the job runs
+    assert store.tail_state() == v15
+
+    batch = len(tail) - 1  # stop with a stored Telegram reply and a still-live schedule card
+    monkeypatch.setattr(mi, "_FILL_ROWS", batch)
+    assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": batch}
+    partial = store.tail_state()
+    assert partial["source"]["meta"] == 16 and not partial["complete"] and mi.tail_owed(tmp_path)
+    check(filling=True)
+    assert store.tail_state() == partial
+    assert mi.fill_tail(tmp_path, lambda: False) == {"state": "done", "items": 1}
+    assert not mi.tail_owed(tmp_path)
+    complete = store.tail_state()
+    _, rows = store.tail_facts(complete["source"])
+    assert rows[-2][4]["logical_room_chat_id"] == 1 and rows[-1][4]["schedule_report_only"] is True
+    check(filling=False)
+
+    bind_task_to_project(tmp_path, answer["task_id"], "beta", origin={"absent": "post_hoc_unresolved"})
+    check(filling=False, moved=True)
+    assert store.tail_state() == complete  # placement is evaluated anew; neither the stored facts nor addresses move
+
+
+def _notice_replies(root, monkeypatch, beta):
+    """Host notices in Beta and Main; two web Replies in Main and an older Reply resolved by address alone."""
+    from ouroboros import dialogue_store as ds, room_appearances
+    from ouroboros.chat_references import ingress_reply
+    from ouroboros.dialogue_store import accepted_row
+    from supervisor import message_bus
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(root)
+    monkeypatch.setattr(message_bus, "DATA_DIR", root)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "parity-notices"})
+    monkeypatch.setattr("ouroboros.chat_references.bundled_bridge", lambda _root: False)
+    bridge = message_bus.LocalChatBridge()
+    notice_meta = {"role": "system", "system_type": "restart_notice"}
+    queued = message_bus.log_chat("system", beta, 1, "Your task is saved for after the update", task_id="queued",
+                                  record_type="restart_notice", client_message_id="update-quiz-queued:queued",
+                                  message_meta={**notice_meta, "about_work_task_id": "queued"}, require_write=True)
+    older = message_bus.log_chat("system", 1, 1, "Restart requested", task_id="bound", record_type="restart_notice",
+                                 client_message_id="restart-older", message_meta=dict(notice_meta), require_write=True)
+
+    def web(name, text, target):
+        bridge.handle_web_message(text, chat_id=1, client_message_id=name,
+                                  task_metadata={"reply_to": chat_chain.format_address(chat_chain.row_address(target))})
+        return accepted_row(root, 1, name).row
+
+    stamped = web("queued-stamped", "Keep the queue entry but wait.", queued)
+    resumed = web("older-stamped", "Resume it when it is ready.", older)
+    resolved = ingress_reply(root, {"reply_to": chat_chain.format_address(chat_chain.row_address(queued))})
+    legacy = shared.msg("2026-09-04T00:03:00+00:00", "Wait until the update is over.", client_message_id="queued-legacy",
+                        source="web", reply_to={key: value for key, value in resolved.items()
+                                              if key not in ("target_home", "work_task_id")})
+    appearances, _shown_in = room_appearances.write_facts(root, legacy)
+    ds.append(root, "chat", legacy, appearances=appearances)
+    return queued, older, stamped, resumed, legacy
+
+
+def test_a_reply_to_a_notice_about_queued_work_follows_the_notice_room_in_new_and_stored_tails(tmp_path, monkeypatch):
+    """An unstamped Reply follows the queued notice's room; a web Reply with ``work_task_id`` follows the work.
+
+    The older notice without ``about_work_task_id`` still lends its work's room. Check the same physical Replies
+    in canonical room readers and role views while live, during refill and after binding the queued work elsewhere.
+    """
+    from ouroboros import memory_view as mv
+    from ouroboros.chronicle_import import legacy_frontier
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.projects_registry import bind_task_to_project
+
+    rooms = shared.world(tmp_path)
+    alpha, beta = str(rooms["alpha"]), str(rooms["beta"])
+    queued, _older, stamped, resumed, legacy = _notice_replies(tmp_path, monkeypatch, rooms["beta"])
+    replies = (stamped, resumed, legacy)
+    stamped_ref, resumed_ref, legacy_ref = refs = [chat_chain.format_address(chat_chain.row_address(row))
+                                                   for row in replies]
+    assert stamped["reply_to"]["target_home"] == "room" and stamped["reply_to"]["work_task_id"] == "queued"
+    assert resumed["reply_to"]["target_home"] == "work"  # the older notice: its task's room decides
+    assert {"target_home", "work_task_id"}.isdisjoint(legacy["reply_to"])
+    assert legacy["reply_to"]["address"] == stamped["reply_to"]["address"]
+    assert chat_chain.resolve_row(tmp_path, stamped["reply_to"]["address"])[0] == queued
+    facts = mi.membership_facts(tmp_path)
+    for row, wanted in zip(replies, ({"1"}, {"1", alpha}, {"1", beta})):
+        assert mi.rooms_of_row(mi.row_meta(row), facts) == wanted
+    store = ChronicleStore(tmp_path)
+    lower = chat_chain.position_boundary(tmp_path, legacy_frontier(store)["pos"])
+    tail = list(chat_chain.iter_rows(tmp_path, lower=lower))
+    assert [row.get("client_message_id") for _a, row, _p in tail[-5:]] == [
+        "update-quiz-queued:queued", "restart-older", "queued-stamped", "older-stamped", "queued-legacy"]
+
+    def check(*, filling, bound=False):
+        expected = {"1": refs, beta: [legacy_ref], alpha: [stamped_ref, resumed_ref] if bound else [resumed_ref],
+                    "777": [], "0": []}
+        counts = _check_room_readers(tmp_path, lower, refs, expected)
+        for role, room in (("integrator", "1"), ("child", alpha), ("child", beta), ("nanny", beta)):
+            spec = dataclasses.replace(mv.ROLE_DEFAULTS[role], room_id=room)
+            view = mv.capture_memory_view(tmp_path, {"id": "reader", "chat_id": int(room)}, spec)
+            assert view.active, view.store_status
+            assert view.room["facts"]["rows"] == counts[room], role
+            if role == "integrator":
+                assert (view.store_status.get("tail_facts") == "filling") is filling
+                words = {row["address"]: row["line"] for row in view.room["lane1"]}
+                assert all(ref in words and row["text"] in words[ref] for ref, row in zip(refs, replies))
+
+    check(filling=True)  # no stored tail
+    first = len(tail) - 1  # the unstamped address still comes from the live suffix
+    monkeypatch.setattr(mi, "_FILL_ROWS", first)
+    assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": first}
+    check(filling=True)
+    assert mi.fill_tail(tmp_path, lambda: False) == {"state": "done", "items": 1}
+    _, stored = store.tail_facts(store.tail_state()["source"])
+    saved = {chat_chain.format_address(chat_chain.address_at(meta, seq, hint, sha=sha)): meta["reply_to"]
+             for _pos, seq, sha, hint, meta, _status in stored if "reply_to" in meta}
+    assert set(saved) == set(refs)
+    assert saved[stamped_ref]["target_home"] == "room" and saved[stamped_ref]["work_task_id"] == "queued"
+    assert {"target_home", "work_task_id"}.isdisjoint(saved[legacy_ref])
+    assert not mi.tail_owed(tmp_path)
+    check(filling=False)
+    bind_task_to_project(tmp_path, "queued", "alpha", origin={"absent": "post_hoc_unresolved"})
+    check(filling=False, bound=True)  # the old Reply stays in Beta, the stamped work reference joins Alpha
 
 
 def test_room_holds_answers_each_stored_row_as_the_canonical_room_reader(tmp_path):

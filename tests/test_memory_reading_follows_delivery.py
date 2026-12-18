@@ -104,11 +104,24 @@ def test_a_view_that_held_older_rows_as_a_range_records_only_the_rows_it_held_wh
     assert _room_shown(full, room)["spans"] == [[at[0], at[3]]]
 
 
-def test_spans_join_rows_in_sorted_order_and_a_task_row_between_ends_them():
-    """Display order never widens or empties a span, and a position that is not whole ends a run."""
-    assert reading.runs([33, 28, 29, 30, 32], [33, 28, 29, 30, 32]) == [[28, 33]]
-    assert reading.runs([10, 12, 14], [10, 14]) == [[10, 10], [14, 14]]
-    assert reading.runs([10, 14], [10, 14]) == [[10, 14]]
+def test_a_projected_view_does_not_credit_an_omitted_row_between_whole_rows(tmp_path):
+    _install(tmp_path)
+    room, said, _delivered = _thread()
+    first, omitted, last = rows = [said(20 + n, f'word {n}') for n in range(3)]
+    _append(tmp_path, *rows)
+    store = ChronicleStore(tmp_path)
+    earlier, *_ = publish_covered_page(tmp_path, store, shared.MIND, room, 'The middle word.',
+                                       {'from': _addr(omitted), 'to': _addr(omitted)})
+    assert earlier.ok
+    snap, positions = _own(tmp_path, room)
+    assert set(positions) == {_addr(first), _addr(last)}
+    ctx = _ctx(snap)
+    reading.note_view(ctx)
+    assert store.decide(earlier.record['id'], False, shared.MIND, 'Reopen that word.').ok
+    result, covers, facts, *_ = publish_covered_page(tmp_path, store, HELPER, room, 'The words I saw.',
+                                                    {'to': _addr(last)}, reader=ctx)
+    assert result.ok and covers['rows'] == [chat_chain.source_row_id(row) for row in (first, last)]
+    assert facts['left_open'][coverage.UNREAD_LEFT]['count'] == 1
 
 
 def test_the_recorder_on_a_real_context_plan_stamps_the_whole_rows_and_a_failure_counts_nothing(monkeypatch):
@@ -198,6 +211,45 @@ def test_an_exact_read_counts_only_once_an_accepted_request_carried_it_whole(tmp
     assert _room_shown(ctx, room)["read"] == [[pos[_addr(rows[0])], pos[_addr(rows[0])]]]
     read(ctx, call_id="c2", room_id=room, rows=True, **{"from": _addr(rows[1]), "to": _addr(rows[2])})
     assert _room_shown(ctx, room)["read"] == [[pos[_addr(rows[0])], pos[_addr(rows[2])]]]  # consecutive: one span
+
+
+def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_import(tmp_path, monkeypatch):
+    from ouroboros.memory_sealing import terminal_links
+    from tests.test_memory_view_readers import resume_import_behind_live_rows
+
+    first = shared.msg(_ts(1), 'Page opening.', direction='out')
+    older = _finish(2, '1', 'writer01')
+    middle = shared.msg(_ts(3), 'Between the terminal rows.', direction='out')
+    newer = _finish(4, '1', 'writer01', outcome='finished')
+    unread = shared.msg(_ts(5), 'Outside the read range.')
+    store = resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, newer, unread])
+    writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
+    page = store.publish_page(room_id='1', text='The opening.', author=writer,
+                              covers={'rows': [chat_chain.source_row_id(first)], 'stream_span': [0, 0]})
+    assert page.ok
+    [line] = terminal_links(tmp_path, store.get(page.record['id']))
+    match = re.search(r"memory_read\(room_id='1', rows=true, from='([^']+)', to='([^']+)'\)", line)
+    assert match and match.groups() == (_addr(older), _addr(newer))
+    start, end = match.groups()
+    delivered = list(chat_chain.iter_room_rows(tmp_path, '1', from_addr=start, to_addr=end))
+    assert [pos for _address, _row, pos in delivered] == [4, 1, 2]
+    assert [pos for _address, row, pos in chat_chain.iter_room_rows(tmp_path, '1') if row['text'] == unread['text']] == [3]
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id='h1', current_chat_id=1)
+    text = read(ctx, deliver=False, room_id='1', rows=True, **{'from': start, 'to': end})
+    assert start in text and end in text and middle['text'] in text and unread['text'] not in text
+    want = {'to': _addr(unread)}
+    with pytest.raises(coverage.NotShown):
+        publish_covered_page(tmp_path, store, HELPER, '1', 'Not delivered yet.', want, reader=ctx)
+    reading.note_view(ctx, None, [{'role': 'tool', 'tool_call_id': 'c1', 'content': text}])
+    result, covers, facts, *_ = publish_covered_page(tmp_path, store, HELPER, '1', 'The delivered rows.', want, reader=ctx)
+    assert result.ok and set(covers['rows']) == {address['row_sha256'] for address, _row, _pos in delivered}
+    assert facts['left_open'][coverage.UNREAD_LEFT]['count'] == 1
+    assert _room_shown(ctx, '1')['read'] == [[1, 2], [4, 4]]
+    # The same writer can seal the excluded row once the tool delivers that row itself.
+    read(ctx, call_id='c2', room_id='1', rows=True, **{'from': _addr(unread), 'to': _addr(unread)})
+    result, covers, *_ = publish_covered_page(tmp_path, store, HELPER, '1', 'The remaining word.', want, reader=ctx)
+    assert result.ok and covers['count'] == 1 and covers['rows'] == [chat_chain.source_row_id(unread)]
 
 
 def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_path, monkeypatch):
@@ -829,6 +881,164 @@ def test_three_hundred_stamped_folds_draw_two_lines_not_three_hundred(tmp_path):
     assert len(_room(snapshot, room)["folds"]) == 300
     assert "«Settled question 299.»: 1 words read and folded" in text and text.count("words read and folded") == 2
     assert "299 earlier folds of 299 words read and folded" in text
+
+
+def test_integrator_and_catalogue_materialize_only_needed_place_seals(tmp_path, monkeypatch):
+    from ouroboros import memory_inventory as inventory, memory_view as mv
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from ouroboros.projects_registry import create_project
+
+    _install(tmp_path)
+    room, said, delivered = _thread()
+    closed, noted = (str(presence_chat_id(conversation_key("github", "me", "repo.1", thread)))
+                     for thread in ("sealed", "noted"))
+    project = create_project(tmp_path, "only-running", name="Seen through running work")
+    running = str(project["chat_id"])
+    seed_result(tmp_path, "still-running", {"status": "running", "project_id": project["id"]})
+
+    def place(where, thread, minute, text, **extra):
+        return shared.msg(_ts(minute), text, chat_id=int(where), source="presence:github",
+                          transport={**BASE, "thread_id": thread, "conversation": {"name": "Fixture repo"}}, **extra)
+
+    reply = shared.msg(_ts(20), "My reply in Main.", direction="out", task_id="seals-gist", reply_attempt=0)
+    dormant = shared.msg(_ts(21), "Sealed ordinary row.", chat_id=int(closed), direction="system", type="project_notice")
+    arrival = place(closed, "sealed", 22, "Sealed Place arrival.", type="place_arrival")
+    gist = _finish(23, closed, "seals-gist", source="presence:github", wake_summary="The finish in the sealed room.",
+                   wake_summary_own=True, terminal_time={"attempt": {"task_attempt": 0}})
+    noted_row = place(noted, "noted", 24, "Sealed note-room arrival.")
+    running_row = place(running, "running", 25, "Sealed Project arrival.")
+    previous, open_word = delivered(26), said(27, "Only the quiet finish considered this.")
+    quiet = _finish(28, room, "seals-quiet", source="presence:github", wake_silent=True, quiet_effective=True)
+    _append(tmp_path, reply, dormant, arrival, gist, noted_row, running_row, previous, open_word, quiet)
+    store = ChronicleStore(tmp_path)
+    assert store.write_note(room_id=noted, task_id="seals-note", text="Keep this room in view.", author=shared.MIND).ok
+    histories = {closed: [dormant, arrival, gist], noted: [noted_row], running: [running_row], room: [previous, quiet]}
+    refs = {where: [chat_chain.source_row_id(row) for row in rows] for where, rows in histories.items()}
+    for where, hashes in refs.items():
+        positions = [pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, where) if address["row_sha256"] in hashes]
+        assert len(positions) == len(hashes)
+        assert store.publish_page(room_id=where, text="Earlier words stand here.", author=shared.MIND,
+                                  covers={"rows": hashes, "stream_span": [min(positions), max(positions)]}).ok
+    assert inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
+
+    built, address = set(), inventory._addressed_fact
+    monkeypatch.setattr(inventory, "_addressed_fact", lambda fact: built.add(fact[2]) or address(fact))
+    all_seals = set().union(*refs.values())
+    needed = all_seals - set(refs[closed][:2])
+    scoped, rendered = _view(tmp_path, MAIN_TASK)
+    assert built & all_seals == needed
+    [shown] = [word for word in scoped.room["lane1"] if word["address"] == _addr(reply)]
+    assert shown["gist"]["address"] == _addr(gist) and shown["gist"]["established"] is True
+    assert _rank(scoped, room, open_word) == 1 and open_word["text"] in rendered
+    assert _room(scoped, closed) is None and _room(scoped, noted)["notes"]
+    assert _room(scoped, running)["running_tasks"] == ["still-running"]
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    built.clear()
+    catalogue = _memory_read(ctx, room_id="*")  # the other consumer, through chronicle._groups
+    assert built & all_seals == needed and f"room_id='{noted}'" in catalogue
+    sealed, ordered = {}, set()
+    inventory.open_rows_by_room(tmp_path, sealed=sealed, ordered_seals=ordered)
+    assert [entry[0]["row_sha256"] for entry in sealed[closed]] == refs[closed] and closed in ordered
+
+    full = inventory.open_rows_by_room
+
+    def full_seals(*args, **kwargs):
+        kwargs.pop("sealed_rooms", None)
+        return full(*args, **kwargs)
+
+    monkeypatch.setattr(inventory, "open_rows_by_room", full_seals)
+    unfiltered, full_text = _view(tmp_path, MAIN_TASK)
+    assert mv.snapshot_json(scoped) == mv.snapshot_json(unfiltered) and rendered == full_text
+    assert _memory_read(ctx, room_id="*") == catalogue
+
+
+@pytest.mark.parametrize("where", ["main", "project"])
+def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, monkeypatch, where):
+    """A Place report retains local joins; identical owner answers never cause a repeat reread in Main."""
+    from ouroboros import memory_inventory as inventory, memory_view as mv
+    from ouroboros.chronicle_pages import FactPage
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.terminal_projection import _project_row
+
+    rooms, _ = _install(tmp_path)
+    chat = 1 if where == "main" else rooms["alpha"]
+    place, said, delivered = _thread()
+    bulk = [shared.msg(_ts(30), "да" if where == "main" else f"Older unrelated input {n}.",
+                       chat_id=chat, client_message_id=f"old-input-{n}") for n in range(64)]
+    old = shared.msg(_ts(31), "да", chat_id=chat, sender_label="u7")
+    if where == "project":
+        bulk.append(old)
+    owners = [shared.msg(_ts(minute), "да", chat_id=chat) for minute in (38, 39)]
+    nonowner = shared.msg(_ts(40), "да", chat_id=chat, source="presence:github",
+                          transport={**BASE, "actor": {"platform_actor_id": "u7"}})
+    repeated = [nonowner, {**nonowner, "ts": _ts(41)}, {**nonowner, "ts": _ts(42),
+                           "transport": {**BASE, "actor": {"platform_actor_id": "u8"}}},
+                {**nonowner, "ts": _ts(43), "transport": {**nonowner["transport"],
+                                                         "message": {"media_group_id": "album"}}}]
+    local_reply = shared.msg(_ts(32), "My reply with a sealed gist.", chat_id=chat, direction="out",
+                             task_id="local-tell", root_task_id="local-tell", reply_attempt=0)
+    known, unknown = said(33, "This was read."), said(34, "This was not read.")
+    outward = {**delivered(35), "task_id": "cross-room-finish", "root_task_id": "cross-room-finish"}
+    _append(tmp_path, *bulk, local_reply, known, unknown, outward)
+    position = next(pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, place)
+                    if chat_chain.format_address(address) == _addr(known))
+    finish = _finish(36, chat, "cross-room-finish", _mark(place, [position, position]))
+    gist = _finish(37, chat, "local-tell", wake_summary="My conclusion from this work.", wake_summary_own=True,
+                   terminal_time={"attempt": {"task_attempt": 0}})
+    scheduled = {"task_id": "local-schedule", "root_task_id": "local-schedule", "delegation_role": "root",
+                 "status": "completed", "result": "A private scheduled report.", "wake_silent": True,
+                 "metadata": {"presence": {"binding_id": "1" * 32, "event": BASE},
+                              "schedule_occurrence": {"schedule_id": "weekly", "token": "slot"}},
+                 "task_contract": {"capability_ceiling": {"skill_name": "fixture-place"}}}
+    report = {**_project_row("local-schedule", scheduled, {}, {"chat_id": chat}), "ts": _ts(44)}
+    assert report["schedule_report_only"] is True and row_provenance(report) == "place"
+    _append(tmp_path, finish, gist, *owners, *(repeated if where == "project" else ()), report)
+    positions = {address["row_sha256"]: pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, str(chat))}
+    refs = [chat_chain.source_row_id(row) for row in (*bulk, finish, gist, report)]
+    covered = [positions[ref] for ref in refs]
+    assert ChronicleStore(tmp_path).publish_page(room_id=str(chat), text="Older conversation stored here.",
+                author=shared.MIND, covers={"rows": refs, "stream_span": [min(covered), max(covered)]}).ok
+    assert inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
+
+    revisited, revisit = set(), FactPage.at_positions
+    monkeypatch.setattr(FactPage, "at_positions", lambda page, wanted: revisited.update(wanted) or revisit(page, wanted))
+    task = {"id": "other-room", "type": "task", "chat_id": rooms["beta"]}
+    scoped, rendered = _view(tmp_path, task)
+    expected = {positions[chat_chain.source_row_id(finish)]}
+    if where == "project":
+        expected.add(positions[chat_chain.source_row_id(old)])
+    assert revisited & set(covered) == expected
+    assert [_rank(scoped, place, row) for row in (known, unknown)] == [1, 2]
+    words = {word["address"]: word for word in _room(scoped, str(chat))["words"]}
+    assert words[_addr(local_reply)]["gist"]["address"] == _addr(gist)
+    assert words[_addr(local_reply)]["gist"]["established"] is True
+    for owner in owners:
+        word = words[_addr(owner)]
+        assert word["owner_side"] is True and "again" not in word and word["line"] == f"{word['head']} да"
+    if where == "project":
+        assert all(words[_addr(row)]["again"] == _addr(old) for row in repeated[:2])
+        assert all("again" not in words[_addr(row)] for row in repeated[2:])  # another speaker, or new body facts
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    catalogue = _memory_read(ctx, room_id="*")
+    owed = _memory_read(ctx, room_id="conversations")
+    readback = _memory_read(ctx, room_id=str(chat), rows=True, **{"from": _addr(bulk[0]), "to": _addr(bulk[0])})
+    assert bulk[0]["text"] in readback
+    full = inventory.open_rows_by_room
+
+    def full_seals(*args, **kwargs):
+        kwargs.pop("sealed_rooms", None)
+        return full(*args, **kwargs)
+
+    monkeypatch.setattr(inventory, "open_rows_by_room", full_seals)
+    revisited.clear()
+    unfiltered, full_text = _view(tmp_path, task)
+    assert positions[refs[0]] in revisited  # the unfiltered control does read the old ordinary seals again
+    assert mv.snapshot_json(scoped) == mv.snapshot_json(unfiltered) and rendered == full_text
+    assert _memory_read(ctx, room_id="*") == catalogue
+    assert _memory_read(ctx, room_id="conversations") == owed
 
 
 def test_the_join_of_sealed_replies_stays_flat_as_sealed_rows_grow(tmp_path, monkeypatch):

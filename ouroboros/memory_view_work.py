@@ -10,13 +10,61 @@ from __future__ import annotations
 from ouroboros.text_sentences import first_sentence as first_sentence
 
 
-def stored_bounds(entries):
-    """Inclusive reader endpoints for display-ordered room entries."""
+def entry_reader_rank(entry):
+    """The row's order for address bounds. A resumed import can invert ordinals in the physical stream."""
+    _address, meta, pos = entry
+    return meta.get("_reader_rank", pos)
+
+
+def stored_row_fields(entries):
+    """Inclusive reader endpoints; keep their rank and time when display endpoints are not sufficient."""
     from ouroboros.chat_chain import format_address
 
-    first = min(entries, key=lambda entry: entry[2])
-    last = max(entries, key=lambda entry: entry[2])
-    return [format_address(first[0]), format_address(last[0])]
+    ends = (min(entries, key=entry_reader_rank), max(entries, key=entry_reader_rank))
+    fields = {"stored_bounds": [format_address(entry[0]) for entry in ends]}
+    if ends[0] is not entries[0] or ends[1] is not entries[-1] or any(
+            "_reader_rank" in meta for _address, meta, _pos in entries):
+        fields.update(stored_rank=[entry_reader_rank(entry) for entry in ends],
+                      stored_times=[entry[1].get("ts") for entry in ends])
+    return fields
+
+
+def word_reader_rank(word):
+    """Order a projected word for a reader; older captures have only its ordinal."""
+    return word.get("reader_rank", word["pos"])
+
+
+def stored_row_extents(items):
+    """Time and address of the lowest and highest stored row in projected words or task facts.
+
+    Exceptional reader ranks are in the same room-local order as the unchanged ordinals around them.
+    """
+
+    def rank(item, last):
+        if "stored_rank" in item:
+            return item["stored_rank"][last]
+        if "reader_rank" in item:
+            return word_reader_rank(item)
+        bounds = item.get("stored_bounds")
+        # Older snapshots may keep addresses without ranks. Match only endpoints known to this capture.
+        if bounds and item.get("task"):
+            if bounds[last] == item.get("first"):
+                return item["pos"]
+            if bounds[last] == item.get("last") and "last_pos" in item:
+                return item["last_pos"]
+        key, choose = ("last_pos", max) if last else ("first_pos", min)
+        return item[key] if key in item else choose(item.get("positions") or (item["pos"],))
+
+    def edge(last):
+        item = (max if last else min)(items, key=lambda item: rank(item, last))
+        bound = item.get("stored_bounds")
+        address = bound[last] if bound else item.get("last" if last else "first") or item["address"]
+        times = item.get("stored_times")
+        at_last = address == item.get("last") if bound else last
+        ts = times[last] if times else item.get("last_ts" if at_last else "first_ts") or item.get("ts")
+        return str(ts or ""), address
+
+    return edge(0), edge(1)
 
 
 def row_range(first, last):
@@ -113,6 +161,7 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
                 address = word["address"]
                 if word.get("program_source") == "late_result":
                     out = [f"[{address}] Late program message retained; read by address."]
+                    form = "address"
                 elif form == "delivered_again":
                     earlier = word["again"]
                     out = [f"[{address}] Same program row as {earlier}; read by address."]
@@ -237,8 +286,12 @@ def works(room):
 
 
 def work_line(rows):
-    first, last = rows[0], rows[-1]
-    return (f"[{row_range(first['address'], last['address'])}; work {last.get('task_id') or 'relay'}] "
+    first, last = rows[0]["address"], rows[-1]
+    end = last["address"]
+    # A time-sorted room can reverse display endpoints even without a rank override.
+    if all(type(row.get("pos")) is int for row in rows):
+        (_, first), (_, end) = stored_row_extents(rows)
+    return (f"[{row_range(first, end)}; work {last.get('task_id') or 'relay'}] "
             f"«{last['gist']['summary']}»; {len(rows)} replies, {sum(r['chars'] for r in rows)} chars")
 
 

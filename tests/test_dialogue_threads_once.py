@@ -546,3 +546,152 @@ def test_the_public_log_and_task_event_readers_hand_clients_the_whole_thread(tmp
     assert [served for _line, served in logs._dialogue_tail(tmp_path, "chat", 10, None, lambda _row: True)] == [row]
     delta = _TaskEventFollower(tmp_path, row["task_id"])._read_dialogue_delta(tmp_path, "chat")
     assert [served for served, _line in delta] == [row]
+
+
+@pytest.mark.parametrize("seals", ["reply", "reply_and_old_finish", "crossing"],
+                         ids=["two_open_stamps", "also_sealed_stamp", "crossed_seals"])
+def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrupted_import(
+        tmp_path, monkeypatch, seals):
+    """Two threads of one Place: displayed rows follow the reader, but room ordering and consideration use ordinals."""
+    from dataclasses import replace
+
+    from ouroboros import chronicle_store as cs, memory_inventory as mi, memory_view as mv
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from tests._memory_inventory_shared import MIND
+
+    threads = ("1730700000.000000", "1730700010.000000")
+    keys = [conversation_key("slack", "T1", "C1", t) for t in threads]
+    a, b = rooms = [presence_chat_id(key) for key in keys]
+    work = "place-reply"
+
+    def row(thread, minute, text, **fields):
+        entry = presence_row({"title": "#examples"}, chat_id=rooms[thread], text=text,
+                             cmid=f"slack:T1:C1:17307000{minute:02d}.000000",
+                             ts=f"2026-11-04T10:{minute:02d}:00+00:00", presence_event_identity=f"{minute:064x}",
+                             **fields)
+        entry["transport"].update(thread_id=threads[thread], conversation_key=keys[thread])
+        entry["presence_provenance"]["conversation_key"] = keys[thread]
+        return entry
+
+    def finish(minute, text, seen, outcome, task=work):
+        return row(0, minute, text, task_id=task, direction="system", type="task_summary",
+                   summary_kind="terminal_root_projection", status="completed", outcome=outcome,
+                   read_spans={"room": str(a), "spans": [[seen, seen]]})
+
+    def outward(minute, text, task=work):
+        receipt = row(0, minute, text, task_id=task, root_task_id=task, delegation_role="root",
+                      direction="out", source="skill:fixture", type="presence_delivery")
+        reply = {key: receipt[key] for key in ("ts", "chat_id", "text", "task_id", "root_task_id", "delegation_role",
+                                               "direction", "source", "type", "client_message_id")}
+        reply["transport"] = {key: receipt["transport"][key] for key in (
+            "provider", "account_id", "conversation_id", "thread_id", "conversation_key", "message")}
+        reply["transport"].update(origin={"kind": "tool", "task_id": task}, delivery={
+            "state": "delivered", "presence_provenance": receipt["presence_provenance"]})
+        return reply
+
+    def interrupt(*_args):
+        raise SystemExit("interrupted")
+
+    dialogue_test.confirm_first_use(tmp_path)
+    di.cutover(tmp_path)
+    ds.append(tmp_path, "chat", {"chat_id": 1, "direction": "in", "ts": TS, "text": "before the downgrade"})
+    di.export_for_older_body(tmp_path)
+    imported_word = row(0, 1, "imported word")
+    reply = outward(2, "one delivered reply")
+    crossed = seals == "crossing"
+    latest = finish(3, "finish imported later", seen=2 if crossed else 1, outcome="Done")
+    if seals == "reply":
+        latest["wake_summary"] = "The latest finish's gist."
+    dialogue_test.seed(tmp_path, live={"chat": [imported_word, reply, latest]})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(di, "import_segment", interrupt)
+        with pytest.raises(SystemExit, match="interrupted"):
+            di.cutover(tmp_path)
+    store.close_connections()
+
+    read_word = row(0, 4, "the word the later stamp counts")
+    missed_word = row(0, 5, "the word only the old stamp counts")
+    other = row(1, 6, "a word in the other thread")
+    older = finish(7, "finish stored earlier", seen=3 if crossed else 2, outcome="Stopped")
+    low_seal = row(0, 0, "sealed low ordinal")
+    # This open act already proves participation during the second join, but considers none of this room's words.
+    open_reply = outward(8, "another delivered reply", "open-reply")
+    open_finish = finish(9, "finish that counts nothing here", seen=0, outcome="Done", task="open-reply")
+    live_rows = [read_word, missed_word, other, older]
+    if crossed:
+        live_rows = [low_seal, *live_rows, open_reply, open_finish]
+    for entry in live_rows:
+        ds.append(tmp_path, "chat", entry)
+    di.cutover(tmp_path)
+
+    # Witness that this is a genuine coordinate/ordinal inversion, using the same source the reader uses.
+    chain = list(chat_chain.iter_rows(tmp_path))
+    by_text = {entry["text"]: (address, pos) for address, entry, pos in chain}
+
+    def position(entry):
+        return by_text[entry["text"]][1]
+
+    assert [entry["text"] for _address, entry, pos in chain if pos > 0] == [
+        entry["text"] for entry in (imported_word, reply, latest, *live_rows)]
+    assert (position(read_word), position(missed_word)) == ((2, 3) if crossed else (1, 2))
+    assert position(read_word) < position(other) < position(imported_word)
+    assert position(missed_word) < position(older) < position(reply) < position(latest)
+    chronicle = cs.ChronicleStore(tmp_path)
+    assert chronicle.ensure_activated()["kind"] == "activation"
+    assert chronicle.publish([], scan_state={"legacy_frontier": {"status": "exact", "pos": 0}}).ok
+    to_seal = [reply]
+    if crossed:
+        assert position(low_seal) < position(read_word) < position(reply) < position(latest)
+        to_seal += [latest, low_seal]
+    elif seals == "reply_and_old_finish":
+        to_seal.append(older)
+    for entry in to_seal:
+        address, pos = by_text[entry["text"]]
+        assert chronicle.publish_page(room_id=str(a), text="Closed part of the conversation.", author=MIND,
+                                      covers={"rows": [address["row_sha256"]], "stream_span": [pos, pos]}).ok
+
+    task = {"id": "main-reader", "type": "task", "chat_id": 1, "_is_direct_chat": True}
+    spec = mv.view_spec_for_task(task, tmp_path)
+
+    def observed():
+        view = mv.capture_memory_view(tmp_path, task, spec)
+        group, = (group for group in view.conversations if group["key"] == "slack:T1:C1")
+        first, second = group["rooms"]
+        assert (first["room_id"], second["room_id"]) == (str(a), str(b))
+        assert (first["first"], second["first"]) == (position(read_word), position(other))
+        assert first["engaged"] and not first["overheard"] and second["overheard"]
+        expected = [(imported_word["text"], 2, False), (read_word["text"], 0 if seals == "reply" else 1, True),
+                    (missed_word["text"], 2, False)]
+        if crossed:
+            opened, = (word for word in first["words"] if word["text"] == open_reply["text"])
+            assert opened["kind"] == "ouroboros"
+        assert [(word["text"], word["rank"], word["counted"]) for word in first["words"]
+                if not crossed or word["text"] != open_reply["text"]] == expected
+        assert [(word["text"], word["rank"], word["counted"]) for word in second["words"]] == [
+            (other["text"], 2, False)]
+        line, = (line for line in first["tasks"] if line["task"] == work)
+        start, end = line["stored_bounds"]
+        delivered_finishes = [entry["text"] for _address, entry, _pos in chat_chain.iter_room_rows(
+            tmp_path, str(a), from_addr=start, to_addr=end) if entry.get("task_id") == work]
+        assert delivered_finishes == ({"reply": [latest["text"], older["text"]],
+                                       "reply_and_old_finish": [latest["text"]], "crossing": [older["text"]]}[seals])
+        if not crossed:
+            assert "] Done;" in line["line"] and "Stopped" not in line["line"]
+            own = mv.capture_memory_view(tmp_path, task, replace(spec, room_id=str(a)))
+            local, = (line for line in own.room["lane2"] if line["task"] == work)
+            assert latest["text"] in local["line"] and older["text"] not in local["line"]
+            if seals == "reply":
+                assert latest["wake_summary"] in line["line"] and latest["wake_summary"] in local["line"]
+        return group
+
+    with monkeypatch.context() as passive:
+        passive.setattr(cs.ChronicleStore, "extend_tail", lambda *_a, **_kw: False)
+        live = observed()
+    assert chronicle.tail_state() is None
+    monkeypatch.setattr(mi, "_FILL_ROWS", 2)
+    monkeypatch.setattr(cs, "_TAIL_PAGE", 2)
+    assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": 2}
+    assert observed() == live and not chronicle.tail_state()["complete"]
+    assert mi.fill_tail(tmp_path, lambda: False)["state"] == "done"
+    assert chronicle.tail_state()["complete"] and observed() == live

@@ -5,8 +5,8 @@ One predicate for every reader (BIBLE P1, "the unread is named"):
 - **Recording.** At each accepted model request (``loop._record_transcript_prefix``, after a usable answer) the
   host notes, from facts the request already holds:
   - the rows of the work's own room the request's view drew whole: the lane-1 rows the selected forms of "This
-    room" did not shorten (``memory_floor.kept_level`` of that request's projection), as runs over the room's rows
-    in stored order (a shortened row or a task line between two whole rows ends a run);
+    room" did not shorten (``memory_floor.kept_level`` of that request's projection), merged only across adjacent
+    stream positions; a room's row selection need not be dense;
   - the waking event, the place arrivals an answered send covered (``presence_continuation.covered_send``) and
     the messages of the waking event's thread snapshot (``presence_context._thread_snapshot``);
   - my human's rows the view drew whole (``owner_words_sources``) and records it drew whole (notes, retold sections,
@@ -37,6 +37,7 @@ import hashlib
 import logging
 import threading
 from collections import Counter
+from operator import itemgetter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 STAMP = "read_spans"
@@ -61,24 +62,9 @@ def merged(spans: Iterable[Sequence[int]]) -> List[List[int]]:
     return out
 
 
-def runs(order: Iterable[int], whole: Iterable[int]) -> List[List[int]]:
-    """Spans of consecutive positions, in sorted order, that are all in ``whole``; any other position between two
-    whole ones ends a run (a display order of imported rows never widens or empties one)."""
-    held, out, start, last = set(whole), [], None, None
-    for pos in sorted(set(order) | held):
-        if pos in held:
-            start, last = (pos if start is None else start), pos
-        elif start is not None:
-            out.append([start, last])
-            start = None
-    if start is not None:
-        out.append([start, last])
-    return out
-
-
 def inside(spans: Sequence[Sequence[int]], pos: int, starts: Optional[Sequence[int]] = None) -> bool:
-    """Whether ``pos`` lies in a sorted, merged list of spans (bisect over ``starts``, their first positions)."""
-    at = bisect.bisect_right([span[0] for span in spans] if starts is None else starts, pos) - 1
+    """Whether ``pos`` lies in a sorted, merged list of spans, with or without a prebuilt starts index."""
+    at = (bisect.bisect_right(spans, pos, key=itemgetter(0)) if starts is None else bisect.bisect_right(starts, pos)) - 1
     return at >= 0 and spans[at][0] <= pos <= spans[at][1]
 
 
@@ -119,7 +105,8 @@ def whole_positions(room: Mapping[str, Any], gone: Mapping[str, Iterable[str]]) 
     short = {ident.removeprefix("bare:") for step in ("F2", "F7", "F7p") for ident in gone.get(step, ())}
     work, _lines = folded_work_rows(room, gone)
     return [item["pos"] for item in room.get("lane1") or ()
-            if item.get("immune") or (item["address"] not in short and item["address"] not in work)]
+            if item.get("program_source") != "late_result"
+            and (item.get("immune") or (item["address"] not in short and item["address"] not in work))]
 
 
 def record_of(ctx: Any, usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -141,12 +128,13 @@ def record_of(ctx: Any, usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
 def _add(record: Dict[str, Any], room: Any = None, *, spans=(), read=(), shas=(), events=(), messages=(),
          nodes=(), drawn=()) -> None:
+    """Only observed ordinals enter a span, even when a reader reports a complete page in dialogue order."""
     if room is not None:
         entry = record["rooms"].setdefault(str(room), {})
-        if drawn:  # words of another conversation the view drew whole: shown for a write, never a considering span
-            entry["drawn"] = merged([*entry.get("drawn", ()), *drawn])
-        entry["spans"] = merged([*entry.get("spans", ()), *spans])
-        entry["read"] = merged([*entry.get("read", ()), *read])
+        # Only the finish's own room and explicit reads go in the considering stamp, not other drawn words.
+        for key, positions in (("spans", spans), ("read", read), ("drawn", drawn)):
+            if key != "drawn" or positions:
+                entry[key] = merged([*entry.get(key, ()), *((pos, pos) for pos in positions)])
         entry["shas"] = sorted({*entry.get("shas", ()), *(str(s) for s in shas if s)})
     for key, values in (("events", events), ("messages", messages), ("nodes", nodes)):
         record[key] = sorted({*record[key], *(str(value) for value in values if value)})
@@ -162,18 +150,19 @@ def row_window_fingerprint(room: Any, entry: Tuple[Any, Any, int], rendered: str
     return _digest(f"{room}\n{pos}\n{address['row_sha256']}\n{rendered}")
 
 
-def note_read(ctx: Any, room: Any, entries: Sequence[Tuple[Any, Any, int, str]], *, contiguous: bool,
+def note_read(ctx: Any, room: Any, entries: Sequence[Tuple[Any, Any, int, str]], *,
               window: Optional[Tuple[Tuple[Any, Any, int], int, int, int, str, str]] = None) -> None:
     """Stage whole rendered entries and optionally one window (entry, begin, end, total, text, row fingerprint).
 
-    An accepted request must deliver the staged text (``note_view``). ``contiguous``: the room's consecutive rows.
+    An accepted request must deliver the staged text (``note_view``).
     A fingerprint binds the whole rendered row, not just the words in this window.
     """
     from ouroboros.tool_call_log import current_tool_call_id
 
     if ctx is None or not (entries or window):
         return
-    staged = {"call": current_tool_call_id(), "room": str(room), "contiguous": contiguous,
+    # An older body restoring pending reads must also credit these entries one by one.
+    staged = {"call": current_tool_call_id(), "room": str(room), "contiguous": False,
               "rows": [[int(entry[2]), str(entry[0]["row_sha256"]), _staged(entry[3])] for entry in entries]}
     if window is not None:
         entry, begin, end, total, text, fingerprint = window
@@ -293,9 +282,7 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
                 if total == 0 or got["got"][0][0] == 0 and got["got"][0][1] >= total - 1:
                     whole.append(pos)
                     record["windows"].pop(key, None)
-        order = [pos for pos, _sha, _text in staged["rows"]]
-        spans = runs(order, whole) if staged["contiguous"] else [[pos, pos] for pos in whole]
-        _add(record, staged["room"], read=spans)
+        _add(record, staged["room"], read=whole)
     record["pending"] = left
 
 
@@ -474,18 +461,14 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                     from ouroboros.memory_view_conversation_forms import drawn_whole
 
                     for other, positions in drawn_whole(snapshot, gone).items():
-                        _add(record, other, drawn=[[pos, pos] for pos in positions])
+                        _add(record, other, drawn=positions)
                     try:
                         ctx._drawn_noted = level
                     except AttributeError:
                         pass
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])
-                    order = [pos for item in room.get("lane1") or ()
-                             for pos in (item.get("positions") or (item["pos"],))] + [
-                        pos for item in room.get("lane2") or () for pos in (item.get("pos"), item.get("last_pos"))
-                        if isinstance(pos, int)]
-                    _add(record, here, spans=runs(order, whole_positions(room, gone)))
+                    _add(record, here, spans=whole_positions(room, gone))
             record["here"] = here or record.get("here")
             if isinstance(holder, dict):
                 holder[STAMP] = stamp(record)

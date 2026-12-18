@@ -8,8 +8,9 @@ relative to the row's unit (an archive segment, or the live unit of everything s
 cutover) and the import settles the units' absolute bases in one transaction once the archive
 below the cutover is complete (``dialogue_import._settle``). This module turns a coordinate
 into its absolute counts and back, resolves a legacy generation cursor, and lists the exact
-byte intervals the import skipped. Every answer is one indexed probe of the row's own unit,
-never a count over other rooms' history; an absolute count that is not settled yet is a typed
+byte intervals the import skipped. A point probes the row's indexed unit, never a count over other
+rooms' history; an ordinal interval also checks joined segments that can cross its coordinate bounds.
+An absolute count that is not settled yet is a typed
 ``StoreMigrating`` (or ``StoreError`` when a segment never will be imported), never a number.
 """
 
@@ -89,7 +90,8 @@ def ordinal_at(root: Any, stream: str, seq: int) -> Optional[Ordinals]:
     return ordinals_of(root, stream, [seq]).get(int(seq))
 
 
-def _unit_row(conn: sqlite3.Connection, stream: str, column: str, index: str, value: int) -> Optional[sqlite3.Row]:
+def _unit_row(conn: sqlite3.Connection, stream: str, column: str, index: str, value: int, *,
+              select: str = ds._SELECT) -> Optional[sqlite3.Row]:
     """The row at absolute ``value`` of ``column`` (``ordinal`` or ``pos``): its unit by base
     (the ledger's index), then the row by its relative count (``dialogue_ordinal``/``dialogue_pos``).
     A unit is an archive segment below the cutover coordinate or the live unit; a segment that
@@ -101,7 +103,7 @@ def _unit_row(conn: sqlite3.Connection, stream: str, column: str, index: str, va
         f"ORDER BY {start} DESC LIMIT 1", (stream, value, value)).fetchone()
     if unit is None:
         return None
-    return conn.execute(f"{ds._SELECT} INDEXED BY dialogue_{column} WHERE segment=? AND {column}=?",
+    return conn.execute(f"{select} INDEXED BY dialogue_{column} WHERE segment=? AND {column}=?",
                         (unit["id"], value - int(unit["start"]))).fetchone()
 
 
@@ -141,6 +143,68 @@ def last_stream_position(root: Any) -> int:
         if row["pos_base"] is None:
             raise _uncovered(conn, "chat")
         return int(row["pos_base"]) + int(row["next_pos"]) - 1
+
+
+_JOINED = " FROM import_ledger AS j INDEXED BY ledger_state WHERE j.stream='chat' AND j.base>=?"
+
+
+def position_window(root: Any, start: int, stop: Optional[int] = None, *, upper: Optional[int] = None) -> tuple[int, int]:
+    """Coordinate envelope for ``start <= pos < stop`` (or an open suffix), not its membership predicate.
+
+    The preceding row's allocated end remains a lower fence even when activation was at EOF. Only a joined
+    segment can place later ordinals below that fence; probe its coordinate range before widening. Conversely,
+    an excluded upper row in a joined segment can precede included live rows, so check that ordinal slice by
+    its index. Callers read in coordinate order and keep only the requested positions. No bodies are read here.
+    Resolving an ordinal bound returns an empty envelope for an absent stream and raises a store error for a
+    stream without its live ledger entry.
+    """
+    if stop is None and start <= 0:
+        return 0, ds.stream_end(root, "chat") if upper is None else upper
+    if stop is not None and stop <= start:
+        return 0, 0
+    with ds.transaction(root, write=False) as conn:
+        marks = conn.execute("SELECT next_seq, cutover_seq, next_pos, l.id AS live, l.pos_base FROM streams AS s "
+                             "LEFT JOIN import_ledger AS l ON l.id=s.live AND l.stream=s.stream AND l.state='live' "
+                             "WHERE s.stream='chat'").fetchone()
+        if marks is None:
+            return 0, 0  # a read of a root without dialogue opens a schema-only in-memory store
+        if marks["live"] is None:
+            raise StoreError("Dialogue history: the chat stream's live ledger entry is missing")
+        end = min(int(marks["next_seq"]), ds._bound(upper))
+        if marks["pos_base"] is None:
+            raise _uncovered(conn, "chat")
+        cutover, base, live = int(marks["cutover_seq"] or 0), int(marks["pos_base"]), int(marks["live"])
+
+        def edge(pos):
+            return _unit_row(conn, "chat", "pos", "ledger_pos", pos, select="SELECT seq, length FROM dialogue")
+
+        before = edge(start - 1) if start > 0 else None
+        after = edge(stop) if stop is not None else None
+        lower = min(end, before["seq"] + before["length"]) if before else end if start > 0 else 0
+        bound = min(end, after["seq"]) if after else end
+        first, last = max(0, start - base), int(marks["next_pos"]) if stop is None else stop - base
+        if lower > cutover and first < last:
+            earlier = conn.execute("SELECT min((SELECT seq FROM dialogue WHERE stream='chat' AND segment=? "
+                                   "AND seq>=j.base AND seq<min(j.base+j.size, ?) AND pos>=? AND pos<? "
+                                   "ORDER BY seq LIMIT 1))" + _JOINED + " AND j.state='done' AND j.base<?",
+                                   (live, lower, first, last, cutover, lower)).fetchone()[0]
+            if earlier is not None:
+                lower = earlier
+        if lower > cutover and after is None:  # a pending join can still add positions to the suffix
+            pending = conn.execute("SELECT min(base)" + _JOINED +
+                                   " AND j.state IN ('pending','mismatch') AND j.base<?",
+                                   (cutover, lower)).fetchone()[0]
+            if pending is not None:
+                lower = pending
+        if after is not None and cutover <= bound < end and conn.execute(
+                "SELECT 1" + _JOINED + " AND j.state='done' AND j.base<=? AND j.base+j.size>? LIMIT 1",
+                (cutover, bound, bound)).fetchone():
+            later = conn.execute("SELECT max(seq) FROM dialogue INDEXED BY dialogue_pos WHERE segment=? "
+                                 "AND pos>=? AND pos<? AND seq>=? AND seq<?",
+                                 (live, first, last, bound, end)).fetchone()[0]
+            if later is not None:
+                bound = later + 1
+    return lower, bound
 
 
 def joined_ranges(conn: sqlite3.Connection, upper: int) -> List[List[int]]:
