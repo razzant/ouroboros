@@ -5,7 +5,9 @@
   "redirect_uris": [
     "http://127.0.0.1:8765/onboarding/static/provider-return.html",
     "http://[::1]:8765/onboarding/static/provider-return.html",
-    "http://localhost:8765/onboarding/static/provider-return.html"
+    "http://localhost:8765/onboarding/static/provider-return.html",
+    "http://127.0.0.1/onboarding/static/provider-return.html",
+    "http://[::1]/onboarding/static/provider-return.html"
   ],
   "token_endpoint_auth_method": "none",
   "token_endpoint_auth_methods_supported": [
