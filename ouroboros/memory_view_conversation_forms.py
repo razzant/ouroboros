@@ -73,10 +73,10 @@ def _latest_unread(words, *, first_line=True):
 
 
 def _unread_line(words):
-    from ouroboros.memory_view_work import row_range
-    latest, author, opening = _latest_unread(words)
-    first = min(words, key=lambda word: word["pos"])
-    return (f"No recorded consideration: {len(words)} words; [{row_range(first['address'], latest['address'])}; "
+    from ouroboros.memory_view_work import row_range, stored_row_extents
+    _latest, author, opening = _latest_unread(words)
+    (_, first), (_, last) = stored_row_extents(words)
+    return (f"No recorded consideration: {len(words)} words; [{row_range(first, last)}; "
             f"latest by {author}] {opening}")
 
 
@@ -113,15 +113,16 @@ def fold_drawn(room):
     if not held:
         return []
     newest, earlier = held[-1], held[:-1]
-    first, last = newest.get("stored_bounds") or (newest["from"], newest["to"])  # the reader reads stored order
-    span = row_range(newest["from"], newest["to"])
-    if any(address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (newest["from"], newest["to"])):
-        # Bounds are stream positions; membership belongs to the block's room,
-        # even when its related rows were originally written in other rooms.
+    display = newest["from"], newest["to"]
+    first, last = newest.get("stored_bounds") or display
+    span = row_range(*display)
+    # The header makes every printed range a reader. Imported send times can reverse its bounds.
+    if display != (first, last) or any(
+            address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (first, last)):
         span = f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')"
     drawn = [(f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded", (first, last))]
     if earlier:
-        span = [fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]  # stored order of their rows
+        span = [fold.get("stored_rank") or fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]
         low = earlier[min(range(len(earlier)), key=lambda n: span[n][0])]
         high = earlier[max(range(len(earlier)), key=lambda n: span[n][1])]
         lo, hi = (low.get("stored_bounds") or (low["from"],))[0], (high.get("stored_bounds") or (None, high["to"]))[1]
@@ -197,7 +198,7 @@ def _kind(word):
 
 
 def _sources(group):
-    from ouroboros.memory_view_work import row_range
+    from ouroboros.memory_view_work import row_range, word_reader_rank
     words, kinds, rooms, owners, ids = [], {}, {}, [], set()
     replies, held = {}, {}  # a work's reply bounds per chat they were written in, and per room showing them
     untold = 0
@@ -214,10 +215,11 @@ def _sources(group):
             key = word.get("work_id") or word.get("task_id")
             if word.get("kind") == "ouroboros" and key and word.get("gist"):
                 chat = word["address"].partition("@")[0]  # a range per written chat, as the gist line shows it
+                rank = word_reader_rank(word)
                 for spans, span in ((replies, (key, chat)), (held, (key, chat, room["room_id"]))):
                     first, last = spans.get(span, (word, word))
-                    spans[span] = (word if word["pos"] < first["pos"] else first,
-                                   word if word["pos"] > last["pos"] else last)
+                    spans[span] = (word if rank < word_reader_rank(first) else first,
+                                   word if rank > word_reader_rank(last) else last)
             if kind == "owner":
                 owners.append(word)
             elif kind == "untold":
@@ -393,7 +395,8 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
             elif word.get("again"):
                 lines += emit([word["line"]], "conversation_row", [word], "delivered_again", room["room_id"])
             elif word["id"] not in gone or word["kind"] in ("place_fact", "host"):
-                form = "reaction_excerpt_omitted" if word.get("reaction_excerpt_omitted") else "whole"
+                form = ("address" if word.get("program_source") == "late_result" else
+                        "reaction_excerpt_omitted" if word.get("reaction_excerpt_omitted") else "whole")
                 lines += emit([word["line"]], "conversation_row", [word], form, room["room_id"])
             elif data["kinds"][word["id"]] == "untold":
                 render = _row_pointer if word["id"] in bare else _row_opening
@@ -503,7 +506,7 @@ def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[i
     def part(lines, kind="framing", sources=(), form="whole", room_id=None):
         if kind == "conversation_row" and form == "whole" and room_id is not None:
             found.setdefault(str(room_id), []).extend(
-                pos for word in sources for pos in (word.get("positions") or (word.get("pos"),)) if isinstance(pos, int))
+                word["pos"] for word in sources if isinstance(word.get("pos"), int))
         return lines
 
     pieces(list(snapshot.conversations), gone, lambda _key, draw: draw(), index=source_index(snapshot), part=part)

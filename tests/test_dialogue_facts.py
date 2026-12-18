@@ -182,6 +182,24 @@ def test_rows_appended_after_the_cutover_continue_the_same_counting(tmp_path):
     assert dp.ordinal_at(child, "chat", appended.seq) == (2, 1) and dp.row_at_position(child, 0).row == owner("only-live")
 
 
+def test_position_window_distinguishes_absent_chat_from_a_missing_live_ledger_entry(tmp_path):
+    # A copied chronicle can name a nonzero frontier before this root has written any dialogue.
+    assert dp.position_window(tmp_path, 1, upper=0) == (0, 0)
+    assert not ds.present(tmp_path)
+
+    ds.create(tmp_path)  # the first cutover has not yet set the live unit's absolute base
+    with pytest.raises(ds.StoreMigrating, match="still importing"):
+        dp.position_window(tmp_path, 1, upper=0)
+
+    first = ds.append(tmp_path, "chat", owner("first"))
+    second = ds.append(tmp_path, "chat", owner("second"))
+    assert dp.position_window(tmp_path, 1, upper=second.end) == (first.end, second.end)
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute("DELETE FROM import_ledger WHERE id=(SELECT live FROM streams WHERE stream='chat')")
+    with pytest.raises(store.StoreError, match="live ledger entry is missing"):
+        dp.position_window(tmp_path, 1, upper=second.end)
+
+
 def test_generation_cursors_resolve_as_the_old_consolidation_reader_did(tmp_path):
     chain_root(tmp_path, non_object=False)
     live = tmp_path / "logs" / "chat.jsonl"

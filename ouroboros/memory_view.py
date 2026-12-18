@@ -45,8 +45,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events, memory_view_telling as tellings
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
-from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, capture, draft_signer,
-                                       source_time_span)
+from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, ChronicleViewReader,
+                                       capture, draft_signer, source_time_span)
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
                                            render_row_text, stamp_summary, row_class, warm_lineage)
@@ -56,6 +56,8 @@ from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _in
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
+from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -513,7 +515,7 @@ def capture_story(store: ChronicleStore, root: pathlib.Path, label: Callable[...
     other answer captures the story whole. Its entries are shared, and no reader mutates them (as a parsed view's).
     ``seed_sealing`` shares a fresh read with the enclosing view's room or conversation readers, never a story hit.
     """
-    with capture(root, tail="terminal"):  # one state for the identity and every read; inside a capture, that one
+    with capture(root, tail="terminal", view_plan=memory_inventory.tail_read_plan()):
         size, units = store.stored_state(), memory_inventory.legacy_units(store, root)
         held = _STORIES.get(str(store.index_path)) if size is not None else None
         if held is None or held[:2] != (size, units) or not held[2].unchanged(label):
@@ -637,6 +639,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
             "line": _row_line(entry, heading, texts, root, reaction_excerpt=reaction_excerpt),
             "head": _row_head(entry, heading), "kind": author.get("kind"),
             "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2],
+            **({"reader_rank": entry[1]["_reader_rank"]} if "_reader_rank" in entry[1] else {}),
             "chars": len(facts["program_words"]) if "program_words" in facts else entry[1].get("text_chars", 0)}
 
 
@@ -667,18 +670,22 @@ def _working_notes(root: pathlib.Path, tasks: List[str]) -> Dict[str, str]:
     return facts
 
 
-def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: Mapping[str, Dict[str, Any]],
-               summaries: Mapping[str, Any], notes: str = "") -> Dict[str, str]:
-    """One line for a task's lane-2 rows: the host's status, never a child's report or a retelling; ``notes``: the
-    working notes its result names (``_working_notes``)."""
-    def summary(kinds: frozenset, task: str, kind: str = "task_summary") -> Optional[Entry]:
-        return next((entry for entry, _cls in reversed(group) if entry[1].get("type") == kind
-                     and entry[1].get("summary_kind") in kinds and str(entry[1].get("task_id") or "") == task), None)
-
+def _task_status_row(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]]) -> Optional[Entry]:
+    """The newest status by ordinal within its priority, independent of the group's display order."""
+    def summary(kinds: frozenset, kind: str = "task_summary") -> Optional[Entry]:
+        return max((entry for entry, _cls in reversed(group) if entry[1].get("type") == kind
+                    and entry[1].get("summary_kind") in kinds and str(entry[1].get("task_id") or "") == root_id),
+                   key=lambda entry: entry[2], default=None)
     # The terminal projection, else a Project's completion row pinned to Main (the host writes it
     # without a kind), else the host's facts row; a helper's retelling is never a status.
-    chosen = (summary(TERMINAL_SUMMARY_KINDS, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
-              or summary(_HOST_FACTS, root_id))
+    return summary(TERMINAL_SUMMARY_KINDS) or summary(_KINDLESS, "project_completion_summary") or summary(_HOST_FACTS)
+
+
+def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: Mapping[str, Dict[str, Any]],
+               summaries: Mapping[str, Any], notes: str = "") -> Dict[str, Any]:
+    """One line for a task's lane-2 rows: the host's status, never a child's report or a retelling; ``notes``: the
+    working notes its result names (``_working_notes``)."""
+    chosen = _task_status_row(root_id, group)
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
     else:
@@ -700,16 +707,16 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     if children:
         parts.append(f"children {len(children)}" + (" (" + ", ".join(f"{name} {n}" for name, n in sorted(tally.items()))
                                                     + ")" if tally else ""))
-    first, last = group[0][0], group[-1][0]
-    parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')",
-              f"{chat_chain.format_address(first[0])}..{chat_chain.format_address(last[0])}"]
+    reader = stored_row_fields([entry for entry, _cls in group])
+    start, end = reader["stored_bounds"]
+    parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')", f"{start}..{end}"]
     parts += [f"{name}: {chat_chain.format_address(entry[0])}" for entry, _cls in group
               if (name := _typed_fact(entry[1]))] + ([notes] if notes else [])
-    head = f"[{first[1].get('ts') or 'time not recorded'}; host; task {root_id}] "
+    head = f"[{group[0][0][1].get('ts') or 'time not recorded'}; host; task {root_id}] "
     without = head + "; ".join(parts)
     if gist := summaries.get(root_id):
         parts[0] += f" — summary: «{gist['summary']}»"
-    return {"line": head + "; ".join(parts), "line_without_gist": without}
+    return {"line": head + "; ".join(parts), "line_without_gist": without, **reader}
 
 
 def _loose_line(entry: Entry, cls: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]]) -> str:
@@ -728,8 +735,6 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
            summaries: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Lane 1 verbatim (people and my words to them) and lane 2 as one line per root task; ``summaries``: the
     capture's gists by work (``memory_view_work.gists``), none when a caller gives none."""
-    from ouroboros.memory_view_work import stored_bounds
-
     summaries = summaries or {}
     classed = [(entry, row_class(entry[1], pos=entry[2], **lineage)) for entry in entries]
     groups: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
@@ -765,14 +770,14 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
         lane2.append({**lines, "task": task, "ts": rows[0][0][1].get("ts"), "pos": pos,
                       "first": chat_chain.format_address(rows[0][0][0]), "last_ts": rows[-1][0][1].get("ts"),
                       "last": chat_chain.format_address(rows[-1][0][0]), "last_pos": rows[-1][0][2],
-                      **({"stored_bounds": stored_bounds([entry for entry, _ in rows])} if task else {})})
+                      **(stored_row_fields([loose[0]]) if not task and "_reader_rank" in loose[0][1] else {})})
     return lane1, lane2
 
 
-def _notes_by_room(store: ChronicleStore) -> Dict[str, List[Dict[str, Any]]]:
+def _notes_by_room(store: ChronicleStore, room_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
     """My notes no page has sealed yet (``note:<id>`` outside the room's sealed set), by room."""
     by_room: Dict[str, List[Dict[str, Any]]] = {}
-    for record in store.room_records(None, kinds=("note",)):
+    for record in store.room_records(room_id, kinds=("note",)):
         by_room.setdefault(str(record["room_id"]), []).append(record)
     notes: Dict[str, List[Dict[str, Any]]] = {}
     for room in sorted(by_room):
@@ -834,7 +839,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "legacy": [], "under_parts": [], "notes": [], "origins": [], "since": "",
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
-        facts["newest"] = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
+        facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
     counts, facts["sealed_by"] = room_seals(store, room, label)
     facts["facts"].update(counts)
     if spec.room_page:
@@ -909,12 +914,25 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
 
     lineage = row_lineage(root)
     integrating = spec.role not in DELEGATED_FOCUS_ROLES
-    notes = _notes_by_room(store) if integrating or spec.room_id is not None or spec.other_conversations else {}
+    notes = (_notes_by_room(store) if integrating or spec.other_conversations else
+             _notes_by_room(store, spec.room_id) if spec.room_id is not None else {})
     gaps: Dict[str, set] = {}  # by room, what its open rows may lack (``room_appearances.GAP_DETAILS``)
     quiet: Dict[str, List[Entry]] = {}
     sealed: Dict[str, List[Entry]] = {}
-    if spec.other_conversations:
-        by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed)
+    ordered_seals: set[str] = set()
+    waiting, projects, registry = {}, [], ""
+    if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
+        from ouroboros.projects_registry import list_projects
+        from ouroboros.store import StoreError
+
+        try:
+            projects = list_projects(root, strict=True, oldest_first=True)
+        except (OSError, ValueError, StoreError) as exc:
+            # An unavailable project census does not make readable room history unavailable: the view names the gap.
+            registry = type(exc).__name__
+            log.warning("memory view: project census unavailable (%s)", registry)
+        by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, ordered_seals=ordered_seals,
+                                                      sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows whatever the view prints of them
         by_room = {spec.room_id: memory_inventory.open_room_rows(root, spec.room_id, gaps=gaps.setdefault(spec.room_id, set()))}
     else:
@@ -927,19 +945,9 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
-    waiting, projects, registry = {}, None, ""
-    if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
-        from ouroboros.projects_registry import list_projects
-        from ouroboros.store import StoreError
-
-        try:
-            projects = list_projects(root, strict=True, oldest_first=True)
-        except (OSError, ValueError, StoreError) as exc:
-            # An unavailable project census does not make readable room history unavailable: the view names the gap.
-            registry = type(exc).__name__
-            log.warning("memory view: project census unavailable (%s)", registry)
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
-                                    gaps=gaps, projects=projects or [], summaries=summaries) if spec.other_conversations else [])
+                                    gaps=gaps, projects=projects, summaries=summaries,
+                                    ordered_seals=ordered_seals) if spec.other_conversations else [])
     bind(room, groups, summaries, proofs)
     if integrating:
         from ouroboros.memory_waiting import measure
@@ -969,12 +977,8 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         return MemoryViewSnapshot(spec=spec, store_status=status, frontier={}, room=bare, owner_words=words(), owner_words_sources=word_sources)
     owner_words: Optional[str] = None  # drawn once the capture holds its marks; a journal lost before reads the store
     try:
-        store = ChronicleStore(root)
-        # One state of the chronicle for every reader (activation may publish: before), with the stored tail facts
-        # the view reads: every row for my other conversations' open rows, else the story's terminal rows.
-        tail = ("all" if spec.other_conversations else
-                "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
-        with capture(root, tail=tail) as derived:
+        store = ChronicleViewReader(root)
+        with capture(root, **memory_inventory.view_capture_args(spec)) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
             seed_sealing = activate and (spec.room_id is not None or spec.other_conversations)
             story, story_status, refusals = (capture_story(store, root, label, seed_sealing=seed_sealing)
@@ -999,7 +1003,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",
                                                            "reason": f"{type(exc).__name__}: {exc}"},
                                   frontier={}, room=bare, owner_words=words() if owner_words is None else owner_words, owner_words_sources=word_sources)
-    if any(not read.complete for read in ((derived or {}).get(key) for key in ("tail", "terminal_tail")) if read):
+    if memory_inventory.tail_filling(derived):
         status = {**status, "tail_facts": "filling"}  # its rows were read live: the stored tail is not complete
     if registry:  # named in my memory facts (``context_view_facts.registry_fact``), never a waiting class
         status = {**status, "project_registry": registry}
@@ -1138,15 +1142,6 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
     return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)}; opening, no retelling): " + " ".join(opening)[:160]
 
 
-def stored_row_extents(items):
-    """Time and address in storage order, covering a coalesced row's captured bounds, not just its representative."""
-    first = min(items, key=lambda i: i.get("first_pos", min(i["positions"]) if i.get("positions") else i["pos"]))
-    last = max(items, key=lambda i: i.get("last_pos", max(i["positions"]) if i.get("positions") else i["pos"]))
-    first_addr = (first.get("stored_bounds") or (first.get("first") or first["address"],))[0]
-    last_addr = (last.get("stored_bounds") or (None, last.get("last") or last["address"]))[1]
-    return (str(first.get("first_ts") or first.get("ts")), first_addr), (str(last.get("last_ts") or last.get("ts")), last_addr)
-
-
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
     """A range line's price key: counts by kind and the stored endpoints with their timestamps."""
     first, last = stored_row_extents(items)
@@ -1173,10 +1168,9 @@ def _story_line(items: List[Dict[str, Any]]) -> str:
 
 def _facts_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
     """The earliest task lines of this room as one address line with their period (F1)."""
-    last = max(items, key=lambda item: item["last_pos"])
-    return (f"{len(items)} earlier task{'' if len(items) == 1 else 's'}, {_minute(items[0]['ts'] or '?')} → "
-            f"{_minute(last['last_ts'] or '?')}: memory_read(room_id='{room['room_id']}', rows=true, "
-            f"from='{items[0]['first']}', to='{last['last']}')")
+    (first_ts, first), (last_ts, last) = stored_row_extents(items)
+    return (f"{len(items)} earlier task{'' if len(items) == 1 else 's'}, {_minute(first_ts or '?')} → "
+            f"{_minute(last_ts or '?')}: memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')")
 
 
 def _with_gaps(facts: Dict[str, Any], gaps: Optional[Mapping[str, set]], room: str) -> Dict[str, Any]:

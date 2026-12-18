@@ -61,6 +61,9 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
         reading.note_view(ctx, usage, [*plan.messages_for("max"), *extra])
         return copy.deepcopy(reading.record_of(ctx, usage))
 
+    def positions(room):
+        return {address["row_sha256"]: at for address, _row, at in chat_chain.iter_room_rows(root, room)}
+
     # --- the first build: what it showed is credited, under the builder's own identity -------------------------
     one = build()
     assert len(one.core_sha256) == 64 and int(one.core_sha256, 16) >= 0  # the builder's hash, nothing set here
@@ -68,8 +71,9 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     seen = accept(one)
     assert seen["story_view"] == one.core_sha256
     main_spans = seen["rooms"]["1"]["spans"]
-    pos = {sha: at for _address, row, at in chat_chain.iter_room_rows(root, "1") for sha in [chat_chain.row_address(row)["row_sha256"]]}
-    assert any(lo <= pos[chat_chain.row_address(first)["row_sha256"]] <= hi for lo, hi in main_spans)  # Main's words, whole
+    first_positions = positions("1")
+    first_sha = chat_chain.row_address(first)["row_sha256"]
+    assert reading.inside(main_spans, first_positions[first_sha])  # Main's words, whole
     shown_revision = seen["revisions"][page]
     assert page in seen["nodes"] and shown_revision  # the story drew the page whole, at this revision
     # The same capture in a second request: nothing is credited a second time, and the other conversations'
@@ -92,8 +96,15 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     after = accept(two)
     assert after["story_view"] == two.core_sha256 and len(drawn_calls) == 2  # the second capture is credited too
     assert after["revisions"][page] != shown_revision  # at the revision the second build drew, not the first's
-    assert any(lo <= max(pos.values()) + 1 <= hi for lo, hi in after["rooms"]["1"]["spans"])  # its new row
-    assert all(any(lo <= a and b <= hi for lo, hi in after["rooms"]["1"]["spans"]) for a, b in main_spans)  # the first's stay
+    rows_now, alpha_positions = positions("1"), positions(alpha)
+    later_sha = chat_chain.row_address(later)["row_sha256"]
+    foreign = [alpha_positions[chat_chain.row_address(row)["row_sha256"]] for row in (far_a, far_b)]
+    # Stream positions are shared by rooms: the next position after the first build's last Main row is Alpha's.
+    assert max(first_positions.values()) + 1 == foreign[0] < foreign[1] < rows_now[later_sha]
+    credited = after["rooms"]["1"]["spans"]
+    assert reading.inside(credited, rows_now[later_sha])
+    assert not any(reading.inside(credited, at) for at in foreign)
+    assert all(any(lo <= a and b <= hi for lo, hi in credited) for a, b in main_spans)  # the first's stay
     assert note in after["nodes"] and page in after["nodes"]  # what was read between the builds is still read
     assert accept(two) == after and len(drawn_calls) == 2  # and this capture too is credited once
 
@@ -104,11 +115,9 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     record = store.get(told["node_id"])
     taken = set(record["over"]["rooms"]["1"])
     # It takes exactly the rows of Main the two builds drew whole, no more and no fewer; the rest it names unread.
-    credited = after["rooms"]["1"]["spans"]
-    rows_now = {chat_chain.row_address(row)["row_sha256"]: at for _address, row, at in chat_chain.iter_room_rows(root, "1")}
     assert taken == {sha for sha, at in rows_now.items() if any(lo <= at <= hi for lo, hi in credited)}
     assert len(taken) < len(rows_now) and (told.get("left") or {}).get("unread")
-    assert {chat_chain.row_address(row)["row_sha256"] for row in (first, later)} <= taken  # a row of each build
+    assert {first_sha, later_sha} <= taken  # a row of each build
     assert [ref["id"] for ref in record["over"]["tellings"]] == [page]
     assert record["over"]["tellings"][0]["revision"] == after["revisions"][page]  # frozen as the second build showed it
     assert record["over"]["rooms"][alpha] == ["note:" + note]
