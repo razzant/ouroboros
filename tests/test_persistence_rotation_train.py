@@ -336,17 +336,17 @@ def test_launcher_stdout_copy_is_size_capped(monkeypatch, tmp_path):
     assert b"".join(path.read_bytes() for path in (*rotated, log_path)) == line * 5120
 
 
-def test_supervisor_tick_rotates_the_train():
-    """Source pin: the four train logs rotate beside chat/progress."""
-    import pathlib
+def test_supervisor_tick_rotates_the_train(tmp_path, monkeypatch):
+    """Exercise the rotation step of each tick, including file names, archive prefixes and order."""
+    from supervisor import state
+    from ouroboros.server_event_consumers import rotate_worker_event_journals
 
-    src = (pathlib.Path(__file__).resolve().parent.parent / "server.py").read_text(
-        encoding="utf-8",
-    )
-    for name, prefix in (
-        ("events.jsonl", "events"),
-        ("tools.jsonl", "tools"),
-        ("supervisor.jsonl", "supervisor"),
-        ("task_reflections.jsonl", "task_reflections"),
-    ):
-        assert f'rotate_jsonl_log_if_needed(DATA_DIR, "{name}", "{prefix}")' in src
+    seen = []
+    monkeypatch.setattr(state, "rotate_jsonl_log_if_needed", lambda *args: seen.append(args))
+    rotate_worker_event_journals(tmp_path)
+    assert seen == [
+        (tmp_path, "events.jsonl", "events"),
+        (tmp_path, "tools.jsonl", "tools"),
+        (tmp_path, "supervisor.jsonl", "supervisor"),
+        (tmp_path, "task_reflections.jsonl", "task_reflections"),
+    ]

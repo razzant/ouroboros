@@ -1,6 +1,7 @@
 /** Historical rows enrich the existing timeline without acquiring live authority. */
 import { foldWaitRow } from './task_checkpoints.js';
-import { childLineCause } from './log_events.js';
+import { tx } from './i18n.js';
+import { childLineCause, noticeCardWords } from './log_events.js';
 import { compareHistoryPosition } from './chat_timeline_order.js';
 export { compareHistoryPosition } from './chat_timeline_order.js';
 
@@ -372,6 +373,11 @@ export function timelineReadFields(summary, previous = {}) {
         ...(summary.serviceStop ? { serviceStop: summary.serviceStop } : {}),
         childCause: cause && before && JSON.stringify(cause) === JSON.stringify(before) ? before : cause,
     };
+    if (summary.hostProjection || previous.hostProjection) {
+        const incoming = summary.hostProjection, kept = previous.hostProjection;
+        read.hostProjection = incoming && kept && sameHostProjection(incoming, kept) ? kept : incoming;
+    }
+    if (summary.bodyFormat || previous.bodyFormat) read.bodyFormat = summary.bodyFormat;
     if (!stated) return previous.fullOutput ? { ...read, fullOutput: '', outputPreview: '' } : read;
     if (summary.fullOutput) return { ...read, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview || '' };
     const fullOutput = previous.fullOutput || '', outputPreview = previous.outputPreview || '';
@@ -380,6 +386,43 @@ export function timelineReadFields(summary, previous = {}) {
     const detail = childLineCause(cause).detail;
     return { ...read, fullOutput, outputPreview, body: summary.body || outputPreview,
         fullBody: [fullOutput, detail].filter(Boolean).join('\n\n') };
+}
+
+// Localized server projections can vary between transports for one occurrence. The current shape can be said again
+// without them; legacy rows that need their opaque server line keep it as part of their projection.
+function sameHostProjection(a, b) {
+    const stored = ({ row, ...rest }) => !row ? rest : ({ ...rest, row: { ...row, notice: row.notice.phrase != null
+        && (!row.notice.step || row.notice.step_text) ? { ...row.notice, line: undefined, phrase: undefined } : row.notice } });
+    return JSON.stringify(stored(a)) === JSON.stringify(stored(b));
+}
+
+// The first same-time history stamp may enrich a live frame. Only the newest accepted source can supply a title.
+export function reconcileAuthoredHeadline(record, summary, rawTs, position, line) {
+    if (!summary.human || !summary.headline) return false;
+    const previous = record.lastHumanHeadlineSource, shown = previous?.preview || '';
+    const time = Date.parse(rawTs);
+    if (Number.isFinite(previous?.time) && (!Number.isFinite(time) || time < previous.time)) return false;
+    if (time === previous?.time && (compareHistoryPosition(position, previous.position) < 0
+            || previous.position && !position)) return false;
+    const preview = line(record, summary) || shown;
+    if (!record.isSubagent && !record.causeHeld && record.collapsedActivity === shown) record.collapsedActivity = preview;
+    record.lastHumanHeadline = summary.headline;
+    const host = summary.hostProjection?.slot === 'lifecycle' ? summary.hostProjection : undefined;
+    record.lastHumanHeadlineSource = { time, position, preview, host };
+    return true;
+}
+
+export function resayAuthoredHeadline(record, line) {
+    const source = record.lastHumanHeadlineSource;
+    if (!source?.host) return false;
+    const words = noticeCardWords(source.host);
+    if (!words.headline) return false;
+    const preview = line(record, words);
+    if (!record.isSubagent && !record.causeHeld && record.collapsedActivity === source.preview) record.collapsedActivity = preview;
+    const changed = source.preview !== preview || record.lastHumanHeadline !== words.headline;
+    source.preview = preview;
+    record.lastHumanHeadline = words.headline;
+    return changed;
 }
 
 const HOST_ROW_ADDRESS_RE = /^row:-?\d+@[^#\s]*#\S+$/;
@@ -599,6 +642,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         item.dedupeKey = key;
         Object.assign(item, occurrence);
         item.count = 1;
+        if (summary.hostProjection && !item.hostProjection) Object.assign(item, timelineReadFields(summary, item));
         if (summary.evidenceRef && !item.evidenceRef) item.evidenceRef = summary.evidenceRef;
         if (summary.replyAddress) {
             item.replyAddress = summary.replyAddress;
@@ -612,8 +656,8 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             replyAddress: summary.replyAddress,
             replyRole: summary.replyRole,
             cardReview: summary.cardReview || null,
-            phase: summary.phase || 'working', headline: summary.headline || 'Update',
-            fullHeadline: summary.fullHeadline || summary.headline || 'Update',
+            phase: summary.phase || 'working', headline: summary.headline || tx('Update', '', { passive: true }),
+            fullHeadline: summary.fullHeadline || summary.headline || tx('Update', '', { passive: true }),
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
             ...timelineReadFields(summary),
             evidenceRef: summary.evidenceRef || null,

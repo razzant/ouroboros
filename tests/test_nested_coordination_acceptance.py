@@ -277,6 +277,11 @@ def test_depth3_control_plane_reaches_the_root_depth_summary(tmp_path, monkeypat
     assert {
         task["root_task_id"] for task in (l1, l2, l3)
     } == {"root"}
+    from supervisor.event_observation import progress_ancestors
+
+    assert [progress_ancestors(task) for task in (l1, l2, l3)] == [
+        ("root",), (l1["id"], "root"), (l2["id"], l1["id"], "root"),
+    ]
 
     for depth, task in enumerate((l1, l2, l3), start=1):
         expected_provenance = {
@@ -302,6 +307,7 @@ def test_depth3_control_plane_reaches_the_root_depth_summary(tmp_path, monkeypat
 
         canonical = load_task_result(tmp_path, task["id"])
         assert canonical["status"] == STATUS_RUNNING
+        assert progress_ancestors(canonical) == progress_ancestors(task)
         assert canonical["depth_provenance"] == expected_provenance
         assert (
             canonical["task_contract"]["delegation_budget"][

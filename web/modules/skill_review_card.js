@@ -21,9 +21,35 @@ import { apiFetch } from './api_client.js';
 import { escapeHtmlAttr, renderMarkdown } from './utils.js';
 import { hostNoticeDisplayText } from './host_notice_text.js';
 import { bindScrollFade } from './scroll_fade.js';
-import { tr } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 
 const writeDirectly = (mutate) => mutate();
+const detailErrors = new WeakMap();
+const loadingWords = () => tx('Loading review details…');
+const errorWords = error => fmt('Review details unavailable ({error}).', { error });
+const retryWords = () => tx('Retry');
+const costWords = () => tx('Cost unavailable');
+
+/** The mounted detail's state and controls belong to the disclosure. Reword just their labels. */
+export function resaySkillReviewDetail(full) {
+    withPassiveLookups(() => {
+        const say = (selector, words) => {
+            const node = full.querySelector(selector);
+            if (node) writeTextInPlace(node, words());
+        };
+        if (full.dataset.state === 'loading') say('.skill-review-loading', loadingWords);
+        else if (full.dataset.state === 'error' && detailErrors.has(full)) {
+            say('.skill-review-error-text', () => errorWords(detailErrors.get(full)));
+            say('[data-skill-review-retry]', retryWords);
+            say('.skill-review-cost-unavailable', costWords);
+        }
+    });
+}
+
+/** The disclosure's one control, said for the state it leads to (a passive resay reports no miss). */
+export const skillReviewToggleWords = (expanded, options = {}) =>
+    tx(expanded ? 'Hide review' : 'Show review', '', options);
 
 // escapeHtmlAttr (pure string, node-safe) is used for text content too:
 // over-escaping quotes renders identically in the browser.
@@ -59,7 +85,7 @@ export function renderSkillReviewDisclosure(text, ref = null, deps = {}) {
                 <span class="skill-review-summary-main">${summary.headline}</span>
                 <span class="skill-review-summary-side">
                     <span class="skill-review-meta">${summary.meta}</span>
-                    <span class="skill-review-toggle-label">Show review</span>
+                    <span class="skill-review-toggle-label">${escapeHtmlAttr(skillReviewToggleWords(false))}</span>
                 </span>
             </button>
             <div class="skill-review-full scroll-fade-y" data-skill-review-full data-chat-markdown-enhanced="1" hidden>${jobRef ? '' : render(hostNoticeDisplayText(text, 'skill_review'))}</div>
@@ -94,6 +120,8 @@ function renderDetailState(full, entry, render, onDomWrite = writeDirectly) {
     if (!full || !entry) return false;
     return onDomWrite(() => {
         full.dataset.state = entry.state;
+        if (entry.state === 'error') detailErrors.set(full, entry.error);
+        else detailErrors.delete(full);
         // Every state this renderer writes is HTML (a status div or rendered
         // markdown), never authored plain text: opt the node out of the chat
         // bubble's pre-wrap so block markup does not gain a blank line per
@@ -101,15 +129,15 @@ function renderDetailState(full, entry, render, onDomWrite = writeDirectly) {
         full.dataset.chatMarkdownEnhanced = '1';
         full.setAttribute?.('aria-busy', entry.state === 'loading' ? 'true' : 'false');
         if (entry.state === 'loading') {
-            full.innerHTML = '<div class="skill-review-loading" role="status" aria-live="polite">Loading review details…</div>';
+            full.innerHTML = `<div class="skill-review-loading" role="status" aria-live="polite">${escapeHtmlAttr(loadingWords())}</div>`;
         } else if (entry.state === 'loaded') {
             full.innerHTML = render(hostNoticeDisplayText(entry.markdown, 'skill_review'));
         } else if (entry.state === 'error') {
-            full.innerHTML = `<div class="skill-review-error" role="status" aria-live="polite">Review details unavailable (${escapeHtmlAttr(entry.error)}). `
+            full.innerHTML = `<div class="skill-review-error" role="status" aria-live="polite"><span class="skill-review-error-text">${escapeHtmlAttr(errorWords(entry.error))}</span> `
                 + (entry.retryable
-                    ? '<button type="button" class="btn btn-default btn-sm" data-skill-review-retry>Retry</button>'
+                    ? `<button type="button" class="btn btn-default btn-sm" data-skill-review-retry>${escapeHtmlAttr(retryWords())}</button>`
                     : '')
-                + '</div><div class="skill-review-cost-unavailable">Cost unavailable</div>';
+                + `</div><div class="skill-review-cost-unavailable">${escapeHtmlAttr(costWords())}</div>`;
         }
         return true;
     });
@@ -216,7 +244,8 @@ export function wireSkillReviewDisclosure(bubble, deps = {}) {
             if (expanded) { disposeFullFade?.(); disposeFullFade = null; }
             else disposeFullFade = bindFullFade();
             toggle.setAttribute('aria-expanded', expanded ? 'false' : 'true');
-            if (label) label.textContent = expanded ? 'Show review' : 'Hide review';
+            // `expanded` is the state before the press: a row that folds says how to open it again.
+            if (label) label.textContent = skillReviewToggleWords(!expanded);
             return true;
         });
         // Reference rows fetch the rendered review once on first expand;

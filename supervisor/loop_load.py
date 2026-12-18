@@ -1,7 +1,7 @@
 """The supervisor consumer's load instruments, in memory only.
 
-The supervisor has one consumer thread (the ``server.py`` loop) and one process-wide
-queue lock Q (``supervisor.queue._queue_lock``). These windows let the one compact
+The supervisor's loop and telemetry consumer share one measurement window, and the
+process-wide queue lock Q (``supervisor.queue._queue_lock``) owns another. The one compact
 ``supervisor_load`` row per busy minute (``ouroboros/server_liveness.py``) say where the
 consumer's time went: per event type, how many events its handlers served and their total
 and longest service time; per bus lane, the worst lag the drain saw (an event's wait from the bus's put
@@ -25,7 +25,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from supervisor.event_taxonomy import disposition_for
+from supervisor.event_taxonomy import TELEMETRY_LANE, disposition_for
 
 _REPO_PREFIX = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
 
@@ -209,42 +209,87 @@ class MeasuredRLock:
 
 
 class ConsumerWindow:
-    """The consumer's handler service time per event type and worst lag per lane.
+    """Handler service time and lag from both consumers; pass cadence for the main loop.
 
-    ``drain_worker_events`` writes it and the row reads it, both on the loop thread, so it
-    takes no lock. The type key is bounded by the declared taxonomy: a kind without a
-    disposition folds into ``undeclared``, so a producer cannot grow the row.
+    Detach one snapshot at a time under the same short lock as the writers. A kind without
+    a disposition folds into ``undeclared``, so a producer cannot grow the row.
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.started = time.monotonic()
         self._handlers: Dict[str, list] = {}
         self._lag: Dict[str, float] = {}
+        self._telemetry_active: tuple[str, float, int] | None = None
+        self._previous_pass_end: float | None = None
+        self._passes = self._pass_window()
+
+    @staticmethod
+    def _pass_window() -> dict:
+        return dict(taken=0, restored=0, restore_unconfirmed=0, max_gap_sec=None, max_take_sec=0.0, ended={})
+
+    def note_pass(self, started: float, ended: float, taken: int, restored: int, restore_unconfirmed: int,
+                  max_take: float, reason: str) -> None:
+        with self._lock:
+            stats = self._passes
+            if self._previous_pass_end is not None:
+                stats["max_gap_sec"] = round(max(stats["max_gap_sec"] or 0.0, started - self._previous_pass_end), 3)
+            self._previous_pass_end = ended
+            stats["max_take_sec"] = round(max(stats["max_take_sec"], max_take), 3)
+            stats["taken"] += taken
+            stats["restored"] += restored
+            stats["restore_unconfirmed"] += restore_unconfirmed
+            stats["ended"][reason] = stats["ended"].get(reason, 0) + 1
 
     def note(self, kind: str, lane: str, seconds: float, lag: Optional[float]) -> None:
         key = kind if disposition_for(kind) is not None else "undeclared"
-        stat = self._handlers.get(key)
-        if stat is None:
-            stat = self._handlers[key] = [0, 0.0, 0.0]
-        stat[0] += 1
-        stat[1] += seconds
-        stat[2] = max(stat[2], seconds)
-        if lag is not None and lag > self._lag.get(lane, float("-inf")):
-            self._lag[lane] = lag
+        self._note(key, lane, seconds, lag)
 
-    def served(self) -> bool:
-        """Whether the consumer served any event since the last drain."""
-        return bool(self._handlers)
+    @contextmanager
+    def telemetry_handler(self, kind: str, started: float, lag: float, unserved: int):
+        """One active telemetry handler and the size of the taken tail behind it; no lock spans dispatch."""
+        key = kind if disposition_for(kind) is not None else "undeclared"
+        with self._lock:
+            self._telemetry_active = key, started, unserved
+        try:
+            yield
+        finally:
+            self._note(key, TELEMETRY_LANE, time.monotonic() - started, lag, telemetry_returned=True)
 
-    def drain(self, now: float) -> Dict[str, Any]:
-        """``window_sec``, ``handlers`` and ``lag`` (lane -> worst seconds) since the last drain."""
+    def _note(self, key: str, lane: str, seconds: float, lag: Optional[float], *, telemetry_returned=False) -> None:
+        with self._lock:
+            if telemetry_returned:
+                self._telemetry_active = None
+            stat = self._handlers.get(key)
+            if stat is None:
+                stat = self._handlers[key] = [0, 0.0, 0.0]
+            stat[0] += 1
+            stat[1] += seconds
+            stat[2] = max(stat[2], seconds)
+            if lag is not None and lag > self._lag.get(lane, float("-inf")):
+                self._lag[lane] = lag
+
+    def drain(self, now: float, *, min_window_sec: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Detach one window; a cadence caller leaves young or idle windows untouched."""
+        with self._lock:
+            elapsed = now - self.started
+            active = self._telemetry_active
+            if min_window_sec is not None and (elapsed < min_window_sec or not (self._handlers or active)):
+                return None
+            handlers, lag, passes = self._handlers, self._lag, self._passes
+            self.started, self._handlers, self._lag = now, {}, {}
+            self._passes = self._pass_window()
         facts = {
-            "window_sec": round(now - self.started, 1),
+            "window_sec": round(elapsed, 1),
             "handlers": {kind: {"count": count, "total_sec": round(total, 3), "max_sec": round(longest, 3)}
-                         for kind, (count, total, longest) in sorted(self._handlers.items())},
-            "lag": {lane: round(lag, 1) for lane, lag in self._lag.items()},
+                         for kind, (count, total, longest) in sorted(handlers.items())},
+            "lag": {lane: round(seconds, 1) for lane, seconds in lag.items()},
+            "event_passes": passes,
         }
-        self.started, self._handlers, self._lag = now, {}, {}
+        if active is not None:
+            kind, started, unserved = active
+            facts["telemetry_active"] = {"kind": kind, "elapsed_sec": round(max(0.0, now - started), 3),
+                                         "unserved": unserved}
         return facts
 
 

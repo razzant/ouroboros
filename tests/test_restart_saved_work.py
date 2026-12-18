@@ -747,6 +747,79 @@ def test_a_crash_with_no_teardown_still_recovers_from_the_last_snapshot(tmp_path
     assert all(budget_hold_fact(row)["reason"] == HOLD_SAVED_WORK for row in rows.values())
 
 
+@pytest.mark.parametrize(("return_path", "barrier"), [
+    ("pending-leaf", "send_message"), ("running-leaf", "task_done"), ("aborted-update", "task_done"),
+])
+def test_legacy_return_keeps_nested_progress_before_ancestor_delivery(tmp_path, monkeypatch, return_path, barrier):
+    from types import SimpleNamespace
+
+    from supervisor import log_addressing, restart_retention
+    from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, ObservedEventQueue
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+    for depth, (tid, parent) in enumerate((("R", ""), ("A", "R"), ("B", "A"), ("C", "B"))):
+        row = _queued(tid, root_task_id="R", parent_task_id=parent, depth=depth,
+                      delegation_role="subagent" if parent else "root")
+        if return_path == "pending-leaf" and tid == "B":
+            row[PROGRESS_ANCESTORS_FIELD] = ["A", "R"]  # a recorded chain keeps its own bytes
+        queued = return_path == "pending-leaf" and tid == "C"
+        write_task_result(tmp_path, tid, STATUS_SCHEDULED if queued else STATUS_RUNNING,
+                          chat_id=0, root_task_id="R", parent_task_id=parent)
+        if queued:
+            workers.PENDING.append(row)
+        else:
+            ctx, limit = _loop_ctx(tmp_path, tid)
+            ctx.root_task_id, ctx.task_metadata = "R", row
+            wc.save_round(limit, "pre_effect")
+            workers.RUNNING[tid] = {"task": row, "attempt": 1, "worker_id": depth}
+    sibling = _queued("sibling", root_task_id="R", parent_task_id="R", depth=1, delegation_role="subagent")
+    write_task_result(tmp_path, "sibling", STATUS_SCHEDULED, chat_id=0, root_task_id="R", parent_task_id="R")
+    workers.PENDING.append(sibling)
+
+    if return_path == "aborted-update":
+        monkeypatch.setattr(restart_retention, "_update_returns", {})
+        dead = SimpleNamespace(proc=SimpleNamespace(is_alive=lambda: False))
+        captured = restart_retention.capture_update_returns(tmp_path, workers.RUNNING, dict.fromkeys(range(4), dead),
+                                                           return_ids=workers.RUNNING)
+        captured["quiesced"] = True  # old worker exit is proven by the inert process handles
+        for meta in workers.RUNNING.values():
+            meta[restart_retention.RETAINED_FOR_BOOT] = True
+        with queue._queue_lock:
+            assert restart_retention.recover_aborted_update(tmp_path, workers.RUNNING, workers.PENDING)
+    else:
+        assert queue.persist_queue_snapshot(reason="main_loop") is True
+        saved = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_bytes())
+        [leaf] = [row["task"] for lane in ("pending", "running") for row in saved[lane] if row["id"] == "C"]
+        assert PROGRESS_ANCESTORS_FIELD not in leaf
+        workers.RUNNING.clear()
+        workers.PENDING.clear()
+        assert queue.restore_pending_from_snapshot() == 5
+
+    restored = {task["id"]: task for task in workers.PENDING}
+    bus = ObservedEventQueue()
+    endpoints = {tid: log_addressing.task_event_queue(bus, restored[tid]) for tid in ("B", "C", "sibling")}
+
+    def step(tid, text):
+        task = restored[tid]
+        endpoints[tid].put({"type": "send_message", "is_progress": True, "task_id": tid, "text": text,
+                            "chat_id": task["chat_id"], "progress_meta": {
+                                "parent_task_id": task["parent_task_id"], "root_task_id": task["root_task_id"]}})
+
+    step("sibling", "same root and chat, different subtree")
+    step("B", "middle step")
+    step("C", "early leaf step")
+    bus.put({"type": barrier, "task_id": "A", "chat_id": 0, "text": "delivery from A"})
+    step("C", "late leaf step")
+    assert [event["text"] for event, *_ in bus.drain(3)] == ["middle step", "early leaf step", "delivery from A"]
+    assert [event["text"] for event, *_ in bus.drain(2)] == ["same root and chat, different subtree", "late leaf step"]
+    assert restored["C"]["parent_task_id"] == "B" and restored["C"]["root_task_id"] == "R"
+    if return_path == "pending-leaf":
+        assert restored["B"][PROGRESS_ANCESTORS_FIELD] == ["A", "R"]
+    if return_path != "aborted-update":
+        assert budget_hold_fact(restored["C"])["reason"] == HOLD_SAVED_WORK
+
+
 def test_panic_holds_and_a_stop_or_an_earlier_hold_is_never_lifted(tmp_path, monkeypatch):
     from ouroboros.cancel_intents import request_cancel
     from supervisor.events_budget import HOLD_OWNER_RESTART, hold_budget_row

@@ -49,7 +49,10 @@ import os
 import pathlib
 from typing import Any, Dict, List, Mapping, Optional
 
+from ouroboros import host_notice
+
 log = logging.getLogger(__name__)
+_Words = str | tuple[str, dict]
 
 OPTIONAL_BOUNDS_NOTICE_KEY = "optional_bounds_notified"
 LEGACY_MEMORY_NOTICE_KEY = "legacy_memory_notified"
@@ -78,6 +81,18 @@ _BOUND_LABELS = {
     "OUROBOROS_MAX_ROUNDS": ("Max Rounds per Task", "rounds"),
     "OUROBOROS_TASK_ABS_CEILING_SEC": ("Task Lifetime Limit", "seconds"),
 }
+
+
+def _line(code: str, mark: str, template: str, *, said: bool, **values: Any) -> _Words:
+    text, meta = host_notice.phrase(code, template, **values)
+    text = f"{mark} {text}"
+    return (text, meta) if said else text
+
+
+def _composed(code: str, parts: list[tuple[str, dict]], *, said: bool) -> _Words:
+    text, meta = host_notice.composed(code, [{"template": template, "values": values} for template, values in parts])
+    text = "⚙️ " + text
+    return (text, meta) if said else text
 
 
 def optional_bound_facts(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -116,7 +131,7 @@ def optional_bound_facts(document: Optional[Mapping[str, Any]], settings: Mappin
     return facts
 
 
-def optional_bounds_notice(facts: List[Dict[str, Any]]) -> str:
+def optional_bounds_notice(facts: List[Dict[str, Any]], *, said: bool = False) -> _Words:
     """The owner-facing sentence for ``optional_bound_facts`` ('' when nothing is finite)."""
     if not facts:
         return ""
@@ -125,18 +140,25 @@ def optional_bounds_notice(facts: List[Dict[str, Any]]) -> str:
         "env": "set by an environment variable",
         "document_absent_key": "the key is absent from your settings file; this is its effective value",
     }
-    parts = []
-    for fact in facts:
-        label, unit = _BOUND_LABELS.get(fact["key"], (fact["key"], ""))
+    parts: list[tuple[str, dict]] = [("Task limits on this install:", {})]
+    for index, fact in enumerate(facts):
+        label, unit = _BOUND_LABELS.get(fact["key"], ("{key}", ""))
         origin = str(fact["origin"])
-        reason = (f"the value {fact['raw']!r} is not a positive number or 'unlimited', so the finite fallback applies"
-                  if origin.endswith("_invalid") else why.get(origin, origin))
-        parts.append(f"{label} = {fact['value']} {unit} ({reason})".replace("  ", " "))
-    return ("⚙️ Task limits on this install: " + "; ".join(parts) + ". New installs ship without these "
-            "limits (unlimited); nothing was changed here. Change them in Dashboard → Costs → More.")
+        reason = ("the value {raw} is not a positive number or 'unlimited', so the finite fallback applies"
+                  if origin.endswith("_invalid") else why.get(origin, "{origin}"))
+        values = {"bound": fact["value"], **({"key": fact["key"]} if not unit else {})}
+        if origin.endswith("_invalid"):
+            values["raw"] = repr(fact["raw"]).replace("  ", " ")
+        elif origin not in why:
+            values["origin"] = origin.replace("  ", " ")
+        tail = "." if index == len(facts) - 1 else ";"
+        parts.append((f"{label} = {{bound}} {unit} ({reason}){tail}".replace("  ", " "), values))
+    parts.append(("New installs ship without these limits (unlimited); nothing was changed here. "
+                  "Change them in Dashboard → Costs → More.", {}))
+    return _composed("optional_bounds_notice", parts, said=said)
 
 
-def command_timeout_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
+def command_timeout_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
     """The owner-facing sentence that the per-call ceiling is retired (3A; 30 Oct: await B, silence A).
 
     Owed once to every install with a settings document, whatever the value or its origin: the
@@ -150,17 +172,19 @@ def command_timeout_notice(document: Optional[Mapping[str, Any]], settings: Mapp
     if document is None:
         return ""
     value, idle = document.get(_CALL_CEILING_KEY), settings.get("OUROBOROS_TASK_IDLE_TIMEOUT_SEC")
-    shown = f"; {value} s in this install's settings" if str(value if value is not None else "").strip() else ""
-    idle_shown = f" ({idle} s here)" if str(idle if idle is not None else "").strip() else ""
-    return (f"⏱️ The separate per-call ceiling of earlier versions (1800 s by default{shown}) is retired. run_command, "
-            "run_script and verify_and_record run for the timeout a call asks for, else Tool Timeout, narrowed only "
-            "by the task's own deadline or execution budget; a task whose deadline or budget is spent, or a timeout "
-            "this platform cannot wait on, starts no command. An in-slot await_messages wait lasts as long as it asks, "
-            f"within the deadline and Stop. A task is flagged idle after Idle Timeout{idle_shown} of silence, no longer "
-            "after at least that ceiling plus two minutes.")
+    shown = "; {ceiling} s in this install's settings" if str(value if value is not None else "").strip() else ""
+    idle_shown = " ({idle} s here)" if str(idle if idle is not None else "").strip() else ""
+    values = {**({"ceiling": value} if shown else {}), **({"idle": idle} if idle_shown else {})}
+    return _line("command_timeout_notice", "⏱️",
+                 f"The separate per-call ceiling of earlier versions (1800 s by default{shown}) is retired. run_command, "
+                 "run_script and verify_and_record run for the timeout a call asks for, else Tool Timeout, narrowed only "
+                 "by the task's own deadline or execution budget; a task whose deadline or budget is spent, or a timeout "
+                 "this platform cannot wait on, starts no command. An in-slot await_messages wait lasts as long as it asks, "
+                 f"within the deadline and Stop. A task is flagged idle after Idle Timeout{idle_shown} of silence, no longer "
+                 "after at least that ceiling plus two minutes.", said=said, **values)
 
 
-def review_enforcement_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str]) -> str:
+def review_enforcement_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str], *, said: bool = False) -> _Words:
     """The owner-facing sentence that Blocking left the product, owed once to an install that had it.
 
     Read the value the install ran with, before the read seam drops the retired key: the raw document's
@@ -172,18 +196,20 @@ def review_enforcement_notice(document: Optional[Mapping[str, Any]], environ: Ma
     value = saved if str(saved if saved is not None else "").strip() else environ.get(_REVIEW_ENFORCEMENT_KEY)
     if str(value if value is not None else "").strip().lower() != "blocking":
         return ""
-    return ("⚙️ This install had reviews set to Blocking. That setting is gone with this update: a reviewer's serious "
+    return _line("review_enforcement_notice", "⚙️",
+            "This install had reviews set to Blocking. That setting is gone with this update: a reviewer's serious "
             "finding, or a review that gave no answer, no longer stops Ouroboros. Outside Cyber Pro it still asks for a "
             "review before changing its own code and reads the answer first; when it disagrees, it goes ahead and says "
             "why. Each time it goes ahead over a serious finding or without an answer, the work card, the restart "
-            "message and the Update window name it.")
+            "message and the Update window name it.", said=said)
 
 
 def processing_preference_retired_notice(
     document: Optional[Mapping[str, Any]],
     settings: Mapping[str, Any],
     environ: Mapping[str, str],
-) -> str:
+    *, said: bool = False,
+) -> _Words:
     """One-time owner notice that global ``OUROBOROS_PROCESSING_PREFERENCE`` is retired.
 
     Silent unless the raw settings document or launch environment carries a valid non-empty tier.
@@ -224,7 +250,7 @@ def processing_preference_retired_notice(
             own = {}
         kept: List[str] = []
         follow_main_ordinary: List[str] = []
-        safety_follows: str = ""
+        safety_label = ""
         if not raw_prefs.get("main") and own.get("main") == saved:
             kept.append("Main")
         for role in (*ROLE_FOLLOWS, "websearch"):
@@ -239,7 +265,6 @@ def processing_preference_retired_notice(
                     except ValueError:
                         safety_tier = ""
                     safety_label = tier_words.get(safety_tier, "Ultrafast" if safety_tier == "ultrafast" else "Route default")
-                    safety_follows = f"Safety follows Light ({safety_label})"
                 else:
                     follow_main_ordinary.append(role_names[role])
         main_chat_kept = chat_takes_retired_processing(document or {})
@@ -250,30 +275,35 @@ def processing_preference_retired_notice(
         except ValueError:
             main_tier = ""
         main_label = tier_words.get(main_tier, "Ultrafast" if main_tier == "ultrafast" else "Route default")
-        clauses = []
+        code = "processing_preference_retired_notice"
+        clauses: list[tuple[str, dict]] = []
         if kept:
-            clauses.append(f"{', '.join(kept)} kept {label}")
+            clauses.append(("{roles} kept {tier}", {"roles": ", ".join(kept), "tier": label}))
         if follow_main_ordinary:
             if main_tier == "ultrafast":
                 non_safety = [r for r in follow_main_ordinary if r != "Safety"]
                 if non_safety:
-                    clauses.append(f"{', '.join(non_safety)} follow Main at Route default (Ultrafast is not inherited)")
+                    clauses.append(("{roles} follow Main at Route default (Ultrafast is not inherited)",
+                                    {"roles": ", ".join(non_safety)}))
                 if "Safety" in follow_main_ordinary:
-                    clauses.append("Safety follows Main (Ultrafast)")
+                    clauses.append(("Safety follows Main (Ultrafast)", {}))
             else:
-                clauses.append(f"{', '.join(follow_main_ordinary)} now follow Main ({main_label})")
-        if safety_follows:
-            clauses.append(safety_follows)
-        detail = "; ".join(clauses) if clauses else f"Main's tier ({main_label}) now drives roles that follow Main"
-        chat_hint = ""
+                clauses.append(("{roles} now follow Main ({tier})", {"roles": ", ".join(follow_main_ordinary), "tier": main_label}))
+        if safety_label:
+            clauses.append(("Safety follows Light ({tier})", {"tier": safety_label}))
+        if not clauses:
+            clauses.append(("Main's tier ({tier}) now drives roles that follow Main", {"tier": main_label}))
+        parts = [("Global Processing ({tier}) is retired.", {"tier": label})]
+        parts.extend((template + ("." if index == len(clauses) - 1 else ";"), values)
+                     for index, (template, values) in enumerate(clauses))
         if main_chat_kept:
-            chat_hint = " Choose Main's model reference and Default to follow Main's ordinary tier in Main Chat."
+            parts.append(("Choose Main's model reference and Default to follow Main's ordinary tier in Main Chat.", {}))
         elif eff.get("OUROBOROS_MAIN_CHAT_MODEL") and not eff.get("OUROBOROS_MAIN_CHAT_PROCESSING"):
-            chat_hint = " Main Chat has its own model and Default uses that route's tier instead of the old global tier."
-        return (f"⚙️ Global Processing ({label}) is retired. {detail}.{chat_hint} "
-                "Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
-                "models, and Subagents without their own tier keep their caller's or route default. "
-                "Adjust per-role tiers in Settings → Models.")
+            parts.append(("Main Chat has its own model and Default uses that route's tier instead of the old global tier.", {}))
+        parts.append(("Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
+                      "models, and Subagents without their own tier keep their caller's or route default. "
+                      "Adjust per-role tiers in Settings → Models.", {}))
+        return _composed(code, parts, said=said)
     env_raw = environ.get(_PROCESSING_PREFERENCE_KEY)
     env_val = ""
     if env_raw is not None:
@@ -284,12 +314,14 @@ def processing_preference_retired_notice(
     if not env_val:
         return ""
     label = tier_words.get(env_val, env_val)
-    return (f"⚙️ Environment variable {_PROCESSING_PREFERENCE_KEY}={env_val} ({label}) is retired. "
-            "Roles following Main now inherit Main's tier first; the environment variable remains active only as a "
-            "fallback for independent routes until you configure OUROBOROS_MODEL_PROCESSING_PREFERENCES.")
+    return _line("processing_preference_retired_notice", "⚙️",
+                 "Environment variable {key}={setting} ({tier}) is retired. Roles following Main now inherit Main's "
+                 "tier first; the environment variable remains active only as a fallback for independent routes "
+                 "until you configure OUROBOROS_MODEL_PROCESSING_PREFERENCES.",
+                 said=said, key=_PROCESSING_PREFERENCE_KEY, setting=env_val, tier=label)
 
 
-def light_local_notice(settings: Mapping[str, Any]) -> str:
+def light_local_notice(settings: Mapping[str, Any], *, said: bool = False) -> _Words:
     """The owner-facing sentences that an empty Light model now follows its local box for every call (owner,
     2026-11-15), owed once to an install this moves: a cloud Main, an empty Light and its box ticked. Before, only
     some Light calls read the box (project names, interface translation, a Presence Light turn); memory
@@ -313,22 +345,25 @@ def light_local_notice(settings: Mapping[str, Any]) -> str:
     checks = checker() is None and not text("OUROBOROS_MODEL_SAFETY") and any(
         normalize_safety_mode(settings.get(key)) != "off"
         for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
-    moved = "memory consolidation, Light subagents, review verdict reading and duplicate checks"
-    said = ("⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere. Here the box is ticked and "
-            f"Main is a cloud model, so {'Safety checks, ' if checks else ''}{moved} now run on the local model too, "
-            f"instead of {main or 'Main'}.")
+    parts: list[tuple[str, dict]] = [
+        ("An empty Light model now follows its “Use the local model for this role” box everywhere.", {}),
+        ("Here the box is ticked and Main is a cloud model, so " + ("Safety checks, " if checks else "")
+         + "memory consolidation, Light subagents, review verdict reading and duplicate checks now run on the local "
+         "model too, instead of {model}.", {"model": main or "Main"}),
+    ]
     if checks:
-        said += (" A Safety check the local model does not answer goes to your Fallback models and holds the action "
-                 "if none answers." if text("OUROBOROS_MODEL_FALLBACKS")
-                 else " A Safety check the local model does not answer holds the action.")
+        parts.append(("A Safety check the local model does not answer goes to your Fallback models and holds the action "
+                      "if none answers." if text("OUROBOROS_MODEL_FALLBACKS")
+                      else "A Safety check the local model does not answer holds the action.", {}))
     if not text("LOCAL_MODEL_SOURCE"):
-        said += (" No local model is configured: until you add one or untick the box, "
-                 + ("every Safety check goes that way and these calls get no answer." if checks
-                    else "these calls get no answer."))
-    return said + " Untick the box under Light in Settings › Models to keep them on Main."
+        parts.append(("No local model is configured: until you add one or untick the box, "
+                      + ("every Safety check goes that way and these calls get no answer." if checks
+                         else "these calls get no answer."), {}))
+    parts.append(("Untick the box under Light in Settings › Models to keep them on Main.", {}))
+    return _composed("light_local_box_notice", parts, said=said)
 
 
-def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
+def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
     """The owner-facing sentence that roles nobody set now stay on a subscription Main (owner: after an update the
     old automatic assignments go too, for a role set nowhere), owed once to an older install this moves: an unset
     Light or Fallback chain whose earlier proposal a key here served (``server_runtime.provider_slot_proposals`` by
@@ -358,14 +393,21 @@ def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: M
     checks = checker() is None and not str(view.get("OUROBOROS_MODEL_SAFETY") or "").strip() and any(
         normalize_safety_mode(view.get(key)) != "off"
         for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
-    who = "Light and the Safety checks that follow it now run" if checks else "Light now runs"
-    moved = ([f"{who} on Main instead of {light[0]}"] if light else []) + (
-        [f"the Fallback models {', '.join(chain)} are no longer tried"] if chain else [])
-    return ("⚙️ Main runs on a subscription here, so roles you have not set no longer run on an API key by default: "
-            + "; ".join(moved) + ". To put a role on a key again, choose its model in Settings › Models.") if moved else ""
+    if not (light or chain):
+        return ""
+    parts: list[tuple[str, dict]] = [
+        ("Main runs on a subscription here, so roles you have not set no longer run on an API key by default:", {}),
+    ]
+    if light:
+        who = "Light and the Safety checks that follow it now run" if checks else "Light now runs"
+        parts.append((who + " on Main instead of {model}" + (";" if chain else "."), {"model": light[0]}))
+    if chain:
+        parts.append(("the Fallback models {models} are no longer tried.", {"models": ", ".join(chain)}))
+    parts.append(("To put a role on a key again, choose its model in Settings › Models.", {}))
+    return _composed("subscription_roles_notice", parts, said=said)
 
 
-def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str]) -> str:
+def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str], *, said: bool = False) -> _Words:
     """The line owed once to an older install moved to Outgoing (``light``; owner, 7 and 8 Dec 2026): no settings
     document (``None``), no ``OUROBOROS_SAFETY_MODE`` in ``environ`` (an empty one is none) and no deployment floor
     refusing ``light``. One whose owner chat is not bound at a start hears it at the first start that finds one bound;
@@ -374,13 +416,14 @@ def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Map
 
     if document is not None or environ.get("OUROBOROS_SAFETY_MODE") or choice_refusal("OUROBOROS_SAFETY_MODE", "light"):
         return ""
-    return ("🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
+    return _line("fileless_coverage_notice", "🛡️",
+            "Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
             "Supervisor reads outgoing actions first, but no longer the selected commands and edits it read on "
             "+ Commands. This install has no settings file, so the work you give it now runs that way. To go back, "
-            "choose + Commands for “Work you gave it” in Settings › Permissions and checks.")
+            "choose + Commands for “Work you gave it” in Settings › Permissions and checks.", said=said)
 
 
-def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
+def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
     """The owner-facing sentence that a saved 3 in "Requests at once per model" reads as not set (owner 13.11, 6A).
 
     Owed while the document still shows the value the read seam blanks: the seam itself is asked
@@ -395,14 +438,15 @@ def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[st
         return ""
     if unchosen_saved_document(document).get(MODEL_CAP_KEY) != "" or model_cap_value(settings.get(MODEL_CAP_KEY)) is not None:
         return ""
-    return ('⚙️ "Requests at once per model" held 3 on this install, the number earlier versions saved by themselves. '
+    return _line("model_cap_notice", "⚙️",
+            '"Requests at once per model" held 3 on this install, the number earlier versions saved by themselves. '
             "It now reads as not set: Ouroboros no longer limits API models (the provider's own limits still apply), "
             "and the built-in local model and your own server, once it has said it is a local engine and the app "
             "reaches it directly, take one request at a time. If 3 was your choice, enter it again in Settings → "
-            "Models → More.")
+            "Models → More.", said=said)
 
 
-def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
+def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any], *, said: bool = False) -> _Words:
     """The owner-facing sentence that a saved 6 in "At once, for one task" reads as no number (owner 21.11.2026).
 
     The rule of ``model_cap_notice``: owed while the document still shows the 6 the read seam blanks
@@ -414,10 +458,11 @@ def subagent_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping
     if (unchosen_saved_document(document).get(SUBAGENT_CAP_KEY) != ""
             or optional_bound_value(SUBAGENT_CAP_KEY, settings.get(SUBAGENT_CAP_KEY)) is not None):
         return ""
-    return ('⚙️ "At once, for one task" held 6 on this install, the number earlier versions saved by themselves. '
+    return _line("subagent_cap_notice", "⚙️",
+            '"At once, for one task" held 6 on this install, the number earlier versions saved by themselves. '
             "That limit of six subagents at once for one task is lifted: Ouroboros now decides how many to call, and "
             "this computer's memory still limits them. To set a number again, enter it in Settings → Agents → "
-            "More: subagent limits and folders → At once, for one task.")
+            "More: subagent limits and folders → At once, for one task.", said=said)
 
 
 def legacy_memory_facts(root: Any) -> Optional[Dict[str, Any]]:
@@ -455,28 +500,31 @@ def legacy_memory_facts(root: Any) -> Optional[Dict[str, Any]]:
             "labels": [labels[0], labels[-1]] if labels else []}
 
 
-def legacy_memory_notice(facts: Optional[Mapping[str, Any]]) -> str:
+def legacy_memory_notice(facts: Optional[Mapping[str, Any]], *, said: bool = False) -> _Words:
     """The owner-facing sentence for ``legacy_memory_facts`` ('' when there is no old memory to tell about)."""
     if not facts or not facts.get("pieces"):
         return ""
 
-    def counted(number: int, word: str) -> str:
-        return f"{number} {word}{'' if number == 1 else 's'}"
-
-    amount = counted(int(facts["pieces"]), "piece")
+    n = int(facts["pieces"])
+    amount = "{n} piece" if n == 1 else "{n} pieces"
+    values: dict[str, Any] = {"n": n}
     if facts.get("periods"):
-        amount += " over " + counted(int(facts["periods"]), "period")
+        periods = values["periods"] = int(facts["periods"])
+        amount += " over {periods} period" if periods == 1 else " over {periods} periods"
     start, end, labels = facts.get("start"), facts.get("end"), list(facts.get("labels") or [])
     if start and end:
-        amount += f" ({start} to {end})" if start != end else f" ({start})"
+        amount += " ({start} to {end})" if start != end else " ({start})"
+        values.update(start=start, **({"end": end} if start != end else {}))
     elif labels:
-        amount += f" (labelled {labels[0]} … {labels[-1]})" if labels[0] != labels[-1] else f" (labelled {labels[0]})"
+        amount += " (labelled {start} … {end})" if labels[0] != labels[-1] else " (labelled {start})"
+        values.update(start=labels[0], **({"end": labels[-1]} if labels[0] != labels[-1] else {}))
     # Facts only: one request folds a part, not the whole (on the acceptance stand 23 of 377
     # retellings), and the host knows neither the time nor the price of the rest; the mind
     # sees its story status and can say how much is left.
-    return ("🧠 Memory: what Ouroboros remembered before this update is kept in its previous format — "
+    return _line("legacy_memory_notice", "🧠",
+            "Memory: what Ouroboros remembered before this update is kept in its previous format — "
             f"{amount}. It works as it is and is folded into the new format gradually, part by part. "
-            "You can ask Ouroboros to keep folding it; it will tell you how much is left.")
+            "You can ask Ouroboros to keep folding it; it will tell you how much is left.", said=said, **values)
 
 
 def _raw_settings_document() -> Optional[Dict[str, Any]]:
@@ -525,52 +573,53 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
         owner_chat = int(owner_chat)
         owed = []
         if not state.get(OPTIONAL_BOUNDS_NOTICE_KEY):
-            text = optional_bounds_notice(optional_bound_facts(_raw_settings_document(), settings or {}))
+            text = optional_bounds_notice(optional_bound_facts(_raw_settings_document(), settings or {}), said=True)
             if text:
                 owed.append((OPTIONAL_BOUNDS_NOTICE_KEY, text, "optional_bounds_notice"))
         if not state.get(COMMAND_TIMEOUT_NOTICE_KEY):
-            text = command_timeout_notice(_raw_settings_document(), settings or {})
+            text = command_timeout_notice(_raw_settings_document(), settings or {}, said=True)
             if text:
                 owed.append((COMMAND_TIMEOUT_NOTICE_KEY, text, "command_timeout_notice"))
         if not state.get(REVIEW_ENFORCEMENT_NOTICE_KEY):
-            text = review_enforcement_notice(_raw_settings_document(), os.environ)
+            text = review_enforcement_notice(_raw_settings_document(), os.environ, said=True)
             if text:
                 owed.append((REVIEW_ENFORCEMENT_NOTICE_KEY, text, "review_enforcement_notice"))
         if not state.get(PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY):
-            text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ)
+            text = processing_preference_retired_notice(_raw_settings_document(), settings or {}, os.environ, said=True)
             if text:
                 owed.append((PROCESSING_PREFERENCE_RETIRED_NOTICE_KEY, text, "processing_preference_retired_notice"))
         if not state.get(MODEL_CAP_NOTICE_KEY):
-            text = model_cap_notice(_raw_settings_document(), settings or {})
+            text = model_cap_notice(_raw_settings_document(), settings or {}, said=True)
             if text:
                 owed.append((MODEL_CAP_NOTICE_KEY, text, "model_cap_notice"))
         if not state.get(SUBAGENT_CAP_NOTICE_KEY):
-            text = subagent_cap_notice(_raw_settings_document(), settings or {})
+            text = subagent_cap_notice(_raw_settings_document(), settings or {}, said=True)
             if text:
                 owed.append((SUBAGENT_CAP_NOTICE_KEY, text, "subagent_cap_notice"))
         if not state.get(FILELESS_COVERAGE_NOTICE_KEY):
-            text = fileless_coverage_notice(_raw_settings_document(), os.environ)
+            text = fileless_coverage_notice(_raw_settings_document(), os.environ, said=True)
             if text:
                 owed.append((FILELESS_COVERAGE_NOTICE_KEY, text, "fileless_coverage_notice"))
         if not state.get(LEGACY_MEMORY_NOTICE_KEY) and message_bus.DATA_DIR:
             try:
-                text = legacy_memory_notice(legacy_memory_facts(message_bus.DATA_DIR))
+                text = legacy_memory_notice(legacy_memory_facts(message_bus.DATA_DIR), said=True)
             except Exception:  # an unreadable journal leaves this notice owed, never the others
                 log.debug("legacy memory facts unavailable", exc_info=True)
                 text = ""
             if text:
                 owed.append((LEGACY_MEMORY_NOTICE_KEY, text, "legacy_memory_notice"))
         if not state.get(LIGHT_LOCAL_NOTICE_KEY):  # judged once: an install it does not move is marked unsent
-            owed.append((LIGHT_LOCAL_NOTICE_KEY, light_local_notice(settings or {}), "light_local_box_notice"))
+            owed.append((LIGHT_LOCAL_NOTICE_KEY, light_local_notice(settings or {}, said=True), "light_local_box_notice"))
         if not state.get(SUBSCRIPTION_ROLES_NOTICE_KEY):  # judged once, as the Light rule is
-            owed.append((SUBSCRIPTION_ROLES_NOTICE_KEY, subscription_roles_notice(_raw_settings_document(), settings or {}),
+            owed.append((SUBSCRIPTION_ROLES_NOTICE_KEY, subscription_roles_notice(_raw_settings_document(), settings or {}, said=True),
                          "subscription_roles_notice"))
-        for key, text, system_type in owed:
+        for key, line, system_type in owed:
             # require_write: a chat row that could not be written raises, so the
             # notice stays owed instead of being marked as published.
-            if text and not recorded(message_bus.DATA_DIR, owner_chat, system_type):
+            if line and not recorded(message_bus.DATA_DIR, owner_chat, system_type):
+                text, meta = line
                 message_bus.send_with_budget(owner_chat, text, role="system", system_type=system_type,
-                                             require_write=True, ensure_record_boundary=True)
+                                             progress_meta=meta, require_write=True, ensure_record_boundary=True)
 
             def _mark(st: dict, marker: str = key) -> None:
                 st[marker] = utc_now_iso()

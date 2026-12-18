@@ -185,6 +185,12 @@ def queued_address(task: Any, existing: Any) -> Dict[str, Any]:
     address = {"chat_id": chat} if chat is not None and (existing or {}).get("chat_id") is None else {}
     return admitted_opening(task if isinstance(task, dict) else {}, existing or {}, address)
 
+def with_terminal_parent(task: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Backfill only a missing queue parent from the result already held by custody."""
+    parent = (stored or {}).get("parent_task_id")
+    return {**task, "parent_task_id": parent} if parent and not task.get("parent_task_id") else task
+
+
 def _cancel_result_fields(
     task: Optional[Dict[str, Any]],
     *,
@@ -524,7 +530,8 @@ def _publish_cancelled_task(
             log.debug("Terminal salvage delivery failed for %s", task_id, exc_info=True)
     if row_owned:
         try:
-            q._emit_cancel_task_done(task, task_id, cost_fields=cost_fields, status=settled_status)
+            q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id,
+                                     cost_fields=cost_fields, status=settled_status)
         except Exception:
             log.warning("Failed to publish terminal event for %s", task_id, exc_info=True)
     # Respawn recovery is the REAPER'S canonical step 5, not a private variant.
@@ -1029,7 +1036,7 @@ def _finalize_cancel_intent_on_miss(
 
     from ouroboros.task_results import (
         STATUS_CANCEL_REQUESTED, STATUS_CANCELLED, load_task_result,
-        write_task_result,
+        task_result_ended, write_task_result,
     )
 
     try:
@@ -1126,6 +1133,14 @@ def _finalize_cancel_intent_on_miss(
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
         adopted: Optional[Dict[str, Any]] = None
+        fresh_child = False
+
+        def observe_transition(current: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal fresh_child
+            # An identical status can be enriched; the transaction's preimage distinguishes that from settling.
+            fresh_child = bool(current.get("parent_task_id")) and not task_result_ended(current)
+            return fields
+
         # Under Q the health tick hands a retained reap back to its reaper wholly before or after
         # this write: an idle one replays over it; one out for its replay keeps the slot and the write.
         try:
@@ -1138,7 +1153,7 @@ def _finalize_cancel_intent_on_miss(
                                                       registry_root=registry_root)
                 if not replaying and not adopted:
                     stored = write_task_result(
-                        q.DRIVE_ROOT, task_id, STATUS_CANCELLED,
+                        q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _field_projector=observe_transition,
                         **_cancel_result_fields(
                             existing, existing=existing, **cost_fields,
                             **_intent_outcome_fields(active),
@@ -1185,7 +1200,9 @@ def _finalize_cancel_intent_on_miss(
                                  outcome="cancelled", detail="finalized on miss")
         # A reap the reaper retains (its slot, its replay) publishes this terminal once, on that replay.
         if not retained:
-            q._emit_cancel_task_done(existing, task_id, cost_fields=cost_fields)
+            # This is the first publication of a new child result, not evidence of when its work ended.
+            q._emit_cancel_task_done(with_terminal_parent(existing, stored), task_id, cost_fields=cost_fields,
+                                     published_at=utc_now_iso() if fresh_child else None)
         q.persist_queue_snapshot(reason="cancel_finalize")
         return CANCEL_CANCELLED
     except Exception:

@@ -15,13 +15,13 @@ import { createPanicRecovery, panicCards } from './panic_recovery.js';
 import { readBand } from './project_read_state.js';
 import { projectReference, nameProjectReference } from './project_reference.js';
 import { closeExpiredOffer, createTaskCloseButton, createTaskResumeButton, openTaskControlMenu, requestStop, hurryTaskAction, resumeEligible, resumePending,
-    resumeTaskAction, ACTION_RESUME, ACTION_HURRY, ACTION_STOP_NOW, TASK_CONTROL_TRIGGER_LABEL } from './task_control_menu.js';
-import { syncParkedPhase } from './task_phase_chip.js';
+    resumeTaskAction, taskCloseLabel, taskResumeLabel, ACTION_RESUME, ACTION_HURRY, ACTION_STOP_NOW, TASK_CONTROL_TRIGGER_LABEL } from './task_control_menu.js';
+import { desiredLiveCardPhase, setLiveCardPhase, syncParkedPhase } from './task_phase_chip.js';
 import { indexDeadlineExpired, memberState, reasonText, resumeAttemptWords, workLine, workOfEpisode } from './work_status.js';
 import { ANSWERABLE_QUIZ_STATES, questionWaits, unknownDeliveryRemovable, vouchedBy } from './question_presentation.js';
 import { createSystemMessageActions } from './ui_helpers.js';
 import { showToast } from './toast.js';
-import { fmt, tx } from './i18n.js';
+import { currentLanguage, fmt, patchChromeAttribute, tx, withPassiveLookups } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
 import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 import { verifiedRunTitle, workTitle } from './task_episodes.js';
@@ -43,6 +43,7 @@ const REASONS = { budget: 'Paused at the spending limit. Change the limit if nee
 // The spending limit named, where the same body proves which one held its own wake: the past stop, then what the same
 // body's budget says now (raising it is the step only while nothing is left).
 const TOTAL_BUDGET_REASON = 'Paused when the total budget was spent.';
+const systemSender = () => tx('System', 'chat.sender.system');
 
 // The wake the same body names as held: at its daily share, what its Resume may add (in Costs' words), said beside
 // that Resume on its card; by the total budget, that budget as its reason. Any other task, a wake held for another cause
@@ -51,10 +52,9 @@ function heldWakeRoom(data) {
     const bg = data?.bg_consciousness_state;
     if (!bg || typeof bg !== 'object') return null;
     const wake = normalizeConsciousness(bg, { enabled: data.bg_consciousness_enabled });
-    const words = allowanceHold(wake) ? wakeResumeRoomWords(wake) : '';
-    const reason = heldWake(wake) && wake.holdCause === 'total_budget'
-        ? [TOTAL_BUDGET_REASON, totalBudgetNow(data.accounting).words].filter(Boolean).join(' ') : '';
-    return (words || reason) && wake.liveWakeTaskId ? { taskId: wake.liveWakeTaskId, words, reason } : null;
+    if (!heldWake(wake)) return null;
+    const { available, remaining_known_usd, limit_usd } = data.accounting || {};
+    return { taskId: wake.liveWakeTaskId, wake, accounting: { available, remaining_known_usd, limit_usd } };
 }
 
 // A direct Project turn's activity need not carry `cancelable`. Join its queue ordinal to the same read's
@@ -80,6 +80,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     const pill = document.createElement('button');
     pill.type = 'button';
     pill.className = 'chat-question-nav ui-hit-area';
+    pill.setAttribute('data-i18n-skip', '');
     pill.hidden = true;
     pill.innerHTML = `${GLYPH}<span class="chat-question-nav-count"></span><span class="chat-question-nav-word"></span>${ARROW}`;
     toolbar?.append(pill);
@@ -117,7 +118,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                         if (action === ACTION_HURRY) await hurryTaskAction(id);
                         else await requestStop(id, action);
                         await refresh();
-                    } catch (error) { showToast(`Task control not confirmed: ${error.message || error}`, 'error'); }
+                    } catch (error) { showToast(fmt('Task control not confirmed: {reason}', { reason: error.message || error }), 'error', { translate: false }); }
                 } });
         });
         return button;
@@ -136,7 +137,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         bubble.tabIndex = -1;  // the pill lands keyboard focus on the message, beside its controls
         const sender = document.createElement('div');
         sender.className = 'sender';
-        sender.textContent = 'System';
+        sender.textContent = systemSender();
         const root = document.createElement('section');
         root.className = 'owner-action-body';
         root.dataset.taskId = id;
@@ -154,7 +155,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         root.append(heading, reason, controls, timelineEl);
         bubble.append(sender, root);
         // The message stands only while the census says the task needs the owner, so its chip is the owner's move.
-        record = { groupId: id, bubble, root, phaseEl, title, reason, controls, timelineEl, reference: null,
+        record = { groupId: id, bubble, root, phaseEl, sender, title, reason, controls, timelineEl, reference: null,
             systemWaits: new Set(), onCard: new Map(), suppressed: new Set(),
             phaseSecondaryEl: null, row, available: true, finished: false, ownerMove: true };
         records.set(id, record);
@@ -235,6 +236,26 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         if (record.title.textContent !== name) record.title.textContent = name;
     }
 
+    function paintReason(record) {
+        const { row, expired } = record;
+        const attempt = resumeAttemptWords(row.last_resume);
+        const budget = row.attention_reason === 'budget' && row.heldWake?.wake.holdCause === 'total_budget';
+        const resume = row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner';
+        const fallback = Object.hasOwn(REASONS, row.attention_reason) ? tx(REASONS[row.attention_reason])
+            : row.reason || row.project_admission_hold?.label || '';
+        const needs = expired && row.attention_reason !== 'model_access'
+            ? (row.expiredSource ? workLine({ ...row.expiredSource, last_resume: undefined }) : '')
+            : resume ? (row.resumeReason?.code === 'technical_pause' && row.resumeReason.text !== 'After a technical problem'
+                ? row.resumeReason.text || '' : reasonText(row.resumeReason))
+                : budget ? [tx(TOTAL_BUDGET_REASON), totalBudgetNow(row.heldWake.accounting).words].filter(Boolean).join(' ') : fallback;
+        const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
+        const room = !expired && allowanceHold(row.heldWake?.wake) ? wakeResumeRoomWords(row.heldWake.wake) : '';
+        const end = words => words && (/[.!?…]$/.test(words) ? words : `${words}.`);
+        const text = [head, end(room), end(attempt)].filter(Boolean).join(' ');
+        if (record.reason.textContent !== text) record.reason.textContent = text;
+        record.reason.hidden = !text;
+    }
+
     function paint(record) {
         const row = record.row;
         if (record.reference && record.referenceProject !== row.project_id) {
@@ -259,19 +280,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         }
         if (record.close) record.close.disabled = !connected || !record.available;
         paintTitle(record, row);
-        // What it needs, then its latest refused Resume as dated history in the door's words (never a second message).
-        const attempt = resumeAttemptWords(row.last_resume);
-        // A named stop explains the button. A plain Resume needs no second instruction.
-        // Past its deadline the pause keeps its dated author (the work line's own words), never a wait for Resume.
-        const needs = expired && row.attention_reason !== 'model_access' ? row.expiredLine || ''
-            : row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner' ? reasonText(row.resumeReason)
-                : row.attention_reason === 'budget' && row.wakeReason ? tx(row.wakeReason)
-                    : tx(REASONS[row.attention_reason] || row.reason || row.project_admission_hold?.label || '');
-        const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
-        // Only a wake that can still Resume has a prospective allowance.
-        const room = !expired && row.wakeRoom ? `${row.wakeRoom}.` : '';
-        record.reason.textContent = [head, room, attempt && (/[.!?…]$/.test(attempt) ? attempt : `${attempt}.`)].filter(Boolean).join(' ');
-        record.reason.hidden = !record.reason.textContent;
+        paintReason(record);
         if (row.project_id) {
             const project = { id: row.project_id, name: row.project_name };
             if (record.reference) nameProjectReference(record.reference, project);
@@ -547,22 +556,34 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         return away.find(target => list.indexOf(target) > at) || away[0];
     }
 
+    let pillCounts = null;
+    function paintPillWords() {
+        if (!pillCounts) return;
+        const { total, asked } = pillCounts, acts = total - asked;
+        const word = acts === 0 ? tx(asked === 1 ? 'question' : 'questions')
+            : asked === 0 ? tx(acts === 1 ? 'action' : 'actions') : tx('waiting');
+        const language = currentLanguage();
+        let count = String(total);
+        // The server can accept tags that this engine's Intl does not, e.g. zh-cmn-Hans.
+        try { if (language && Intl.NumberFormat.supportedLocalesOf(language).length) count = total.toLocaleString(language); }
+        catch { /* keep the unlocalized count without changing the chosen language */ }
+        pill.querySelector('.chat-question-nav-count').textContent = count;
+        pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
+        const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
+            : fmt('{n} waiting for you: show the next one', { n: total });
+        // The fixed template owns the lookup; the filled title and ARIA are opaque to the chrome overlay.
+        patchChromeAttribute(pill, 'aria-label', null, label);
+        patchChromeAttribute(pill, 'title', null, label);
+    }
+
     function update() {
         const list = targets();
         const target = nextTarget(list);
         pill.hidden = !target;
+        pillCounts = target ? { total: list.length, asked: list.filter(t => t.kind === 'question' && waitsAnswer(t.row)).length } : null;
         if (!target) return;
-        const asked = list.filter(t => t.kind === 'question' && waitsAnswer(t.row)).length;
-        const acts = list.length - asked;
-        const word = acts === 0 ? (asked === 1 ? 'question' : 'questions')
-            : asked === 0 ? (acts === 1 ? 'action' : 'actions') : 'waiting';
-        pill.querySelector('.chat-question-nav-count').textContent = String(list.length);
-        pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
+        paintPillWords();
         pill.querySelector('.chat-question-nav-arrow')?.classList.toggle('down', placeOf(target) >= view().bottom);
-        const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
-            : fmt('{n} waiting for you: show the next one', { n: list.length });
-        pill.setAttribute('aria-label', label);
-        pill.title = label;
     }
 
     // The card's head lands just under the chat header; the question text takes focus (never the
@@ -619,12 +640,23 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         requestAnimationFrame(() => { queued = false; update(); });
     }, { passive: true });
 
-    const resayTitles = () => mutate(() => {
-        for (const record of records.values()) paintTitle(record, record.row);
+    const resay = () => mutate(() => withPassiveLookups(() => {
+        for (const record of records.values()) if (record.bubble.isConnected) {
+            paintTitle(record, record.row);
+            paintReason(record);
+            record.sender.textContent = systemSender();
+            const { phase, text, className, secondary } = desiredLiveCardPhase(record);
+            setLiveCardPhase(record, phase, text, className, secondary);
+            if (record.stop) record.stop.textContent = tx(TASK_CONTROL_TRIGGER_LABEL);
+            if (record.resume) record.resume.textContent = taskResumeLabel();
+            if (record.close) record.close.textContent = taskCloseLabel();
+        }
+        panic.resayLabels();
+        paintPillWords();
         return true;
-    });
+    }));
     const languageWindow = globalThis.window;
-    languageWindow?.addEventListener('ouro:language-changed', resayTitles);
+    languageWindow?.addEventListener('ouro:language-changed', resay);
 
     return {
         // A binding can appear before a current census reaches its portal. Do not give that gap a live editor.
@@ -707,11 +739,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     const late = expiredIds.has(id);
                     const row = { ...action, deadline_expired: action.deadline_expired === true || late,
                         mirrorStop: mirrorStop(data, action, work, id),
-                        // Omit `last_resume` from `expiredLine`: `paint` appends the full dated refusal words once.
-                        ...(late && source ? { expiredLine: workLine({ ...source, last_resume: undefined }) } : {}),
+                        expiredSource: late ? source : null,
                         last_resume: member?.last_resume || work?.last_resume || action.last_resume,
                         resumeReason: !action.project_id ? member?.because?.[0] : null,
-                        wakeRoom: wake?.taskId === id ? wake.words : '', wakeReason: wake?.taskId === id ? wake.reason : '' };
+                        heldWake: wake?.taskId === id ? wake : null };
                     const record = recordFor(row);
                     record.leaving?.();
                     record.leaving = null;
@@ -761,7 +792,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         destroy() {
             reviewReads.abort();
             reviewEditors.clear();
-            languageWindow?.removeEventListener('ouro:language-changed', resayTitles);
+            languageWindow?.removeEventListener('ouro:language-changed', resay);
             panic.destroy();
             waits.destroy();
             for (const [id, record] of records) { record.leaving?.(); removeAction(id, record); }

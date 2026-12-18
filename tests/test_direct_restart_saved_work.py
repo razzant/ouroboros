@@ -57,7 +57,7 @@ def direct_restart(tmp_path, monkeypatch):
     # The successor environment is now built here from the same parent process as the restart transaction.
     monkeypatch.setattr(settings_integrity, "os", SimpleNamespace(environ=case.env))
     monkeypatch.setattr(server_control, "os", SimpleNamespace(environ=case.env, execvpe=execvpe, getpid=lambda: case.parent))
-    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"]))
+    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"], modules={}))
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "load_settings", lambda: {})
     monkeypatch.setattr(pc, "subprocess", SimpleNamespace(Popen=popen))

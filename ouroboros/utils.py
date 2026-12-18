@@ -113,13 +113,14 @@ def emit_cognitive_operation_event(
             "operation_id": str(operation_id or ""),
             "phase": str(phase or ""),
             "kind": str(kind or ""),
+            "ts": utc_now_iso(),  # The supervisor dates progress by the producer's clock.
             **payload,
         }
         if task_attempt is not None:
             event["task_attempt"] = task_attempt
         if lease_until is not None:
             event["lease_until"] = float(lease_until)
-        if str(phase or "").strip().lower() == "started":
+        if event["phase"].strip().lower() == "started":
             event_queue.put(event)
         else:
             event_queue.put_nowait(event)
@@ -1315,19 +1316,15 @@ def run_cmd(
 
 def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
     """Best-effort retrieval of (git_branch, git_sha)."""
-    branch = ""
-    sha = ""
-    try:
-        branch = run_cmd(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=repo_dir, timeout=2,
-        )
-    except Exception:
-        log.debug("Failed to get git branch", exc_info=True)
-    try:
-        sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=2)
-    except Exception:
-        log.debug("Failed to get git SHA", exc_info=True)
+    def read_head(args: List[str], label: str) -> str:
+        try:
+            return run_cmd(["git", "rev-parse", *args, "HEAD"], cwd=repo_dir, timeout=2)
+        except Exception:
+            log.debug("Failed to get git %s", label, exc_info=True)
+            return ""
+
+    branch = read_head(["--abbrev-ref"], "branch")
+    sha = read_head([], "SHA")
     return branch, sha
 
 def sanitize_task_for_event(

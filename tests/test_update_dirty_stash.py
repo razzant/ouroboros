@@ -325,6 +325,79 @@ def test_stash_push_with_unreadable_list_fails_closed(tmp_path, monkeypatch):
     assert "recover" in error or "git stash list" in error
 
 
+@pytest.mark.parametrize("failure", ["saved", "lookup-unreadable", "pin-refused"])
+def test_failed_stash_push_keeps_its_own_entry_and_never_replays_over_partial_work(tmp_path, monkeypatch, failure):
+    from pathlib import Path
+
+    from ouroboros.gateway import control
+
+    repo, head = _diverged_clean_repo(tmp_path, monkeypatch)
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = _git(repo, "rev-parse", "remote-sim").stdout.strip()
+    tracked = repo / "a.txt"
+    tracked.write_bytes(b"previous local work\n")
+    _git(repo, "stash", "push", "-qm", "existing user stash").check_returncode()
+    other = _git(repo, "rev-parse", "refs/stash").stdout.strip()
+    edited, raw = b"remaining tracked edit\n", b"removed draft\x00\xfe\r\n"
+    tracked.write_bytes(edited)
+    (repo / "draft.txt").write_bytes(raw)
+    git = git_ops.git_capture
+    saved = {}
+    list_unreadable = failure == "lookup-unreadable"
+
+    def capture(cmd, **kwargs):
+        assert cmd[:3] != ["git", "stash", "apply"], "a partial worktree must not be replayed over"
+        if cmd[:3] == ["git", "stash", "push"]:
+            result = git(cmd, **kwargs)
+            assert result[0] == 0, result
+            saved.update(oid=_git(repo, "rev-parse", "refs/stash").stdout.strip(), attempt=cmd[-1])
+            # Model Git's failure after its ref and untracked removal, leaving a tracked edit live.
+            tracked.write_bytes(edited)
+            _git(repo, "stash", "store", "-m", f"{cmd[-1]}-other", other).check_returncode()
+            return 1, result[1], "could not finish cleaning the worktree"
+        if cmd[:3] == ["git", "stash", "list"] and list_unreadable:
+            return 1, "", "stash listing unavailable"
+        return git(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git_capture", capture)
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    with monkeypatch.context() as effect:
+        if failure == "pin-refused":
+            effect.setattr(update_merge, "create_rescue_local_ref", lambda _sha: "")
+        tx, response = control._stash_local_work_fenced(branch=head, base_sha=base, target_sha=target, plan={})
+
+    assert tx is None and response.status_code == 409
+    payload = json.loads(response.body)
+    oid = saved["oid"]
+    ref = f"refs/heads/rescue-local-{oid[:12]}"
+    assert payload["outcome"] == "not_applied" and "could not finish cleaning" in payload["error"]
+    assert oid != other and _git(repo, "rev-parse", "refs/stash").stdout.strip() == other
+    archive = Path(payload["rescue_path"])
+    assert str(archive) in payload["stash_note"] and (archive / "untracked" / "draft.txt").read_bytes() == raw
+    marker = update_merge.read_update_tx()
+    if failure == "saved":
+        assert marker == {} and _git(repo, "show-ref", "--hash", ref).stdout.strip() == oid
+        assert f"rescue-local-{oid[:12]}" in payload["stash_note"]
+    else:
+        assert marker["phase"] == "stashing_local_work" and marker["stash_rescue_path"] == str(archive)
+        assert saved["attempt"] == f"managed-update-{marker['attempt_id']}"
+        assert marker["stash_sha"] == (oid if failure == "pin-refused" else "")
+        assert _git(repo, "show-ref", "--hash", ref).returncode != 0
+    if failure != "lookup-unreadable":
+        assert oid in payload["stash_note"] and other not in payload["stash_note"]
+    assert "git stash apply" not in payload["stash_note"]
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base
+    assert tracked.read_bytes() == edited and not (repo / "draft.txt").exists()
+
+    if marker:
+        list_unreadable = False
+        replay = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+        assert replay["stash_restore_status"] == "preserved" and oid in replay["stash_note"], replay
+        assert _git(repo, "show-ref", "--hash", ref).stdout.strip() == oid
+        assert "stash_command" not in replay and update_merge.read_update_tx() == {}
+        assert tracked.read_bytes() == edited and not (repo / "draft.txt").exists()
+
+
 def test_managed_post_commit_gate_ignores_skip_tests_and_env(monkeypatch):
     from ouroboros.tools import git as git_mod
 
@@ -371,6 +444,35 @@ def test_file_directory_collision_routes_to_assisted(tmp_path, monkeypatch):
     assert plan["kind"] != "clean" or plan["recommended_strategy"] == "assisted", plan
     assert not plan.get("merge_commit"), plan
     assert plan.get("recommended_strategy") == "assisted", plan
+
+
+@pytest.mark.parametrize("local_is_directory", [True, False])
+def test_clean_file_directory_conflict_keeps_assisted_plan(tmp_path, monkeypatch, local_is_directory):
+    repo, head = _init_repo(tmp_path)
+
+    def add_node(is_directory):
+        node = repo / "node"
+        if is_directory:
+            node.mkdir()
+            (node / "child.txt").write_text("child\n", encoding="utf-8")
+        else:
+            node.write_text("file\n", encoding="utf-8")
+        _git(repo, "add", "-A").check_returncode()
+        _git(repo, "commit", "-qm", "add node").check_returncode()
+
+    _git(repo, "checkout", "-qb", "remote-sim").check_returncode()
+    add_node(not local_is_directory)
+    _git(repo, "checkout", "-q", head).check_returncode()
+    add_node(local_is_directory)
+    _point_at(monkeypatch, tmp_path, repo, head)
+
+    plan = update_merge.plan_managed_update_merge(build=True)
+
+    assert plan["kind"] == "conflicting" and plan["recommended_strategy"] == "assisted", plan
+    assert plan["local_dirty_count"] == 0 and plan["local_snapshot"] == plan["base_sha"]
+    tree = plan["_ignored_merge_tree"]
+    assert _git(repo, "show", f"{tree}:node/child.txt").stdout == "child\n"
+    assert not _git(repo, "status", "--porcelain").stdout.strip()
 
 
 def test_rollback_restores_stashed_local_work(tmp_path, monkeypatch):

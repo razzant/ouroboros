@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
+from ouroboros.host_notice import phrase
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -59,17 +60,22 @@ def pause_save_failure(exc: BaseException, location: dict) -> dict:
 def authority_interruption_notice(fact: dict, *, subject: str, code: str) -> dict:
     """Render the recorded authority failure; diagnostic fields belong in Details. A Safety objection no record could
     keep is named as itself, never as the control read whose rail carried it."""
-    from ouroboros.host_notice import fields
-
     refused = fact["kind"] == "refused"
-    failed = ("The call did not run because this work's Safety record could not keep the objection a reading raised, "
-              "and this task's exact pause could not be saved" if fact.get("cause") == SAFETY_RECORD_UNWRITABLE else
-              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
-              "could not be saved")
-    phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
-              "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
-              if refused else
-              f"{failed}; this is not a budget limit, saved work stays retained, and nothing unsaved is promised back.")
+    values = {}
+    if refused:
+        template = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
+                    "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained.")
+    else:
+        if fact.get("cause") == SAFETY_RECORD_UNWRITABLE:
+            failed = ("The call did not run because this work's Safety record could not keep the objection a reading raised, "
+                      "and this task's exact pause could not be saved")
+        else:
+            target = subject if subject in {"billing authority", "dispatch-fence authority"} else "{subject}"
+            failed = (f"No new paid call was admitted because this task's {target} could not be read and its exact pause "
+                      "could not be saved")
+            if target == "{subject}":
+                values["subject"] = subject
+        template = f"{failed}; this is not a budget limit, saved work stays retained, and nothing unsaved is promised back."
     raw = fact["detail"]
     if not refused:
         raw += f"; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
@@ -79,7 +85,8 @@ def authority_interruption_notice(fact: dict, *, subject: str, code: str) -> dic
                            ("rollback_confirmed", "rollback confirmed")):
             if key in failure:
                 raw += f"; {label}: {failure[key]}"
-    return {"text": phrase, "record": f"{phrase} ({raw})", **fields(code, details=raw)}
+    text, said = phrase(code, template, details=raw, **values)
+    return {"text": text, "record": f"{text} ({raw})", **said}
 
 
 def pause_hold_facts(reason: str, *, exc: BaseException | None = None, detail: dict | None = None) -> dict:
@@ -146,16 +153,23 @@ def gap_fact(rows: list, prior: Any = None) -> dict:
     return {"rows": list(named.values())[:GAP_ROWS], "count": count} if count > 0 else {}
 
 
-def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
-    """The records an action did not wait for, named; never claimed to be another task's."""
+def _gap_phrase(gaps: Any, lead: str) -> tuple[str, dict]:
     count = gaps.get("count") if isinstance(gaps, dict) else None
     if type(count) is not int or count <= 0:
-        return ""
+        return "", {}
     names = [str(row["task_id"]) for row in gaps.get("rows") or () if isinstance(row, dict) and row.get("task_id")]
-    named = ", ".join(names) + (f" and {count - len(names)} more" if count > len(names) else "")
+    more = count - len(names)
+    named = "{task_ids}" + (" and {remaining} more" if more > 0 else "")
     one = count == 1
-    return (f" {lead} {count} saved task record{'' if one else 's'} that could not be read and "
-            f"that nothing ties to this task ({named}); whether {'it belongs' if one else 'they belong'} here is unknown.")
+    template = (f" {lead} {{count}} saved task record{'' if one else 's'} that could not be read and "
+                f"that nothing ties to this task ({named}); whether {'it belongs' if one else 'they belong'} here is unknown.")
+    return template, {"count": count, "task_ids": ", ".join(names), **({"remaining": more} if more > 0 else {})}
+
+
+def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
+    """The records an action did not wait for, named; never claimed to be another task's."""
+    template, values = _gap_phrase(gaps, lead)
+    return template.format(**values)
 
 
 SAFETY_RECORD_UNWRITABLE = "safety_record_unwritable"  # technical pause requiring manual Resume
@@ -248,27 +262,35 @@ def cap_exhausted_error(money: dict, axis: str | None = None) -> str:
     return "root_hard_cap_exhausted"
 
 
-def notice_text(notice: dict) -> str:
+def _pause_notice(notice: dict) -> tuple[str, dict]:
     """The sentence one owed notice says; an owner Pause names the author its own fence declared, and the words that
     press recorded follow its head verbatim, whoever declared it (a press without words says none)."""
     if notice.get("reason") == "delegated_start_risk":
-        from ouroboros.delegate_resume import risk_words
-        return risk_words(notice["decision"])
+        from ouroboros.delegate_resume import risk_notice
+        return risk_notice(notice["decision"])
     if notice.get("reason") == "owner":
         by = notice.get("by") if isinstance(notice.get("by"), dict) else {}  # a notice saved before ``by``: nobody
         said = " ".join(str(by.get("text") or "").split())
         actor = {"owner": "You", "ouroboros": "Ouroboros"}.get(str(by.get("actor") or ""))
+        gap, values = _gap_phrase(notice.get("membership_gaps"), "The Pause did not wait for")
         if actor and said:
-            head = f"{actor} paused this task: " + (said if said.endswith((".", "!", "?", "…")) else f"{said}.")
+            head = f"{actor} paused this task: {{words}}"
+            values["words"] = said if said.endswith((".", "!", "?", "…")) else f"{said}."
         else:
             head = f"{actor} paused this task." if actor else "This task was paused."
-        return f"{head} {_RETAINED}{gap_words(notice.get('membership_gaps'))}"
+        return phrase("pause_owner", f"{head} {_RETAINED}{gap}", **values)
     authority = notice.get("reason") == "authority"
     if authority and (words := authority_wait_text(notice.get("cause"))):
-        return f"{words} Its work is saved."
+        return phrase("pause_authority", f"{words} Its work is saved.")
     if authority:
-        return "The task could not read a saved decision about spending or permission to work. Its work is saved. Use Resume to check again."
-    return "The task paused because of its budget limit. Its work is retained. Use Resume on the task when available."
+        return phrase("pause_authority", "The task could not read a saved decision about spending or permission to work. "
+                      "Its work is saved. Use Resume to check again.")
+    return phrase("pause_budget", "The task paused because of its budget limit. Its work is retained. "
+                  "Use Resume on the task when available.")
+
+
+def notice_text(notice: dict) -> str:
+    return _pause_notice(notice)[0]
 
 
 def _acknowledge(root: pathlib.Path, task_id: str, identity: str, notice: dict) -> None:
@@ -330,12 +352,14 @@ def reconcile_pause_notices(drive_root: Any, *, stop_requested=None) -> None:
                     # Read per notice: a failed send whose row DID land (a live
                     # transport error after the append) is seen on the next pass.
                     if receipt not in obligations.members(root, "pause_notice_receipts"):
+                        text, said = _pause_notice(notice)
                         message_bus.send_with_budget(
-                            chat_id, notice_text(notice), task_id=task_id, role="system",
+                            chat_id, text, task_id=task_id, role="system",
                             system_type="task_pause_notice", narration=False, require_write=True,
                             ensure_record_boundary=True,
                             progress_meta={**{k: event[k] for k in ("root_task_id", "parent_task_id") if k in event},
-                                           "pause_reason": notice.get("reason"), "card_row": "timeline", "card_row_id": identity},
+                                           "pause_reason": notice.get("reason"), "card_row": "timeline", "card_row_id": identity,
+                                           **said},
                         )
                     if stop_requested is not None and stop_requested():
                         return

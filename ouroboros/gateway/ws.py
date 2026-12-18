@@ -17,7 +17,7 @@ from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from ouroboros import chat_uploads
+from ouroboros import chat_uploads, host_notice
 from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.config import DATA_DIR
 from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
@@ -476,27 +476,47 @@ async def _dispatch_extension_message(
     return True
 
 
-def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, reason: str = "",
-                           reason_code: str = "") -> str:
-    """The refusal of this socket's frame; it names that frame so only its Sending settles.
-    ``reason`` says why the frame was not accepted, without exposing internal errors; ``reason_code``, given only for
-    a refusal a page must tell apart (``_RoomWordLapsed``, ``message_ingress.ModelChoiceChanged``), is that typed cause."""
-    return json.dumps({
+# These refusals bypass the bus, so the language generator picks up their templates from the catalog, and the
+# browser projects them. The receive loop never touches language settings or memory: even a passive read can
+# block on disk before the next /panic. The warning marks stay in the original content for older readers.
+WS_NOTICE_TEMPLATES = {
+    "ws_initializing": "System is still initializing. Please wait a moment and try again.",
+    "ws_store_busy": "Your message was not saved: the dialogue store is busy. Please send it again.",
+    "ws_quote_unavailable": "The quoted message is unavailable. Retry or clear the quote.",
+    "ws_quote_not_authored": "This message has no text you can quote. Clear the quote or select another passage.",
+    "ws_send_conflict": "This send already belongs to a different message. Send these words as a new message.",
+    "ws_room_word_lapsed": "Your message was not saved: Ouroboros could not confirm this room just now. This tab keeps it.",
+    "ws_profile_mismatch": ("This page was opened under a different data profile; the message was not saved. "
+                            "Reload the page to continue."),
+}
+_WS_WARNING_MARKED = frozenset({"ws_initializing", "ws_store_busy", "ws_room_word_lapsed", "ws_profile_mismatch"})
+
+
+def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, kind: str = "ws_initializing",
+                           reason: str = "", reason_code: str = "", said: dict | None = None) -> str:
+    """Correlate a refused send; its reason_code still controls recovery independently of its notice words."""
+    if not reason:
+        text, said = host_notice.phrase(kind, WS_NOTICE_TEMPLATES[kind])
+        reason = "⚠️ " + text if kind in _WS_WARNING_MARKED else text
+    row: dict[str, Any] = {
         "type": "chat", "chat_id": chat_id,
         "role": "system", "system_type": "initialization_notice",
-        "content": reason or "⚠️ System is still initializing. Please wait a moment and try again.",
+        "content": reason,
         "ts": utc_now_iso(),
         **({"client_message_id": client_message_id} if client_message_id else {}),
         **({"reason_code": reason_code} if reason_code else {}),
-    })
+    }
+    if said:
+        row.update(said)
+    return json.dumps(row)
 
 
 def _no_bridge_notice(websocket: WebSocket, client_message_id: str, chat_id: int) -> str:
     """The notice for a chat frame that arrived before the dialogue opened."""
     from ouroboros.server_liveness import boot_notice
 
-    return _initialization_notice(client_message_id, chat_id,
-                                  reason=boot_notice(getattr(websocket.app, "state", None)))
+    reason, said = boot_notice(getattr(websocket.app, "state", None))
+    return _initialization_notice(client_message_id, chat_id, kind="", reason=reason, said=said)
 
 
 async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None, accept,
@@ -520,23 +540,28 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
         from supervisor.message_ingress import ClientMessageIdConflict, ModelChoiceChanged
 
         busy = isinstance(exc, StoreBusy) or isinstance(exc.__cause__, StoreBusy)
-        reason = "⚠️ Your message was not saved: the dialogue store is busy. Please send it again." if busy else ""
-        code = ""
+        kind = "ws_store_busy" if busy else "ws_initializing"
+        reason = code = ""
+        said = None
         if isinstance(exc, ReplyExcerptUnavailable):
-            reason = "The quoted message is unavailable. Retry or clear the quote."
+            kind = "ws_quote_unavailable"
         elif isinstance(exc, ReplyExcerptNotAuthored):
-            reason = "This message has no text you can quote. Clear the quote or select another passage."
+            kind = "ws_quote_not_authored"
         elif isinstance(exc, ClientMessageIdConflict):
-            reason = "This send already belongs to a different message. Send these words as a new message."
+            kind = "ws_send_conflict"
         elif isinstance(exc, ModelChoiceChanged):
+            from ouroboros.composer_cognition import MODEL_CHOICE_NOTICE_TEMPLATES
             reason, code = str(exc), exc.reason_code
+            for notice_code, template in MODEL_CHOICE_NOTICE_TEMPLATES.items():
+                if reason == template:
+                    said = host_notice.fields(notice_code, template=template)
+                    break
         elif isinstance(exc, _RoomWordLapsed):
-            reason = ("⚠️ Your message was not saved: Ouroboros could not confirm this room just now. "
-                      "This tab keeps it.")
+            kind = "ws_room_word_lapsed"
             code = exc.reason_code
         try:
-            await websocket.send_text(_initialization_notice(client_message_id, chat_id, reason=reason,
-                                                             reason_code=code))
+            await websocket.send_text(_initialization_notice(client_message_id, chat_id, kind=kind, reason=reason,
+                                                             reason_code=code, said=said))
         except Exception:
             _LIFECYCLE_LOG.log(log, logging.DEBUG, "WebSocket closed before its chat failure notice", exc_info=True)
 
@@ -667,8 +692,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                         if _profile_scope_mismatch(connection.profile_scope, claimed_scope):
                             await websocket.send_text(_initialization_notice(
                                 str(msg.get("client_message_id") or ""), thread_id,
-                                reason="⚠️ This page was opened under a different data profile; the message "
-                                       "was not saved. Reload the page to continue."))
+                                kind="ws_profile_mismatch"))
                             continue
                         client_surface = normalize_client_surface(msg.get("client_surface"))
                         task_metadata: dict[str, Any] = {

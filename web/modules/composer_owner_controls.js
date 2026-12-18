@@ -398,18 +398,28 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
     const arcs = Array.from(el.querySelectorAll('.chat-context-arc'));
     const dot = el.querySelector('.chat-context-choice');
     const current = () => contextModeOf(el.dataset.contextMode);
-    const chosen = () => segs.find((seg) => seg.dataset.mode === current());
+    const option = (mode) => segs.find((seg) => seg.dataset.mode === mode);
+    const chosen = () => option(current());
+    // Reuse the option's rendered label, including its scoped pins. The row's text observer
+    // already relayouts (and resays) the control whenever the overlay changes a segment.
+    const modeWord = (mode) => option(mode)?.querySelector('.chat-seg-text')?.textContent || CONTEXT_LABELS[mode] || '';
     let capsule = null;
     let named = '';  // the word the value says (an overlay may have translated it)
     // The modes this page last saw this room's works' requests sent in (context_observation.js); a choice never paints it.
     let observation = UNKNOWN_CONTEXT;
-    let shown = contextShown(observation, current());
+    let shown = contextShown(observation, current(), modeWord);
 
     function render() {
         const mode = current();
         const open = Boolean(capsule?.isOpen());
-        shown = contextShown(observation, mode);
-        if (named !== shown.word) { named = shown.word; value.textContent = shown.word; }
+        shown = contextShown(observation, mode, modeWord);
+        // Only an observed mode borrows a rendered option. Mixed and unknown remain distinct.
+        const observed = CONTEXT_MODES.includes(shown.actual);
+        if (named !== shown.word || observed !== value.hasAttribute('data-i18n-skip')) {
+            value.toggleAttribute('data-i18n-skip', observed);
+            named = shown.word;
+            value.textContent = named;
+        }
         el.dataset.contextActual = shown.actual;
         el.dataset.contextDiffers = String(shown.differs);
         for (const arc of arcs) arc.setAttribute('data-lit', String(shown.lit.includes(arc.dataset.arc)));
@@ -435,7 +445,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
     const say = (preview) => {
         const mode = CONTEXT_MODES.includes(preview) ? preview : current();
         const missed = mode === 'low' ? lowMissedOf(observation.latest) : '';  // Low's meaning, as this room met it
-        return { word: CONTEXT_LABELS[mode], text: missed || CONTEXT_MEANINGS[mode], fact: shown.fact };
+        return { word: modeWord(mode), wordLocalized: true, text: missed || CONTEXT_MEANINGS[mode], fact: shown.fact };
     };
     let saving = null, lastOk = true, destroyed = false;
     function choose(mode) {

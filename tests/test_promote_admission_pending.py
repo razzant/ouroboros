@@ -74,7 +74,7 @@ def test_an_unconfirmed_promote_reads_as_a_pending_admission(tmp_path, _short_co
     assert "unknown or not yet registered" in _get_task_result(ctx, "never-promoted")
 
 
-def _record_body(root, *, lag):
+def _record_body(root, *, lag, lanes=None, active=None):
     """The body as the supervisor records it: a published queue (the owner's task and a correspondent's
     Presence turn running, two waiting, a started pool) stamped 4 s ago and a ``supervisor_load`` row 40 s ago."""
     from datetime import datetime, timedelta, timezone
@@ -90,32 +90,58 @@ def _record_body(root, *, lag):
                     {"id": "speaker-1", "task": {"id": "speaker-1", "_presence_turn": True}}],
         "pending": [{"id": "w1", "task": {"id": "w1"}}, {"id": "w2", "task": {"id": "w2"}}],
         "worker_total": 2, "lane_carrier_total": 1})
-    append_jsonl(root / "logs" / "supervisor.jsonl", {"ts": (now - timedelta(seconds=40)).isoformat(),
-                                                      "type": "supervisor_load", "window_sec": 60.0,
-                                                      "max_event_lag_sec": lag})
+    load = {"ts": (now - timedelta(seconds=40)).isoformat(), "type": "supervisor_load", "window_sec": 60.0,
+            "max_event_lag_sec": lag}
+    if lanes is not None:
+        load["lanes"] = lanes
+    if active is not None:
+        load["telemetry_active"] = active
+    append_jsonl(root / "logs" / "supervisor.jsonl", load)
 
 
 _CLOCK = r"at (\d\d-\d\d )?\d\d:\d\d UTC"
 
 
-def test_a_live_unconfirmed_promote_says_its_measured_wait_and_the_body_as_recorded(tmp_path, _short_confirmation_window):
-    """The receipt that said "Accepted" says what is known: not confirmed yet, the wait it measured, the
-    queue's counts at the snapshot's own clock (a correspondent's Presence turn is not the owner's work)
-    and the newest load row's worst event wait in its window, each dated by its source; no verdict."""
+@pytest.mark.parametrize("lag,lanes,load_line", [
+    pytest.param(312.5, None, "max observed queue wait 312.5 s (60.0 s window, all lanes); "
+                 "per-lane waits and backlog unknown", id="legacy-aggregate"),
+    pytest.param(None, None, "max observed queue wait unknown (60.0 s window, all lanes); "
+                 "per-lane waits and backlog unknown", id="legacy-unmeasured"),
+    pytest.param(0.4, {"control": {"depth": 2, "oldest_age_sec": 900.0, "max_lag_sec": 0.0},
+                       "telemetry": {"depth": 1200, "oldest_age_sec": 4000.0, "max_lag_sec": 0.4}},
+                 "max observed queue waits (60.0 s window) and backlog at sample: control wait 0.0 s, "
+                 "queued 2, oldest 900.0 s; telemetry wait 0.4 s, queued 1200, oldest 4000.0 s", id="two-lanes"),
+    pytest.param(0.4, {"control": {"depth": 2, "max_lag_sec": 0.4}, "telemetry": None},
+                 "max observed queue waits (60.0 s window) and backlog at sample: control wait 0.4 s, "
+                 "queued 2, oldest unknown; telemetry wait unknown, queued unknown, oldest unknown", id="partial-lanes"),
+])
+def test_a_live_unconfirmed_promote_says_its_measured_wait_and_the_body_as_recorded(
+    tmp_path, _short_confirmation_window, lag, lanes, load_line,
+):
+    """The receipt keeps confirmation, task counts and per-lane waits apart, each dated by its own source."""
     from ouroboros.tools.control_routing import _start_task
 
-    _record_body(tmp_path, lag=312.5)
+    _record_body(tmp_path, lag=lag, lanes=lanes)
     ctx = _promote_ctx(tmp_path, _DeadQueue())
     out = _start_task(ctx, "Continue the racer", title="Racer continuation", workspace="none")
     task_id = ctx.event_queue.events[0]["task_id"]
     assert out.startswith(f"Not confirmed yet: separate task {task_id} is waiting to start. "
                           "Its complete intent is durable; admission to "), out
     assert re.search(r"is pending \(live\)\. No confirmation came in \d+\.\d s of waiting\. Queue as recorded "
-                     + _CLOCK + r" \(\d+\.\d s old\): 1 running, 2 waiting\. Newest server load row " + _CLOCK
-                     + r": events waited up to 312\.5 s for the supervisor in its 60\.0 s window\. "
+                     + _CLOCK + r" \(\d+\.\d s old\): 1 running, 2 waiting\. Server load as recorded "
+                     + _CLOCK.removeprefix("at ") + ": " + re.escape(load_line) + r"\. "
                      r"A \[ROUTING_RECEIPTS\] row reports its recorded outcome\.", out), out
     assert out.endswith(f"Use get_task_result({task_id}) to reconcile it before an explicit retry.")
     assert "Accepted" not in out and "behind" not in out
+
+
+def test_unconfirmed_admission_reports_a_taken_telemetry_batch_with_empty_manager(tmp_path, _short_confirmation_window):
+    from ouroboros.tools.control_routing import _start_task
+
+    _record_body(tmp_path, lag=None, lanes={"telemetry": {"depth": 0}},
+                 active={"kind": "log_event", "elapsed_sec": 120.0, "unserved": 2})
+    out = _start_task(_promote_ctx(tmp_path, _DeadQueue()), "Continue the racer", title="Racer", workspace="none")
+    assert "telemetry wait unknown, queued 0; telemetry batch: log_event running for 120.0 s, 2 more taken and waiting" in out
 
 
 def test_the_start_task_schema_says_what_its_receipt_says():

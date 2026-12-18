@@ -16,7 +16,7 @@ import re
 import stat
 import unicodedata
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.machinery import all_suffixes
 from pathlib import Path
 import subprocess
@@ -25,7 +25,7 @@ from time import monotonic
 from typing import Any, Callable, Dict, Literal, Optional, Tuple
 
 from ouroboros.confined_files import native_name
-from ouroboros.git_observation import git_output_line, local_git_objects, merge_head_record
+from ouroboros.git_observation import git_output_line, local_git_objects, merge_head_record, nul_git_rows
 from ouroboros.git_selection import BOOT_CHECKOUT_TIMEOUT_SEC
 from ouroboros.platform_layer import IS_WINDOWS
 
@@ -227,15 +227,6 @@ def _reader_git(git, *args: str, input_data: bytes | None = None) -> bytes:
     return raw
 
 
-def _nul_git_rows(raw: bytes) -> list[bytes]:
-    if not raw:
-        return []
-    rows = raw[:-1].split(b"\0")
-    if not raw.endswith(b"\0") or b"" in rows:
-        raise ValueError("incomplete Git path inventory")
-    return rows
-
-
 def _inert_root_names(paths: list[bytes]) -> list[str]:
     """Use the actual path for I/O; reject aliases rather than normalizing a name to use it."""
     names, spellings = [], set()
@@ -254,11 +245,11 @@ def _inert_root_names(paths: list[bytes]) -> list[str]:
 def _reader_untracked_paths(git) -> list[bytes]:
     # Hidden index changes and gitlinks can invalidate a reset proof.
     # A tracked symlink can make a restored note importable.
-    for row in _nul_git_rows(_reader_git(git, "ls-files", "--stage", "-v", "-z")):
+    for row in nul_git_rows(_reader_git(git, "ls-files", "--stage", "-v", "-z")):
         header, _, path = row.partition(b"\t")
         if not path or not re.fullmatch(rb"H 100(?:644|755) " + _OID + rb" 0", header):
             raise ValueError("the index has entries not proved ordinary")
-    rows = _nul_git_rows(_reader_git(
+    rows = nul_git_rows(_reader_git(
         git, "-c", "core.ignoreStat=false", "-c", "core.checkStat=default", "-c", "core.trustctime=true",
         "-c", f"core.filemode={'false' if IS_WINDOWS else 'true'}", "status", "--porcelain=v1", "-z",
         "--untracked-files=all", "--ignore-submodules=none", "--no-renames"))
@@ -300,7 +291,7 @@ def inert_bootstrap_checkout(git, repo: Path, branch: str, before_head: str) -> 
             return False
         paths = _reader_untracked_paths(git)
         # Unlike status, this inventory shows directory entries clean -fd could remove, even empty ones.
-        cleanable = _nul_git_rows(_reader_git(git, "ls-files", "--others", "--exclude-standard", "--directory", "-z"))
+        cleanable = nul_git_rows(_reader_git(git, "ls-files", "--others", "--exclude-standard", "--directory", "-z"))
         if not paths or sorted(paths) != sorted(cleanable):
             return False
         for name in _inert_root_names(paths):
@@ -331,7 +322,7 @@ def inert_boot_stash(git, repo: Path, stash: str, landed: str | None) -> bool:
         if len(parents) != 3 or len(set(trees)) != 1 or not all(re.fullmatch(_OID, oid) for oid in rows):
             return False
         paths, blobs = [], []
-        for row in _nul_git_rows(_reader_git(git, "ls-tree", "-z", f"{stash}^3")):
+        for row in nul_git_rows(_reader_git(git, "ls-tree", "-z", f"{stash}^3")):
             header, _, path = row.partition(b"\t")
             match = re.fullmatch(rb"100644 blob (" + _OID + rb")", header)
             if not path or not match:
@@ -367,10 +358,56 @@ def stash_recovery_command(stash_sha: str) -> str:
     return f"git stash apply {stash_sha}"
 
 
-def stash_recovery_note(stash_sha: str) -> str:
-    return (f"the original local changes remain in stash {stash_sha[:12]} "
-            "and current files should be inspected before "
-            f"recovering with `{stash_recovery_command(stash_sha)}`")
+def _manual_stash_advice(stash_sha: str) -> str:
+    return f" and current files should be inspected before recovering with `{stash_recovery_command(stash_sha)}`"
+
+
+def stash_recovery_note(stash_sha: str, *, offer_apply: bool = False) -> str:
+    return f"the local changes remain in stash {stash_sha}" + (_manual_stash_advice(stash_sha) if offer_apply else "")
+
+
+def recorded_stash_note(stash_sha: str, note: str) -> str:
+    """A saved note is past evidence; an earlier command is not advice for the current files."""
+    if not stash_sha:
+        return note
+    advice = _manual_stash_advice(stash_sha)
+    identity = "local changes remain in stash "  # The released prefix also has "original".
+    return note.replace(f"{identity}{stash_sha[:12]}{advice}", identity + stash_sha).replace(advice, "")
+
+
+@dataclass(frozen=True)
+class StashRestoreResult:
+    """Effect, not a success-shaped note: only complete outcomes may clear a tx."""
+
+    status: Literal["not_needed", "restored", "preserved", "incomplete"]
+    note: str = ""
+    evidence: Dict[str, Any] = field(default_factory=dict)
+    manual_apply_safe: bool = False  # current proof, never restored from the marker
+
+    @property
+    def complete(self) -> bool:
+        return self.status != "incomplete"
+
+
+def stash_recovery_details(tx: Dict[str, Any], note: str) -> str:
+    """Name the existing archive in recovery details even when Git put work back."""
+    if isinstance(path := tx.get("stash_rescue_path"), str) and path:
+        # Tracked-only snapshots have no untracked directory.
+        raw = Path(path) / "untracked"
+        return (f"{note}\nRescue snapshot: {path}. Original copies of any rescued untracked files are under "
+                f"{raw}; Git can normalize names or contents when applying a stash.").strip()
+    return note
+
+
+def stash_restore_disclosure(tx: Dict[str, Any], result: StashRestoreResult) -> Dict[str, Any]:
+    note = stash_recovery_details(tx, result.note)
+    disclosure = {"stash_note": note, "stash_restore_status": result.status} if note else {}
+    if result.status == "preserved":
+        if result.evidence.get("interrupted"):
+            disclosure["stash_interrupted"] = True
+        elif result.manual_apply_safe and tx.get("stash_sha"):
+            disclosure.update(stash_command=stash_recovery_command(str(tx["stash_sha"])), stash_interrupted=False)
+    return disclosure
 
 
 def rollback_incomplete(tx: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
@@ -510,30 +547,27 @@ def reestablish_merge_head(tx: Dict[str, Any]) -> None:
 def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
     """Say the observed outcome and verified stash status, keeping raw details off the lead.
 
-    A deferred rollback only recorded its switch. A kept stash (Q1=C) adds its exact command;
-    an incomplete restore stays the next start's to finish, and sends nobody to Git by hand.
+    A deferred rollback only recorded its switch. The command for a kept stash is optional:
+    unsafe restores disclose the reason, and incomplete restores stay the next start's to finish.
     """
-    from ouroboros.host_notice import fields
+    from ouroboros.host_notice import fields, managed_update_source
 
     outcome = str((result.get("observed") or {}).get("outcome") or "")
     if result.get("rollback_deferred") is True:
-        lead, code = "The last update will be rolled back as the app restarts", "managed_update_rollback_recorded"
+        code = "managed_update_rollback_recorded"
     elif result.get("rolled_back") is True or outcome == "rolled_back":
-        lead, code = "The last update was rolled back", "managed_update_rolled_back"
+        code = "managed_update_rolled_back"
     elif outcome == "not_applied":
-        lead, code = "The last update was not applied", "managed_update_not_applied"
+        code = "managed_update_not_applied"
     elif result.get("finalized") is True and outcome in ("", "applied"):
-        lead, code = "The update is in place", "managed_update_finalized"
+        code = "managed_update_finalized"
     else:
-        lead, code = "The last update did not finish cleanly", "managed_update_unfinished"
+        code = "managed_update_unfinished"
     status = str(result.get("stash_restore_status") or "")
-    tail = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
-            "preserved": "; Git kept your local changes aside, so they are not lost."}.get(
-        status, "; your local changes have not been put back yet.")
     command = str(result.get("stash_command") or "") if status == "preserved" else ""
     step = ("inspect_then_restore_kept_changes" if result.get("stash_interrupted") else "restore_kept_changes") if command else ""
-    return {"text": lead + tail, "progress_meta": fields(code, step=step, details=str(result.get("stash_note") or ""),
-                                                         instruction=command)}
+    return {"text": managed_update_source(code, status), "progress_meta": fields(
+        code, step=step, details=str(result.get("stash_note") or ""), instruction=command)}
 
 
 def rollback_to_version(tag_or_sha: str, reason: str = "manual_rollback") -> Tuple[bool, str]:
@@ -544,6 +578,7 @@ def rollback_to_version(tag_or_sha: str, reason: str = "manual_rollback") -> Tup
     """
     from ouroboros.store_switch import UnappliedCheckout
     from supervisor import git_ops as _g
+    from supervisor.git_ops_rescue import ignored_transition_refusal
 
     # Ref preservation and rescue copy evidence, but cannot replace working
     # source. Only the reset below enters the uncertain tree-effect boundary.
@@ -551,6 +586,10 @@ def rollback_to_version(tag_or_sha: str, reason: str = "manual_rollback") -> Tup
         rc, target_sha, error = _g.git_capture(["git", "rev-parse", "--verify", f"{tag_or_sha}^{{commit}}"])
         if rc != 0:
             return UnappliedCheckout(False, f"Cannot resolve {tag_or_sha}: {error}")
+        # Before the snapshot, whose stash commit would archive an ignored file that the index already dropped.
+        if at_risk := ignored_transition_refusal(target_sha, via_head=False):
+            return UnappliedCheckout(False, "Git-ignored files could not be kept safe; checkout was left "
+                                           f"unchanged: {at_risk}")
         keep_ok, keep_branch = _g.preserve_local_ref_branch("HEAD", prefix="rollback-keep")
         if not keep_ok:
             return UnappliedCheckout(False, f"Could not preserve current HEAD before rollback: {keep_branch}")

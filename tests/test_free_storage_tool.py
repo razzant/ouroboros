@@ -499,7 +499,7 @@ def _exercise_deferred_exact_free(tmp_path, monkeypatch, change, refusal):
     assert (queued["status"], queued["transport"], queued["receipt"]) == ("queued", "deferred", {})
     assert len(ctx.pending_events) == 1 and not bus.drain(1)
     drain_pending_events(ctx, lambda event: endpoint.put({**event, "worker_id": 5}))
-    ((frame, _, _),) = bus.drain(1)
+    ((frame, _, _, _),) = bus.drain(1)
     assert not ctx.pending_events and not bus.drain(1)
     assert (frame["type"], frame["request_id"], frame["task_id"]) == ("free_storage_plan", rid, tid)
     assert (frame["chat_id"], frame["_is_direct_chat"], frame["root_task_id"]) == (1, True, tid)
@@ -1129,7 +1129,7 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
             drain_pending_events(ctx, lambda row: endpoint.put({**row, "worker_id": 5}))
         elif lane == "worker":
             drain_pending_events(ctx, lambda row: endpoint.put({**row, "worker_id": 6}))
-        ((frame, _, _),) = bus.drain(1)
+        ((frame, _, _, _),) = bus.drain(1)
         assert frame["request_id"] == answer["request_id"]
         if "plan_id" not in args:
             assert type(frame["dry_run"]) is bool

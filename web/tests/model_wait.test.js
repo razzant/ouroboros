@@ -6,6 +6,7 @@ import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { setup as setupSettingsDom } from './dashboard_dom_fixture.js';
 import { room } from './work_fixture.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 
 const row = (patch = {}) => ({ wait_id: 'wait-light', revision: 1, task_attempt: 1,
     role: 'light', model: 'claudexor::source-a=same-model', source: 'source-a',
@@ -184,6 +185,75 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     controller.observe('task', { model_waits: { 'wait-light': row({ revision: 3, state: 'resolved' }) } });
     assert.deepEqual(tone(), [false, false, 'live']);
     assert.equal(controller.shownAt('task', 'wait-light'), null, 'a resolved wait has no row left to host');
+});
+
+test('localized wait decision words repaint without touching the picker, focus, controls or I/O', async () => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl); env.mount.append(root);
+    let reads = 0, sends = 0;
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async () => { reads++; return { _meta: { connections: [] }, items: [], model_sources: [] }; },
+        send: async () => { sends++; throw new Error('raw transport'); } });
+    const note = 'Request accepted; waiting for the task to apply it.';
+    try {
+        const ru = { language: 'ru', entries: { [note]: { text: 'Запрос принят.' },
+            '{model} · {access}': { text: '{access}: {model}' }, 'Account: {id}': { text: 'Профиль {id}' } } };
+        applyPayload(ru);
+        controller.observe('task', { model_waits: { 'wait-light': row() } });
+        const view = controller.shownAt('task', 'wait-light');
+        const get = (name) => view.querySelector(`[data-wait-${name}]`);
+        assert.equal(get('model').textContent, 'Профиль personal: same-model');
+        get('change').click(); await settlePost();
+        const editor = view.querySelector('[data-model-role-model]');
+        assert.ok(editor);
+        editor.value = 'MY literal draft'; editor.focus();
+        get('persist').checked = true;
+        let checkedWrites = 0;
+        let checked = get('auto').checked;
+        Object.defineProperty(get('auto'), 'checked', { get: () => checked, set: value => { checkedWrites++; checked = value; } });
+        const readsBefore = reads;
+        applyPayload({ language: 'en' });
+        assert.equal(get('model').textContent, 'same-model · Account: personal');
+        assert.equal(get('picker').hidden, false);
+        assert.equal(view.querySelector('[data-model-role-model]'), editor);
+        assert.equal(document.activeElement, editor);
+        assert.equal(editor.value, 'MY literal draft');
+        assert.equal(get('persist').checked, true);
+        assert.equal(checkedWrites, 0, 'the language paint never re-applies the checkbox state');
+        assert.deepEqual([reads, sends], [readsBefore, 0]);
+        controller.forget('task');
+        controller.observe('task', { model_waits: { 'wait-light': row({ pending_action: { request_id: 'accepted', revision: 1, action: 'retry' } }) } });
+        const accepted = root.querySelector('[data-wait-notice]');
+        assert.equal(accepted.textContent, note);
+        applyPayload(ru);
+        assert.equal(root.querySelector('[data-wait-notice]'), accepted);
+        assert.equal(accepted.textContent, 'Запрос принят.');
+        assert.ok(!pendingMisses().some(key => key.includes('model_wait.') || key === 'Retry request'));
+    } finally { controller.destroy(); restoreDom(env.prior); applyPayload(prior); }
+});
+
+test('a code-only memory still resolves the review-portal wait words d8347fa8 keyed', async () => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.dataset.portal = '1'; root.append(timelineEl); env.mount.append(root);
+    const controller = createModelWaitController({ chatId: 1, getRecord: () => ({ root, timelineEl, finished: false }),
+        store: { snapshot: {}, accountsKnown: true, subscribe: () => () => {} },
+        read: async () => ({ _meta: { connections: [] }, items: [], model_sources: [] }),
+        send: async () => { throw new Error('raw transport'); } });
+    const pending = 'Request accepted. Check its outcome in the project.';
+    try {
+        applyPayload({ language: 'ru', entries: { 'code:model_wait.review_pending_project':
+            { text: 'Запрос принят. Проверьте результат в проекте.', source: pending, provenance: 'generated' } } });
+        controller.observe('task', { model_waits: { 'wait-light': row({ model_wait_owner_id: 'rev-1',
+            review_operation: { owner_id: 'rev-1', retry_key: 'rk', slot_id: 's1' },
+            pending_action: { request_id: 'accepted', revision: 1, action: 'retry' } }) } });
+        const notice = controller.shownAt('task', 'wait-light')?.querySelector('[data-wait-notice]');
+        assert.ok(notice, 'the review-portal wait mounts its view');
+        assert.equal(notice.textContent, 'Запрос принят. Проверьте результат в проекте.');
+        assert.ok(!pendingMisses().includes(pending), 'a resolved code is not a miss');
+    } finally { controller.destroy(); restoreDom(env.prior); applyPayload(prior); }
 });
 
 test('a spent Kimi Code window reads as a membership limit with a manual retry; other refusals keep their words', (t) => {

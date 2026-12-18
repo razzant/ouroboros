@@ -773,11 +773,12 @@ def _caption_for_block(
     if getattr(ctx, "cached_captions_only", False):
         return "", "no new caption is generated while resuming an unresolved round"
     call_id = new_call_id("vision_caption")
+    task_attempt = getattr(ctx, "task_attempt", None)
     prompt_ref = {}
 
-    def operation(phase: str) -> None:
+    def operation(phase: str, **facts: Any) -> None:
         emit_cognitive_operation_event(event_queue, task_id=task_id, operation_id=call_id, phase=phase,
-                                       kind="vlm", task_attempt=getattr(ctx, "task_attempt", None))
+                                       kind="vlm", task_attempt=task_attempt, **facts)
 
     operation("started")
     # Receipts are BOOKKEEPING and live OUTSIDE the caption-producing try: a
@@ -812,6 +813,7 @@ def _caption_for_block(
             **({"caller_dispatch_deadline_ts": deadline_ts - reserve}
                if isinstance(deadline_ts, (int, float)) and not isinstance(deadline_ts, bool) else {}),
         )
+        response_received_at = utc_now_iso()
     except Exception as exc:
         from ouroboros.llm_claudexor import propagate_model_error
         propagate_model_error(exc)
@@ -834,7 +836,8 @@ def _caption_for_block(
         from ouroboros.pricing import emit_llm_usage_event
 
         cost = float(usage["cost"]) if isinstance(usage, dict) and usage.get("cost") is not None else None
-        emit_llm_usage_event(event_queue, task_id, model, usage, cost, category="task", source="vision_caption")
+        emit_llm_usage_event(event_queue, task_id, model, {**usage, "llm_call_id": call_id}, cost,
+                             category="task", source="vision_caption", response_received_at=response_received_at)
     except Exception:
         pass
     caption = str(text or "").strip()
@@ -852,7 +855,7 @@ def _caption_for_block(
             )
         except Exception:
             log.warning("vision caption response receipt failed", exc_info=True)
-    operation("finished")
+    operation("finished", response_received_at=response_received_at)
     if not caption:
         return "", f"{model} returned an empty caption"
     if key:

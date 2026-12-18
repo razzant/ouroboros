@@ -103,13 +103,16 @@ def test_the_pause_door_and_the_exact_pause_take_a_moved_text_turn_only(root):
 @pytest.mark.parametrize("card_unavailable", [False, True])
 def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_carrier_slot(
         root, monkeypatch, executions, card_unavailable):
-    from ouroboros import budget_pause as bp
+    from ouroboros import budget_pause as bp, presence_carrier
+    from ouroboros.gateway.projects import _owner_task_origin
     from ouroboros.presence_events import PresenceTurnError
+    from ouroboros.projects_registry import bind_task_to_project
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.task_results import load_task_result
     from ouroboros.task_store import patch_document
     from supervisor import park_confirmation, queue as q, restart_retention, workers
-    from supervisor.events import _handle_budget_pause
+    from supervisor.event_observation import ObservedEventQueue
+    from supervisor.events import dispatch_event
 
     seed, built = _seed_and_built(root)
     tid = built["id"]
@@ -121,13 +124,39 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     patch_document(root, tid, lambda current: {**current, "metadata": built["metadata"], "presence_continuation": {
         "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
         "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
+    binding = bind_task_to_project(root, tid, PROJECT, origin=_owner_task_origin(root, tid))
+    project_chat = int(binding["project_chat_id"])
+    assert project_chat != built["chat_id"]
     registry, execution, released = executions(tid)
     # The normal publisher is available, but must not race the next carrier frame.
     monkeypatch.setattr("supervisor.queue_publication.writer_alive", lambda: True)
-    event = {key: value for key, value in bp.pause_event(built, pause).items() if key != "worker_id"}  # the carrier's
+    bus = ObservedEventQueue()
+    bus.put({"type": "send_message", "is_progress": True, "task_id": "neighbor", "chat_id": project_chat,
+             "text": "Independent progress"})
+    bus.put({"type": "send_message", "is_progress": True, "task_id": tid, "chat_id": built["chat_id"],
+             "text": "Before the park"})
+    monkeypatch.setattr(presence_carrier, "_record_yield", lambda *_a: None)  # the stored envelope above
+    monkeypatch.setattr(presence_carrier, "_hold_until_settled", lambda *_a: None)  # no carrier wait loop
+    returned = [bp.pause_event(built, pause)]
+    presence_carrier.park_moved_turn(
+        root, built, returned, agent=None, lease=None, event=_event(),
+        identity=built["metadata"]["presence_event_identity"], sink=lambda rows: bus.put(rows[0]),
+    )
+    assert not returned
     sup = _supervisor_ctx(root, workers, q, [], [])
     sup.publish_queue_snapshot = q.publish_queue_snapshot
     observed = []
+    sent = []
+    sup.send_with_budget = lambda chat, text, **kw: sent.append((chat, text, kw["task_id"]))
+
+    [(early, *_)] = bus.drain(1)
+    assert early["type"] == "send_message" and early["task_id"] == tid
+    dispatch_event(early, sup)
+    assert sent == [(project_chat, "Before the park", tid)]
+    assert not execution.initial.done() and not execution.result.done() and tid in workers.RUNNING
+
+    [(park, *_)] = bus.drain(1)
+    assert park["type"] == "budget_pause" and park["task_id"] == tid and "worker_id" not in park
 
     def unavailable_card(*args, **kwargs):
         observed.append(kwargs.get("reason_code"))
@@ -136,7 +165,7 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     with monkeypatch.context() as fault:
         if card_unavailable:
             fault.setattr(park_confirmation, "write_task_result", unavailable_card)
-        _handle_budget_pause(event, sup)
+        dispatch_event(park, sup)
     parked = next(task for task in workers.PENDING if task["id"] == tid)
     # The queue keeps the turn's own built record: its contract and ceiling, its folder as the explicit resource,
     # its source room; never the lane seed or its admission facts. Custody moved; the carrier keeps its slot.
@@ -152,6 +181,8 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     assert (v0.value.code, v0.value.disposition, getattr(v0.value, "custody", "")) == (
         "presence_turn_parked", "retained", "queued")
     assert execution.initial.result(timeout=1).status == "continuing"
+    [(neighbor, *_)] = bus.drain(1)
+    assert neighbor["task_id"] == "neighbor"
     assert released == [] and tid in registry.live()
     assert seed["id"] == tid
     assert any(row["id"] == tid for row in load_queue_document(root, fresh=True)["pending"])

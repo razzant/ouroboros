@@ -5,9 +5,37 @@ import re
 import pytest
 
 from ouroboros import chat_chain, dialogue_store as ds, memory_forms as forms, memory_view as mv
+from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_conversation_forms import _fold_line
 from tests import _memory_inventory_shared as shared
 from tests.test_memory_waiting import _ctx, _memory_read
+
+
+def resume_import_behind_live_rows(root, monkeypatch, first, delayed, fresh):
+    """Interrupt the supported return from an older body after it reserves the delayed row's coordinate."""
+    from ouroboros import dialogue_import, store
+    from tests import _dialogue
+
+    def interrupted(*_args):
+        raise SystemExit("interrupted")
+
+    _dialogue.confirm_first_use(root)
+    dialogue_import.cutover(root)
+    ds.append(root, 'chat', first)
+    dialogue_import.export_for_older_body(root)
+    _dialogue.seed(root, live={'chat': [delayed]})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(dialogue_import, 'import_segment', interrupted)
+        with pytest.raises(SystemExit, match='interrupted'):
+            dialogue_import.cutover(root)
+    store.close_connections()
+    for row in fresh:
+        ds.append(root, 'chat', row)
+    dialogue_import.cutover(root)
+    chronicle = ChronicleStore(root)
+    assert chronicle.ensure_activated()['kind'] == 'activation'
+    assert chronicle.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 0}}).ok
+    return chronicle
 
 
 def _read_unit(root, description):
@@ -82,7 +110,7 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
 
     first_task = append(8, 'First task fact.', 'system', type='task_summary', task_id='work-a')
     first_reply = append(7, 'First stored reply.', 'out', task_id='work-a')
-    append(6, 'Foreign task fact.', 'system', type='task_summary', task_id='work-b')
+    other_task = append(6, 'Foreign task fact.', 'system', type='task_summary', task_id='work-b')
     append(5, 'Keep these owner words whole.', 'in', source='web')
     last_reply = append(4, 'Second stored reply.', 'out', task_id='work-a')
     append(3, 'Child task fact.', 'system', type='task_summary', task_id='child-a', root_task_id='work-a')
@@ -90,18 +118,20 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
                     summary_kind='terminal_root_projection', fold_read=True, wake_summary='Both replies settled.')
     # An imported arrival makes this room read by send time, even for the other rows.
     append(1, 'Imported arrival.', 'in', type='place_arrival', historical_import={'authorship': 'platform_account'})
+
     def capture(focus):
         task = {'id': 'reader01', 'chat_id': focus}
         snapshot = mv.capture_memory_view(tmp_path, task, replace(mv.ROLE_DEFAULTS['integrator'], room_id=str(focus)))
-        if focus == rooms['beta']:
-            assert f'[{last_reply} → {first_reply}] «Both replies settled.»: 2 words read and folded' in mv.render_room(snapshot)
-            from ouroboros import memory_form_facts as held_facts
-            held = held_facts.holding_room(replace(snapshot, story=[], room=None), mv.FULL_VIEW)
-            unit = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
-            assert f"from='{first_reply}', to='{last_reply}'" in unit  # the reader reads stored order, the label displays
-        return memory_composition(mv.snapshot_from_json(mv.snapshot_json(snapshot)), mv.FULL_VIEW)['blocks']['room']['parts']
+        return mv.snapshot_from_json(mv.snapshot_json(snapshot))
 
-    parts = capture(rooms['beta'])
+    remote, local = capture(rooms['beta']), capture(room)
+    printed = next(line for line in mv.render_room(remote).splitlines()
+                   if '«Both replies settled.»: 2 words read and folded' in line)
+    assert f"[memory_read(room_id='{room}', rows=true, from='{first_reply}', to='{last_reply}')]" in printed
+    held = forms.holding_room(replace(remote, story=[], room=None), mv.FULL_VIEW)
+    held_fold = next(text for _tokens, text in held['largest'] if text.startswith('read and folded,'))
+    assert f"from='{first_reply}', to='{last_reply}'" in held_fold
+    parts = memory_composition(remote, mv.FULL_VIEW)['blocks']['room']['parts']
     fold = next(s for p in parts if p['kind'] == 'conversation_fold' for s in p['sources'] if s['room_id'] == str(room))
     assert (fold['from'], fold['to'], fold['count']) == (last_reply, first_reply, 2)
     args = fold['range_read']['arguments']
@@ -109,11 +139,14 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
     ctx = _ctx(tmp_path, 'reader01')
     bounded = _memory_read(ctx, **args)
     assert all(text in bounded for text in ('First stored reply.', 'Second stored reply.', 'Keep these owner words whole.'))
+    assert _read_unit(tmp_path, held_fold) == (bounded, {k: v for k, v in args.items() if k != 'rows'})
+    assert _read_unit(tmp_path, printed) == _read_unit(tmp_path, held_fold)
     assert 'excluding owner speech' in fold['selection'] and fold['row_membership_gap']
     gist = fold['gist_source']['read']['arguments']
     assert gist == {'room_id': str(room), 'rows': True, 'from': finish, 'to': finish}
     assert 'Terminal row.' in _memory_read(ctx, **gist) and 'Terminal row.' not in bounded
-    for source_parts, kind in ((parts, 'conversation_task'), (capture(room), 'task_fact')):
+    local_parts = memory_composition(local, mv.FULL_VIEW)['blocks']['room']['parts']
+    for source_parts, kind in ((parts, 'conversation_task'), (local_parts, 'task_fact')):
         task = next(s for p in source_parts if p['kind'] == kind for s in p['sources'] if s['task'] == 'work-a')
         assert (task['first'], task['last']) == (finish, first_task)
         args = task['range_read']['arguments']
@@ -121,3 +154,224 @@ def test_map_separates_display_order_stored_bounds_and_the_finish_that_supplied_
         rows = _memory_read(ctx, **args)
         assert all(text in rows for text in ('First task fact.', 'Child task fact.', 'Terminal row.', 'First stored reply.'))
         assert 'Foreign task fact.' not in rows and 'lane-2' in task['selection'] and task['row_membership_gap']
+
+    task_line = next(line for line in mv.render_room(local).splitlines() if '; host; task work-a]' in line)
+    assert task_line.startswith('[2026-09-10T00:02:00+00:00; host; task work-a]')
+    match = re.search(r"get_task_result\(task_id='work-a'\); (row:\S+)\.\.(row:\S+?)(?:;|$)", task_line)
+    assert match and match.groups() == (first_task, finish)
+    observed = _memory_read(ctx, room_id=str(room), rows=True, task_id='work-a',
+                            **dict(zip(('from', 'to'), match.groups())))
+    assert observed == rows  # the printed full task line reads the same scope as its composition
+
+    # The final work gist is drawn at the last displayed reply, but its reader follows storage order.
+    replies = [word for word in local.room['lane1'] if word.get('work_id') == 'work-a']
+    assert [word['address'] for word in replies] == [last_reply, first_reply]
+    assert all(type(word['pos']) is int and 'reader_rank' not in word for word in replies)
+    work_level = mv.FloorLevel((('F2', ('work:work-a:final',)),))
+    shown = mv.render_room(local, work_level)
+    line = next(line for line in shown.splitlines() if '; work work-a]' in line)
+    match = re.fullmatch(r'\[(row:.+?) → (row:.+?); work work-a\] «Both replies settled\.»; 2 replies, \d+ chars', line)
+    assert match is not None, line
+    start, end = match.groups()
+    assert (start, end) == (first_reply, last_reply)
+    assert shown.index('Keep these owner words whole.') < shown.index(line)
+    assert 'First stored reply.' not in shown and 'Second stored reply.' not in shown
+    observed = _memory_read(ctx, room_id=str(room), rows=True, **{'from': start, 'to': end})
+    assert observed.index('First stored reply.') < observed.index('Second stored reply.')
+    assert 'Terminal row.' not in observed and 'Imported arrival.' not in observed
+    held = forms.holding_room(replace(local, story=[], conversations=[]), work_level)
+    unit = next(text for _tokens, text in held['largest'] if text.startswith('work gists,'))
+    assert _read_unit(tmp_path, unit) == (observed, {'room_id': str(room), 'from': start, 'to': end})
+    assert f'{first_task}..{finish}' in shown and f'{finish}..{first_task}' not in shown
+
+    # Finishes sort by presentation time here. The earlier task facts must still read their enclosing stored range.
+    task_lines = [task for task in local.room['lane2'] if task['task'] in ('work-a', 'work-b')]
+    assert {task['first'] for task in task_lines} == {finish, other_task}
+    level = mv.FloorLevel((('F1', tuple(task['first'] for task in task_lines)),))
+    count = next(line for line in mv.render_room(local, level).splitlines() if '2 earlier tasks' in line)
+    rows, args = _read_unit(tmp_path, count)
+    assert args == {'room_id': str(room), 'from': first_task, 'to': finish}
+    assert all(text in rows for text in ('First task fact.', 'Foreign task fact.', 'Child task fact.', 'Terminal row.'))
+    assert 'Imported arrival.' not in rows
+
+
+def test_fold_label_uses_literal_reader_when_a_stored_edge_is_inside_display_order(tmp_path):
+    rooms = shared.world(tmp_path)
+    room_id = 87436
+    for minute, text, direction, facts in (
+        (2, 'First in storage.', 'out', {'delegation_role': 'root'}),
+        (1, 'First by send time.', 'out', {'delegation_role': 'root'}),
+        (3, 'Last in both orders.', 'out', {'delegation_role': 'root'}),
+        (4, 'Finished.', 'system', {'type': 'task_summary', 'summary_kind': 'terminal_root_projection',
+                                    'fold_read': True, 'wake_summary': 'The three replies settled.'}),
+    ):
+        ds.append(tmp_path, 'chat', shared.msg(f'2026-09-10T00:0{minute}:00Z', text, chat_id=room_id,
+                                              direction=direction, source='presence:test', task_id='fold0001', **facts))
+    ds.append(tmp_path, 'chat', shared.msg('2026-09-10T00:00:00Z', 'Imported arrival.', chat_id=room_id,
+        source='presence:test', type='place_arrival', historical_import={'authorship': 'platform_account'}))
+    snapshot = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': rooms['beta']},
+                                      replace(mv.ROLE_DEFAULTS['integrator'], room_id=str(rooms['beta'])))
+    room = next(r for group in snapshot.conversations for r in group['rooms'] if r['room_id'] == str(room_id))
+    [fold] = room['folds']
+    line = next(line for line in mv.render_room(snapshot).splitlines()
+                if '«The three replies settled.»: 3 words read and folded' in line)
+    observed, args = _read_unit(tmp_path, line)
+    assert fold['count'] == 3 and args['from'] != fold['from'] and args['to'] == fold['to']
+    assert args == {'room_id': str(room_id), 'from': fold['stored_bounds'][0], 'to': fold['stored_bounds'][1]}
+    assert observed.index('First in storage.') < observed.index('First by send time.') < observed.index('Last in both orders.')
+    assert 'Finished.' not in observed and 'Imported arrival.' not in observed
+
+
+@pytest.mark.parametrize('same_work', [True, False])
+def test_f1_and_composition_read_late_import_by_coordinate(tmp_path, monkeypatch, same_work):
+    from ouroboros.memory_form_facts import memory_composition
+
+    first = shared.msg('2026-11-29T00:01:00Z', 'First words.')
+    delayed = shared.msg('2026-11-29T00:02:00Z', 'Earlier task fact.', direction='system',
+                         type='task_summary', task_id='older', status='completed')
+    live = {**delayed, 'ts': '2026-11-29T00:03:00Z', 'text': 'Later task fact.',
+            'task_id': 'older' if same_work else 'newer'}
+    excluded = shared.msg('2026-11-29T00:04:00Z', 'Outside the task range.')
+    resume_import_behind_live_rows(tmp_path, monkeypatch, first, delayed, [live, excluded])
+    # No time-sorted room or synthetic position overrides: the durable coordinate and ordinal really disagree.
+    assert [(row['text'], pos) for _address, row, pos in chat_chain.iter_room_rows(tmp_path, '1')] == [
+        (first['text'], 0), (delayed['text'], 3), (live['text'], 1), (excluded['text'], 2)]
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    snap = mv.snapshot_from_json(mv.snapshot_json(snap))  # same selection when read from a retained capture
+    start, end = [chat_chain.format_address(chat_chain.row_address(row)) for row in (delayed, live)]
+    level = mv.FloorLevel((('F1', tuple(task['first'] for task in snap.room['lane2'])),))
+    count = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier task' in line)
+    observed, args = _read_unit(tmp_path, count)
+    assert args == {'room_id': '1', 'from': start, 'to': end}
+    assert delayed['text'] in observed and live['text'] in observed and excluded['text'] not in observed
+    if same_work:
+        parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+        source = next(s for p in parts if p['kind'] == 'task_fact' for s in p['sources'] if s['task'] == 'older')
+        recipe = source['range_read']['arguments']
+        assert recipe == {**args, 'rows': True, 'task_id': 'older'}
+        observed = _memory_read(_ctx(tmp_path, 'reader01'), **recipe)
+        assert delayed['text'] in observed and live['text'] in observed and excluded['text'] not in observed
+
+
+def test_coalesced_notice_ranges_read_both_occurrences_after_an_interrupted_import(tmp_path, monkeypatch):
+    from ouroboros import host_notice
+    from ouroboros.memory_form_facts import memory_composition
+
+    first = shared.msg('2026-11-29T00:01:00Z', 'Before the notices.')
+    older = shared.msg('2026-11-29T00:02:00Z', 'The checkout moved.', direction='system',
+                       type='worker_readiness_notice',
+                       notice=host_notice.notice('worker_checkout_drift', step='restart', details='Moved.'))
+    middle = shared.msg('2026-11-29T00:03:00Z', 'Between the notices.')
+    later = {**older, 'ts': '2026-11-29T00:04:00Z'}
+    outside = shared.msg('2026-11-29T00:05:00Z', 'After the notices.')
+    resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, later, outside])
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    [repeat] = [word for word in snap.room['lane1'] if word.get('occurrences') == 2]
+    start, end = [chat_chain.format_address(chat_chain.row_address(row)) for row in (older, later)]
+    assert repeat['address'] == end and repeat['pos'] == 2  # the representative keeps its original ordinal
+    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+    source = next(s for p in parts for s in p['sources'] if s.get('occurrences') == 2)
+    bounds = {'room_id': '1', 'from': start, 'to': end}
+    assert source['read']['arguments'] == {**bounds, 'rows': True}
+    level = mv.FloorLevel((('F7p', (repeat['address'],)), ('F7a', ('1',))))
+    line = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier rows, oldest first' in line)
+    observed, args = _read_unit(tmp_path, line)
+    assert args == bounds and start in observed and end in observed
+    assert middle['text'] in observed and outside['text'] not in observed
+
+
+def test_the_combined_reader_for_earlier_folds_uses_coordinate_extents(tmp_path, monkeypatch):
+    def spoken(minute, words):
+        return shared.msg(f'2026-11-29T00:0{minute}:00Z', words, direction='out', task_id='speaker01',
+                          root_task_id='speaker01', delegation_role='root')
+
+    first, delayed, second, newest = [spoken(n, label) for n, label in enumerate(
+        ('Opening.', 'Delayed words.', 'Next words.', 'Newest folded words.'), 1)]
+    resume_import_behind_live_rows(tmp_path, monkeypatch, first, delayed, [second, newest])
+    assert [pos for _address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1')] == [0, 3, 1, 2]
+    for n, pos in enumerate((3, 1, 2), 5):
+        ds.append(tmp_path, 'chat', shared.msg(f'2026-11-29T00:0{n}:00Z', 'Finished.', direction='system',
+                  type='task_summary', task_id=f'fold{n}', status='completed', wake_summary=f'Fold {n}.', fold_read=True,
+                  summary_kind='terminal_root_projection', wake_summary_own=True,
+                  read_spans={'room': '1', 'spans': [[pos, pos]], 'events': [], 'messages': []}))
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    room = next(room for group in snap.conversations for room in group['rooms'] if room['room_id'] == '1')
+    assert [fold['count'] for fold in room['folds']] == [1, 1, 1]
+    line = next(line for line in _fold_line(room).splitlines() if 'earlier folds' in line)
+    observed, args = _read_unit(tmp_path, line)
+    start, end = [chat_chain.format_address(chat_chain.row_address(row)) for row in (delayed, second)]
+    assert args == {'room_id': '1', 'from': start, 'to': end}
+    assert delayed['text'] in observed and second['text'] in observed and newest['text'] not in observed
+
+
+@pytest.mark.parametrize('seal_delayed', [False, True], ids=['open', 'open-and-sealed'])
+def test_event_reader_uses_coordinate_bounds_but_keeps_ordinal_samples(tmp_path, monkeypatch, seal_delayed):
+    from ouroboros import memory_inventory as mi
+    from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.places import conversation_chat_id
+    from ouroboros.presence_bindings import conversation_key
+
+    key = conversation_key('slack', 'T1', 'C1', '1730700000.000000')
+    room_id = conversation_chat_id(key)
+    route = {'provider': 'slack', 'account_id': 'T1', 'conversation_id': 'C1',
+             'thread_id': '1730700000.000000', 'conversation_key': key}
+
+    def arrival(minute, text, actor):
+        return shared.msg(f'2026-11-29T00:0{minute}:00Z', text, chat_id=room_id, source='presence:slack',
+                          type='place_arrival', client_message_id=f'arrival-{minute}', transport={**route, 'actor': actor})
+
+    bot = {'platform_actor_id': 'B1', 'display_name': 'Tracker', 'is_bot': True}
+    delayed = arrival(2, 'Delayed bot update.', bot)
+    earlier = arrival(3, 'First by ordinal.', bot)
+    unknown = arrival(4, 'Unknown arrival.', {})
+    later = arrival(5, 'Last by coordinate.', bot)
+    outside = shared.msg('2026-11-29T00:06:00Z', 'Outside the arrival interval.', chat_id=room_id,
+                         direction='system', type='task_summary', source='presence:slack', transport=route)
+    first = shared.msg('2026-11-29T00:01:00Z', 'Outside this thread.')
+    chronicle = resume_import_behind_live_rows(tmp_path, monkeypatch, first, delayed, [earlier, unknown, later, outside])
+    entries = list(chat_chain.iter_room_rows(tmp_path, str(room_id)))
+    assert [(row['text'], pos) for _address, row, pos in entries] == [
+        (delayed['text'], 5), (earlier['text'], 1), (unknown['text'], 2), (later['text'], 3), (outside['text'], 4)]
+    first_addr, _row, first_pos = entries[0]
+    assert first_addr['hint'].get('gen') and 'seq' not in first_addr['hint']
+    if seal_delayed:
+        page = chronicle.publish_page(room_id=str(room_id), text='An earlier update.', author=shared.MIND,
+                                      covers={'rows': [first_addr['row_sha256']], 'stream_span': [first_pos, first_pos]})
+        assert page.ok, page
+
+    task = {'id': 'reader01', 'chat_id': 1}
+    spec = replace(mv.ROLE_DEFAULTS['integrator'], room_id='1')
+    start, end = [chat_chain.format_address(e[0]) for e in (entries[0], entries[3])]
+
+    def check():
+        snap = mv.capture_memory_view(tmp_path, task, spec)
+        group = next(g for g in snap.conversations if g['key'] == 'slack:T1:C1')
+        [room] = group['rooms']
+        assert not room['engaged'] and not room['overheard'] and not room['words']
+        event = room['events']
+        assert event['count'] == 4 and event['unknown_count'] == 1 and event['unknown_chars'] == len(unknown['text'])
+        assert [event[k]['opening'] for k in ('first', 'last', 'unknown_first')] == [
+            earlier['text'], delayed['text'], unknown['text']]
+        assert event['last']['pos'] == 5 and event['first']['pos'] == 1
+        snap = mv.snapshot_from_json(mv.snapshot_json(snap))
+        parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+        source = next(s for part in parts if part['kind'] == 'conversation_events' for s in part['sources']
+                      if s['room_id'] == str(room_id))['events']
+        reader = source['range_read']['arguments']
+        assert reader == {'room_id': str(room_id), 'rows': True, 'from': start, 'to': end}
+        assert [b['pos'] for b in source['bounds']] == [5, 3]
+        text = _memory_read(_ctx(tmp_path, 'reader01'), **reader)
+        assert all(entry['text'] in text for entry in (delayed, earlier, unknown, later))
+        assert first['text'] not in text and outside['text'] not in text
+        return event
+
+    cold = check()
+    with monkeypatch.context() as fill:
+        fill.setattr(mi, '_FILL_ROWS', 2)
+        assert mi.fill_tail(tmp_path, lambda: True) == {'state': 'pending', 'items': 2}
+        assert check() == cold
+        assert mi.fill_tail(tmp_path, lambda: False)['state'] == 'done'
+        assert check() == cold

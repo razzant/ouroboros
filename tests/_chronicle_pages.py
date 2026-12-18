@@ -40,7 +40,7 @@ class _EveryRoom(dict):
         return True
 
     def get(self, _room, _default=None):
-        return {"read": [[0, 2 ** 62]], "spans": [], "shas": []}
+        return {"read": [[0, 2 ** 62]], "spans": [], "shas": [], "exact": {"read": [[0, 2 ** 62]]}}
 
 
 class _EveryRecord(list):

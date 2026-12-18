@@ -31,7 +31,7 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
 
 from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
@@ -44,6 +44,7 @@ from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published,
                                                 host_stamp, opening_refs, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
+_RoomKey = TypeVar("_RoomKey", str, Tuple[str, str])
 _STANDING = ("page", "part", "legacy", "telling")  # what {tellings_of} lists of a room; an account is named by id
 _TAKEN_BY_ID = (*_STANDING, "account")
 _GAPS = ("gap", "cursor_gap")  # the import's records of something missing (``chronicle_import``): no retelling
@@ -92,11 +93,14 @@ def _span(room: str, entries: List[Entry], **more: Any) -> Dict[str, Any]:
             "reader": f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"}
 
 
-def _by_room(pairs: Any) -> Dict[str, List[Entry]]:
-    out: Dict[str, List[Entry]] = {}
+def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = True) -> Dict[_RoomKey, List[Entry]]:
+    out: Dict[_RoomKey, List[Entry]] = {}
     for room, entry in pairs:
         out.setdefault(room, []).append(entry)
-    return {room: sorted(entries, key=lambda entry: entry[2]) for room, entries in sorted(out.items())}
+    if stream_order:
+        for entries in out.values():
+            entries.sort(key=lambda entry: entry[2])
+    return dict(sorted(out.items()))
 
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
@@ -243,17 +247,22 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     for room, ref in [*picked, *((room, "note:" + note) for room, note in notes)]:
         asked.setdefault(room, []).append(ref)
     sealed = store.row_holders(asked) if asked else {}
-    for (holder, room), entries in _by_room(((sealed[key], key[0]), entry) for key, entry in picked.items()
-                                            if key in sealed).items():
+    held_rows = _by_room((((sealed[key], key[0]), entry) for key, entry in picked.items() if key in sealed),
+                         stream_order=False)
+    # --- the read floor ------------------------------------------------------------------------------------------
+    sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
+                                                             if key not in sealed], lineage, opening_refs(ctx), selected)
+    left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
+    coverage.order_reader_groups(root, (*held_rows.values(), *(entries for rooms in left_rows.values()
+                                                              for entries in rooms.values())),
+                                 position=lambda entry: entry[2])
+    for (holder, room), entries in held_rows.items():
         left.setdefault("held", []).append(_span(room, entries, holder=holder))
     for room, note in notes:
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
-    # --- the read floor ------------------------------------------------------------------------------------------
-    sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
-                                                             if key not in sealed], lineage, opening_refs(ctx), selected)
-    for name in (coverage.UNREAD, coverage.RUNNING):
-        left.setdefault(name, []).extend(_span(room, entries) for room, entries in _by_room(sorted_rows[name]).items())
+    for name, rooms in left_rows.items():
+        left.setdefault(name, []).extend(_span(room, entries) for room, entries in rooms.items())
     taken = sorted_rows[coverage.READ] + sorted_rows[coverage.GIST]
     rooms_out: Dict[str, List[str]] = {room: [entry[0]["row_sha256"] for entry in entries]
                                        for room, entries in _by_room(taken).items()}

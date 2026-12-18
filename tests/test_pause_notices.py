@@ -65,6 +65,7 @@ def test_confirmed_pause_persists_system_row_and_repeated_confirmation_does_not_
     assert row["direction"] == "system" and row["type"] == "task_pause_notice"
     assert row["task_id"] == "task" and row["chat_id"] == 1
     assert row["card_row_id"] == "pause:task:one"
+    assert row["notice"] == {"code": "pause_budget", "template": row["text"], "values": {}}
     assert "pause_notices" not in load_task_result(root, "task")
     assert load_task_result(root, "task")["status"] == "running"
     # Discharged: the membership and the transient receipt are both gone.
@@ -86,6 +87,8 @@ def test_a_saved_tasks_start_decision_reaches_its_history_once(notices):
     assert row["task_id"] == "task" and row["chat_id"] == 1
     assert row["card_row_id"] == "pause:task:delegate_start:task/task/lost"
     assert "The owner accepted" in row["text"] and REASON in row["text"] and "spending money" in row["text"]
+    assert REASON not in row["notice"]["template"] and row["notice"]["values"]["reason"] == REASON
+    assert row["notice"]["template"].format_map(row["notice"]["values"]) == row["text"]
     assert custody.invocation_record(root, "lost")["state"] == "pending" and not _owing(root)
 
 
@@ -179,13 +182,18 @@ def test_each_pause_generation_keeps_the_author_its_own_fence_declared(notices):
     pending = load_task_result(root, "task")["pause_notices"]
     assert pending[f"pause:task:{first['fence_id']}"]["by"] == owner
     pause_notices.reconcile_pause_notices(root)
-    words = {row["card_row_id"]: row["text"] for row in _rows(root)}
+    rows = {row["card_row_id"]: row for row in _rows(root)}
+    words = {identity: row["text"] for identity, row in rows.items()}
     assert words == {
         f"pause:task:{first['fence_id']}": "You paused this task. Its work is retained; Resume continues it.",
         f"pause:task:{second['fence_id']}": ("Ouroboros paused this task: Freeing the worker for the update. "
                                              "Its work is retained; Resume continues it."),
     }
     assert len(sent) == 2 and not _owing(root)
+    notice = rows[f"pause:task:{second['fence_id']}"]["notice"]
+    assert notice["template"] == "Ouroboros paused this task: {words} Its work is retained; Resume continues it."
+    assert notice["values"] == {"words": "Freeing the worker for the update."}
+    assert notice["template"].format_map(notice["values"]) == words[f"pause:task:{second['fence_id']}"]
 
 
 def test_owner_pause_words_name_its_declared_author_and_never_default_to_the_owner():

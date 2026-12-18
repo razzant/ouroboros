@@ -1014,25 +1014,23 @@ def _provider_terminal_text(
     held = f"\n{held}" if held and not any(skip.get("words") == held for skip in displaced.get("skipped", ())) else ""
     if not unknown and not accumulated_usage.get("resource_refusal"):
         if refusal := server_refusal_cause(failure):
-            problem = _SERVER_PROBLEM_WORDS.get(refusal, "returned a server error")
+            from ouroboros.task_finalization import server_terminal_phrase
+
             words = reported_failure_words(reported_failure_cause(failure))
-            diagnosis = words or f"The model provider {problem}."
             detail = provider_failure_hint(accumulated_usage, failure=failure).strip().removeprefix(words).strip() if words else ""
             if not words and failure.get("tool_exchange_refused"):  # the ended call's own record (``call_llm_with_retry``)
                 from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
                 detail = (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).strip()
             detail = "\n" + detail if detail else ""
-            skipped = ""
+            skipped_for_size = None
             if displaced and displaced.get("trailing_skip", True):
                 last = (displaced.get("skipped") or [{"size": True}])[-1]
-                why = " because the request did not fit its context window" if last.get("size") else ""
-                skipped = f" The last alternative was not sent{why}."
-            pending = ""
-            if failure.get("reported_stream_timeout"):
-                nouns = "outcome" if failure.get("attempt_custody_state") == "settled" else "outcome and cost"
-                verb = "is" if nouns == "outcome" else "are"
-                pending = f" The request's {nouns} {verb} unconfirmed."
-            return (f"⚠️ {diagnosis}{pending}{skipped} Any files written so far are preserved."
+                skipped_for_size = bool(last.get("size"))
+            timeout_settled = (failure.get("attempt_custody_state") == "settled"
+                               if failure.get("reported_stream_timeout") else None)
+            line = server_terminal_phrase(refusal, words=words, timeout_settled=timeout_settled,
+                                          skipped_for_size=skipped_for_size)
+            return (f"⚠️ {line}"
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held + detail + "\n" + _DIAGNOSTIC_POINTER)
         if failure and displaced:
             kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
@@ -1236,9 +1234,6 @@ def stream_403_display_kind(failure: dict) -> str:
     if failure.get("failure_code") == "provider_outcome_unknown" and kind != "unattributed_403":
         return ""
     return kind if isinstance(kind, str) and kind in STREAM_403_WORDS else ""
-
-
-_SERVER_PROBLEM_WORDS = {"server_is_overloaded": "reported overload", "server_timeout": "reported a server timeout"}
 
 
 def ended_provider_failure(failure: dict) -> bool:

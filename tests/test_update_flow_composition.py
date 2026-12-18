@@ -35,6 +35,8 @@ import json
 import pathlib
 from types import SimpleNamespace
 
+import pytest
+
 import supervisor.git_ops as git_ops
 import supervisor.update_candidate as update_candidate
 import supervisor.update_merge as update_merge
@@ -266,22 +268,112 @@ def _stub_apply_collaborators(monkeypatch, control):
         control, "_restart_response",
         lambda request, *, strategy, plan: {"ok": True, "strategy": strategy},
     )
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *a, **k: None)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", lambda: {})
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
 
 
-def _prolog_and_clean_apply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure, reason, detail", [
+    ("late_ignored", "ignored_files_at_risk", "late ignored file"),
+    ("snapshot_exception", "update_rescue_incomplete", "archive unavailable"),
+    ("diff_error", "update_rescue_incomplete", "diff unavailable"),
+    ("copy_incomplete", "update_rescue_incomplete", "draft.txt"),
+])
+def test_replace_reports_file_preservation_refusal_before_tree_changes(tmp_path, monkeypatch, failure, reason, detail):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway import control
+    from supervisor import git_ops_rescue
+
+    repo, _ = tds._diverged_clean_repo(tmp_path, monkeypatch)
+    base = tds._git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = tds._git(repo, "rev-parse", "remote-sim").stdout.strip()
+    draft = repo / "draft.txt"
+    draft.write_bytes(b"local draft\r\n")
+    _stub_apply_collaborators(monkeypatch, control)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
+    # Read the same retained attempt the Updates panel consumes, with a disposable store.
+    progress = control.update_progress
+    attempts = []
+
+    def save_attempt(mutate):
+        if (record := mutate(dict(attempts[-1]) if attempts else {})) is None:
+            return False
+        attempts.append(record)
+        return True
+
+    monkeypatch.setattr(progress, "_current", {})
+    monkeypatch.setattr(progress, "_boot_deferred", [])
+    monkeypatch.setattr(progress, "_notify", lambda: None)
+    monkeypatch.setattr(progress, "_store", save_attempt)
+    monkeypatch.setattr(progress, "_read_saved", lambda: ("valid", attempts[-1]) if attempts else ("absent", {}))
+    monkeypatch.setattr("ouroboros.update_generation_facts.sample", lambda: None)
+    monkeypatch.setattr(control, "_body_refusal", lambda: {})
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
+    # Pin the two plans; the test targets the independent preparation after the writer fence.
+    plan = {"kind": "clean", "available": True, "base_sha": base, "target_sha": target}
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kwargs: plan)
+    ignored = iter(("", detail if failure == "late_ignored" else ""))
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_args: next(ignored))
+    archive = tmp_path / "partial-rescue"
+
+    def capture(*_args, **_kwargs):
+        if failure == "late_ignored":
+            pytest.fail("a threatened ignored file must stop preparation before the snapshot")
+        if failure == "snapshot_exception":
+            raise OSError(detail)
+        archive.mkdir()
+        (archive / "status.txt").write_bytes(b"?? draft.txt\n")
+        if failure == "diff_error":
+            return {"path": str(archive), "diff_error": detail}
+        return {"path": str(archive), "untracked": {"skipped_files": 1, "detail": detail}}
+
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", capture)
+    monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_k: pytest.fail("must not touch tree"))
+    app = Starlette(routes=[Route("/api/update/apply", control.api_update_apply, methods=["POST"])])
+    with TestClient(app) as client:
+        response = client.post("/api/update/apply", json={"strategy": "replace", "confirm_recovery": True,
+                                                        "expected_base_sha": base, "expected_target_sha": target})
+
+    assert response.status_code == 409
+    payload = response.json()
+    assert detail in payload["error"]
+    assert (payload.get("outcome"), payload.get("reason")) == ("not_applied", reason)
+    monkeypatch.setattr(progress, "_current", {})  # retained view, not the live executor's dict
+    last = progress.snapshot({})
+    assert last["result"] == "failed" and last["outcome"] == "not_applied"
+    if failure in {"diff_error", "copy_incomplete"}:
+        assert payload["rescue_path"] == str(archive)
+        assert (pathlib.Path(payload["rescue_path"]) / "status.txt").read_bytes() == b"?? draft.txt\n"
+        assert payload["stash_note"] == last["stash_note"] and str(archive) in last["stash_note"]
+        assert "Partial rescue snapshot" in last["stash_note"]
+    else:
+        assert "rescue_path" not in payload
+        assert not last["stash_note"]
+    assert tds._git(repo, "rev-parse", "HEAD").stdout.strip() == base
+    assert draft.read_bytes() == b"local draft\r\n"
+
+
+def _prolog_and_clean_apply(tmp_path, monkeypatch, *, hidden_untracked=False):
     """Dirty tree -> REAL ``_stash_local_work_fenced`` -> REAL replan from the
     clean tree -> REAL ``_apply_clean_merge_fenced``. Returns facts for the
     finalize/rollback legs."""
     from ouroboros.gateway import control
 
     repo, head = tds._diverged_clean_repo(tmp_path, monkeypatch)
+    (repo / ".gitattributes").write_bytes(b"untracked.txt text eol=lf\n")
+    tds._git(repo, "add", ".gitattributes").check_returncode()
+    tds._git(repo, "commit", "-qm", "normalize text in Git").check_returncode()
     base = tds._git(repo, "rev-parse", "HEAD").stdout.strip()
     target = tds._git(repo, "rev-parse", "remote-sim").stdout.strip()
-    (repo / "a.txt").write_text("owner dirty work\n")
-    (repo / "untracked.txt").write_text("scratch\n")
+    if hidden_untracked:
+        tds._git(repo, "config", "status.showUntrackedFiles", "no").check_returncode()
+    else:
+        (repo / "a.txt").write_text("owner dirty work\n")
+    raw = b"scratch\r\n" if hidden_untracked else b"scratch\n"
+    (repo / "untracked.txt").write_bytes(raw)
+    if hidden_untracked:
+        assert not tds._git(repo, "status", "--porcelain").stdout.strip()
     _stub_apply_collaborators(monkeypatch, control)
 
     tx, error = control._stash_local_work_fenced(
@@ -290,8 +382,12 @@ def _prolog_and_clean_apply(tmp_path, monkeypatch):
     assert error is None and tx is not None
     assert tx["local_work_carrier"] == "stash" and tx["stash_sha"]
     # The tree is clean and the durable attempt_id finds exactly this entry.
-    assert not tds._git(repo, "status", "--porcelain").stdout.strip()
+    assert not tds._git(repo, "status", "--porcelain", "--untracked-files=all").stdout.strip()
     assert update_candidate.find_update_stash_sha(tx["attempt_id"]) == tx["stash_sha"]
+    rescue = pathlib.Path(tx["stash_rescue_path"])
+    assert (rescue / "untracked" / "untracked.txt").read_bytes() == raw
+    meta = json.loads((rescue / "rescue_meta.json").read_text(encoding="utf-8"))
+    assert meta["reason"] == f"managed_update_pre_stash:{tx['attempt_id']}"
 
     plan = update_merge.plan_managed_update_merge(build=True)  # replan, clean tree
     assert plan["kind"] == "clean", plan
@@ -301,26 +397,37 @@ def _prolog_and_clean_apply(tmp_path, monkeypatch):
     assert persisted["phase"] == "pending_boot_smoke"
     assert persisted["pre_restart_smoke"] == "passed"
     assert persisted["stash_sha"] == tx["stash_sha"]
+    assert persisted["stash_rescue_path"] == str(rescue)
+    assert list(rescue.parent.iterdir()) == [rescue]  # one permanent archive for this attempt
     assert tds._git(repo, "rev-parse", "HEAD").stdout.strip() == plan["merge_commit"]
     return repo, head, base, tx
 
 
-def test_dirty_work_survives_the_full_managed_clean_update(tmp_path, monkeypatch):
-    repo, _head, _base, tx = _prolog_and_clean_apply(tmp_path, monkeypatch)
+@pytest.mark.parametrize("hidden_untracked", [False, True])
+def test_dirty_work_survives_the_full_managed_clean_update(tmp_path, monkeypatch, hidden_untracked):
+    repo, _head, _base, tx = _prolog_and_clean_apply(tmp_path, monkeypatch, hidden_untracked=hidden_untracked)
 
     result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
 
     assert result.get("finalized") is True, result
-    assert (repo / "a.txt").read_text() == "owner dirty work\n"
-    assert (repo / "untracked.txt").read_text() == "scratch\n"
+    assert (repo / "a.txt").read_text() == ("base\n" if hidden_untracked else "owner dirty work\n")
+    assert (repo / "untracked.txt").read_bytes() == b"scratch\n"  # Git normalized its copy; original bytes are in rescue
     assert (repo / "remote.txt").read_text() == "official\n"  # the update landed
     assert tx["stash_sha"] in tds._git(repo, "stash", "list", "--format=%H").stdout
     assert update_merge.read_update_tx() == {}
+    raw_copy = pathlib.Path(tx["stash_rescue_path"]) / "untracked"
+    details = update_merge.boot_outcome_notice(result)["progress_meta"]["notice"]["details"]
+    assert str(raw_copy) in details and "normalize" in details
+    [event] = [row for row in tua._supervisor_events(tmp_path, "managed_update_stash_restored")
+               if row.get("stash_sha") == tx["stash_sha"]]
+    assert event["stash_rescue_path"] == tx["stash_rescue_path"] and event["attempt_id"] == tx["attempt_id"]
 
 
 def test_dirty_work_survives_rollback_after_the_stash_prolog(tmp_path, monkeypatch):
     repo, _head, base, tx = _prolog_and_clean_apply(tmp_path, monkeypatch)
     tua._stub_worker_gates(monkeypatch)
+    (repo / "late.txt").write_bytes(b"late work during update")
+    monkeypatch.setattr(git_ops, "_copy_untracked_for_rescue", lambda _dst: {"skipped_files": 1, "detail": "late.txt"})
 
     ok, message = update_merge.rollback_managed_update("composition-test")
 
@@ -330,6 +437,8 @@ def test_dirty_work_survives_rollback_after_the_stash_prolog(tmp_path, monkeypat
     assert (repo / "untracked.txt").read_text() == "scratch\n"
     assert "restored" in message
     assert update_merge.read_update_tx() == {}
+    [rescue] = tua._supervisor_events(tmp_path, "managed_update_rescue_captured")
+    assert any("untracked_rescue_incomplete" in warning and "late.txt" in warning for warning in rescue["warnings"])
 
 
 def test_conflicting_restore_after_full_flow_is_disclosed_not_dropped(tmp_path, monkeypatch):
@@ -359,6 +468,91 @@ def test_conflicting_restore_after_full_flow_is_disclosed_not_dropped(tmp_path, 
     # The landed update wins the tree; the owner's draft survives in the stash.
     assert (repo / "remote.txt").read_text() == "official\n"
     assert tx["stash_sha"] in tds._git(repo, "stash", "list", "--format=%H").stdout
+
+
+@pytest.mark.parametrize("door, status", [
+    pytest.param("late_409", "clean", id="late_409"),
+    pytest.param("boot_preapply", "clean", id="boot_preapply"),
+    pytest.param("boot_finalize", "clean", id="boot_finalize"),
+    pytest.param("rollback", "clean", id="rollback"),
+    pytest.param("boot_finalize", "dirty", id="boot_finalize_dirty"),
+    pytest.param("boot_finalize", "unreadable", id="boot_finalize_unreadable"),
+])
+def test_automatic_return_keeps_the_stash_when_actual_checkout_has_new_ignored_work(tmp_path, monkeypatch, door, status):
+    from ouroboros.gateway import control
+
+    repo, head = tds._diverged_clean_repo(tmp_path, monkeypatch)
+    tds._git(repo, "config", "core.autocrlf", "false").check_returncode()
+    ignore, draft = repo / ".gitignore", repo / "draft.local"
+    kept_rule = b"draft.local\n"
+    ignore.write_bytes(kept_rule)
+    tds._git(repo, "add", ".gitignore").check_returncode()
+    tds._git(repo, "commit", "-qm", "ignore private draft").check_returncode()
+    base = tds._git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = tds._git(repo, "rev-parse", "remote-sim").stdout.strip()
+    ignore.write_bytes(b"# Owner's rule edit, saved before a draft existed\n")
+    (repo / "scratch.txt").write_bytes(b"local scratch\r\n")
+    _stub_apply_collaborators(monkeypatch, control)
+    tua._stub_worker_gates(monkeypatch)
+
+    tx, error = control._stash_local_work_fenced(branch=head, base_sha=base, target_sha=target, plan={})
+    assert error is None and tx["stash_sha"]
+    plan = update_merge.plan_managed_update_merge(build=True)
+    assert plan["kind"] == "clean", plan
+    if door in {"boot_finalize", "rollback"}:
+        assert control._apply_clean_merge_fenced(object(), plan, tx)["ok"] is True
+        assert tds._git(repo, "rev-parse", "HEAD").stdout.strip() == plan["merge_commit"] != base
+    draft.write_bytes(b"new private work\r\n")
+    assert tds._git(repo, "check-ignore", "-q", "draft.local").returncode == 0
+    assert not tds._git(repo, "status", "--porcelain", "--untracked-files=all").stdout.strip()
+    late = repo / "late.txt"
+    if status == "dirty":
+        late.write_bytes(b"separate new work\r\n")
+
+    git = git_ops.git_capture
+
+    def capture(cmd, **kwargs):
+        assert cmd[:3] != ["git", "stash", "apply"], "the HEAD ignore rule must survive an unsafe return"
+        if status == "unreadable" and cmd == ["git", "status", "--porcelain"]:
+            if update_merge.read_update_tx().get("stash_restore", {}).get("status") == "applying":
+                return 1, "", "cannot read the checkout"
+        return git(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git_capture", capture)
+    if door == "late_409":
+        response = control._late_refusal(tx, "applying", head, base, plan["merge_commit"])
+        assert response.status_code == 409
+        result = json.loads(response.body)
+        assert (result["outcome"], result["reason"]) == ("not_applied", "ignored_files_at_risk")
+        assert result["rescue_path"] == tx["stash_rescue_path"]
+        note = result["stash_note"]
+    elif door == "rollback":
+        rolled_back, note = update_merge.rollback_managed_update("resolver_stopped")
+        assert rolled_back, note
+    else:
+        result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+        assert result["finalized"] == (door == "boot_finalize" and status != "unreadable"), result
+        assert result["stash_restore_status"] == ("incomplete" if status == "unreadable" else "preserved"), result
+        note = result["stash_note"]
+        assert "stash_command" not in result
+        notice = update_merge.boot_outcome_notice(result)["progress_meta"]["notice"]
+        assert "step" not in notice and "instruction" not in notice and notice["details"] == note
+    assert draft.read_bytes() == b"new private work\r\n"
+    assert tds._git(repo, "check-ignore", "-q", "draft.local").returncode == 0
+    why = {"clean": "draft.local", "dirty": "local changes are present", "unreadable": "cannot read the checkout"}
+    assert why[status] in note and tx["stash_sha"] in note
+    if status == "dirty":
+        assert late.read_bytes() == b"separate new work\r\n"
+    raw_copy = pathlib.Path(tx["stash_rescue_path"]) / "untracked"
+    assert str(raw_copy) in note and (raw_copy / "scratch.txt").read_bytes() == b"local scratch\r\n"
+    assert "git stash apply" not in note and not (repo / "scratch.txt").exists()
+    assert tds._git(repo, "rev-parse", "HEAD").stdout.strip() == (plan["merge_commit"] if door == "boot_finalize" else base)
+    assert tx["stash_sha"] in tds._git(repo, "stash", "list", "--format=%H").stdout
+    saved = update_merge.read_update_tx()
+    if status == "unreadable":
+        assert saved["stash_restore"]["status"] == "incomplete" and saved["stash_sha"] == tx["stash_sha"]
+    else:
+        assert saved == {}
 
 
 # ---------------------------------------------------------------------------

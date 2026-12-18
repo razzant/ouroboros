@@ -61,6 +61,12 @@ def test_owner_turn_is_admitted_to_the_lane_and_runs_in_the_carrier(lane):
     assert conversation_lane.lane_turn_rows()[0]["phase"] == "working"
 
 
+def test_admit_turn_claim_annotation_resolves():
+    from typing import Callable, Optional, get_type_hints
+
+    assert get_type_hints(conversation_lane.admit_turn)["claim"] == Optional[Callable[[Callable[[], dict]], dict | None]]
+
+
 def test_hello_under_an_exhausted_project_pool_is_admitted_to_the_lane_never_pending(lane, monkeypatch):
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
     workers.WORKERS[0].proc.alive = False  # every project worker is dead
@@ -449,6 +455,79 @@ def test_a_turn_awaiting_its_carrier_with_a_stop_on_record_is_never_dispatched(l
     handed = _dispatched_once_carriers_are_ready()
     assert free in handed and held not in handed
     assert workers.RUNNING[held]["worker_id"] is None and workers.RUNNING[free]["worker_id"] is not None
+
+
+@pytest.mark.parametrize("route", ["carrier", "degraded", "unconfirmed", "custody_already_took_row"])
+def test_stop_during_wake_admission_barrier_keeps_custody(lane, monkeypatch, route):
+    """The admitting caller must read a Stop after the barrier, before either executor gets the wake."""
+    from ouroboros import cancel_intents
+    from ouroboros.task_carrier import EXECUTOR_INLINE_DEGRADED
+    from ouroboros.task_results import load_task_result
+    from supervisor import inline_carrier, queue, task_lifecycle
+
+    _wake_doubles(monkeypatch)
+    # Isolate the admitting caller's handoff. The tests immediately above cover the next tick and custody.
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)
+    inline, ids, reads = [], [], []
+    if route == "degraded":
+        lane.spare.busy_task_id = "other"
+        monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    else:
+        second = workers.Worker(6, Process(5006), InputQueue(), lane=LANE_CONVERSATION)
+        affirm_ready(second)
+        workers.WORKERS[6] = second  # the wake can take a worker while leaving one for the owner
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda meta, **kwargs: inline.append((meta, kwargs)))
+    real_publish, real_read = queue.publish_queue_snapshot, cancel_intents.read_active_intents
+
+    def publish(reason=""):
+        if len(ids) == 1 and reason == "conversation_turn_admitted":
+            assert not queue._queue_lock._is_owned()
+            assert workers.RUNNING[ids[0]]["_unpublished"] and workers.RUNNING[ids[0]]["worker_id"] is None
+            cancel_intents.request_cancel(queue.DRIVE_ROOT, ids[0], reason="owner stop", source="owner",
+                                          requested_by="owner")
+            if route == "custody_already_took_row":
+                assert task_lifecycle.cancel_task_custody(ids[0]) == task_lifecycle.CANCEL_CANCELLED
+            if route == "unconfirmed":
+                return None  # publication cannot retire a row the Stop already owns
+        return real_publish(reason=reason)
+
+    def read(drive_root, **kwargs):
+        # The cancellation claimant also uses this reader; count only the lane's disclosed enforcement read.
+        disclosed = kwargs.get("disclose_corruption") is True
+        if disclosed:
+            assert not queue._queue_lock._is_owned(), "reading the Stop file must not hold Q"
+        result = real_read(drive_root, **kwargs)
+        if disclosed:
+            reads.append(set(result[0]))
+        return result
+
+    monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
+    monkeypatch.setattr(cancel_intents, "read_active_intents", read)
+
+    def wake():
+        return worker_chat_lane.handle_wake_direct(1, "[Wake-up]", dict(WAKE),
+                                                   bind_input=lambda task: ids.append(task["id"]))
+
+    stopped = wake()
+    tid = ids[0]
+    assert stopped == {"admitted": True, "task_id": tid, "reason": ""}
+    assert lane.spare.in_q.empty() and not inline
+    if route == "custody_already_took_row":
+        assert tid not in workers.RUNNING and not reads, "no projection read after custody already removed the row"
+    else:
+        assert reads == [{tid}] and workers.RUNNING[tid]["worker_id"] is None
+
+    free = wake()
+    free_row = workers.RUNNING[free["task_id"]]
+    if route == "degraded":
+        assert inline == [(free_row, {"executor": EXECUTOR_INLINE_DEGRADED, "reason": "carrier_spawn_refused:OSError"})]
+    else:
+        assert free_row["worker_id"] == lane.spare.wid and lane.spare.in_q.get_nowait()["id"] == ids[1]
+        assert not inline
+    if route != "custody_already_took_row":
+        assert reads == [{tid}], "the unchanged Stop projection is reused without reopening it"
+        assert task_lifecycle.cancel_task_custody(tid) == task_lifecycle.CANCEL_CANCELLED
+    assert tid not in workers.RUNNING and (load_task_result(queue.DRIVE_ROOT, tid) or {})["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("fenced", [False, True], ids=["no_project_demand", "project_fence"])

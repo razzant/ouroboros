@@ -9,7 +9,10 @@ and twenty stream rows.
 from __future__ import annotations
 
 import ast
+import json
 import pathlib
+
+import pytest
 
 from ouroboros import chat_chain
 from ouroboros import chronicle_import as ci
@@ -357,6 +360,78 @@ def test_peoples_words_inside_a_segment_stay_in_it(tmp_path):
     assert [row["direction"] for _address, row in covered] == ["in", "out", "in", "in"]
     _page(tmp_path, "1", 1, 1)  # my reply sealed: the owner's first line alone is the oldest run
     assert _positions(_segment(tmp_path, "1", pos_range=(0, 6)).rows) == [0]
+
+
+def test_crossed_frontier_keeps_exact_fallback_and_untold_readers(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import, dialogue_store, memory_fallback, memory_floor, memory_view, store
+    from tests import _dialogue
+    from tests.test_chronicle_import import _world
+    from tests.test_memory_members import ctx_for, members
+
+    def reply(second, text):
+        return shared.msg(f"2026-09-04T00:00:{second:02d}Z", text, direction="out", task_id="w1",
+                          root_task_id="w1", delegation_role="root")
+
+    def interrupted(*_args):
+        raise SystemExit("interrupted")
+
+    _dialogue.confirm_first_use(tmp_path)
+    _world(tmp_path, live=1)
+    dialogue_import.export_for_older_body(tmp_path)
+    _dialogue.seed(tmp_path, live={"chat": [reply(1, "Old-body reply"), reply(2, "Sealed old-body reply")]})
+    with monkeypatch.context() as old:
+        old.setattr(dialogue_import, "import_segment", interrupted)
+        with pytest.raises(SystemExit, match="interrupted"):
+            dialogue_import.cutover(tmp_path)
+    store.close_connections()
+    dialogue_store.append(tmp_path, "chat", reply(3, "Below the frontier"))
+    dialogue_store.append(tmp_path, "chat", reply(4, "Newest addressed reply"))
+    dialogue_import.cutover(tmp_path)
+    dialogue_store.append(tmp_path, "chat", reply(5, "Later unaddressed reply"))
+    (tmp_path / "memory" / "dialogue_meta.json").write_text(json.dumps({
+        "chat_log_signature": {"first_line_sha256": "dialogue:chat"}, "last_consolidated_offset": 6,
+    }), encoding="utf-8")
+    chronicle = ChronicleStore(tmp_path)
+    assert chronicle.ensure_activated()["kind"] == "activation"
+    assert mi._active_frontier(chronicle)["pos"] == 6
+    assert list(_addresses(tmp_path)) == [0, 1, 2, 3, 4, 7, 8, 5, 6, 9]
+
+    text = members(ctx_for(tmp_path), room_id="1")
+    assert "untold rows: 4 in 1 run" in text
+    addresses = {pos: chat_chain.format_address(a) for pos, a in _addresses(tmp_path).items()}
+    for start, end, expected in [(7, 8, [7, 8]), (6, 9, [6, 9])]:
+        first, last = addresses[start], addresses[end]
+        assert f"memory_read(room_id='1', rows=true, from='{first}', to='{last}')" in text
+        assert _positions(chat_chain.iter_room_rows(tmp_path, "1", from_addr=first, to_addr=last)) == expected
+    assert f"to='{addresses[9]}'" in text and addresses[5] not in text
+
+    # Before sealing anything, the ineligible row alone must break actual writer ranges.
+    spans = list(mi.open_segments(tmp_path, chronicle, "1"))
+    assert [_positions(segment.rows) for segment in spans] == [[7, 8], [6, 9]]
+    assert all(_shas(_covered(tmp_path, segment)) == _shas(segment.rows) for segment in spans)
+    assert _segment(tmp_path, "1", until=addresses[5]) is None
+    _page(tmp_path, "1", 8, 8)
+    legacy = list(mi.open_segments(tmp_path, chronicle, "1", pos_range=(6, 8)))
+    assert [_positions(segment.rows) for segment in legacy] == [[7], [6]]
+    assert all(_shas(_covered(tmp_path, segment)) == _shas(segment.rows) for segment in legacy)
+
+    task = {"id": "turn-1", "chat_id": 1}
+    snapshot = memory_view.capture_memory_view(tmp_path, task, memory_view.view_spec_for_task(task, tmp_path))
+    assert [(item["pos"], item.get("reader_rank", item["pos"])) for item in snapshot.room["lane1"]] == [
+        (7, 6), (6, 7), (9, 9)]
+    level = memory_view.FloorLevel((("F2", (addresses[7], addresses[6])),))
+    receipt = memory_floor.view_facts(snapshot, level, window_tokens=272_000, mode="max", allowances={})
+    shortage = mi.shortage_from_trace({mi.VIEW_TRACE_KEY: memory_floor.trace_facts(receipt)})
+    assert chat_chain.format_address(shortage.newest_addressed_row) == addresses[6]
+    units = list(memory_fallback.candidate_units(tmp_path, chronicle, shortage, allow_legacy=False))
+    assert [_positions(unit.segment.rows) for unit in units] == [[7], [6]]
+    for unit in units:
+        draft = memory_fallback.build_writer_input(tmp_path, chronicle, unit, budget_tokens=None)
+        assert draft.covers["rows"] == _shas(unit.segment.rows)
+        assert "Below the frontier" not in draft.prompt and "Sealed old-body reply" not in draft.prompt
+        assert chronicle.publish_page(room_id="1", text="Draft of the exact run", covers=draft.covers,
+                                      author=shared.MIND).ok
+    assert _positions(mi.open_room_rows(tmp_path, "1")) == [9]
 
 
 def test_a_segment_needs_an_activated_chronicle_and_creates_none(tmp_path):

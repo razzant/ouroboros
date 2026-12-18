@@ -30,6 +30,7 @@ _KEY = re.compile(r"^(app|widget|module):\S{1,280}$")
 _NAMED: "OrderedDict[str, None]" = OrderedDict()
 _NAMED_MAX = 512
 _NAMING: set = set()  # markers a report is naming right now: another tab's report of one waits for its next load
+_ITEM_WORDS = {"app": "the card «{title}»", "widget": "the {tab} widget of {skill}", "module": "the page code of {skill}"}
 
 
 class _ChatUnavailable(RuntimeError):
@@ -46,21 +47,22 @@ def _surface_words(surface: Any) -> str:
     return "a browser"
 
 
-def _item(root: pathlib.Path, key: str) -> Tuple[str, Optional[int]]:
-    """The words for one held item and the chat that owns it (None: Main)."""
+def _item(root: pathlib.Path, key: str) -> Tuple[Optional[dict], Optional[int]]:
+    """One held item's template and literal names, and the chat that owns it (None: Main)."""
     kind, _, rest = key.partition(":")
     if kind == "app":
         from ouroboros.card_store import load_card
 
         record = load_card(root, rest)
         if record is None:
-            return "", None
+            return None, None
         chat_id = record.get("publication_chat_id", record.get("chat_id"))
-        return f"the card «{record.get('title') or rest}»", chat_id if isinstance(chat_id, int) else None
+        return {"template": _ITEM_WORDS[kind], "values": {"title": record.get("title") or rest}}, (
+            chat_id if isinstance(chat_id, int) else None)
     if kind == "widget":
         skill, _, tab = rest.partition(":")
-        return f"the {tab} widget of {skill}", None
-    return f"the page code of {rest.partition(':')[0]}", None
+        return {"template": _ITEM_WORDS[kind], "values": {"tab": tab, "skill": skill}}, None
+    return {"template": _ITEM_WORDS[kind], "values": {"skill": rest.partition(":")[0]}}, None
 
 
 def _remember(markers: List[str]) -> None:
@@ -70,7 +72,26 @@ def _remember(markers: List[str]) -> None:
         _NAMED.popitem(last=False)
 
 
-def _name_holds(root: pathlib.Path, groups: Dict[Optional[int], List[Tuple[str, str]]], surface: str) -> int:
+def _hold_notice(surface: str, items: List[Tuple[dict, str]]) -> Tuple[str, Dict[str, Any]]:
+    """Keep the exact English sentence; translate the item descriptions and grammar, not the supplied names.
+
+    One item has a whole template. A list uses independent parts (one per item), with the plural sentence's
+    opening and ending joined to its first and last parts. The count is not a displayed number or a `{n}` key.
+    """
+    from ouroboros.host_notice import composed
+
+    parts = [{**part} for part, _marker in items]
+    first, last = parts[0], parts[-1]
+    first["template"] = "In {surface}, the page stopped while " + first["template"]
+    first["values"] = {**first["values"], "surface": surface}
+    first["terms"] = {"surface": {"text": surface}}
+    for part in parts[:-1]:
+        part["template"] += ","
+    last["template"] += " was starting." if len(parts) == 1 else " were starting."
+    return composed("ui_hold", parts)
+
+
+def _name_holds(root: pathlib.Path, groups: Dict[Optional[int], List[Tuple[dict, str]]], surface: str) -> int:
     """One confirmed row per chat, its holds remembered as soon as it is written (a report whose request was
     cancelled meanwhile still counts); how many holds were named. An unconfirmed write raises."""
     from supervisor import message_bus
@@ -81,12 +102,12 @@ def _name_holds(root: pathlib.Path, groups: Dict[Optional[int], List[Tuple[str, 
         raise _ChatUnavailable("no chat writer serves this data root")
     named = 0
     for chat_id, items in groups.items():
-        names = ", ".join(words for words, _marker in items)
-        verb = "was" if len(items) == 1 else "were"
+        text, meta = _hold_notice(surface, items)
         message_bus.send_with_budget(
             chat_id if chat_id is not None else owner_chat_id(root),
-            f"In {surface}, the page stopped while {names} {verb} starting.",
+            text,
             role="system", system_type="ui_hold", require_write=True, ensure_record_boundary=True,
+            progress_meta=meta,
         )
         _remember([marker for _words, marker in items])
         named += len(items)
@@ -104,7 +125,7 @@ async def api_ui_holds_post(request: Request) -> JSONResponse:
     if not isinstance(holds, list) or len(holds) > MAX_REPORTED_HOLDS:
         return json_error(f"holds must be a list of at most {MAX_REPORTED_HOLDS} items", 400)
     root = request_drive_root(request)
-    groups: Dict[Optional[int], List[Tuple[str, str]]] = {}
+    groups: Dict[Optional[int], List[Tuple[dict, str]]] = {}
     fresh: List[str] = []
     for hold in holds:
         key = hold.get("key") if isinstance(hold, dict) else None
@@ -115,9 +136,9 @@ async def api_ui_holds_post(request: Request) -> JSONResponse:
             return json_error("another report is naming this hold right now", 503, reason_code="in_flight")
         if marker in _NAMED or marker in fresh:
             continue
-        words, chat_id = _item(root, key)
-        if words:
-            groups.setdefault(chat_id, []).append((words, marker))
+        part, chat_id = _item(root, key)
+        if part is not None:
+            groups.setdefault(chat_id, []).append((part, marker))
             fresh.append(marker)
     if not groups:
         return JSONResponse({"ok": True, "named": 0})

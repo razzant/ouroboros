@@ -57,6 +57,31 @@ def test_custody_settles_an_intent_for_a_missing_task(qenv):
     assert "cost_accounting_status" in stored
     assert ci.active_intent(qenv.drive, "ghost1") is None
 
+
+def test_cancel_on_miss_cannot_date_a_cancellation_that_got_to_the_store_first(qenv, monkeypatch):
+    """Same-status enrichment cannot date an already-settled child's handoff as new."""
+    from supervisor import cancel_publication
+
+    child_id = "already-cancelled-child"
+    write_task_result(qenv.drive, child_id, STATUS_RUNNING, parent_task_id="parent", root_task_id="parent",
+                      delegation_role="subagent")
+    ci.request_cancel(qenv.drive, child_id, reason="Stop")
+    emitted = []
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_kwargs: types.SimpleNamespace(put=emitted.append))
+
+    def concurrent_winner(drive, task_id, status, **fields):
+        assert task_id == child_id and status == STATUS_CANCELLED
+        write_task_result(drive, task_id, STATUS_CANCELLED, result="An earlier custody settled this child.")
+        return write_task_result(drive, task_id, status, **fields)
+
+    monkeypatch.setattr("ouroboros.task_results.write_task_result", concurrent_winner)
+    assert cancel_publication._finalize_cancel_intent_on_miss(qenv.q, child_id) == qenv.q.CANCEL_CANCELLED
+    stored = load_task_result(qenv.drive, child_id)
+    assert stored["status"] == STATUS_CANCELLED and terminal_time_fact(stored)["source"] == "unknown"
+    [terminal] = [frame for frame in emitted if frame["type"] == "task_done"]
+    assert terminal["task_id"] == child_id and "ts" not in terminal
+
+
 def test_watchdog_sweep_feeds_open_and_stale_claimed_intents(qenv, monkeypatch):
     fed: list[str] = []
     monkeypatch.setattr(qenv.q, "cancel_task_custody",

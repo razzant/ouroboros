@@ -12,9 +12,11 @@ import {
 } from '../modules/delegated_activity.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
-import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
+import { createLiveCardTimelineRenderer, keepSelection, resayLiveCard, timelineScroll, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { createChatHistoryPager } from '../modules/chat_history.js';
 import { createHistoryReveal } from '../modules/chat_history_reveal.js';
+import { applyPayload, CODE_PREFIX, currentPayload, withPassiveLookups } from '../modules/i18n.js';
+import { domDouble } from './dom_double.js';
 
 globalThis.document ??= {
     createElement: () => {
@@ -88,6 +90,32 @@ test('a keyed stream completed inside one record reads once; an updated text say
         'the approved note: the row\'s own note and source-link classes, inside the message');
     const windowed = { ...changed, source: { kind: 'timeline_window', reason: 'stream_not_listed', rows: 2 } };
     assert.match(delegatedActivityBodyHtml(delegatedLineView({ activity: windowed })), /Updated\. The streamed draft stays on the run(&#39;|')s journal\./);
+});
+
+test('draft provenance and retry chrome reword without changing speech or links', (t) => {
+    const prior = currentPayload();
+    t.after(() => applyPayload(prior));
+    const item = { activity: activity(0, 5, [complete(1, 4, 'Updated.', K1, { updated: true })], {
+        gaps: [{ after_seq: 4, through_seq: 5, reason: 'literal <busy>', retryable: true, final: true }],
+    }) };
+    const view = delegatedLineView(item), source = JSON.stringify(item.activity);
+    const paint = () => withPassiveLookups(() => delegatedActivityBodyHtml(view, { expanded: true }));
+    applyPayload({ language: 'en' });
+    const english = paint(), links = html => [...html.matchAll(/href="([^"]+)"/g)].map(match => match[1]);
+    applyPayload({ language: 'ru', entries: {
+        'Updated.': { text: 'Обновлено.' }, 'the full source': { text: 'полный источник' },
+        'The streamed draft is in {source}.': { text: '{source} содержит <черновик>.' },
+        'Another wait on the run tries again.': { text: 'Можно повторить чтение.' },
+    } });
+    const translated = paint();
+    assert.match(translated, /Updated\.(?:<\/p>)?<div class="chat-delegated-note">Обновлено\. <a /);
+    assert.match(translated, /полный источник<\/a> содержит &lt;черновик&gt;\./);
+    assert.match(translated, /Можно повторить чтение\./);
+    assert.match(translated, /literal &lt;busy&gt;/);
+    assert.deepEqual(links(translated), links(english));
+    assert.equal(JSON.stringify(item.activity), source);
+    applyPayload({ language: 'en' });
+    assert.equal(paint(), english);
 });
 
 // A split poll: the draft's first pieces, then the rest with the complete text and an Edit.
@@ -185,6 +213,105 @@ test('the typed final answer is its own disclosure: folded after the same actor\
     assert.deepEqual(visible(replay(later, [1])), [[[`open answer: ${PARAGRAPH}`], 0]], 'alone in view it is the run\'s words');
     const summary = delegatedActivityView(frame(records[0]));
     assert.equal(summary.fullBody.split(PARAGRAPH).length - 1, 2, 'the logs text keeps the answer\'s own words beside the reply');
+});
+
+// Give the HTML fixture real text nodes and the keyed patcher's serialization of live attributes.
+function mountedTimeline() {
+    const { doc } = domDouble({ parseHtml: true });
+    const create = doc.createElement;
+    const { get, set } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(doc.body), 'innerHTML');
+    const mountable = node => {
+        if (node._text) {
+            const leaf = doc.createTextNode(node._text);
+            Object.defineProperty(leaf, 'nodeValue', { get: () => leaf.textContent, set: value => { leaf.textContent = value; } });
+            Object.assign(leaf, { nodeType: 3, nodeName: '#text' });
+            node._text = '';
+            node.prepend(leaf);
+        }
+        Object.defineProperties(node, {
+            parentNode: { get: () => node.parentElement }, nodeName: { value: node.tagName },
+            attributes: { get: () => [...node.attrs].map(([name, value]) => ({ name, value })) },
+            outerHTML: { get: () => JSON.stringify([node.tagName, node.className, node.dataset, [...node.attrs],
+                node.childNodes.map(n => n.outerHTML ?? n.nodeValue)]) },
+            innerHTML: { get, set: value => { set.call(node, value); node.children.forEach(mountable); } },
+        });
+        for (const child of node.childNodes) if (child.nodeType === 1) mountable(child);
+        return node;
+    };
+    doc.createElement = tag => mountable(create(tag));
+    const root = doc.createElement('article'), timelineEl = doc.createElement('div');
+    root.dataset.expanded = '1';
+    root.append(timelineEl);
+    doc.body.append(root);
+    return { doc, record: { root, timelineEl, groupId: 'child', items: [], expandedLineKeys: new Set() } };
+}
+
+test('mounted disclosures keep gestures on translation and follow a changed default on older paging', async (t) => {
+    const prior = currentPayload();
+    t.after(() => applyPayload(prior));
+    applyPayload({ language: 'en' });
+    const { doc, record } = mountedTimeline();
+    const { renderLiveCardTimeline, bindHeldTimelines } = createLiveCardTimelineRenderer({
+        withStableViewport: write => write(), buildTimelineItemHtml,
+    });
+    t.after(bindHeldTimelines(record.timelineEl, () => true));
+    const utterance = activity(0, 1, [complete(1, 1, 'An earlier utterance.')]);
+    const thought = (seq, text) => ({ kind: 'thinking', actor: 'claude/a01', text, seq, last_seq: seq });
+    const answer = activity(1, 4, [thought(2, 'Thinking'), thought(3, 'Plain reasoning.'), final(4, 'Answer')]);
+    const row = (record, index) => ({ ...history(index), ...frame(record) });
+    const pager = createChatHistoryPager({
+        fetchPage(cursor) {
+            assert.equal(cursor, 'older');
+            return { messages: [row(utterance, 0)], page_cursor: 'older-page', has_more: false };
+        },
+        applyPage(rows) {
+            for (const saved of rows) mergeHistoricalTimelineItem(record, summarizeChatLiveEvent(saved), saved, saved.ts);
+            renderLiveCardTimeline(record);
+        },
+    });
+    const recent = { messages: [row(answer, 1)], page_cursor: 'recent-page', next_cursor: 'older', has_more: true };
+    assert.equal(pager.acceptRecent(recent).status, 'applied');
+    const line = record.timelineEl.children[0];
+    const finalAnswer = line.querySelector('.chat-delegated-answer'), reasoning = line.querySelector('.chat-delegated-thinking');
+    const summary = finalAnswer.querySelector('summary'), thoughtSummary = reasoning.querySelector('summary');
+    const answerWords = finalAnswer.querySelector('.chat-delegated-message');
+    assert.deepEqual([summary.textContent, thoughtSummary.textContent], ['Answer', 'Thinking (2)']);
+    assert.deepEqual([finalAnswer.hasAttribute('open'), reasoning.hasAttribute('open')], [true, false]);
+    finalAnswer.toggleAttribute('open', false);
+    reasoning.toggleAttribute('open', true);
+    thoughtSummary.focus();
+    const firstThought = reasoning.querySelector('.chat-delegated-thought');
+    const leaf = (firstThought.querySelector('p') || firstThought).childNodes[0];
+    const range = { startContainer: leaf, startOffset: 0, endContainer: leaf, endOffset: 8,
+        intersectsNode: node => node.contains(leaf) };
+    let restored;
+    doc.selection = { rangeCount: 1, anchorNode: leaf, anchorOffset: 8, focusNode: leaf, focusOffset: 0,
+        getRangeAt: () => range, setBaseAndExtent: (...args) => { restored = args; } };
+    applyPayload({ language: 'ru', entries: {
+        [CODE_PREFIX + 'task.delegated.answer']: { text: 'Ответ' }, [CODE_PREFIX + 'task.progress.thinking']: { text: 'Мысли' },
+    } });
+    const before = { kept: keepSelection(doc), scroll: timelineScroll(record), language: true };
+    withPassiveLookups(() => resayLiveCard(record, card => renderLiveCardTimeline(card, before)));
+    assert.equal(record.timelineEl.children[0], line);
+    assert.equal(finalAnswer.querySelector('summary'), summary);
+    assert.equal(reasoning.querySelector('summary'), thoughtSummary);
+    assert.equal(doc.activeElement, thoughtSummary);
+    assert.deepEqual(restored, [leaf, 8, leaf, 0]);
+    assert.deepEqual([summary.textContent, thoughtSummary.textContent], ['Ответ', 'Мысли (2)']);
+    assert.deepEqual([answerWords.textContent, leaf.nodeValue], ['Answer', 'Thinking']);
+    assert.deepEqual([finalAnswer.hasAttribute('open'), reasoning.hasAttribute('open')], [false, true]);
+
+    finalAnswer.toggleAttribute('open', true);
+    assert.equal((await pager.older()).status, 'applied');
+    assert.equal(finalAnswer.hasAttribute('open'), true, 'selected speech holds its projection during paging');
+    doc.selection = null;
+    doc.body.focus();
+    doc.emit('selectionchange');
+    assert.equal(record.timelineEl.children[1], line, 'older speech lands beside the original keyed line');
+    assert.equal(line.querySelector('.chat-delegated-answer'), finalAnswer);
+    assert.equal(finalAnswer.querySelector('.chat-delegated-message'), answerWords);
+    assert.equal(finalAnswer.hasAttribute('open'), false, 'the now non-sole answer folds');
+    assert.equal(reasoning.hasAttribute('open'), true, 'paging does not reset the other disclosure');
 });
 
 test('a provisional window naming the key yields the utterance to the exact record that covers it', () => {
@@ -463,8 +590,7 @@ test('a cut draft cannot absorb the next piece; both original sources stay reach
         'the preview may be whole, but the missing identity detail does not earn a join');
 });
 
-test('the Answer label translates through the host strings', async () => {
-    const { applyPayload, currentPayload, CODE_PREFIX } = await import('../modules/i18n.js');
+test('the Answer label translates through the host strings', () => {
     const prior = currentPayload();
     try {
         applyPayload({ language: 'ru', english: false, entries: { [CODE_PREFIX + 'task.delegated.answer']: { text: 'Ответ' } } });

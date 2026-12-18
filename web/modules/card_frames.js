@@ -19,6 +19,7 @@
    properties (the values of the material the frame lies on), `data-theme` and `OuroborosCard.onTheme`. */
 
 import { onThemeChange } from './theme_palette.js';
+import { tx } from './i18n.js';
 import { bindScrollFade, syncFoldStops } from './scroll_fade.js';
 import { WIDGET_FRAME_MAX_HEIGHT } from './widget_module.js';
 
@@ -92,7 +93,8 @@ export function createInlineFit(host, toggle, { fade = false, region = '' } = {}
         const clips = inlineFrameHeight(content) < Math.ceil(content);
         if (!toggle) return;
         toggle.hidden = !clips;
-        toggle.textContent = expanded ? 'Collapse' : 'Expand';
+        const label = tx(expanded ? 'Collapse' : 'Expand');
+        if (toggle.textContent !== label) toggle.textContent = label;
         toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
     };
     const onToggle = () => { expanded = !expanded; apply(); };

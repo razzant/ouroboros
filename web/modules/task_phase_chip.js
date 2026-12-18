@@ -1,6 +1,6 @@
 import { isTerminalTaskDetail, taskPresentation, taskTerminalSummary } from './log_events.js';
 import { cardExecutorChip } from './executor_card_facts.js';
-import { fmt, tr, tx } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 import { waitFacts } from './question_presentation.js';
 import { strokeIcon } from './page_icons.js';
 import { createStatusMark, markView, paintStatusMark } from './status_mark.js';
@@ -293,7 +293,7 @@ function mappedLine(record, view) {
 // team's is open, as its trigger says. A root and its team are one layout in one feed, so a hold on either holds both:
 // what it keeps of each (its height for a first child, its line's form and box) is owed until no hold stands (afterHold).
 const OPENED = ':scope > .chat-live-foot [aria-haspopup][aria-expanded="true"], :scope > .chat-subagents [aria-haspopup][aria-expanded="true"]';
-const pressedCards = new WeakSet(), owed = new Set();
+const pressedCards = new WeakSet(), owed = new Set(), owedLocale = new WeakSet();
 const workCard = (record) => record?.root?.closest?.('.chat-live-card:not(.subagent)') || record?.root;
 function held(record) {
     const card = workCard(record), open = card?.querySelector?.(OPENED);
@@ -376,7 +376,11 @@ export function afterHold() {
         if (shown && held(record)) continue;
         owed.delete(record);
         if (!shown) { freeBox(record); continue; }
-        (record.write || ((fn) => fn()))(() => { freeBox(record); updateLiveCardCount(record); repaintMappedLine(record); });
+        (record.write || ((fn) => fn()))(() => {
+            freeBox(record);
+            if (owedLocale.has(record)) withPassiveLookups(() => resayLiveCardPhase(record));
+            else { updateLiveCardCount(record); repaintMappedLine(record); }
+        });
     }
 }
 
@@ -642,7 +646,7 @@ export function paintTaskPhase(phaseEl, view, secondaryEl = null, isSubagent = f
     // The owner's move is said in words too, unless the word already says it: the mark is decorative.
     const said = `${activeText} ${secondaryText}`.includes(CHIP.ownerWait());
     const ownerNote = view.owner && !said ? view.ownerNote || tr('work.amber.action', 'Something here waits for you') : '';
-    const activeLabel = `${isSubagent ? 'Subagent' : 'Task'} status: ${activeText}`
+    const activeLabel = fmt(isSubagent ? 'Subagent status: {status}' : 'Task status: {status}', { status: activeText })
         + (secondaryText ? `, ${secondaryText}` : '') + (ownerNote ? ` · ${ownerNote}` : '');
     const secondaryChanged = paintPhaseSecondary(secondaryEl, secondaryText, phaseEl.hidden);
     const { mark, words } = chipParts(phaseEl);
@@ -678,11 +682,17 @@ export function markOwnerHurry(record) {
     const mark = root.querySelector('[data-live-hurry]');
     if (mark) {
         mark.innerHTML = strokeIcon('<polygon points="13 19 22 12 13 5 13 19"></polygon><polygon points="2 19 11 12 2 5 2 19"></polygon>', 14);
-        mark.setAttribute('aria-label', CHIP.ownerHurry());
-        mark.title = CHIP.ownerHurry();
+        sayOwnerHurry(mark);
         mark.hidden = false;
     }
     return true;
+}
+
+function sayOwnerHurry(mark) {
+    if (!mark) return;
+    const words = CHIP.ownerHurry();
+    if (mark.getAttribute('aria-label') !== words) mark.setAttribute('aria-label', words);
+    if (mark.title !== words) mark.title = words;
 }
 
 // A phase painted without its record's view speaking for it (a reused card's first word, a review anchor let go):
@@ -710,13 +720,24 @@ export function setLiveCardPhase(record, phase = 'working', text = '', className
     return changed || detailChanged;
 }
 
-// An owner's Stop awaiting its settling: the pending intent stays live until the stop settles and outranks a
-// post-task hold; the card says so at once, in the words its caller chose (a soft stop reads differently).
-export function markCancelPending(record, soft, text) {
+// A locale repaint reads the accepted phase, including a settled outcome, without changing any lifecycle fact.
+export function resayLiveCardPhase(record) {
+    if (!record.phaseEl) return;
+    if (record.root?.getAttribute?.('data-owner-hurry') === '1') sayOwnerHurry(record.root.querySelector('[data-live-hurry]'));
+    // Fonts and lengths can change with the language even when the phase did not.
+    if (held(record)) { owedLocale.add(record); return; }
+    owedLocale.delete(record);
+    const { phase, text, className, secondary } = desiredLiveCardPhase(record, replayTerminalPhase(record));
+    setLiveCardPhase(record, phase, text, className, secondary);
+    updateLiveCardCount(record);
+}
+
+// An owner's pending Stop outranks a post-task hold until the stop settles.
+export function markCancelPending(record, soft) {
     if (!record || record.finished || !record.phaseEl) return false;
     record.cancelPendingPolicy = soft ? 'finalize' : 'immediate';
     record.finalizingHold = false;
-    return setLiveCardPhase(record, 'working', text, 'chat-live-phase working cancelling');
+    return setLiveCardPhase(record, 'working', chipWord(soft ? 'finalizing' : 'cancelling'), 'chat-live-phase working cancelling');
 }
 
 // One line of a card's OWN details block (a nested child card carries its own): what the

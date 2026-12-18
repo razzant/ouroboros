@@ -43,7 +43,7 @@ def _pass_ended() -> None:
 
 
 def _loop_turns_while_held(monkeypatch, tmp_path, holding, mark, install=lambda: None, turns=4):
-    """The REAL ``server._run_supervisor`` for ``turns`` turns, the last a Stop. Each turn's maintenance look
+    """The REAL ``server._run_supervisor`` for ``turns`` turns followed by Stop. Each turn's maintenance look
     calls ``mark(ctx, turn)`` (what that turn's events marked) and dispatches the display projections as the
     production look does; every turn after the first takes owner input only once the pass the first turn
     started stands in its held seam, and records whether it still stands. Returns the loop's event context and
@@ -51,7 +51,7 @@ def _loop_turns_while_held(monkeypatch, tmp_path, holding, mark, install=lambda:
     import server
     from tests.test_server_shutdown import _run, _supervisor_harness
 
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * (turns - 1) + ["stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * turns + ["stop"])
     install()
     contexts, taken = [], []
 
@@ -716,13 +716,15 @@ def test_a_turn_a_stop_or_restart_ends_leaves_its_marks_to_the_exits_last_pass(m
     from supervisor import state as state_mod
     from tests.test_server_shutdown import _run, _supervisor_harness
 
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["restart"] if ending == "restart_turn" else ["ok"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])
     writes = []
     monkeypatch.setattr(state_mod, "update_budget_from_usage",
                         lambda usage: writes.append(threading.current_thread().name) or True)
 
     def drain(_queue, ctx, *_args, **_kwargs):
-        ctx.budget_projection_dirty = True  # the turn drained one llm_usage event
+        display_projections.mark_budget_dirty(ctx)  # the turn drained one llm_usage event
+        if ending == "restart_turn":
+            rec.restart.set()
         return False
 
     def intake(_bridge, offset, _ctx, **_kwargs):
@@ -748,6 +750,59 @@ def test_a_turn_a_stop_or_restart_ends_leaves_its_marks_to_the_exits_last_pass(m
     server_maintenance.dispatch_display_projections(ctx)
     assert display_projections.drain(time.monotonic() + 10) is True
     assert writes == [last] and ctx.budget_projection_dirty is True, "nothing starts after the last pass"
+
+
+def test_usage_mark_cannot_arrive_between_budget_take_and_clear():
+    checking, clear, mark_attempt, marked = (threading.Event() for _ in range(4))
+    taken, writes = [], []
+
+    class Context:
+        dirty = False
+
+        @property
+        def budget_projection_dirty(self):
+            held = self.dirty
+            if threading.current_thread().name == "projection-test-take":
+                checking.set()
+                clear.wait(5)
+            return held
+
+        @budget_projection_dirty.setter
+        def budget_projection_dirty(self, value):
+            self.dirty = value
+
+        def update_budget_from_usage(self, _usage):
+            writes.append(True)
+            return True
+
+    ctx = Context()
+    display_projections.mark_budget_dirty(ctx)
+    taker = threading.Thread(target=lambda: taken.append(display_projections._take_budget_mark(ctx)),
+                             name="projection-test-take")
+
+    def mark_again():
+        mark_attempt.set()
+        display_projections.mark_budget_dirty(ctx)
+        marked.set()
+
+    producer = threading.Thread(target=mark_again)
+    taker.start()
+    try:
+        assert checking.wait(5)
+        producer.start()
+        assert mark_attempt.wait(5) and not marked.wait(0.1)
+    finally:
+        clear.set()
+        taker.join(5)
+        if producer.ident is not None:
+            producer.join(5)
+    assert not taker.is_alive() and not producer.is_alive() and marked.is_set()
+    [older] = taken
+    older()
+    assert ctx.budget_projection_dirty and len(writes) == 1
+    later = display_projections._take_budget_mark(ctx)
+    later()
+    assert not ctx.budget_projection_dirty and writes == [True, True]
 
 
 @pytest.mark.parametrize("first", ["census", "teardown"])

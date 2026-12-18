@@ -1710,7 +1710,7 @@ def test_bound_task_heartbeat_routes_to_project_panel(tmp_path):
         RUNNING={"task-hb": {"task": {"id": "task-hb", "type": "task", "chat_id": 1}, "started_at": time.time()}},
         bridge=types.SimpleNamespace(push_log=lambda payload: pushed.append(payload)),
     )
-    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running"}, ctx)
+    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running", "ts": time.time()}, ctx)
     assert pushed
     assert pushed[0]["chat_id"] == project_chat  # binding precedence, not the original main 1
 
@@ -2230,9 +2230,13 @@ def test_handle_steer_task_stale_target_notifies_visibly(tmp_path, monkeypatch):
     ):
         assert cid == room
         # No bridge handed an ACK over, so this row carries the notice and replies to no owner row.
-        assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": target,
-                          "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}}}
-        assert routing_refusal_cause("steer_task", "needs_manual_target", reason) in text
+        cause = routing_refusal_cause("steer_task", "needs_manual_target", reason)
+        meta = kwargs.pop("progress_meta")
+        notice = meta.pop("notice")
+        assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": target}
+        assert meta == {"routing_notice_carrier": "system", "reply_to": {}}
+        assert (notice["code"], notice["template"]) == ("routing_refusal", "{title} · " + cause)
+        assert text == notice["template"].format(**notice["values"])
         assert "I'll" not in text and "Couldn't steer task" not in text
     assert drain_owner_entries(tmp_path, "gone") == []
     assert [e["text"] for e in drain_owner_entries(tmp_path, "other")] == ["b"]
@@ -2514,10 +2518,14 @@ def test_steer_refusal_keeps_a_distinct_reason_for_every_other_cause(
     assert receipt["reason"] == reason and receipt["status"] == "needs_manual_target"
     assert len(sent) == 1
     text, kwargs = sent[0]
-    assert routing_refusal_cause("steer_task", "needs_manual_target", reason) in text
+    cause = routing_refusal_cause("steer_task", "needs_manual_target", reason)
     assert "I'll" not in text and "Couldn't steer task" not in text
-    assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": "target-1",
-                      "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}}}
+    meta = kwargs.pop("progress_meta")
+    notice = meta.pop("notice")
+    assert kwargs == {"role": "system", "system_type": "steer_not_delivered", "task_id": "target-1"}
+    assert meta == {"routing_notice_carrier": "system", "reply_to": {}}
+    assert (notice["code"], notice["template"]) == ("routing_refusal", "{title} · " + cause)
+    assert text == notice["template"].format(**notice["values"])
 
 
 def test_steer_reaches_a_queue_resident_direct_turn(tmp_path, monkeypatch):

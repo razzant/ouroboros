@@ -48,7 +48,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.platform_layer import IS_MACOS
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
@@ -105,6 +105,13 @@ def awaiting_presence_row(meta: Any) -> bool:
 
     return (conversation_row(meta) and meta.get("worker_id") is None
             and execution_owner(meta.get("task")).get("kind") == "presence")
+
+
+def failed_boot_presence_intake(meta: Any) -> bool:
+    """Under Q: a first Host turn still without a carrier after pool startup failed."""
+    return (not armed() and bool(spawn_refusal()) and awaiting_presence_row(meta)
+            and meta.get("attempt") == 1 and not meta.get("_inline_bind")
+            and bool((meta["task"].get("_presence_run") or {}).get("request_waits")))
 
 
 def lane_carriers(pool: Any = None) -> list:
@@ -266,6 +273,7 @@ def awaiting_turns() -> List[Dict[str, Any]]:
     hands it out, counts it as wanting a carrier or starts the degraded executor for it."""
     rows = [meta for meta in _pool().RUNNING.values()
             if conversation_row(meta) and meta.get("worker_id") is None and not meta.get("_inline_bind")
+            and not meta.get("presence_handoff_refusal")
             and not isinstance(meta.get("_terminal_file_recovery"), dict)]
     return sorted(rows, key=lambda meta: float(meta.get("started_at") or 0.0))
 
@@ -277,10 +285,21 @@ def _placement_waiting(meta: Dict[str, Any]) -> bool:
     return bool(meta.get("_placement_retry") or placement_blocked(_pool().DRIVE_ROOT, meta["task"]))
 
 
-_STOPS_READ: Dict[str, Any] = {"identity": None, "read": ({}, [])}
+_STOPS_READ: tuple = (None, ({}, []))
 
 
-def _held_by_a_stop(rows: List[Dict[str, Any]]) -> set:
+def _stop_projection_identity() -> tuple:
+    from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.utils import file_identity
+
+    path = _intents_path_read(_pool().DRIVE_ROOT)
+    try:
+        return path, file_identity(path.stat())
+    except OSError:
+        return path, None  # absent: no intent, nothing read
+
+
+def _held_by_a_stop(rows: List[Dict[str, Any]], *, projection: tuple | None = None) -> set:
     """The awaiting rows a Stop owns (custody settles them), read only while turns await a carrier.
 
     The cancel-intent projection is read as every behaviour read is (the watchdog's enforcement read): fail-soft
@@ -288,23 +307,20 @@ def _held_by_a_stop(rows: List[Dict[str, Any]]) -> set:
     no Stop can be minted into, holds none and is disclosed (``disclose_corruption``, and a warning here) rather
     than holding every turn silently until someone repairs it. Parsed once per file identity: a quiet pass stats.
     """
+    global _STOPS_READ
     ids = {str(meta["task"].get("id") or "") for meta in rows}
     if not ids:
         return set()
-    from ouroboros.cancel_intents import _intents_path_read, read_active_intents
-    from ouroboros.utils import file_identity
+    from ouroboros.cancel_intents import read_active_intents
 
-    path = _intents_path_read(_pool().DRIVE_ROOT)
-    try:
-        identity = (str(path), file_identity(path.stat()))
-    except OSError:
-        identity = (str(path), None)  # absent: no intent, nothing read
-    if _STOPS_READ["identity"] != identity:
+    identity = _stop_projection_identity() if projection is None else projection
+    cached_identity, read = _STOPS_READ
+    if cached_identity != identity:
         read = read_active_intents(_pool().DRIVE_ROOT, disclose_corruption=True)
         if read[1] is None:
             log.warning("cancel intents unreadable: awaiting conversation turns start without the Stops it held")
-        _STOPS_READ.update(identity=identity, read=read)
-    intents, unseen = _STOPS_READ["read"]
+        _STOPS_READ = identity, read
+    intents, unseen = read
     return ids & (set(intents) | set(unseen or ()))
 
 
@@ -346,41 +362,142 @@ def publish_awaiting_rows() -> bool | None:
 
 
 class ConversationAdmissionUnconfirmed(RuntimeError):
-    """An unpublished first intake was retired without dispatch."""
+    """A first intake did not start; an exact Presence resend may first need to check its withdrawal."""
 
-    def __init__(self, message: str = "The queue write could not be confirmed; the turn did not start."):
+    def __init__(self, message: str | None = None, *, template: str = ""):
+        from ouroboros.host_notice import phrase
+        self.notice = {}
+        if message is None:
+            message, self.notice = phrase("conversation_admission_unconfirmed", template or
+                                          "The queue write could not be confirmed; the turn did not start.")
         super().__init__(message)
+
+
+def _still_awaits_dispatch(task_id: str, meta: Dict[str, Any]) -> bool:
+    """Under Q: this exact row still awaits a carrier, with no inline reservation."""
+    return (_pool().RUNNING.get(task_id) is meta and meta.get("worker_id") is None and not meta.get("_inline_bind"))
 
 
 def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
     """Outside Q, once the admission transaction released it: the barrier, then this turn's carrier.
 
     Under Q again the row takes a ready idle carrier, else the disclosed degraded executor on a physical
-    fact (``worker_chat_lane._degrade_if_no_carrier_can_start``; ``InlineExecutorUnavailable`` propagates
-    to the caller when its thread cannot start); a row a Stop took meanwhile, one already held or reserved for
-    its own executor is left in place. An armed lane retries a failed write; first intake reports a refusal
-    when the saved queue must be kept or no lane can retry. An already owned crash retry is retained.
+    fact (``worker_chat_lane._degrade_if_no_carrier_can_start``); a failed boot's first Presence intake
+    withdraws here on thread refusal, while other ``InlineExecutorUnavailable`` errors propagate.
+    A row a Stop took, one already held or reserved for its own executor is left in place.
+    An armed lane retries a failed write; first intake reports a refusal
+    when the saved queue must be kept or, without a retrying lane, the write or Stop check cannot be confirmed.
+    An already owned crash retry is retained.
     """
+    from supervisor import queue
+    from supervisor.inline_carrier import InlineExecutorUnavailable
     from supervisor.queue_publication import mark_dirty_locked
     from supervisor.worker_chat_lane import _degrade_if_no_carrier_can_start
 
     published = publish_awaiting_rows()
     task_id = str(meta["task"].get("id") or "")
     with _queue_lock:
-        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None or meta.get("_inline_bind")):
+        if not _still_awaits_dispatch(task_id, meta) or meta.get("presence_handoff_refusal"):
             return
-        if meta.get("_unpublished"):
-            if int(meta.get("attempt") or 1) > 1 or (armed() and published is not None):
+        if meta.get("_unpublished") and (int(meta.get("attempt") or 1) > 1 or (armed() and published is not None)):
+            return
+
+    # Read Stop rows off Q; only recheck the file stamp at the handoff boundary.
+    # An armed lane can revisit a changed stamp. A first intake with no such lane
+    # rereads once instead: the change may belong to an unrelated task.
+    for _ in range(2):
+        projection = _stop_projection_identity()
+        if task_id in _held_by_a_stop([meta], projection=projection):
+            return
+        with _queue_lock:
+            if not _still_awaits_dispatch(task_id, meta):
                 return
-            _pool().RUNNING.pop(task_id)
-            mark_dirty_locked("conversation_turn_unpublished")
-            raise ConversationAdmissionUnconfirmed()
-        if _placement_waiting(meta):
-            return  # still Preparing: this actor has not entered a carrier or the inline fallback
-        slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
-        if slot is not None and hand_to_carrier(meta, slot):
+            retry_owned = int(meta.get("attempt") or 1) > 1
+            if _stop_projection_identity() != projection:
+                if retry_owned or armed():
+                    return
+                continue
+            if meta.get("_unpublished"):
+                if retry_owned or (armed() and published is not None):
+                    return
+                if failed_boot_presence_intake(meta):
+                    meta["presence_handoff_refusal"] = "conversation_turn_unpublished"
+                    break
+                _pool().RUNNING.pop(task_id)
+                mark_dirty_locked("conversation_turn_unpublished")
+                raise ConversationAdmissionUnconfirmed()
+            if _placement_waiting(meta):
+                return  # still Preparing: this actor has not entered a carrier or the inline fallback
+            slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
+            if slot is None or not hand_to_carrier(meta, slot):
+                try:
+                    _degrade_if_no_carrier_can_start(meta)
+                except InlineExecutorUnavailable:
+                    if not failed_boot_presence_intake(meta):
+                        raise
+                    meta["presence_handoff_refusal"] = "presence_turn_not_started"
+                    break
             return
-        _degrade_if_no_carrier_can_start(meta)
+    else:
+        reason = "conversation_turn_stop_projection_changed"
+        if task_id in _held_by_a_stop([meta]):
+            return
+        with _queue_lock:
+            if not _still_awaits_dispatch(task_id, meta) or armed() or int(meta.get("attempt") or 1) > 1:
+                return
+            if not failed_boot_presence_intake(meta):
+                _pool().RUNNING.pop(task_id)
+                mark_dirty_locked(reason)
+            else:
+                meta["presence_handoff_refusal"] = reason
+                reason = ""
+        if reason:
+            if published is True and queue.owns_live_queue(_pool().DRIVE_ROOT):
+                queue.publish_queue_snapshot(reason=reason)
+            raise ConversationAdmissionUnconfirmed(template="Stops changed during admission; the turn did not start.")
+    withdraw_refused_presence_intake(meta)
+
+
+def withdraw_refused_presence_intake(meta: dict) -> None:
+    """An exact first intake which cannot launch: a saved Stop wins, otherwise release it for a same-event retry.
+
+    Only try Q under the sidecar, and read the projection before taking Q. A miss keeps this row
+    stoppable and unlaunchable; the next request for the same event rechecks only its withdrawal.
+    """
+    from ouroboros.cancel_intents import cancellation_projection_lock, read_active_intents
+    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
+
+    task_id = str(meta["task"]["id"])
+    root = _pool().DRIVE_ROOT
+    reason = meta["presence_handoff_refusal"]
+    for _ in range(2):
+        try:
+            with cancellation_projection_lock(root, wait=False):
+                intents, unseen = read_active_intents(root, disclose_corruption=True)
+                if task_id in intents:
+                    break  # only the existing cancellation owner may retire it
+                if unseen is None or task_id in unseen:
+                    raise ConversationAdmissionUnconfirmed("Stop could not be checked; the turn did not start. Retry the same event.")
+                if not _queue_lock.acquire(blocking=False):
+                    continue
+                try:
+                    if not _still_awaits_dispatch(task_id, meta):
+                        break  # a concurrent Stop took the exact row; observe it below
+                    _pool().RUNNING.pop(task_id)
+                    mark_dirty_locked(reason)
+                finally:
+                    _queue_lock.release()
+            if not meta.get("_unpublished") and queue.owns_live_queue(root):
+                queue.publish_queue_snapshot(reason=reason)
+            raise ConversationAdmissionUnconfirmed("The turn did not start; retry the same event.")
+        except OSError as exc:
+            raise ConversationAdmissionUnconfirmed("The unstarted turn is still held; retry the same event.") from exc
+    else:
+        raise ConversationAdmissionUnconfirmed("The unstarted turn is still held; retry the same event.")
+    if queue.owns_live_queue(root):
+        queue.drive_cancel_intent_scope(task_id)  # if present, the saved intent is the only authority to settle
+    raise ConversationAdmissionUnconfirmed("The unstarted turn's custody is unresolved; retry the same event.")
 
 
 def take_awaiting_turn(task_id: str) -> Any:
@@ -413,7 +530,8 @@ def live_turn_count() -> int:
 # ---------------------------------------------------------------------------
 
 def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "", quiet: bool = False,
-               reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False) -> Dict[str, Any]:
+               reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False,
+               claim: Optional[Callable[[Callable[[], dict]], dict | None]] = None) -> Dict[str, Any] | None:
     """Under Q and the repo-writer gate lock (the caller's): the RUNNING row, marked, awaiting its barrier.
 
     Durable intent before effects: the row is written here and published by ``dispatch_admitted_turn``
@@ -426,6 +544,7 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     which clears the mark); until then the row is ``_inline_bind``, awaiting no carrier, so the tick's lane
     pass in the barrier window hands it to none.
     A standalone Host keeps source custody in its own store, not a supervisor snapshot.
+    ``claim``, for the own clock, guards just the prepared row's insertion and mark under Q; None refuses both.
     """
     from supervisor.queue_publication import mark_dirty_locked
 
@@ -441,10 +560,14 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
         meta["_unpublished"] = True
     if reserved:
         meta["_inline_bind"] = True
-    pool.RUNNING[task_id] = meta
-    if not standalone_host:
-        mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
-    return meta
+
+    def publish():
+        pool.RUNNING[task_id] = meta
+        if not standalone_host:
+            mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
+        return meta
+
+    return publish() if claim is None else claim(publish)
 
 
 def stamp_conversation_seed(task: dict, client_message_id: str, *, quiet: bool, reply_expected: bool,

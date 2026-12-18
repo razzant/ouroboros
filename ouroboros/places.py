@@ -248,17 +248,23 @@ def _read(drive_root: Any) -> dict:
 
 def paused_places_sentence(drive_root: Any) -> str:
     """Name current pauses, including legacy imports in memory, without writing."""
+    return " ".join(part["template"].format(**part.get("values", {})) for part in paused_places_parts(drive_root))
+
+
+def paused_places_parts(drive_root: Any) -> list[dict]:
+    """The pause sentences with owner/connector labels separate from host words."""
     try:
         stored = _read(drive_root)
         current = _migrated_document(drive_root, stored)
         rows = current["places"]
     except (PlaceError, OSError, ValueError):
-        return "Paused places: unknown (place records could not be read)."
+        return [{"template": "Paused places: unknown (place records could not be read)."}]
     labels = [row.get("label") or key for key, row in sorted(rows.items()) if row.get("state") == STATE_PAUSED]
-    sentence = "Paused places (no writing there; tasks are not affected): " + ", ".join(labels) + "." if labels else ""
+    parts = [{"template": "Paused places (no writing there; tasks are not affected): {places}.",
+              "values": {"places": ", ".join(labels)}}] if labels else []
     if current is not stored and current.get("migration", {}).get("problems"):
-        sentence += " Paused legacy places: unknown (some old connections could not be read)."
-    return sentence.strip()
+        parts.append({"template": "Paused legacy places: unknown (some old connections could not be read)."})
+    return parts
 
 
 def _migrated_document(drive_root: Any, current: dict) -> dict:

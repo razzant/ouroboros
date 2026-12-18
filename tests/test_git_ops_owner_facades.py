@@ -101,21 +101,21 @@ def test_git_ops_leaves_keep_hot_code_label_parity():
 
 
 def test_git_ops_family_constant_matches_the_tree_and_every_inventory():
-    """Batch-5 item 15: the derived family constant is the rot-killer - every
-    supervisor/git_ops*.py that EXISTS must be in the constant, and the
-    constant must be fully absorbed by each protection inventory that covers
-    the parent (a future leaf added to the tree but not the family, or a
-    family member dropped from an inventory, fails here loudly)."""
+    """Protect the on-disk git_ops leaves and the separately named ignore-rule verifier."""
     import pathlib
     from ouroboros.runtime_mode_policy import (
         GIT_OPS_FAMILY_PATHS,
         RELEASE_INVARIANT_PATHS,
+        protected_path_category,
     )
     repo = pathlib.Path(__file__).resolve().parents[1]
+    ignore_verifier = "supervisor/git_ignore_transition.py"
+    assert (repo / ignore_verifier).is_file()
     on_disk = {p.relative_to(repo).as_posix()
-               for p in (repo / "supervisor").glob("git_ops*.py")}
+               for p in (repo / "supervisor").glob("git_ops*.py")} | {ignore_verifier}
     assert on_disk == GIT_OPS_FAMILY_PATHS
     assert GIT_OPS_FAMILY_PATHS <= RELEASE_INVARIANT_PATHS
+    assert protected_path_category(ignore_verifier) == "release-invariant"
 
 
 def test_git_ops_family_is_absorbed_by_the_contributor_release_inventory():

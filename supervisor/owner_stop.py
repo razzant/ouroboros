@@ -303,10 +303,18 @@ def begin_graceful_stop(task_id: str) -> None:
 
     try:
         from ouroboros.cancel_intents import active_intent
+        from supervisor.conversation_lane import armed, failed_boot_presence_intake, spawn_refusal
 
         intent = active_intent(q.DRIVE_ROOT, task_id)
-        if isinstance(intent, dict):
-            sweep_owner_stop_hold(q, task_id, intent, now=time.time())
+        if isinstance(intent, dict) and not sweep_owner_stop_hold(q, task_id, intent, now=time.time()):
+            with q._queue_lock:
+                meta = q.RUNNING.get(task_id)
+                drive_now = (failed_boot_presence_intake(meta) if meta is not None
+                             else not armed() and bool(spawn_refusal()))
+            # After a failed boot there is no watchdog. A resend may already have
+            # withdrawn the row seen by HTTP; ordinary custody resolves the miss.
+            if drive_now:
+                q.drive_cancel_intent_scope(task_id)
     except Exception:
         log.warning("owner-stop ingress orchestration failed for %s", task_id, exc_info=True)
 
@@ -756,6 +764,7 @@ def _arm_owner_stop_episode(
     *, now: float, cascade: bool, logical_task_id: str = "",
 ) -> bool:
     """Idempotently arm the coupled finalize_now control + RUNNING latch."""
+    from supervisor.conversation_lane import failed_boot_presence_intake
     from supervisor.task_reaper import request_finalization_grace
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 
@@ -763,6 +772,8 @@ def _arm_owner_stop_episode(
     direct_turn: Optional[Dict[str, Any]] = None
     with q._queue_lock:
         meta = q.RUNNING.get(task_id)
+        if failed_boot_presence_intake(meta):
+            return False  # no author can read finalize_now; use ordinary pre-start custody
         if not isinstance(meta, dict):
             # The in-process direct-chat turn: the caller synthesized
             # ``running_meta`` from the chat agent's record; its armed-control
@@ -789,15 +800,16 @@ def _arm_owner_stop_episode(
     grace_deadline = owner_stop_deadline_ts(intent, queue_grace_sec(q))
     remaining = max(0, int(grace_deadline - now)) if grace_deadline else 0
     def _write_control(_turn: Any = None) -> str:
+        from ouroboros.host_notice import phrase
+        text, said = phrase(
+            "finalization_grace", "The owner asked task {task_id} to summarize and stop. One final "
+            "answer is being produced now (≤{seconds}s); Stop now remains available and escalates the same stop "
+            "request immediately.", task_id=task_id, seconds=remaining)
         return request_finalization_grace(
             pathlib.Path(task_drive), task_id, REASON_OWNER_REQUESTED_FINALIZATION,
             chat_id=chat_id, stamp=int(_requested_ts(intent) or now),
-            control_msg_id=control_id, control_text=control_text,
-            toast_text=(
-                f"⏳ The owner asked task {task_id} to summarize and stop. One final "
-                f"answer is being produced now (≤{remaining}s); Stop now remains "
-                "available and escalates the same stop request immediately."
-            ),
+            control_msg_id=control_id, control_text=control_text, task=task,
+            toast=(f"⏳ {text}", said),
         )
 
     if task.get(_PRESENCE_TURN):

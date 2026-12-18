@@ -66,10 +66,10 @@ def exception_notice(exc: BaseException, subject: str = "task") -> Dict[str, Any
     """The host notice of work an unexpected exception ended (``host_notice``): ``text``, the owner's one phrase;
     ``notice``, its code and the raw error as details; ``record``, the sentence the task result keeps with the raw
     error, which the parent's digest, the CLI and the task's details read as before (BIBLE P1)."""
-    from ouroboros.host_notice import fields
+    from ouroboros.host_notice import fields, fixed_source
 
     raw = f"{type(exc).__name__}: {exc}"
-    phrase = f"This {subject} stopped on an unexpected error."
+    phrase = fixed_source("task_exception", subject == "turn") if subject in {"task", "turn"} else f"This {subject} stopped on an unexpected error."
     return {"text": phrase, **fields("task_exception", details=raw), "record": f"{phrase[:-1]}: {raw}"}
 
 
@@ -194,8 +194,15 @@ _PROVIDER_INCIDENTS = {
 #: a reader of finished work (the recall door) loads no model module.
 _STREAM_403_CAUSES = {"content_filter": "provider_content_refusal", "access_refused": "provider_access_refused",
                       "unattributed_403": "provider_outcome_unknown"}
-_SERVER_CAUSES = ("server_is_overloaded", "server_error", "server_timeout")
+_SERVER_TERMINAL_WORDS = {
+    "server_is_overloaded": "The model provider reported overload.",
+    "server_error": "The model provider returned a server error.",
+    "server_timeout": "The model provider reported a server timeout.",
+}
+_SERVER_CAUSES = tuple(_SERVER_TERMINAL_WORDS)
+SERVER_SALVAGE_SUFFIX = " Intermediate output is saved in the task details."
 _OUTAGE = ("provider_outage", "A model-provider outage stopped this task")
+_WITHOUT_PROVIDER_CARD_LINE = {"provider_outage", "local_model_capacity", "local_engine_silent"}
 _DIAGNOSTIC_INCIDENTS = {
     "server_overloaded": "server_is_overloaded", "server_is_overloaded": "server_is_overloaded",
     "overloaded_error": "server_is_overloaded", "service_unavailable_error": "server_is_overloaded",
@@ -215,14 +222,67 @@ def _provider_incident(cause: str) -> tuple[str, str]:
         from ouroboros.llm_stream import STREAM_403_WORDS
         return _STREAM_403_CAUSES[cause], STREAM_403_WORDS[cause]
     if cause.startswith("diagnostic:"):
-        from ouroboros.loop_transport import reported_failure_words
-        if words := reported_failure_words(cause):
-            kind = _DIAGNOSTIC_INCIDENTS.get(cause.removeprefix("diagnostic:"), "bad_request")
+        from ouroboros.llm_claudexor import DIAGNOSTIC_VENDOR_TYPES
+
+        vendor_type = cause.removeprefix("diagnostic:")
+        if words := DIAGNOSTIC_VENDOR_TYPES.get(vendor_type):
+            kind = _DIAGNOSTIC_INCIDENTS.get(vendor_type, "bad_request")
             return _PROVIDER_INCIDENTS[kind][0], words
     return _PROVIDER_INCIDENTS.get(cause, _OUTAGE)
 
 
+def _saved_work_incident(words: str) -> str:
+    return f"{words}; its partial work and workspace files are kept."
+
+
+def server_terminal_phrase(cause: str, *, words: str = "", timeout_settled: bool | None = None,
+                           skipped_for_size: bool | None = None) -> str:
+    """Opening line shared by the terminal writer and the fixed-text catalog; ``words`` is closed diagnostic copy.
+
+    ``None`` means no timeout frame or no trailing alternative respectively. Provider text, routes and measured
+    quantities are appended on separate lines by the producer, beyond the translation key.
+    """
+    line = words or _SERVER_TERMINAL_WORDS.get(cause, _SERVER_TERMINAL_WORDS["server_error"])
+    if timeout_settled is not None:
+        line += (" The request's outcome is unconfirmed." if timeout_settled else
+                 " The request's outcome and cost are unconfirmed.")
+    if skipped_for_size is not None:
+        line += (" The last alternative was not sent because the request did not fit its context window."
+                 if skipped_for_size else " The last alternative was not sent.")
+    return line + " Any files written so far are preserved."
+
+
+def fixed_provider_notice_sources() -> dict[str, tuple[str, ...]]:
+    """Closed incident and terminal phrases, never a result's raw diagnosis or generated wording."""
+    from ouroboros.llm_claudexor import DIAGNOSTIC_VENDOR_TYPES
+
+    variants: dict[str, dict[str, None]] = {}
+    causes = (*_PROVIDER_INCIDENTS, "", "codex_content_policy_denied", *_STREAM_403_CAUSES,
+              *("diagnostic:" + vendor for vendor in DIAGNOSTIC_VENDOR_TYPES))
+    for cause in causes:
+        code, words = _provider_incident(cause)
+        if cause in _SERVER_CAUSES or code in _WITHOUT_PROVIDER_CARD_LINE:
+            words = _saved_work_incident(words)
+        variants.setdefault(code, {})[words] = None
+    diagnostic_words = dict.fromkeys(("", *DIAGNOSTIC_VENDOR_TYPES.values()))
+    for cause in _SERVER_CAUSES:
+        phrases = variants[_PROVIDER_INCIDENTS[cause][0]]
+        # A native stream timeout frame and an engine diagnostic type come from different transports.
+        openings = [(words, None) for words in diagnostic_words]
+        if cause == "server_timeout":
+            openings.extend((("", True), ("", False)))
+        for words, timeout_settled in openings:
+            for skipped_for_size in (None, False, True):
+                line = server_terminal_phrase(cause, words=words, timeout_settled=timeout_settled,
+                                              skipped_for_size=skipped_for_size)
+                phrases[line] = None
+    return {code: tuple(words) for code, words in variants.items()}
+
+
 _BOOK_REFUSALS = {"required_book", "required_book_unsent"}
+# Every closed opening that terminal_incident_view can return also has a saved-output form.
+SALVAGE_INCIDENT_CODES = ("context_capacity", "model_content_policy_denial",
+                          *(_PROVIDER_INCIDENTS[cause][0] for cause in _SERVER_CAUSES))
 
 
 def terminal_incident_view(cause: str, notice: str) -> tuple[str, dict]:
@@ -251,7 +311,7 @@ def provider_incident_line(record: Dict[str, Any]) -> str:
     if cause in _SERVER_CAUSES or cause in _BOOK_REFUSALS:
         return terminal_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
     code, words = _provider_incident(cause)
-    return words if code not in {"provider_outage", "local_model_capacity", "local_engine_silent"} else ""
+    return words if code not in _WITHOUT_PROVIDER_CARD_LINE else ""
 
 
 def send_provider_death_notice(
@@ -276,7 +336,7 @@ def send_provider_death_notice(
     phrase = provider_incident_line(final_result)
     details = "\n\n".join(part for part in (f"task {task_id}", notice, plan_note) if part)
     ctx.send_with_budget(
-        chat_id, phrase or f"{said}; its partial work and workspace files are kept.",
+        chat_id, phrase or _saved_work_incident(said),
         role="system", system_type="terminal_incident",
         progress_meta=fields(code, step="inspect_task", details=details),
         **({"local_only": True} if final_result.get("admission_author") else {}),  # as the rest of that turn

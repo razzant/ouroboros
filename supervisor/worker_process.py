@@ -117,28 +117,34 @@ _CLEAN_BASE_CHECK_SEC = 5.0  # one budget for the three probes; a probe it cuts 
 def _clean_base_refusal(expected_sha: str, clock=time.monotonic) -> str:
     """Why this child may not warm its code on ``expected_sha`` (#2988), or "" on Git's positive read of that clean
     base: HEAD is exactly it, status lists nothing (untracked files too, whatever ``status.showUntrackedFiles``
-    says) and no ``MERGE_HEAD`` carrier, whatever it holds, stands where Git names it, in Git's own bytes. Each probe
-    is the tracked runner's, its rc checked before its answer, all three within one short budget, so this optional
-    check never spends the readiness wait; any doubt only skips the warm-up."""
+    says) and skipped no directory or rule source; no ``MERGE_HEAD`` carrier stands where Git names it, in Git's
+    own bytes. Check each tracked probe's rc first, within one short budget for all three. Doubt skips only the
+    warm-up; readiness still publishes."""
     import os
 
+    from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
     from supervisor import git_ops as _g
 
     repo, deadline, answers = _g.current_repo_dir(), clock() + _CLEAN_BASE_CHECK_SEC, {}
+    env = git_scan_env()
     for probe, args in (("head", ("rev-parse", "--verify", "HEAD")),
-                        ("status", ("status", "--porcelain", "--untracked-files=normal")),
+                        ("status", git_status_args()),
                         ("merge_head", ("rev-parse", "--git-path", "MERGE_HEAD"))):
         left = deadline - clock()
         if left <= 0:
             return f"{probe}_budget"
-        rc, answers[probe], _err = _g._run_git_process_bounded(["git", *args], timeout=left, cwd=repo,
-                                                               env=_g.host_git_env(), text=False)
+        rc, answers[probe], stderr = _g._run_git_process_bounded(["git", *args], timeout=left, cwd=repo,
+                                                                env=env, text=False)
         if rc != 0:
             return f"{probe}_rc_{rc}"
         if probe == "head" and answers[probe].rstrip(b"\r\n") != expected_sha.encode():
             return "head"
-        if probe == "status" and answers[probe]:
-            return "status"
+        if probe == "status":
+            out, _, warning = git_scan_output(answers[probe], stderr)
+            if warning:
+                return f"status_scan_warning: {warning[:240]}"
+            if out:
+                return "status"
     answer = answers["merge_head"]  # Git prints the path unquoted: a newline before its own end is the path's
     carrier = answer[:-1] if answer.endswith(b"\n") else b""  # only Git's line end goes, LF or CRLF
     carrier = carrier[:-1] if carrier.endswith(b"\r") else carrier

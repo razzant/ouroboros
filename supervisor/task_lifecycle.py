@@ -1060,8 +1060,17 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
     cascade (``may_close`` False) a closure intent it joined is an ordinary cancel of the row."""
     q = _queue_module()
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
+    from supervisor.cancel_publication import with_terminal_parent
     from supervisor.ended_work_helpers import prepare_closure, stop_closed_runs
 
+    answer_waiter = None
+    if awaiting is not None:
+        from supervisor.conversation_lane import armed, spawn_refusal
+
+        if not armed() and spawn_refusal():  # the failed initializer left no task_done consumer
+            from ouroboros.presence_carrier import unstarted_stop_waiter
+
+            answer_waiter = unstarted_stop_waiter(task_id, awaiting)
     cost_fields = _reconstructed_cost_fields(q, task_id, task)
     closure = prepare_closure(q, task_id, task, intent, awaiting, cost_fields, exact=exact_park) if may_close else None
     if isinstance(closure, str):
@@ -1095,7 +1104,10 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
     if not announce(CANCEL_CANCELLED):  # the written verdict stands; the replay delivers, then settles and publishes
         return CANCEL_FAILED
     _settle_intent(q, task_id, outcome="cancelled", detail=closing.get("detail") or "cancelled while pending", intent=intent)
-    q._emit_cancel_task_done(task, task_id, cost_fields=cost_fields)
+    if answer_waiter is not None:
+        answer_waiter()  # the durable cancellation answers the exact request, even without a draining loop
+    q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id, cost_fields=cost_fields,
+                             **({"presence_waiter_retired": True} if answer_waiter is not None else {}))
     q.persist_queue_snapshot(reason="cancel_pending")
     return CANCEL_CANCELLED
 

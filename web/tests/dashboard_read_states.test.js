@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { applyPayload, CODE_PREFIX, pendingMisses } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, createTranslator, pendingMisses } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -1378,6 +1378,52 @@ test('Logs says its rows again in a language chosen, or a translation that arriv
     load({ language: '', english: true, entries: {} });
     window.dispatchEvent({ type: 'ouro:language-changed' });
     assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events'], 'and back');
+});
+
+test('Logs repaints its empty state and the overlay never observes the already rendered clear time as English', async (t) => {
+    const { mount, routes, ws, window } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const en = { language: '', english: true, entries: {} };
+    const load = (payload) => {
+        const doc = globalThis.document;
+        const body = doc?.body;
+        if (doc) doc.body = null;  // dictionary and producer event; exercise the real overlay explicitly below
+        try { applyPayload(payload); } finally { if (doc) doc.body = body; }
+        if (doc) window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => load(en));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const empty = mount.querySelector('[data-log-empty]');
+    assert.equal(empty.textContent, 'No events yet. New events appear here.');
+    ws.emit('log', { data: { type: 'test_event', ts: '2026-09-09T13:00:00Z' } });
+    await mount.querySelector('[data-log-kind="tools"]').fire('click');
+    const button = empty.querySelector('[data-log-show-all]');
+    button.focus();
+    assert.match(empty.textContent, /The filters hide every event\. Show all/);
+    const template = 'Cleared at {time}. New events appear here.';
+    load({ language: 'de', english: false, revision: 5, entries: {
+        [template]: { text: 'Gelöscht um {time}. Neue Ereignisse erscheinen hier.' },
+        'The filters hide every event.': { text: 'Die Filter blenden alle Ereignisse aus.' },
+        'Show all': { text: 'Alle anzeigen' },
+    } });
+    assert.equal(empty.textContent, 'Die Filter blenden alle Ereignisse aus. Alle anzeigen');
+    assert.equal(empty.querySelector('[data-log-show-all]'), button);
+    assert.equal(globalThis.document.activeElement, button);
+    await empty.fire('click', { target: button });
+    assert.equal(empty.hidden, true);
+    await mount.querySelector('#btn-clear-logs').fire('click');
+    const rendered = empty.textContent;
+    assert.match(rendered, /^Gelöscht um \d\d:\d\d\. Neue Ereignisse erscheinen hier\.$/);
+    const overlay = createTranslator();
+    // The double stores text as a string. Exercise the real overlay's text-node path with the actual producer as parent.
+    const producer = empty.querySelector('[data-log-empty-words]') || empty;
+    overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: producer });
+    assert.ok(!pendingMisses().includes(rendered));
+    overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: new NodeStub('span') });
+    assert.ok(pendingMisses().includes(rendered), 'the same translated text with an inserted clock is a miss outside the guard');
+    load(en);
+    assert.equal(empty.textContent, template.replace('{time}', rendered.match(/\d\d:\d\d/)[0]));
 });
 
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {

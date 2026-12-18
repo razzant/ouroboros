@@ -377,15 +377,41 @@ def _said(key: str, change: Dict[str, Any], side: str) -> str:
     return value or _ROW_EMPTY[key]
 
 
+def settings_change_notice(changes: Dict[str, Dict[str, Any]], origin: Dict[str, str]) -> tuple[str, dict]:
+    """One row (and one attribution) per save. A withheld or multiline value leaves only its key."""
+    from ouroboros.host_notice import composed
+
+    parts = []
+    for key, change in changes.items():
+        template, values = "{setting} changed.", {"setting": key}
+        if "withheld" not in change and not any("\n" in str(value) for value in change.values()):
+            template = _ROW_PHRASES.get(key, "{setting}: {old} → {new}.")
+            values.update(old=_said(key, change, "old"), new=_said(key, change, "new"))
+            if key in _ROW_PHRASES:
+                del values["setting"]
+        terms = {}
+        for slot in ("old", "new"):
+            if slot not in values:
+                continue
+            if term := _setting_selector_term(key, change.get(slot, "")):
+                terms[slot] = term
+            elif _own_word(change, slot):
+                terms[slot] = {"text": values[slot]}
+        parts.append({"template": template, "values": values, "terms": terms})
+    actor = _ROW_ACTORS.get(origin.get("actor", ""), "outside the app")
+    parts.append({"template": f"Changed {actor}.", "values": {}})  # actor is from the fixed table, not request text
+    return composed("settings_changed", parts)
+
+
+def _own_word(change: Dict[str, Any], side: str) -> bool:
+    """Whether ``_shown`` says this side with the app's own word (``not set``, ``empty`` or the row's empty word)."""
+    value = change.get(side)
+    return side not in change or isinstance(value, str) and not value
+
+
 def settings_change_text(changes: Dict[str, Dict[str, Any]], origin: Dict[str, str]) -> str:
-    """The one System row of a change the app did not declare: what changed and who changed it, in one
-    line, so a withheld value or a text of several lines (the owner's rules) is said by its key alone. The
-    event keeps the text, the surface, the declared actor and its task."""
-    parts = [f"{key} changed." if "withheld" in change or any("\n" in str(value) for value in change.values())
-             else _ROW_PHRASES.get(key, key + ": {old} → {new}.").format(old=_said(key, change, "old"), new=_said(key, change, "new"))
-             for key, change in changes.items()]
-    actor = _ROW_ACTORS.get(str(origin.get("actor") or ""), "outside the app")
-    return " ".join([*parts, f"Changed {actor}."])
+    """English view of the settings receipt."""
+    return settings_change_notice(changes, origin)[0]
 
 
 def project_settings_changes(changes: dict, *, tokens: bool = False) -> dict:
@@ -436,13 +462,54 @@ def record_settings_change(request: Request | None, changes: Optional[Dict[str, 
 
         known, owner_chat = control_value(load_state(), "owner_chat_id")
         if known and owner_chat:  # a display-only backup value never addresses Main
-            message_bus.send_with_budget(int(owner_chat), settings_change_text(projected, origin),
-                                         role="system", system_type="settings_changed")
+            text, said = settings_change_notice(projected, origin)
+            message_bus.send_with_budget(int(owner_chat), text, role="system", system_type="settings_changed",
+                                         progress_meta=said)
     except Exception:
         log.warning("Settings saved; their change record or Main row failed", exc_info=True)
 
 
-_CONTEXT_MODE_NAMES = {"max": "Max", "low": "Low", "nano": "Nano"}
+_CONTEXT_MODE_GENERIC = "New work in this room uses the updated context mode ({old} → {new})."
+_CONTEXT_MODE_BY_ACTOR = {
+    "owner": "New work in this room uses the updated context mode ({old} → {new}, changed by the owner).",
+    "ouroboros": "New work in this room uses the updated context mode ({old} → {new}, changed by Ouroboros).",
+}
+
+
+def _processing_terms() -> dict[str, dict]:
+    from ouroboros.owner_model import PROCESSING_WORDS
+
+    return {tier: {"text": ("Flex" if tier == "economy" else word), "code": f"processing.tier.{tier}"}
+            for tier, word in PROCESSING_WORDS.items() if tier} | {
+                "": {"text": _ROW_EMPTY["OUROBOROS_MAIN_CHAT_PROCESSING"], "code": "processing.default"},
+            }
+
+
+def _setting_selector_term(key: str, value: Any) -> dict | None:
+    """Closed control values only. The writer's original side (and its audit) is untouched."""
+    if not isinstance(value, str):
+        return None
+    if key == "OUROBOROS_CONTEXT_MODE":
+        from ouroboros.host_notice import context_mode_term
+
+        return context_mode_term(value)
+    if key == "OUROBOROS_MAIN_CHAT_PROCESSING":
+        return _processing_terms().get("ultrafast" if value.startswith("ultrafast@") else value)
+    return None
+
+
+def settings_notice_catalog() -> dict[str, tuple[str, str]]:
+    """Source keys a materialized settings row can use without another send."""
+    from ouroboros.host_notice import CONTEXT_MODE_NAMES
+
+    return {**{text: (text, "System receipt for the room's Context selector")
+               for text in (_CONTEXT_MODE_GENERIC, *_CONTEXT_MODE_BY_ACTOR.values())},
+            **{text: (text, "Context selector in Main and Projects") for text in CONTEXT_MODE_NAMES.values()},
+            **{f"code:{term['code']}": (term["text"], "Processing tier selector for new work")
+               for term in _processing_terms().values()},
+            **{text: (text, "Settings change receipt in Main") for text in (
+                *_ROW_PHRASES.values(), *_ROW_EMPTY.values(), "not set", "empty", "unknown", "{setting} changed.",
+                *(f"Changed {actor}." for actor in (*_ROW_ACTORS.values(), "outside the app")))}}
 
 
 def record_context_mode_change(request: Request, project_id: str, requested: str, old: str, new: str, *,
@@ -465,14 +532,15 @@ def record_context_mode_change(request: Request, project_id: str, requested: str
             chat = owner_chat_id(request_drive_root(request))
         if not chat:
             return
-        # The owner chose "changed by the owner" here (17.11): the room's readers (the mind, colleagues) are not
-        # all "you"; the settings rows keep their own bylines.
-        declared = declared_settings_origin(request)["actor"]
-        actor = "by the owner" if declared == "owner" else _ROW_ACTORS.get(declared)
-        attribution = f", changed {actor}" if actor else ""
-        transition = f"{_CONTEXT_MODE_NAMES.get(old, old)} → {_CONTEXT_MODE_NAMES.get(new, new)}"
-        text = f"New work in this room uses the updated context mode ({transition}{attribution})."
-        message_bus.send_with_budget(int(chat), text, ts=at, role="system", system_type="context_mode_changed")
+        from ouroboros.host_notice import CONTEXT_MODE_NAMES, context_mode_term, phrase
+
+        actor = declared_settings_origin(request)["actor"]
+        keys = {slot: term for slot, mode in (("old", old), ("new", new)) if (term := context_mode_term(mode))}
+        text, said = phrase("context_mode_changed", _CONTEXT_MODE_BY_ACTOR.get(actor, _CONTEXT_MODE_GENERIC),
+                            old=CONTEXT_MODE_NAMES.get(old, old), new=CONTEXT_MODE_NAMES.get(new, new),
+                            terms=keys)
+        message_bus.send_with_budget(int(chat), text, ts=at, role="system", system_type="context_mode_changed",
+                                     progress_meta=said)
     except Exception:
         log.warning("Context mode saved; its System row failed", exc_info=True)
 

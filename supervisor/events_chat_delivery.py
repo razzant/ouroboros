@@ -24,7 +24,18 @@ from ouroboros.observability import emit_finalization_timing, timed_phase
 from ouroboros.store import acquisition_budget
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
-from supervisor.event_observation import activity_room_available, carried_activity, withdraw_activity
+from supervisor.event_observation import (
+    activity_room_available,
+    carried_activity,
+    event_lane,
+    main_pass_owns_retry,
+    outstanding_answers_task,
+    requeue_room_event,
+    room_retry_count,
+    room_retry_expired,
+    withdraw_activity,
+)
+from supervisor.event_taxonomy import PROGRESS_LANE
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +54,8 @@ from ouroboros.subagent_messages import delegated_activity_meta, executor_observ
 
 
 HOST_NARRATION = "host_narration"
+RETRY_PROGRESS = object()  # consumed by the main drain; not a delivery receipt
+_UNNAMED_ROOM_RETRY_LIMIT = 50  # legacy unnamed, non-progress delivery only
 
 
 def _said(evt: Dict[str, Any]) -> Dict[str, int]:
@@ -324,7 +337,7 @@ def _handoff_delivered_review(ctx: Any, task_id: str, delivery_id: str) -> None:
         log.debug("terminal projection settlement after delivery deferred", exc_info=True)
 
 
-def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> bool:
+def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> Any:
     """Own this physical send until it returns; contention leaves the exact outbox debt."""
     key = _delivery_key(getattr(ctx, "DRIVE_ROOT", None), evt)
     claimed = bool(key[1]) and not (evt.get("terminal_custody_notice") or evt.get(RETAINED_WORK_FIELD))
@@ -337,7 +350,8 @@ def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> bool:
         carried = bool(not key[1] and carried_activity(evt))
         room_available = not (evt.get("is_progress") and not key[1]) or activity_room_available(ctx, evt, carried=carried)
         with acquisition_budget(0 if evt.get("is_progress") and not key[1] else ACQUISITION_SLICE_SEC):
-            return _send_message(evt, ctx, carried=carried, room_available=room_available) is not False
+            outcome = _send_message(evt, ctx, carried=carried, room_available=room_available)
+            return RETRY_PROGRESS if outcome is RETRY_PROGRESS else outcome is not False
     finally:
         if claimed:
             with _DELIVERY_LOCK:
@@ -398,7 +412,25 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
     return answer, rows
 
 
+def _retry_busy_progress(evt: Dict[str, Any], ctx: Any) -> Any:
+    """Only a proven pre-send refusal of ordinary progress may keep its original sequence."""
+    meta = evt.get("progress_meta")
+    if (event_lane(evt) != PROGRESS_LANE or outstanding_answers_task(evt)
+            or (isinstance(meta, dict) and "delegated_activity" in meta)):
+        return None  # existing receipt/coverage paths own these frames
+    if not room_retry_expired(evt):
+        if main_pass_owns_retry.get():
+            return RETRY_PROGRESS
+        requeue_room_event(ctx, evt, progress=True)
+    else:
+        _log_error(ctx, "progress_room_retry_exhausted", task_id=str(evt.get("task_id") or ""),
+                   retries=room_retry_count(evt))
+    return False
+
+
 def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_available: bool = True) -> Any:
+    from supervisor.events_worker_reports import note_progress
+
     sending = False  # past the send seam's door an activity frame's outcome is unknown: never sent again
     try:
         if evt.get("terminal_custody_notice") or evt.get(RETAINED_WORK_FIELD):
@@ -512,7 +544,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             # cancel that popped this task is never resurrected.
             if isinstance(_m, dict):
                 if is_progress and not evt.get(HOST_NARRATION):
-                    _m["last_progress_at"] = time.time()
+                    note_progress(evt, _m, clock=time.time)
                 task_row = _m.get("task") if isinstance(_m.get("task"), dict) else {}
                 progress_meta = _beneath_lineage(progress_meta, subagent_message_meta(task_row, task_id=task_id))
             if is_progress and isinstance(_m, dict):
@@ -633,9 +665,12 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             )
             if send_facts is False:
                 return False  # replay was no longer owed/allowed; no send or receipt
-            if carried and isinstance(send_facts, dict) and send_facts.get("withheld") == "task_room_unreadable":
-                withdraw_activity(ctx, evt)  # before any effect: never another room
-                return False
+            if isinstance(send_facts, dict) and send_facts.get("withheld") == "task_room_unreadable":
+                if carried:
+                    withdraw_activity(ctx, evt)  # before any effect: never another room
+                    return False
+                if send_facts.get("room_busy") is True:
+                    return _retry_busy_progress(evt, ctx)
         # Register only after send; a failed first copy must not suppress retry.
         if delivery_id:
             # The send seam owns the final room lookup. Retain its selection,
@@ -674,18 +709,12 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
         from ouroboros.store import StoreBusy
         from supervisor.message_bus import MessageTransportError
 
-        retried = int(evt.get("_room_retries") or 0)
         if carried and room_available and not sending:  # the binding warm-up already withdrew on refusal
             withdraw_activity(ctx, evt)
-        elif isinstance(e, StoreBusy) and not carried and not evt.get("delivery_id") and retried < 50:
-            try:  # a busy room read: the bus takes the row back for a later pass, never a drop
-                from supervisor import workers
-
-                (getattr(ctx, "EVENT_Q", None) or workers.get_event_q(create=False)).put(
-                    {**evt, "_room_retries": retried + 1})
-                return False
-            except Exception:
-                log.warning("A busy room's row could not go back on the bus", exc_info=True)
+        elif (isinstance(e, StoreBusy) and getattr(e, "before_room_send", False) is True
+              and not (evt.get("is_progress") or evt.get("delivery_id"))
+              and room_retry_count(evt) < _UNNAMED_ROOM_RETRY_LIMIT and requeue_room_event(ctx, evt)):
+            return False  # unnamed chat rows retain their legacy put; arbitrary StoreBusy proves no outcome
         failed_transport = isinstance(e, MessageTransportError)
         _defer_delivery(ctx, {**evt, "transport_failed": failed_transport})
         ctx.append_jsonl(
@@ -696,7 +725,6 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             },
         )
         return False
-
 
 
 def _delivery_chat_id(evt: Dict[str, Any], ctx: Any) -> "int | None":

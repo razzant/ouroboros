@@ -19,10 +19,10 @@ import {
 import { markView, statusMarkHtml } from './status_mark.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { revealStripChoice } from './page_header.js';
-import { createLogRaw, LOG_RAW_HTML } from './logs_raw.js';
+import { createLogRaw, logRawHtml } from './logs_raw.js';
 import { stopEpisode } from './cancel_presentation.js';
 import { bindLocalContextReport } from './context_report_host.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
  * backfilled row updates its entry (task grouping, ×N collapse, the sticky Errors filter, the settled headline) whether
@@ -48,7 +48,7 @@ const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
 // A task card's words: its latest event's name, else its words; a failure's: its own words, else its name (a failed
 // ending's name is its chip). Each card keeps the event that said them, so a language change says them again.
-const cardWords = (view) => wordsOf(view, view.headline || view.body) || 'Task activity';
+const cardWords = (view) => wordsOf(view, view.headline || view.body) || tx('Task activity');
 // A stop names the reason it last learned, not a watchdog pass's bookkeeping; a settled one says its outcome.
 function sayCard(record, view) {
     if (record.stop) Object.assign(record, { name: view.pending || view.headline, words: wordsOf(view, view.body) });
@@ -89,6 +89,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     let backfillOwed = true, backfillAbort = null, socketDown = false, disconnects = 0;
     // A history read in progress keeps the empty line quiet; Clear's time is said until an event comes.
     let historyLoading = false, clearedAt = '';
+    let languageOwed = false;
     // The reader follows the newest entry (`pinned`) or reads an entry (`anchor`); `ownTop` is this module's own scroll.
     let pinned = true, anchor = null, ownTop = null, selectionInside = false, settleQueued = false;
 
@@ -114,7 +115,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         }</div><div class="logs-local-report" data-local-context-report hidden></div><button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div>
         <section class="ui-card logs-card">
             <div class="ui-status logs-history-status" role="status"></div>
-            <p class="logs-empty" data-log-empty hidden></p>
+            <p class="logs-empty" data-log-empty data-i18n-skip hidden><span data-log-empty-words></span><button type="button" class="btn btn-ghost btn-sm" data-log-show-all hidden></button></p>
             <div id="log-entries"></div>
         </section>
     `;
@@ -127,6 +128,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     const logEntries = page.querySelector('#log-entries');
     const historyStatus = page.querySelector('.logs-history-status');
     const emptyLine = page.querySelector('[data-log-empty]');
+    const emptyWords = emptyLine.querySelector('[data-log-empty-words]');
+    const showAll = emptyLine.querySelector('[data-log-show-all]');
     // The section's sheets decide whether its page column is drawn (a one-column list hides it): a panel with no box
     // is not shown, whatever its tab.
     function isLogsVisible() {
@@ -198,7 +201,6 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // One line says why the list shows nothing (U033): every event filtered out (with Show all), the owner's
     // Clear, or no event yet; nothing while the history is still loading (its own line says so). It reads the
     // entries, not the nodes a shown panel may still be placing, and is written only while the panel shows.
-    let emptyWords = null;
     function updateEmptyState() {
         if (!isLogsVisible()) return;
         syncFilterChips();
@@ -206,11 +208,15 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
             || (historyLoading && !entries.size);
         if (emptyLine.hidden !== quiet) emptyLine.hidden = quiet;
         if (quiet) return;
-        const words = entries.size ? '' : `${clearedAt ? `Cleared at ${clearedAt}.` : 'No events yet.'} New events appear here.`;
-        if (words === emptyWords) return;
-        emptyWords = words;
-        if (words) emptyLine.textContent = words;
-        else emptyLine.innerHTML = 'The filters hide every event. <button type="button" class="btn btn-ghost btn-sm" data-log-show-all>Show all</button>';
+        // These words are already rendered (including the time); the overlay never uses them as source keys.
+        const filtered = entries.size > 0;
+        const words = filtered ? `${tx('The filters hide every event.')} ` : clearedAt
+            ? fmt('Cleared at {time}. New events appear here.', { time: timeOf(clearedAt).short })
+            : tx('No events yet. New events appear here.');
+        setText(emptyWords, words);
+        const hideAction = !filtered;
+        if (showAll.hidden !== hideAction) showAll.hidden = hideAction;
+        setText(showAll, filtered ? tx('Show all') : '');
     }
 
     // Skills' chips: All leads, lit while no kind is chosen; a kind pressed is lit beside the others chosen, All pressed
@@ -369,8 +375,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         // The card's time is its newest event's: an older frame, live or from history, never dates it back.
         if (stop ? !behind : at >= record.at) { record.ts = ts; record.at = at; }
         if (stop && !behind) record.position = position;
-        // The card's headline settles only on the typed task_done frame. The bus
-        // serves control before telemetry, so a task's late tool or round frame
+        // Control and telemetry run independently. A late tool or round frame
         // (its own `done`/`error` phase included) can arrive after its task_done:
         // it stays a timeline row and never reopens or rewrites the settled
         // headline. Until then the headline follows the latest frame.
@@ -444,7 +449,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         + `${statusMarkHtml('', markView({ outcome: 'error' }))}<span class="log-failure-word"></span></span>`
         + '<span class="log-words"></span></span></summary>'
         + '<div class="log-facts" hidden></div><div class="log-note log-executor-detail" hidden></div>';
-    const RECORD_HTML = `<div class="log-note" data-log-omitted hidden></div>${LOG_RAW_HTML}`;
+    const recordHtml = () => `<div class="log-note" data-log-omitted hidden></div>${logRawHtml()}`;
     const TIMELINE_HTML = '<div class="log-note log-task-review" hidden></div>'
         + '<div class="log-note" data-log-timeline-note hidden></div><div class="log-task-timeline"></div>';
     const partsOf = new WeakMap();  // an event's node → its parts, found once when it is made
@@ -545,7 +550,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
 
     function renderStandalone(entry) {
         if (!entry.node) {
-            entry.node = createEvent('log-entry', RECORD_HTML);
+            entry.node = createEvent('log-entry', recordHtml());
             raw.bind(entry.node, () => entry.evt);
             entryOf.set(entry.node, entry);
         }
@@ -615,7 +620,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
             const item = items[index];
             let row = rows.get(item);
             if (!row) {
-                row = createEvent('log-task-event', RECORD_HTML);
+                row = createEvent('log-task-event', recordHtml());
                 raw.bind(row, () => item.evt);
                 rows.set(item, row);
                 entry.dom.timeline.insertBefore(row, next);
@@ -672,16 +677,20 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // entry: it is drawn at once.
     function paint() {
         if (painting || !isLogsVisible()) return;
+        if (languageOwed) resayLogs();
+        else updateEmptyState();
         for (const node of removedNodes) node.remove();
         removedNodes.clear();
-        updateEmptyState();
         if (!stale.size) return;
         const list = [...entries.values()];
         let budget = RENDER_CHUNK, next = null;
         for (let index = list.length - 1; index >= 0 && stale.size && budget > 0; index -= 1) {
             const entry = list[index];
             if (stale.has(entry)) {
-                render(entry);
+                if (entry.languagePaint) {
+                    entry.languagePaint = false;
+                    withPassiveLookups(() => render(entry));
+                } else render(entry);
                 place(entry.node, next);
                 stale.delete(entry);
                 budget -= 1;
@@ -894,7 +903,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         duplicateState.clear();
         taskGroups.clear();
         logEntries.innerHTML = '';
-        clearedAt = timeOf(new Date().toISOString()).short;
+        clearedAt = new Date().toISOString();
         updateEmptyState();
         follow();
     });
@@ -935,9 +944,9 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     // listens to both events the same way): the panel catches up and the reader's
     // place is set again, the newest entry or the one being read.
     window.addEventListener('ouro:page-shown', show);
-    // Logs is outside the page's translation (i18n.js SKIP_ROOTS): its words are chosen as an event is summarized. A
-    // language chosen, or a translation that arrives, after rows were drawn has every row say its event again, in place.
-    window.addEventListener('ouro:language-changed', () => {
+    // Logs has its own words inside SKIP_ROOTS. Several updates while hidden cost one pass on showing the page.
+    const resayLogs = () => withPassiveLookups(() => {
+        languageOwed = false;
         for (const entry of entries.values()) {
             if (entry.kind !== 'group') entry.view = summarizeLogEvent(entry.evt);
             else {
@@ -948,13 +957,18 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
                 const { failure } = entry;
                 if (failure?.evt) failure.words = failureWords(summarizeLogEvent(failure.evt), failure.evt.type === 'task_done');
             }
+            entry.languagePaint = Boolean(entry.node);
             stale.add(entry);
         }
-        paint();
+        raw.resayLabels();
+        updateEmptyState();
     });
+    const languageChanged = () => { languageOwed = true; paint(); };
+    window.addEventListener('ouro:language-changed', languageChanged);
     window.addEventListener('pagehide', (event) => {
         if (!event?.persisted) {
             offLog?.(); offClose?.(); offOpen?.();
+            window.removeEventListener('ouro:language-changed', languageChanged);
             disposeLocalReport(); unwatchTaskNames?.();
         }
     });

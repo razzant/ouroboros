@@ -125,7 +125,9 @@ export function executorChip(evt, known = null) {
         // by now: an evidence-grade negative ("no run yet") would be false for most
         // of the live phase. The bare name states the assignment; only work already sent is promised its receipt.
         // The supervising agent's route and billing ride beside the sentence, for the card's Coordinator row.
-        return { ...chip(false, '', `${routed ? 'Dispatched to' : 'Selected'} ${name}${modelClause}${base.dispatched ? ' — run evidence arrives with the terminal receipt' : ''}`),
+        const dispatchTitle = { routed: Boolean(routed), model: asked, receipt: base.dispatched };
+        const english = routed ? 'Dispatched to' : 'Selected';
+        return { ...chip(false, '', `${english} ${name}${modelClause}${base.dispatched ? ' — run evidence arrives with the terminal receipt' : ''}`), dispatchTitle,
             coordinator: coordinatorFacts(evt) };
     }
     const started = Number(evidence.delegated_runs_started || 0);
@@ -277,9 +279,18 @@ export function requestedFact(selected, chip, lineModel, execution) {
 export function admissionRefusalRow(msg) {
     const selected = requestedExecutor(msg), content = String(msg.content || msg.text || '');
     const asked = selected && joinMetaParts([selected.harness && harnessPresentation(selected.harness).label, selected.model]);
-    return { task_id: msg.task_id, ts: msg.ts, chat_id: msg.chat_id, role: msg.role, system_type: msg.system_type, narration: msg.narration,
-        is_progress: true, content: asked ? `${content}${META_PART_SEPARATOR}${fmt('requested {model}', { model: asked })}` : content };
+    const route = selectedRoute(msg.requested_executor_route);
+    // Live and history carry the same address for a stored notice. Recovery can send a second notice for the same request.
+    const refusalKey = msg.row_address || JSON.stringify([msg.subagent_task_id || '', msg.ts || msg.history_id || content,
+        route?.kind || '', route?.target_id || msg.executor_route || '']);
+    return { task_id: msg.task_id, ts: msg.ts, chat_id: msg.chat_id, role: msg.role, system_type: msg.system_type,
+        narration: msg.narration, provenance: msg.provenance, declared_author: msg.declared_author, notice: msg.notice, refusalKey,
+        is_progress: true, content: msg.notice?.code ? content : admissionRefusalText(content, asked),
+        ...(msg.notice?.code && asked ? { refusalExecutor: asked } : {}) };
 }
+
+export const admissionRefusalText = (text, asked) => asked
+    ? `${text}${META_PART_SEPARATOR}${fmt('requested {model}', { model: asked })}` : text;
 
 /** Whether a run's last report (of attempt `report`) speaks for an end of attempt `end`: a known attempt on both sides
  *  decides. A card that knows its latest attempt (task_phase_chip's `childAttempt`, even from its first numbered census)

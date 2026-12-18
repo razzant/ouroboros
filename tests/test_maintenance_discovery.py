@@ -54,7 +54,7 @@ def test_reconcile_pass_reserves_the_child_and_walks_no_stamp_in_the_server(root
     monkeypatch.setattr("ouroboros.late_review_marks.replay_owed_late_reviews", lambda *a, **k: None)
     monkeypatch.setattr("ouroboros.review_operation.local_reviews_settled", lambda *a, **k: True)
     spawns = []
-    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a: spawns.append(a) or _FakeChild(_QUIET))
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a, **_kw: spawns.append(a) or _FakeChild(_QUIET))
     latch, marker, finished = threading.Lock(), [0.0], threading.Event()
     latch.acquire()
     sweep = threading.Thread(target=lambda: (server_maintenance._run_periodic_reconcile_sweep(marker, latch=latch),
@@ -208,7 +208,7 @@ def test_real_contention_never_waits_and_discovery_defers_without_recording(root
     the job is due again once the holder lets go."""
     legacy.write_pack(root, "candidate", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
     spawns = []
-    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a: spawns.append(a) or _FakeChild(_QUIET))
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a, **_kw: spawns.append(a) or _FakeChild(_QUIET))
     unit = maintenance.MaintenanceChild()
 
     def held():
@@ -286,7 +286,7 @@ def test_actual_exit_consumers_keep_a_blocked_dispatch_visible_then_accept_exit(
     monkeypatch.setattr(maintenance, "due", due)
     monkeypatch.setattr(maintenance, "child", unit)
     spawns = []
-    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a: spawns.append(a) or _FakeChild(_QUIET))
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a, **_kw: spawns.append(a) or _FakeChild(_QUIET))
     monkeypatch.setattr(server, "DATA_DIR", root)
     monkeypatch.setattr(server, "begin_owned_stop", lambda *_, **__: None)
     monkeypatch.setattr(server, "stop_owned_work", lambda *_: {"state": "completed", "unconfirmed": []})

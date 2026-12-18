@@ -174,7 +174,7 @@ def test_reworded_host_rows_live_and_after_reload(engine_ui, tmp_path, monkeypat
                           root_task_id="t-parent", role="researcher", result_fields={},
                           detail="Subagent not scheduled: the worker pool is currently unavailable. It was NOT "
                                  "left scheduled — do the work inline yourself, or retry after /restart.",
-                          fallback_message="⚠️ Task kid12345 not scheduled: worker pool unavailable.")
+                          fallback=("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": "kid12345"}))
     # 4. A cancel_task event drives an already recorded intent; even a failed
     # teardown emits no chat row. The card/detail and durable intent own its state.
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)

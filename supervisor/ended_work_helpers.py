@@ -500,12 +500,15 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
                 # the watchdog, whose next pass completes the same publication.
                 raise RuntimeError("terminal file publication is still pending")
         if terminal_task_files_ready(root, task, stored):  # it finished by itself: that result and its event stand
+            from supervisor.cancel_publication import with_terminal_parent
+
             # An exact park Close tells its requester before the intent retires; unconfirmed keeps the request,
             # whose replay reads the same kept result (``expired_park_close._kept_alone``).
             told = exact is None or exact.get("announce", lambda _outcome: True)(CANCEL_ALREADY_SETTLED)
             if told:
                 _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str(stored["status"]), intent=intent)
-            q._emit_cancel_task_done(task, task_id, cost_fields=cost_fields, status=str(stored["status"]))
+            q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id,
+                                     cost_fields=cost_fields, status=str(stored["status"]))
             q.persist_queue_snapshot(reason="cancel_pending")
             return CANCEL_ALREADY_SETTLED if told else CANCEL_FAILED
         note, _text, _path = _salvage_cancelled_output(q, task, task_id)

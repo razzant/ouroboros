@@ -1155,8 +1155,8 @@ def test_a_late_read_or_a_wall_clock_set_back_never_reorders_the_sizes_of_one_pr
     thread may see the phase change too): the 1 GiB reading read first and served last never displaces the 2 GiB one.
     The wall clock is set back between two beats: the 3 GiB one, read after the call though spoken before it, is its
     growth (2 starts, not 4), and the 2 GiB one read before it, served late once the clock came forward, moves liveness
-    as before but never displaces it. Set back again behind the recorded liveness, a newer 5 GiB beat leaves
-    ``last_heartbeat_at`` as it was and still counts."""
+    as before but never displaces it. Set back again behind the recorded liveness, a newer 5 GiB beat replaces
+    a now-future liveness stamp. Its size still counts by the order of the readings."""
     import datetime as dt
     from itertools import count
     from types import SimpleNamespace
@@ -1204,7 +1204,7 @@ def test_a_late_read_or_a_wall_clock_set_back_never_reorders_the_sizes_of_one_pr
     assert meta["last_heartbeat_at"] == start + 100, "liveness takes its newest spoken beat, as before"
     assert slot.rss["rss_bytes"] == 3 * GIB and starts() == 2, "read before the 3 GiB one, it never displaces it"
     events_worker_reports._handle_task_heartbeat(beat(20), ctx)
-    assert meta["last_heartbeat_at"] == start + 100, "a beat spoken behind it never moves liveness back"
+    assert meta["last_heartbeat_at"] == start + 20, "Restart needs the valid beat after a wall-clock rollback"
     assert slot.rss["rss_bytes"] == 5 * GIB and starts() == 1, "its read still orders its size: growth"
     assert taken == [GIB, 2 * GIB, 2 * GIB, 3 * GIB, 5 * GIB], "one read per reading"
 
