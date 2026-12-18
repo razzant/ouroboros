@@ -2,19 +2,26 @@
 
 ``loopback(transport, required, wrap=None)`` serves one synthetic FastMCP app (one ``echo`` tool) behind a guard
 that records and checks request headers, on a free loopback port (``start_asgi``), and resets the process
-manager around the test. ``_Provider`` is an in-memory authorization server for the SDK's auth routes.
+manager around the test. ``_Provider`` is an in-memory authorization server for the SDK's auth routes;
+``in_memory_provider`` is one without any server, behind ``oauth_engine.http_client``; ``bearer_call`` sends one
+request through the transport's ``StoredBearer`` to a synthetic answer.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import secrets
 import socket
 import threading
 import time
+import types
+import urllib.parse
 
+import httpx
 import pytest
 
-from ouroboros import mcp_client
+from ouroboros import config, mcp_client, mcp_oauth, oauth_engine
 
 
 class _Synthetic:
@@ -107,6 +114,86 @@ class _Provider:
         self.counts["revoke"] += 1
         self.access.pop(token.token, None)
         self.refresh.pop(token.token, None)
+
+
+def in_memory_provider(monkeypatch, tmp_path, *, url="https://mcp.example/mcp", issuer="https://auth.example", prm=200,
+                       prm_resource=None, prm_scopes=None, registration=201, cimd=True, methods=("none",)):
+    """One remote MCP server (``url``) and its authorization server in memory, behind ``oauth_engine.http_client``;
+    returns ``(cfg, metadata, seen)``, the metadata as served (a test may edit it).
+
+    Resource metadata answers ``prm``: 200 names ``prm_resource`` (default: the server's address), ``seen.issuer`` and
+    ``prm_scopes``; another status comes bare (404: no metadata, so pass the server's origin as ``issuer``).
+    ``registration`` (``seen.registration``): None for no endpoint, a status, ``(status, error body)``,
+    ``"unreachable"`` or ``"garbage"``. The token endpoint issues ``access-<n>`` with ``seen.granted`` as its scope
+    (None omits it); a refresh gets ``seen.refresh`` instead when that is set, a ``(status, body or None)`` refusal.
+    ``seen.requests`` lists every address asked; ``seen.move(issuer)`` makes the resource name another authorization
+    server, whose endpoints (registration too) move along."""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.delenv(mcp_oauth.PUBLIC_BASE_ENV, raising=False)
+    cfg = mcp_client.normalize_server_config({"id": "synthetic", "enabled": True, "url": url})
+    metadata = {"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
+                "code_challenge_methods_supported": ["S256"], "authorization_response_iss_parameter_supported": True,
+                "scopes_supported": ["everything:all"]}
+    if registration is not None:
+        metadata["registration_endpoint"] = issuer + "/register"
+    if cimd is not None:
+        metadata["client_id_metadata_document_supported"] = cimd
+    if methods is not None:
+        metadata["token_endpoint_auth_methods_supported"] = list(methods)
+    seen = types.SimpleNamespace(requests=[], registrations=[], tokens=[], registration=registration, issuer=issuer,
+                                 granted="files:read", refresh=None)
+
+    def move(to: str) -> None:
+        seen.issuer = to
+        metadata.update(issuer=to, authorization_endpoint=to + "/authorize", token_endpoint=to + "/token",
+                        **({"registration_endpoint": to + "/register"} if "registration_endpoint" in metadata else {}))
+
+    def answer(request):
+        seen.requests.append(str(request.url))
+        path = request.url.path
+        if "oauth-protected-resource" in path:
+            if prm != 200:
+                return httpx.Response(prm)
+            return httpx.Response(200, json={"resource": prm_resource or cfg.url, "authorization_servers": [seen.issuer],
+                                             **({"scopes_supported": prm_scopes} if prm_scopes else {})})
+        if "oauth-authorization-server" in path:
+            return httpx.Response(200, json=metadata)
+        if path == "/register":
+            seen.registrations.append(json.loads(request.content))
+            if seen.registration == "unreachable":
+                raise httpx.ConnectError("synthetic: no route", request=request)
+            if seen.registration == "garbage":
+                return httpx.Response(201, text="not a client")
+            status, error = seen.registration if isinstance(seen.registration, tuple) else (seen.registration, None)
+            if status in (200, 201):
+                return httpx.Response(status, json={**json.loads(request.content), "client_id": "registered-client"})
+            return httpx.Response(status, json=error) if error else httpx.Response(status)
+        if path == "/token":
+            seen.tokens.append(dict(urllib.parse.parse_qsl(request.content.decode())))
+            if seen.tokens[-1].get("grant_type") == "refresh_token" and seen.refresh:
+                status, error = seen.refresh
+                return httpx.Response(status, json=error) if error else httpx.Response(status)
+            return httpx.Response(200, json={"access_token": f"access-{len(seen.tokens)}", "refresh_token": "refresh",
+                                             "expires_in": 3600, "token_type": "Bearer",
+                                             **({"scope": seen.granted} if seen.granted is not None else {})})
+        raise AssertionError(str(request.url))
+
+    seen.move = move
+    monkeypatch.setattr(oauth_engine, "http_client",
+                        lambda **_options: httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+    return cfg, metadata, seen
+
+
+def bearer_call(cfg, resource):
+    """One request to ``cfg.url`` through ``mcp_oauth.StoredBearer``, answered by ``resource(request)``; returns the
+    ``MCPAuthRequired`` it must raise."""
+    async def call():
+        async with httpx.AsyncClient(auth=mcp_oauth.StoredBearer(cfg), transport=httpx.MockTransport(resource)) as client:
+            with pytest.raises(mcp_oauth.MCPAuthRequired) as caught:
+                await client.get(cfg.url)
+            return caught.value
+
+    return asyncio.run(call())
 
 
 def start_asgi(app, running, name="mcp-loopback", port=0, **options):

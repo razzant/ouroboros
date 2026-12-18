@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 AUTH_COOKIE_NAME = "ouroboros_auth"
 # The widget frame bridge is static host code a route page loads from its opaque frame, which carries no session.
-_PUBLIC_HTTP_PATHS = {"/api/health", "/auth/login", "/auth/logout", "/api/widget-bridge.js"}
+_PUBLIC_HTTP_PATHS = {"/api/health", "/auth/login", "/auth/logout", "/api/widget-bridge.js", "/auth/mcp-client.json"}
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
