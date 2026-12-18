@@ -815,21 +815,24 @@ test('an earlier exact press check keeps the newer census proof and lifecycle', 
     } finally { fx.restore(); }
 });
 
-for (const intervening of ['named census', 'census gap', 'gap after omission']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
+for (const intervening of ['named census', 'census gap', 'gap after omission', 'omission between gaps']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
     const reads = [];
     const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
     const sync = (rows, complete = true) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
     const open = DETAIL(QUESTION(ROW.quiz_id, 'open'));
     try {
+        const gapFirst = intervening === 'omission between gaps';
         fx.add(WAITING);
-        sync([]);
+        sync([], !gapFirst);
+        if (gapFirst) fx.add(WAITING);  // The detail is requested after the first gap has withdrawn proof.
         await turn();
-        assert.equal(reads.length, 1, 'the first omission starts the detail');
+        assert.equal(reads.length, 1, 'one exact detail is in flight');
         if (intervening === 'named census') sync([WAITING]);
-        else sync([], false);
+        else if (!gapFirst) sync([], false);
         sync([]);
         sync([]);
-        if (intervening === 'gap after omission') sync([], false);
+        const followUp = !gapFirst && intervening !== 'gap after omission';
+        if (!followUp) sync([], false);
         await turn();
         assert.equal(reads.length, 1, 'repeated omissions share the in-flight read');
         reads[0](open);
@@ -841,7 +844,6 @@ for (const intervening of ['named census', 'census gap', 'gap after omission']) 
             options(card)[0].click();
         }
         assert.equal(fx.calls.length, 0);
-        const followUp = intervening !== 'gap after omission';
         assert.equal(reads.length, followUp ? 2 : 1, 'only an omission still vouched for gets a fresh detail at settlement');
         if (!followUp) return;
         sync([]);

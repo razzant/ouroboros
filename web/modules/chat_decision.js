@@ -685,6 +685,7 @@ export function createChatDecision({
             }
             const source = readSource(requestedAt, dispatchOrder);
             const named = new Set();
+            const previousIndex = questionIndex;
             questionIndex = { source, named, vouched };
             for (const row of rows) {
                 const key = questionKey(row.task_id, row.quiz_id);
@@ -701,7 +702,12 @@ export function createChatDecision({
                         view.source = source; view.proof = null; checking.delete(view.card);
                         if (!view.revalidationPending) revalidateMirror(view);
                     }
-                } else withholdMirror(view, source);
+                } else if (!view.revalidationPending || view.proof || !previousIndex
+                    || beforeSource(previousIndex.source, view.source) || previousIndex.named.has(view.key)
+                    || previousIndex.vouched(view.row.task_id, view.row.quiz_id)) {
+                    // Repeated gaps share the first withdrawal while its exact read is pending.
+                    withholdMirror(view, source);
+                }
             }
             onQuestionsChanged();
             return true;
