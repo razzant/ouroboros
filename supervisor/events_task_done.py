@@ -656,34 +656,7 @@ def _finish_task_done_dispatch(
                 task_id,
                 exc_info=True,
             )
-        tree_root = ""
-        try:
-            from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
-
-            # Pending-cancel and reaper task_done arrive AFTER the row left
-            # PENDING/RUNNING, so `task` is {} here: the tree identity falls
-            # back to the event stamp, then the durable result.
-            tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
-                            or final_task_result.get("root_task_id") or "")
-            clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
-        except Exception:
-            log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
-        if tree_root:
-            try:
-                from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
-
-                # A member that finished while its tree was pausing may be the
-                # last one the owner's Pause was waiting for — or the last writer
-                # an owner's Continue of that tree was held behind. The root's own
-                # terminal counts too: its late phase ended, or the Pause ended it.
-                # What it left running has no transition of its own: the pass looks.
-                mark_tree_changed(tree_root)
-                refresh_owner_pause_tree(tree_root)
-                from supervisor.continuation_admission import release_settled_continuations
-
-                release_settled_continuations(tree_root)
-            except Exception:
-                log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
+        _settle_terminal_tree_controls(task_id, task, task_done_event, final_task_result)
     ctx.persist_queue_snapshot(reason="task_done")
     _push_terminal_log(ctx, task_done_event, final_task_result)
 
@@ -718,6 +691,43 @@ def _finish_task_done_dispatch(
         log.warning("Failed to store task result in events: %s", exc)
     if task_id:
         _settle_unanswered_owner_mail(ctx, task_id, task)
+
+
+def _settle_terminal_tree_controls(
+    task_id: Any,
+    task: Dict[str, Any],
+    task_done_event: Dict[str, Any],
+    final_task_result: Dict[str, Any],
+) -> None:
+    """Reconcile the tree's budget, Pause and Continue after a member ends."""
+    tree_root = ""
+    try:
+        from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
+
+        # Pending-cancel and reaper task_done arrive AFTER the row left
+        # PENDING/RUNNING, so `task` is {} here: the tree identity falls
+        # back to the event stamp, then the durable result.
+        tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
+                        or final_task_result.get("root_task_id") or "")
+        clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
+    except Exception:
+        log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
+    if tree_root:
+        try:
+            from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
+
+            # A member that finished while its tree was pausing may be the
+            # last one the owner's Pause was waiting for — or the last writer
+            # an owner's Continue of that tree was held behind. The root's own
+            # terminal counts too: its late phase ended, or the Pause ended it.
+            # What it left running has no transition of its own: the pass looks.
+            mark_tree_changed(tree_root)
+            refresh_owner_pause_tree(tree_root)
+            from supervisor.continuation_admission import release_settled_continuations
+
+            release_settled_continuations(tree_root)
+        except Exception:
+            log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
 
 
 def _settle_unanswered_owner_mail(ctx: Any, task_id: Any, task: Dict[str, Any]) -> None:

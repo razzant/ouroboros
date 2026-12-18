@@ -352,14 +352,15 @@ def _ends(host, *task_ids):
 @pytest.mark.parametrize("ended", ["queued", "out_of_order"])
 @pytest.mark.parametrize("root", ["note-turn", "plain-turn"])
 def test_a_helpers_binding_retry_preserves_order_and_audience_after_stop(speaking, monkeypatch, root, ended):
-    """A Stop can remove live rows before a retry. Delegated activity reads exact saved origin; an already queued
-    ordinary progress line keeps the program opener's local-only stamp."""
+    """A Stop can remove live rows before a retry. Typing goes first; queued completion waits for its own progress.
+    Delegated activity reads exact saved origin, and ordinary progress keeps the program opener's local-only stamp."""
     from ouroboros import server_liveness, store, store_bindings
     from ouroboros.agent import OuroborosAgent
     from supervisor import events, events_chat_delivery, log_addressing, queue, workers
     from supervisor.event_observation import ObservedEventQueue
 
     helper, other = ("note-helper", "plain-helper") if root == "note-turn" else ("plain-helper", "note-helper")
+    typing = ended == "queued"
     queue.RUNNING.setdefault("plain-helper", {"task": {"id": "plain-helper", "chat_id": speaking.room,
                                                        **LINEAGE["plain-helper"]}})
     _saved(speaking, LINEAGE)
@@ -378,9 +379,9 @@ def test_a_helpers_binding_retry_preserves_order_and_audience_after_stop(speakin
         agent = SimpleNamespace(_event_queue=sender, _current_task_id=tid, _current_chat_id=speaking.room,
                                 _subagent_progress_meta=lambda _event: {})
         assert OuroborosAgent._emit_progress(agent, f"🔍 Searching: {tid}")
-        if ended == "queued":
+        if typing:
             OuroborosAgent._emit_typing_start(agent)
-    for tid in (helper, root) if ended == "queued" else ():
+    for tid in (helper, root) if typing else ():
         bus.put({"type": "task_done", "task_id": tid})
     real, waits = store_bindings._current, []
 
@@ -402,17 +403,20 @@ def test_a_helpers_binding_retry_preserves_order_and_audience_after_stop(speakin
     server_liveness.drain_worker_events(bus, ctx, [time.monotonic(), {}, time.thread_time(), None],
                                         on_restart=lambda *_: pytest.fail("no restart here"))
     assert bus.qsize() == 0 and waits == [0, 0.25] and not {helper, root} & set(queue.RUNNING)
-    assert [frame["delegated_activity"]["task_id"] for frame in speaking.frames if frame.get("delegated_activity")] == [
-        helper, helper, other], "each shown in the app once, in order"
+    activity = [(row["task_id"], row["after_seq"]) for frame in speaking.frames
+                if (row := frame.get("delegated_activity"))]
+    assert activity == [(helper, 0), (helper, 2), (other, 0)], "each shown in the app once, in order"
     ordinary = [(f["task_id"], f["role"], f["system_type"], f["chat_id"]) for f in speaking.frames
                 if "Searching:" in f.get("content", "")]
-    assert ordinary == [(tid, "system", "host_progress", speaking.room) for tid in ("note-turn", "plain-turn")]
-    typing = ended == "queued"
+    # The completion's tree barrier selects the terminating root's earlier progress ahead of the other root.
+    turn_order = ("plain-turn", "note-turn") if typing and root == "plain-turn" else ("note-turn", "plain-turn")
+    assert ordinary == [(tid, "system", "host_progress", speaking.room) for tid in turn_order]
     assert [f["activity_id"] for f in speaking.frames if f["type"] == "typing"] == (
         ["note-turn", "plain-turn"] if typing else [])
     shown = [(topic, event.get("task_id") or event.get("activity_id")) for topic, event in speaking.published]
-    assert shown == [(event_bus.CHAT_OUTBOUND, "plain-helper")] * (1 if root == "note-turn" else 2) + [
-        (event_bus.CHAT_OUTBOUND, "plain-turn")] + ([(event_bus.CHAT_TYPING, "plain-turn")] if typing else [])
+    assert shown == ([(event_bus.CHAT_TYPING, "plain-turn")] if typing else []) + [
+        (event_bus.CHAT_OUTBOUND, "plain-helper")] * (1 if root == "note-turn" else 2) + [
+        (event_bus.CHAT_OUTBOUND, "plain-turn")]
     assert all(event["transport"] == BOUND for _, event in speaking.published)
 
 

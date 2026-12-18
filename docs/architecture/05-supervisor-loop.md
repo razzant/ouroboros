@@ -1,6 +1,6 @@
 # 5. Supervisor Loop
 
-`server.py::_run_supervisor()` owns the pooled tick and lifecycle lock for work, schedules and wakes. Use `start_task`, `schedule_followup`, `manage_schedules` and `query_data` (`queue_snapshot`). Intent precedes teardown; outcome and money are separate.
+I schedule via `server.py::_run_supervisor()`, which owns the pooled tick and lifecycle lock for admission, assignment and supervision of work, schedules and wakes. Use `start_task`, `schedule_followup` and `manage_schedules`; read the host queue via `query_data` (`queue_snapshot`). Intent precedes teardown. Distinguish intent, outcome and money.
 
 ### Tick and locks
 
@@ -74,7 +74,7 @@ Owner "hurry" is a typed task-local `kind=hurry` mailbox control (`ouroboros/own
 
 Workers, inline actors and non-task review usage share one process bus. No rotation on respawn or creation on lookup; producer death cannot close it or corrupt peers' frames. Its `spawn` manager ignores SIGINT/SIGTERM; `get_event_q` raises `EventBusLost` on exit. `log_addressing.task_event_queue` stamps chat/lineage/attempt and turn receipts' `phase_generation`; stale receipts journal only. `loop_messages._emit_checkpoint_event` tries storage before streaming (nested persistence: `task_start_settings_reload_failed` only). `utils.append_jsonl` streams `logs/*.jsonl` except dedicated senders and `live=False` copies (`llm_api_error`).
 
-FIFO control passes progress even in one chat. Delivery (including Presence parks), closure and placement wait for unaddressed steps and those naming the target as task, known ancestor, subagent or review owner. Route on send: rooms move or share mirrors. `server_event_consumers` drains beats, usage and `log_event` separately.
+FIFO control passes progress even in one chat. Delivery (including Presence parks), closure and placement wait for unaddressed steps and those naming the target as task, known ancestor, subagent or review owner. Route at send: rooms move or share mirrors. `server_event_consumers` drains beats, usage and `log_event` separately. Queue ages cover unfinished waits.
 
 Beats show liveness (Restart checks queued ones). Pending lifecycle inputs and fresh steps of this attempt defer silence. `silence_attention` dates episodes on row and task doc; mail source plus one waiting ancestor if present. Source progress ends it; no host role minted. Projection: `No recorded progress since …` (`no_progress`).
 
