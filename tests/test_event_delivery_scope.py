@@ -6,6 +6,8 @@ import json
 import sys
 from collections import deque
 from contextvars import Context
+from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
 from time import monotonic
 from types import ModuleType, SimpleNamespace
@@ -60,7 +62,7 @@ def host(tmp_path, monkeypatch):
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, EVENT_Q=bus, bridge=bridge, RUNNING=q.RUNNING,
                           PENDING=q.PENDING, WORKERS=workers.WORKERS, append_jsonl=append,
                           send_with_budget=message_bus.send_with_budget, persist_queue_snapshot=q.persist_queue_snapshot)
-    yield SimpleNamespace(root=tmp_path, bus=bus, ctx=ctx, frames=frames)
+    yield SimpleNamespace(root=tmp_path, bus=bus, ctx=ctx, frames=frames, sent_at=utils.utc_now_iso)
     assert not [r for r in records if r.get("type") in {"send_message_event_error", "worker_event_handler_error",
                                                        "invalid_worker_event", "unknown_worker_event"}]
 
@@ -90,7 +92,7 @@ def _running(host, task_id, room, **fields):
 def _progress(host, task, text, **meta):
     host.bus.put({"type": "send_message", "task_id": task["id"], "root_task_id": task["root_task_id"],
                   "chat_id": task["chat_id"], "task_attempt": 1, "text": text, "is_progress": True,
-                  "role": "assistant", "system_type": "model_narration", "ts": utils.utc_now_iso(),
+                  "role": "assistant", "system_type": "model_narration", "ts": host.sent_at(),
                   "progress_meta": {"narration": True, **meta},
                   **({"parent_task_id": task["parent_task_id"]} if "parent_task_id" in task else {})})
 
@@ -99,7 +101,7 @@ def _answer(host, task, text, *, enqueue=True):
     event = prepare_terminal_send_event(host.root, task, text, {"terminal_origin": "model_final"}, {
         "type": "send_message", "task_id": task["id"], "root_task_id": task["root_task_id"],
         "chat_id": task["chat_id"], "task_attempt": 1, "text": text, "log_text": text,
-        "format": "markdown", "ts": utils.utc_now_iso(),
+        "format": "markdown", "ts": host.sent_at(),
     }, presence=False)
     assert register_final_answer_owed(task, event, env_drive_root=host.root) == OWED_REGISTERED
     if enqueue:
@@ -254,6 +256,11 @@ def test_stale_producer_room_after_placement(host, monkeypatch, door, first_answ
     slot = affirm_ready(SimpleNamespace(wid=0, busy_task_id=moved["id"]))
     host.ctx.WORKERS[0] = slot
     host.ctx.RUNNING[moved["id"]]["worker_id"] = 0
+    # Reconnect orders chat and progress by source time, with chat first on ties. Give these
+    # distinct steps their own source times even when the host clock repeats a tick.
+    start = datetime.now(timezone.utc) - timedelta(seconds=1)
+    ticks = count()
+    host.sent_at = lambda: (start + timedelta(milliseconds=next(ticks))).isoformat()
     _progress(host, moved, "First moved step")
 
     if door == "event":
