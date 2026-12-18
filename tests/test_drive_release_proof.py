@@ -569,3 +569,33 @@ def test_refusal_rollback_cannot_skip_other_work_on_unproven_evidence(tmp_path, 
     assert outcome["reason"] == ({"diverged-token": "admission_rollback_evidence", "occupied": "canonical_not_settled"}
                                  .get(case, drive_use.RELATED_ACTIVE)), outcome
     assert drive.is_dir()
+
+
+@pytest.mark.parametrize("batch", ["read", "failed"])
+def test_a_family_is_read_in_one_store_read_and_a_failed_batch_reads_each_member_alone(tmp_path, monkeypatch, batch):
+    """18.12.2026: a busy install spent 10-20 s a drive because every member of the drive's family (median 46,
+    up to ~300) was read through its own store open. The walk now reads them in one; the occupant's and its
+    parent's strict reads stay alone, and a batch that cannot be read leaves each member to its own strict read:
+    the same proof."""
+    root = tmp_path / "data"
+    drive, _sibling, _other = _family(root)
+    for n in range(8):
+        write_task_result(root, f"helper{n}", "running" if n == 7 else "completed", parent_task_id="lead",
+                          root_task_id="lead")
+    if batch == "failed":
+        def unreadable(*_args, **_kwargs):
+            raise drive_use.StoreError("batch read failed")
+
+        monkeypatch.setattr(drive_use, "_signed_rows", unreadable)
+    reads = Counter()
+    real = drive_use.load_task_result
+
+    def counted(root_, task, **kwargs):
+        reads[task] += 1
+        return real(root_, task, **kwargs)
+
+    monkeypatch.setattr(drive_use, "load_task_result", counted)
+    proof = task_custody.drive_use_observation(drive_use.DriveUse(root, not_live, before_publish=True), drive, TASK)
+    assert proof.reason == drive_use.RELATED_ACTIVE, "a running member holds the drive either way"
+    # The occupant and its parent are read before the family; the walk then reads the running member first.
+    assert ("helper7" in reads) == (batch == "failed") and set(reads) <= {TASK, "lead", "helper7"}, reads
