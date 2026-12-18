@@ -70,14 +70,19 @@ def prepare_image_block_for_route(block: dict, model: str, *, many_images: bool 
     return changed, prepared.note
 
 
-def prepare_route_images(messages: list[dict], model: str) -> list[dict]:
+def prepare_route_images(
+    messages: list[dict], model: str, *, many_images_override: bool | None = None,
+) -> list[dict]:
     from ouroboros.vision_routing import _is_image
 
-    total_images = sum(
-        1 for message in messages if isinstance(message.get("content"), list)
-        for block in message["content"] if _is_image(block)
-    )
-    many_images = total_images > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
+    if many_images_override is None:
+        total_images = sum(
+            1 for message in messages if isinstance(message.get("content"), list)
+            for block in message["content"] if _is_image(block)
+        )
+        many_images = total_images > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
+    else:
+        many_images = bool(many_images_override)
     result = []
     changed = False
     for message in messages:
@@ -91,7 +96,10 @@ def prepare_route_images(messages: list[dict], model: str) -> list[dict]:
                 parts.append(block)
                 continue
             try:
-                prepared, note = prepare_image_block_for_route(block, model, many_images=many_images)
+                prepared, note = (
+                    prepare_image_block_for_route(block, model, many_images=True)
+                    if many_images else prepare_image_block_for_route(block, model)
+                )
             except (OSError, ValueError) as exc:
                 prepared, note = {"type": "text", "text": f"[image pixels unavailable: {exc}]"}, ""
                 if block.get("_source_path"):

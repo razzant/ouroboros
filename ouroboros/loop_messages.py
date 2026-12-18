@@ -144,8 +144,11 @@ def _append_or_merge_user_content(
     if isinstance(content, list) and any(
             isinstance(b, dict) and b.get("type") in ("image_url", "image") for b in content):
         owner_mode = getattr(getattr(stamp or slot, "context_fit_plan", None), "preferred_mode", "max")
+        arriving_images = sum(1 for b in content if isinstance(b, dict) and b.get("type") in ("image_url", "image"))
         eviction_facts: Dict[str, Any] = {}
         if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode, telemetry=eviction_facts) and (stamp or slot) is not None:
+            eviction_facts["before_images"] = max(0, int(eviction_facts.get("before_images", 0)) - arriving_images)
+            eviction_facts["incoming_images"] = arriving_images
             sanction_rewrite(stamp or slot, "image_eviction")
             from ouroboros.context_images import record_image_eviction
             record_image_eviction(stamp or slot, eviction_facts)

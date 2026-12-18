@@ -116,12 +116,15 @@ def test_direct_anthropic_many_image_limit_applies_only_above_20_images(monkeypa
         return out
 
     msgs_20 = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]} for _ in range(20)]
-    assert all(max(sz) == 2400 for sz in _dims(prepare_route_images(msgs_20, "direct-claude")))
+    dims_20 = _dims(prepare_route_images(msgs_20, "direct-claude"))
+    assert len(dims_20) == 20 and all(max(sz) == 2400 for sz in dims_20)
 
     msgs_21 = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]} for _ in range(21)]
-    assert all(max(sz) <= 2000 for sz in _dims(prepare_route_images(msgs_21, "direct-claude")))
+    dims_21 = _dims(prepare_route_images(msgs_21, "direct-claude"))
+    assert len(dims_21) == 21 and all(max(sz) <= 2000 for sz in dims_21)
     # Non-direct route leaves pixels untouched even above 20 images
-    assert all(max(sz) == 2400 for sz in _dims(prepare_route_images(msgs_21, "openrouter-claude")))
+    dims_or = _dims(prepare_route_images(msgs_21, "openrouter-claude"))
+    assert len(dims_or) == 21 and all(max(sz) == 2400 for sz in dims_or)
 
 
 def test_image_eviction_writes_structured_telemetry_to_events_jsonl(tmp_path):
@@ -141,5 +144,6 @@ def test_image_eviction_writes_structured_telemetry_to_events_jsonl(tmp_path):
     ev = json.loads(events_path.read_text(encoding="utf-8").splitlines()[-1])
     assert ev["type"] == "image_eviction" and ev["owner_mode"] == "max"
     assert ev["high_water"] == 25 and ev["floor"] == 10
+    assert ev["before_images"] == 25 and ev["incoming_images"] == 1
     assert ev["evicted_count"] == 16 and ev["remaining_images"] == 10
     assert ev["first_changed_message_index"] == 0 and ev["model"] == "z-ai/glm-5.4"

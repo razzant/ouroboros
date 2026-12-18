@@ -315,6 +315,7 @@ def test_the_serving_account_its_move_and_the_last_response_age_are_named(tmp_pa
 
 
 def test_live_images_and_a_size_pass_rows_are_facts_of_their_round(tmp_path):
+    from types import SimpleNamespace
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
     from ouroboros.transcript_prefix import SIZE_PASS_ROWS_ATTR, observe_send, size_pass_host_rows
 
@@ -330,8 +331,10 @@ def test_live_images_and_a_size_pass_rows_are_facts_of_their_round(tmp_path):
     setattr(context.tools._ctx, SIZE_PASS_ROWS_ATTR, size_pass_host_rows(context))
     assert append_context_facts(context)
     line = context.messages[-1]["content"]
-    assert "| images in view 2 (past 10 the oldest are replaced down to 5) |" in line
+    assert "| images in view 2 (past 25 the oldest are replaced down to 10) |" in line
     assert "before this round's size pass, host rows added after the results' first show: children_reminder ~" in line
+    context.context_fit_plan = SimpleNamespace(preferred_mode="low")
     context.round_idx = 4
     assert append_context_facts(context)
+    assert "| images in view 2 (past 10 the oldest are replaced down to 5) |" in context.messages[-1]["content"]
     assert "size pass" not in context.messages[-1]["content"]  # a fact of its own round only
