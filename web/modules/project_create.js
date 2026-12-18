@@ -10,6 +10,7 @@
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, translateNow } from './i18n.js';
 import { EXISTING_FOLDER_HELP, mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { revealPastFade } from './scroll_fade.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
@@ -56,7 +57,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                         <div class="ui-field">
                             <label class="local-toggle ui-field-inline">
                                 <input class="ui-checkbox" type="checkbox" name="project-init-git" data-np-initgit aria-describedby="new-project-init-git-help">
-                                Initialize Git and commit current files
+                                Initialize Git and commit files, including subfolders
                             </label>
                             <p class="ui-field-help" id="new-project-init-git-help">Commits files in the selected folder and its subfolders locally as Ouroboros. Git ignores apply. Check for secrets: Cyber Pro can include them; other modes filter only some. Existing repositories stay unchanged and must have a commit.</p>
                         </div>
@@ -102,6 +103,15 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         }
         backdrop.querySelectorAll('input[name="np-source"]').forEach((radio) => {
             radio.addEventListener('change', syncSource);
+        });
+        // Ticking the Git choice is the owner's own act: its field comes clear of the body's real fade, then the box itself,
+        // as the shared focus reveal does, so a field taller than the clear part keeps the box in view. Nothing moves while
+        // a folder is only viewed or selected, and the focus stays on the box.
+        q('[data-np-initgit]').addEventListener('change', (event) => {
+            if (!event.target.checked) return;
+            const body = q('.ui-modal-body');
+            revealPastFade(body, event.target.closest('.ui-field'));
+            revealPastFade(body, event.target);
         });
 
         const finish = (value) => {

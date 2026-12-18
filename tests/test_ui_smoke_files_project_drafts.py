@@ -2015,6 +2015,20 @@ def _hit_target(page, selector):
     }""")
 
 
+_GIT_FIELD_GEOMETRY = """() => {
+    const body = document.querySelector('.new-project-dialog .ui-modal-body');
+    const style = getComputedStyle(body), area = body.getBoundingClientRect();
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+        area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const [box, help] = [rect('[data-np-initgit]'), rect('#new-project-init-git-help')];
+    // The clear part is what the mask leaves: an end fades only while the body scrolls past it.
+    return {top: area.top + (body.hasAttribute('data-scroll-above') ? depth : 0),
+        bottom: area.bottom - (body.hasAttribute('data-scroll-below') ? depth : 0),
+        box: [box.top, box.bottom], help: [help.top, help.bottom]};
+}"""
+
+
 def _resize(page, width, height):
     page.set_viewport_size({"width": width, "height": height})
     page.evaluate("""async () => {
@@ -2126,7 +2140,29 @@ def test_a_phone_keeps_the_chosen_path_and_consent_usable_while_a_listing_waits(
             target = page.locator("[data-np-selected]")
             expect(target).to_contain_text(long)
             expect(grant).not_to_be_checked()  # the staged folder needs its own consent
-            grant.check()
+            # Ticking the Git choice brings its help into the body's clear part, past the real fade (not a fixed margin).
+            _resize(page, 390, 640)  # a window short enough that the body scrolls
+            expect(page.get_by_role("checkbox", name=re.compile("subfolders", re.I))).to_have_count(1)
+            grant.focus()
+            page.evaluate('''() => {
+                const body = document.querySelector('.new-project-dialog .ui-modal-body');
+                const style = getComputedStyle(body), area = body.getBoundingClientRect();
+                const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+                    area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+                const box = document.querySelector('[data-np-initgit]').getBoundingClientRect();
+                body.scrollTop += box.bottom - (area.bottom - depth - 4);  // the box just clear, its help still below
+            }''')
+            page.evaluate(FRAMES)
+            before = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert before["box"][0] >= before["top"] - 1 and before["box"][1] <= before["bottom"] + 1, before
+            assert before["help"][1] > before["bottom"] + 1, before  # the description is still under the fade
+            assert before["help"][1] - before["box"][0] <= before["bottom"] - before["top"], before  # and would fit
+            page.keyboard.press("Space")
+            page.evaluate(FRAMES)
+            expect(grant).to_be_checked()
+            expect(grant).to_be_focused()  # ticking the box takes no focus from it
+            after = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert after["top"] - 1 <= after["box"][0] and after["help"][1] <= after["bottom"] + 1, after
             expect(page.locator("#new-project-init-git-help")).to_be_visible()
             sideways = """() => ['.ui-modal-body', '.new-project-browser-address', '[data-np-path]',
                 '[data-np-dirs]'].filter((part) => {

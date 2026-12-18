@@ -12,7 +12,7 @@ import pytest
 
 
 @pytest.fixture
-def mapped(tmp_path, monkeypatch):
+def mapped(tmp_path, monkeypatch, request):
     from ouroboros import deployment_policy
 
     if os.name == "nt":
@@ -23,8 +23,14 @@ def mapped(tmp_path, monkeypatch):
     (drive / "state").mkdir()
     (drive / "state/state.json").write_text("{}", encoding="utf-8")
     policy = tmp_path / "policy.json"
+    folder, mounts = host / "app", [(host, "/work")]
+    if getattr(request, "param", None) == "overlap":
+        folder, cover = host / "sub/app", host.parent / "cover"
+        folder.parent.mkdir()
+        cover.mkdir()
+        mounts = [(host, "/workspace"), (host, "/src"), (cover, "/workspace/sub"), (folder, "/src/sub/app")]
     executor = {"type": "docker_exec", "container_name": "work", "path_mappings": [
-        {"host_path": str(host), "backend_path": "/work"},
+        {"host_path": str(source), "backend_path": target} for source, target in mounts
     ]}
     policy.write_text(json.dumps({"version": 1, "execution": {"executor": executor}}), encoding="utf-8")
     monkeypatch.delenv(deployment_policy.GENERATION_ENV, raising=False)
@@ -32,7 +38,7 @@ def mapped(tmp_path, monkeypatch):
     monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
     monkeypatch.setattr("ouroboros.config.DATA_DIR", drive)
     deployment_policy.reset_for_tests()
-    yield SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=drive, folder=host / "app")
+    yield SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=drive, folder=folder)
     deployment_policy.reset_for_tests()
 
 
@@ -115,6 +121,94 @@ def test_inherited_external_workspace_binds_executor_head(mapped, monkeypatch, h
     assert calls == [geometry] if head_state == "plain" else calls[:2] == [geometry, head]
     if head_state in {"known", "stale", "unsettled"}:
         assert calls == [geometry, head]
+
+
+@pytest.mark.parametrize("mapped", ["overlap"], indirect=True)
+@pytest.mark.parametrize("reflog", ["empty", "missing", "nonempty", "unmapped", "malformed", "launch-error",
+                                    "launch-refused", "other-missing", "unsettled"])
+def test_mapped_child_observes_reflog_at_the_address_git_named(mapped, monkeypatch, reflog):
+    from ouroboros import work_domain
+    from supervisor.events_subagent_admission import _resolve_subagent_constraint
+
+    folder = mapped.folder
+    folder.mkdir()
+    marker = folder.parent / ".git"
+    marker.mkdir()
+    (marker / "objects").mkdir()
+    (marker / "refs").mkdir()
+    (marker / "HEAD").write_bytes(b"ref: refs/heads/new\n")
+    (marker / "config").write_bytes(b"[core]\n\tworktree = ../app\n")
+    host_log = marker / "logs/HEAD"
+    history = "/src/sub/.git/logs/HEAD"
+    assert work_domain.exact_mapped_address(folder) == "/src/sub/app"
+    assert work_domain.container_path(host_log) == "/workspace/sub/.git/logs/HEAD"
+    with pytest.raises(work_domain.WorkDomainRefused, match="does not round-trip"):
+        work_domain.mapped_host_path(history)
+
+    reported = {"unmapped": history.replace("/src/", "/src-other/"),
+                "malformed": history.replace("/sub/", "/sub/../sub/")}.get(reflog, history)
+    commands = {
+        ("env", "LC_ALL=C", "git", "rev-parse", "--is-bare-repository", "--show-toplevel"):
+            (0, b"false\n/src/sub/app\n", b""),
+        ("git", "rev-parse", "--verify", "HEAD^{commit}"): (128, b"", b"fatal: Needed a single revision\n"),
+        ("git", "symbolic-ref", "--quiet", "HEAD"): (0, b"refs/heads/new\n", b""),
+        ("git", "show-ref", "--verify", "--quiet", "refs/heads/new"): (1, b"", b""),
+        ("git", "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"):
+            (0, os.fsencode(reported) + b"\n", b""),
+    }
+    read = ("head", "-c", "1", "--", history)
+    calls = []
+
+    def executor(argv, *, cwd=None, **options):
+        command = tuple(argv)
+        calls.append(command)
+        if command in commands:
+            assert cwd == str(folder)
+            return subprocess.CompletedProcess(argv, *commands[command])
+        assert command == read and cwd is None
+        assert options == {"env": {"LC_ALL": "C", "QUOTING_STYLE": "literal"}, "timeout_sec": 5}
+        if reflog == "launch-refused":
+            refused = RuntimeError("the executor could not confirm its network policy")
+            refused.process_not_started = True
+            raise refused
+        operand = history if reflog != "other-missing" else history + ".other"
+        enoent = f"head: cannot open '{operand}' for reading: No such file or directory\n".encode()
+        answers = {"empty": (0, b"", b""), "nonempty": (0, b"x", b""),
+                   "launch-error": (127, b"", b"env: 'head': No such file or directory\n")}
+        result = subprocess.CompletedProcess(argv, *answers.get(reflog, (1, b"", enoent)))
+        result.backend_settled, result.cli_settled = True, reflog != "unsettled"
+        return result
+
+    def no_local_command(argv, **_options):
+        pytest.fail(f"Service command was called for a mapped admission: {argv}")
+
+    host_stat = pathlib.Path.stat
+
+    def guarded_stat(path, **kwargs):
+        assert path not in {host_log, pathlib.Path(history)}, "The service must not inspect the reflog"
+        return host_stat(path, **kwargs)
+
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setattr(subprocess, "run", no_local_command)
+    monkeypatch.setattr(pathlib.Path, "stat", guarded_stat)
+    monkeypatch.setattr(work_domain, "run_in_work", executor)
+    result, root, mode, refusal = _resolve_subagent_constraint(
+        mapped, tid="child", parent_task_id="parent", workspace_root=str(folder),
+        workspace_mode="external", base_sha="",
+        requested_constraint={"mode": "acting_subagent", "surface": "external_workspace"},
+    )
+    assert root == str(folder)
+    assert calls == [*commands, *([read] if reported == history else [])]
+    if reflog in {"empty", "missing"}:
+        assert refusal == "" and result["mode"] == "acting_subagent" and mode == "external_workspace"
+        assert result["write_root"] == str(folder) and result["base_sha"] == "(unborn)"
+    else:
+        assert result["mode"] == "local_readonly_subagent" and mode == "external"
+        if reflog == "unsettled":
+            assert f"WorkDomainUnsettled: the work domain's read of {history}:" in refusal
+            assert "local CLI tree is unconfirmed; custody stays open" in refusal
+        else:
+            assert "HEAD is unavailable in the work domain" in refusal
 
 
 @pytest.mark.parametrize("state", ["present", "missing", "replaced"])

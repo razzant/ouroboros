@@ -620,7 +620,22 @@ def rename(source: Any, target: Any) -> None:
 
 def read_in_work(path: Any, *, limit: Optional[int] = None, timeout_sec: float = _READ_TIMEOUT_SEC) -> bytes:
     """A work file's bytes as the work domain reads it (its links followed in the container)."""
-    target = container_path(path)
+    return _read_in_work(str(path), container_path(path), limit, timeout_sec)
+
+
+def read_at_work_address(address: str, *, limit: int, timeout_sec: float = _READ_TIMEOUT_SEC) -> bytes:
+    """Bounded executor read of an exact mapped POSIX address already named by the work."""
+    from ouroboros.workspace_executor_paths import map_backend_path_lexical
+
+    domain = _domain()
+    if domain is None or "\0" in address or posixpath.normpath(address) != address:
+        raise WorkDomainRefused(f"{address!r} is not an exact mapped work address")
+    # Validate coverage without choosing a different mount for the resulting host spelling.
+    map_backend_path_lexical(domain.executor, address, posix_names=True)
+    return _read_in_work(address, address, limit, timeout_sec)
+
+
+def _read_in_work(path: str, target: str, limit: Optional[int], timeout_sec: float) -> bytes:
     argv = ["head", "-c", str(int(limit)), "--", target] if limit is not None else ["cat", "--", target]
     result = work_runner(run_in_work)(argv, env={"LC_ALL": "C", "QUOTING_STYLE": "literal"}, timeout_sec=timeout_sec)
     _confirmed(result, f"read of {path}")
@@ -633,10 +648,10 @@ def read_in_work(path: Any, *, limit: Optional[int] = None, timeout_sec: float =
             subjects.extend(b"head: cannot open " + field + b" for reading" for field in names)
         if result.returncode == 1 and not result.stdout and any(
                 result.stderr == subject + b": No such file or directory\n" for subject in subjects):
-            raise FileNotFoundError(errno.ENOENT, "no such work file", str(path))
+            raise FileNotFoundError(errno.ENOENT, "no such work file", path)
         detail = (result.stderr or b"").decode("utf-8", "replace").rstrip("\n")
         if detail.endswith(": Is a directory"):
-            raise IsADirectoryError(errno.EISDIR, "a work folder, not a file", str(path))
+            raise IsADirectoryError(errno.EISDIR, "a work folder, not a file", path)
         raise OSError(f"the work domain did not read {path} ({detail[:300] or result.returncode})")
     return result.stdout
 
