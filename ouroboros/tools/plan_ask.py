@@ -315,7 +315,8 @@ def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: M
 def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[Mapping[str, Any]], participant: Participant, *,
                         message: str, manifest: Mapping[str, Any], dialogue_section: str,
                         legacy: Optional[Mapping[str, Any]] = None, state_root: Any = None, task_id: str = "",
-                        objective_author: str = "", snapshot_section: str = "") -> tuple[str, tuple[int, int]]:
+                        objective_author: str = "", snapshot_section: str = "",
+                        managed_preview: bool = False) -> tuple[str, tuple[int, int]]:
     """One participant's user content and its room seams (``plan_packet.participant_layout``): whole plan the first
     time, the delta since the revision it last answered about afterwards (none before any revision: a reading of the
     request); the council since its last answer; its own open objections (an imported legacy one included: its
@@ -340,7 +341,8 @@ def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[
     if hydrate:
         council = plan_delivery.delivered_asks(state_root, task_id, council)
     cross_talk = plan_packet.render_cross_talk(council, seat_id=seat_id)
-    evidence_section = plan_packet.render_evidence(manifest, delivery=plan_packet.evidence_delivery(participant.slot))
+    evidence_section = plan_packet.render_evidence(manifest, delivery=plan_packet.evidence_delivery(participant.slot),
+                                                   managed_preview=managed_preview)
     return plan_packet.participant_layout(
         objective=_task_objective(ctx), owner_words=str(manifest.get("owner_words") or ""),
         dialogue_section=dialogue_section, revision=revision, delta=delta, cross_talk=cross_talk,
@@ -433,7 +435,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
             sid = participant.seat_id
             contents[sid], seams[sid] = participant_content(
                 ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
-                legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author, snapshot_section=snapshot_section)
+                legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author,
+                snapshot_section=snapshot_section, managed_preview=managed and not place_copies)
             session_tasks[sid] = _session_task_text(frame if slot_is_session(participant.slot) else session_prompt,
                                                     contents[sid], str(active_root))
             _ask, prior = plan_delivery.last_answer_row(record, sid)

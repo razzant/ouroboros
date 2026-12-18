@@ -235,8 +235,8 @@ def omission_hint(omissions: Sequence[Mapping[str, Any]]) -> str:
     return DENIED_ATTACH_HINT if any(o.get("reason") == "denied_path" for o in omissions) else ""
 
 
-def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") -> str:
-    """The attached evidence, each item labelled with whose words it carries, every absence named."""
+def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet", managed_preview: bool = False) -> str:
+    """Label evidence by whose words it carries and name gaps or pending managed placement."""
     declared = list(manifest.get("declared") or [])
     if not declared and not manifest.get("omissions"):
         return "(nothing attached)\n"
@@ -251,10 +251,11 @@ def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") ->
             if exact is None else "They hold CR, which read_file shows as LF: read their exact view with read_file("
             f"root='artifact_store', path='{exact.get('path')}'), one JSON string literal per line (view line N is "
             "retained line N); the decoded literals, joined, are the retained bytes.",
-            # A managed session reads its copy on the work engine (``plan_dialogue.session_copies``); without one it is
-            # named no file of this computer.
+            # A managed session reads its work-engine copy; the dry run has not placed it yet.
             "session": f"Not in your session ({item['session_gap']}): ask for ranges of it in the next ask (offsets "
                        "relative to these retained bytes)." if item.get("session_gap") else
+                       "Work-engine copy pending (preview before source placement)."
+                       if managed_preview and not item.get("session_file") else
                        f"Read `{item.get('session_file') or item.get('file')}` if reachable in your session; otherwise "
                        "report the gap.",
             "checking": "Use the retained attachment address in your checking instructions, not the original locator.",

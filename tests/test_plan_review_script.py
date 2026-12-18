@@ -122,6 +122,8 @@ def test_run_plan_review_script_dry_run_assembles_and_dispatches_nothing(monkeyp
     # The preview uses the seat's fitted packet, not the common input before conversation layout.
     assert '"estimated_send_chars_per_participant"' in output and '"room_delivery_per_participant"' in output
     assert "the room kept for its instructions" in output  # an estimate says what it counts
+    assert "no managed copies placed or review requests dispatched" in output
+    assert "precede source placement, with body-plan books inline and file copies pending" in output
     assert "## YOUR PANEL SEAT\n\n`slot_1`" in output and "weighs an INTENTION" in output
     assert not result_exists(tmp_path / "drive", "plan-review-cli")
     assert [call["place_copies"] for call in asked] == [False]
@@ -189,7 +191,7 @@ def test_run_plan_review_script_keeps_managed_copies_a_run_still_holds(monkeypat
     assert (owner / "scratch.json").is_file() and note.is_file()
 
 
-@pytest.mark.parametrize("failure_kind", ["timeout", "executor_refusal", "admission_closed", "interrupt", "unexpected"])
+@pytest.mark.parametrize("failure_kind", ["publish", "timeout", "executor_refusal", "admission_closed", "interrupt", "unexpected"])
 def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answer(
     monkeypatch, tmp_path, capsys, failure_kind,
 ):
@@ -198,6 +200,7 @@ def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answe
     refused = RuntimeError("the executor network could not be checked; nothing was started")
     refused.process_not_started = True
     failure = {
+        "publish": OSError("fixture could not publish to custody trash"),
         "timeout": subprocess.TimeoutExpired(["fixture-cleanup"], 1),
         "executor_refusal": refused,
         "admission_closed": CommandAdmissionClosed("Stop closed admission"),
@@ -207,13 +210,20 @@ def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answe
     script = _load_script_module(pathlib.Path(__file__).resolve().parents[1])
     drive, output_path, plan_path = tmp_path / "drive", tmp_path / "out.txt", tmp_path / "plan.md"
     plan_path.write_text("Plan for the fixture.", encoding="utf-8")
-    owner, _ = _recorded_copies(drive)
+    owner, note = _recorded_copies(drive)
     original = (owner / "scratch.json").read_bytes()
     calls = _release_doubles(monkeypatch, "")
 
     def fail_release(root, entry):
         assert root == drive
         calls.append(("release", entry))
+        raise failure
+
+    def fail_publish(root, staged):
+        from ouroboros.task_custody import _STAGING_DIR
+
+        assert root == drive and staged.parent == drive / _STAGING_DIR
+        calls.append(("publish", staged))
         raise failure
 
     monkeypatch.setattr(script, "_load_settings_into_env", lambda: None)
@@ -223,11 +233,14 @@ def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answe
     monkeypatch.setattr("ouroboros.task_results.write_task_result", lambda *_a, **_k: None)
     monkeypatch.setattr("ouroboros.work_domain.managed", lambda: True)
     monkeypatch.setattr("ouroboros.force_remove.force_rmtree", lambda _path: None)
-    monkeypatch.setattr("ouroboros.session_scratch.release_trash_entry", fail_release)
+    if failure_kind == "publish":
+        monkeypatch.setattr("ouroboros.workspace_preflight._publish_released", fail_publish)
+    else:
+        monkeypatch.setattr("ouroboros.session_scratch.release_trash_entry", fail_release)
     monkeypatch.setattr("sys.argv", ["run_plan_review.py", "--plan", str(plan_path), "--drive-root", str(drive),
                                     "--output", str(output_path)])
 
-    if failure_kind in {"timeout", "executor_refusal"}:
+    if failure_kind in {"publish", "timeout", "executor_refusal"}:
         assert script.main() == 0
         output = capsys.readouterr().out
         assert output_path.read_text(encoding="utf-8") == output
@@ -240,10 +253,12 @@ def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answe
         assert raised.value is failure
         assert capsys.readouterr().out == "" and not output_path.exists()
 
-    [drain, release] = calls  # both paths leave the handed-off record; neither removes nor retries it
-    assert drain == ("drain", "plan-review-cli", 0) and release[0] == "release"
+    [drain, stopped_at] = calls  # all paths preserve the record at its last location; no removal or retry
+    assert drain == ("drain", "plan-review-cli", 0)
+    assert stopped_at[0] == ("publish" if failure_kind == "publish" else "release")
+    assert note.exists() is (failure_kind == "publish")
     assert not (owner / "scratch.json").exists()
-    assert (release[1] / "session_scratch_owners" / "plan-sources" / "scratch.json").read_bytes() == original
+    assert (stopped_at[1] / "session_scratch_owners" / "plan-sources" / "scratch.json").read_bytes() == original
 
 
 def test_run_plan_review_script_refuses_a_task_id_no_folder_may_carry(tmp_path):

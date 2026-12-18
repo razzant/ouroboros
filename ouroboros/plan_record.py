@@ -914,6 +914,10 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     if facts.get("delivery_only"):
         if not same_operation or participant["status"] != "pending":
             return {}
+        if awaits_dispatch(participant) and facts.get("delegated_run_id"):
+            # Its bound run is this operation's start receipt: the seat stays pending, the start's diagnostic is stale.
+            cleared = {"error": ""} if participant.get("error") else {}
+            return {**room_observation, "delegated_run_id": facts["delegated_run_id"], **cleared}
         if awaits_dispatch(participant) and facts.get("error") and participant.get("error") != facts["error"]:
             return {**room_observation, "error": facts["error"]}
         return room_observation

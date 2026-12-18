@@ -394,9 +394,9 @@ def _managed_room(harness, monkeypatch, *, health=None, **ctx_options):
     return ctx
 
 
-def _prepared(harness, ctx, **options):
+def _prepared(harness, ctx, *, attach=(), **options):
     return plan_ask.prepare_ask(ctx, record=plan_record.empty_record(), revision=None, ask="council", message="Look.",
-                                attach=[], reviewer_effort="", state_root=harness.drive, task_id="task-1", **options)
+                                attach=list(attach), reviewer_effort="", state_root=harness.drive, task_id="task-1", **options)
 
 
 def test_an_ask_that_sends_no_session_places_no_copy(harness, work, monkeypatch):
@@ -420,23 +420,32 @@ def test_an_ask_that_sends_no_session_places_no_copy(harness, work, monkeypatch)
 
 
 def test_an_admitted_ask_places_the_copy_its_session_reads_and_a_preview_places_none(harness, work, monkeypatch):
-    """A preview (``place_copies=False``, the dry run) places nothing and names the session no file. The admitted ask
-    places the room once and fits the session it sends to that copy; the API seat keeps the delivery and the request
-    the ask was admitted with."""
+    """A preview puts no service file address in the session brief. The admitted ask stages the room and exhibit
+    together and fits the session against their addresses; the API seat keeps its delivery and admission request."""
     ctx = _managed_room(harness, monkeypatch)
     # Both captures include their time in the API request. Vary only the session placement.
     monkeypatch.setattr("ouroboros.dialogue_evidence.utc_now_iso", lambda: "2026-12-17T10:01:00Z")
-    preview = _prepared(harness, ctx, place_copies=False)
+    exhibit = b"Opening of the exhibit.\n" * 2_000 + b"Retained tail.\n"  # exceeds the 40,000-byte inline bound
+    (harness.workspace / "notes.md").write_bytes(exhibit)
+    preview = _prepared(harness, ctx, attach=["notes.md"], place_copies=False)
     assert work.imports == [] and work.owners == []
-    sent = _prepared(harness, ctx)
-    [[member]] = work.imports
-    placed, own = str(work.folder / member), sent.manifest["own_dialogue"]
-    assert own["session_file"] == placed
+    sent = _prepared(harness, ctx, attach=["notes.md"])
+    [members] = work.imports
+    own = sent.manifest["own_dialogue"]
+    [row] = sent.manifest["attached"]
+    placed, placed_exhibit = own["session_file"], row["session_file"]
+    assert set(members) == {pathlib.Path(path).relative_to(work.folder).as_posix() for path in (placed, placed_exhibit)}
     assert hashlib.sha256(pathlib.Path(placed).read_bytes()).hexdigest() == own["sha256"]
+    assert pathlib.Path(placed_exhibit).read_bytes() == exhibit
     session, before = sent.delivery["slot_session_tasks"]["sess1"], preview.delivery["slot_session_tasks"]["sess1"]
     assert f"a session reads `{placed}`;" in session and "Keep the agreed outline" in session
     assert "a session reads a copy placed where the work engine runs when the ask is sent;" in before
     assert own["file"] not in session and own["file"] not in before
+    assert f"Read `{placed_exhibit}` if reachable in your session" in session
+    assert "Work-engine copy pending" in before and "Opening of the exhibit." in before
+    assert "Retained tail." not in before and "Retained tail." not in session
+    assert all(path not in before for path in (row["file"], placed_exhibit))
+    assert row["file"] not in session
     assert sent.delivery["dialogue_delivery"]["sess1"]["file"] == placed
     assert preview.delivery["dialogue_delivery"]["sess1"]["file"] == ""
     for key in ("slot_messages", "slot_prompt_chars", "dialogue_delivery"):
@@ -450,6 +459,10 @@ def test_a_body_plans_session_reads_its_books_from_the_room_copys_placement(harn
     copies placed in the room's one import, never inline or at the serving checkout; its API seat keeps them inline."""
     ctx = _managed_room(harness, monkeypatch, active_workspace=False)
     ctx.task_contract["context_requires_self_body_docs"] = True
+    preview = _prepared(harness, ctx, place_copies=False)
+    before = preview.delivery["slot_session_tasks"]["sess1"]
+    assert "## BIBLE.md (constitution" in before and "## ARCHITECTURE.md (architecture" in before
+    assert work.imports == [] and work.owners == []
     sent = _prepared(harness, ctx)
     [members] = work.imports
     placed = {pathlib.PurePosixPath(member).name: str(work.folder / member) for member in members}

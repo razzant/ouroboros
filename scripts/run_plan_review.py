@@ -6,9 +6,8 @@ Drives the SAME organ ``plan_task`` uses (``ouroboros/tools/plan_review.py`` ove
 done_when JSON, affected paths, attachments — against the configured reviewer rows, in an
 ISOLATED drive root, and prints the recorded plan record (the revision, every participant's
 typed state and reply) plus the tool's own text, untruncated. Nothing here is a second
-engine. ``--dry-run`` builds every participant's delivery and prints its size and the
-participants, then stops BEFORE any paid dispatch, placing nothing where a managed
-deployment's work engine reads. A real run's managed session copies (``plan-sources``)
+engine. ``--dry-run`` previews fitted layouts and estimated sizes before dispatch,
+without placing sources on the managed work engine. A real run's managed copies (``plan-sources``)
 are released at its end once its seats settle (``_release_managed_copies``).
 
 Usage (from anywhere):
@@ -124,14 +123,14 @@ def _release_managed_copies(drive_root: pathlib.Path, task_id: str) -> dict:
     hold = _run_hold(drive_root, task_id)
     if hold:
         return {"record": str(owner), "held": hold}
-    entries = []
+    handoff = []
     try:
-        _retire_record(drive_root, task_id, owner, published=entries)
-        if not entries:
+        _retire_record(drive_root, task_id, owner, handoff=handoff)
+        if not handoff:
             return {"record": str(owner), "held": "handoff_not_observed"}
         with contextlib.suppress(OSError):
             (drive_root / OPEN_SCRATCH_DIR / task_id / f"{PLAN_SOURCES_KEY}.json").unlink(missing_ok=True)
-        entry, = entries
+        entry, = handoff
         stays, retained = release_trash_entry(drive_root, entry)
         if stays:
             return {"record": str(entry), "held": [r["class"] for r in retained]}
@@ -141,7 +140,7 @@ def _release_managed_copies(drive_root: pathlib.Path, task_id: str) -> dict:
     except (OSError, ValueError, subprocess.TimeoutExpired, RuntimeError) as exc:
         if isinstance(exc, RuntimeError) and getattr(exc, "process_not_started", False) is not True:
             raise
-        return {"record": str(entries[0] if entries else owner), "held": f"{type(exc).__name__}: {exc}"}
+        return {"record": str(handoff[0] if handoff else owner), "held": f"{type(exc).__name__}: {exc}"}
     return {"released": str(owner)}
 
 
@@ -169,9 +168,7 @@ def _run(args: argparse.Namespace) -> str:
         "done_when": done_when, "affected_paths": affected_paths, "attach": attach, "ask": ask, "task_id": task_id,
     }
     if getattr(args, "dry_run", False):
-        # Preview each seat's layout before dispatch. The operator entry point runs
-        # OUTSIDE a task, where the budget gate has no usage scope and therefore no cost
-        # ceiling — so the cheap way to see the bill first is to build and measure.
+        # This CLI runs outside a task's usage scope. Preview before committing to a paid request.
         state_root, _ = plan_ask.state_location(ctx)
         system_root, active_root = plan_ask.planning_roots(ctx)
         fields = plan_record.compose_revision(None, goal=str(args.goal or ""), plan=plan, done_when=done_when,
@@ -186,7 +183,7 @@ def _run(args: argparse.Namespace) -> str:
         sent = ("\n\n".join(extract_plain_text_from_content(message["content"]) for message in packet) if packet
                 else prepared.delivery["slot_session_tasks"][first])
         return "\n".join([
-            sep, "PLAN ASK DRY RUN (deliveries assembled; NOTHING dispatched)", sep,
+            sep, "PLAN ASK DRY RUN (layout preview; no managed copies placed or review requests dispatched)", sep,
             json.dumps({
                 **config, "body": body, "body_note": body_note,
                 "participants": [{"seat_id": p.seat_id, "model": str(p.slot.model), "owner_marked": p.owner_marked,
@@ -195,8 +192,12 @@ def _run(args: argparse.Namespace) -> str:
                 "system_prompt_chars": len(prepared.system_prompt),
                 # The layout's estimates (``plan_dialogue.dialogue_slot_inputs``); dispatch measures each final body.
                 "estimated_send_chars_per_participant": prepared.delivery["slot_prompt_chars"],
-                "estimate_basis": ("a packet seat's messages; a native seat's first send; a session seat's prompt plus "
-                                   "the room kept for its instructions (a writable seat's are written at dispatch)"),
+                "estimate_basis": ("layout characters: a packet seat's messages; a native seat's first send; a session "
+                                   "seat's prompt plus the room kept for its instructions (written at dispatch for "
+                                   "writable seats). Managed session estimates "
+                                   "precede source placement, with body-plan books inline and file copies pending. "
+                                   "Live managed sessions refit against placed sources; dispatch measures the final request separately. "
+                                   "Approximate tokens use four characters per token."),
                 "approx_tokens_per_participant": {sid: chars // 4
                                                   for sid, chars in prepared.delivery["slot_prompt_chars"].items()},
                 "room_delivery_per_participant": prepared.delivery["dialogue_delivery"],
@@ -246,7 +247,7 @@ def main() -> int:
                         help="Drive root for plan record/observability writes. Prefer a temp dir.")
     parser.add_argument("--task-id", default="", help="Task id for this run (default plan-review-cli); distinct ids keep separate records.")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Assemble every participant's delivery and print its size, then stop BEFORE any paid dispatch.")
+                        help="Preview fitted layouts and estimated sizes before managed source placement and dispatch.")
     parser.add_argument("--output", default="", help="Optional path to also write the full output.")
     args = parser.parse_args()
 

@@ -1299,3 +1299,56 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     assert saved["state"] == "failed_definite" and saved[inv.RECEIPT]["status"] == "refused"
     assert engine.settle_requests == observed_settles and engine.creates == [(token, engine.store, body)]
     assert not engine.commands and not engine.cancels
+
+
+def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_settles(tmp_path, monkeypatch):
+    """A lost create left a Plan seat awaiting dispatch beside its recorded transport status. A later read of the same
+    operation's claim binds the run while it still runs (``pending_claim_observation``): the seat takes the binding,
+    drops the start's diagnostic and stays pending. It never replaces another operation, a settled or unknown outcome
+    or another run, and the run's own settlement still lands."""
+    from dataclasses import asdict
+
+    from ouroboros.plan_record import awaits_dispatch, empty_record, participant_patch
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewActorRecord, ReviewSlot
+    from ouroboros.review_session_usage import bound_run_pending
+    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_review import render_record
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+    operation = "bound-review-operation"
+    slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    stale = "Recorded transport status 429. The engine has not decided this start yet."
+    seat = {"seat_id": slot.slot_id, "model": slot.model, "route": slot.route.value, "status": "pending",
+            "operation_id": operation, "pending_invocation_id": "bound-invocation", "operation_state": "in_flight",
+            "late_result_pending": True, "error": stale}
+    ask = {"ask_id": "a1", "revision": None, "retry_key": "bound-wave"}
+
+    def shown(participant):
+        return render_record({**empty_record(), "asks": [{**ask, "participants": [participant]}]}, {})
+
+    def still_running(_root, *, row, **_kw):  # the claim's settlement bound the run; its outcome is not available yet
+        return asdict(bound_run_pending(review_custody._frozen_actor(row, slot), "run-1", {}, lookup_only=True))
+
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", still_running)
+    assert awaits_dispatch(seat) and f"dispatch not confirmed ({stale})" in shown(seat)
+    facts = plan_participant_observation(collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None))
+    assert participant_patch(seat, facts) == {"delegated_run_id": "run-1", "error": ""}
+    bound = {**seat, **participant_patch(seat, facts)}
+    assert bound["status"] == "pending" and not awaits_dispatch(bound)
+    assert "dispatch not confirmed" not in shown(bound) and "Recorded transport status" not in shown(bound)
+    assert not participant_patch(bound, facts)  # a repeat writes nothing
+    assert collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None) is None  # nothing new to deliver
+    for other in ({"operation_id": "a later operation"}, {"status": "answered"}, {"unresolved": True},
+                  {"settlement_deferred": True}, {"delegated_run_id": "run-0"}):
+        assert not participant_patch({**seat, **other}, facts), other
+
+    reply = '{"prose": "The rollback path is missing.", "objections": [], "withdrawn": []}'
+    answer = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=reply, operation_id=operation,
+                               usage={"delegated_run_id": "run-1"})
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda _root, **_kw: asdict(answer))
+    settled = participant_patch(bound, reply_facts_from_row(
+        collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)))
+    assert (settled["status"], settled["reply"]["prose"], settled["delegated_run_id"]) == (
+        "answered", "The rollback path is missing.", "run-1")
+    assert not settled["error"]

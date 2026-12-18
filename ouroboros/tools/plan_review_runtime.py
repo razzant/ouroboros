@@ -367,7 +367,9 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
         if ((participant.get("room_delivery") or {}).get("conversation_inline_rows")
                 and _actor_prompt_paged(usage, slot_is_session(slot))):
             delivery["prompt_paged"] = True
-        if usage.get("engine_claim") == "unknown" and actor.get("error"):
+        if (run := str(usage.get("delegated_run_id") or "")) and run != str(participant.get("delegated_run_id") or ""):
+            delivery["delegated_run_id"] = run  # this operation's verified run binding outdates its start's diagnostic
+        elif usage.get("engine_claim") == "unknown" and actor.get("error"):
             delivery["error"] = actor["error"]  # a recorded cause can precede the engine's decision
         return {"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None
     return _plan_row_from_actor(actor, slot)
