@@ -380,6 +380,7 @@ def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
 def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     usage = actor.get("usage") or {}
     provenance = usage.get("verdict_provenance") or {}
+    pages = (usage.get("review_source_delivery") or {}).get("turn_sources") or {}
     text = actor.get("raw_text") or ""
     error = actor.get("error") or ""
     if actor.get("status") not in {"ok", "empty"} and not error:
@@ -422,6 +423,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
             or (HOST_FILE_READ_UNOBSERVED if session else HOST_FILE_READ_ASSEMBLED)
         ),
         **({"room_read_coverage": coverage} if (coverage := _room_read_coverage(usage)) else {}),
+        **({"prompt_paged": True} if session and pages.get("prompt") else {}),
         "text": text,
         "error": error or None,
         "prompt_ref": actor.get("prompt_ref") or {},
@@ -531,7 +533,7 @@ _PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state",
 # Receipts the substrate produced for this seat (absent when it produced none): the applied
 # account, the engine's resolved model, the room-read coverage and the host's read attestation.
 _PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
-                             "room_read_coverage", "host_file_read_attestation")
+                             "room_read_coverage", "host_file_read_attestation", "prompt_paged")
 
 
 def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -784,8 +786,8 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     # harness target, not a provider route (`reviewer_window.reviewer_route(session=True)`), and
     # the review organ's convention (triad: "session rows are not constrained by this pack")
     # is that such a row is never fit-excluded — it retrieves with its own tools. Only its inline
-    # conversation is fitted (`plan_dialogue.dialogue_slot_inputs`): to a known window, else to the
-    # session inline ceiling, which is a layout and no claim about the model.
+    # conversation is fitted (`plan_dialogue.dialogue_slot_inputs`). A missing window or engine
+    # bound keeps the session inline ceiling, a layout and no claim about the model.
     api_slots = [slot for slot in slots if not slot_retrieves(slot)]
     api_models = [str(getattr(slot, "model", "") or "") for slot in api_slots]
     limits = per_slot_input_token_limits(

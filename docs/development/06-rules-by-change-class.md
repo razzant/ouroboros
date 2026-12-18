@@ -26,10 +26,10 @@ Mechanism: ARCHITECTURE §13 and §6 "Skills and extensions". Enforcement: `test
 
 ### Capability placement
 
-Compare the best current and proposed ways on the person's surface. Can existing pieces combine? What do they gain for the complexity others inherit? Easier use or direct control counts even before a complaint: a terminal route may leave a browser user stranded.
+Weigh the best current combination and proposed change for the same user against lasting cost. Ease or control can count before a complaint: a terminal command may not help a browser user.
 
 - Whoever asks, even for core, offer the lowest rung delivering that gain: setting → existing skill (installed or found via `skill_search`) → arrangement of existing pieces → declarative contribution (`contributes`) → skill code (routes, tools, providers, page modules) → core seam. Go higher only at the informed requester's choice.
-- Inspect first (`skill_search(id=...)`). For paid review (`review` source), keys, sign-in, background processes, presence or unsolicited suggestions, propose in chat or via `escalate`. Otherwise install and report when asked or for a lightweight keyless `trusted` skill serving the task.
+- Before adopting a catalog skill, inspect it (`skill_search(id=...)`). Propose first in chat or `escalate` on owner stakes (paid `review`, keys, sign-in, background processes, presence or unsolicited suggestions). Otherwise install and report when explicitly asked or for a lightweight keyless `trusted` skill serving the task.
 - Core is open for extension, closed for features: keep seams and shared floors (draft, Send/authorship, device leases and native permissions, host-owned sessions/cognition, service sign-in custody, Panic/recovery). Vendor- or feature-specific core code is a defect unless the plan names the floor it implements.
 - Ship new seams with their first real consumer in one change (no consumer-shaped seam); core consumes contracts, never skill names. Mint shared provider contracts (speech, realtime …) only when multiple providers are plausible, consumers need not care which runs and core owns selection; fallbacks are never silent.
 - On self-evolving installs prefer skills (they survive updates); upstream missing seams as PRs to avoid re-merging private core edits.

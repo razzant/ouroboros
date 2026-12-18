@@ -311,10 +311,10 @@ def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: M
 def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[Mapping[str, Any]], participant: Participant, *,
                         message: str, manifest: Mapping[str, Any], dialogue_section: str,
                         legacy: Optional[Mapping[str, Any]] = None, state_root: Any = None, task_id: str = "",
-                        objective_author: str = "", snapshot_section: str = "") -> str:
-    """One participant's user content: whole plan the first time, the delta since the revision
-    it last answered about afterwards (none before any revision: a reading of the request); the
-    council since its last answer; its own open objections (an imported legacy one included: its
+                        objective_author: str = "", snapshot_section: str = "") -> tuple[str, tuple[int, int]]:
+    """One participant's user content and its room seams (``plan_packet.participant_layout``): whole plan the first
+    time, the delta since the revision it last answered about afterwards (none before any revision: a reading of the
+    request); the council since its last answer; its own open objections (an imported legacy one included: its
     raiser must see what holds the task); message; attachments."""
     seat_id = participant.seat_id
     last_ask, _row = plan_delivery.last_answer_row(record, seat_id)
@@ -337,7 +337,7 @@ def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[
         council = plan_delivery.delivered_asks(state_root, task_id, council)
     cross_talk = plan_packet.render_cross_talk(council, seat_id=seat_id)
     evidence_section = plan_packet.render_evidence(manifest, delivery=plan_packet.evidence_delivery(participant.slot))
-    return plan_packet.build_participant_content(
+    return plan_packet.participant_layout(
         objective=_task_objective(ctx), owner_words=str(manifest.get("owner_words") or ""),
         dialogue_section=dialogue_section, revision=revision, delta=delta, cross_talk=cross_talk,
         own_objections=own, message=message, evidence_section=evidence_section, first_time=first_time,
@@ -404,20 +404,21 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     manifest = attachment_manifest(ctx, attach, state_root=state_root, task_id=task_id, system_root=system_root, active_root=active_root)
     manifest = attach_own_dialogue(ctx, state_root, manifest, f"plan-ask-{task_id}-{ask_id}", persist=True)
     # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
-    # the newest rows it can hold before the plan, and the capture facts after the plan name what it left out.
+    # the newest rows it can hold before the plan, at the seams its assembly recorded, and the capture facts after the
+    # plan name what it left out.
     room = RoomReading(manifest["own_dialogue"])
     dialogue_section, snapshot_section = render_dialogue(manifest, room=room, keep=0)
     try:
         system_prompt, session_prompt = stable_prompts(body=body, system_root=system_root)
     except plan_packet.PlanPacketError as exc:
         raise PlanAskRefused("TOOL_ERROR", f"ERROR: PLAN_ASK_PACK_INCOMPLETE: {exc}. Nothing was written.") from exc
-    contents, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}
+    contents, seams, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}, {}
     author = objective_author_text(ctx)  # one typed fact per task: byte-stable across its asks (the cached prefix)
     for participant in participants:
         sid = participant.seat_id
-        contents[sid] = participant_content(ctx, record, revision, participant, message=message, manifest=manifest,
-                                            dialogue_section=dialogue_section, legacy=legacy, state_root=state_root, task_id=task_id,
-                                            objective_author=author, snapshot_section=snapshot_section)
+        contents[sid], seams[sid] = participant_content(
+            ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
+            legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author, snapshot_section=snapshot_section)
         session_tasks[sid] = _session_task_text(session_prompt, contents[sid], str(active_root))
         _ask, prior = plan_delivery.last_answer_row(record, sid)
         if prior is None:
@@ -447,7 +448,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
             manifest=manifest, slot_messages={sid: slot_messages[sid]} if sid in slot_messages else {},
             native_mandatory_chars=len(system_prompt) + len(contents[sid]), data_root=state_root,
             session_root=str(active_root), task_id=task_id, session_limits={sid: limits[sid]} if sid in limits else {},
-            output_contract=plan_packet.PLAN_REPLY_CONTRACT, room=room)
+            output_contract=plan_packet.PLAN_REPLY_CONTRACT, room=room, seams=seams[sid])
         for key in ("slot_messages", "slot_session_tasks", "slot_prompt_chars", "dialogue_delivery", "continuation_restarted"):
             merged[key].update(one.get(key) or {})
         merged["request_policy"] = one.get("request_policy") or merged["request_policy"]
@@ -719,8 +720,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
 # ------------------------------------------------------------------ settlement
 
 def _room_delivery(facts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """The room this seat's delivery carries inline, counted at the barrier before any send and never revised. Whether it
-    went is the seat's own dispatch outcome, which its readers join to it; what file reads cover is a fact apart."""
+    """Rows prepared inline at the barrier. ``participant_patch`` accounts for whole-prompt paging at dispatch;
+    whether it went and what the seat read of the file are separate facts."""
     keys = ("conversation_rows", "conversation_inline_rows", "other_rows")
     return {"room_delivery": {key: int(facts.get(key) or 0) for key in keys}} if facts and facts.get("snapshot_lines") else {}
 

@@ -1235,3 +1235,62 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     assert saved["state"] == "failed_definite" and saved[inv.RECEIPT]["status"] == "refused"
     assert engine.settle_requests == observed_settles and engine.creates == [(token, engine.store, body)]
     assert not engine.commands and not engine.cancels
+
+
+@pytest.mark.parametrize("ending,status", [("unknown", 503), ("accepted", 413), ("legacy", 413), ("live", 413),
+                                           ("closed", 413), ("mismatched", 413)])
+def test_an_unresolved_start_names_the_transport_status_its_verified_producer_recorded(tmp_path, monkeypatch, ending, status):
+    """A verified producer's recorded transport status (an HTTP 413, or the 503 its client synthesized) leads the
+    error once on a start left unresolved: a claim still open, one accepted but never bound, or a lookup-only start
+    without a claim. A bound run, a closed claim and another operation's start never carry it. Nothing is re-sent."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_engine_claims as claims, execution_domain
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_records import ReviewActorRecord, ReviewSlot
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests.test_review_claim_cost_projection import _billing_trees, _close, _requested
+
+    _billing_trees(tmp_path, "tree")
+    engine = ClaimEngine(tmp_path)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    where = {"source": "review_substrate", "surface": "multi_model_review", "slot_id": "slot",
+             "operation_id": "elsewhere" if ending == "mismatched" else "op"}
+    if ending == "closed":
+        _requested(tmp_path, "live", **where)
+        _close(tmp_path, "live", "refused")
+    with engine.gateway() as gateway:
+        if ending != "closed":
+            assert custody.record_start_requested(tmp_path, task_id="buyer", root_task_id="tree", invocation_id="live",
+                request={"prompt": "Review it"}, route="test", idempotency_key="live", handshake_store_id=engine.store,
+                **where, **({} if ending in {"legacy", "mismatched"} else claims.opt_in(gateway)))
+        if ending in {"unknown", "accepted", "live"}:
+            with pytest.raises(ClaudexorUnavailable):
+                run_operation(SimpleNamespace(task_id="buyer", root_task_id="tree", drive_root=tmp_path),
+                    claims.armed(tmp_path, "live", "buyer", lambda: gateway.start_run({"prompt": "Review it"},
+                                 idempotency_key="live"), first=True, required=True))
+    engine.settle_result = None  # an open claim answers "pending" to an observer
+    if ending == "accepted":
+        engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "original-job"}})
+    if ending == "live":
+        engine.pending["live"]["job"] = engine.accept("live", engine.pending["live"]["body"], state="running")
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
+    monkeypatch.setattr(review_operation, "_attach_only_run", lambda *a, **k: None)
+    slot = ReviewSlot(slot_id="slot", model="test")
+    request = SimpleNamespace(task_id="buyer", surface="multi_model_review", reconciliation_identity={"root_task_id": "tree"})
+    row = {"operation_id": "op", "slot_id": "slot", "pending_invocation_id": "live", "usage": {},
+           "operation_state": "in_flight", "status": "not_dispatched"}
+    fenced = ReviewActorRecord(slot_id="slot", model="test", status="error", operation_id="op", http_status=status,
+                               error="Create reply unavailable", failure_code=REVIEW_START_LOOKUP_ONLY,
+                               operation_state="in_flight", late_result_pending=True)
+    note, named = f"Recorded transport status {status}. ", ending in {"unknown", "accepted", "legacy"}
+    for _ in range(2):  # observed again, the status still leads once
+        actor, disposition = review_operation._observe_delegated_review(tmp_path, request, slot, row, "op",
+            lookup_only=fenced if ending in {"legacy", "mismatched"} else None, delivery_status=status)
+        error = str(actor.error or "")
+        assert error.startswith(note) is named and error.count(note) == int(named), (ending, error)
+    assert disposition == {"unknown": review_operation.DEFERRED, "accepted": review_operation.UNAVAILABLE,
+                           "legacy": review_operation.UNAVAILABLE, "live": review_operation.DEFERRED,
+                           "closed": review_operation.COLLECTED, "mismatched": review_operation.UNAVAILABLE}[ending]
+    assert len(engine.creates) == int(ending in {"unknown", "accepted", "live"}) and not engine.cancels

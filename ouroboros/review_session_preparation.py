@@ -60,9 +60,14 @@ def session_instruction_chars(slot: Any) -> int:
     """The share of a session seat's turn text its instructions take, known before dispatch: the read-only text's
     own length, or the room kept for a writable seat's."""
     from ouroboros.review_checking import writable_seat
+
+    return _kept_instruction_chars(writable_seat(slot))
+
+
+def _kept_instruction_chars(writable: bool) -> int:
     from ouroboros.review_execution import _REVIEW_SESSION_INSTRUCTIONS
 
-    return _WRITABLE_INSTRUCTION_CHARS if writable_seat(slot) else len(_REVIEW_SESSION_INSTRUCTIONS)
+    return _WRITABLE_INSTRUCTION_CHARS if writable else len(_REVIEW_SESSION_INSTRUCTIONS)
 
 
 def _post_body(body: Dict[str, Any]) -> bytes:
@@ -353,8 +358,11 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
     if remote:
         set_clock()
     else:
-        # The earlier room fit has already yielded all the history it can. A large operative input or
-        # final checking instructions can still exceed either limit; use the existing exact source path.
+        # A plan seat's room layout (``plan_dialogue.dialogue_slot_inputs``) inlined only the newest rows its turn held
+        # beside the room kept for the instructions, read from the engine this seat runs on, so under that bound and
+        # option margin the prompt overflows here only with no row inline. A prompt within that layout keeps its rows:
+        # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
+        # store at an absolute path: nothing is written into the project or the seat's copy.
         plan = getattr(invocation, "surface", None) == "plan_review"
 
         def fits():
@@ -369,9 +377,13 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             return True
 
         if not fits():
-            for key in _page_order(run_request):
-                run_request[key], source, _ = _page_turn_part(run_request, key, invocation.task_id or "review",
-                                                              str(source_root or facts.get("data_root") or ""))
+            task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
+            kept = _kept_instruction_chars(shape.access != "readonly")
+            laid_out = ((not bounded or len(prompt) + kept <= budget)
+                        and session_post_bytes(prompt, kept) <= ENGINE_POST_BODY_BYTES)
+            first = plan and (len(run_request["instructions"]) > kept or laid_out)
+            for key in ("instructions", "prompt") if first else _page_order(run_request):
+                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan)
                 facts.setdefault("turn_sources", {})[key] = source
                 if fits():
                     break
@@ -395,12 +407,15 @@ def _page_order(request: Dict[str, Any]) -> list[str]:
     return sorted(("prompt", "instructions"), key=lambda key: len(request[key]), reverse=True)
 
 
-def _page_turn_part(request, key, task_id, drive, *, store=None):
+def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
+    """Page one turn part into exact task custody: a project view, else a loose task file read at the remote ``store``'s
+    mapped path or, ``local``, at its absolute path on this computer, as sessions read the room snapshot."""
+    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
 
     workspace = (request.get("execution") or {}).get("workspaceRoot")
-    original, delegated = request[key], store is None
+    original, delegated = request[key], store is None and not local
     source = _store_review_source(Path(workspace or request["scope"]["root"]),
         BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), original.encode("utf-8"),
         f"review-turn-{key}", private=bool(workspace), loose=not delegated)
@@ -408,9 +423,11 @@ def _page_turn_part(request, key, task_id, drive, *, store=None):
         raise ReviewRouteUnavailable(
             f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
             code="degraded_source_unreachable")
-    mapped_path = str(Path(store) / source["path"]) if not delegated else ""
-    pointer = paged_review_text(original, source, label=f"review {key}", delegated=delegated, mapped_path=mapped_path)
-    return pointer, source, mapped_path
+    if delegated:
+        return paged_review_text(original, source, label=f"review {key}", delegated=True), source, ""
+    path = str((Path(store) if store else task_artifact_dir_path(source["data_root"], task_id)) / source["path"])
+    reader = {"mapped_path": path} if store else {"file_path": path}
+    return paged_review_text(original, source, label=f"review {key}", delegated=False, **reader), source, path
 
 
 def _fit_remote_result_turn(request, original, render, facts):

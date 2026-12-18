@@ -28,8 +28,6 @@ def test_the_stable_prompt_scopes_standing_objections_to_plan_revisions_and_tell
     prompt = plan_packet.build_stable_prompt(checklist_section="x", body=False)
     assert "You are one independent participant of the council that weighs an INTENTION before the work starts" in prompt
     assert "Before any plan exists, Ouroboros may ask how you read the request." in prompt
-    assert "No answer to the current ask is shown to you" in prompt and "blind" not in prompt
-    assert "earlier opinions may also appear in the objective, a Reply or the room" in prompt
     assert "holds the author's final answer" not in prompt and "Review enforcement" not in prompt
     assert ("Only replies to a stored plan revision update standing objections. A reading before any plan neither\n"
             "raises nor withdraws them: put that reading in the JSON object's prose field") in prompt
@@ -94,9 +92,42 @@ def test_first_time_content_is_whole_and_ordered():
     positions = [content.index(marker) for marker in order]
     assert positions == sorted(positions)
     assert "You see this plan for the first time" in content and "a five-slide story" in content and "then the story" in content
-    assert "Nothing yet: this is the first ask on this plan.\n" in content and "You have no open objection" in content and "First look." in content
-    assert "blind" not in content
+    assert "You have no open objection" in content and "First look." in content
     assert plan_packet.plan_user_stable_len(content) == content.index("## THE PLAN")
+
+
+def _council(content):
+    return content[content.index("## THE COUNCIL SO FAR"):content.index("## YOUR OPEN OBJECTIONS")]
+
+
+def test_a_first_ask_shows_no_answer_and_a_later_one_shows_peers_earlier_answers_never_ones_own():
+    """What a participant is told about the council, exercised rather than pinned by wording: on a first ask no
+    answer is in front of it; on a later one its peers' answers to the earlier ask are, and its own words never."""
+    later = {"first_time": False, "delta": {"first": False, "from": 1, "to": 2}}
+    asks = [{"ask_id": "a1", "revision": 1, "ts": "t", "message": "look", "participants": [
+        {"seat_id": "s1", "model": "m/a", "status": "answered", "reply": {"prose": "S1 WORDS", "objections": [], "withdrawn": []}},
+        {"seat_id": "s2", "model": "m/b", "status": "answered", "reply": {"prose": "S2 WORDS", "objections": [], "withdrawn": []}}]}]
+    first = _council(_content(cross_talk=plan_packet.render_cross_talk([], seat_id="s1")))
+    one = _council(_content(cross_talk=plan_packet.render_cross_talk(asks, seat_id="s1"), **later))
+    two = _council(_content(cross_talk=plan_packet.render_cross_talk(asks, seat_id="s2"), **later))
+    assert "WORDS" not in first and "### Ask" not in first
+    assert "### Ask a1" in one and "S2 WORDS" in one and "S1 WORDS" not in one
+    assert "### Ask a1" in two and "S1 WORDS" in two and "S2 WORDS" not in two
+
+
+def test_the_layout_names_where_it_put_the_room_even_when_the_objective_and_plan_quote_it():
+    """``participant_layout``'s seams are the offsets this assembly gave the room's conversation and the section
+    after the plan; an objective and a plan quoting those very sections leave both seams where the room is."""
+    dialogue = "## OWN ROOM DIALOGUE\n\nrows\n"
+    snapshot = "## OWN ROOM SNAPSHOT (this ask)\n\nlocator `chat:1@aaa` · captured T1\n"
+    fields = dict(objective="OBJ:" + dialogue + snapshot, owner_words="", dialogue_section=dialogue,
+                  revision={**REVISION, "plan": "PLAN:" + dialogue + snapshot + "PLAN-END"}, delta=None, cross_talk="",
+                  own_objections=[], message="look", evidence_section="(nothing attached)\n", first_time=True,
+                  snapshot_section=snapshot)
+    text, (start, end) = plan_packet.participant_layout(**fields)
+    assert text == plan_packet.build_participant_content(**fields) and text.count(dialogue) == 3
+    assert text.index("OBJ:") < start < text.index("## THE PLAN") < text.index("PLAN-END") < end
+    assert text.startswith(dialogue + "\n## THE PLAN\n\n", start) and text.startswith(snapshot + "\n## THE COUNCIL SO FAR", end)
 
 
 def test_later_content_carries_the_delta_cross_talk_and_own_objections_first():

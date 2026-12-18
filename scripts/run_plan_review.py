@@ -118,7 +118,7 @@ def _run(args: argparse.Namespace) -> str:
         "done_when": done_when, "affected_paths": affected_paths, "attach": attach, "ask": ask, "task_id": task_id,
     }
     if getattr(args, "dry_run", False):
-        # Assemble exactly what an ask would send, then stop. The operator entry point runs
+        # Preview each seat's layout before dispatch. The operator entry point runs
         # OUTSIDE a task, where the budget gate has no usage scope and therefore no cost
         # ceiling — so the cheap way to see the bill first is to build and measure.
         state_root, _ = plan_ask.state_location(ctx)
@@ -130,7 +130,7 @@ def _run(args: argparse.Namespace) -> str:
         prepared = plan_ask.prepare_ask(
             ctx, record=plan_record.empty_record(), revision=revision, ask=ask, message=str(args.message or ""),
             attach=attach, reviewer_effort="", state_root=state_root, task_id=task_id)
-        first = prepared.participants[0].seat_id  # its own fitted delivery, the room rows it holds included
+        first = prepared.participants[0].seat_id
         packet = prepared.delivery["slot_messages"].get(first)
         sent = ("\n\n".join(extract_plain_text_from_content(message["content"]) for message in packet) if packet
                 else prepared.delivery["slot_session_tasks"][first])
@@ -142,14 +142,17 @@ def _run(args: argparse.Namespace) -> str:
                                   "host_added": p.host_added} for p in prepared.participants],
                 "not_sendable": prepared.not_sendable,
                 "system_prompt_chars": len(prepared.system_prompt),
-                "send_chars_per_participant": prepared.delivery["slot_prompt_chars"],
+                # The layout's estimates (``plan_dialogue.dialogue_slot_inputs``); dispatch measures each final body.
+                "estimated_send_chars_per_participant": prepared.delivery["slot_prompt_chars"],
+                "estimate_basis": ("a packet seat's messages; a native seat's first send; a session seat's prompt plus "
+                                   "the room kept for its instructions (a writable seat's are written at dispatch)"),
                 "approx_tokens_per_participant": {sid: chars // 4
                                                   for sid, chars in prepared.delivery["slot_prompt_chars"].items()},
                 "room_delivery_per_participant": prepared.delivery["dialogue_delivery"],
                 "attached": [{k: v for k, v in item.items() if k != "text"} for item in prepared.manifest.get("attached") or []],
                 "omissions": prepared.manifest.get("omissions") or [],
             }, ensure_ascii=False, indent=2, default=str),
-            sep, "FIRST PARTICIPANT'S DELIVERY", sep, sent,
+            sep, "FIRST PARTICIPANT'S FITTED TASK (before transport framing or paging)", sep, sent,
         ])
     write_task_result(drive_root, task_id, "running", root_task_id=task_id, task_attempt=1)
     text = plan_review._handle_plan_task(

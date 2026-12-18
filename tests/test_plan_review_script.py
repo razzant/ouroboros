@@ -109,7 +109,8 @@ def test_run_plan_review_script_dry_run_assembles_and_dispatches_nothing(monkeyp
     assert "PLAN ASK DRY RUN" in output and '"seat_id": "slot_1"' in output
     assert "Implement the accepted phase." in output and "tests green" in output
     # The preview uses the seat's fitted packet, not the common input before conversation layout.
-    assert '"send_chars_per_participant"' in output and '"room_delivery_per_participant"' in output
+    assert '"estimated_send_chars_per_participant"' in output and '"room_delivery_per_participant"' in output
+    assert "the room kept for its instructions" in output  # an estimate says what it counts
     assert "## YOUR PANEL SEAT\n\n`slot_1`" in output and "weighs an INTENTION" in output
     assert not result_exists(tmp_path / "drive", "plan-review-cli")
 

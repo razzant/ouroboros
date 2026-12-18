@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from itertools import accumulate
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
@@ -399,7 +400,12 @@ def render_own_objections(objections: Sequence[Mapping[str, Any]], *, reading: b
     return "\n".join(lines) + "\n"
 
 
-def build_participant_content(
+def build_participant_content(**fields: Any) -> str:
+    """One participant's user content for one ask: ``participant_layout``'s text."""
+    return participant_layout(**fields)[0]
+
+
+def participant_layout(
     *,
     objective: str,
     owner_words: str,
@@ -413,8 +419,11 @@ def build_participant_content(
     first_time: bool,
     objective_author: str = "",
     snapshot_section: str = "",
-) -> str:
-    """One participant's user content for one ask (see the module docstring for the order).
+) -> tuple[str, tuple[int, int]]:
+    """One participant's user content for one ask (see the module docstring for the order) and its room seams:
+    the offsets where this assembly put ``dialogue_section`` and the section after the plan (``snapshot_section``).
+    A seat's fit fills the room at those seams (``plan_dialogue.fit_dialogue_view``), so an objective, a plan or
+    evidence that quotes an earlier brief's room sections stays as quoted.
     ``objective_author`` is static per task, so it rides the cache-stable prefix; a reading
     (``revision=None``) says so after the plan marker, where everything changes per ask, and
     so does ``snapshot_section`` (``plan_dialogue.render_dialogue``: what each capture changes)."""
@@ -423,10 +432,11 @@ def build_participant_content(
     else:
         plan = ("You see this plan for the first time; it follows whole.\n\n" if first_time or not delta or delta.get("first")
                 else _render_delta(delta) + "\nThe current text follows whole.\n\n") + render_revision(revision)
+    head = ["## TASK OBJECTIVE\n\n" + (objective or "(none declared)")
+            + (f"\n\nThe objective above: {objective_author}." if objective_author else "") + "\n",
+            *([owner_words + "\n"] if str(owner_words or "").strip() else [])]
     sections = [
-        "## TASK OBJECTIVE\n\n" + (objective or "(none declared)")
-        + (f"\n\nThe objective above: {objective_author}." if objective_author else "") + "\n",
-        *([owner_words + "\n"] if str(owner_words or "").strip() else []),
+        *head,
         dialogue_section,
         _PLAN_MARKER + "\n\n" + plan,
         *([snapshot_section] if snapshot_section else []),
@@ -438,7 +448,8 @@ def build_participant_content(
         + (str(message or "").strip() or f"(no message beyond the {'plan' if revision is not None else 'request'} itself)") + "\n",
         "## ATTACHED EVIDENCE\n\n" + evidence_section,
     ]
-    return "\n".join(sections)
+    starts = [0, *accumulate(len(section) + 1 for section in sections)]  # each section's offset in the joined text
+    return "\n".join(sections), (starts[len(head)], starts[len(head) + 2])
 
 
 def plan_user_stable_len(user_content: str) -> int:

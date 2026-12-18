@@ -234,14 +234,22 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         author = "the host's" if host_written_card(quiz) else "the asking task's"
         label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
+        files = ([str(f.get("name") or "attachment") for f in quiz.get("attachments") or [] if isinstance(f, dict)]
+                 if provenance else [])
         chosen = (f"chose ({index + 1}) {options[index]}{label}"
                   if isinstance(index, int) and 0 <= index < len(options)
+                  # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
+                  else f"answered with files only, no words and no offered option: {', '.join(files)}"
+                  if files and not quiz.get("comment")
                   else f'own answer: "{quiz.get("comment") or row.get("text") or ""}"')
         comment = str(quiz.get("comment") or "")
         return f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and isinstance(index, int) else "")
-    from ouroboros.answer_facts import question_text
+    from ouroboros.answer_facts import host_written_card, question_text
 
-    return question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
+    text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
+    # The council sees who wrote a card the host published under the asking task, as on its answer.
+    host = provenance and host_written_card(quiz)
+    return text + " (the question's and the options' words are the host's)" if host else text
 
 
 def _line(number: int, row: dict) -> str:
@@ -361,27 +369,26 @@ def render_dialogue(manifest: Any, *, room: RoomReading | None = None, keep: int
 
 
 def fit_dialogue_view(packet: str, own: dict, capacity_chars: int, *, measure=len,
-                      room: RoomReading | None = None) -> tuple[str, dict]:
+                      room: RoomReading | None = None, at: tuple[int, int] | None = None) -> tuple[str, dict]:
     """``packet`` with the largest NEWEST run of whole conversation rows its delivery's actual measure holds, and
-    the facts of that final projection. The packet embeds the two room sections with no rows, as an ask renders
-    them once for all its seats, or with every row; they are set together, so a cut is named in the snapshot
-    section with its exact line range, and a packet without both stays as it is. Only the inline conversation
-    yields room: governance, the operative inputs and the pointer stay intact, and progress and host rows are
-    never inline. When even zero rows do not fit, the zero-row view is returned and the over-capacity core is
-    left untrimmed."""
+    the facts of that final projection. ``at`` holds the offsets where the packet's assembly placed the two room
+    sections (``plan_packet.participant_layout``), with no rows, as an ask renders them once for all its seats, or
+    with every row. Only those sections are refilled, together, so a cut is named in the snapshot section with its
+    exact line range; an objective, plan or evidence quoting an earlier brief's room sections keeps its bytes. A
+    packet without verified seams stays as it is, with no row inline. Only the inline conversation yields room:
+    governance, the operative inputs and the pointer stay intact, and progress and host rows are never inline.
+    When even zero rows do not fit, the zero-row view is returned and the over-capacity core is left untrimmed."""
     room = room or RoomReading(own)
     for embedded in (0, None):
         conversation, snapshot, facts = room.view(embedded)
-        if not snapshot:
-            return packet, facts  # an unavailable room has no rows to choose from
-        # A quoted older brief can itself contain the zero-row section. Locate this capture's
-        # digest-bound pointer first, then the section immediately preceding its plan.
-        before, pointer, tail = packet.partition(snapshot)
-        head, dialogue, middle = before.rpartition(conversation)
-        if dialogue and pointer:
+        if not snapshot or at is None:
+            return packet, facts  # an unavailable room has no rows to choose from; a packet without seams takes none
+        start, end = at
+        if start + len(conversation) <= end and packet.startswith(conversation, start) and packet.startswith(snapshot, end):
             break
     else:
-        return packet, {**facts, "conversation_inline_rows": 0, "conversation_first_inline_line": None}
+        return packet, room.view(0)[2]
+    head, middle, tail = packet[:start], packet[start + len(conversation):end], packet[end + len(snapshot):]
 
     def shown(keep: int) -> tuple[str, dict]:
         conversation, snapshot, facts = room.view(keep)
@@ -402,7 +409,7 @@ def fit_dialogue_view(packet: str, own: dict, capacity_chars: int, *, measure=le
 
 
 def session_input_limits(slots: list) -> dict:
-    """Read engine ASK budgets once for fresh delivery, never for paid replay."""
+    """Read the work engine's ASK budgets once, never for paid replay. Remote engines do not support plan threads."""
     from ouroboros.execution_domain import native_gateway
     from ouroboros.review_execution import session_route_for_review_slot
     from ouroboros.tools.plan_review_runtime import slot_is_session
@@ -411,19 +418,20 @@ def session_input_limits(slots: list) -> dict:
     for slot in slots:
         if slot_is_session(slot):
             try:
-                routes[str(slot.slot_id)] = session_route_for_review_slot(slot).route_id
+                route = session_route_for_review_slot(slot)
             except (ValueError, RuntimeError):
-                pass  # The executor still owns the original typed route refusal.
+                continue  # The executor still owns the original typed route refusal.
+            if not getattr(route, "engine", ""):
+                routes[str(slot.slot_id)] = route.route_id
     if not routes:
         return {}
     gateway = None
     try:
-        gateway = native_gateway()  # where the seats will run: the domain's work engine, else the owned one
+        gateway = native_gateway()
         limits = gateway.ask_input_limits()
         return {sid: dict(limits[route]) for sid, route in routes.items() if route in limits}
     except Exception:
-        # Discovery failure cannot invent a limit or remove a working route.
-        return {}
+        return {}  # Discovery failure cannot invent a limit or remove a working route.
     finally:
         if gateway is not None:
             gateway.close()
@@ -434,15 +442,20 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                          native_mandatory_chars: int, data_root: Any = "",
                          session_root: str = "", task_id: str = "",
                          session_limits: dict | None = None, output_contract: str,
-                         room: RoomReading | None = None) -> dict:
+                         room: RoomReading | None = None, seams: tuple[int, int] | None = None) -> dict:
     """Project one participant set's delivery for an ask.
 
     ``output_contract`` is the reply contract the request policy and every retrieving
     seat's first send carry (``plan_packet.PLAN_REPLY_CONTRACT``). ``room`` is the ask's one
-    reading of ``manifest["own_dialogue"]``, taken here when the caller holds none.
+    reading of ``manifest["own_dialogue"]``, taken here when the caller holds none. ``seams``
+    are ``user_content``'s room seams from its assembly; a retrieving seat's task ends with
+    that content, so its seams sit as far in as its frame is long. Without them no row is inline.
 
     Each slot's fit lands in ``dialogue_delivery``; a session slot with an engine bound also
-    records ``input_limit`` (the bound, the measured turn text as ``prompt_chars``, ``fits``).
+    records ``input_limit`` (the bound, ``prompt_chars``, ``fits``). ``slot_prompt_chars`` and
+    ``prompt_chars`` are layout estimates in characters: a packet seat's messages, a native
+    seat's first send, a session seat's prompt plus the instruction room it keeps (a writable
+    seat's own checking instructions are written at dispatch).
     """
     from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, slot_retrieves, slot_is_session
     from ouroboros.tools.review_brief_coupling import SESSION_INLINE_DIFF_CEILING_CHARS
@@ -469,6 +482,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     observed = ([{"root": "artifact_store", "path": own["source_ref"]["path"], "file": own["file"], "observed_role": ROOM_SNAPSHOT_ROLE,
                   **room.identity}]
                 if own.get("source_ref") and own.get("file") else [])
+    shift = len(session_task) - len(user_content)  # a retrieving seat's task is its frame, then this same content
+    task_seams = (seams[0] + shift, seams[1] + shift) if seams and session_task.endswith(user_content) else None
     for slot in slots:
         sid = str(slot.slot_id)
         # Each slot's send ends with its own seat, after the cache-stable prefix, so a
@@ -482,7 +497,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 # automatic source can shrink, never its prior paid inputs.
                 total = _messages_char_count(existing)
                 view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - total + len(user_content) - len(seat),
-                                                        room=room)
+                                                        room=room, at=seams)
                 continued = [{**m, "content": view + seat} if i == len(existing) - 1 and m.get("role") == "user" else dict(m)
                              for i, m in enumerate(existing)]
                 if _messages_char_count(continued) <= capacity:
@@ -493,7 +508,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                     existing = None
                     restarted[sid] = "prior_transcript_exceeds_slot_window"
             if not existing:
-                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - len(system_prompt) - len(seat), room=room)
+                view, coverage[sid] = fit_dialogue_view(user_content, own, capacity - len(system_prompt) - len(seat),
+                                                        room=room, at=seams)
                 messages[sid] = build_plan_review_messages(system_prompt, view + seat, plan_user_stable_len(view))
             lengths[sid] = _messages_char_count(messages[sid])
         elif not slot_is_session(slot):
@@ -507,7 +523,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 return native_first_send_chars(session_root, surface="plan_review", role_hint=slot.role_hint,
                     slot_id=sid, session_task=task, output_contract=contract, task_id=task_id)
             tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own,
-                native_landing_at(bound) - governance_read - 1, measure=first_send, room=room)
+                native_landing_at(bound) - governance_read - 1, measure=first_send, room=room, at=task_seams)
         else:
             # Three facts bound this layout, none standing in for another: the model's window, the engine's
             # declared turn text (prompt and instructions) and the bytes its daemon takes in one POST. Only the
@@ -523,8 +539,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 # No window is guessed for a harness that evidences none: its first send keeps the ceiling a
                 # review brief inlines for one, and an over-ceiling core is still sent.
                 capacity = SESSION_INLINE_DIFF_CEILING_CHARS
-            if bound:
-                capacity = min(capacity, bound["prompt_budget"])
+            # The model window alone cannot tell us how much text the harness accepts in one turn.
+            capacity = min(capacity, bound["prompt_budget"] if bound else SESSION_INLINE_DIFF_CEILING_CHARS)
             request = SimpleNamespace(surface="plan_review", policy={"output_contract": contract})
             instructions = session_instruction_chars(slot)
             def session_prompt(task):
@@ -533,10 +549,11 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 return len(session_prompt(task)) + instructions
             def post_bytes(task):
                 return session_post_bytes(session_prompt(task), instructions)
-            tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, capacity, measure=session_chars, room=room)
+            tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, capacity, measure=session_chars,
+                                                          room=room, at=task_seams)
             if post_bytes(tasks[sid]) > ENGINE_POST_BODY_BYTES:  # a wide known window can hold more than one POST
                 tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, ENGINE_POST_BODY_BYTES,
-                                                              measure=post_bytes, room=room)
+                                                              measure=post_bytes, room=room, at=task_seams)
             coverage[sid].update(window=resolved.sizing_source if known else "unknown", file=own.get("file") or "")
             if bound:
                 coverage[sid]["input_limit"] = {**bound, "prompt_chars": session_chars(tasks[sid]),

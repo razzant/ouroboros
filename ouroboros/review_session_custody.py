@@ -17,6 +17,16 @@ def review_lookup_only(actor: Any) -> bool:
             or (getattr(actor, "usage", None) or {}).get("engine_claim") in {"unknown", "accepted"})
 
 
+def with_transport_status(actor: Any, status: Any) -> Any:
+    """``actor`` of an unresolved start, its error led once by the transport status (400-599) its verified producer
+    recorded. A neutral fact: a lookup may have answered and a 503 may be the client's own, so it proves neither an
+    HTTP reply nor that no request reached the engine. A bound run or a closed claim never carries it."""
+    note = f"Recorded transport status {status}. " if type(status) is int and 400 <= status < 600 else ""
+    if note and not str(actor.error or "").startswith(note):
+        actor.error = note + str(actor.error or "")
+    return actor
+
+
 def owned_started_review_custody(
     custody: Any,
     custody_drive: Any,
@@ -698,8 +708,9 @@ def review_run_store_matches(root, gateway, invocation, run_id):
 
 
 def pending_claim_observation(root, request, slot, row, operation_id, record, *, decide, usage_ctx, prompt_ref=None,
-                              raise_source_busy=False):
-    """The verified seat joins its claim; only a caller admitted to recovery can ask for a decision."""
+                              raise_source_busy=False, delivery_status=None):
+    """The verified seat joins its claim; only a caller admitted to recovery can ask for a decision. A claim still
+    unresolved, accepted or unknown, names the transport status its producer recorded (``delivery_status``)."""
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_engine_claims import closed_result, opted_in, resolution, review_cost_gap, settle_saved, words
     from ouroboros.delegate_invocation import CLAIM, RECEIPT
@@ -744,8 +755,8 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
                                     code=read.get("reason") or "engine_claim_not_issued", reset_at=read.get("reset_at", ""))
         return join_service_gap(actor, gap if facts else {}), COLLECTED if facts else NEVER_DISPATCHED
     accepted = bool((facts or {}).get("accepted_as"))
-    actor = _row_actor(slot, operation_id, row, state="custody_lost" if accepted else "in_flight",
-                       reason=words({**read, "claim_resolution": facts}))
+    actor = with_transport_status(_row_actor(slot, operation_id, row, state="custody_lost" if accepted else "in_flight",
+                                             reason=words({**read, "claim_resolution": facts})), delivery_status)
     actor.late_result_pending = True
     actor.usage.update(pending_invocation_id=record.get("invocation_id") or "", custody_state=START_UNBOUND,
                        engine_claim="accepted" if accepted else "unknown")

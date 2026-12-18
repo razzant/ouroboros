@@ -900,6 +900,12 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         return {}  # only the successor can update a reopened seat
     if participant["status"] == "answered" and facts.get("status") is not None:
         return {}  # the recorded answer stands unless explicitly reopened; a stale observation cannot retract it
+    # The final turn can page the whole prompt (e.g. a tighter gateway limit at dispatch). Keep the original
+    # layout count alongside the zero delivered inline. Paging only the instructions leaves it unchanged.
+    room = participant.get("room_delivery") or {}
+    if facts.get("prompt_paged") and room.get("conversation_inline_rows"):
+        facts = {**facts, "room_delivery": {**room, "prepared_inline_rows": room["conversation_inline_rows"],
+                                            "conversation_inline_rows": 0}}
     pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
         unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")

@@ -121,6 +121,33 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
 
 
+def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_room_view_keeps_its_bytes():
+    """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
+    read as their own answer. A card the host writes under the asking task (here a computer offer) said so on its
+    answer only. The council's view names both; an ordinary room view, an answer with words and an answer without
+    attachments keep their text."""
+    from ouroboros.answer_facts import question_text
+    from ouroboros.tools.plan_dialogue import _quiz_text
+
+    frame = "The owner answered with an attachment and no words, without choosing an offered option."
+    files = {"quiz_id": "q3", "state": "answered", "options": ["Ship", "Wait"],
+             "attachments": [{"name": "deck.pdf", "path": "deck.pdf"}, {"name": "notes.md"}]}
+    answer = {"type": "quiz_answer", "text": frame, "quiz": files}
+    council = _quiz_text(answer, provenance=True)
+    assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
+    assert _quiz_text(answer) == f'[answer q3] own answer: "{frame}"'
+    worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
+    assert _quiz_text(worded, provenance=True) == _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
+    bare = {**answer, "quiz": {key: value for key, value in files.items() if key != "attachments"}}
+    assert _quiz_text(bare, provenance=True) == f'[answer q3] own answer: "{frame}"'
+    offer = {"quiz_id": "q4", "question": "Run the job once on this Mac?", "computer_offer": True,
+             "options": [{"label": "Run once", "detail": "On this computer"}, {"label": "Not now"}]}
+    asked = {"type": "quiz", "text": offer["question"], "quiz": offer}
+    assert _quiz_text(asked, provenance=True).endswith("Not now (the question's and the options' words are the host's)")
+    assert _quiz_text(asked) == question_text(asked, offer) and "host's" not in _quiz_text(asked)
+    assert "host's" not in _quiz_text({**asked, "quiz": {**offer, "computer_offer": False}}, provenance=True)
+
+
 @pytest.mark.parametrize("native_hint", [100_000, 1_000])
 def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkeypatch, native_hint):
     from types import SimpleNamespace
@@ -140,6 +167,7 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     manifest = attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
     own = manifest["own_dialogue"]
     packet = "## THE PLAN\n\nOutline first.\n\n".join(render_dialogue(manifest))  # the rows, the plan, this capture's facts
+    seams = (0, len(render_dialogue(manifest)[0]) + len("## THE PLAN\n\nOutline first.\n\n"))  # as its assembly records
     assert "PROGRESS ROW" not in packet  # never inline, for any route
     def slot(name, native=False, session=False):
         return SimpleNamespace(slot_id=name, model="same/model", role_hint="plan reviewer", use_local=False, session_profile=name,
@@ -154,7 +182,7 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     monkeypatch.setattr(review_native_episode, "review_native_transcript_bound", bound)
     delivery = dialogue_slot_inputs(slots, system_prompt="governance", user_content=packet,
                                    session_task=packet, manifest=manifest, slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                   output_contract=PLAN_REPLY_CONTRACT)
+                                   output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     small = json.dumps(delivery["slot_messages"]["small"], ensure_ascii=False)
     large = json.dumps(delivery["slot_messages"]["large"], ensure_ascii=False)
     assert "LATEST CHOICE" in small and "exact omitted prefix" in small
@@ -220,6 +248,7 @@ def test_a_session_with_a_resolved_window_is_fitted_and_without_one_keeps_the_se
     dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": "LATEST CHOICE"})
     manifest = attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
     packet = "## THE PLAN\n\nOutline first.\n\n".join(render_dialogue(manifest))
+    seams = (0, len(render_dialogue(manifest)[0]) + len("## THE PLAN\n\nOutline first.\n\n"))
     model = "cursor=grok"
     settings = {"USE_LOCAL_MAIN": True, "OUROBOROS_SUBAGENTS": pool_roster(
         pool_seat("delegated", model, kind="agent_session"))}
@@ -247,14 +276,14 @@ def test_a_session_with_a_resolved_window_is_fitted_and_without_one_keeps_the_se
     assert first_send_bound(BriefInputs(model=model, delegated=True, use_local=use_local)) == 4 * int(30_000 / 1.65)
     fitted = dialogue_slot_inputs([session], system_prompt="g", user_content=packet, session_task=packet, manifest=manifest,
                                   slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                  output_contract=PLAN_REPLY_CONTRACT)
+                                  output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     task = fitted["slot_session_tasks"]["delegated"]
     assert "LATEST CHOICE" in task and "OLDER " not in task and "1 earlier conversation rows before line 3" in task
     assert fitted["dialogue_delivery"]["delegated"]["window"] == "owner_ack"
     ce.revoke_owner_ack(harness.drive, ack["route_fp"])
     whole = dialogue_slot_inputs([session], system_prompt="g", user_content=packet, session_task=packet, manifest=manifest,
                                  slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                 output_contract=PLAN_REPLY_CONTRACT)
+                                 output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     assert "OLDER " in whole["slot_session_tasks"]["delegated"] and whole["dialogue_delivery"]["delegated"]["window"] == "unknown"
 
 

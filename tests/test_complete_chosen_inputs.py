@@ -82,7 +82,7 @@ def test_current_delivery_keeps_full_parent_objective_and_plan_prose():
     revision = plan_record.compose_revision(None, goal="g", plan=prose, done_when=[], affected_paths=[])
     assert revision["plan"] == prose  # the revision keeps the chosen prose byte for byte
     # What a participant receives, assembled by the organ from the task contract and the revision.
-    packet = plan_ask.participant_content(
+    packet, _seams = plan_ask.participant_content(
         SimpleNamespace(task_contract={"objective": objective}, task_metadata={}), plan_record.empty_record(),
         {**revision, "n": 1, "body": False}, plan_ask.Participant(SimpleNamespace(slot_id="s1"), owner_marked=True),
         message="", manifest={}, dialogue_section="")
