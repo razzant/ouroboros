@@ -699,8 +699,9 @@ def test_owner_message_reaches_host_when_reference_map_cannot_be_saved(bridge, m
 @pytest.mark.parametrize("operation,code", _MAP_FAULTS)
 def test_every_outbound_chunk_is_sent_when_reference_map_cannot_be_saved(bridge, monkeypatch, operation, code):
     text = "All words must reach the owner. " * 700
-    expected = bridge.transport._chunk_raw_text(text.strip())  # the bridge strips before chunking
+    expected = bridge.transport._chunk_raw_text(text)
     assert len(expected) > 2
+    assert " ".join(expected) == text  # Each split replaces one space in this single line.
     _fail_reference_map(monkeypatch, operation, code)
     asyncio.run(bridge.plugin._make_outbound(bridge.api)({"text": text, "chat_id": 1, "task_id": "reply-work",
                 "markdown": False, "row_address": "row:1@2026-10-17T08:00:00Z#123456789abc"}))

@@ -371,11 +371,11 @@ def _reply_author(row: dict) -> tuple[str, bool]:
     if place_machine_actor(row):
         return dialogue_speaker(row), False
     role = reply_role(row)
-    # An outgoing row's transport can name its recipient. Only a named sender is its speaker.
-    name = recorded_speaker_name(row) if role == "user" else str(row.get("sender_label") or "")
-    if name:
-        return name, False
+    # Older Place replies copied the participant into sender_label. Only user rows
+    # identify their speaker by that field. Signed notices were handled above.
     if role == "user":
+        if name := recorded_speaker_name(row):
+            return name, False
         return ("author not recorded", False) if row_provenance(row) == "place" else ("You", True)
     return ("Ouroboros" if role == "assistant" else "System"), True
 

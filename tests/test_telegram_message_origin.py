@@ -407,7 +407,7 @@ def test_label_is_literal_and_multipart_body_and_references_survive(wired):
         stripped.append(data["text"].split("</i>\n", 1)[1])
         mid = 100 + len(stripped)
         assert _state(w.plugin)._reply_reference(w.api, "", 42, mid) == "task:missing"
-    expected = w.transport.markdown_to_telegram_html(body.strip())  # existing outbound handler trims its body
+    expected = w.transport.markdown_to_telegram_html(body)
     assert "".join(w.transport._telegram_html_to_plain(part) for part in stripped) == w.transport._telegram_html_to_plain(expected)
 
 

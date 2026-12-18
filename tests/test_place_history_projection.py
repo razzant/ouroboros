@@ -45,13 +45,19 @@ def test_producers_project_only_recorded_facts_without_rewriting_sources(tmp_pat
         assert receipt['role'] == ('assistant' if state in {'accepted', 'delivered'} else 'system')
     assert by_text['Legacy **answer**']['role'] == 'assistant'
     assert by_text['Legacy **answer**']['sender_label'] == 'Maya Private'
+    assert by_text['Legacy **answer**']['reply_author_label'] == 'Ouroboros'
+    assert by_text['Legacy **answer**']['reply_author_default'] is True
+    participant = by_text['Please check **frame 6**.']
+    assert participant['reply_author_label'] == 'Maya Private' and 'reply_author_default' not in participant
     assert by_text['Legacy **answer**']['place_history'] == {'kind': 'message', 'delivery_state': 'authored'}
     for row in before:
         if row.get('direction') == 'out':
-            assert reference_from_row(row)['author_label'] == 'Ouroboros'
+            reply = reference_from_row(row)
+            assert reply['author_label'] == 'Ouroboros' and reply['author_default'] is True
             if row.get('task_id') == task['id']:
                 assert not row.get('sender_label') and not row.get('sender_session_id'), 'new v0 replies do not copy the participant'
-    assert reference_from_row({'direction':'system', 'sender_label':'Maya Private'})['author_label'] == 'System'
+    notice = reference_from_row({'direction': 'system', 'sender_label': 'Maya Private'})
+    assert notice['author_label'] == 'System' and notice['author_default'] is True
     held, = [row for row in rows if row['text'] == 'Reply held.']
     assert held['role'] == 'system'
     assert held['place_history'] == {'kind': 'notice', 'held': True, 'checked': False}
