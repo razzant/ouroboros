@@ -192,22 +192,23 @@ export function placeScopeText(place) {
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;
 
+export const incompletePriceCoverage = count => count > 0
+    ? `For ${number(count)} usage ${count === 1 ? 'record' : 'records'} without a complete price, only known amounts count.` : '';
+
+export function allowanceCoverage({ unknownUnmetered, allowanceOpenRows }) {
+    const open = allowanceOpenRows > 0 ? 'The total may change as accounting settles.' : '';
+    return [incompletePriceCoverage(unknownUnmetered), open].filter(Boolean).join(' ');
+}
+
 /** The money line of the chip's Shade and the Dashboard's headline card: «$2 of $15 in the last 24 hours», in the
- *  limit's money; what it leaves out (calls without a known price, calls in progress) said after it, or "so far" while
- *  only calls in progress may add more; '' when either amount is unknown. */
+ *  limit's money; the same coverage as the Costs meter, or simply "so far" when only accounting is open. */
 export function allowanceText(snapshot) {
     const { spentUsd, dailyUsd } = snapshot;
     if (spentUsd === null || dailyUsd === null) return '';
-    // The money of the limit's card (storage_format.js `formatLimitUsd`), and what the number leaves out said after it
-    // in words, where a floor sign stood before it.
-    // Open accounting keeps "so far" (DESIGN): a call still open may add more, so even $0 is no final total. Beside calls
-    // without a known price it is named among what is not counted, in the words of the meter's note (costs.js).
-    const open = snapshot.allowanceOpenRows > 0;
-    const out = snapshot.unknownUnmetered > 0
-        ? `; ${number(snapshot.unknownUnmetered)} calls without a known price${open ? ' and calls in progress' : ''} are not counted` : '';
-    const sofar = !out && open ? ' so far' : '';
+    const coverage = snapshot.unknownUnmetered > 0 ? allowanceCoverage(snapshot) : '';
+    const sofar = !coverage && snapshot.allowanceOpenRows > 0 ? ' so far' : '';
     const degraded = snapshot.integrityDegraded ? ' (ledger integrity degraded)' : '';
-    return `${formatLimitUsd(spentUsd, dailyUsd)}${sofar} of ${formatLimitUsd(dailyUsd, dailyUsd, 'limit')} in the last 24 hours${out}${degraded}`;
+    return `${formatLimitUsd(spentUsd, dailyUsd)}${sofar} of ${formatLimitUsd(dailyUsd, dailyUsd, 'limit')} in the last 24 hours${degraded}${coverage ? `. ${coverage}` : ''}`;
 }
 
 // The owner's move (DESIGN "Status marks", amber): consciousness stopped by a spending limit (new starts refused by

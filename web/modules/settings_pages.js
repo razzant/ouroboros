@@ -7,14 +7,14 @@
  * `mount(container, { path, row, ctx })` renders the body for that path and may return `{ unmount() }`. The shell
  * imports the page modules; a path no page serves opens the home with the path's last word searched.
  * `exists(path)` may verify a dynamic address before restoring it from device memory. Without it the registered
- * page and its children are trusted at landing. */
+ * page and its children are trusted at landing. `revealRow(node)` may finish a live row landing itself. */
 
 const PAGES = new Map();
 
-export function registerSettingsPage(prefix, { title, mount, exists } = {}) {
+export function registerSettingsPage(prefix, { title, mount, exists, revealRow } = {}) {
     const key = String(prefix || '').trim();
     if (!key || typeof mount !== 'function') throw new TypeError('registerSettingsPage: a prefix and a mount');
-    PAGES.set(key, { prefix: key, title, mount, exists });
+    PAGES.set(key, { prefix: key, title, mount, exists, revealRow });
 }
 
 /** The page registered under the longest prefix of `path`, whole parts only (`agents` serves `agents/a1`, never

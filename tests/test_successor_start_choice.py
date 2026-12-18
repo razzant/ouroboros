@@ -34,6 +34,7 @@ STORE = "store-fictional"
 BODY = {"prompt": "Keep reading the code.", "instructions": "Read only; report findings.",
         "authPreference": "subscription", "mode": "ask", "scope": {"kind": "project", "root": "/fictional/checkout"},
         "harnesses": ["codex"], "primaryHarness": "codex", "access": "readonly"}
+CREDIT_FIELD = {"creditApproval": {"client": "ouroboros-" + "a" * 32, "revisions": ["fictional-revision"]}}
 
 
 def _stop_record(task_id, source="owner_restart", **extra):
@@ -119,13 +120,14 @@ def _own_earlier_choice(root):
     assert _record(root, start, PRED, {"actor": "owner"}, "earlier choice", choice_id=start["choice_id"] + f"/{PRED}//")
 
 
-def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body", [{}, CREDIT_FIELD], ids=["subscription", "credit-approval"])
+def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_path, monkeypatch, body):
     from ouroboros.delegate_resume import LOOKUP_ONLY, StartHeld, _admit_start
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import hold_fact
     from supervisor.continuation_admission import CONTINUE_PURPOSE, conflicting_writers
 
-    queue, workers, successor = _held_continue(tmp_path, monkeypatch, before=_own_earlier_choice)
+    queue, workers, successor = _held_continue(tmp_path, monkeypatch, lost={"body": body}, before=_own_earlier_choice)
     refusal = _resume("owner", selected=successor)
     assert refusal["error"] == "predecessor_writers_unsettled" and "action" not in refusal, refusal
     choice, = refusal["acceptable_unknown"]
@@ -138,6 +140,7 @@ def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_
     assert ok["ok"] and ok["selection"] == "budget_hold_released", ok
     risk, = ok["accepted_start_risks"]
     assert (risk["successor_of"], risk["resuming_task_id"], risk["creation"]) == (PRED, successor, "lookup_only")
+    assert risk["spend"] == "unknown"
     row = next(item for item in workers.PENDING if item["id"] == successor)
     assert hold_fact(row) is None, "released from its writer hold"
     assert set(_decisions(tmp_path)) == {PRED, successor} and len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == 2
@@ -332,6 +335,7 @@ def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(
 @pytest.mark.parametrize("case", [
     "mode_absent", "agent_mode", "writable_execution", "thread_turn", "project_input", "continue_unrecorded",
     "host_access_missing", "store_unproven", "head_writer", "head_other_tree", "head_other_store", "running_leaf",
+    "credit_malformed", "credit_other_harness", "credit_head_writer",
 ])
 def test_without_positive_no_write_proof_the_predecessor_refusal_stays(tmp_path, monkeypatch, case):
     lost = {"mode_absent": {"drop": ("mode",)},
@@ -345,6 +349,15 @@ def test_without_positive_no_write_proof_the_predecessor_refusal_stays(tmp_path,
             "store_unproven": {"daemon_store_id": "", "handshake_store_id": ""}}.get(case)  # no store fact at all
     head = {"head_writer": {"access": "workspace_write"}, "head_other_tree": {"tree": "other-root"},
             "head_other_store": {"store": "store-other"}}.get(case)
+    if case.startswith("credit_"):
+        body = dict(CREDIT_FIELD)
+        if case == "credit_malformed":
+            body["creditApproval"] = {**body["creditApproval"], "unexpected": True}
+        elif case == "credit_other_harness":
+            body.update(primaryHarness="claude", harnesses=["claude"])
+        else:
+            head = {"access": "workspace_write"}
+        lost = {"body": body}
 
     def leaf(root):
         assert dc.record_started(root, dc.RunCustody(run_id="run-leaf", task_id=PRED, root_task_id=PRED,

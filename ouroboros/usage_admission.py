@@ -47,7 +47,7 @@ import logging
 import math
 import pathlib
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from ouroboros.task_store import patch_document
 
@@ -376,6 +376,175 @@ def raise_work_refusal(view: Any, scope: Any, *, dispatch: bool = False, stash: 
             f"root model budget exhausted for {root_id}: {ua._known_spend_text(view.summary(root_id))}, "
             f"limit=${root_limit:.6f}"), limit_scope="root", root_task_id=root_id)
     return root_limit, group_limit
+
+
+@dataclass(frozen=True)
+class CreditCostPolicy:
+    """Two independently authored stops, neither a grant nor a spend observation."""
+
+    verified: bool
+    producer_limits_usd: tuple[float, ...] = ()
+    explicit_limit_usd: Optional[float] = None
+
+
+def _credit_payer_address(scope: Any) -> tuple:
+    from ouroboros.usage_accounting import _drive_root
+
+    return _drive_root(scope.drive_root), scope.root_task_id, scope.task_id
+
+
+def _capture_credit_cost_policy(ctx: Any, scope: Any) -> Optional[CreditCostPolicy]:
+    """Use the existing resolved pacing policy only on its exact payer and member."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.task_pacing import (
+        COST_BASIS_POLICY_UNVERIFIED, COST_CEILING_ACTIVE, COST_CEILING_DISABLED,
+        COST_STOP_EXPLICIT, COST_STOP_PRODUCER, COST_STOP_UNKNOWN, CostCeiling,
+        cost_stop_policy, resolve_budget_profile,
+    )
+
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    member = str(getattr(ctx, "task_id", "") or "")
+    root_id = str(metadata.get("root_task_id") or getattr(ctx, "root_task_id", "") or member)
+    payer = metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+    if not payer or (ua._drive_root(payer), root_id, member) != _credit_payer_address(scope):
+        return None
+    ceiling = getattr(ctx, "_cost_ceiling", None)
+    if not isinstance(ceiling, CostCeiling):
+        # A positive percentage has no dispatch authority until the task's start resolves it.
+        return CreditCostPolicy(False) if resolve_budget_profile(ctx)["cost_hard_stop_pct"] else None
+    if (ceiling.state not in (COST_CEILING_ACTIVE, COST_CEILING_DISABLED)
+            or str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED)):
+        return CreditCostPolicy(False)
+
+    policy = cost_stop_policy(ctx)
+    authority = policy["authority"]
+    if authority == COST_STOP_UNKNOWN or policy.get("producer_ceiling_unverified"):
+        return CreditCostPolicy(False)
+    # Graceful Resume refreshes the loop's stop, not the separate producer's authority. The
+    # member's scope keeps its start-time number; only the pacing policy knows its provenance.
+    active = (ceiling.ceiling_usd,) if ceiling.state == COST_CEILING_ACTIVE else ()
+    explicit = active if authority == COST_STOP_EXPLICIT else ()
+    producer = () if authority == COST_STOP_EXPLICIT else active
+    if authority == COST_STOP_PRODUCER:
+        producer += (policy["root_ceiling_usd"],)
+    elif authority == COST_STOP_EXPLICIT and (limit := policy.get("separate_producer_ceiling_usd")) is not None:
+        producer = (limit,)
+    return CreditCostPolicy(True, producer, explicit[0] if explicit else None) if all(
+        type(limit) in (int, float) and math.isfinite(limit) and limit > 0 for limit in (*producer, *explicit)
+    ) else CreditCostPolicy(False)
+
+
+def review_credit_cost_authority(ctx: Any, task_id: str) -> Optional[tuple[tuple, CreditCostPolicy]]:
+    """An isolated wait carries the exact member's resolved stops, not the author's ToolContext."""
+    from ouroboros.usage_accounting import current_usage_scope
+    from ouroboros.store import StoreError
+
+    scope = current_usage_scope()
+    if scope is None or scope.non_task_operation or task_id != scope.task_id:
+        return None
+    try:
+        address = _credit_payer_address(scope)
+    except UsageAccountingError:
+        return None  # the send's budget-root read cannot authorize credits either
+    try:
+        policy = _capture_credit_cost_policy(ctx, scope)
+    except (UsageAccountingError, StoreError, OSError, ValueError, TypeError):
+        policy = CreditCostPolicy(False)
+    return (address, policy) if policy is not None else None
+
+
+def optional_paid_dispatch_allowed(ctx: Any = None) -> bool:
+    """A fresh known-spend check for a paid option on an otherwise subscription send, by the loop's own
+    planning decision.
+
+    No tariff or reservation is fabricated. A closed/unreadable axis withholds
+    the option; the existing gates still govern the subscription send itself.
+    """
+    from ouroboros import usage_accounting as ua
+    from ouroboros import usage_store
+    from ouroboros.loop_budget import _ceiling_reached
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.store import StoreError
+    from ouroboros.task_pacing import COST_STOP_EXPLICIT, COST_STOP_PRODUCER
+    scope = ua.current_usage_scope()
+    if scope is None or not scope.task_id or not scope.root_task_id or scope.non_task_operation:
+        return False
+    try:
+        reviewer_policy = getattr(current_model_wait(), "credit_cost_policy", None)
+        policy = (reviewer_policy[1] if reviewer_policy and reviewer_policy[0] == _credit_payer_address(scope)
+                  else _capture_credit_cost_policy(ctx, scope))
+        request, scope = ua._merge_scope(ua.AttemptRequest(model="", provider="claudexor"))
+        root = ua._drive_root(scope.drive_root)
+        ua._check_dispatch_fences(scope, root)
+        if usage_store.integrity_degraded(root):
+            return False
+        background = bool(scope.consciousness_cause or scope.category in {"consciousness", "consciousness_task"})
+        if policy is None:
+            facts = _optional_paid_payer_policy(root, scope)
+            if facts is None:
+                return False
+            origin, policy = facts
+            background = background or origin
+        if not policy.verified:
+            return False
+        installed_limit = resolve_total_budget_usd()
+        from ouroboros.consciousness_allowance import capture_dispatch_allowance, has_dispatch_allowance
+
+        captured = None
+        with usage_store.hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC,
+                              write=False, migrate=False, inspect_only=True) as view:
+            if view.exceeds_limit(ua._global_limit(request)) or (
+                    installed_limit is not None and view.exceeds_limit(installed_limit)):
+                return False
+            raise_work_refusal(view, scope, dispatch=True, stash=False)
+            # In-task stops pace on the whole work even after a Continue changes the root ID.
+            group, _ = scope_group(scope)
+            known = view.summary(billing_group_id=group)["settled_usd"]
+            if _ceiling_reached(known, policy.explicit_limit_usd, COST_STOP_EXPLICIT) or any(
+                    _ceiling_reached(known, limit, COST_STOP_PRODUCER) for limit in policy.producer_limits_usd):
+                return False
+            if background or view.binding("consciousness", scope.root_task_id):
+                captured = capture_dispatch_allowance(view, scope.root_task_id)
+        return captured is None or has_dispatch_allowance(captured)
+    except (UsageAccountingError, StoreError, OSError, ValueError, TypeError):
+        return False
+
+
+def _optional_paid_payer_policy(root: pathlib.Path, scope: Any) -> Optional[tuple[bool, CreditCostPolicy]]:
+    """Without a live resolution, check the addressed member and root, never the decider's policy."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.consciousness_allowance import resumed_allowance
+    from ouroboros.contracts.task_contract import normalize_budget_profile
+    from ouroboros.task_pacing import recorded_producer_ceiling
+    from ouroboros.task_results import load_task_result
+    from ouroboros.usage_origin import payer_root, task_usage_scope
+
+    payer = scope.root_task_id
+    row = load_task_result(root, payer, strict=True)
+    if row is None or ua._drive_root(payer_root(row, root)) != root:
+        return None
+    member = row if scope.task_id == payer else load_task_result(root, scope.task_id, strict=True)
+    if (member is None or ua._drive_root(payer_root(member, root)) != root
+            or scope.task_id != payer and str(member.get("root_task_id") or "") != payer):
+        return None
+    for task in (row, member):
+        contract = task.get("task_contract") or {}
+        if not isinstance(contract, dict) or normalize_budget_profile(contract.get("budget_profile"))["cost_hard_stop_pct"]:
+            return None  # never reconstruct a positive start-fixed percentage from today's wallet
+    origin = task_usage_scope({**row, "id": payer}, drive_root=root, root_task_id=payer, parent_task_id="", billing={})
+    background = bool(origin.consciousness_cause or origin.category in {"consciousness", "consciousness_task"})
+    if isinstance((row.get("metadata") or {}).get("producer_allowance_lifted"), dict):
+        return background, CreditCostPolicy(True)
+    renewal, limit = resumed_allowance(row), recorded_producer_ceiling(row)
+    if limit is None and (renewal or origin.root_cost_ceiling_usd is not None):
+        return None  # a recorded but invalid allowance is not a disabled stop
+    carried = scope.root_cost_ceiling_usd if not renewal else None
+    limits = tuple(cap for cap in (carried, limit) if cap is not None)
+    return background, CreditCostPolicy(all(type(cap) in (int, float) and math.isfinite(cap) and cap > 0
+                                           for cap in limits), limits)
 
 
 def row_accounting_stash(view: Any, row: Dict[str, Any]) -> Callable[[], None]:

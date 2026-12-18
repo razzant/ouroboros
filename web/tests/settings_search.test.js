@@ -80,6 +80,16 @@ test('a translated install finds a row by the words on its screen, and still by 
     assert.deepEqual(ids('общий бюджет', entries, (text) => text), [], 'without the memory those words are nobody\'s');
 });
 
+test('search finds the existing Codex credit controls, without guessing which account to open', () => {
+    const entries = searchEntries({ forms: [] });
+    for (const words of ['credits', 'Allow credits', 'Turn off credits', 'Codex', 'Credits after included usage']) {
+        const hits = searchSettings(words, entries);
+        const hit = hits.find(entry => entry.id === 'door:codex-credits');
+        assert.deepEqual([hit.to, hit.row], ['accounts/codex', '']);
+        assert.match(resultsHtml(words, hits), /Accounts and keys › Codex › More on an account/);
+    }
+});
+
 test('a form a skill registered is found by its title and its skill, and opens that skill\'s page', () => {
     const forms = [{ skill: 'live_conversation', name: 'Calls', sections: [{ section_id: 'config', title: 'Calls (beta)' }] }];
     const entries = searchEntries({ forms });

@@ -54,6 +54,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL
+
 log = logging.getLogger(__name__)
 
 WAIT_MANY_OPERATION = ("POST", "/v2/runs/wait-many")
@@ -404,7 +406,7 @@ class ClaudexorObservationGateway:
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
         body = self._request("GET", f"/v2/runs/{quote(str(run_id), safe='')}?{EARLIER_OUTPUT_PARAMETER}=true",
-                             timeout_sec=timeout_sec)
+                             timeout_sec=timeout_sec, headers=ACCOUNT_CREDITS_DETAIL)
         if not isinstance(body, dict):
             raise ClaudexorUnavailable("malformed_response", "Claudexor run detail returned no object")
         return body

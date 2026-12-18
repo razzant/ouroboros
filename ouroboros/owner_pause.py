@@ -1238,7 +1238,7 @@ def record_mcp_call_returned(name: str) -> None:
 
 
 @contextmanager
-def operation_start(source: Any = None, *, arm_review: bool = True):
+def operation_start(source: Any = None, *, arm_review: bool = True, wait: bool = True):
     """Final local operation-start point after preparation, serialized with Pause.
 
     Hold only across the local submission (for example Popen), never its wait.
@@ -1248,7 +1248,7 @@ def operation_start(source: Any = None, *, arm_review: bool = True):
     active = _TOOL_OPERATION.get()
     source = source if source is not None else (active[0] if active else None)
     own = bool(active and active[0] is source)
-    with launch_admission(source, dispatch=own):
+    with launch_admission(source, dispatch=own, **({} if wait else {"wait": False})):
         if own:
             _mark_tool_start(active[2])
         yield
@@ -1333,17 +1333,54 @@ def run_operation(source: Any, function: Any, /, *args: Any, **kwargs: Any):
         return future.result()
 
 
-def admitted_again(*, create: bool = False) -> None:
+def admitted_again(*, create: bool = False, before_admission: Optional[Callable[[], None]] = None,
+                    before_arm: Optional[Callable[[], None]] = None, wait_observation: Optional[ExitStack] = None) -> None:
     """Pass again, at a later effect of the operation this worker runs, the admission ``run_operation`` gave its
     submission: a ``CheckedSubmission``'s custody decision, then the launch admission, both released before that
-    effect. Only the creating egress can arm a claimed review episode. A worker without the original
-    handoff has no admission to recheck."""
+    effect. Only the creating egress can arm a claimed review episode. For a paid create,
+    ``before_admission`` rechecks money off locks on every attempt; ``before_arm`` checks current
+    controls and clocks under a try-held wait-owner lock. ``wait_observation`` publishes the end after the caller's
+    handoff. No transport or paid stamp belongs to this retry."""
     admitted = _ADMITTED.get()
     if admitted is None:
         raise OwnerPauseRefused("engine_claim_launch_unproven")
     source, function = admitted
-    with (function.admission() if isinstance(function, CheckedSubmission) else nullcontext()), operation_start(source, arm_review=create):
-        pass
+    wait = before_admission is None
+    caller = _caller_context(source)
+
+    def attempt():
+        with ExitStack() as admission:
+            if before_admission is not None:
+                from ouroboros.model_wait import current_model_wait
+
+                with physical_acquisition():
+                    before_admission()  # Exact claim/source and money reads use their ordinary off-lock policy.
+                # The registered dispatch check runs in the captured caller context; its owner can differ from
+                # this worker's (e.g. a review operation). Neither clock may stall admission after the money read.
+                caller_owner = caller.copy().run(current_model_wait) if caller is not None else None
+                for owner in dict.fromkeys((current_model_wait(), caller_owner)):
+                    if owner is not None:
+                        if not owner.lock.acquire(blocking=False):
+                            raise LaunchBusy("contention")
+                        admission.callback(owner.lock.release)
+            if isinstance(function, CheckedSubmission):
+                admission.enter_context(function.admission(**({} if wait else {"wait": False})))
+            admission.enter_context(operation_start(source, arm_review=create, wait=wait))
+            if before_arm is not None:
+                before_arm()
+
+    if wait:
+        attempt()
+        return
+
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    try:
+        retry_presend(attempt, check=False, controls=caller, defer_wait_close=wait_observation)
+    except PhysicalDispatchInterrupted as refused:
+        _start_phase(refused, source)
+        raise
 
 
 @contextmanager

@@ -228,14 +228,13 @@ def review_first_start_window(window: Optional[float], opened_at: float, now: Ca
         _FIRST_START_WINDOW.reset(token)
 
 
-def first_start_seconds() -> Optional[int]:
+def first_start_remaining() -> Optional[Fraction]:
     reading = _FIRST_START_WINDOW.get()
     if reading is None:
         return None
     window, opened_at, now = reading
-    # Transform directly into whole seconds: the absolute deadline can round
-    # across a second boundary, and even a relative remainder may round to it.
-    return math.ceil(Fraction(window) - (Fraction(now()) - Fraction(opened_at)))
+    # Preserve exact boundary arithmetic until converting to whole wire seconds.
+    return Fraction(window) - (Fraction(now()) - Fraction(opened_at))
 
 
 def strict_model_candidate(route: Any) -> bool:
@@ -349,11 +348,19 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             for key in ("prompt_chars", "fits"):
                 facts["input_limit"].pop(key, None)
 
+    if gateway is not None:
+        from ouroboros.claudexor_credit_dispatch import add_session_approval
+
+        add_session_approval(gateway, run_request)  # freeze optional funding before clock and wire-body sizing
+
     def set_clock():
-        # Charge preparation (including any paging) before measuring the final fresh body.
-        seconds = first_start_seconds()
+        # Charge preparation, including grant reads and paging, before measuring the final body.
+        seconds = fresh_review_seconds()
         if seconds is None:
             seconds = invocation.timeout_sec
+        elif "creditApproval" in run_request:
+            # Leave a whole-second bucket for the post-freeze work; the final gate rereads the live clock.
+            seconds = max(1, seconds - 1)
         if seconds is not None:  # no logical window: the engine's run clock stays off
             run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
 
@@ -399,6 +406,31 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             serialized = json.dumps(run_request, ensure_ascii=False)
             facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
+
+
+def fresh_review_seconds(*, frozen: Optional[int] = None) -> Optional[int]:
+    """Check the fresh slot's live window without rewriting a frozen request."""
+    from ouroboros.review_execution import _deadline_exhausted_error
+
+    remaining = first_start_remaining()
+    if remaining is None:
+        return None
+    if remaining <= 0:
+        raise _deadline_exhausted_error("review window ended before the start")
+    seconds = math.ceil(remaining)
+    if frozen is not None and frozen > seconds:
+        raise _deadline_exhausted_error("the recorded review start no longer fits the remaining window")
+    return seconds
+
+
+def review_poll_window(timeout_sec: Optional[float], generation_end: Optional[float], *, fresh_credit: bool) -> float:
+    """Keep the first paid launch's slot clock through polling, and rejoin on its own existing clock."""
+    import time
+
+    fresh_left = first_start_remaining() if fresh_credit else None
+    return min(math.inf if timeout_sec is None else float(timeout_sec),  # no window: observe until terminal
+               math.inf if fresh_left is None else max(0.0, float(fresh_left)),
+               math.inf if generation_end is None else max(0.0, generation_end - time.monotonic()))
 
 
 def _turn_chars(body: Dict[str, Any]) -> int:
@@ -536,7 +568,7 @@ def prepare_review_transfer(gateway, request, invocation_id, facts):
 
     with prepare_staged_copy(gateway, request, invocation_id,
                              fit=lambda candidate, render: _fit_remote_result_turn(candidate, request, render, facts)) as transfer:
-        if (seconds := first_start_seconds()) is None:
+        if (seconds := fresh_review_seconds()) is None:
             yield transfer
         else:  # Charge pre-staging work to the initial window, without changing a replay's saved cap.
             request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)

@@ -182,7 +182,8 @@ def test_ended_custody_adds_no_decode_or_payload_read(env, monkeypatch, history)
     _record(env, ended, {"outcome": "terminal"})
     _clone(env, ended.attempt_id, [({}, lambda extra: None)] * history)
     _remote_request(env, live := _attempt(env, provider="claudexor"), "running")
-    gateway = SimpleNamespace(get_model_operation=lambda *a, **kw: {"state": "running"}, close=lambda: None)
+    gateway = SimpleNamespace(get_model_operation=lambda *a, **kw: {"id": "running", "state": "running"},
+                              close=lambda: None)
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
     decoded, decode, reads = [], usage_store._decode, _reads(monkeypatch)
     monkeypatch.setattr(usage_store, "_decode", lambda record: decoded.append(record["attempt_id"]) or decode(record))
@@ -202,7 +203,9 @@ def test_ended_custody_selection_is_recomputed_from_rows_after_a_restart(env, mo
 
     def operation(operation_id, **_kw):
         calls.append(operation_id)
-        return {"state": "cancelled", "dispatch": {"state": "unknown"}} if operation_id == "ended" else {"state": "running"}
+        if operation_id == "ended":
+            return {"id": "ended", "state": "cancelled", "dispatch": {"state": "unknown"}}
+        return {"id": "running", "state": "running"}
 
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
                         lambda: SimpleNamespace(get_model_operation=operation, close=lambda: None))
@@ -270,8 +273,9 @@ def test_ownership_taken_during_a_blocked_probe_refuses_the_settlement(env, monk
         assert release.wait(10), "test did not release the probe"
         if operation == "gone":
             raise ClaudexorUnavailable("not_found", "gone", status_code=404)
-        return {"state": "failed", "dispatch": {"state": "not_started"}} if operation == "not_started" else {
-            "state": "cancelled", "dispatch": {"state": "unknown"}}
+        if operation == "not_started":
+            return {"id": "operation", "state": "failed", "dispatch": {"state": "not_started"}}
+        return {"id": "operation", "state": "cancelled", "dispatch": {"state": "unknown"}}
 
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
                         lambda: SimpleNamespace(get_model_operation=blocked, close=lambda: None))
@@ -318,7 +322,7 @@ def test_retry_after_is_a_provider_fact_and_unresolved_without_it_is_retried(env
     with usage_store.hold(env.root) as txn:
         txn.record_recovery(reservation.attempt_id, {**row["recovery"], "due_at": "2000-01-01T00:00:00+00:00"},
                             expected_revision=row["revision"])
-    gateway.get_model_operation = lambda *a, **kw: {"state": "running"}
+    gateway.get_model_operation = lambda *a, **kw: {"id": "limited", "state": "running"}
     for _ in range(2):
         reconcile_abandoned_usage(env.root)
     events = [json.loads(line) for line in (env.root / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()]

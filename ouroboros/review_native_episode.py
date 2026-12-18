@@ -43,6 +43,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ouroboros.config import get_finalization_grace_sec
+from ouroboros.credit_admission_evidence import captured_create_refusal
 from ouroboros.deadline_utils import caller_deadline_arguments, owner_deadline_exhausted, review_transport_timeout
 from ouroboros.event_usage import event_token_counts
 from ouroboros._usage_response import usage_reply_unfinished, usage_reply_usability
@@ -823,14 +824,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         sent = self._images.sent_messages
                         transcript_chars = _wire_size(sent, schemas)
                         stamp_failed = False  # a strict stamp that failed after this send ends the episode here
-                        if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+                        if (not captured_create_refusal(exc)
+                                and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES):
                             # A send that was physically dispatched IS a round
                             # of this episode, even when its response never
                             # came back: its receipt keys and custody must not
                             # read as a zero-send refusal.
                             self._rounds_used, last_send_chars = round_idx, transcript_chars  # a dispatched send IS the last one
                             self._observe_sent_view(messages, schemas, confirmed=False)
-                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
                         self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                         if not stamp_failed and self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
                             end_reason = "running"

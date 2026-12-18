@@ -419,12 +419,12 @@ COST_STOP_EXPLICIT, COST_STOP_PRODUCER, COST_STOP_NONE, COST_STOP_UNKNOWN = (
     "explicit", "producer", "none", "unknown")
 
 
-def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
-    """``(authority, value, own_wake, resumed_wake)`` authored on the root's canonical row.
+def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool, Optional[float]]:
+    """``(authority, value, own_wake, resumed_wake, separate_producer_usd)`` from one canonical root read.
 
-    ONE strict read for an ambiguous member (an inherited number, no explicit percentage of its
-    own): tells explicit profile, producer allowance (including an initial or renewed own-clock
-    wake without ``task_contract``), removed default, or unreadable (``unknown``: keep number)."""
+    A member's inherited number is not necessarily a producer allowance. When the root authored
+    a percentage as well, report its actual producer allowance separately from the percentage.
+    An initial or renewed own-clock wake can author an allowance without a ``task_contract``."""
     from ouroboros.consciousness_allowance import resumed_allowance
     from ouroboros.consciousness_authority import is_own_clock_wake
     from ouroboros.contracts.task_contract import normalize_budget_profile
@@ -434,9 +434,9 @@ def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
         row = load_task_result(pathlib.Path(scope.drive_root), scope.root_task_id, strict=True)
     except Exception:
         log.warning("Root %s cost-stop authority unreadable", getattr(scope, "root_task_id", ""), exc_info=True)
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     if not isinstance(row, dict):
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     own_wake = is_own_clock_wake(meta)
     renewal = resumed_allowance(row)
@@ -444,23 +444,24 @@ def _root_cost_stop_fact(scope: Any) -> Tuple[str, Optional[float], bool, bool]:
     if isinstance(contract, dict):
         pct = normalize_budget_profile(contract.get("budget_profile")).get("cost_hard_stop_pct")
         if pct is not None:
-            return COST_STOP_EXPLICIT, float(pct), False, False
+            producer = None if isinstance(meta.get("producer_allowance_lifted"), dict) else recorded_producer_ceiling(row)
+            return COST_STOP_EXPLICIT, float(pct), False, False, producer
     elif not renewal and not own_wake:
-        return COST_STOP_UNKNOWN, None, False, False
+        return COST_STOP_UNKNOWN, None, False, False, None
     if renewal:
         limit = _positive(renewal.get("ceiling_usd"))
-        return (COST_STOP_PRODUCER, limit, True, True) if limit is not None else (COST_STOP_UNKNOWN, None, True, True)
+        return (COST_STOP_PRODUCER if limit is not None else COST_STOP_UNKNOWN), limit, True, True, None
     producer = recorded_producer_ceiling(row)
     if producer is not None:
-        return COST_STOP_PRODUCER, producer, own_wake, False
+        return COST_STOP_PRODUCER, producer, own_wake, False, None
     if own_wake and not isinstance(contract, dict):
-        return COST_STOP_UNKNOWN, None, True, False
-    return COST_STOP_NONE, None, False, False
+        return COST_STOP_UNKNOWN, None, True, False, None
+    return COST_STOP_NONE, None, False, False, None
 
 
 def _root_cost_stop_authority(scope: Any) -> Tuple[str, Optional[float]]:
     """Who authored the number a member inherited, from the root's canonical row."""
-    authority, value, _own, _resumed = _root_cost_stop_fact(scope)
+    authority, value, _own, _resumed, _producer = _root_cost_stop_fact(scope)
     return authority, value
 
 
@@ -513,8 +514,21 @@ def _cost_stop_inputs(ctx: Any) -> Dict[str, Any]:
     metadata = getattr(ctx, "task_metadata", None)
     lifted = isinstance(metadata, dict) and isinstance(metadata.get("producer_allowance_lifted"), dict)
     own_wake = resumed_wake = False
-    if profile.get("cost_hard_stop_pct") is not None:
+    separate_producer = None
+    producer_unverified = False
+    pct = profile.get("cost_hard_stop_pct")
+    if pct is not None:
         authority = COST_STOP_EXPLICIT
+        if pct and not lifted:
+            if non_root_member:
+                # A local percentage determines the planning stop, not who authored the scope's number.
+                source, value, _own, _resumed, separate_producer = _root_cost_stop_fact(scope)
+                if source == COST_STOP_PRODUCER:
+                    separate_producer = value
+                producer_unverified = source == COST_STOP_UNKNOWN
+            else:
+                separate_producer = _positive(root_ceiling)
+                producer_unverified = root_ceiling is not None and separate_producer is None
     elif _positive(root_ceiling) is None or lifted:
         authority, root_ceiling = COST_STOP_NONE, None
     elif not non_root_member:
@@ -538,14 +552,17 @@ def _cost_stop_inputs(ctx: Any) -> Dict[str, Any]:
                 except (OSError, ValueError, TypeError, RuntimeError):
                     authority, resumed_wake = COST_STOP_UNKNOWN, True
     else:
-        authority, value, own_wake, resumed_wake = _root_cost_stop_fact(scope)
+        authority, value, own_wake, resumed_wake, separate_producer = _root_cost_stop_fact(scope)
         if authority == COST_STOP_EXPLICIT:
             # The root's authored percentage governs the member it handed its number to.
             profile = {**profile, "cost_hard_stop_pct": int(value)}
+            if not value:  # the explicit zero-percent bench contract disables the in-task stop
+                separate_producer = None
         elif authority != COST_STOP_UNKNOWN:
             root_ceiling = value
     return {"authority": authority, "profile": profile, "root_cap_usd": root_cap,
             "non_root_member": non_root_member, "root_ceiling_usd": root_ceiling,
+            "separate_producer_ceiling_usd": separate_producer, "producer_ceiling_unverified": producer_unverified,
             "producer_allowance_lifted": lifted, "own_wake_allowance": own_wake,
             "resumed_wake_allowance": resumed_wake}
 

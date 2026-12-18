@@ -106,6 +106,7 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     models: Dict[str, Dict[str, Any]] = {}
     causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
     uncached_causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    credit_counts: Dict[Tuple[str, str, str], int] = defaultdict(int)
 
     def tariff(row: Dict[str, Any]) -> Optional[tuple]:
         if row["manual_tariff"] is not None:
@@ -146,7 +147,7 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
         stop = min(end, start + _CHUNK_ROWS)
         # One short read of the chunk (its models and its calls agree); the tariffs are read after it, outside it.
         groups, calls = _read(data_dir, lambda txn: (txn.period_models(start, stop, since_iso),
-                                                     txn.period_settled_calls(start, stop, since_iso)))
+                                                   txn.period_settled_calls(start, stop, since_iso, credit_since=since)))
         for row in groups:
             model = entry(row["model"])
             model["calls"] += int(row["calls"] or 0)
@@ -159,6 +160,11 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             for name, count in _tokens_by_class(row).items():
                 model["tokens"][name] += count
         for row in calls:
+            if row["credit_evidence"] and (stamp := _epoch(row["credit_stamp"])) is not None and since <= stamp < until:
+                for item in _credit_admissions(row):
+                    credit_counts[item["harnessId"], item["profileId"], item["payerId"]] += 1
+            if not row["cost_call"]:
+                continue
             if row["write_split"] is not None:
                 try:
                     split = json.loads(row["write_split"])
@@ -286,9 +292,25 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     )
     return {"available": True, "period": period, "since": since_iso,
             "until": _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat(),
+            "account_credits": [{"harness": h, "profile": p, "payer": payer, "admissions": count}
+                                for (h, p, payer), count in sorted(credit_counts.items(), key=lambda item: (-item[1], item[0]))],
             # The date of the recorded catalogue when it, not this process's own tariffs, priced the shares.
             "tariff_observed_at": min((seen for _rows, seen in catalogs.values() if seen), default=""),
             "models": rows, "cache_writes": writes, "uncached_input": uncached}
+
+
+def _credit_admissions(row: dict) -> Iterator[dict]:
+    """No monetary columns qualify an admission or identify the account that was charged."""
+    from ouroboros.credit_admission_evidence import FIELD, OPERATION, of_attempt_execution, raw_fields
+
+    try:
+        kept = json.loads(row["credit_evidence"])
+    except (ValueError, TypeError):
+        return  # A malformed optional fact must not take Costs down.
+    if row["kind"] == "subscription_session":
+        yield from of_attempt_execution(kept)
+    elif isinstance(op := row["credit_operation_id"], str):
+        yield from raw_fields({FIELD: kept, OPERATION: op}, op).get(FIELD, ())
 
 
 def _dated_cost_pages(data_dir: pathlib.Path, since: float, until: float,

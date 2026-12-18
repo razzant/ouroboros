@@ -81,6 +81,15 @@ _REVIEW_ATTEMPT_TTL_SEC = 1800
 _REVIEW_ATTEMPT_GRACE_SEC = 120
 
 
+_PREPAID_UNSENT = "review_owner_ended_before_paid_start"
+
+
+def _prepaid_credit_token(row: Dict[str, Any]) -> str:
+    """The invocation named by this exact pre-payment checkpoint, not any later start token."""
+    token = str(row.get("pending_invocation_id") or "")
+    return token if token == row.get("prepaid_credit_checkpoint") else ""
+
+
 def _filter_repo_scope(records: List[Any], repo_key: str | None) -> List[Any]:
     if repo_key is None:
         return list(records)
@@ -279,17 +288,27 @@ def _normalize_findings(items: List[Any]) -> List[Dict[str, Any]]:
 
 
 def _continued_rows(existing: Any, incoming: Any) -> List[Any]:
-    """The incoming roster, except per slot: a row an explicit continuation reopened keeps its successor against a
-    stale snapshot naming no operation or one it superseded (``review_continuation``), and a settled row keeps its
-    outcome against a late pending snapshot of its operation (``review_state_custody.settled_row_outlives``)."""
+    """Accept the incoming roster without regressing a continued, settled or checkpointed operation."""
     rows = {str(row.get("slot_id") or ""): row for row in existing or [] if isinstance(row, dict)}
 
     def current(row: Any) -> Any:
         old = rows.get(str(row.get("slot_id") or "")) if isinstance(row, dict) else None
         if old is None:
             return row
-        reopened = old.get("superseded_operation_ids") and str(row.get("operation_id") or "") in {"", *old["superseded_operation_ids"]}
-        return old if reopened or _rs().settled_row_outlives(old, row) else row
+        operation = str(row.get("operation_id") or "")
+        if (superseded := old.get("superseded_operation_ids")) and operation in {"", *superseded}:
+            return old  # a continuation keeps its successor over a stale snapshot
+        if _rs().settled_row_outlives(old, row):
+            return old
+        if (operation and operation == old.get("operation_id") and (token := _prepaid_credit_token(old))
+                and (row.get("operation_state") == "pending_dispatch" or _rs()._review_roster_row_is_pending(row))):
+            from ouroboros.review_dispatch import recorded_invocation_tokens
+
+            if recorded_invocation_tokens(row) <= {token}:
+                state = row.get("operation_state") or old.get("operation_state")
+                return {**row, "pending_invocation_id": token, "prepaid_credit_checkpoint": token,
+                        "late_result_pending": True, "operation_state": "in_flight" if state == "pending_dispatch" else state}
+        return row
     return [current(row) for row in incoming or existing or []]
 
 

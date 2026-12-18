@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -245,7 +246,7 @@ def resolve_reviewer_window(
         )
         # A metadata probe that needs the key (MiniMax's /models is authenticated)
         # reads the route's own connection inside capability_evidence.
-        with _route_probe_lock(route_fp):
+        with _route_probe_lock(route_fp) if allow_fetch else nullcontext():
             ev = probe(
                 DATA_DIR,
                 provider=effective_provider,
@@ -254,6 +255,8 @@ def resolve_reviewer_window(
                 use_local=use_local,
                 allow_fetch=allow_fetch and not session,
                 options=options, target=target,
+                for_dispatch=allow_fetch and effective_provider == "claudexor",
+                refresh_cached_quota=True,
                 **({"include_response_limit": False} if session else {}),
                 **({"api_key": target.get("api_key", "")} if target is not None else {}),
             )

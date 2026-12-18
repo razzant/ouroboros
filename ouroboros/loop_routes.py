@@ -207,13 +207,14 @@ def denial_terminal(tool_ctx: Any) -> bool:
 
 
 def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
-    """Stop a walk at a spent deadline, a settled Codex denial of a place's work, an unresolved rejoin, or any unknown
-    outcome of a round that met a typed denial, before or after it (owner, 15.12: the round recovers it by no wait)."""
+    """Stop the walk on a deadline, a host veto, an unresolved rejoin, or a typed denial with an unknown outcome
+    elsewhere in the round (no recovery wait). A typed denial alone ends a place's work."""
     from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import new_generation_after_unknown
 
     kind = str(usage.get("_last_llm_error_kind") or "")
-    if kind == "deadline_exhausted" or unknown_after_denial(usage):
+    if kind in ("deadline_exhausted", HOST_DISPATCH_WITHHELD) or unknown_after_denial(usage):
         return True
     if kind == CODEX_CONTENT_POLICY_DENIED:
         return denial_terminal(tool_ctx)
@@ -267,6 +268,22 @@ def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = (
     return any(binding not in tried for binding in bindings)
 
 
+def _fallback_route_follows(ctx: Any, *, refused: bool = False, role: Optional[str] = None) -> bool:
+    """Would the configured walk still dial a route? A selected primary wait keeps live resources on that wait;
+    ``refused`` asks about a completed request refusal instead (catalogue policy). ``role`` names a forced send."""
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
+
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    if (getattr(tool_ctx, "exact_model_route", False) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
+            or isinstance((getattr(ctx, "accumulated_usage", None) or {}).get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
+        return False
+    role = role if role is not None else (getattr(getattr(ctx, "context_fit_plan", None), "model_role", "")
+                                         or getattr(ctx, "model_role", "") or "")
+    return _route_follows(fallback_candidates(tool_ctx, getattr(ctx, "active_model", ""),
+                          bool(getattr(ctx, "active_use_local", False)), str(role), current_model_wait()), declined_in=ctx)
+
+
 def held_refusal(usage: dict, held: list, waiter: Any, round_idx) -> tuple:
     """Of the walk's kept resource refusals ``[(refusal, its call or None, its refused binding or None), ...]`` in walk
     order: the first whose model has not declined this round and whose route Settings did not replace since (a round that met
@@ -313,8 +330,13 @@ def declined_in_round(usage: dict, round_idx) -> bool:
 
 
 def send_refused(usage: dict, model: str, use_local: bool, role: str, owner: Any, round_idx, late: Any) -> bool:
-    """The check before each physical attempt of a round: ``declined_send`` first, then ``late()`` (the owner's
-    window may have no room left to dispatch). True and that send does not go. A new attempt cannot borrow the previous one's pre-send refusal, so that record is cleared before ``late()`` reads."""
+    """The round's host veto, a model's own denial, then the live window (``late``). Clear old refusal rows only for a
+    fresh attempt, never when a same-round forced refresh would send over the veto."""
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
+
+    if (usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
+            and (usage.get("_last_llm_failure") or {}).get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"):
+        return True
     if declined_send(usage, model, use_local, role, owner, round_idx):
         return True
     for stale in ("_last_llm_failure", "_acting_route_failure", UNSENT_DECLINE_KEY):  # the base release's two and the unsent marker
@@ -1511,12 +1533,13 @@ def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     """Whether this call's send may go without its tool catalogue (``tools_optional``): only when no other configured
     route could take the round once this route refuses the request (owner, 04.12: what works today keeps working;
     a model that takes no tools converses instead of failing every message). It is the round's own walk admission
-    for a refused request (``loop_model_call._fallback_route_follows`` with ``refused``, as
+    for a refused request (``_fallback_route_follows`` with ``refused``, as
     ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
     (``walk_rest``, set where the walk prepares it); a forced rail's one call (its acting ``role``,
     ``task_pacing.wrapup_model_options``) reads the round's routes alike. Never kept: each physical attempt and the fit
     or lookahead that prices it read it here, from the route on ``ctx`` and the routes then left for the round."""
-    from ouroboros.loop_model_call import _fallback_route_follows, output_recovery
+    from ouroboros import loop_output_exhaustion as output_recovery
+    from ouroboros.loop_model_call import _fallback_route_follows  # retain the loop's shared dispatch test seam
 
     rest = getattr(ctx, "walk_rest", None)  # a walk's candidate: the walk's rows after it, tried bindings no route
     tried = (ctx.accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ()) if rest and getattr(

@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
+from ouroboros.credit_admission_evidence import HOST_REFUSAL, captured_create_refusal
 from ouroboros.deadline_utils import parse_deadline_ts, review_operation_timeout_sec, utc_now
 from ouroboros.delegate_custody import custody_root, invocation_record, run_timing
 from ouroboros.observability import new_call_id
@@ -112,6 +113,8 @@ class _ReviewAttemptHistory:
     def observe(self, error: Any = None) -> None:
         from ouroboros.transport_custody import ProviderNotDispatched, stream_incomplete_on_chain
 
+        if captured_create_refusal(error):
+            return
         capture = getattr(error, "physical_attempt_capture", None)
         # A metadata refusal before this attempt acquired physical custody has no capture; the last one is not its fact.
         if capture is None and not isinstance(error, ProviderNotDispatched):
@@ -120,10 +123,7 @@ class _ReviewAttemptHistory:
                 return
         state = str(getattr(capture, "state", "") or "").strip().lower()
         if state and state not in PHYSICAL_ATTEMPT_STATES:
-            # A malformed non-empty capture cannot prove that no request was
-            # admitted.  Preserve the strongest safe interpretation across the
-            # whole retry rail, so a later exception/status cannot authorize a
-            # second paid send.
+            # A malformed capture leaves earlier sends and new dispatch unknown, never replayable.
             self.dispatched = True
             self.capture_state = "unresolved"
             self.unknown_outcome_seen = True
@@ -168,17 +168,16 @@ def _review_exception_projection(
 
     failure_custody = {**(executor_custody or {}), **claim_exception_usage(exc)}
     capture = getattr(exc, "physical_attempt_capture", None)
-    capture_state = str(getattr(capture, "state", "") or "").strip().lower()
-    malformed_capture = bool(
-        capture_state and capture_state not in PHYSICAL_ATTEMPT_STATES
-    )
+    refused = captured_create_refusal(exc)
+    capture_state = "" if refused else str(getattr(capture, "state", "") or "").strip().lower()
+    malformed_capture = bool(capture_state and capture_state not in PHYSICAL_ATTEMPT_STATES)
+    if refused:
+        failure_custody[HOST_REFUSAL] = capture.attempt_id  # no send; the ledger release is still owed
     if malformed_capture:
         # Unknown capture values are custody loss, even when the exception also
         # carries an HTTP status.  The status cannot repair malformed physical
         # provenance, and retaining it would make the row appear replayable.
         capture_state = "unresolved"
-        failure_custody["physical_attempt_state"] = capture_state
-        failure_custody.pop("provider_status_code", None)
         history.dispatched = True
         history.capture_state = capture_state
         history.unknown_outcome_seen = True
@@ -218,10 +217,11 @@ def _review_exception_projection(
         http_status = history.provider_status_code
     physical_state = str(failure_custody.get("physical_attempt_state") or "").strip().lower()
     route_state = "not_dispatched" if not dispatched and failure_custody.get("delegated_start_unrequested") is True else ""
-    if failure_custody.get("engine_claim") or (not dispatched and not route_state and isinstance(exc, ReviewRouteUnavailable)):
+    if failure_custody.get("engine_claim") or (not dispatched and not route_state and (
+            isinstance(exc, ReviewRouteUnavailable) or getattr(exc, "delegated_start_unsent", False))):
         route_state = _worker_exception_operation_state(exc, {**(retry_state or {}), **failure_custody})
     operation_state = (
-        "custody_lost" if history.unknown_outcome_seen else route_state
+        "custody_lost" if history.unknown_outcome_seen else "settled" if refused else route_state
         or ("not_dispatched" if not dispatched and (
             capture_state in {"reserved", "released"}
             or isinstance(exc, (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable, ProviderNotDispatched))
@@ -300,7 +300,7 @@ def _worker_exception_operation_state(exc: BaseException, retry_state: Dict[str,
         (started, "settled"),
         (route_refusal and pending and (getattr(exc, "held_before_send", False) or code == REVIEW_START_LOOKUP_ONLY), "in_flight"),
         (route_refusal and (code == "review_custody_lost" or pending), "custody_lost"),
-        ((route_refusal and code in _PRE_DISPATCH_REFUSALS) or code in _WINDOW_REFUSALS, "not_dispatched"),
+        ((not pending and getattr(exc, "delegated_start_unsent", False)) or (route_refusal and code in _PRE_DISPATCH_REFUSALS) or code in _WINDOW_REFUSALS, "not_dispatched"),
     )
     return next((state for fact, state in table if fact), "settled")
 
@@ -678,28 +678,28 @@ REVIEW_STOP_WORDS = {"stopped": "this work was stopped",  # by the owner, an age
                      "stop_unreadable": "whether this work was stopped could not be read, so it is treated as stopped"}
 
 
-def review_stop_cause(usage_ctx: Any) -> str:
+def review_stop_cause(usage_ctx: Any, *, propagate_busy: bool = False) -> str:
     """What durably stops this work's review now: ``stopped`` (a cancel of the task or its retry root, whoever
-    recorded it), ``stop_unreadable`` (unreadable, never a licence to go on) or ``""``, read on the canonical root."""
-    if usage_ctx is not None:
-        task_id = str(getattr(usage_ctx, "task_id", "") or "")
-        drive_root = getattr(usage_ctx, "drive_root", None)
-        if task_id and drive_root:
-            try:
-                from ouroboros.cancel_intents import _validated_retry_root_cancel_key, cancel_pending
-                from ouroboros.tool_access_paths import canonical_data_root
+    recorded it), ``stop_unreadable`` or ``""`` on the canonical root. Only a caller retrying admission opts into contention."""
+    from ouroboros import cancel_intents
+    from ouroboros.store import StoreBusy
+    from ouroboros.tool_access_paths import canonical_data_root
 
-                drive_root = canonical_data_root(usage_ctx)  # cancellations live there, not on a child's drive
-                if cancel_pending(drive_root, task_id, strict=True):
-                    return "stopped"
-                retry_root = _validated_retry_root_cancel_key(drive_root, task_id)
-                if retry_root and cancel_pending(drive_root, retry_root, strict=True):
-                    return "stopped"
-            except Exception:
-                # An unreadable cancel projection must not authorize another
-                # paid/retryable physical attempt.
-                return "stop_unreadable"
-    return ""
+    task_id = str(getattr(usage_ctx, "task_id", "") or "")
+    if not task_id or not getattr(usage_ctx, "drive_root", None):
+        return ""
+    try:
+        drive_root = canonical_data_root(usage_ctx)
+        if cancel_intents.cancel_pending(drive_root, task_id, strict=True):
+            return "stopped"
+        retry_root = cancel_intents._validated_retry_root_cancel_key(drive_root, task_id)
+        return "stopped" if retry_root and cancel_intents.cancel_pending(drive_root, retry_root, strict=True) else ""
+    except Exception as exc:
+        busy = exc.__cause__ if isinstance(exc, cancel_intents.CancelIntentLineageIndeterminate) else exc
+        if not (propagate_busy and isinstance(busy, StoreBusy) and busy.reason == "contention"
+                and getattr(busy, "rollback_confirmed", None) is not False):
+            return "stop_unreadable"
+    raise busy
 
 
 def retryable_review_exception(
@@ -712,7 +712,7 @@ def retryable_review_exception(
 
     # A claimed send can only be looked up, even if its original provider error normally retries.
     if (getattr(exc, "engine_claim", "") or isinstance(exc, OwnerPauseRefused) or isinstance(exc.__cause__, OwnerPauseRefused)
-            or getattr(exc, "code", "") == REVIEW_START_LOOKUP_ONLY or review_retry_cancelled(usage_ctx)):
+            or captured_create_refusal(exc) or getattr(exc, "code", "") == REVIEW_START_LOOKUP_ONLY or review_retry_cancelled(usage_ctx)):
         return False
 
     history = attempt_history
@@ -1028,7 +1028,7 @@ def _settle_review_attempt(
     late = bool(entry.timed_out or entry.detached)
     usage = getattr(actor, "usage", None) or {}
     if (entry.pause_before_launch and entry.started_at and str(getattr(actor, "operation_state", "")) != "custody_lost"
-            and not (usage.get("pending_invocation_id") or usage.get("engine_claim") in {"refused", "accepted", "unknown"})):
+            and not (usage.get("pending_invocation_id") or usage.get(HOST_REFUSAL) or usage.get("engine_claim") in {"refused", "accepted", "unknown"})):
         # The first handoff lost to Pause under the launch lock. Its worker
         # has now actually ended: this exact unsent refusal can be collected.
         # Known claim outcomes and positive/unknown physical custody still win.

@@ -438,10 +438,14 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                          "ensure_owned_gateway for the admitted sweep, attach_only_gateway otherwise")
     # Registration duty is real work only for a retire-ELIGIBLE project:
     # a deferred one must not spin the daemon up.
+    from ouroboros.delegate_collection import retry_retained_review_bills
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import held_runs, owed_registrations
     from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
 
+    outcomes = []
+    if pending is not None:  # orphan maintenance, not Stop or a task's terminal-release boundary
+        runs, outcomes = retry_retained_review_bills(drive_root, runs, on_settlement=_mark_root_cost)
     # Owned registrations and unsettled runs are HELD rows: one indexed read. A registration is a
     # project id on one engine: the same id on another engine is another registration.
     snapshot = list(held_runs(drive_root).values())
@@ -469,7 +473,6 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                        or (pending is not None and (room_owed(drive_root, row) or disposal_owed(drive_root, row)))),
                      *(row for row in owed_rows
                        if (registration_engine(row), str(row.get("project_id") or "")) not in unsettled_projects)]
-    outcomes: List[Dict[str, Any]] = []
     for ref, (bound_runs, bound_pending, bound_registrations, bound_watched) in engine_groups(
             runs, pending or [], registrations, watched or []):
         outcomes.extend(_reconcile_engine(
@@ -704,7 +707,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
-    if record.get("resume_decisions"):
+    if record.get("resume_decisions") or "creditApproval" in body:
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}
     retained = {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained", "lookup": looked["lookup"]}

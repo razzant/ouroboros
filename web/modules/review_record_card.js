@@ -56,13 +56,16 @@ const olderRecordRevision = (next, seen) =>
     Number.isSafeInteger(next) && Number.isSafeInteger(seen) && next < seen;
 
 // A ledger revision orders reviewer facts, not the task status (history can omit it).
-// An explicit task status on a newer revision can reopen; at a tie terminal wins.
+// At a known tie, current ledger attribution beats a pre-upgrade snapshot; terminal phase still wins.
 export function mergeReviewRecordAttempt(previous, incoming) {
     const seen = previous.panel.revision, next = incoming.panel.revision;
     if (olderRecordRevision(next, seen) || (Number.isSafeInteger(seen) && !Number.isSafeInteger(next))) return previous;
     const sameRevision = next === seen || !Number.isSafeInteger(next);
-    const facts = sameRevision && previous.panel.models_from_receipts && !incoming.panel.models_from_receipts
-        ? previous : incoming;
+    const priorAttribution = previous.panel.attribution_from_ledger === true;
+    const nextAttribution = incoming.panel.attribution_from_ledger === true;
+    const keepPrevious = next === seen && Number.isSafeInteger(next) && priorAttribution !== nextAttribution
+        ? priorAttribution : previous.panel.models_from_receipts && !incoming.panel.models_from_receipts;
+    const facts = sameRevision && keepPrevious ? previous : incoming;
     const priorPhase = previous.taskPhase, nextPhase = incoming.taskPhase;
     const taskPhase = sameRevision && [priorPhase, nextPhase].includes('terminal') ? 'terminal'
         : (nextPhase || priorPhase);
@@ -238,15 +241,17 @@ export function seatCostText(cost) {
     return cost?.kind === 'usd' && cost.usd !== null && Number.isFinite(usd) ? usdText(usd) : 'cost unknown';
 }
 
-/** The wave total over its priced seats, naming the seats that total cannot include. */
+/** The wave's known charges, naming seats whose full price is unknown. */
 export function waveTotalText(cost) {
     const seats = cost?.seats && typeof cost.seats === 'object' ? cost.seats : {};
     const [priced, subscription, unknown] = [count(seats.usd), count(seats.subscription), count(seats.unknown)];
     const total = Number(cost?.usd);
-    const money = priced && cost.usd !== null && Number.isFinite(total)
-        ? `${usdText(total)}${unknown ? ' for the priced seats' : ''}` : (unknown ? 'cost unknown' : '');
+    const partial = cost?.partial === true;
+    const hasSubtotal = (priced || partial) && cost.usd !== null && Number.isFinite(total);
+    const money = hasSubtotal ? `${usdText(total)}${partial ? ' in known charges' : unknown ? ' for the priced seats' : ''}`
+        : (unknown ? 'cost unknown' : '');
     const parts = [money, subscription ? `${plural(subscription, 'seat')} on a subscription` : '',
-        priced && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
+        hasSubtotal && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
     return parts.length ? `Wave total: ${parts.join(' · ')}` : '';
 }
 

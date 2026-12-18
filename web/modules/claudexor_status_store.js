@@ -115,19 +115,44 @@ const quotaTarget = (row) => ({ harness: row?.subject?.harness, profile_id: row?
 const observationTime = values => Math.max(-Infinity, ...values.map(value => Date.parse(value || '')).filter(Number.isFinite));
 const keepObservation = (held, incoming, onTie) => held > incoming || (onTie && held === incoming);
 
-function mergeResourceFacet(held, incoming, onTie) {
+function mergeResourceFacet(held, incoming, onTie, financial) {
     if (!held) return incoming;
     if (!incoming) return held;
-    const observed = facet => observationTime([facet.observed_at]);
     const attempted = facet => observationTime([facet.observed_at, facet.last_attempt_at]);
-    const keepValue = observed(held) > observed(incoming) || (observed(held) === observed(incoming)
-        && keepObservation(attempted(held), attempted(incoming), onTie));
-    const value = keepValue
-        ? held : incoming;
-    const attempt = keepObservation(attempted(held), attempted(incoming), onTie) ? held : incoming;
-    // A failed later check reports its error without redating an older value.
-    return value === attempt ? value : { ...value, freshness: attempt.freshness,
+    const cleared = facet => financial && facet.value === null && facet.freshness === 'unknown';
+    // Old engines didn't date successful clears. Only their explicit clear reasons identify the probe
+    // that saw the null; a later network error with no observed_at proves no new value.
+    const observedAt = facet => facet.observed_at ?? (cleared(facet)
+        && ['payer_unconfirmed', 'not_reported_for_confirmed_payer'].includes(facet.last_error) ? facet.last_attempt_at : null);
+    const left = observationTime([observedAt(held)]), right = observationTime([observedAt(incoming)]);
+    // Depletion can age a balance without a new provider observation or attempt. A cached
+    // status or receipt with those same facts cannot make the old measurement fresh again.
+    if (financial && left > -Infinity && left === right && held.source === incoming.source
+        && held.last_attempt_at === incoming.last_attempt_at && !held.last_error && !incoming.last_error) {
+        if (held.freshness === 'stale' && incoming.freshness === 'fresh') return held;
+        if (incoming.freshness === 'stale' && held.freshness === 'fresh') return incoming;
+    }
+    const takeHeldAttempt = keepObservation(attempted(held), attempted(incoming), onTie);
+    const takeHeldValue = left !== right ? left > right
+        : left > -Infinity && cleared(held) !== cleared(incoming) ? cleared(held) : takeHeldAttempt;
+    const value = takeHeldValue ? held : incoming;
+    const attempt = takeHeldAttempt ? held : incoming;
+    // Separate the date of the observation from the latest check, which might carry the
+    // freshness of an altogether different value.
+    return value === attempt ? value : { ...value, observed_at: observedAt(value),
+        freshness: cleared(value) ? 'unknown' : attempt.freshness,
         last_attempt_at: attempt.last_attempt_at, last_error: attempt.last_error };
+}
+
+function mergeResourceRow(held, incoming, onTie = false) {
+    if (!held || !incoming || held === incoming) return incoming;
+    const merged = { ...incoming };
+    for (const name of ['balances', 'spending', 'resets', 'diagnostics']) {
+        const facet = mergeResourceFacet(held[name], incoming[name], onTie, name !== 'diagnostics');
+        if (facet !== undefined) merged[name] = facet;
+    }
+    return Object.keys(merged).filter(name => name !== 'target')
+        .every(name => merged[name] === held[name]) ? held : merged;
 }
 
 // Defined with the merge that orders resources by it; the surfaces keep this one import path.
@@ -209,14 +234,8 @@ export function mergeAccountResources(snapshot, envelope, target = null, { prefe
     if (target && Array.isArray(resources)) {
         const held = addressed(snapshot.resources, row => row.target)[0];
         const incoming = addressed(resources, row => row.target)[0];
-        if (held && incoming) {
-            const merged = { ...incoming };
-            for (const name of ['balances', 'spending', 'resets', 'diagnostics']) {
-                merged[name] = mergeResourceFacet(held[name], incoming[name], preferPreviousOnTie);
-            }
-            resources = [Object.keys(merged).filter(name => name !== 'target')
-                .every(name => merged[name] === held[name]) ? held : merged];
-        } else if (!incoming && held && preferPreviousOnTie) resources = [held];
+        if (incoming) resources = [mergeResourceRow(held, incoming, preferPreviousOnTie)];
+        else if (held && preferPreviousOnTie) resources = [held];
     }
     const quota = merge(snapshot.quota, keepQuota ? snapshot.quota : envelope.snapshots, quotaTarget);
     const absences = merge(snapshot.quota_absences, keepQuota ? snapshot.quota_absences : envelope.absences, quotaTarget);
@@ -319,6 +338,71 @@ export function quotaConstraintFact(constraint, nowMs = Date.now()) {
         // A non-blocking incomplete reading never certifies available quota.
         unknown: full && !cooling && !exhausted,
     };
+}
+
+export const INCLUDED_USAGE_DENIED = 'Included text usage denied';
+
+// Same instant grammar as claudexor_observations._INSTANT. Date.parse alone rolls impossible dates forward.
+const INSTANT = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function liveInstantMs(value, nowMs) {
+    const parts = INSTANT.exec(typeof value === 'string' ? value : '');
+    if (!parts) return NaN;
+    const [year, month, day] = parts.slice(1, 4).map(Number);
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    if (!year || day > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]) return NaN;
+    const at = Date.parse(value);
+    return at > nowMs ? at : NaN;
+}
+
+/** Live dated availability beats an undated denial within one engine subject. */
+export function datedQuotaBlock(rows, nowMs) {
+    const blocks = rows.map(row => row.availability).filter(availability =>
+        ['exhausted', 'cooldown'].includes(availability?.state) && Number.isFinite(liveInstantMs(availability.resets_at, nowMs)));
+    if (!blocks.length) return null;
+    const earliest = blocks.reduce((first, block) => (Date.parse(block.resets_at) < Date.parse(first.resets_at) ? block : first));
+    return { state: blocks.some(block => block.state === 'exhausted') ? 'exhausted' : 'cooldown', resets_at: earliest.resets_at };
+}
+
+// A scoped counter is still a useful reading, but it cannot speak for every model.
+export function quotaWindowIsGeneral(window) {
+    const models = window?.applies_to_models;
+    const prefixes = window?.applies_to_model_prefixes;
+    return (models == null || Array.isArray(models) && !models.length)
+        && (prefixes === undefined || Array.isArray(prefixes) && !prefixes.length);
+}
+
+export function applicableQuotaMeasurement(window, requestKind) {
+    const ratio = window?.used_ratio;
+    const kinds = Object.hasOwn(window ?? {}, 'applies_to_request_kinds') ? window.applies_to_request_kinds : ['text', 'image'];
+    return typeof ratio === 'number' && ratio >= 0 && ratio <= 1 && quotaWindowIsGeneral(window)
+        && Array.isArray(kinds) && kinds.includes(requestKind);
+}
+
+/** Whether a window's counter speaks for text requests. A window that names its request kinds without text is
+ *  no text reading: it neither spends an account for text nor hides its own renewal date. */
+export function quotaWindowCoversText(window) {
+    return !(Array.isArray(window?.applies_to_request_kinds) && !window.applies_to_request_kinds.includes('text'));
+}
+
+export const undatedFullTextWindow = (window, nowMs) => applicableQuotaMeasurement(window, 'text')
+    && window.freshness === 'fresh' && window.used_ratio === 1
+    && !Number.isFinite(liveInstantMs(window.resets_at, nowMs)) && !Number.isFinite(liveInstantMs(window.cooldown_until, nowMs));
+
+/** Fresh Codex text block with no recovery date. The engine names either a denial or its full windows. */
+export function undatedTextQuotaBlock(row, scope, nowMs = Date.now()) {
+    const availability = row?.availability, blocks = availability?.blocking_constraints;
+    // Exact-account Refresh comes without a scope echo. Model decisions require an exact echo in the caller.
+    if (!((!scope || (scope.basis === 'quota_block' && scope.requestKind === 'text'))
+        && row?.subject?.harness === 'codex' && row.subject.credential_route === 'vendor_native'
+        && typeof row.subject.subject_id === 'string' && Boolean(row.subject.subject_id)
+        && row.freshness === 'fresh' && availability?.state === 'exhausted' && availability.resets_at === null
+        && Array.isArray(blocks) && blocks.length === 1)) return null;
+    const [id] = blocks;
+    if (id === 'codex:ordinary_usage_denied') return { denied: true };
+    const candidates = Array.isArray(row.constraints) ? row.constraints : [];
+    if (typeof id !== 'string' || !id || !candidates.some(window => window?.id === id && undatedFullTextWindow(window, nowMs))) return null;
+    return { windowId: id };
 }
 
 export function shouldPollStatus({
@@ -687,7 +771,7 @@ export function createClaudexorStatusStore({
     // lifecycle, the catalog and the login policy (see facet()). A passive answer that changes
     // whether the engine serves, against the held lifecycle, reads that lifecycle at once.
     const observations = createObservationReads({ fetchImpl, getSnapshot: () => inner.snapshot,
-        commit: payload => { inner.snapshot = payload; },
+        commit: commitSnapshot,
         lifetimeMs: readLifetimeMs,
         quotaObserved: retireResourceReads,
         changed: () => {
@@ -748,6 +832,18 @@ export function createClaudexorStatusStore({
         if (held && resourceCapabilitiesRead(payload) !== READ_OK) {
             payload = { ...payload, resource_capabilities_read: resourceCapabilitiesRead(payload),
                 resource_capabilities: held.resource_capabilities };
+        }
+        commitSnapshot(payload);
+    }
+
+    function commitSnapshot(payload) {
+        const previous = inner.snapshot?.resources;
+        // Tickets choose the list; provider observations date its values. A newly requested status
+        // may still carry cached resources older than the current profile's refresh.
+        if (previous?.length && payload.resources?.length && payload.resources !== previous) {
+            const byTarget = new Map(previous.map(row => [accountTargetKey(row.target), row]));
+            payload = { ...payload, resources: payload.resources.map(row =>
+                mergeResourceRow(byTarget.get(accountTargetKey(row.target)), row)) };
         }
         inner.snapshot = payload;
     }

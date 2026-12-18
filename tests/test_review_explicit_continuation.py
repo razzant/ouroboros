@@ -224,6 +224,65 @@ def test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original
     assert answered["reason"] == "not_continuable" and len(a.engine.posts) == 2  # its usable verdict stands
 
 
+@pytest.mark.parametrize("prior_price", ["exact", "unpriced", "included"])
+def test_continued_review_card_keeps_prior_wave_charges_and_coverage(stopped_wave, monkeypatch, prior_price):
+    from ouroboros.review_projection import ledger_record_panel
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+    from tests.test_review_record_card_projection import _render
+
+    a = stopped_wave
+    terminal = a.engine.detail
+    respond = a.reviewer.chat
+    admission = {"client": "review", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
+
+    def chat(*args, **kwargs):
+        # The fixture's actual API send settles $0.01 before returning. Give its
+        # ordinary successful reply that exact receipt as the real adapter does.
+        answer, usage = respond(*args, **kwargs)
+        attempt = last_physical_attempt_capture()
+        assert attempt.state == "settled"
+        return answer, {**usage, "cost": 0.01, "cost_final": True, "ledger_attempt_ids": [attempt.attempt_id]}
+
+    def detail(gateway, run_id):
+        row = terminal(gateway, run_id)
+        cash = 0.37 if run_id == "run-1" else 0.42
+        if run_id == "run-1" and prior_price == "included":
+            row["summary"].pop("spendUsd")  # ordinary included usage, no cash report and no credit selection
+        else:
+            bill = ({"cashKnowledge": "unknown"} if run_id == "run-1" and prior_price == "unpriced" else
+                    {"cashKnowledge": "exact", "cashUsd": cash})
+            row["attemptExecution"] = [{"attemptId": "a01", "creditAdmissions": [admission], "usageCost": bill}]
+        return row
+
+    monkeypatch.setattr(a.engine, "detail", detail)
+    monkeypatch.setattr(a.reviewer, "chat", chat)
+    first = _wave(a)
+    stopped = first["continuable_seats"][0]
+    continued = _call(a, review_reference=first["review_reference"], continue_seats=_selected(stopped))
+    record = load_record(ledger_root(a.ctx), first["record_id"])
+    seat = next(row for row in record["rows"] if row["seat_id"] == "second")
+    (prior,) = seat["prior_operations"]
+    assert prior["operation_id"] == stopped["operation_id"] != seat["operation_id"]
+    assert prior["cost_kind"] == {"exact": "measured", "unpriced": "unknown", "included": "subscription"}[prior_price]
+    assert continued["cost"] == {"usd": 0.42, "unknown": False} and len(a.engine.posts) == 2
+
+    panel = ledger_record_panel(record)
+    current = next(actor for actor in panel["actors"] if actor["slot_id"] == "second")
+    assert current["cost"] == {"kind": "usd", "usd": 0.42}  # only the successor's execution
+    other = next(actor["cost"] for actor in panel["actors"] if actor["slot_id"] == "first")
+    assert other["kind"] == "usd"
+    amount = round(other["usd"] + (0.79 if prior_price == "exact" else 0.42), 6)
+    partial = prior_price == "unpriced"
+    assert panel["cost"] == {"usd": amount, "seats": {"usd": 1 if partial else 2, "subscription": 0,
+                                                     "unknown": int(partial)}, **({"partial": True} if partial else {})}
+    assert panel["cost"]["usd"] == continued["wave_cost"]["usd"]
+    words = f"Wave total: ${amount:.2f}" + (" in known charges · 1 seat cost unknown" if partial else "")
+    assert words in _render(a.ctx.task_id, {"panels": [panel]})["card"].splitlines()
+    # A repeated copy of the same archived operation does not become a second charge or seat.
+    seat["prior_operations"].append(copy.deepcopy(prior))
+    assert ledger_record_panel(record)["cost"] == panel["cost"]
+
+
 @pytest.mark.parametrize("accepted", [False, True], ids=["not-bound", "reply-lost"])
 def test_a_successor_refused_after_its_post_stays_unknown_and_its_repeat_choice_replays_it(stopped_wave, monkeypatch, accepted):
     """An engine 404 answering the successor's entered POST is no proof it created nothing (#3138): the successor

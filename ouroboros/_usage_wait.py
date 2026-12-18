@@ -123,12 +123,13 @@ class _PresendWait:
             _hold(self.owner, "entered", self.started, self.episode_id)
         return ACQUISITION_SLICE_SEC
 
-    def close(self):
+    def close(self, ended_at=None):
         if self.entered:
-            _hold(self.owner, "ended", self.started, self.episode_id)
+            _hold(self.owner, "ended", self.started, self.episode_id, **({} if ended_at is None else {"ended_at": ended_at}))
 
 
-def retry_presend(function, *, check=True, before_task_start=False, controls=None, model_submission=False):
+def retry_presend(function, *, check=True, before_task_start=False, controls=None, model_submission=False,
+                  defer_wait_close=None):
     """Retry only a supplied unsent preparation/transaction AFTER it unwound its locks.
 
     The caller must keep invocation identity outside the callback and must stop using
@@ -141,6 +142,8 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
     ``controls``: the context whose bounds the waits' own control checks read (a nested start's caller); the
     function, its locks and this loop stay in the current one.
     ``model_submission`` is only for handing a marked attempt to its executor; the wait's own expiry proves no handoff.
+    ``defer_wait_close`` is the caller's effect-boundary ExitStack: capture elapsed wait here, but publish its paired
+    end after the caller leaves that boundary. A synchronous diagnostic append cannot delay an admitted effect.
     """
     from ouroboros.store import admission_acquisition
     from ouroboros import queue_observation
@@ -163,7 +166,10 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
             except Exception as exc:
                 queue_observation._sleep(episode.delay(exc))  # transaction/launch lock have exited
     finally:
-        episode.close()
+        if defer_wait_close is not None and episode.entered:
+            defer_wait_close.callback(episode.close, time.monotonic())
+        else:
+            episode.close()
 
 
 async def retry_presend_async(function, *, check=True, model_submission=False):
@@ -200,7 +206,7 @@ def _check() -> None:
     require_physical_dispatch_window()
 
 
-def _hold(owner, phase: str, started: float, episode_id: str) -> None:
+def _hold(owner, phase: str, started: float, episode_id: str, *, ended_at=None) -> None:
     if owner is None:
         return
     try:
@@ -209,7 +215,8 @@ def _hold(owner, phase: str, started: float, episode_id: str) -> None:
         detail = "Waiting for accounting access" if phase == "entered" else "Accounting wait ended"
         _emit_checkpoint_event(owner.event_queue, owner.task_id, pathlib.Path(owner.drive_root) / "logs", {
             "checkpoint_kind": "usage_lock_wait", "owner_visible": True,
-            "phase": phase, "episode_id": episode_id, "elapsed_sec": time.monotonic() - started,
+            "phase": phase, "episode_id": episode_id,
+            "elapsed_sec": (time.monotonic() if ended_at is None else ended_at) - started,
             "detail": detail, "content": detail, "text": detail, "role": "system", "system_type": "task_checkpoint",
             **({"chat_id": owner.task["chat_id"]} if "chat_id" in owner.task else {}),
         })

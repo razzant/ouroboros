@@ -7,7 +7,8 @@ import { rowsOf } from './settings_rows.js';
 import { statusMarkHtml } from './status_mark.js';
 import { API_PROVIDER_LABELS, harnessPresentation } from './harness_presentation.js';
 import { readConsciousness, readConsciousnessFromState } from './consciousness_api.js';
-import { allowanceHold, allowanceText, heldWake, modelRouteWords, wakeResumeRoomWords } from './consciousness_words.js';
+import { allowanceCoverage, allowanceHold, allowanceText, heldWake, incompletePriceCoverage, modelRouteWords,
+    wakeResumeRoomWords } from './consciousness_words.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountCostPeriod } from './cost_period.js';
 import { purposeWord } from './cost_breakdown_presentation.js';
@@ -123,15 +124,18 @@ export function costDashboardPresentation(data) {
     // older count stands in; with neither this says only what it knows.
     const openRows = optionalFiniteNumber(accounting.accounting_open_rows ?? accounting.non_final_rows);
     const openCause = openRows !== null && openRows > 0 ? ` (${number(Math.trunc(openRows))} open)` : '';
+    // Partly priced rows can contribute to known spend. Only the unresolved amount is wholly outside that number.
+    const unpriced = Math.trunc(unknown);
+    const coverage = [incompletePriceCoverage(unpriced),
+        unresolved > 0 ? `Not counted: up to ${formatLimitUsd(unresolved, limit)} in tracked unresolved charges` : '',
+    ].filter(Boolean).join(' ');
     return {
         state: 'available',
-        // The card says the spend of its limit in the limit's money, what is left, and in one
-        // quiet line what the number leaves out, in the words of the limits card's own line ("Not counted: …").
+        // The card says the spend of its limit in the limit's money, what is left, and what the total covers.
         spent: formatLimitUsd(known, limit),
         of: limit > 0 ? `of ${formatLimitUsd(limit, limit, 'limit')}` : '',
         left: reached ? 'Limit reached: new paid work is refused' : limit > 0 ? leftLine(remaining, limit) : 'No limit set',
-        // The unresolved upper bound (cost_projection.uncounted_money_text): a worst case, not spending.
-        open: unresolved > 0 ? `Not counted: up to ${formatLimitUsd(unresolved, limit)} in calls without a known price` : '',
+        open: coverage,
         reached,
         share: limit > 0 ? Math.min(100, Math.max(0, (known / limit) * 100)) : null,
         facts: [
@@ -140,7 +144,7 @@ export function costDashboardPresentation(data) {
             ['Estimated', formatUsd(estimated)],
             ['Reserved', formatUsd(reserved)],
             ['Unresolved upper bound', formatUsd(unresolved)],
-            ['Calls without a price', number(Math.trunc(unknown))],
+            ['Usage records without a complete price', number(unpriced)],
             ['Physical attempts', number(Math.trunc(calls))],
         ],
     };
@@ -229,7 +233,7 @@ export function totalBudgetHoldLine(snapshot) {
 }
 
 /** The consciousness limit as a meter: its spend of the 24-hour limit in the limit's money, the share, what is left,
- *  and what the number leaves out. Empty where the snapshot does not say; the sentence of allowancePresentation then says why. */
+ *  and the coverage of the total. Empty where the snapshot does not say; allowancePresentation then says why. */
 export function allowanceMeter(snapshot) {
     const spent = snapshot?.spentUsd;
     const limit = snapshot?.dailyUsd;
@@ -238,22 +242,20 @@ export function allowanceMeter(snapshot) {
     }
     const exhausted = snapshot.allowanceStatus ? snapshot.allowanceStatus === 'exhausted' : snapshot.status === 'allowance_exhausted';
     const reached = limit > 0 && (exhausted || spent >= limit);
-    const out = [snapshot.unknownUnmetered > 0 ? `${number(snapshot.unknownUnmetered)} calls without a known price` : '',
-        snapshot.allowanceOpenRows > 0 ? 'calls in progress' : ''].filter(Boolean).join(' and ');
     return {
         spent: formatLimitUsd(spent, limit),
         of: `of ${formatLimitUsd(limit, limit, 'limit')}`,
         share: limit > 0 ? Math.min(100, Math.max(0, (spent / limit) * 100)) : null,
         left: limit === 0 ? 'May not spend' : reached ? 'Limit reached' : leftLine(Math.max(0, limit - spent), limit),
         reached,
-        note: out ? `Not counted: ${out}` : '',
+        note: allowanceCoverage(snapshot),
     };
 }
 
 // What the allowance counts, in this card's own note: the shared note of the setup contract speaks of the total budget
 // and the per-task cap alone (settings_setup_contract._BUDGET_NOTE).
 const ALLOWANCE_NOTE = 'Known spend of its wake-ups, its replies in places and the work they start, over the last 24 hours: '
-    + 'confirmed and estimated prices count, calls without a price add nothing to it, and calls still open may add more. '
+    + 'confirmed and estimated amounts count. '
     + `When it is reached, ${NEW_STARTS} wait until older spending leaves the 24 hours. A wake-up may spend at most `
     + 'what was left of this limit when it started (and no more than the per-task cap); there it pauses. A higher limit '
     + 'alone neither raises what it was given nor resumes it; what Resume on its card would do is said beside the paused '
@@ -283,7 +285,7 @@ export function subscriptionDoors(payload, { transportError = '', nowMs = Date.n
         const away = own.filter((row) => row.enabled && row.location_refusal).length;
         const rotation = own.filter((row) => row.enabled && !row.location_refusal && !needsSignIn(row));
         const windows = rotation.map((row) => quotaSummary(payload?.quota || [], harness, row.profile_id,
-            { quotaRead, nowMs, absences: payload?.quota_absences || [] }));
+            { quotaRead, nowMs, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope }));
         const spent = windows.filter((window) => window.exhausted);
         const open = windows.filter((window) => !window.exhausted && /^\d+% used( · resets [^·]+)?$/.test(window.label)).length;
         const checked = spent.length + open;
@@ -390,7 +392,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             <details class="ui-disclosure costs-details" id="cost-details" hidden>
                 <summary>Details</summary>
                 <dl class="dashboard-facts" id="cost-facts"></dl>
-                <p class="costs-copy">The unresolved upper bound is calls in flight, or ended without a price, at their reserved ceiling: a worst case, not spending.</p>
+                <p class="costs-copy">The unresolved upper bound covers only tracked reservations. It excludes unpriced usage without a reservation and does not count as spending.</p>
             </details>
             <div class="costs-allowance-state" id="cost-total-state" aria-live="polite"></div>
         </section>

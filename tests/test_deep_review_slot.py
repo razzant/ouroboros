@@ -305,6 +305,44 @@ class _FakeSessionExecutor:
         )
 
 
+def test_a_split_root_system_review_books_its_session_in_the_canonical_root(
+    tmp_path, review_repo, review_drive, monkeypatch, fake_route,
+):
+    """A system review reads the fork's memory but charges the same ledger that admits its parent."""
+    from ouroboros import claudexor_daemon, review_checking, review_execution
+    from ouroboros.usage_accounting import usage_projection
+
+    parent, child = tmp_path / "parent-data", review_drive
+    (parent / "state").mkdir(parents=True)
+    (parent / "logs").mkdir()
+    checking_roots = []
+    real_wave_checking_source = review_checking.wave_checking_source
+
+    def capture_checking(session_root, slots, *, data_root, **kwargs):
+        checking_roots.append(data_root)
+        return real_wave_checking_source(session_root, slots, data_root=data_root, **kwargs)
+
+    monkeypatch.setattr(review_checking, "wave_checking_source", capture_checking)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: fake_route())
+    monkeypatch.setattr(review_execution, "session_route_for_review_slot", lambda _slot: review_execution.review_session_route())
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    fake_route.detail = _terminal_detail(_REPORT)
+    fake_route.detail["summary"]["spendUsd"] = 0.4
+    ctx = SimpleNamespace(drive_root=str(child), budget_drive_root=str(parent), task_id="split-task",
+                          root_task_id="split-task", task_metadata={})
+    text, usage = deep_self_review.run_deep_self_review(
+        review_repo, child, FakeLLM(), lambda _message: None,
+        task_id="split-task", slot=_session_row(), usage_ctx=ctx)
+
+    assert text.endswith(_REPORT), text
+    assert checking_roots == [parent.resolve()]
+    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    assert "## FILE: drive/memory/identity.md\nI am Ouroboros.\n" in body["prompt"]
+    assert usage["cost_disclosed_usd"] == 0.4 and usage["settlement"]["ledger_recorded"] is True
+    assert usage_projection(parent, global_limit_usd=1.0)["remaining_known_usd"] == pytest.approx(0.6)
+    assert usage_projection(child, global_limit_usd=1.0)["remaining_known_usd"] == pytest.approx(1.0)
+
+
 def test_session_row_runs_through_the_session_executor_with_the_report_contract(review_repo, review_drive, monkeypatch):
     """An agent_session row: the same hand-built request rides the seam, the
     report contract and the real data root travel in the policy, the slot
@@ -408,7 +446,8 @@ def test_a_session_starts_failed_preparation_is_said_by_its_report_and_its_failu
 @pytest.mark.parametrize("opened,elapsed,window,expected", [
     (124.00000000000013, 5.25, 900.0, 895),
     (1024.0, 0.0, math.nextafter(900, math.inf), 901),
-    pytest.param(124.0, 30.0, 30.0, 1, id="elapsed-exactly-at-expiry"),
+    pytest.param(124.0, 29.5, 30.0, 1, id="half-second-before-expiry"),
+    pytest.param(124.0, 30.0, 30.0, 0, id="elapsed-exactly-at-expiry"),
     (124.0, 0.0, None, None),
 ])
 def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
@@ -433,10 +472,19 @@ def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
 
     monkeypatch.setattr(review_execution.AgentSessionReviewExecutor, "_run_session", run_session)
     fake_route.detail = _terminal_detail(_REPORT)
-    text, _usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
-                                       task_id="deep-wire", slot=_session_row())
+    text, usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
+                                      task_id="deep-wire", slot=_session_row())
+    starts = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    if expected == 0:
+        assert not starts
+        assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "deep_self_review_error")
+        row = usage["host_notice_row"]
+        cause = "ReviewRouteUnavailable: review window ended before the start"
+        assert text == row["record"] and cause in text and cause in row["notice"]["details"]
+        return
+
     assert text.endswith(_REPORT), text
-    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    [body] = starts
     assert ("maxSeconds" in body) is (expected is not None)
     assert body.get("maxSeconds") == expected
 

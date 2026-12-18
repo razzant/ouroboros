@@ -16,8 +16,28 @@ from concurrent.futures import Future, TimeoutError
 from typing import Any, Mapping
 
 STORE_IDENTITY = {"X-Claudexor-Store-Identity": "1"}  # opt-in ``storeId``: handshake, run start, thread turn
+ACCOUNT_CREDITS_DETAIL = {"X-Claudexor-Account-Credits": "1"}  # response fields only; never an approval
 _lock = threading.Lock()
 _generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
+
+
+# The catalog spelling of the live-message route (Express-style template, the
+# same shape as ``/v2/runs/:id/control`` and the interaction-answer row).
+RUN_MESSAGE_OPERATION = ("POST", "/v2/runs/:id/messages")
+
+
+def run_message_supported(operations: list[dict]) -> bool:
+    """Does this engine's own route catalog list ``POST /v2/runs/:id/messages``?
+
+    Presence is negotiated structurally, like every other route here: an engine
+    older than the live-message release answers a route 404, which the verb must
+    never reach (a 404 is otherwise the daemon's "no such run").
+    """
+    method, path = RUN_MESSAGE_OPERATION
+    return any(
+        operation.get("method") == method and operation.get("path") == path
+        for operation in operations if isinstance(operation, dict)
+    )
 
 
 def has_native_turn_effort(report: Mapping[str, Any]) -> bool:

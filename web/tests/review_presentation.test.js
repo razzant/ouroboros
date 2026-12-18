@@ -1846,6 +1846,52 @@ const phaseOf = (group, id) => {
 const NO_VERDICT = ['terminal', false, 'terminal', 'no verdict · 1 of 2 answered'];
 const AS_READ = ['unknown', false, '', 'awaiting answers · 1 of 2 answered'];
 
+test('mergeReviewGroup keeps canonical attribution across equal-revision history replay', () => {
+    const id = 'plan-provider';
+    const actor = { ...answered, model: 'observed-codex-model', observed_model: 'observed-codex-model',
+        provider: 'openrouter', executions: [], cost: { kind: 'usd', usd: 0.37 } };
+    const history = { ...savedRecord(id, 'pending', [actor, owed], 2), authority: 'review_ledger',
+        surface: 'intention', models_from_receipts: true, cost: { usd: 0.37 } };
+    const canonical = { ...history, attribution_from_ledger: true, actors: [{ ...actor, provider: 'unknown' }, owed] };
+    const current = new Map();
+    readRecords(current, 'completed', [canonical]);
+    const replay = readRecords(current, 'completed', [history]);
+    assert.equal(shownRecord(replay, id).panel.actors[0].provider, 'unknown',
+        'same-revision history replay must not restore OpenRouter');
+
+    const restored = new Map();
+    const saved = readRecords(restored, 'completed', [history]);
+    assert.equal(shownRecord(saved, id).panel.actors[0].provider, 'openrouter');
+    const refreshed = readRecords(restored, 'running', [canonical]);
+    assert.equal(shownRecord(refreshed, id).panel.actors[0].provider, 'unknown');
+
+    const newer = { ...canonical, revision: 3, actors: [{ ...actor, provider: 'claudexor',
+        executions: [{ kind: 'harness', harness_id: 'codex', model: actor.model }] }, owed] };
+    for (const [store, group] of [[current, replay], [restored, refreshed]]) {
+        const attempt = shownRecord(group, id);
+        assert.deepEqual(phaseOf(group, id), NO_VERDICT);
+        assert.equal(group.taskPhase, 'terminal');
+        assert.equal(group.activeCount, 0);
+        assert.equal(attempt.panel.cost.usd, 0.37);
+        assert.deepEqual(attempt.panel.actors[0].cost, actor.cost);
+        assert.match(attempt.detailText, /provider=unknown · model=observed-codex-model/);
+
+        const updated = readRecords(store, 'running', [newer]);
+        assert.equal(shownRecord(updated, id).panel.actors[0].provider, 'claudexor');
+        assert.deepEqual(phaseOf(updated, id).slice(0, 3), ['running', true, 'running']);
+        assert.equal(updated.activeCount, 1);
+        const delayed = readRecords(store, 'completed', [canonical]);
+        assert.equal(shownRecord(delayed, id).panel.revision, 3);
+        assert.equal(shownRecord(delayed, id).panel.actors[0].provider, 'claudexor');
+        assert.equal(delayed.taskPhase, 'running');
+
+        const newerSaved = readRecords(store, 'completed', [{ ...history, revision: 4 }]);
+        assert.equal(shownRecord(newerSaved, id).panel.revision, 4);
+        assert.equal(shownRecord(newerSaved, id).panel.actors[0].provider, 'openrouter');
+        assert.deepEqual(phaseOf(newerSaved, id), NO_VERDICT);
+    }
+});
+
 test('Earlier reviews: an older record first shown for a task known finished says no verdict, not awaiting answers', () => {
     // The task read running with one record, then explicitly completed on a small page of other settled records that no
     // longer lists it; the first Earlier reviews read then discloses another pending id, with no status of its own.

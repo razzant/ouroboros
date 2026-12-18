@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any
 
 QUOTA_VIEW = "resources_freshness"
+QUOTA_EVIDENCE_CONFLICTING = "quota_evidence_conflicting"
 # Never project arbitrary engine error codes or exception prose: either can
 # contain paths, credential material or an unbounded upstream response body.
 _SAFE_ERROR_CODES = frozenset({
@@ -174,13 +175,40 @@ def _applicable_measurement(constraint: Any, request_kind: str) -> bool:
             and isinstance(kinds, list) and request_kind in kinds)
 
 
-def _subject_verdict(snapshots: list[dict], absent: bool, request_kind: str, now: float) -> dict:
+def _undated_codex_text_state(row: dict, now: float) -> str | None:
+    """Only an engine refusal proves exhaustion; a contradictory available row proves no room."""
+    harness, route, profile = _subject_key(row)
+    availability = row.get("availability")
+    if not (harness == "codex" and route == "vendor_native" and isinstance(profile, str) and profile
+            and row.get("freshness") == "fresh" and isinstance(availability, dict)):
+        return None
+    state, blocks = availability.get("state"), availability.get("blocking_constraints")
+    undated_refusal = state == "exhausted" and "resets_at" in availability and availability["resets_at"] is None
+    if undated_refusal and blocks == ["codex:ordinary_usage_denied"]:
+        return "exhausted"
+    # Claudexor's projectedQuota names the selected window by id (v19 synthetic
+    # wire evidence, 2026-12-15). Join that window; do not pick its ordinal here.
+    blocking_id = blocks[0] if isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], str) else ""
+    constraints = row.get("constraints")
+    for window in constraints if isinstance(constraints, list) else ():
+        if (_applicable_measurement(window, "text") and window.get("freshness") == "fresh" and window["used_ratio"] == 1
+                and not any(_future_instant(window.get(key), now) is not None for key in ("resets_at", "cooldown_until"))):
+            if state == "available":
+                return "unknown"
+            if undated_refusal and blocking_id and window.get("id") == blocking_id:
+                return "exhausted"
+    return None
+
+
+def _subject_verdict(snapshots: list[dict], absent: bool, request_kind: str, now: float,
+                     *, pure_quota: bool = False) -> dict:
     """Simultaneous rows of ONE subject are constraints on it, never alternatives.
 
     A dated, still-live engine block wins beside stale, free or absent rows, and
     on a stale row too: the engine keeps such a cap in its own admission ledger.
-    Its reset is the next time to look again. Available needs every row fresh and
-    engine-available, no absence, and one applicable measured window.
+    Otherwise a fresh, explicit Codex text denial can prove undated exhaustion.
+    Available needs consistent fresh engine evidence, no absence, and one
+    applicable measured window.
     """
     blocks = [(at, row["availability"]) for row in snapshots
               if isinstance(row.get("availability"), dict)
@@ -188,8 +216,17 @@ def _subject_verdict(snapshots: list[dict], absent: bool, request_kind: str, now
               and (at := _future_instant(row["availability"].get("resets_at"), now)) is not None]
     if blocks:
         at, earliest = min(blocks, key=lambda block: block[0])
-        return {"state": "exhausted" if any(v["state"] == "exhausted" for _, v in blocks) else "cooldown",
+        # Pure quota: every live block of this subject is spent quota. A cooldown
+        # stays the engine's hard refusal for this login, also beside spent quota.
+        exhausted = (all if pure_quota else any)(v["state"] == "exhausted" for _, v in blocks)
+        return {"state": "exhausted" if exhausted else "cooldown",
                 "resets_at": earliest["resets_at"], "at": at}
+    if request_kind == "text":
+        undated = {_undated_codex_text_state(row, now) for row in snapshots}
+        if "exhausted" in undated:
+            return {"state": "exhausted", "resets_at": None}
+        if "unknown" in undated:
+            return {"state": "unknown", "reason": QUOTA_EVIDENCE_CONFLICTING}
     available = snapshots and not absent and all(
         row.get("freshness") == "fresh" and isinstance(row.get("availability"), dict)
         and row["availability"].get("state") == "available" for row in snapshots)
@@ -205,15 +242,20 @@ def _subject_key(row: dict) -> tuple:
 
 
 def quota_availability(value: dict, harness: str, *, model: str | None = None,
-                       profile: str = "", request_kind: str = "text", now: float | None = None) -> dict:
+                       profile: str = "", request_kind: str = "text", now: float | None = None,
+                       pure_quota: bool = False) -> dict:
     """Project engine verdicts, never infer applicability from model spellings.
 
     Unknowns fail open at admission, not as a claim of execution readiness.
     Each full subject (harness, credential route, subject id) is judged alone;
     observed subjects are alternatives: one available suffices, one unknown
-    prevents an all-blocked claim, otherwise the earliest reset is a recheck.
+    prevents an all-blocked claim. An undated denial in an all-blocked pool
+    carries no reset; otherwise the earliest reset is a recheck.
     This is the read roster, not the engine's enabled and ready pool.
-    Monetary resources are deliberately not consulted.
+    Monetary resources are not consulted. ``pure_quota`` (dispatch credit
+    preflight) asks for one subject whose every live block is spent quota: a
+    cooldown sibling blocks only its own login and cannot hide that subject.
+    The engine alone admits a paid start and rechecks blocks and eligibility.
     """
     unknown = {"state": "unknown", "resets_at": None}
     if not scope_honored(value, model, request_kind):
@@ -226,13 +268,20 @@ def quota_availability(value: dict, harness: str, *, model: str | None = None,
         return {**unknown, "reason": "quota_evidence_missing"}
     absent = {_subject_key(row) for row in absences}
     verdicts = [_subject_verdict([row for row in snapshots if _subject_key(row) == key], key in absent,
-                                 request_kind, now) for key in keys]
+                                 request_kind, now, pure_quota=pure_quota) for key in keys]
     if any(v["state"] == "available" for v in verdicts):
         return {"state": "available", "resets_at": None, "execution_guaranteed": False}
+    if any(v.get("reason") == QUOTA_EVIDENCE_CONFLICTING for v in verdicts):
+        return {**unknown, "reason": QUOTA_EVIDENCE_CONFLICTING}
     if any(v["state"] == "unknown" for v in verdicts):
         return {**unknown, "reason": "quota_evidence_stale_or_incomplete" if snapshots else "quota_evidence_missing"}
+    if any(v["resets_at"] is None for v in verdicts):
+        # Do not park a request on a sibling's dated reset in lieu of a refusal
+        # whose own recovery time is unknown. No timer also grants no credits.
+        return {"state": "exhausted", "resets_at": None, "execution_guaranteed": False}
     earliest = min(verdicts, key=lambda v: v["at"])
-    return {"state": "exhausted" if any(v["state"] == "exhausted" for v in verdicts) else "cooldown",
+    exhausted = any(v["state"] == "exhausted" for v in verdicts)
+    return {"state": "exhausted" if exhausted else "cooldown",
             "resets_at": earliest["resets_at"], "execution_guaranteed": False}
 
 

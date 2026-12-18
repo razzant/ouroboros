@@ -192,7 +192,7 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     from ouroboros import delegate_invocation, review_custody, review_execution, store, task_store
     from ouroboros.tools.plan_review_runtime import checkpoint_participant
     from tests.test_plan_organ_03_port import _persist_prompt
-    from tests.test_review_operation_collection import _observe
+    from tests.test_review_operation_collection import ObservingGateway, _observe
 
     h = plan_session
     ctx = h.make_ctx()
@@ -245,7 +245,36 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     token = observed["pending_invocation_id"]
     assert seat["checkpoint_required"] is True
     assert seat["status"] == "pending" and seat["operation_id"] == observed["operation_id"] == "first-plan-operation"
-    assert delegate_invocation.invocation_record(h.drive, token)["run_id"] == "run-1"
+    recorded = delegate_invocation.invocation_record(h.drive, token)
+    assert (recorded["run_id"], recorded["request"]["_thread_id"]) == ("run-1", "thread-1")
+
+    class PlanObserver(ObservingGateway):
+        def get_thread(self, thread_id):
+            if thread_id != "thread-1":
+                pytest.fail(f"Plan collection read unexpected thread {thread_id}")
+            self.calls.append(("get_thread", thread_id))
+            return {"thread": {"id": thread_id, "headRunId": "run-1"},
+                    "turns": [{"id": "turn-run-1", "runId": "run-1"}]}
+
+        def get_run_artifact(self, run_id, path):
+            if (run_id, path) != ("run-1", "events.jsonl"):
+                pytest.fail(f"Plan collection read unexpected artifact {run_id}/{path}")
+            return super().get_run_artifact(run_id, path)
+
+    def assert_retained_thread(answered):
+        assert (answered["review_thread_id"], answered["review_turn_id"]) == ("thread-1", "turn-run-1")
+        assert answered["review_thread_receipt"]["run_id"] == "run-1"
+
+    reads = []
+
+    def observe_terminal(**_kwargs):
+        reads.append(("handshake",))
+        return PlanObserver({**_terminal_detail(CLEAN), "runId": "run-1"}, reads)
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", observe_terminal)
+    run_reads = [("handshake",), ("get_run", "run-1")]
+    pending_pass = [*run_reads, ("close",)]
+    settled_pass = [*run_reads, ("get_thread", "thread-1"), ("artifact", "events.jsonl"), ("close",)]
     if busy_checkpoint:
         from ouroboros import maintenance, observability, plan_collection_job
         from ouroboros.evidence_packs import EvidenceUnavailable
@@ -259,7 +288,6 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         for call_id in (checkpoint, response):
             with pytest.raises(FileNotFoundError):
                 observability.read_call_payload(h.drive, task_id="task-1", call_id=call_id)
-        reads = _observe(monkeypatch, {**_terminal_detail(CLEAN), "runId": "run-1"})
         read_call = observability.read_call_payload
         probes, collected = [], []
 
@@ -281,16 +309,18 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         monkeypatch.setattr("ouroboros.review_session_custody.full_session_answer", read_engine_answer)
         assert maintenance.run_job(h.drive, job) == {"state": "pending", "items": 0}
         assert probes == [checkpoint] and collected == [] and _participant(h)[1] == seat and _plan_marks(h.drive) == []
+        assert reads == pending_pass
         assert job in maintenance.due(h.drive, lane="ordinary")  # no task write or new producer woke it
         assert maintenance.run_job(h.drive, job) == {"state": "done", "items": 1}
         assert probes == [checkpoint, checkpoint] and collected == ["run-1"]
         _, answered = _participant(h)
         assert (answered["status"], answered["operation_id"], answered["reply"]["prose"]) == (
             "answered", seat["operation_id"], json.loads(CLEAN)["prose"])
+        assert_retained_thread(answered)
         manifest, payload, _ = read_call(h.drive, task_id="task-1", call_id=response)
         assert manifest["producer_complete"] and payload["message"]["content"] == CLEAN
         assert [m["review"]["subject"]["seat_id"] for m in _plan_marks(h.drive)] == ["s2"]
-        assert len(h.engine.turns) == 1 and reads == [("handshake",), ("get_run", "run-1"), ("close",)] * 2
+        assert len(h.engine.turns) == 1 and reads == pending_pass + settled_pass
         return
     with store.open_store(h.drive, write=True) as txn:
         txn.set_meta(delegate_invocation.COMPLETE, False)
@@ -326,8 +356,7 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     assert pending["status"] == "pending" and pending["settlement_deferred"] is True
     assert pending["room_delivery"]["prepared_inline_rows"] == 1
     assert (pending["http_status"], pending["transport_status"]) == (413, "http_error")
-    assert pending_reads == [("handshake",), ("get_run", "run-1"), ("close",)]
-    reads = _observe(monkeypatch, _terminal_detail(CLEAN))
+    assert pending_reads == pending_pass
     text, result = _call(h.make_ctx())
     assert result.status == "ok", text
     final, answered = _participant(h)
@@ -335,11 +364,12 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
     assert answered["status"] == "answered", (answered.get("failure_code"), answered.get("error"), reads)
     assert answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    assert_retained_thread(answered)
     legacy = final["participants"][1]
     assert legacy["status"] == "pending" and legacy["failure_code"] == "review_custody_legacy_gap"
     assert legacy["operation_id"] == "unbound-old-operation" and legacy["unresolved"] is True
     assert not legacy.get("pending_invocation_id")
-    assert reads == [("handshake",), ("get_run", "run-1"), ("close",)]
+    assert reads == settled_pass
     assert len(h.engine.turns) == 1
 
 
@@ -490,6 +520,7 @@ def test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_
     pytest.param("pause", False, "", id="pause"),
     pytest.param("stop", False, "", id="stop"),
     pytest.param("open", True, "", id="open-accepted"),
+    pytest.param("open", True, "credit-withdrawn", id="open-accepted-credit-withdrawn"),
     pytest.param("open", True, "claim-read-busy", id="ended-accepted-claim-read-busy"),
     pytest.param("open", True, "request-busy", id="ended-accepted-request-busy"),
     pytest.param("open", True, "request-damaged", id="ended-accepted-request-damaged"),
@@ -505,12 +536,14 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
 
     from ouroboros import cancel_intents, claudexor_daemon, delegate_custody as custody, delegate_engine_claims as claims
     from ouroboros import owner_pause, review_operation, review_substrate, usage_store
+    from ouroboros.delegate_custody_usage import session_attempt_id
     from ouroboros.delegate_invocation import CLAIM_FAILURE, CLAIM_RETURNED, INVOCATIONS
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.observability import persist_call, read_call_payload
     from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import plan_ask
+    from tests.test_credit_session_flow import CreditClaimEngine
 
     h = plan_session
     task_id, operation, token = "task-1", "first-plan-op", "first-plan-request"
@@ -518,7 +551,8 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
     who = sender
     monkeypatch.setattr(review_operation, "controller_identity", lambda: who)
     monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")
-    engine = ClaimEngine(h.drive)
+    credit_withdrawn = read_fault == "credit-withdrawn"
+    engine = CreditClaimEngine(h.drive) if credit_withdrawn else ClaimEngine(h.drive)
     engine.create_result, engine.settle_result = ("lost" if accepted else "not_received"), (503, {})
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
     write_task_result(h.drive, task_id, "running", root_task_id=task_id, task_attempt=1)
@@ -535,11 +569,15 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
         persist_call(h.drive, task_id=task_id, call_id=f"{operation}_prompt", call_type="plan_review_prompt",
                      payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
         body = {"prompt": "Weigh the original plan.", "access": "readonly", "mode": "ask", "primaryHarness": "some-route"}
+        if credit_withdrawn:
+            body.update(primaryHarness="codex", harnesses=["codex"], authPreference="subscription",
+                        creditApproval={"client": "ouroboros-" + "a" * 32, "revisions": [engine.accounts[0]["revision"]]})
         with engine.gateway() as gateway:
             assert custody.record_start_requested(h.drive, task_id=task_id, root_task_id=task_id, invocation_id=token,
                 idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=request.surface,
-                request={**body, "_thread_id": "thread-1"}, route="some-route", handshake_store_id=engine.store,
-                source=f"review_substrate:{request.surface}", **claims.opt_in(gateway))
+                request={**body, "_thread_id": "thread-1"}, route=body["primaryHarness"], handshake_store_id=engine.store,
+                source=f"review_substrate:{request.surface}", review_slot_id=slot.slot_id,
+                review_wave_id=operation, **claims.opt_in(gateway))
             send = claims.armed(h.drive, token, task_id,
                 lambda: gateway.start_thread_turn("thread-1", body, idempotency_key=token), first=True, required=True)
             with pytest.raises(ClaudexorUnavailable) as lost:
@@ -564,6 +602,19 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
     if accepted:
         [job] = engine.commands.values()
         job.update(text=CLEAN)
+    if credit_withdrawn:
+        admission = {key: engine.accounts[0][key] for key in ("harnessId", "profileId", "payerId")}
+        admission["client"] = sent_body["creditApproval"]["client"]
+        paid_attempts = [{"attemptId": "a01", "creditAdmissions": [admission],
+                          "usageCost": {"cashKnowledge": "exact", "cashUsd": 0.25}}]
+        describe = engine._detail
+
+        def paid_detail(job):
+            detail = describe(job)
+            return {**detail, "summary": {**detail["summary"], "spendUsd": 0.0}, "attemptExecution": paid_attempts}
+
+        monkeypatch.setattr(engine, "_detail", paid_detail)
+        engine.accounts.clear()
     record = plan_record.load_plan_record(h.drive, task_id)
     for reader, wants_decision, unattended in [(None, False, False), (h.make_ctx(task_id="another-task"), True, False),
                                              (h.make_ctx(), True, True)]:
@@ -730,12 +781,22 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
     if accepted:
         assert (final_start["state"], final_start["run_id"], final["status"]) == ("started", job["run"], "answered")
         assert final["reply"]["prose"] == json.loads(CLEAN)["prose"]
+        assert (final["cost"], final["cost_kind"]) == (0.25, "measured")
         ledger = load_record(h.drive, ask["record_id"])
         [ledger_seat] = ledger["rows"]
         assert (ledger_seat["status"], ledger_seat["operation_id"]) == ("responded", operation)
         assert final["prompt_ref"] == prompt[2]  # #5455: the collected reply carries the validated original prompt
         assert plan_record.read_reply_source(h.drive, task_id, ask["ask_id"], seat["seat_id"], role="response",
             part="", sha256=final["reply_ref"]["ref"]["sha256"]) == CLEAN.encode()
+        # Book the original bill during the first attachment, before any second collection can repair it.
+        first_usage = usage_store.read_usage_records(h.drive)
+        [charge] = [item for item in first_usage if item.get("run_id") == job["run"]]
+        assert (charge["attempt_id"], charge["cost_usd"], charge["cost_final"]) == (session_attempt_id(job["run"]), 0.25, True)
+        assert (charge["task_id"], charge["root_task_id"]) == (task_id, task_id)
+        assert (charge["review_wave_id"], charge["review_slot_id"]) == (operation, seat["seat_id"])
+        assert [item for item in first_usage if item is not charge] == before_usage
+        if credit_withdrawn:
+            assert charge["attempt_execution"] == paid_attempts
         receipts = list(engine.settle_requests)
         if after_end:
             assert maintenance.run_job(h.drive, plan_collection_job.JOB) is None
@@ -745,6 +806,9 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
         assert _participant(h)[1] == final
         assert load_record(h.drive, ask["record_id"]) == ledger
         assert engine.settle_requests == receipts and len(engine.commands) == len(engine.creates) == 1
+        assert usage_store.read_usage_records(h.drive) == first_usage
+        if credit_withdrawn:
+            assert not engine.credit_reads  # revocation only matters for a new purchase
     elif control == "open":
         assert final_start["state"] == "failed_definite"
         assert (final["status"], final["operation_state"], final["failure_code"]) == (
@@ -754,7 +818,8 @@ def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
     else:
         assert final_start == saved and final["status"] == "pending"
         assert not engine.pending[token]["sealed"] and not engine.commands
-    assert usage_store.read_usage_records(h.drive) == before_usage  # no new inference purchase on collection
+    if not accepted:
+        assert usage_store.read_usage_records(h.drive) == before_usage
 
 
 @pytest.mark.parametrize("state", ["dead", "alive", "unknown"])
@@ -869,6 +934,7 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     prior = answered["prior_operations"][0]
     assert prior["failure_code"] == "vendor_limit" and prior["resolved_model"] == "old-physical-model"
     assert prior["cost"] == stopped["cost"] and prior.get("response_ref") == stopped.get("response_ref")
+    assert prior["cost_incomplete"] is stopped["cost_incomplete"]
     assert prior["executions"] == stopped["executions"]
     if reply_ref := prior.get("reply_ref"):
         assert plan_record.read_reply_source(h.drive, "task-1", ask["ask_id"], "s2", role="response", part="",

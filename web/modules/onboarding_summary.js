@@ -19,6 +19,13 @@ import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from '
 const trim = (value) => String(value || '').trim();
 const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
+const INCLUDED_QUOTA = 'In Auto, Ouroboros tries accounts with subscription quota for the same model first.';
+const CODEX_CREDITS = 'Where supported, it can then use available Codex credits for that model with your permission.';
+
+export function subscriptionQuotaNote({ codex, fallback }) {
+    const wait = fallback ? 'tries the Fallback models before waiting for the reset' : 'waits for the reset';
+    return `${INCLUDED_QUOTA} ${codex ? `${CODEX_CREDITS} ` : ''}If no account can run the model, it ${wait}.`;
+}
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
     ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
@@ -112,9 +119,13 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const fallback = roles.some((role) => role.slot === 'fallback');
         // Both wait for the reset, but a subscription's own pool is watched and continues by itself; a Kimi Code key is not
         // watched: the work waits for the owner's Try again (after the Fallback, where one is chosen).
-        const subscriptionWait = fallback ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues';
+        // Only the built-in Codex text route can use these credits. The wizard neither reads nor grants permission.
+        const usesCodex = roles.some(({ local, source }) => !local && source === 'subscription:codex');
+        const subscriptionWait = usesCodex ? subscriptionQuotaNote({ codex: true, fallback })
+            : fallback ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues';
         const membershipWait = fallback ? 'Tries the Fallback, then waits for you to try again after the reset' : 'Waits for you to try again after the reset';
-        const quotaWait = usesSubscription && usesMembership ? `Subscriptions: ${lower(subscriptionWait)}. Kimi Code key: ${lower(membershipWait)}`
+        const quotaWait = usesSubscription && usesMembership
+            ? `Subscriptions: ${lower(subscriptionWait)}${usesCodex ? '' : '.'} Kimi Code key: ${lower(membershipWait)}`
             : usesMembership ? membershipWait : subscriptionWait;
         const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
         return {

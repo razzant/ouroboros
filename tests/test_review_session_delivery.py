@@ -44,13 +44,38 @@ from tests._usage_store_testing import ledger_rows
 # ---------------------------------------------------------------------------
 
 
-def test_failed_session_state_is_an_error_actor_not_a_verdict(tmp_path, fake_route):
-    fake_route.detail = _terminal_detail("partial…", state="failed")
-    result = run_review_request(_agent_request(), slots=[_agent_slot()],
-                                drive_root=tmp_path, llm=FakeLLM())
+@pytest.mark.parametrize(("state", "cash", "partial"), [
+    ("failed", 0.37, False), ("cancelled", 0.0, False), ("failed", 0.37, True),
+], ids=["failed-billed", "cancelled-exact-zero", "failed-partial"])
+def test_failed_session_state_is_an_error_actor_not_a_verdict(tmp_path, fake_route, monkeypatch, state, cash, partial):
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody_usage, reviewer_slot_config
+    from ouroboros.tools import review_helpers
+
+    fake_route.detail = _terminal_detail("partial…", state=state)
+    fake_route.detail["attemptExecution"] = [{
+        "creditAdmissions": [{"client": "ouroboros", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}],
+        "usageCost": {"cashUsd": cash, "cashKnowledge": "exact"},
+    }, *([{}] if partial else [])]
+    events = []
+    monkeypatch.setattr(delegate_custody_usage, "_EMITTED_SESSION_USAGE", {})
+    monkeypatch.setattr(review_helpers, "emit_review_usage", lambda *_, usage, **kw: events.append(usage))
+    monkeypatch.setattr(reviewer_slot_config, "_last_execution_path", lambda: tmp_path / "last.json")
+    ctx = SimpleNamespace(task_lifecycle_bound=False)
+    slot, llm = _agent_slot(), FakeLLM()
+    result = run_review_request(_agent_request(), slots=[slot], drive_root=tmp_path, llm=llm, usage_ctx=ctx)
     actor = result.actors[0]
-    assert actor["status"] == "error"
-    assert "ended failed" in actor["error"]
+    assert actor["status"] == "error" and f"ended {state}" in actor["error"] and not actor["raw_text"]
+    final = cash if not partial else None
+    [event] = events
+    assert (actor["usage"]["cost"], event["cost"], event["cost_final"]) == (final, final, not partial)
+    assert actor["usage"]["cost_disclosed_usd"] == cash
+    [session] = [row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]
+    assert float(session["cost_usd"]) == cash and bool(session.get("cost_partial")) is partial
+    recorded = reviewer_slot_config.public_slot_executions(reviewer_slot_config.reviewer_slot_last_executions())
+    assert recorded[slot.slot_id]["cost"] == {"kind": "unknown" if partial else "usd", "usd": final}
+    assert sum(len(gateway.start_requests) for gateway in fake_route.instances) == 1 and not llm.calls
 
 
 def test_an_untyped_engine_failure_keeps_its_reported_words_as_a_record_field(tmp_path, fake_route):

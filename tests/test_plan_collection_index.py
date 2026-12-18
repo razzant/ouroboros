@@ -1046,6 +1046,37 @@ def test_plan_ack_io_failure_reaches_maintenance_without_consuming_wake(tmp_path
     measured_rest(tmp_path, job)
 
 
+@pytest.mark.parametrize("visit", ["timer-only", "startup", "failed-discovery"])
+def test_discovered_plan_siblings_are_not_filtered_by_a_due_credit_timer(council, monkeypatch, visit):
+    from ouroboros import maintenance, maintenance_jobs, maintenance_retirement, plan_collection_job as job
+
+    root, task = council.h.drive, late.PLAN_TASK
+    late._end(council.h)
+    late._until(lambda: maintenance.run_job(root, job.JOB) is None)
+    _retain_late_replies_without_wake(council, monkeypatch, ("m/a",))
+    _forbid_plan_redispatch(monkeypatch)
+    sibling = late._participant(council.h, "s1")
+    assert sibling["status"] == "pending" and late._plan_marks(root) == []
+    op = late._participant(council.h, "s2")["operation_id"]
+    monkeypatch.setattr(job, "_now", lambda: 1_000.0)
+    with store.open_store(root, write=True) as txn:
+        assert txn.get_row(job.CHANGED, task) is None, "the saved reply lost its wake"
+        txn.put_row(job.CHANGED, task, {"retry_at": 1_000.0, "credit_operations": [op]})
+        if visit == "failed-discovery":
+            maintenance_jobs.record_in(txn, job.JOB, state="failed", addressed=True, error="StoreLost")
+    if visit == "startup":
+        maintenance_retirement.record_startup(root, gaps=False)
+
+    discovers = visit != "timer-only"
+    assert maintenance.run_job(root, job.JOB) == {"state": "done", "items": int(discovers)}
+    s1 = late._participant(council.h, "s1")
+    assert (s1["status"], s1["operation_id"]) == ("answered" if discovers else "pending", sibling["operation_id"])
+    if discovers:
+        assert s1["reply"]["prose"] == "The rollback path is missing."
+    assert [mark["review"]["subject"]["seat_id"] for mark in late._plan_marks(root)] == (["s1"] if discovers else [])
+    assert sorted(council.transport.calls) == ["m/a", "m/b", "m/c"]
+
+
 @pytest.mark.parametrize("index_lost", [False, True], ids=["readable-index", "unavailable-index"])
 def test_invalid_plan_rests_until_its_record_is_repaired(tmp_path, monkeypatch, index_lost):
     from ouroboros import maintenance, maintenance_jobs, maintenance_retirement, plan_collection_job

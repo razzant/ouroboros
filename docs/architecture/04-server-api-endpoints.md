@@ -87,6 +87,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |
 | POST | `/api/claudexor/account-resets` | exact request (§3) |
+| GET | `/api/owner/claudexor/account-credits` | attach-only consent (CLIENT_CONTRACT §13) |
+| PATCH | `/api/owner/claudexor/account-credits` | owner, revision-bound; read back on loss |
 | GET | `/api/claudexor/account-resets/{operation_id}` | receipt read (§3) |
 | POST | `/api/claudexor/wake` | |
 | GET | `/api/claudexor/restart` | passive preview of what ends (§3) |
@@ -219,7 +221,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
-| GET | `/api/cost-breakdown` | includes `route_preferences` (even on zero-spend/503), `period.models[].by_upstream`, `period.uncached_input` |
+| GET | `/api/cost-breakdown` | spend, `route_preferences` (also zero-spend/503), period (CLIENT_CONTRACT §15) |
 | GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
 | DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
