@@ -332,6 +332,7 @@ def test_cold_successor_after_predecessor_handoff_never_reposts_but_preserves_ac
     lookups = []
     store = a.engine.store or "synthetic-store"
     phase = {"mode": case}
+    monkeypatch.setattr(FakeGateway, "store_identity", store, raising=False)
     monkeypatch.setattr(FakeGateway, "operations",
                         lambda self: [] if phase["mode"] == "lookup_unsupported" else [{"method": "POST", "path": "/v2/runs/lookup"}],
                         raising=False)
