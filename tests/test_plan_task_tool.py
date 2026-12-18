@@ -604,13 +604,15 @@ def test_plan_ask_distinguishes_a_confirmed_live_session_from_a_dispatch_wait(ha
 
 
 def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness):
+    # The fake substrate normally supplies a settled bill. These dispatches have no bill yet.
     pending = {"status": "pending", "raw_text": "", "operation_state": "pending_dispatch", "late_result_pending": True,
-               "awaiting_since": "2026-10-15T00:00:00+00:00"}
+               "awaiting_since": "2026-10-15T00:00:00+00:00", "usage": {}}
     sub = harness.install({"s1": pending, "s2": pending, "s3": CLEAN})
     ctx = harness.make_ctx()
     text, result = _write(ctx, ask="council")
     record = _record(harness)
     assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending", "pending", "answered"]
+    assert all(p["cost"] is None for p in record["asks"][0]["participants"][:2])
     assert result.meta["plan_pending_asks"] == 1 and "Awaiting dispatch confirmation: s1, s2" in text
     assert result.meta["operation_outcome"] == "unknown" and "sent to s3" in text
     # A pending ask holds no ending; a reply after the task ends stays in its plan record and shows as late feedback
@@ -651,6 +653,7 @@ def test_pending_seats_settle_from_the_custody_hook_and_wake_the_mailbox(harness
 
     ledger = load_record(harness.drive, record["asks"][0]["record_id"])
     assert ledger["state"] == "settled" and {r["seat_id"]: r["status"] for r in ledger["rows"]} == {"s1": "responded", "s2": "error", "s3": "responded"}
+    assert next(r["usd"] for r in ledger["rows"] if r["seat_id"] == "s1") == s1["cost"]
     # A late pending echo never re-opens a settled seat.
     echo = ReviewActorRecord(slot_id="s1", model="m/a", status="error", operation_id="op-s1-1", operation_state="in_flight", late_result_pending=True)
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=echo, slot=slots["s1"], settled_wave={}, roster_size=3)
