@@ -18,11 +18,10 @@ reads, with bearer/protocol headers kept server-side:
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
   envelope with per-constraint freshness and an explicit availability scope.
 
-No handshake, catalog, doctor, status builder, provider refresh, runtime
-preparation, daemon startup, settings write or account mutation is requested.
-`claudexor_observations.read_quota` also serves full Accounts, delegated route
-health and the primary-route observation: the readers share engine facts, not
-separate resource/quota interpretations.
+No handshake, catalog, doctor, status builder, provider refresh, runtime preparation,
+daemon start or write. Full Accounts, delegated health and primary-route observation
+share `claudexor_observations.read_quota`. Only dispatch preflight can consider
+credits (§6.2); balances and consent never turn exhausted quota into available quota.
 Full Accounts retains its existing operations read and diagnostics. If that catalog
 advertises resources, an HTTP 400 or an ignored rich selector (neither resources nor scope)
 uses one `GET /v2/quota?view=resources`; the complete fallback replaces the first
@@ -137,23 +136,24 @@ saved rows; model-named effort is reported by the same owner as dispatch.
 
 Managed routes send the literal model/kind to the same passive reader and filter
 subjects locally. A strict account pin, `<harness>-default` included, matches only
-its exact subject: never a healthy sibling or an unprofiled null window, which
-Auto still sees. The engine owns applicability,
-constraint freshness and `quota_block`; the host neither matches model names
-fuzzily nor derives availability from ratios or money. Missing scope, stale or
-incomplete facts stay unknown.
-Rows and absences group by full subject (harness, credential route, subject id).
-One subject's simultaneous rows are constraints, never alternatives: an engine
-exhausted/cooldown verdict whose `resets_at` is a valid, still-future instant wins
-beside stale, free or absent rows (a stale row too: the engine keeps such caps in
-its admission ledger); a malformed, out-of-range (Feb 30, 24:00, +05:60) or passed
-reset is no live block, read alike by both readers. A subject is
-available only when every row is fresh and engine-available, it has no absence,
-and one window is measured (finite `used_ratio`) for every model (no model ids or
-prefixes) and the requested kind; model-scoped-only or other-kind evidence stays
-unknown. Observed subjects (absence-only included) are alternatives: one available
-suffices, one unknown prevents all-blocked, else the earliest reset is a recheck,
-not readiness. The read roster is not the engine's enabled, ready pool.
+its exact subject: never a healthy sibling or an unprofiled null window, which Auto
+still sees. Only the engine judges applicability, freshness and `quota_block`;
+the host matches no model aliases and infers no verdict from ratios or money.
+Group rows and absences by (harness, credential route, subject id). A future
+engine exhausted/cooldown reset wins even on a stale row, or beside free or
+absent rows. Invalid (Feb 30, 24:00, +05:60) or passed resets do not block.
+Undated exhaustion in exact text scope requires a fresh named Codex subscription
+row with `exhausted` and `resets_at: null`: `blocking_constraints` names either
+`codex:ordinary_usage_denied` or one id matching that same row's fresh, applicable
+general 100% window without a live reset or cooldown. Join by id, not window
+order: Claudexor can name `codex:primary` or `codex:secondary`. The 100% window
+alone contradicts an older `available` verdict, even beside a lower counter for
+that subject. Availability stays unknown; counters and dates are unchanged.
+Otherwise available needs all rows fresh and engine-available, no absence, and a
+finite window for the requested kind and every model (no model ids or prefixes).
+In Auto one available subject suffices; one unknown prevents all-blocked. If all
+are blocked, an undated refusal gives exhaustion without a timer or approval;
+otherwise the earliest reset is a recheck. The engine owns admission.
 `tests/fixtures/quota_subject_matrix` (engine-computed rows) binds the Python and
 card readers. Migration: legacy engines without scope no longer
 certify host-side quota exhaustion from raw ratios; the guard proceeds as unknown

@@ -778,20 +778,30 @@ one `run_id` or an exclusive `runs` array and wakes on any selected run. Exact
 receipt incorporation alone ACKs a wake. An unknown-provider nanny hold may name
 several positively live leaves, without resending the lost cognitive request.
 
-Recovery schema 2 holds run and pending-invocation bindings. Adoption reports
-adopted/deferred/refused per holder; a settled wake can return beside live and
-pending work. Saved cognition defers replay. Recovery reads the saved binding
-first, for live and paused owners too; legacy replay requires its own admission,
-plain miss and admitting-store receipt. Explicit retry keeps its store rule;
-claimed recovery cannot resend (§6.3). Process Stop halts read/replay admission.
-`delegate_accepted.py` binds once and publishes STARTED under the actor lock;
-process-only custody books money on its row alone. Original request time/cap
-govern review continuation and copy retention, not late STARTED publication.
-Root-direct uses the same path. Orphan and registration protection name exact
-handles; Stop covers all owned runs and late starts without a create. Windows
-transfer needs observed parent exit 42 and measured parent/successor identity.
-Schema 1 migrates in memory and writes v2 on mutation, changing no events or
-requests. Corruption stays unknown; live v2 custody prevents downgrade.
+Recovery schema 2 (root-direct too) holds all run and pending bindings; adoption
+reports adopted/deferred/refused per holder, restoring settled wakes alongside live
+and pending work. Saved cognition defers replay. `delegate_accepted.py` looks up
+accepted work even for live/paused owners; lookup and replay are separate admissions,
+both subject to process Stop. Publish STARTED once under the actor lock; a run held
+only by its process accounts on that row. A fresh local credit START refused before
+worker handoff gets one more attempt to close local custody. If the lock or store
+is still busy, the sender cannot
+record non-dispatch. The invocation and its resources can then remain held indefinitely:
+a lookup cannot find a command that never left the host. A changed decision also holds it.
+A fresh credit start checks money outside the launch lock, then controls and the
+frozen cap inside. Contention retries these checks, never the start or the POST.
+Preparation leaves a second of headroom on a narrowing clock when possible;
+a cap that no longer fits is refused unsent, not shortened on the wire.
+Legacy replay still needs its own admission, a plain miss and the admitting-store
+receipt; explicit retry keeps that store rule. An unconfirmed credit-bearing START
+stays lookup-only. Claimed starts use observation or settlement; neither resends the prompt.
+Review continuation and copy retention use original request time and cap,
+not STARTED publication or late collection.
+Orphan protection and registration retention name exact handles, not every run of a
+reserved task. Stop reaches all owned runs and late pending starts; no new POST.
+Windows transfer needs observed parent exit 42 and measured parent/successor identity.
+Schema-1 checkpoints migrate in memory, writing v2 on mutation without rewriting events
+or issuing requests. Corruption stays unknown; live v2 custody prevents downgrade.
 
 Private skill-payload captures may coexist. The target mutation lock spans the
 whole-payload content-hash check, apply and publication; a stale second capture

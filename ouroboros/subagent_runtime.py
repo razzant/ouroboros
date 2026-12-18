@@ -366,7 +366,8 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *, activ
                     # A seat paid in money also prices a plan ask; owner 21.10 F6 A: how often it answers, how long.
                     **({"plan_cost_hint": _api_review_cost_hint(slot, price_of, PLAN_USAGE_CATEGORY, "plan ask")}
                        if non_api_hint is None else {}),
-                    **rs.review_cost_facts(last.get("cost_usd"), route=str(slot.route.value), provider=provider),
+                    **rs.review_cost_facts(last.get("cost_usd"), route=str(slot.route.value), provider=provider,
+                                           recorded_kind=str(last.get("cost_kind") or "")),
                     "last_review": {key: last[key] for key in ("ts", "status", "failure_code", "cost_kind", "cost_usd") if key in last}
                                    if last else "unknown",
                 })

@@ -737,11 +737,14 @@ def _run_retrieving_review(
     )
     from ouroboros.review_checking import wave_checking_source
     from ouroboros.observability import new_call_id
+    from ouroboros.delegate_custody import custody_root
 
-    request.checking_source = wave_checking_source(repo_dir, [slot], data_root=drive_root)
+    # The payer keeps the run and bill; only the task's own drive supplies its memory.
+    session_root = custody_root(usage_ctx) if getattr(usage_ctx, "drive_root", None) else pathlib.Path(drive_root)
+    request.checking_source = wave_checking_source(repo_dir, [slot], data_root=session_root)
     assignment = ReviewAssignment(
         request=request, slot=slot, call_id=new_call_id("deep_self_review"),
-        call_type="deep_self_review", custody_root=pathlib.Path(drive_root),
+        call_type="deep_self_review", custody_root=session_root,
     )
     if row.is_session:
         executor = _review_route_executor(assignment, llm=llm)

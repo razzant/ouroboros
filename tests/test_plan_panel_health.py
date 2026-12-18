@@ -5,6 +5,10 @@ unknown or transient answer fails open (every named participant is sent)."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from tests.test_plan_task_tool import _slots
 
 
@@ -24,20 +28,22 @@ def _profile_slots(*specs):
     ]
 
 
-def _patch_snapshot_health(monkeypatch, answer):
+def _patch_snapshot_health(monkeypatch, answer, *, credit_visible=False):
     """Run the REAL snapshot against a fake daemon; ``answer(route_id, model, pin)``
     returns ``(reason, reset_at)``. Records every ask so memo scoping is provable."""
     import ouroboros.claudexor_daemon as cd
     import ouroboros.subagents as sa
 
-    asked: list[tuple[str, str, str]] = []
+    asked: list[tuple[str, str, str, bool]] = []
 
     class _Gateway:
         def close(self):
             pass
 
-    def _health(gateway, route_id, shape, *, route_model="", pinned_profile=""):
-        asked.append((route_id, route_model, pinned_profile))
+    def _health(gateway, route_id, shape, *, route_model="", pinned_profile="", for_dispatch):
+        asked.append((route_id, route_model, pinned_profile, for_dispatch))
+        if credit_visible and for_dispatch:
+            return _HEALTHY
         return answer(route_id, route_model, pinned_profile)
 
     monkeypatch.setattr(cd, "owned_daemon_provisioned", lambda: True)
@@ -62,7 +68,7 @@ def test_snapshot_skips_a_slot_whose_pinned_profile_is_spent(monkeypatch):
     assert plan_panel_health_snapshot(slots) == {
         "s1": {"failure_code": "subscription_window_exhausted",
                "reset_at": "2030-01-01T00:00:00+00:00"}}
-    assert asked == [("codex", "gpt-5.6-sol", "spent-acct")]
+    assert asked == [("codex", "gpt-5.6-sol", "spent-acct", True)]
 
 
 def test_same_route_different_profiles_do_not_share_one_health_verdict(monkeypatch):
@@ -79,8 +85,8 @@ def test_same_route_different_profiles_do_not_share_one_health_verdict(monkeypat
                            ("s2", "codex=gpt-5.6-sol", "live-acct"))
     evidence = plan_panel_health_snapshot(slots)
     assert set(evidence) == {"s1"}
-    assert asked == [("codex", "gpt-5.6-sol", "spent-acct"),
-                     ("codex", "gpt-5.6-sol", "live-acct")]
+    assert asked == [("codex", "gpt-5.6-sol", "spent-acct", True),
+                     ("codex", "gpt-5.6-sol", "live-acct", True)]
     live, rows = plan_health_skip_rows(slots, evidence)
     assert [s.slot_id for s in live] == ["s2"]
     assert len(rows) == 1 and rows[0]["slot_id"] == "s1"
@@ -89,8 +95,8 @@ def test_same_route_different_profiles_do_not_share_one_health_verdict(monkeypat
     asked.clear()
     plan_panel_health_snapshot(slots + _profile_slots(
         ("s3", "codex=gpt-5.6-sol", "spent-acct")))
-    assert asked == [("codex", "gpt-5.6-sol", "spent-acct"),
-                     ("codex", "gpt-5.6-sol", "live-acct")]
+    assert asked == [("codex", "gpt-5.6-sol", "spent-acct", True),
+                     ("codex", "gpt-5.6-sol", "live-acct", True)]
 
 
 def test_unpinned_slots_keep_the_route_wide_answer(monkeypatch):
@@ -103,7 +109,7 @@ def test_unpinned_slots_keep_the_route_wide_answer(monkeypatch):
     asked = _patch_snapshot_health(monkeypatch, lambda rid, model, pin: _SPENT)
     slots = _profile_slots(("s1", "codex=gpt-5.6-sol", ""))
     evidence = plan_panel_health_snapshot(slots)
-    assert set(evidence) == {"s1"} and asked == [("codex", "gpt-5.6-sol", "")]
+    assert set(evidence) == {"s1"} and asked == [("codex", "gpt-5.6-sol", "", True)]
     _live, rows = plan_health_skip_rows(slots, evidence)
     assert "route-wide" in rows[0]["error"] and "pins no credential profile" in rows[0]["error"]
 
@@ -169,3 +175,31 @@ def test_snapshot_transient_daemon_death_reads_unknown_never_structural(monkeypa
     assert plan_panel_health_snapshot(_slots(("s1", "m/a"), ("s2", "m/b", "session"))) is None
     # An api_chat-only panel has no route health source: the snapshot trivially ran.
     assert plan_panel_health_snapshot(_slots(("s1", "m/a"))) == {}
+
+
+@pytest.mark.parametrize("remote_first", [False, True])
+@pytest.mark.parametrize("has_grant", [False, True])
+def test_mixed_panel_never_reads_local_health_for_a_remote_seat(monkeypatch, remote_first, has_grant):
+    from ouroboros.tools.plan_review_runtime import plan_health_skip_rows, plan_panel_health_snapshot
+
+    asked = _patch_snapshot_health(monkeypatch, lambda rid, model, pin: _SPENT, credit_visible=has_grant)
+    local, remote = _profile_slots(("local", "codex=gpt-5.6-sol", "same-pin"),
+                                   ("remote", "codex=gpt-5.6-sol", "same-pin"))
+    remote = replace(remote, engine="vps")
+    slots = [remote, local] if remote_first else [local, remote]
+    live, skipped = plan_health_skip_rows(slots, plan_panel_health_snapshot(slots))
+    assert live == (slots if has_grant else [remote])
+    assert [row["slot_id"] for row in skipped] == ([] if has_grant else ["local"])
+    assert asked == [("codex", "gpt-5.6-sol", "same-pin", True)]
+
+
+def test_all_remote_plan_seats_need_no_local_gateway(monkeypatch):
+    from ouroboros import execution_domain
+    from ouroboros.tools.plan_review_runtime import plan_panel_health_snapshot
+
+    def forbidden():
+        pytest.fail("an all-remote panel must not provision its unrelated local gateway")
+
+    monkeypatch.setattr(execution_domain, "native_gateway", forbidden)
+    [slot] = _profile_slots(("remote", "codex=gpt-5.6-sol", "pin"))
+    assert plan_panel_health_snapshot([replace(slot, engine="vps")]) == {}

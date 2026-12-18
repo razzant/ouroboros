@@ -2564,6 +2564,7 @@
                   }
                 ],
                 "aggregate_signal": "FAIL",
+                "attribution_from_ledger": true,
                 "authority": "review_ledger",
                 "coverage": {
                   "change": "FAIL",
@@ -2802,6 +2803,7 @@
               }
             ],
             "aggregate_signal": "FAIL",
+            "attribution_from_ledger": true,
             "authority": "review_ledger",
             "coverage": {
               "change": "FAIL",
@@ -3030,6 +3032,7 @@
                   }
                 ],
                 "aggregate_signal": "NOT_PERFORMED",
+                "attribution_from_ledger": true,
                 "authority": "review_ledger",
                 "coverage": {
                   "change": "unanswered",
@@ -3226,6 +3229,7 @@
               }
             ],
             "aggregate_signal": "NOT_PERFORMED",
+            "attribution_from_ledger": true,
             "authority": "review_ledger",
             "coverage": {
               "change": "unanswered",

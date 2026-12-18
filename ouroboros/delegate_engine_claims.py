@@ -10,7 +10,7 @@ seal a refusal, so only the initiating sender or an admitted recovery may use it
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -34,6 +34,9 @@ _LOCK = Lock()
 @dataclass
 class _Submission:
     checks: list = field(default_factory=list)
+    prepare_create: Callable[[], None] | None = None  # one-time work, e.g. consent and the review stamp
+    check_payment: Callable[[], None] | None = None  # a fresh read before each final admission attempt
+    before_arm: Callable[[], None] | None = None  # nonwaiting controls and clocks only
     on_create: Callable[[], None] | None = None  # accounting only, after the final admission
     issue_entered: bool = False
     offered_claim: dict | None = None  # a receipt to compare on return, never a grant to create
@@ -273,23 +276,28 @@ def _record_return(root, key, task_id, request_event_id, sender, state):
             return
         except Exception:
             continue
-    state = replace(state, checks=[], on_create=None)  # no retained request, gateway or tool context
+    state = replace(state, checks=[], prepare_create=None, check_payment=None, before_arm=None, on_create=None)
     custody_owed.owe(("engine_claim_return", realpath(root), key, request_event_id), publish, label=key)
 
 
-def before_create(key: str, check, *, on_create=None) -> None:
-    """Revalidate before each prompt-bearing POST; the optional accounting note witnesses only create entry."""
+def before_create(key: str, check=None, *, on_create=None, prepare_create=None, check_payment=None, before_arm=None) -> None:
+    """Bind checks to this submission. Only the open slot takes the one-time preparation and paid-create gate."""
     current = _SUBMISSION.get()
     if current is not None and current[0] == key:
-        current[1].checks.append(check)
+        if check is not None:
+            current[1].checks.append(check)
+        if prepare_create is not None:
+            current[1].prepare_create = prepare_create
+        if check_payment is not None:
+            current[1].check_payment = check_payment
+            current[1].before_arm = before_arm
         if on_create is not None:
             current[1].on_create = on_create
 
 
-def _admit(root, key, task_id, slot, gateway, checks, *, create=False):
+def _require_claim_slot(root, key, task_id, slot, gateway, checks):
     from ouroboros.delegate_resume import UNREADABLE, StartHeld
     from ouroboros.execution_domain import same_engine
-    from ouroboros.owner_pause import admitted_again
 
     for check in checks:  # expensive source/recipient reads stay outside locks
         check()
@@ -302,7 +310,14 @@ def _admit(root, key, task_id, slot, gateway, checks, *, create=False):
         raise StartHeld("delegated_start_custody_changed")
     if not same_engine(gateway, raw["request"]) or getattr(gateway, "store_identity", "") != _recorded_store(raw["request"]):
         raise StartHeld("engine_claim_store_mismatch")
-    admitted_again(create=create)  # last local launch gate; releases its locks before transport
+    return raw
+
+
+def _admit(root, key, task_id, slot, gateway, checks, *, create=False):
+    from ouroboros.owner_pause import admitted_again
+
+    raw = _require_claim_slot(root, key, task_id, slot, gateway, checks)
+    admitted_again(create=create)
     return raw
 
 
@@ -310,6 +325,7 @@ def _send(root, key, task_id, state, history, gateway, operation, thread_id, bod
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_resume import StartHeld
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_pause import admitted_again
     from ouroboros.review_operation import controller_identity
     from ouroboros.subscription_census import note_limit_failure
 
@@ -331,16 +347,28 @@ def _send(root, key, task_id, state, history, gateway, operation, thread_id, bod
     state.saved = True
     error = None
     if issued["state"] == "open":
-        _admit(root, key, task_id, claim, gateway, state.checks, create=True)
-        if state.on_create is not None:
-            state.on_create()
-        try:
-            return wire.create(gateway, claim, body, key)  # one create; only settle after loss or refusal
-        except ClaudexorUnavailable as exc:
-            error = exc
-            state.failure = {**_transport_failure(exc),
-                             **_continuation_hint(root, gateway, key, claim, raw, body, exc, allow_alias=False)}
-            note_limit_failure(exc.code, getattr(exc, "problem", None))
+        if state.prepare_create is not None:
+            _admit(root, key, task_id, claim, gateway, state.checks)
+            state.prepare_create()  # Consent or stamp can wait; this work happens only once, before the final gate.
+        with ExitStack() as wait_observation:
+            if state.check_payment is None:
+                _admit(root, key, task_id, claim, gateway, state.checks, create=True)
+            else:
+                def before_admission():
+                    _require_claim_slot(root, key, task_id, claim, gateway, state.checks)
+                    state.check_payment()  # The last off-lock read, repeated after a failed admission.
+
+                admitted_again(create=True, before_admission=before_admission, before_arm=state.before_arm,
+                               wait_observation=wait_observation)
+            if state.on_create is not None:
+                state.on_create()
+            try:
+                return wire.create(gateway, claim, body, key)  # one create; only settle after loss or refusal
+            except ClaudexorUnavailable as exc:
+                error = exc
+        state.failure = {**_transport_failure(error),
+                         **_continuation_hint(root, gateway, key, claim, raw, body, error, allow_alias=False)}
+        note_limit_failure(error.code, getattr(error, "problem", None))
     try:
         _admit(root, key, task_id, claim, gateway, state.checks)  # authority may have changed while create answered
     except Exception as refusal:

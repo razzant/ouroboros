@@ -507,6 +507,8 @@ def bind_context_route(route: dict, settings: dict, *, target: dict | None = Non
 def probe_context_route(drive_root, route: dict, *, task: dict, **options):
     """Read Main's window and response ceiling on the target captured for this plan."""
     from ouroboros.capability_evidence import probe
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_choice import primary_wait_holds
     from ouroboros.server_window import private_host
 
     target = route.get("_resolved_target")
@@ -514,6 +516,7 @@ def probe_context_route(drive_root, route: dict, *, task: dict, **options):
         route["use_local"] or route["provider"] == "openai-compatible" and private_host(route["base_url"]))
     return probe(drive_root, **{key: route[key] for key in ("provider", "model", "base_url", "use_local")},
         options=route["options"] or None, target=target,
+        for_dispatch=not primary_wait_holds(getattr(current_model_wait(), "tool_context", None), route.get("model_role", "")),
         force=refresh_server or bool(task.get("route_read_again")),  # the horizon guard's repeat of its own failed early read
         **({"api_key": target.get("api_key", "")} if target is not None else {}), **options)
 

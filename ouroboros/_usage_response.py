@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
 from ouroboros.provider_models import aimlapi_reply_meta
 
@@ -808,7 +809,7 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     # provider's token-usage block: the reply's own outer label is set below (``reply_upstream``), physical timings
     # reach the ledger at settlement (``physical_timing_fields``), native session receipts enter through
     # ``model_operation_usage`` and only ``stream_tier`` observes a send's disagreeing tiers.
-    for host_fact in ("effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
+    for host_fact in (*HOST_USAGE_FIELDS, "effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
                       "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid", "_failure_price_disputed"):
         normalized.pop(host_fact, None)
     if invalid_write:
@@ -1512,6 +1513,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     without a valid call included), even when its monetary evidence settles; a raised one marks ``stream_rejected``
     when its stream ended whole and was judged unusable, whatever it cost. Retention failure leaves an explicit gap.
     """
+    from ouroboros.credit_admission_evidence import create_refusal_fields
     from ouroboros.llm_stream import AssembledResponse
     from ouroboros.observability import write_blob
     from ouroboros.openai_responses import body_usability
@@ -1539,6 +1541,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
              "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None,
              "stream_rejected": exc is not None and stream_rejected_on_chain(exc),
              **({"words": words} if words else {}), **({"upstream": upstream} if upstream else {})}
+    facts.update(create_refusal_fields(exc, attempt_id))
     sdk_total = getattr(getattr(exc, "response", None), "total_cost_usd", None)
     alternate = getattr(exc, "refusal_alternate_payload", None)
     carrier = exc if exc is not None else response if isinstance(response, AssembledResponse) else None

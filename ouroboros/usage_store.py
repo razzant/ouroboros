@@ -57,6 +57,7 @@ from ouroboros.usage_ledger import (
     UsageLedgerCorrupt, UsageLockUnavailable,
     _named_lock, _number, is_one_shot_kind, late_receipt_eligible, validate_row_fields, validate_transition,
 )
+from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -73,10 +74,6 @@ TASK_PAGE_COLUMNS = "attempt_id, state, settle_reason, model, provider, ts_reser
 _TASK_PAGE_SQL = (f"SELECT {TASK_PAGE_COLUMNS} FROM attempts INDEXED BY attempts_task "
                   "WHERE task_id=? AND category=? AND seq_first<? ORDER BY seq_first DESC LIMIT ?")
 _TASK_CURSOR_SQL = "SELECT seq_first FROM attempts WHERE attempt_id=? AND task_id=? AND category=?"
-# One physical attempt (``ATTEMPT_ROW``), an older row without a kind included; never a session, unmetered dispatch or folded
-# history. A period's model calls (``Txn.period_bounds``): such rows by position and reservation time, which imports lack.
-ATTEMPT_ROW = "COALESCE(kind, 'attempt')='attempt'"
-_PERIOD_WHERE = f"rowid>=? AND rowid<? AND {ATTEMPT_ROW} AND julianday(ts_reserved)>=julianday(?)"
 
 # One root's money rows of a recent window by range, never the root's whole life (the consciousness
 # allowance, ``consciousness_allowance``); a store an older body created gains it at the lifespan boot.
@@ -358,7 +355,7 @@ def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: 
     }
 
 
-class Txn:
+class Txn(PeriodReads):
     """One store transaction: reads, the cash view the admission rules use
     (``summary``/``exceeds_limit``, the historical writer-view API) and writes.
     Summary buckets read or written here are cached for the transaction."""
@@ -451,98 +448,30 @@ class Txn:
 
         ``priced`` asks every attempt of the seat for what its bill says: released unsent; settled with a
         final, non-partial sum (accounting can also book estimates, but these are not measurements);
-        or a subscription call settled without a sum (a delegated session, or a
-        model call through the subscription engine), which spends a seat and time and no API money (owner,
-        2026-11-15). An attempt still open (an abandoned settlement is one, ``_OPEN_PREDICATE``), or a paid one
-        settled without a sum, leaves the seat unmeasured; what the catalog knew before the send
-        (``pricing_known``) is the reservation's fact, not the bill's. ``usd`` is the recorded sums; a seat whose
-        settled calls all closed without one cost no API money (0), and a seat that sent nothing has none (NULL).
-        The category/time index addresses only this category. No payload fields: the partial mark is read by a
-        sub-select per row, since naming ``extra`` in the grouped statement carries every row's whole ``extra``
-        through its sorter (an order of magnitude slower on a ledger of months, inside the store's read hold)."""
+        or a subscription call settled without a sum, credit selection or explicit paid service basis.
+        Open attempts, abandoned settlements and missing required bills leave the seat unmeasured.
+        Each attempt must yield 0 or 1: MIN would skip a NULL from a legacy row with no kind.
+        ``usd`` is the known subtotal (zero for a non-abandoned settlement without a sum), not a
+        measured price unless ``priced`` is true. ``pricing_known`` describes reservation, not the bill.
+        The category/time index bounds the category. Addressed sub-selects read coverage evidence:
+        grouping whole ``extra`` through the sorter was an order of magnitude slower inside the read hold."""
         return [dict(record) for record in self.conn.execute(
             "SELECT review_wave_id AS wave_id, review_slot_id AS row_id, GROUP_CONCAT(DISTINCT CASE WHEN state IN ('dispatched', 'settled', 'unresolved') THEN model END) AS models, "
             "COALESCE(SUM(CAST(cost_usd AS REAL)), MAX(CASE WHEN state='settled' "
-            "AND COALESCE(settle_reason, '')!='abandoned' THEN 0.0 END)) AS usd, "
-            "MIN(CASE WHEN state='released' THEN 1 WHEN state!='settled' OR settle_reason='abandoned' THEN 0 "
-            "WHEN cost_usd IS NULL THEN (COALESCE(kind, 'attempt')='subscription_session' OR COALESCE(provider, '')='claudexor') "
+            "AND settle_reason IS NOT 'abandoned' THEN 0.0 END)) AS usd, "
+            "MIN(CASE WHEN state='released' THEN 1 WHEN state IS NOT 'settled' OR settle_reason IS 'abandoned' THEN 0 "
+            "WHEN cost_usd IS NULL THEN (kind IS 'subscription_session' OR provider IS 'claudexor') AND NOT EXISTS ("
+            "SELECT 1 FROM attempts own WHERE own.attempt_id=attempts.attempt_id AND ("
+            "json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
+            "SELECT 1 FROM json_each(own.extra, '$.attempt_execution') e "
+            "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 OR "
+            "json_extract(e.value, '$.processingCostBasis.kind') IN ('cash', 'paid_credits') ELSE 0 END))) "
             "ELSE COALESCE(cost_final, 0)=1 AND COALESCE((SELECT json_extract(own.extra, '$.cost_partial') FROM attempts own "
             "WHERE own.attempt_id=attempts.attempt_id), 0)=0 END) AS priced, "
             "MAX(ts_last_epoch) AS last_epoch FROM attempts INDEXED BY attempts_category_time "
             f"WHERE {predicate} AND COALESCE(review_wave_id, '') != '' AND COALESCE(review_slot_id, '') != '' "
             "GROUP BY review_wave_id, review_slot_id ORDER BY last_epoch DESC LIMIT ?",
             (*args, int(limit)))]
-
-    def period_bounds(self, since_epoch: float) -> Tuple[int, int]:
-        """``(first, end)`` rowids: every model call reserved at or after ``since_epoch`` stands in ``[first, end)``.
-
-        A row keeps its place and its last record's time only grows: rows are appended (a live call at its
-        reservation, an imported one in the order of its last record), so every row from the period's first call
-        on was last written inside the period, give or take the wait of a writer that stamped before it took
-        the store's lock. A bisection of point reads on that time therefore never lands past the first call; a
-        row revised long after its own time, or one without a parseable time, can only draw it earlier. Membership
-        is the caller's filter on the reservation instant, so position decides the cost of a read and never what it
-        counts. The ledger's rows are kilobytes each: a period is read from here on, never by walking the ledger."""
-        end = int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM attempts").fetchone()[0]) + 1
-        floor, low, high = float(since_epoch) - USAGE_LOCK_TIMEOUT_SEC, 1, end
-        while low < high:
-            middle = (low + high) // 2
-            probe = self.conn.execute("SELECT rowid, ts_last_epoch FROM attempts WHERE rowid>=? ORDER BY rowid LIMIT 1",
-                                      (middle,)).fetchone()
-            if probe is None or probe["ts_last_epoch"] is None or float(probe["ts_last_epoch"]) >= floor:
-                high = middle
-            else:
-                low = int(probe["rowid"]) + 1
-        return low, end
-
-    def period_models(self, first: int, end: int, since_iso: str) -> List[Dict[str, Any]]:
-        """Per model and route: the model calls of rowids ``[first, end)`` reserved since ``since_iso``: how many
-        were sent, are still open, settled with or without a price, their settled cost and reported tokens. Input is
-        classed only from reported cache counts. Project the legacy write-validity flag before grouping:
-        LIMIT -1 keeps SQLite from flattening the subquery and carrying the whole extra through the sorter."""
-        return [dict(record) for record in self.conn.execute(
-            "SELECT COALESCE(model, '') AS model, COALESCE(provider, '') AS provider, "
-            "SUM(state IN ('dispatched','settled','unresolved')) AS calls, "
-            "SUM(CASE WHEN state='settled' AND cost_usd IS NOT NULL THEN CAST(cost_usd AS REAL) ELSE 0 END) AS usd, "
-            "SUM(state='settled' AND cost_usd IS NULL) AS unpriced_rows, SUM(state='settled' AND cost_usd IS NOT NULL) AS priced_rows, "
-            "SUM(state IN ('reserved','dispatched','unresolved')) AS open_rows, SUM(COALESCE(completion_tokens, 0)) AS completion_tokens, "
-            "SUM(COALESCE(cached_tokens, 0)) AS cached_tokens, SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens, "
-            "SUM(CASE WHEN cached_tokens IS NOT NULL AND cache_write_tokens IS NOT NULL "
-            "THEN MAX(0, COALESCE(prompt_tokens, 0) - cached_tokens - cache_write_tokens) ELSE 0 END) AS uncached_tokens, "
-            "SUM(prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR cache_write_tokens IS NULL)) AS uncounted_calls, "
-            "SUM(CASE WHEN cached_tokens IS NULL OR cache_write_tokens IS NULL THEN MAX(0, COALESCE(prompt_tokens, 0) "
-            "- COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0)) ELSE 0 END) AS uncounted_input_tokens "
-            "FROM (SELECT model, provider, state, cost_usd, prompt_tokens, completion_tokens, cached_tokens, "
-            "CASE WHEN cache_write_tokens IS NULL THEN NULL WHEN json_extract(extra, '$.cache_write_tokens_invalid') "
-            "THEN NULL ELSE cache_write_tokens END AS cache_write_tokens "
-            f"FROM attempts WHERE {_PERIOD_WHERE} LIMIT -1) GROUP BY 1, 2", (int(first), int(end), str(since_iso)))]
-
-    def period_settled_calls(self, first: int, end: int, since_iso: str) -> List[Dict[str, Any]]:
-        """The same range's settled calls one by one, for sharing each call's cost out by its own tokens: every
-        call with a recorded cost or a cache write, its dispatch time, and for a write what it did to its route's
-        cached start (``physical_context.prefix``, absent on rows written before that record) and the provider's
-        split of its writes by lifetime, the pricing policy and processing mode that qualify the display tariff, and whether the
-        row retains usage its four text counts cannot carry (``retained_usage``: settlement's ``cost_evidence.usage``)."""
-        return [dict(record) for record in self.conn.execute(
-            "SELECT COALESCE(model, '') AS model, COALESCE(provider, '') AS provider, "
-            "COALESCE(prompt_cache_ttl, '') AS prompt_cache_ttl, prompt_tokens, completion_tokens, cached_tokens, "
-            "cache_write_tokens, CAST(cost_usd AS REAL) AS usd, ts_dispatched, "
-            "json_type(extra, '$.cost_evidence.usage') IS NOT NULL AS retained_usage, "
-            "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
-            "json_extract(extra, '$.service_tier') AS service_tier, "
-            "json_type(extra, '$.provider_reported_cost_only')='true' AS provider_reported_cost_only, "
-            "json_extract(extra, '$.manual_tariff') AS manual_tariff, json_extract(extra, '$.cost_evidence.cloudru_tariff') AS cloudru_tariff, "
-            "json_extract(extra, '$.cost_evidence.tariff_pricing.unpriced') AS tariff_unpriced, "
-            "json_extract(extra, '$.provider_receipt_binding.endpoint') AS receipt_endpoint, "
-            "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
-            "json_extract(extra, '$.processing.observed')='standard' AND json_array_length(extra, '$.processing.observedNative')=1 "
-            "AND json_extract(extra, '$.processing.observedNative[0]')='default' END AS base_router_processing, "
-            "json_extract(extra, '$.physical_context.prefix') AS prefix, "
-            "json_extract(extra, '$.response_provider') AS response_provider, "
-            "CASE WHEN cache_write_tokens IS NOT NULL THEN "
-            "NULLIF(json_quote(json_extract(extra, '$.cache_write_tokens_by_ttl')), 'null') END AS write_split "
-            f"FROM attempts WHERE {_PERIOD_WHERE} AND state='settled' AND (cache_write_tokens>0 OR cost_usd IS NOT NULL OR prompt_tokens IS NOT NULL)",
-            (int(first), int(end), str(since_iso)))]
 
     def daily_cost_bounds(self) -> Tuple[int, List[Optional[str]]]:
         """Return a high-water rowid and the category/time index's prefixes by seeks, not a DISTINCT scan."""
@@ -680,7 +609,8 @@ class Txn:
         """CAS physical evidence only; money, state and projection debt stay unchanged."""
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
-        if not fields or set(fields) - {"physical_failure", "provider_receipt_binding", "transport_outcome"}:
+        credit_pair = {"credit_admissions", "credit_operation_id"}
+        if not fields or set(fields) - ({"physical_failure", "provider_receipt_binding", "transport_outcome"} | credit_pair):
             raise ValueError("unsupported physical evidence fields")
         if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
             raise ValueError("transport refusal requires its physical failure evidence")
@@ -689,8 +619,12 @@ class Txn:
         if record is None or record["revision"] != expected_revision:
             return False
         extra = json.loads(record["extra"])
+        immutable = set()
         if "physical_failure" in extra:
-            fields = {key: value for key, value in fields.items() if key not in {"physical_failure", "transport_outcome"}}
+            immutable.update(("physical_failure", "transport_outcome"))
+        if credit_pair & extra.keys():
+            immutable.update(credit_pair)
+        fields = {key: value for key, value in fields.items() if key not in immutable}
         if not fields or all(extra.get(key) == value for key, value in fields.items()):
             return True
         extra.update(fields)

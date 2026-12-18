@@ -1544,7 +1544,9 @@ test('Summary says what an exhausted subscription quota does, with and without a
         return { html, budget, mind };
     };
     const waits = await summary('quota-without-fallback', '');
-    assert.match(waits.html, /When quota runs out[\s\S]*?Waits for the reset, then continues/);
+    const quotaNote = ({ budget }) => budget.match(/<h3>Subscription quota<\/h3>[^]*?<p class="field-note">([^<]+)<\/p>/)?.[1];
+    const quotaSummary = ({ html }) => html.match(/<strong>When quota runs out<\/strong><span>([^<]+)<\/span>/)?.[1];
+    assert.ok(quotaNote(waits), 'the Budget step shows a quota explanation');
     assert.match(waits.html, /Codex · gpt-test · Auto rotation/, 'a subscription source by its catalog label, not its id');
     // The walked page (owner 2026-11-23): Main among the first-hour choices by its source and model, every role whole
     // behind the one disclosure; on the way, each Consciousness position said what it does while the owner is away.
@@ -1563,11 +1565,11 @@ test('Summary says what an exhausted subscription quota does, with and without a
     assert.match(own.html, /Codex · gpt-test · Auto rotation/, 'the program the record binds, in words');
     assert.match(own.html, />Codex subscription · no API key</, 'the access row names it the same way');
     assert.doesNotMatch(own.html, /\bcodex · gpt-test|>codex subscription/, 'never the source id as a name');
-    assert.match(waits.budget, /If the pool is exhausted, Ouroboros waits for the reset\./, 'no Fallback is promised when none is set');
+    assert.equal(quotaNote(waits), quotaSummary(waits), 'Budget and Summary agree when no Fallback is set');
     const routed = await summary('quota-with-fallback', 'openai/gpt-5.6-luna');
-    assert.match(routed.html, /When quota runs out[\s\S]*?Tries the Fallback, then waits for the reset/);
+    assert.notEqual(quotaNote(routed), quotaNote(waits), 'adding a Fallback changes the explanation');
     assert.match(routed.html, /OpenRouter · openai\/gpt-5\.6-luna/, 'the Fallback row names its source in words');
-    assert.match(routed.budget, /If the pool is exhausted, the Fallback models go first, then Ouroboros waits for the reset\./);
+    assert.equal(quotaNote(routed), quotaSummary(routed), 'Budget and Summary agree when a Fallback is set');
     for (const { html } of [waits, routed]) assert.doesNotMatch(html, /wait and auto-continue on reset/);
     // Codex connected while every slot runs on an API route: no quota serves a model, so no such row.
     const api = await summary('quota-api-main', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
@@ -2365,7 +2367,7 @@ test('Summary and quota guidance follow effective locality, not a chat slot’s 
         localRoutingMode: 'fallback', mainModel: 'claudexor::codex=gpt-test', fallbackModel: 'openai/gpt-5.6-luna', automaticModels: [] });
     assert.equal(row(mixed, 'Main model'), 'Codex · gpt-test');
     assert.match(row(mixed, 'Fallback'), /^Local · weights\.gguf/);
-    assert.equal(row(mixed, 'When quota runs out'), 'Tries the Fallback, then waits for the reset');
+    assert.match(row(mixed, 'When quota runs out'), /available Codex credits .* with your permission\. .*tries the Fallback models before waiting for the reset/);
     const labelled = await summary('local-value-label', { mainModel: 'claudexor::claude=studio-suffix (local)', automaticModels: [] });
     assert.match(row(labelled, 'Main'), /^Claude Code · studio-suffix \(local\) · Auto rotation/);
     assert.notEqual(row(labelled, 'When quota runs out'), '', 'the suffix alone does not bypass subscription quota');
@@ -2803,6 +2805,7 @@ test('Budget asks no API limits where a Kimi Code key is the only access, and ke
     assert.ok(closed(alone.budget), 'the API limits stand closed');
     assert.match(alone.budget, /Optional with a membership key/);
     assert.match(alone.budget, /Kimi Code membership<\/h3>[\s\S]*?Ouroboros knows no price or remaining quota for it[\s\S]*?you try again after the reset/);
+    assert.doesNotMatch(alone.budget, /Subscription quota|Codex credits/, 'membership alone never claims Codex credits');
     assert.equal(held(alone.budget), false, 'Continue is open with blank limits');
     assert.ok(reachedSummary(alone.after), 'blank limits do not stop Continue');
     assert.match(alone.after, /Waits for you to try again after the reset/);

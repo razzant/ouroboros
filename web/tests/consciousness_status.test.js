@@ -133,9 +133,11 @@ test('the money of the last 24 hours, and the three last wakes in the Dashboard\
     const snapshot = (bg) => normalizeConsciousness(bg, { enabled: true });
     // A whole-dollar limit reads in whole dollars, the spend rounded up (storage_format.js `formatLimitUsd`).
     assert.equal(allowanceText(snapshot({ spent_24h_usd: 1.5, daily_usd: 20 })), '$2 of $20 in the last 24 hours');
-    // What the number leaves out is said after it in words, where a floor sign stood before it.
+    // A partly priced row can already contribute to the total; call out the missing coverage, not the whole row.
     assert.equal(allowanceText(snapshot({ spent_24h_usd: 1.5, daily_usd: 20, unknown_unmetered: 2 })),
-        '$2 of $20 in the last 24 hours; 2 calls without a known price are not counted');
+        '$2 of $20 in the last 24 hours. For 2 usage records without a complete price, only known amounts count.');
+    assert.equal(allowanceText(snapshot({ spent_24h_usd: 1.5, daily_usd: 20, unknown_unmetered: 1, allowance_open_rows: 1 })),
+        '$2 of $20 in the last 24 hours. For 1 usage record without a complete price, only known amounts count. The total may change as accounting settles.');
     assert.equal(allowanceText(snapshot({ daily_usd: 20 })), '', 'an unknown spend is unknown, never $0');
     const wakes = normalizeConsciousness({ recent_wakes: [
         { started_at: at(13, 52), summary: 'Reminded about the Swarm question', phase: 'done', ended_at: at(13, 53) },

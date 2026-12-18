@@ -28,6 +28,7 @@ def plan_capability(gateway: Any, catalog: dict, entry: dict, *, promotion: bool
 def route_health(
     gateway: Any, route_id: str, shape: DelegatedRunShape, *, route_model: str = "",
     pinned_profile: str = "", catalog: Optional[Mapping[str, Any]] = None,
+    for_dispatch: bool = False, ctx: Any = None,
 ) -> tuple[str, str]:
     """Check the requested access/marker shape, not aggregate doctor health.
 
@@ -67,7 +68,14 @@ def route_health(
         return "engine_rejects_delegated_marker", ""
     if family := family_admission(gateway, route_model):
         return family, ""
-    _exhausted, reset_at = _exhausted_window(gateway, route_id, route_model, pinned_profile)
+    window, reset_at = _subscription_window(gateway, route_id, route_model, pinned_profile, pure_quota=for_dispatch)
+    if for_dispatch and window == "exhausted" and reset_at:
+        from ouroboros.claudexor_credit_dispatch import approval_for_send
+
+        # At least one login's whole quota is spent and a live consent covers
+        # the route. The engine still admits the paid start, or refuses typed.
+        if approval_for_send(gateway, route_id, route_model, pinned_profile, ctx=ctx, require_eligible=True) is not None:
+            return "", ""
     return "", reset_at
 
 
@@ -138,7 +146,8 @@ def check_start_route(ctx: Any, gateway: Any, route: Any, authority: Any, retry_
     if catalog is None:
         catalog = gateway.agent_capabilities()
     unavailable, reset_at = route_health(gateway, route.route_id, authority, route_model=route.model,
-                                         pinned_profile=route.profile_id, catalog=catalog)
+                                         pinned_profile=route.profile_id, catalog=catalog,
+                                         for_dispatch=not retry_token, ctx=ctx)
     resolution = resolve_subagent_executor("harness", route=route, unavailable_reason=unavailable, reset_at=reset_at)
     if not resolution.blocked:
         return None, catalog
@@ -155,6 +164,12 @@ def check_start_route(ctx: Any, gateway: Any, route: Any, authority: Any, retry_
 
 def _exhausted_window(gateway: Any, route_id: str, route_model: str = "",
                       pinned_profile: str = "") -> tuple[bool, str]:
+    state, reset_at = _subscription_window(gateway, route_id, route_model, pinned_profile)
+    return state in ("exhausted", "cooldown"), reset_at
+
+
+def _subscription_window(gateway: Any, route_id: str, route_model: str, pinned_profile: str,
+                         *, pure_quota: bool = False) -> tuple[str, str]:
     """Read exact engine scope; no host aliases, prefix table or monetary admission.
 
     A legacy/unhonored selector supplies observations, not exact availability.
@@ -165,10 +180,10 @@ def _exhausted_window(gateway: Any, route_id: str, route_model: str = "",
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     if not callable(getattr(gateway, "quota_state", None)):
-        return False, ""
+        return "unknown", ""
     try:
         value = read_quota(gateway, model=route_model or None)
     except ClaudexorUnavailable:
-        return False, ""
-    verdict = quota_availability(value, route_id, model=route_model or None, profile=pinned_profile)
-    return verdict["state"] in ("exhausted", "cooldown"), verdict.get("resets_at") or ""
+        return "unknown", ""
+    verdict = quota_availability(value, route_id, model=route_model or None, profile=pinned_profile, pure_quota=pure_quota)
+    return verdict["state"], verdict.get("resets_at") or ""

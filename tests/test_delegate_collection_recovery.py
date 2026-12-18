@@ -138,6 +138,80 @@ def test_public_wait_delivers_verified_local_output_without_any_gateway(tmp_path
     assert not current.run(tmp_path, entry.run_id).output_consumed
 
 
+@pytest.mark.parametrize("credits", [True, False], ids=["credit-bill", "included-zero"])
+def test_abandoned_review_retries_only_its_retained_terminal_bill(tmp_path, monkeypatch, credits):
+    from ouroboros import usage_accounting, usage_store
+    from ouroboros.delegate_custody_usage import session_attempt_id
+    from ouroboros.review_operation import _attach_only_run
+    from ouroboros.review_substrate import ReviewRequest, ReviewRouteKind, ReviewSlot
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import write_task_result
+    from tests.test_review_operation_collection import ObservingGateway, PASS
+
+    group = {"billing_group_id": "original-work", "billing_group_limit_usd": 20.0,
+             "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "cap-1"}
+    write_task_result(tmp_path, "original-root", "completed", billing_group=group)
+    entry = started(tmp_path, rid=f"run-attach-bill-{credits}", source="review_substrate_commit", category="commit_review_review",
+                    root_task_id="original-root", review_wave_id="wave", review_slot_id="critic")
+    detail = terminal(entry.run_id, text=PASS)
+    cash = 0.37 if credits else 0.0
+    detail["summary"]["spendUsd"] = cash
+    if credits:
+        detail["attemptExecution"] = [{"attemptId": "a01", "usageCost": {"cashKnowledge": "exact", "cashUsd": cash},
+                                      "creditAdmissions": [{"client": "review", "harnessId": "codex",
+                                                            "profileId": "profile", "payerId": "payer"}]}]
+    book, calls, source_reads = usage_accounting.record_subscription_session, [], []
+    verify = body._read_source
+
+    def write(run_id, **kw):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise StoreBusy("synthetic ledger contention", reason="contention")
+        return book(run_id, **kw)
+
+    def read(root, row, ref):
+        source_reads.append(ref)
+        return verify(root, row, ref)
+
+    def offline():
+        pytest.fail("retry of retained money must not open the engine")
+
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", write)
+    monkeypatch.setattr(body, "_read_source", read)
+    invocation = {"invocation_id": entry.invocation_id, "run_id": entry.run_id}
+    reads = []
+    gateway = ObservingGateway(detail, reads)
+    gateway.engine_ref = None
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
+    request = ReviewRequest(surface="scope_review", task_id=entry.task_id, goal="Review evidence")
+    slot = ReviewSlot(entry.review_slot_id, "codex", route=ReviewRouteKind.AGENT_SESSION)
+    observer = SimpleNamespace(task_id=entry.task_id, pending_events=[])
+    actor = _attach_only_run(tmp_path, request, slot, "collect-op", entry.run_id, invocation, observer)
+    assert actor.status == "ok" and actor.raw_text == PASS
+    assert actor.usage["cost_disclosed_usd"] == cash and actor.usage["collection"] == "attach_only_observation"
+    assert actor.usage["cost"] is None and actor.usage["cost_final"] is False
+    (event,) = [row["usage"] for row in observer.pending_events if row["type"] == "llm_usage"]
+    assert (event["cost"], event["cost_known"], event["cost_final"]) == (None, False, False)
+    assert reads == [("get_run", entry.run_id), ("close",)]
+    held = current.run(tmp_path, entry.run_id)
+    assert held.terminal_source and not held.settled and not held.ledger_recorded
+    assert custody.reconcile_orphaned_runs(tmp_path, {entry.task_id}, gateway_factory=offline) == []
+    assert not source_reads, "the live review owner still owns the terminal"
+
+    outcome, = custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=offline)
+    assert outcome["settled"] is True and outcome["ledger_recorded"] is True
+    assert custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=offline) == []
+    settled = current.run(tmp_path, entry.run_id)
+    assert source_reads == [held.terminal_source] == [settled.terminal_source]
+    assert calls == [entry.run_id] * 2
+    assert not (settled.output_consumed or settled.output_source or settled.patch_disposed)
+    with usage_store.read(tmp_path) as txn:
+        row = txn.attempt(session_attempt_id(entry.run_id))
+        assert (row["cost_usd"], row["cost_final"], row["review_wave_id"], row["review_slot_id"]) == (cash, True, "wave", "critic")
+        assert row["root_task_id"] == entry.root_task_id and row.get("attempt_execution") == detail.get("attemptExecution")
+        assert {key: row[key] for key in group} == group
+
+
 @pytest.mark.parametrize("source", ["missing", "incomplete"])
 def test_public_wait_still_reads_engine_when_full_local_source_is_unavailable(tmp_path, monkeypatch, money, source):  # noqa: F811
     """Its run ended with an incomplete local source, or a wake for another reason (here its inspection time) finds

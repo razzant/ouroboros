@@ -1838,6 +1838,76 @@ def test_a_selected_model_name_outlives_a_read_that_moves_its_own_row_and_change
         expect(rows.filter(has_text="Model B").locator("td").nth(2)).to_have_text(f"${cost:.2f}")
 
 
+@pytest.mark.parametrize("width", [390, 1200])
+def test_account_credit_counts_are_readable_with_the_same_profile_and_two_payers(ui, width):
+    from playwright.sync_api import expect
+
+    from tests.test_subscription_setup_browser import capture_window_themes
+
+    page, _ = _open(ui, width=width)
+    profile = "long-synthetic-account-profile"
+    payers = [letter * 58 + "a12123" for letter in "ab"]
+    view = {"period": "24h", "available": True, "models": [], "account_credits": [
+        {"harness": "codex", "profile": profile, "payer": payer, "admissions": count}
+        for payer, count in zip(payers, (3, 1))]}
+    totals = _breakdown({})
+
+    def period(route):
+        if urlparse(route.request.url).query.startswith("period="):
+            route.fulfill(json={"period": view})
+        else:
+            totals(route)
+
+    page.route("**/api/cost-breakdown*", period)
+    read_costs = _answers("/api/cost-breakdown")
+
+    def read_period(response):
+        return read_costs(response) and urlparse(response.url).query.startswith("period=")
+
+    _nav(page, "dashboard", width)
+    with page.expect_response(read_period) as read:
+        page.locator('[data-dashboard-tab="costs"]').click()
+    _applied(page, read)
+    section = page.locator(".costs-period-credits").locator("..")
+    table = section.locator("table")
+    expect(table.locator("tbody tr")).to_have_count(2)
+    labels = [f"codex · {profile} · …{payer[-7:]}" for payer in payers]
+    expect(table.locator("tbody td:nth-child(1)")).to_have_text(labels)
+    expect(table.locator("tbody td:nth-child(2)")).to_have_text(["3", "1"])
+    expect(section.locator(".costs-copy")).to_contain_text("whether a charge occurred")
+    expect(page.locator(".costs-period-note")).to_have_text("No entries in the model breakdown for this period.")
+    # The negative margin used to overlap the title even at 1200 px; at 390 px both counts and their heading fell below.
+    geometry = section.evaluate("""section => {
+        const rect = el => el.getBoundingClientRect();
+        const table = section.querySelector('table');
+        const [heading, note] = section.children;
+        const bounds = rect(section);
+        return {
+            copyClearsHeading: rect(note).top > rect(heading).bottom,
+            tableFits: rect(table).left >= bounds.left - 1 && rect(table).right <= bounds.right + 1,
+            rows: Array.from(table.rows, ({cells: [name, count]}) => ({
+                beside: Math.abs(rect(name).top - rect(count).top) <= 1 && rect(name).right <= rect(count).left + 1,
+                fits: name.scrollWidth <= name.clientWidth + 1 && count.scrollWidth <= count.clientWidth + 1,
+                right: rect(count).right,
+            })),
+        };
+    }""")
+    assert geometry["copyClearsHeading"] and geometry["tableFits"], geometry
+    assert all(row["beside"] and row["fits"] and abs(row["right"] - geometry["rows"][0]["right"]) <= 1
+               for row in geometry["rows"]), geometry
+    capture_window_themes(page, f"credits-costs-{width}", subject=section)
+
+    first_label = table.locator("tbody td").filter(has_text=labels[0])
+    first_label.evaluate(_SELECT)
+    view["account_credits"][1]["admissions"] = 4
+    view["account_credits"].reverse()
+    with page.expect_response(read_period) as read:
+        page.locator("#btn-refresh-costs").evaluate("button => button.click()")
+    _applied(page, read)
+    expect(table.locator("tbody td:nth-child(2)")).to_have_text(["4", "3"])
+    assert page.evaluate(_HELD) == [labels[0], True, True, True]
+
+
 def test_a_selection_in_the_period_card_outlives_refresh_in_its_cache_writes_and_its_models(ui):
     from playwright.sync_api import expect
 

@@ -7720,12 +7720,13 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-period-parts dt > i { flex: none; width: 8px; height: 8px; border-radius: 2px; }
 .costs-period-parts dd { margin: 0 0 0 auto; color: var(--text-primary); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .costs-period-subtitle { margin: var(--space-2) 0 0; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
+.costs-period-subtitle + .costs-copy { margin-block: var(--space-1); }
 [data-cost-class="cache_write"] { background: var(--chart-series-2); }  /* only the bar and swatch marks carry it */
 [data-cost-class="cache_read"] { background: var(--chart-series-2); opacity: 0.42; }  /* older WebKit has no color-mix() */
 [data-cost-class="output"] { background: var(--chart-series-3); }
 [data-cost-class="uncached_input"] { background: var(--text-meta); }
 [data-cost-class="unclassified"], [data-cost-class="unsplit"] { background: var(--text-meta); opacity: 0.4; }  /* outside the four classes */
-.costs-period-writes td:first-child { overflow-wrap: anywhere; }
+.costs-period-writes td:first-child, .costs-period-credits td:first-child { overflow-wrap: anywhere; }
 .costs-period-upstreams { margin-top: var(--space-1); }
 .costs-period-upstream-table td:first-child { overflow-wrap: anywhere; }
 .costs-route-prefs { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
@@ -7822,19 +7823,21 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    way): three columns there cut a name to its first letters and push the tab sideways. A name longer than its line
    still ends in an ellipsis in place. A breakdown keeps its three columns down to a 26rem tab body, where its name
    keeps about 7.5rem beside the calls and the amount with its one-line note (the pane beside the section's list is
-   wider; a phone's tab body is narrower); the period's writes, four figures wide, stack from 480px. */
+   wider; a phone's tab body is narrower); the period's writes, four figures wide, stack from 480px. The two-column
+   account credits table fits as a table, with the count beside its account. */
 @container dashboard (max-width: 26rem) {
-    .cost-table, .cost-table :is(thead, tbody, th, td) { display: block; }
-    .cost-table tr {
+    .cost-table:where(:not(.costs-period-credits)),
+    .cost-table:where(:not(.costs-period-credits)) :is(thead, tbody, th, td) { display: block; }
+    .cost-table:where(:not(.costs-period-credits)) tr {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
         column-gap: var(--space-3);
         border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04);
     }
-    .cost-table thead tr { border-bottom-color: var(--divider); }
-    .cost-table :is(th, td) { border-bottom: 0; }
-    .cost-table tr > :first-child { grid-column: 1 / -1; }
-    .cost-table tr > :nth-child(2) { text-align: left; }
+    .cost-table:where(:not(.costs-period-credits)) thead tr { border-bottom-color: var(--divider); }
+    .cost-table:where(:not(.costs-period-credits)) :is(th, td) { border-bottom: 0; }
+    .cost-table:where(:not(.costs-period-credits)) tr > :first-child { grid-column: 1 / -1; }
+    .cost-table:where(:not(.costs-period-credits)) tr > :nth-child(2) { text-align: left; }
     .cost-table .cost-cell-name { width: auto; max-width: none; padding-bottom: 0; }
     .cost-table .cost-cell-note { white-space: normal; }
 }

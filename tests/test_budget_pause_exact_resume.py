@@ -663,6 +663,7 @@ def test_owner_resume_renews_only_the_same_wake_and_consumption_keeps_its_new_ce
     from ouroboros import budget_pause, owner_wait, task_pacing, usage_accounting as ua
     from ouroboros.consciousness_allowance import allowance_window, resumed_allowance
     from ouroboros.task_results import load_task_result
+    from ouroboros.usage_admission import optional_paid_dispatch_allowed
 
     queue, task, metadata = _daily_wake_pause(tmp_path, monkeypatch)
     # $17 of $22 in the rolling window after this recorded charge; $4 belongs to this wake's tree.
@@ -699,6 +700,7 @@ def test_owner_resume_renews_only_the_same_wake_and_consumption_keeps_its_new_ce
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     messages, usage = [], {}
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="own-wake", root_task_id="own-wake",
+                                      category="consciousness", consciousness_cause="own",
                                       root_cost_ceiling_usd=4.0, root_limit_usd=20.0)):
         _, _, _, _, round_idx, _ = budget_pause.resume_paused_loop(
             SimpleNamespace(_ctx=ctx), state_blob, messages, {}, usage, set(), budget_remaining_usd=100.0)
@@ -706,6 +708,14 @@ def test_owner_resume_renews_only_the_same_wake_and_consumption_keeps_its_new_ce
         # $1.25 on this actor + $2.75 on its child + $5 granted: the $3 the total budget leaves is no part of the ceiling.
         assert ctx._cost_ceiling.ceiling_usd == 9.0
         assert "$5.00" in messages[-1]["content"] and "total budget leaves $3.00" in messages[-1]["content"]
+        assert ua.current_usage_scope().root_cost_ceiling_usd == 4.0
+        assert optional_paid_dispatch_allowed(ctx), "the consumed renewal supersedes the scope's stale $4 producer cap"
+        with monkeypatch.context() as control:
+            control.setattr("ouroboros.consciousness_allowance.get_consciousness_daily_usd", lambda: 17.0)
+            assert not optional_paid_dispatch_allowed(ctx), "the $9 wake ceiling does not lift the daily allowance"
+        with monkeypatch.context() as control:
+            control.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 17.0)
+            assert not optional_paid_dispatch_allowed(ctx), "the $9 wake ceiling does not lift the global cap"
         assert task_pacing.restore_cost_ceiling(ctx, state_blob.get("cost_ceiling")).ceiling_usd == 9.0
     assert allowance_window(tmp_path)["settled_usd"] == 17.0
     assert resumed_allowance(load_task_result(tmp_path, "own-wake")) == {

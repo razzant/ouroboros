@@ -235,7 +235,7 @@ def test_a_late_execution_never_borrows_another_waves_projection(tmp_path, monke
 
     monkeypatch.setattr(cfg, "reviewer_slot_last_executions", lambda: pytest.fail("the shared projection was read"))
     record = _record(tmp_path)
-    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a", usage={
+    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [_raw("a", "a", parts=BOTH, operation_id="a", cost_usd=None, usage={
         "delegated_route": "codex", "resolved_model": "gpt-served", "delegated_run_id": "run-a"})])
     seat = settled["rows"][0]
     assert seat["status"] == "responded" and seat["effective"]["route"] == "agent_session:codex"

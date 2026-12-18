@@ -568,7 +568,12 @@ def check_promoted_project_quota_continue(tmp_path, monkeypatch, case):
         monkeypatch.setattr("ouroboros.llm_claudexor._note_limit_failure", lambda _problem: None)
         detail = {"id": "accepted-op", "state": "failed",
                   "dispatch": {"state": "not_started" if case == "accepted-not-started" else "unknown"}}
-        refusal = _ModelInvocation.error(SimpleNamespace(operation_id="accepted-op", role="main"), refusal.problem, detail)
+        invocation = _ModelInvocation(
+            {"usage_model": "claudexor::codex=model"}, {"source": "codex", "account": {"mode": "auto"}},
+            {"model_role": "main"},
+        )
+        invocation.operation_id = "accepted-op"
+        refusal = invocation.error(refusal.problem, detail)
     if case in {"caller-classified", "generic-429"}:
         refusal.task_resource_wait_reason = "quota"
     refusal.physical_attempt_capture = PhysicalAttemptCapture(

@@ -679,13 +679,13 @@ def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
 
 
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
-    """Release a marked attempt only after a typed pre-dispatch transport fact."""
+    """Release on typed no-dispatch proof; a lost CAS is not success unless already released."""
     if not is_pre_dispatch_transport_failure(exc):
         return False
     from ouroboros.usage_accounting import _transition
 
     try:
-        _transition(
+        row = _transition(
             reservation,
             "released",
             _allow_dispatched_release=True,
@@ -695,7 +695,7 @@ def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expect
     except Exception:
         log.exception("Failed to release pre-dispatch physical attempt")
         return False
-    return True
+    return row["state"] == "released"
 
 
 def _provider_error_type(error: BaseException, capture: Any) -> str:

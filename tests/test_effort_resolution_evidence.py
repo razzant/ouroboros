@@ -247,7 +247,7 @@ def test_late_model_result_keeps_only_exact_attempt_effort_evidence(tmp_path, mo
         def get_operation(operation, **kwargs):
             assert operation == "exact-operation"
             calls.append("read_operation")
-            return {"state": "succeeded", "dispatch": {"state": "response_received"},
+            return {"id": "exact-operation", "state": "succeeded", "dispatch": {"state": "response_received"},
                     "response": {"state": "ready", "ref": {"sha256": "fixture-ref"}}}
 
         def get_result(operation, **kwargs):

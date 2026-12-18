@@ -750,9 +750,13 @@ def test_pre_dispatch_admission_preserves_the_pool_code(tmp_path, fake_route, mo
     from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
     from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
 
-    monkeypatch.setattr(
-        subagents, "route_health",
-        lambda gateway, route_id, shape, *, route_model="", pinned_profile="": ("credential_pool_exhausted", ""))
+    def health_reply(reply):
+        def route_health(gateway, route_id, shape, *, route_model="", pinned_profile="", for_dispatch):
+            assert for_dispatch is True
+            return reply
+        return route_health
+
+    monkeypatch.setattr(subagents, "route_health", health_reply(("credential_pool_exhausted", "")))
     executor = AgentSessionReviewExecutor(
         ReviewAssignment(request=_agent_request(), slot=_agent_slot(),
                          call_id="c-pool", call_type="scope_review",
@@ -765,9 +769,7 @@ def test_pre_dispatch_admission_preserves_the_pool_code(tmp_path, fake_route, mo
     assert pool.value.reset_at == ""
 
     # Dated, reason-empty shape (the ordinary spent window): unchanged path.
-    monkeypatch.setattr(
-        subagents, "route_health",
-        lambda gateway, route_id, shape, *, route_model="", pinned_profile="": ("", "2030-03-03T00:00:00Z"))
+    monkeypatch.setattr(subagents, "route_health", health_reply(("", "2030-03-03T00:00:00Z")))
     custody._CUSTODY.clear()
     executor = AgentSessionReviewExecutor(
         ReviewAssignment(request=_agent_request(), slot=_agent_slot(),
@@ -1282,71 +1284,112 @@ def test_session_strict_wallet_refusal_blocks_start_request(tmp_path, fake_route
     assert "acceptance wallet unavailable" in result.actors[0]["error"]
     assert fake_route.instances[0].start_requests == []
 
-def test_late_worker_uses_its_captured_stamp_after_caller_restores_context(
-    tmp_path, fake_route, monkeypatch,
-):
+def _review_start_after_caller_returns(tmp_path, fake_route, monkeypatch, *, expired):
     import time
-    from ouroboros import review_custody, review_execution, review_substrate
+    from ouroboros import model_wait, review_custody, review_execution, review_substrate, review_wave
 
     entered, release = threading.Event(), threading.Event()
-    stamped, finished = threading.Event(), threading.Event()
-    original = FakeGateway.find_project_id
+    closed = threading.Event()
+    find_project = FakeGateway.find_project_id
+    start_run = FakeGateway.start_run
     original_close = FakeGateway.close
+    start_observed = review_wave.start_observed
     clock_start = time.monotonic()
+    stamps, posts, workers = [], [], []
+    ctx = SimpleNamespace(_review_paid_stamp=lambda: stamps.append("captured"))
 
     def logical_now(*_args):
-        # Expire only after the worker reaches the transport. A 20ms wall-clock
-        # race can return before that point on a loaded runner, testing startup
-        # latency instead of whether a late physical send retains its stamp.
-        return clock_start + (1.0 if entered.is_set() else 0.0)
+        return clock_start + (1.0 if expired and entered.is_set() else 0.0)
 
-    for module in (review_custody, review_execution, review_substrate):
+    for module in (model_wait, review_custody, review_execution, review_substrate):
         monkeypatch.setattr(module, "monotonic_now", logical_now)
 
     def delayed_find(self, root):
-        entered.set()
-        # 10s, not 2s: this gate opens only after the caller's run_review_request
-        # returns, and on a loaded CI runner that return itself exceeded 2s — the
-        # worker then died here, never stamped, and leaked a live _ACTIVE entry
-        # into the next (equal-key) test.  Drain/gate bounds are coarse on purpose.
-        assert release.wait(10)
-        return original(self, root)
+        if expired:
+            entered.set()
+            assert release.wait(10)
+        return find_project(self, root)
+
+    def observed_start(self, request, **kwargs):
+        posts.append((ctx._review_paid_stamp is None, tuple(stamps)))
+        return start_run(self, request, **kwargs)
 
     def observed_close(self):
         original_close(self)
-        finished.set()
+        closed.set()
+
+    # Join the real worker's future: gateway close can precede actor publication.
+    def observed_worker(fn, *args, **kwargs):
+        if kwargs.get("name") != "ouroboros-review-scope_review-scope_slot_1":
+            return start_observed(fn, *args, **kwargs)
+
+        def run_after_restore(*args):
+            # In the positive case even construction of the worker's assignment
+            # must read the captured stamp, after the caller's context is cleared.
+            entered.set()
+            assert release.wait(10)
+            return fn(*args)
+
+        worker = start_observed(fn if expired else run_after_restore, *args, **kwargs)
+        workers.append(worker)
+        return worker
 
     monkeypatch.setattr(FakeGateway, "find_project_id", delayed_find)
+    monkeypatch.setattr(FakeGateway, "start_run", observed_start)
     monkeypatch.setattr(FakeGateway, "close", observed_close)
-    ctx = SimpleNamespace(_review_paid_stamp=stamped.set)
-    result = run_review_request(
-        _agent_request(), slots=[_agent_slot(timeout_sec=0.02)],
-        drive_root=tmp_path, llm=FakeLLM(), usage_ctx=ctx,
+    monkeypatch.setattr(review_wave, "start_observed", observed_worker)
+    # A spent caller drain leaves the live slot alone. In the expired case,
+    # keep the old stimulus: logical expiry once the worker reaches preparation.
+    request = _agent_request(
+        task_id="t-expired-stamp" if expired else "t-late-stamp",
+        drain_deadline=None if expired else time.monotonic(),
     )
-    assert entered.is_set() and result.actors[0]["status"] == "error"
-    ctx._review_paid_stamp = None  # mirrors review_skill's finally restoration
-    release.set()
-    # 10s bounds (were 2s): these are drain waits on the released worker, not
-    # discrimination margins — on a loaded CI runner the 2s bound tripped while
-    # the worker was healthily mid-flight, and the still-live worker then
-    # poisoned the next equal-key test (its run joined this _ACTIVE entry and
-    # posted zero starts of its own).
-    assert stamped.wait(10), "the late physical start must retain its original wave stamp"
-    assert finished.wait(10), "the delayed worker must not leak into the next test"
-    # Gateway close precedes the substrate's final actor publication by a few
-    # instructions. Wait for process-local custody too, otherwise the following
-    # equal-content test can legitimately join this late actor.
-    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _attempt_key
+    slot = _agent_slot(timeout_sec=0.02 if expired else 10.0)
+    key = review_custody._attempt_key(request, slot)
+    try:
+        result = run_review_request(
+            request, slots=[slot], drive_root=tmp_path, llm=FakeLLM(), usage_ctx=ctx,
+        )
+        assert entered.wait(10), "the review worker never reached the held launch path"
+        with review_custody._ACTIVE_LOCK:
+            entry = review_custody._ACTIVE[key]
+        observer = result.actors[0]
+        assert observer["operation_id"] == entry.operation_id
+        assert observer["operation_state"] == ("in_flight" if expired else "pending_dispatch")
+        assert stamps == posts == []
+    finally:
+        ctx._review_paid_stamp = None  # mirrors review_skill's finally restoration
+        release.set()
+        for worker in workers:
+            worker.result(timeout=10)
 
-    key = _attempt_key(_agent_request(), _agent_slot(timeout_sec=0.02))
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        with _ACTIVE_LOCK:
-            if key not in _ACTIVE:
-                break
-        time.sleep(0.005)
-    else:
-        raise AssertionError("the delayed review worker did not settle its custody")
+    assert len(workers) == 1 and closed.is_set()
+    with review_custody._ACTIVE_LOCK:
+        assert key not in review_custody._ACTIVE
+    assert entry.actor.operation_id == observer["operation_id"]
+    starts = [start for gateway in fake_route.instances for start in gateway.start_requests]
+    return entry.actor, stamps, posts, starts
+
+
+def test_late_worker_uses_its_captured_stamp_after_caller_restores_context(
+    tmp_path, fake_route, monkeypatch,
+):
+    actor, stamps, posts, starts = _review_start_after_caller_returns(
+        tmp_path, fake_route, monkeypatch, expired=False,
+    )
+    assert len(starts) == 1 and actor.status == "ok"
+    assert stamps == ["captured"]
+    assert posts == [(True, ("captured",))], "one late POST must see the restored caller and its own stamp"
+
+
+def test_expired_worker_does_not_stamp_or_start_after_caller_restores_context(
+    tmp_path, fake_route, monkeypatch,
+):
+    actor, stamps, posts, starts = _review_start_after_caller_returns(
+        tmp_path, fake_route, monkeypatch, expired=True,
+    )
+    assert stamps == posts == starts == []
+    assert (actor.failure_code, actor.operation_state) == ("deadline_exhausted", "not_dispatched")
 
 def test_degraded_row_status_reaches_the_engine_whose_refusal_stays_typed(tmp_path, fake_route):
     """cx-delegation sprint (owner 7=A, «статус обманывает»): the doctor's

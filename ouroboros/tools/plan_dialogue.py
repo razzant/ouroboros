@@ -688,6 +688,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             coverage[sid]["delivery"] = ("delegated_session" if slot_is_session(slot) else
                                          "native_retrieving" if slot_retrieves(slot) else "packet")
     return {"slot_messages": messages, "slot_session_tasks": tasks, "slot_prompt_chars": lengths,
+            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in api},
             "dialogue_delivery": coverage, "continuation_restarted": restarted,
             "native_mandatory_read_chars": native_mandatory_chars,
             "request_policy": {"output_contract": contract,

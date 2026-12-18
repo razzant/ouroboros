@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial
@@ -37,7 +38,7 @@ _READ_ONLY_EXECUTION = ({}, {"isolation": "envelope", "delegated": False},
 _READ_ONLY_BODY_KEYS = frozenset({"prompt", "instructions", "authPreference", "mode", "scope", "harnesses",
                                   "primaryHarness", "access", "execution", "model", "effort", "credentialProfileId",
                                   "maxSeconds", "continueFrom", "continueCarrier", "processingPreference",
-                                  "promptCacheTtl", "reasoningMode", "strictModel"})
+                                  "promptCacheTtl", "reasoningMode", "strictModel", "creditApproval"})
 _WRITE_BINDINGS = ("execution_root", "snapshot_id", "execution_binding_fingerprint", "capture_id", "snapshot_task_id",
                    "thread_id", "resource_ref", "promotion", "authority_ceiling")
 
@@ -248,24 +249,30 @@ class StartHeld(OwnerPauseRefused):
 
 
 @contextmanager
-def _admit_start(root, task_id, iid):
+def _admit_start(root, task_id, iid, *, wait=True):
     """Hold the actor's decision lock across the handoff, after re-reading this request.
 
     It is taken before the root's launch admission, the order a START_REQUESTED claim
     already uses, so a sibling's claim delays this start and never refuses it. Contention
     past the lock's bound or a busy store is ``custody_busy``; any other failure is
     ``custody_unreadable``. Both leave the request pending and send nothing.
+    A final paid admission passes ``wait=False`` and retries contention off both locks.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros import store
     from ouroboros.delegate_invocation import _read
+    from ouroboros.owner_pause import LaunchBusy
 
     with ExitStack() as admission:
         try:
-            admission.enter_context(custody.actor_decision_lock(root, task_id))
+            admission.enter_context(custody.actor_decision_lock(root, task_id, wait=wait))
             with store.open_store(root, write=False) as txn:
                 record = _read(txn, iid) or {}
         except (custody.ActorDecisionLockUnavailable, store.StoreBusy) as exc:
+            if not wait and exc.reason == "contention":
+                if isinstance(exc, store.StoreBusy):
+                    raise
+                raise LaunchBusy("contention") from exc
             busy = getattr(exc, "reason", "") == "contention" or isinstance(exc, store.StoreBusy)
             raise StartHeld(BUSY if busy else UNREADABLE) from exc
         except Exception as exc:
@@ -412,6 +419,25 @@ def _owner_ended(row):
         source in TECHNICAL_CANCEL_SOURCES or origin.get("reason") == "server_shutdown")
 
 
+def _read_only_credit_field(record, body):
+    """Recognize the frozen V1 payment field; never consult or refresh consent during Resume."""
+    if "creditApproval" not in body:
+        return True
+    if (record.get("engine_ref") or body.get("authPreference") != "subscription"
+            or body.get("primaryHarness") != "codex" or body.get("harnesses") != ["codex"]):
+        return False
+    from ouroboros.claudexor_credits import wire_identifier
+
+    approval = body["creditApproval"]
+    if not isinstance(approval, dict) or set(approval) != {"client", "revisions"}:
+        return False
+    client, revisions = approval["client"], approval["revisions"]
+    return (isinstance(client, str) and bool(re.fullmatch(r"ouroboros-[0-9a-f]{32}", client))
+            and isinstance(revisions, list) and bool(revisions)
+            and all(wire_identifier(value, revision=True) for value in revisions)
+            and len(revisions) == len(set(revisions)))
+
+
 def _read_only_link(record, body, granted):
     """The exact request and its custody both say ask/readonly with no writable resource."""
     scope = body.get("scope") if isinstance(body, dict) else None
@@ -419,6 +445,7 @@ def _read_only_link(record, body, granted):
         isinstance(body, dict)
         and (body.get("access"), body.get("mode")) == ("readonly", "ask")
         and set(body) <= _READ_ONLY_BODY_KEYS
+        and _read_only_credit_field(record, body)
         and body.get("execution", {}) in _READ_ONLY_EXECUTION
         and isinstance(scope, dict) and scope.get("kind") == "project"
         and set(scope) <= {"kind", "root", "ephemeral"}

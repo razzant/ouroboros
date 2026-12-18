@@ -411,9 +411,9 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
                                record.get("input_files"))
     if (accepted := _accepted_retry(drive, retry_token, record, lineage)) is not None:
         return None, accepted  # the start the engine already holds: a receipt, never a second POST
-    if record.get("resume_decisions"):
+    if record.get("resume_decisions") or "creditApproval" in request_body:
         from ouroboros.delegate_resume import LOOKUP_ONLY
-        return None, _fail("delegate_start", LOOKUP_ONLY, "Resume accepted the unknown outcome. Only lookup is allowed.",
+        return None, _fail("delegate_start", LOOKUP_ONLY, "The earlier start is still unconfirmed. Only lookup is allowed.",
                            pending_invocation_id=retry_token, **service_gap_fact(record))
     execution = (request_body.get("execution")
                  if isinstance(request_body.get("execution"), dict) else {})

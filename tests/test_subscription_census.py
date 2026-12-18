@@ -133,6 +133,26 @@ def test_a_paid_key_route_of_the_same_id_never_gives_a_subscription_account_room
     assert _body(_payload([_profile("codex", "a")], rows[1:])) == "codex 1 not freshly read"
 
 
+def test_codex_roster_keeps_conflicting_undated_counters_separate_from_room_and_resets():
+    window = (1.0, FIVE_HOURS, {"id": "codex:primary", "resets_at": None, "cooldown_until": None,
+                                "applies_to_request_kinds": ["text"]})
+    legacy = _row("codex", "legacy", windows=[window])
+    secondary = (1.0, WEEK, {**window[2], "id": "codex:secondary"})
+    windows = [(0.31, FIVE_HOURS, window[2]), secondary]
+    mixed = _row("codex", "mixed", windows=windows)
+    confirmed = _row("codex", "confirmed", state="exhausted", windows=windows)
+    confirmed["availability"]["blocking_constraints"] = ["codex:secondary"]
+    rows = [legacy, mixed, confirmed, _row("codex", "ok", windows=[(0.2, WEEK)])]
+    profiles = [_profile("codex", profile) for profile in ("legacy", "mixed", "confirmed", "ok")]
+    result = census.build_census(_payload(profiles, rows), NOW)
+    assert result["codex"]["earliest_reset"] is None
+    assert census.body_text(result) == "codex 1 with room (7d 20% used, 1 of 1 measured), 1 at limit, 2 with conflicting quota evidence"
+    confirmed["availability"]["resets_at"] = "2026-11-22T12:00:00Z"
+    assert _body(_payload(profiles, rows)) == (
+        "codex 1 with room (7d 20% used, 1 of 1 measured), 1 at limit (earliest reset 22.11 12:00Z), "
+        "2 with conflicting quota evidence")
+
+
 @pytest.mark.parametrize("verification,failed", [("failed", True), ("expired", True), ("passed", False),
                                                  ("not_run", False), ("", False), (None, False)])
 def test_verification_failed_is_the_engines_literal_word_and_beats_a_quota_with_room(verification, failed):

@@ -492,9 +492,7 @@ def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path, task_
     The caller verifies the captured digest and identity after resolution.
     """
     base = pathlib.Path(drive_root)
-    if not base.is_absolute():
-        raise ValueError("observability drive_root must be an absolute path")
-    root = (base / OBSERVABILITY_DIR).resolve(strict=False)
+    root = _observability_dir(base)
     original = pathlib.Path(str(ref.get("path") or ""))
     try:
         path = original.resolve(strict=True)
@@ -1096,7 +1094,11 @@ def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str) -
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
         raise ValueError("observability call identity mismatch")
-    payload = read_blob_ref(drive_root, manifest.get("full_payload_ref"), task_id=task_id)
+    try:
+        payload = read_blob_ref(drive_root, manifest.get("full_payload_ref"), task_id=task_id)
+    except FileNotFoundError as exc:
+        exc.call_manifest_present = True  # the body's absence must not be mistaken for this call's absence
+        raise
     if manifest.get("call_type") == "llm_request" and isinstance(payload, dict) and "messages" in payload:
         payload.setdefault("send_messages", payload["messages"])
     ref = {"call_id": call_id, "manifest_ref": {"path": str(path), "call_id": call_id,

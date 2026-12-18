@@ -27,9 +27,9 @@ def accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "resolve_review_token_density", lambda *_a, **_kw: (1.0, "measured"))
     current = {"auto": "account-a", "calls": [], "windows": {"account-a": 200_000, "account-b": 800_000}}
 
-    def catalog(source, credential_profile_id=None, *, requested_model=None):
+    def catalog(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
         account = credential_profile_id or current["auto"]
-        current["calls"].append((source, credential_profile_id))
+        current["calls"].append((source, credential_profile_id, requested_model, for_dispatch))
         return {"source": source, "credentialProfileId": account, "accountFingerprint": f"identity-{account}",
                 "observedAt": ce.utc_now_iso(), "provenance": "owned exact transport metadata",
                 "models": [{"id": "exact-model", "contextWindow": current["windows"][account]}]}
@@ -51,7 +51,7 @@ def test_same_model_slots_keep_their_actual_distinct_capacity(accounts):
     slots = _slots()
     caps = per_slot_input_token_limits([MODEL, MODEL], slots=slots, output_reserve=16_000, tokenizer_margin=50_000)
     assert caps == {"review-a": 159_000, "review-b": 734_000}
-    assert {account for _source, account in accounts["calls"]} == {"account-a", "account-b"}
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 def test_plan_fit_excludes_only_the_small_account_of_same_model(accounts):
@@ -61,6 +61,7 @@ def test_plan_fit_excludes_only_the_small_account_of_same_model(accounts):
     accepted, rejected = plan_slot_fit(slots, prompt_chars=1_200_000)
     assert [slot.slot_id for slot in accepted] == ["review-b"]
     assert [row["slot_id"] for row in rejected] == ["review-a"]
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 def test_retrieving_seat_sizing_uses_frozen_role_pin_and_not_main(accounts):
@@ -73,6 +74,9 @@ def test_retrieving_seat_sizing_uses_frozen_role_pin_and_not_main(accounts):
     first = scope_window(MODEL, model_role="reviewer:scope-a", credential_profile_id="account-a")
     second = scope_window(MODEL, model_role="reviewer:scope-b", credential_profile_id="account-b")
     assert (first.window_tokens, second.window_tokens) == (200_000, 800_000)
+    assert accounts["calls"] == [
+        ("test-source", account, "exact-model", True) for account in ("account-a", "account-b")
+    ]
     # The brief's first-send bound scales the one review output budget by the
     # seat's own window (review_brief_coupling.first_send_bound): a quarter of
     # the small window, the full budget where the window has room for it.
@@ -93,7 +97,7 @@ def test_triad_fit_uses_the_already_frozen_rows(tmp_path, accounts, monkeypatch)
                                                "files", "diff", "file.py", tmp_path, slots=slots)
     assert prompt == "tiny prompt" and not refused
     assert captured[0]["review-a"] < captured[0]["review-b"]
-    assert {account for _source, account in accounts["calls"]} == {"account-a", "account-b"}
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 @pytest.mark.parametrize("mode", ["pin", "auto"])
@@ -110,6 +114,10 @@ def test_ack_is_reachable_after_fresh_binding_without_an_extra_fetch_and_stays_o
     assert b.source == "provider_metadata" and b.window_tokens == 800_000
     assert b.route_fp != a.route_fp
     assert len(accounts["calls"]) == calls + 2
+    assert accounts["calls"][calls:] == [
+        ("test-source", account if mode == "pin" else None, "exact-model", False)
+        for account in ("account-a", "account-b")
+    ]
 
 
 def test_explicit_capability_ack_passes_exact_options_through_existing_gateway(tmp_path, accounts, monkeypatch):

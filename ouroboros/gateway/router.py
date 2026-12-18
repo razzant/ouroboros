@@ -13,6 +13,8 @@ from typing import Any
 
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 
+from ouroboros.gateway.claudexor_credits import account_credits_routes
+
 
 def _kept_service_routes() -> list[BaseRoute]:
     """Activity › Background: the services tasks kept running and the owner's Stop of one launch."""
@@ -380,7 +382,7 @@ def collect_routes(
         Route("/api/claudexor/status", endpoint=api_claudexor_status, methods=["GET"]),
         Route("/api/claudexor/account-resets", endpoint=api_claudexor_account_reset, methods=["POST"]),
         Route("/api/claudexor/account-resets/{operation_id}", endpoint=api_claudexor_account_reset, methods=["GET"]),
-        *harness_maintenance_routes(), *engine_connection_routes(),
+        *harness_maintenance_routes(), *engine_connection_routes(), *account_credits_routes(),
         Route("/api/claudexor/quota/refresh", endpoint=api_claudexor_quota_refresh, methods=["POST"]),
         Route("/api/claudexor/wake", endpoint=api_claudexor_wake, methods=["POST"]),
         Route("/api/claudexor/restart", endpoint=api_claudexor_restart, methods=["GET", "POST"]),

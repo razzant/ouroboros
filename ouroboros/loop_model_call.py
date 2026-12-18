@@ -36,7 +36,7 @@ from ouroboros.extension_late_result import return_account, return_processing_pr
 from ouroboros.llm import LLMClient
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, skipped_denial, working_messages_on_model_switch
 from ouroboros.held_note_relay import revalidate_restored
-from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_SEND_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
+from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, REBOUND_SEND_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_candidate, _record_presend_fit_refusal,
                                          _run_emergency_address_pass, _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
@@ -275,7 +275,8 @@ def _run_cross_model_fallback_chain(
                 reached = candidate_failure
                 if candidate_failure:
                     announce()  # one-shot fallback when a stub transport bypasses physical_fit_predicate
-            kept = kept if skip and "words" in skip else turn_reason(accumulated_usage)  # an asked route's reason
+            if not (skip and "words" in skip) or accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
+                kept = turn_reason(accumulated_usage)  # a newer refusal of the host itself must stand too
             if withheld := accumulated_usage.get("_last_llm_route_withheld"):
                 deciding = deciding and {**deciding, "withheld": withheld}
             elif fresh and not restore_cause and (deciding is not None or restorable_provider_failure(failure_facts(accumulated_usage))):
@@ -354,7 +355,7 @@ def _run_cross_model_fallback_chain(
         kept_entry = failed is not None and not (answered or exhausted)
         restore_cause, skip, reached = False, None, failure_facts(accumulated_usage)  # the card superseded that walk's end
     if (msg is None and terminal_deferral is not None and not _own_wait()
-            and accumulated_usage.get("_last_llm_error_kind") != CODEX_CONTENT_POLICY_DENIED):
+            and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
             owner_wait="not_asked" if terminal_deferral is deferred and _asks_owner() else "not_allowed",
             fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped if "words" in row}])
@@ -437,18 +438,33 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
                 usage["_pending_transport_outcome"] = outstanding
     elif msg is None and (unasked := unasked_refusal_row(usage, model, use_local)):  # no configured route is asked
         emit_progress(unasked)
+    withheld = msg is None and usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
+    if withheld:
+        for key in (CONTEXT_REFUSAL_ROUND_KEY, RESOURCE_REFUSAL_KEY, "_acting_route_failure"):
+            usage.pop(key, None)  # older attempts stay recorded; their recovery rails cannot replace the current veto
+        if not usage.get("_pending_transport_outcome") and (unknown := round_unknown_attempt(usage, limit_ctx.round_idx)):
+            # A granted redial may have closed its wait before the fallback was withheld.
+            previous = (usage.get("transport_recovery") or {}).get("previous_attempt") or {}
+            keys = ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "provider_error_type",
+                    "operation_id", "model", "model_role", "observed_route", "request_ref")
+            same_attempt = bool((attempt_id := unknown.get("physical_attempt_id")) and previous.get("physical_attempt_id") == attempt_id)
+            usage["_pending_transport_outcome"] = (dict(previous) if same_attempt else
+                {**{k: unknown[k] for k in keys if k in unknown}, "outcome": "unknown"})
     if msg is None and declined_in_round(usage, limit_ctx.round_idx):  # a walk may have met the denial itself
         fenced = bool(unknown_after_denial(usage, limit_ctx.round_idx))
-        denial_round_end(usage, limit_ctx.round_idx, episode, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id, model=model,  # a kept refusal's card stays the round's
-                         held=not fenced and bool(usage.get(RESOURCE_REFUSAL_KEY) or getattr(ctx, "_deferred_resource_refusal", None)))  # else the unknown owns the end
-        return msg, model, use_local, context_fit_plan, active_context_mode, None  # no final reconciliation: it would enter a wait
+        denial_round_end(usage, limit_ctx.round_idx, None if withheld else episode,
+                         drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id, model=model,
+                         held=not (fenced or withheld) and bool(usage.get(RESOURCE_REFUSAL_KEY) or getattr(ctx, "_deferred_resource_refusal", None)))
+        if withheld and episode is not None:
+            reconcile(episode)  # the veto closes it; give the round's own unknown attempt first claim on custody
+        return msg, model, use_local, context_fit_plan, active_context_mode, None  # a denial never opens a new wait
     return msg, model, use_local, context_fit_plan, active_context_mode, reconcile(episode, after_walk=True)
 
 
 from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_contact, asked_max,  # noqa: E402
                                    catalogue_optional, first_contact_guard, first_contact_route, held_refusal, leave_max,
-                                   owner_switch, priced_schemas, refit_unsent_api, _route_follows,
-                                   ask_kept, denial_round_end, declined_in_round, sendable_routes, send_hold, take_max,
+                                   owner_switch, priced_schemas, refit_unsent_api, _fallback_route_follows, _route_follows,
+                                   ask_kept, denial_round_end, declined_in_round, round_unknown_attempt, sendable_routes, send_hold, take_max,
                                    unknown_after_denial, walk_fenced)
 
 _walk_fenced = walk_fenced  # the loop's historical name for ``loop_routes.walk_fenced``
@@ -684,23 +700,6 @@ class _RoundModelCallContext:
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
     unsent_max: Any = None  # my human's Max I asked back, prepared for this call and not yet sent (``loop_routes.UnsentMax``)
     refusal_view: Optional[tuple] = None  # baseline after any unsent local start steps, not the first offer
-
-
-def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False, role: Optional[str] = None) -> bool:
-    """Whether this round's configured-route walk would still dial a route (``refused``: once the route refuses the
-    request, ``loop_routes.catalogue_optional``; ``role``: a forced rail's acting role). A declared wait on the primary
-    keeps its resource refusal on the primary's own visible wait instead of deferring it to paid alternatives; a
-    refused request still walks."""
-    from ouroboros.model_wait import current_model_wait
-
-    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-    if (bool(getattr(tool_ctx, "exact_model_route", False)) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
-            or isinstance((getattr(ctx, "accumulated_usage", None) or {}).get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
-        return False
-    return _route_follows(_route_candidates(
-        tool_ctx, getattr(ctx, "active_model", ""), bool(getattr(ctx, "active_use_local", False)), role if role is not None
-        else str(getattr(getattr(ctx, "context_fit_plan", None), "model_role", "") or getattr(ctx, "model_role", "") or ""),
-        current_model_wait()), declined_in=ctx)  # a model that declined this round's request follows no more
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
@@ -1373,8 +1372,9 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     ctx.refusal_view = ctx.active_context_mode, ctx.messages[0] if ctx.messages else None  # the view this round sends
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
-    if msg is None and TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:
-        return lapse_round_refusal(ctx, cost)  # its timeout repeat is spent: no image or size retry either
+    if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
+                        or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
+        return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries
     from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
     retried = None if msg is not None else retry_refused_image_round(ctx, _loop().last_physical_attempt_capture())
     if retried is not None:

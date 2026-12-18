@@ -255,6 +255,32 @@ def test_crash_successor_keeps_the_lost_starts_reasoning_choice(tmp_path, monkey
     assert engine.paths == paths and len(engine.creates) == 1
 
 
+@pytest.mark.parametrize("path", ["retry", "sweep"])
+def test_credit_start_lookup_miss_cannot_create_again(tmp_path, monkeypatch, path):
+    from ouroboros import claudexor_credit_dispatch
+    from ouroboros.delegate_resume import LOOKUP_ONLY
+
+    approval = {"client": "ouroboros-fixture", "revisions": ["revision-a"]}
+    # This transport double's harness is named some-route; stamp its first
+    # body at the exact producer seam to exercise the real recovery consumers.
+    def approve(_gateway, request, *, ctx):
+        request["creditApproval"] = approval
+
+    monkeypatch.setattr(claudexor_credit_dispatch, "add_session_approval", approve)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda _ctx=None: True)
+    registry, engine, token = _lost_start(tmp_path, monkeypatch)
+    engine.commands.clear()  # even an authoritative not_found proves no permission to POST here
+    engine.lookups.clear()
+    if path == "retry":
+        assert _start(registry, retry_of=token)["reason"] == LOOKUP_ONLY
+    else:
+        _sweep(tmp_path, engine)
+    assert len(engine.creates) == 1
+    assert engine.lookups and all(body == engine.creates[0][2] for _, _, body in engine.lookups)
+    assert engine.creates[0][2]["creditApproval"] == approval
+    assert c.invocation_record(tmp_path, token)["state"] == "pending"
+
+
 def test_accepted_lookup_keeps_the_original_named_note_receipt_after_an_edit(tmp_path, monkeypatch):
     from hashlib import sha256
 

@@ -109,6 +109,19 @@ def _handles() -> dict[str, str]:
     return roster_handles(parse_configured_subagents(os.environ[SUBAGENTS_SETTING]), dict(os.environ))
 
 
+@pytest.mark.parametrize("last_amount", [None, 0.0, 0.37], ids=["unpriced-credit", "zero", "charged"])
+def test_latest_review_price_keeps_execution_kind_beside_subscription_hint(monkeypatch, last_amount):
+    from ouroboros import reviewer_slot_config
+
+    monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
+    kind = "unknown" if last_amount is None else "measured"
+    last = {"ts": "2026-12-15", "status": "error", "cost_kind": kind, "cost_usd": last_amount}
+    monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda: {"session-key": last})
+    row = _activity()["session-key"]
+    assert row["cost_hint"] == SESSION_SEAT_COST_HINT
+    assert (row["cost_kind"], row["cost_usd"], row["last_review"]) == (kind, last_amount, last)
+
+
 def test_the_pool_is_the_marked_rows_named_by_their_catalog_handle(tmp_path, monkeypatch):
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     block, text = _block()

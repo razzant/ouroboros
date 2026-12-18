@@ -1360,3 +1360,46 @@ test('an exact live review keeps its wait after the author ends and warns only a
     assert.deepEqual(notices, [['Reviewer · proof: model wait ended; whether it was saved in Settings is unconfirmed.', 'warn']]);
     assert.equal(sent.length, 1);
 });
+
+test('the existing Settings door deep-links only a proven local subscription pin', (t) => {
+    const env = installDom(undefined, { windowEvents: true }), prior = currentPayload();
+    t.after(() => { restoreDom(env.prior); applyPayload(prior); });
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const opened = [];
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
+        openSettings: (path, options) => opened.push({ path, ...options }) });
+    t.after(() => controller.destroy());
+    const button = () => root.querySelector('[data-wait-settings]');
+    let revision = 0;
+    const show = (extra = {}) => controller.observe('task', { model_waits: { 'wait-light': row({ ...extra, revision: ++revision }) } });
+    show({ pinned_credential_profile_id: 'hard/pin' });
+    assert.equal(root.querySelector('[data-wait-credits]'), null);
+    const settings = button();
+    applyPayload({ language: 'ru', entries: { Settings: { text: 'Настройки' } } });
+    assert.equal(button(), settings);
+    assert.equal(settings.textContent, 'Настройки');
+    settings.click();
+    assert.equal(opened[0].path, 'accounts/codex');
+    assert.equal(opened[0].row, 'account-resources:hard%2Fpin');
+    assert.equal(opened[0].current(), true);
+    // An Auto refusal can still say which account was tried; that display name is not a pin.
+    show({ credential_profile_id: 'soft-selection' });
+    assert.equal(opened[0].current(), false);
+    button().click();
+    assert.equal(opened.at(-1).path, 'accounts/codex');
+    assert.equal(opened.at(-1).row, '');
+    for (const extra of [{ reason: 'auth', access_reason: 'auth' }, { reason: 'unavailable', access_reason: 'unavailable' },
+        { reason: 'auth_quota', access_reason: 'auth_quota' }, { credential_harness: '' }, { managed: true },
+        { availability_observation: 'unavailable' }, { model: 'claudexor@server::codex=gpt-test' }]) {
+        show({ pinned_credential_profile_id: 'hard/pin', ...extra });
+        button().click();
+        assert.equal(opened.at(-1).path, 'accounts', JSON.stringify(extra));
+        assert.equal(opened.at(-1).row, '');
+    }
+    const last = opened.at(-1);
+    controller.destroy();
+    assert.equal(last.current(), false);
+});

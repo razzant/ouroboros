@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ouroboros.review_state_records import (
     _LEGACY_CURRENT_REPO_KEY,
+    _PREPAID_UNSENT,
     _REVIEW_ATTEMPT_GRACE_SEC,
     _REVIEW_ATTEMPT_TTL_SEC,
     _STATE_SCHEMA_VERSION,
@@ -413,6 +414,7 @@ class AdvisoryReviewState:
         now_ts: str | None = None,
         recoverable_invocations: Optional[Dict[str, str]] = None,
         confirmed_dead_owner_pids: Optional[set[int]] = None,
+        close_prepaid: Any = None,
     ) -> List[CommitAttemptRecord]:
         """Settle process-local rows whose exact owning process is dead.
 
@@ -440,6 +442,18 @@ class AdvisoryReviewState:
             roster_rows = _rs()._attempt_review_roster_rows(item)
             for row in roster_rows:
                 if not _rs()._review_roster_row_is_pending(row):
+                    continue
+                if not item.paid and close_prepaid and close_prepaid(item, row):
+                    # The waiter's synthetic error stays in call history, not in the producer outcome.
+                    for key in ("pending_invocation_id", "prepaid_credit_checkpoint", "outcome", "outcome_id",
+                                "response_ref", "usage", "usage_ref", "raw_text", "text", "transport_status", "parse_status"):
+                        row.pop(key, None)
+                    if isinstance(row.get("recovery_binding"), dict):
+                        row["recovery_binding"].pop("pending_invocation_id", None)
+                    reason = "The review owner ended before this reviewer's start was sent."
+                    row.update(status="not_dispatched", operation_state="not_dispatched", late_result_pending=False,
+                               cost_usd=0.0, failure_code=_PREPAID_UNSENT, reported_cause=reason, error=reason)
+                    item_changed = True
                     continue
                 if str(row.get("pending_invocation_id") or "").strip():
                     continue

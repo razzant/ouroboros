@@ -43,6 +43,7 @@ from ouroboros.gateways import claudexor_metadata as metadata
 from ouroboros.gateways.claudexor_metadata import (  # noqa: F401 -- operation-catalog predicates, re-exported
     account_catalog_supported, account_resource_capabilities, model_failure_evidence_supported,
     operation_query_supported,
+    RUN_MESSAGE_OPERATION, run_message_supported,
 )
 from ouroboros.gateways.claudexor_identity import submitted_model_argument, validated_catalog_match
 from ouroboros.gateways.claudexor_maintenance import ClaudexorMaintenanceGateway
@@ -62,6 +63,7 @@ log = logging.getLogger(__name__)
 CONTROL_API_REL = ".claudexor/v3/daemon/control-api.json"
 PROTOCOL_HEADER = "X-Claudexor-Protocol-Major"
 PROFILE_REASONS_HEADER = "X-Claudexor-Profile-Reasons"  # opt-in to credential-profile verification reasons
+MODEL_OPERATION_LOOKUP_PATH = "/v2/model-operations/lookup"
 _CONNECT_TIMEOUT_SEC = 5.0
 # The client-wide read default, and the CEILING on any polling/self-bounding caller's ask
 # (`delegate_progress.poll_bound` reads it): a per-request value above it is not a bound
@@ -390,23 +392,6 @@ def _is_loopback(host: str) -> bool:
 LIVE_MESSAGE_OUTCOMES = frozenset({
     "delivered", "accepted", "rejected", "not_active", "unsupported", "delivery_unknown",
 })
-# The catalog spelling of the live-message route (Express-style template, the
-# same shape as ``/v2/runs/:id/control`` and the interaction-answer row).
-RUN_MESSAGE_OPERATION = ("POST", "/v2/runs/:id/messages")
-
-
-def run_message_supported(operations: list[dict]) -> bool:
-    """Does this engine's own route catalog list ``POST /v2/runs/:id/messages``?
-
-    Presence is negotiated structurally, like every other route here: an engine
-    older than the live-message release answers a route 404, which the verb must
-    never reach (a 404 is otherwise the daemon's "no such run").
-    """
-    method, path = RUN_MESSAGE_OPERATION
-    return any(
-        operation.get("method") == method and operation.get("path") == path
-        for operation in operations if isinstance(operation, dict)
-    )
 
 
 class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, ClaudexorObservationGateway,
@@ -658,7 +643,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                            credential_profile_id: Optional[str] = None, *,
                            requested_model: Optional[str] = None,
                            timeout_sec: Optional[float] = None,
-                           view: Optional[str] = None, include_admission: bool = False) -> Dict[str, Any]:
+                           view: Optional[str] = None, include_admission: bool = False,
+                           credit_client: str = "") -> Dict[str, Any]:
         """Preserve the exact-profile catalog envelope; an omitted pin means engine Auto."""
         path = f"/v2/model-sources/{quote(str(source), safe='')}/models"
         query = {}
@@ -670,6 +656,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             query["requestedModel"] = requested_model
         if include_admission:
             query["includeAdmission"] = "true"
+        if credit_client:
+            query["creditClient"] = credit_client
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
@@ -740,23 +728,37 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     def create_model_operation(self, request_ref: Dict[str, Any], *,
                                idempotency_key: str, capture_failure_evidence: bool = False,
-                               capture_effort_evidence: bool = False) -> Dict[str, Any]:
+                               capture_effort_evidence: bool = False, credit_approval: Optional[dict] = None) -> Dict[str, Any]:
         """Create or rejoin exactly one caller-identified generation; never mint a retry key."""
+        return self._post_model_operation("/v2/model-operations", request_ref, idempotency_key,
+                                          capture_failure_evidence, capture_effort_evidence, credit_approval)
+
+    def lookup_model_operation(self, request_ref: Dict[str, Any], *, idempotency_key: str,
+                               credit_approval: dict, capture_failure_evidence: bool = False,
+                               capture_effort_evidence: bool = False, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """Read an exact previously accepted create on an engine declaring this noncreating POST."""
+        return self._post_model_operation(MODEL_OPERATION_LOOKUP_PATH, request_ref, idempotency_key,
+                                          capture_failure_evidence, capture_effort_evidence, credit_approval, timeout_sec)
+
+    def _post_model_operation(self, path, request_ref, idempotency_key, capture_failure_evidence,
+                              capture_effort_evidence, credit_approval, timeout_sec=None):
         key = _model_idempotency_key(idempotency_key)
         query = "&".join(f"{name}=true" for name, enabled in (
             ("captureFailureEvidence", capture_failure_evidence),
             ("captureEffortEvidence", capture_effort_evidence)) if enabled)
-        path = "/v2/model-operations" + (f"?{query}" if query else "")
         return _model_operation(self._request(
-            "POST", path, json_body={"request": _model_payload_ref(request_ref)},
-            headers={"Idempotency-Key": key},
+            "POST", path + (f"?{query}" if query else ""),
+            json_body={"request": _model_payload_ref(request_ref),
+                       **({"creditApproval": credit_approval} if credit_approval is not None else {})},
+            headers={"Idempotency-Key": key, **metadata.ACCOUNT_CREDITS_DETAIL},
+            **({} if timeout_sec is None else {"timeout_sec": timeout_sec}),
         ))
 
     def get_model_operation(self, operation_id: str, *,
                             timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         return _model_operation(self._request(
             "GET", f"/v2/model-operations/{quote(str(operation_id), safe='')}",
-            timeout_sec=timeout_sec,
+            timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL,
         ), operation_id)
 
     def get_model_result(self, operation_id: str, *, expected_ref: Dict[str, Any],
@@ -954,7 +956,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return body
 
     def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None, timeline_facts: bool = False) -> Dict[str, Any]:
-        body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}", timeout_sec=timeout_sec)
+        body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}",
+                             timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL)
         return body if isinstance(body, dict) else {}
 
     def open_run_events(self, run_id: str, after_seq: int, timeout_sec: float) -> Any:
@@ -1160,15 +1163,13 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     # logic — profiles, login jobs, device-code custody, verification) ---------
 
     def credential_profiles(self, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-        """GET /v2/credential-profiles — profiles + per-harness native rows.
+        """GET /v2/credential-profiles — profiles and per-harness native rows.
 
-        The daemon's payload already distinguishes the two verification
-        truths the UI must show honestly (Q2-а): ``verification_source``
-        ``local_store`` (material present, liveness UNPROVEN) vs ``vendor``
-        (the vendor answered a request with this credential). Every reader
-        asks for the typed ``verification_reason`` too (Claudexor #793: an
-        Antigravity account Google refuses where it runs); an older engine
-        ignores the header and answers the earlier shape unchanged."""
+        ``verification_source`` distinguishes ``local_store`` (material present,
+        liveness unproven) from ``vendor`` (the vendor answered with this credential).
+        All readers request typed ``verification_reason`` (e.g. Google's refusal
+        of the Antigravity account where it runs, Claudexor #793). Older engines
+        ignore this header and return their earlier shape unchanged."""
         body = self._request("GET", "/v2/credential-profiles", headers={PROFILE_REASONS_HEADER: "1"},
                              timeout_sec=timeout_sec)
         return body if isinstance(body, dict) else {}
