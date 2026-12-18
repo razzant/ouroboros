@@ -14,7 +14,7 @@ import { startFailureCause, startingStatus } from '../modules/host_starting_stat
 import {
     applyPayload, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
-    patchChromeAttribute, patchChromeText,
+    patchChromeAttribute, patchChromeText, sentence,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
 } from '../modules/i18n.js';
 
@@ -551,6 +551,44 @@ test('a scoped word wins only inside its scope and restores like any other', () 
     translator.restore(root);
     assert.equal(text(themes.childNodes[0]), 'Light');
     assert.equal(text(root.childNodes[1]), 'Light');
+});
+
+test('context mode scopes keep option precedence without borrowing another label’s scope order', (t) => {
+    t.after(() => applyPayload(EN));
+    const strip = '.chat-context-strip', option = '[data-mode="low"]';
+    const custom = `${strip} .custom-label`, unrelated = 'Light' + SCOPE_SEPARATOR + option;
+    const key = (scope) => 'Low' + SCOPE_SEPARATOR + scope;
+    const entry = (text) => ({ text, provenance: 'owner' });
+    const entries = {
+        [unrelated]: entry('Clair'),
+        [key(custom)]: entry('Personnalisé'),
+        [key(strip)]: entry('Réduit'),
+        Low: entry('Faible'),
+    };
+    const mode = el('button', {}, el('span', { class: 'custom-label' }, 'Low'));
+    mode.dataset.mode = 'low';
+    el('div', { class: 'chat-context-strip' }, mode);
+    const label = mode.firstChild;
+    const checked = [];
+    const closest = label.closest.bind(label);
+    label.closest = (scope) => { checked.push(scope); return closest(scope); };
+
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Personnalisé');
+    assert.deepEqual(checked, [custom]);
+
+    delete entries[key(custom)];
+    delete entries[unrelated];
+    entries[key(option)] = entry('Court');
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Court');
+    assert.equal(sentence('Low', { scope: strip }), 'Court');
+    assert.equal(translateString('Low', el('span', {}, 'Low')), 'Faible');
+
+    entries[key(option)] = { text: 'Périmé', provenance: 'generated', source: 'Earlier wording' };
+    applyPayload({ language: 'fr', entries });
+    assert.equal(translateString('Low', label), 'Réduit');
+    assert.equal(sentence('Low', { scope: strip }), 'Réduit');
 });
 
 test('an inline composite translates as one sentence, keeps <code> verbatim, and restores its nodes', () => {

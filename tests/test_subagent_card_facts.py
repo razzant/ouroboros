@@ -333,7 +333,7 @@ def test_a_root_detail_names_no_helper_selection_and_root_admission_strips_one(t
 
 
 @pytest.mark.parametrize("producer", ["invalid_depth", "project_state", "preflight_unreadable", "preparation_unknown",
-                                     "preparation_live", "preparation_recovered", "preparation_write_failed",
+                                     "preparation_fixed", "preparation_live", "preparation_recovered", "preparation_write_failed",
                                      "preparation_recovered_write_failed", "preparation_unmarked_write_failed"])
 def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on_replay(tmp_path, monkeypatch, producer):
     """Admission and preparation refusals retain the request even when the result cannot answer."""
@@ -400,6 +400,8 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
             claim = prep.PreparationClaim.recovered(tmp_path, row, row[prep.MARKER])
         if producer == "preparation_unknown":
             claim.disclose_unknown()
+        elif producer == "preparation_fixed":
+            assert claim.refuse(prep._DETAILS[prep.INTERRUPTED_BY_RESTART], prep.INTERRUPTED_BY_RESTART)
         else:
             if unrecorded:
                 monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", inaccessible)
@@ -413,6 +415,12 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
     assert notices[0]["requested_executor_route"] == SELECTED
     assert notices[0]["parent_cognitive_route"] == COGNITION
     assert "work-account" not in json.dumps(notices[0]), "the row's account pin never travels with the selection"
+    fixed_rejection = producer in {"preflight_unreadable", "preparation_unknown", "preparation_fixed", "preparation_unmarked_write_failed"}
+    if fixed_rejection:
+        assert notices[0]["notice"]["template"] == notices[0]["error"]
+        assert notices[0]["notice"]["code"] == "task_schedule_refused"
+    if producer == "preparation_live":
+        assert "boom" in notices[0]["error"] and "notice" not in notices[0], "raw diagnostics are not templates"
     if unrecorded:  # The refusal's own progress row must suffice even while its exact authority is unreadable.
         from ouroboros.task_reads import TaskReads
 
@@ -428,6 +436,8 @@ def test_every_rejection_producer_names_the_refused_childs_selection_live_and_on
                and row.get("subagent_event") == "rejected"]
     assert [row.get("requested_executor_route") for row in replays] == [SELECTED]
     assert replays[0]["parent_cognitive_route"] == COGNITION
+    if fixed_rejection:
+        assert replays[0]["notice"]["template"] == notices[0]["notice"]["template"]
 
 
 @pytest.mark.parametrize(("model", "local", "cost", "billing", "price"), [

@@ -195,14 +195,18 @@ def test_the_grace_toast_speaks_the_sentence_and_keeps_the_typed_incident(tmp_pa
     (toast,) = put
     assert toast["text"] == "The task made no progress for too long; it is wrapping up and stops after its grace window."
     assert "idle_timeout" not in toast["text"] and "t1" not in toast["text"]
-    assert toast["progress_meta"] == {"task_incident": "idle_timeout", "toast_once": "t1:idle_timeout:1000",
-                                      "toast_tone": "warning",
-                                      "notice": {"code": "finalization_grace", "details": "task t1, idle_timeout"}}
+    meta = dict(toast["progress_meta"])
+    notice = meta.pop("notice")
+    assert meta == {"task_incident": "idle_timeout", "toast_once": "t1:idle_timeout:1000", "toast_tone": "warning"}
+    assert (notice["code"], notice["details"], notice["template"]) == (
+        "finalization_grace", "task t1, idle_timeout", toast["text"])
     # An unknown rail borrows no sentence: its words stay general and its raw code is the notice's detail.
     put.clear()
     task_reaper.request_finalization_grace(tmp_path, "t2", "some_future_rail", chat_id=7, stamp=1000)
     assert put[0]["text"].startswith("The task reached a limit; it is wrapping up") and "some_future_rail" not in put[0]["text"]
-    assert put[0]["progress_meta"]["notice"]["details"] == "task t2, some_future_rail"
+    unknown = put[0]["progress_meta"]["notice"]
+    assert (unknown["code"], unknown["details"], unknown["template"]) == (
+        "finalization_grace", "task t2, some_future_rail", put[0]["text"])
     assert put[0]["progress_meta"]["task_incident"] == "some_future_rail"
     assert put[0]["progress_meta"]["toast_tone"] == "warning"
 

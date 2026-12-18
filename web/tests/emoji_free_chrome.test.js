@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createChatInstance } from '../modules/chat.js';
+import { applyPayload, currentPayload } from '../modules/i18n.js';
 import { restartNoticeText, senderLabel } from '../modules/chat_activity.js';
 import { outcomeLine } from '../modules/settings_controls.js';
 import { rowById } from '../modules/settings_rows.js';
@@ -52,7 +53,7 @@ test('fixed warning decoration is gone while the tone and words stay', () => {
 });
 
 test('an applied owner hurry is a visible, named mark on its card', () => {
-    const env = installDom();
+    const env = installDom(undefined, { windowEvents: true }), previous = currentPayload();
     const handlers = new Map();
     const instance = createChatInstance({
         ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => true, send() {} },
@@ -76,9 +77,15 @@ test('an applied owner hurry is a visible, named mark on its card', () => {
         assert.equal(mark.hidden, false);
         assert.equal(mark.getAttribute('aria-label'), 'Owner hurry applied');
         assert.match(mark.innerHTML, /^<svg [^>]*stroke="currentColor"[^>]*><polygon points="13 19 22 12 13 5 13 19">/);
+        const icon = mark.innerHTML;
+        applyPayload({ language: 'ru', entries: { 'code:task.chip.owner_hurry_applied': { text: 'Запрос ускорения применён' } } });
+        assert.equal(card.querySelector('[data-live-hurry]'), mark);
+        assert.deepEqual([mark.innerHTML, mark.hidden, mark.title, mark.getAttribute('aria-label')],
+            [icon, false, 'Запрос ускорения применён', 'Запрос ускорения применён']);
     } finally {
         instance.destroy();
         restoreDom(env.prior);
+        applyPayload(previous);
     }
     assert.match(read('modules/chat.js'), /<span class="chat-live-hurry" data-live-hurry role="img" hidden><\/span>/);
     assert.doesNotMatch(read('style.css'), /data-owner-hurry\][^{]*::after/);

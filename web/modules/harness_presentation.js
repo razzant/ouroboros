@@ -13,7 +13,7 @@
 // request a card states across frames and attempts is executor_card_facts.js's.
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 
 export const HARNESS_MARKS = Object.freeze({
     codex: Object.freeze({
@@ -367,10 +367,15 @@ export function executorIdentityMarkup(chip, { model = '' } = {}) {
     return joinMetaParts([identity, words ? `<span class="chat-live-meta-text">${escapeHtmlText(words)}</span>` : '']);
 }
 
-/** An executor's detail sentence in the reader's language where its record types one: a selection that ended before any
- *  dispatch (log_events' `undispatched`) is worded at paint from its recorded harness and request, with any report it kept;
- *  every other sentence stays as recorded. */
+/** An executor's typed selection or dispatch detail is worded at paint. Other sentences stay as recorded. */
 export function executorTitle(chip) {
+    if (chip?.dispatchTitle) {
+        const { routed, model, receipt } = chip.dispatchTitle, name = harnessPresentation(chip.harness).label;
+        const request = model ? fmt(', model {model} (requested)', { model }) : '';
+        const words = fmt(routed ? 'Dispatched to {name}{request}' : 'Selected {name}{request}', { name, request })
+            + (receipt ? ` — ${tx('run evidence arrives with the terminal receipt')}` : '');
+        return chip.lastUpdate ? `${words}. ${chip.lastUpdate}` : words;
+    }
     if (!chip?.undispatched) return chip?.title || '';
     const name = harnessPresentation(chip.harness).label, model = chip.undispatched.model;
     const words = model ? fmt('Selected {name}, model {model} (requested); no dispatch was recorded before it ended', { name, model })

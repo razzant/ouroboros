@@ -1,8 +1,7 @@
 // How the window says a host sentence (DESIGN principle 7 and "Chat authorship and System rows").
 //
-// A host notice (ouroboros/host_notice.py) is drawn as it is: the one line its server assembled, the phrase and its
-// next step in the install's language, which Telegram and Copy say too (`noticeLine`); its raw details sit behind
-// Details. A notice has no pictograph to hide.
+// A host notice (ouroboros/host_notice.py) has one phrase and its next step. The browser says both from the same
+// dictionary; older server projections can supply a line the browser cannot reconstruct. Raw details stay behind Details.
 //
 // Rows written before notices keep the display-only table below: a producer opened its sentence with a decorative
 // pictograph, and the stored row keeps its bytes (history, message keys, Copy, Telegram, the model's context). A
@@ -10,7 +9,7 @@
 // whose type and opening both match loses the leading mark and its space. Every other row renders as stored: another
 // type, an untyped or pre-typing row, authored words (reminder, skill notice, Project mirrors), a prefix not listed
 // here. A producer that moves to a notice moves its prefixes to RETIRED_HOST_NOTICE_PREFIXES for the rows it wrote.
-import { fmt, tr, tx } from './i18n.js';
+import { fmt, isEnglish, sentence, tr } from './i18n.js';
 
 export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     startup_notice: ['♻️ Restored pending queue: ', '♻️ Settling ', '♻️ The server restarted itself after ',
@@ -32,14 +31,12 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
         '⚙️ Review settings could not be migrated automatically: '],
     optional_bounds_notice: ['⚙️ Task limits on this install: '],
     legacy_memory_notice: ['🧠 Memory: '],
-    command_timeout_notice: ['⏱️ The separate per-call ceiling'],
     review_enforcement_notice: ['⚙️ This install had reviews set to Blocking.'],
     model_cap_notice: ['⚙️ "Requests at once per model" held 3 '],
     subagent_cap_notice: ['⚙️ "At once, for one task" held 6 '],
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
     subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
-    fileless_coverage_notice: ['🛡️ Since this update an install without a settings file runs the work you give it '],
     budget_notice: ['🚫 Model budget reached. '],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
     initialization_notice: ['⚠️ System is still initializing.', '⚠️ The data store is still being prepared ',
@@ -65,6 +62,8 @@ export const RETIRED_HOST_NOTICE_PREFIXES = new Map(Object.entries({
     // The /bg status reply before the switch's words (owner 15.11, 5A) said «🧠 Background consciousness: …».
     command_reply: ['🧠 Background consciousness:'],
     supervisor_failure: ['🛑 Supervisor loop died after repeated crashes; '],
+    command_timeout_notice: ['⏱️ The separate per-call ceiling'],
+    fileless_coverage_notice: ['🛡️ Since this update an install without a settings file runs the work you give it '],
     worker_failure: ['⚠️ Frequent worker crashes.', '❌ worker process crashed ',
         '❌ Deep self-review failed: worker process crashed ', '❌ Task `'],
     // Producers that now write a host notice (ouroboros/host_notice.py): a phrase without a mark, its raw facts behind Details.
@@ -124,8 +123,9 @@ export function hostSentenceText(text) {
     const source = String(text ?? '');
     const head = PAUSE_HEADS.find((entry) => source.startsWith(entry));
     const end = head ? source.lastIndexOf(PAUSE_RETAINED) : -1;
-    if (!head || end <= head.length) return tx(source);
-    return fmt(`${head}{words}${source.slice(end)}`, { words: source.slice(head.length, end) });
+    if (!head || end <= head.length) return sentence(source) ?? source;
+    const template = `${head}{words}${source.slice(end)}`;
+    return translatedFill(template, sentence(template), { words: source.slice(head.length, end) }) ?? source;
 }
 
 // The task that sent a mailbox message, '' when none did: the mailbox writes "unknown" for a message without a sending
@@ -161,16 +161,87 @@ export function taskMessagePresentation(evt, { localized = false } = {}) {
     return { headline, senderKey: note || String(evt?.source_task_id || ''), task: note || host ? '' : sender };
 }
 
-/** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */
-export const noticeLine = (row) => (row?.role === 'system' && row.narration !== true
-    && typeof row.notice?.line === 'string' ? row.notice.line : '');
+/** A host notice's line in the interface language (`noticeWords`); '' for any other row. */
+export function noticeLine(row) {
+    return noticeWords(row)?.line ?? '';
+}
+
+// A row signed by an author keeps that author's words whole, whatever notice a producer left beside them: a reminder,
+// a skill's or Project's notice, a program's note (`provenance: agent_note`, `agent_note_received`).
+const SIGNED_TYPES = new Set(['reminder', 'safety_notice', 'skill_notice', 'project_notice', 'agent_note_received']);
+export const hostWords = (row) => row?.role === 'system' && row.narration !== true && !row.declared_author
+    && row.provenance !== 'agent_note' && !SIGNED_TYPES.has(row.system_type || row.type);
+
+// Same tokens as _SLOT_TOKEN in host_notice.py. A single brace is literal only if escaped.
+const SLOT_TOKEN = /\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}|[{}]/g;
+const fill = (template, values) => template.replace(SLOT_TOKEN,
+    (match, key) => key ? (Object.hasOwn(values, key) ? String(values[key]) : match) : match[0]);
+
+function translatedFill(source, translated, values) {
+    if (translated === null) return null;
+    const slots = [...source.matchAll(SLOT_TOKEN)];
+    const remaining = new Set(slots.map(([, key]) => key).filter(Boolean));
+    let invalid = slots.some(([token]) => token.length === 1);
+    const required = new Set(remaining);
+    const shown = translated.replace(SLOT_TOKEN, (token, key) => {
+        if (!key) {
+            if (token.length === 1) invalid = true;
+            return token[0];
+        }
+        if (!required.has(key) || !Object.hasOwn(values, key)) {
+            invalid = true;
+            return token;
+        }
+        remaining.delete(key);
+        return String(values[key]);
+    });
+    return invalid || remaining.size ? null : shown;
+}
+
+function noticeClause({ template, values = {}, terms = {} }) {
+    const n = Number(values.n);
+    const words = /\p{L}/u.test(template.replace(SLOT_TOKEN, ''));
+    const count = words && /^(?:0|-?[1-9][0-9]{0,15})$/.test(String(values.n)) && Number.isSafeInteger(n) ? n : undefined;
+    const translated = sentence(template, { n: count }) ?? (words ? null : template);
+    const pairs = Object.entries(terms).map(([key, ref]) => [key, sentence(ref.text, ref)]);
+    return pairs.some(([, value]) => value === null) ? null
+        : translatedFill(template, translated, { ...values, ...Object.fromEntries(pairs) });
+}
+
+/** Passive, single-language projection over host_notice.py's parts, terms and step. */
+export function noticeWords(row) {
+    const notice = row?.notice;
+    if (!hostWords(row) || !notice?.code || !(notice.parts?.length || notice.template || notice.line)) return null;
+    const text = String(row.text ?? row.content ?? '');
+    const clauses = notice.parts?.length ? notice.parts : notice.template ? [notice] : [];
+    const english = clauses.length ? clauses.map(({ template, values = {} }) => fill(template, values)).join(' ') : text;
+    const step = notice.step, stepText = notice.step_text || '', server = notice.line || '';
+    // Some lifecycle projections carry only the assembled line. The alternative is a raw process error.
+    if (!english && server) return { phrase: notice.phrase ?? server, line: server };
+    const join = (phrase, next) => ({ phrase, line: [phrase, next].filter(Boolean).join(' ') });
+    if (step && !stepText) {
+        // A legacy step has no English source for a dictionary match. Keep the server's whole projection or
+        // an English suffix we can actually separate, never join a translated phrase to guessed step text.
+        if (!isEnglish() && server) return { phrase: notice.phrase ?? (server.startsWith(`${english} `) ? english : server), line: server };
+        return join(english, server.startsWith(`${english} `) ? server.slice(english.length + 1) : '');
+    }
+    if (isEnglish()) return join(english, stepText);
+    const parts = clauses.length ? clauses.map(noticeClause) : [text ? sentence(text) : ''];
+    const next = stepText ? sentence(stepText, { code: `notice.step.${step}` }) : '';
+    if (next !== null && parts.every(part => part !== null)) return join(parts.join(' '), next);
+    if (!clauses.length && notice.phrase == null && server) return { phrase: server, line: server };
+    return join(english, stepText);
+}
+
 // A notice's raw details open from its card line as plain text (`fullBody`), never in a toast.
-export const noticeBody = (row) => (noticeLine(row) && row.notice.details ? { fullBody: String(row.notice.details), bodyFormat: 'text' } : {});
+export const noticeBody = (row) => (hostWords(row) && row.notice?.code && row.notice.details
+    ? { fullBody: String(row.notice.details), bodyFormat: 'text' } : {});
 
 // Authored narration outranks a stale host type, on both bubble and timeline paths.
 export function hostRowDisplayText(row, shown = row.text ?? row.content ?? '') {
-    if (row.role !== 'system' || row.narration === true) return shown;
-    if (noticeLine(row)) return noticeLine(row);
+    if (!hostWords(row)) return shown;
+    const line = noticeLine(row);
+    if (line) return line;
     let text = String(row.text ?? row.content ?? '');
     // A progress envelope is not authored content. Remove it only together with
     // a recognized host opening; unknown and authored rows keep every character.

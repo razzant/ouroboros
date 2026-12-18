@@ -7,6 +7,7 @@ import { tr } from './i18n.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { META_PART_SEPARATOR } from './harness_presentation.js';
 import { placeLabelOnce } from './chat_media.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { capitalized, heardFactWord, listWords, sameWords, wakeFactWord } from './consciousness_words.js';
 
 /** @typedef {import('./place_contract_types.js').PlaceOrigin} PlaceOrigin */
@@ -74,7 +75,7 @@ function placeOriginRows(origin) {
  *  stands under the card's name, before its episodes and its latest line. Each part is one span that moves to the
  *  next line whole, as the card's meta line does, and an authored part carries its own `data-i18n-authored`. True
  *  when the DOM changed. */
-export function paintOrigin(record) {
+export function paintOrigin(record, retained) {
     const anchor = record?.episodesEl;
     if (!anchor?.ownerDocument || !anchor.parentNode) return false;
     const parts = record.isSubagent ? [] : placeOriginParts(record.placeOrigin, record.titleEl?.textContent || '');
@@ -89,14 +90,27 @@ export function paintOrigin(record) {
     }
     if (record.originWords === words && el.hidden === !words) return false;
     record.originWords = words;
-    el.replaceChildren(...parts.map((part, index) => {
-        const span = anchor.ownerDocument.createElement('span');
-        span.textContent = index < parts.length - 1 ? part.text + SEP : part.text;
-        if (part.authored) span.dataset.i18nAuthored = '';
+    // A locale change usually changes one phrase. Do not replace the adjacent authored spans.
+    const current = [...el.children];
+    const sameShape = current.length === parts.length && parts.every((part, i) =>
+        Object.hasOwn(current[i].dataset, 'i18nAuthored') === part.authored);
+    const spans = parts.map((part, index) => {
+        const span = sameShape ? current[index] : anchor.ownerDocument.createElement('span');
+        const line = index < parts.length - 1 ? part.text + SEP : part.text;
+        writeTextInPlace(span, line, retained);
+        if (!sameShape && part.authored) span.dataset.i18nAuthored = '';
         return span;
-    }));
+    });
+    if (!sameShape) el.replaceChildren(...spans);
     el.hidden = !words;
     return true;
+}
+
+/** Refresh the card's existing origin presentation before its keyed Details are painted. */
+export function resayOrigin(record, retained) {
+    if (!record.placeOrigin || record.isSubagent) return;
+    record.originRows = placeOriginRows(record.placeOrigin);
+    paintOrigin(record, retained);
 }
 
 /** Fold a carrier's origin facts into its card's record: a schedule's name and the host's `place_origin` (a row, a

@@ -111,8 +111,12 @@ test('a line unfolds under the card\'s Details and chevron; only a full text not
         assert.equal(lineLabel(at({ ...owed, fetchedFull: 'The whole report' }, false)), details, 'read once, it unfolds in place');
         // The card's own Details wears the same chevron after its word.
         f.emit({ role: 'assistant', task_id: ROOT, content: 'Reading the third project', narration: true });
-        const html = f.card(ROOT).innerHTML, word = html.indexOf('data-live-toggle>Details</span>');
-        assert.ok(word > 0 && html.slice(word).replace(/^data-live-toggle>Details<\/span>\s*/, '').startsWith(LIVE_CHEVRON));
+        const card = f.card(ROOT);
+        // The DOM fixture registers the descendants on the card, without nesting them.
+        assert.equal(card.querySelector('[data-live-toggle]').textContent, 'Details');
+        const disclosureMarkup = card.innerHTML.match(/<button[^>]*data-live-disclosure[^>]*>([\s\S]*?)<\/button>/)[1];
+        assert.equal(disclosureMarkup.split('data-live-toggle></span>')[1]?.trim(), LIVE_CHEVRON,
+            'the shared chevron immediately follows the disclosure label');
     } finally { f.close(); }
 });
 

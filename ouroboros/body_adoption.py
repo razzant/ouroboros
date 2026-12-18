@@ -945,14 +945,12 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
 
         owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
         if owner_chat:  # a handoff that names no task stays a runtime fact; its commits are the notice's details
-            from ouroboros.host_notice import fields
+            from ouroboros.host_notice import fields, fixed_source
 
-            said = {"adopted": "A change Ouroboros prepared for its own code is now running.",
-                    "superseded": "A change Ouroboros adopted for its own code was replaced by a later checkout.",
-                    "not_applied": "A change Ouroboros prepared for its own code was not applied; the running code is unchanged."}
-            send_with_budget(owner_chat, said.get(str(result.get("outcome") or ""),
-                                                  "A change Ouroboros prepared for its own code is not confirmed yet."),
-                             progress_meta=fields(f"body_adoption_{result.get('outcome') or 'unconfirmed'}",
+            outcome = str(result.get("outcome") or "unconfirmed")
+            code = f"body_adoption_{outcome}"
+            text = fixed_source(code if outcome in {"adopted", "superseded", "not_applied"} else "body_adoption_unconfirmed")
+            send_with_budget(owner_chat, text, progress_meta=fields(code,
                                                   details=result["note"]), role="system", system_type="restart_notice")
 
     for applies, step in ((result.get("outcome") == "adopted", record_and_push), (bool(result.get("note")), notify)):

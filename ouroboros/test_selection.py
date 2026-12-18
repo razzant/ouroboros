@@ -35,7 +35,8 @@ FLOOR_TESTS = {
 
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
-                  "changes + authored widening; Node: its floor, or every web test when the lane's inputs change")
+                  "changes + the voice census when a runtime Python source changes + authored widening; "
+                  "Node: its floor, or every web test when the lane's inputs change")
 # The interface's static witnesses read web/ as data, which no import traces: a stylesheet edited alone ran none
 # of them and left the target red (#3308, #3311). By name, with no dependency analysis: web/tests/ counts too,
 # since a witness runs a fixture from there in Node, and so does a numbered release, whose version carrier
@@ -51,6 +52,19 @@ BOOK_WITNESSES = ("tests/test_nano_reference_capacity.py", "tests/test_reference
                   "tests/test_two_part_brief.py")
 DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.py")
 _DOMAINS = "ouroboros/domains.toml"
+# The voice census (tests/test_host_message_voice.py) reads the runtime Python roots the same way — source
+# text, never imports (#5639): a chat/send site or host row can appear wherever a producer is added, edited
+# or removed, so any changed Python source under those roots selects it, alone beside the ordinary scope.
+# A tree without it (a synthetic one) skips it; the selection tests pin these roots to the corpus the
+# census itself scans, so a census that starts scanning other roots turns its selector red.
+VOICE_CENSUS = "tests/test_host_message_voice.py"
+
+
+def voice_census_input(path: str) -> bool:
+    """A changed Python source of the runtime roots the voice census scans."""
+    posix = PurePosixPath(path)
+    return posix.suffix == ".py" and (path == "server.py"
+                                      or bool(posix.parts) and posix.parts[0] in ("ouroboros", "supervisor"))
 # The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
 # read Python sources as data (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The lane's
 # own inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg
@@ -404,6 +418,9 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
         present = {path: why for path, why in named.items() if path in files}  # a synthetic tree lacks them
         selected.update(present)
         reasons.extend(present.items())
+    if not full and VOICE_CENSUS in files and any(voice_census_input(p) for p in changed):
+        selected.add(VOICE_CENSUS)
+        reasons.append((VOICE_CENSUS, "voice census: a scanned runtime Python source changed"))
     reasons.extend((p, "author widening: " + test_reason.strip()) for p in extra)
     selected.update(extra)
     from ouroboros.preflight_node import candidate_node_tests

@@ -236,8 +236,10 @@ def _name_late_row(root, row: dict, return_id: str) -> bool | None:
     return False
 
 
-def _notice(root, task: dict, uncertain: str = "", *, saved: bool = False, verified_opening: bool = False) -> None:
+def _notice(root, task: dict, template: str = "", *, saved: bool = False, verified_opening: bool = False) -> None:
+    """Send the queue receipt; callers may supply only a fixed host-authored English template."""
     from ouroboros.chat_references import TELEGRAM_SOURCE, reply_transport_from_metadata
+    from ouroboros.host_notice import carried, phrase
     from ouroboros.task_finalization import host_operation_reply_kwargs
     from supervisor import workers
 
@@ -254,16 +256,21 @@ def _notice(root, task: dict, uncertain: str = "", *, saved: bool = False, verif
             # A real Reply quotes this durable row (including from a mirrored bot message), not its display text.
             ack.setdefault("progress_meta", {}).update(about_work_task_id=task_id,
                                                        row_client_message_id=f"update-quiz-queued:{task_id}")
-        if saved or uncertain:
-            workers.send_with_budget(task["chat_id"], uncertain or "Your task is queued for after the update.",
-                                     task_id=task_id, role="system", require_write=saved, local_only=local_only, **ack,
+        if saved or template:
+            text, said = phrase("restart_notice" if saved else "task_start_unconfirmed",
+                                template or "Your task is queued for after the update.")
+            workers.send_with_budget(task["chat_id"], text,
+                                     task_id=task_id, role="system", require_write=saved, local_only=local_only,
+                                     **carried(ack, said),
                                      system_type="restart_notice" if saved else "task_start_unconfirmed")
         else:
             # The task is only the subject of this refusal. The bus can quote the verified answer without a launch.
-            workers.send_with_budget(task["chat_id"], "Your answer was saved, but the task was not queued. "
-                                     "You can write your current instructions in the chat.",
+            text, said = phrase("task_not_started", "Your answer was saved, but the task was not queued. "
+                                "You can write your current instructions in the chat.")
+            workers.send_with_budget(task["chat_id"], text,
                                      task_id=task_id if source_verified else "",
-                                     role="system", system_type="task_not_started", local_only=local_only, **ack)
+                                     role="system", system_type="task_not_started", local_only=local_only,
+                                     **carried(ack, said))
     except (OSError, ValueError, RuntimeError):
         log.warning("Update quiz %s: notice not delivered", task["id"], exc_info=True)
 

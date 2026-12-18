@@ -1,6 +1,7 @@
 // Preference-independent history start, waiter wakeup on
 // cancellation/supersession, no new reads on close, a hidden window that leaves
 // the room live, and one fresh newest read on ordinary close/open with a usable cursor.
+import './fixtures/call_modules.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -10,8 +11,8 @@ import { createChatHistoryPager } from '../modules/chat_history.js';
 import { messageRow } from '../modules/message_actions.js';
 import { holdsHistory } from '../modules/chat_history_replay.js';
 import { createCatchUp, roomSocket } from '../modules/room_retire.js';
-import { createCallCards } from '../../skills/live_conversation/ui/call_card.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, layOut, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
+const { createCallCards } = await import('../../skills/live_conversation/ui/call_card.js');
 
 const quiet = async (ticks = 12) => {
     for (let i = 0; i < ticks; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));

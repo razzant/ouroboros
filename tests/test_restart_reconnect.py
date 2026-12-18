@@ -222,9 +222,10 @@ def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch
         calls.append("stopped")
         return ["active-task"]
 
-    def notice(text, _suffix):
+    def notice(text, _suffix, meta):
         assert calls == ["checked", "stopped"]
         assert text == "Stopping active task. New settings apply to the next message."
+        assert meta["notice"] == {"code": "restart_work", "parts": [{"template": text, "values": {}}]}
         calls.append("notice")
 
     monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
@@ -461,8 +462,10 @@ def _owner_restart_world(tmp_path, monkeypatch, stop):
     monkeypatch.setattr(server_restart, "_safe_restart_serialized", lambda *a, **k: (True, ""))
     monkeypatch.setattr(server_restart, "_stop_owned_work", stop)
     monkeypatch.setattr(server_restart, "_request_restart_exit", lambda owner=False: exits.append(owner))
-    run = lambda: server_restart._perform_owner_restart(SimpleNamespace(safe_restart=None),
-                                                        lambda text, _suffix: notices.append(text))
+    def run():
+        return server_restart._perform_owner_restart(SimpleNamespace(safe_restart=None),
+                                                     lambda text, _suffix, _meta: notices.append(text))
+
     return SimpleNamespace(run=run, exits=exits, notices=notices, queue=queue,
                            flag=tmp_path / "state" / "delegate_recovery_transactions" / "active.json")
 

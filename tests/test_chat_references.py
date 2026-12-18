@@ -1046,13 +1046,17 @@ def test_a_reply_to_a_system_row_names_system_on_every_surface_never_you(tmp_pat
     stored = dialogue_test.chat_rows(tmp_path)[-1]
     assert (stored["direction"], stored["role"]) == ("in", "system")
     assert opening["role"] == "system" and opening["reply_author_label"] == projection_fields(stored)["reply_author_label"] == "System"
+    assert opening["reply_author_default"] is True
+    assert "reply_author_default" not in stored
     replay = next(row for row in _history(tmp_path) if row.get("client_message_id") == "call:c1:open")
     assert (replay["role"], replay["reply_author_label"]) == ("system", "System")
+    assert replay["reply_author_default"] is True and replay["row_address"] == opening["row_address"]
     reference = resolve_reply(tmp_path, opening["row_address"])
     assert (reference["role"], reference["author_label"]) == ("system", "System")
     bridge.handle_web_message("About the call.", client_message_id="about-call", task_metadata={"reply_to": opening["row_address"]})
     echo = next(echo for echo in echoes if echo.get("client_message_id") == "about-call")
     assert (echo["reply_to"]["role"], echo["reply_to"]["author_label"]) == ("system", "System")
+    assert echo["reply_to"]["author_default"] is True
     assert reply_target(tmp_path, echo["reply_to"])["author"] != "You", "the model reads the host's row, never my human's"
     with pytest.raises(ReplyExcerptNotAuthored):
         ingress_reply(tmp_path, {"reply_to": opening["row_address"], "reply_excerpt": {"text": "Cue", "start_utf16": 0}})
@@ -1270,9 +1274,10 @@ def test_older_reply_with_only_a_short_address_requires_the_source_for_more_digi
     ({"transport": {"actor": {"display_name": "Mira", "platform_actor_id": "42"}}}, "Mira"),
     ({"transport": {"actor": {"platform_actor_id": "42"}}}, "42"),
     ({"sender_label": "Sasha", "transport": {"actor": {"display_name": "Mira"}}}, "Sasha"),
+    ({"sender_label": "You"}, "You"),
     ({"source": "web"}, "You"),
     ({"source": "presence:telegram", "transport": {"provider": "telegram"}}, "author not recorded"),
-], ids=["actor-name", "actor-id", "sender-label-first", "owner-door", "unrecorded-place-author"])
+], ids=["actor-name", "actor-id", "sender-label-first", "literal-default-name", "owner-door", "unrecorded-place-author"])
 def test_a_replied_row_is_signed_with_the_author_its_record_names(tmp_path, monkeypatch, fields, expected, healthy_main):
     """Without a ``sender_label`` the actor its transport recorded is the author; only a row of the owner's own door
     is You, and a place row whose author nothing records is not."""
@@ -1281,18 +1286,25 @@ def test_a_replied_row_is_signed_with_the_author_its_record_names(tmp_path, monk
 
     bridge, echoes = _web_bridge(tmp_path, monkeypatch)
     source = message_bus.log_chat("in", 1, 1, "Meet at noon.", ts="2026-10-01T00:00:00Z", **{"source": "skill:telegram", **fields})
-    assert projection_fields(source)["reply_author_label"] == expected
-    assert _history_identity({**source, **projection_fields(source)})["reply_author_label"] == expected
+    role_default = True if fields.get("source") == "web" else None
+    projected = projection_fields(source)
+    assert (projected["reply_author_label"], projected.get("reply_author_default")) == (expected, role_default)
+    history = _history_identity({**source, **projected})
+    assert (history["reply_author_label"], history.get("reply_author_default")) == (expected, role_default)
     if not fields.get("source"):  # a skill's live echo; web is echoed at acceptance, places use their bound room
         message_bus.record_inbound_message(bridge, {"source": "skill:telegram", **fields}, chat_id=1, user_id=1,
                                            client_message_id="speaker-live", text="Meet at noon.", ts="2026-10-01T00:00:01Z")
         assert echoes[-1]["reply_author_label"] == expected
+        assert "reply_author_default" not in echoes[-1]
         replay = next(row for row in _history(tmp_path) if row.get("client_message_id") == "speaker-live")
         assert replay["reply_author_label"] == expected and replay["row_address"] == echoes[-1]["row_address"]
+        assert "reply_author_default" not in replay
     whole = resolve_reply(tmp_path, format_address(row_address(source)))
     assert whole["role"] == "user" and whole["author_label"] == expected
+    assert whole.get("author_default") is role_default
     selected = ingress_reply(tmp_path, {"reply_to": whole["address"], "reply_excerpt": {"text": "noon", "start_utf16": 8}})
     assert selected["author_label"] == expected and selected["excerpt"] == {"text": "noon", "start_utf16": 8}
+    assert selected.get("author_default") is role_default
 
 
 def test_a_late_answer_stored_without_its_snapshot_echoes_selectable_as_history_replays_it(tmp_path, monkeypatch, healthy_main):

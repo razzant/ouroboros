@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata
-from ouroboros.host_notice import fields
+from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
@@ -172,9 +172,10 @@ def enqueue_evolution_task_if_needed() -> None:
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
     if campaign.get("status") != "active" or not has_authority:
         q.disable_evolution_authority("bare_flag_disabled", campaign_id=str(campaign.get("id") or ""))
+        text, said = phrase("evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
+                            "campaign authority. Use /evolve start to begin a fresh campaign.")
         q.send_with_budget(
-            int(owner_chat_id),
-            "🧬 Evolution stayed off: the enable flag had no active campaign authority. Use /evolve start to begin a fresh campaign.",
+            int(owner_chat_id), f"🧬 {text}", progress_meta=said,
             role="system", system_type="evolution_notice")
         return
     active_tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
@@ -193,7 +194,8 @@ def enqueue_evolution_task_if_needed() -> None:
     if block:
         q.pause_evolution_campaign("blocked in light runtime mode")
         q.disable_evolution_projection()
-        q.send_with_budget(int(owner_chat_id), block, role="system", system_type="evolution_notice")
+        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
+                           role="system", system_type="evolution_notice")
         return
 
     from ouroboros.usage_admission import global_limit_refuses
@@ -219,9 +221,10 @@ def enqueue_evolution_task_if_needed() -> None:
     transaction = q.begin_evolution_transaction(tid, cycle=cycle, campaign=campaign)
     if not transaction:
         q.disable_evolution_authority("transaction_attach_failed", campaign_id=str(campaign.get("id") or ""), task_id=tid)
+        text, said = phrase("evolution_attach_unavailable", "Evolution stayed off: the campaign changed before its "
+                            "next task could be attached. Start it again when ready.")
         q.send_with_budget(
-            int(owner_chat_id),
-            "🧬 Evolution stayed off: the campaign changed before its next task could be attached. Start it again when ready.",
+            int(owner_chat_id), f"🧬 {text}", progress_meta=said,
             role="system", system_type="evolution_notice")
         return
     tid = transaction["task_id"]  # only a positively refused attempt retains its identity
@@ -262,7 +265,7 @@ def enqueue_evolution_task_if_needed() -> None:
         q.pause_evolution_campaign(f"admission_refused:{reason}")
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
-            int(owner_chat_id), "Evolution is paused: its next cycle was not admitted.",
+            int(owner_chat_id), fixed_source("evolution_admission_refused"),
             progress_meta=fields("evolution_admission_refused", step="evolution_start",
                                  details=f"{reason}{': ' + detail if detail else ''}"),
             role="system", system_type="evolution_notice")
@@ -342,6 +345,16 @@ def _write_evolution_campaign(
             state.release_file_lock(lock_path, lock_fd)
 
 
+_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and require runtime "
+                     "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
+                     "(self-modification is disabled), so no campaign was started. Switch "
+                     "the runtime mode in Settings to evolve.")
+
+
+def evolution_light_notice() -> dict:
+    return fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK)
+
+
 def evolution_block_reason() -> str:
     """Refusal message when evolution may not run in the current runtime mode.
 
@@ -353,14 +366,26 @@ def evolution_block_reason() -> str:
     """
     from ouroboros.config import get_runtime_mode
 
-    if get_runtime_mode() == "light":
-        return (
-            "🧬 Evolution campaigns are self-modification work and require runtime "
-            "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
-            "(self-modification is disabled), so no campaign was started. Switch "
-            "the runtime mode in Settings to evolve."
-        )
-    return ""
+    return f"🧬 {_LIGHT_MODE_BLOCK}" if get_runtime_mode() == "light" else ""
+
+
+def evolution_stop_notices(outcomes: Dict[str, list[str]]) -> tuple[list[tuple[str, dict]], bool]:
+    """Render both Stop ingresses from the same typed cancellation outcome."""
+    lines: list[tuple[str, dict]] = []
+    if cancelled := outcomes.get("cancelled"):
+        text, said = phrase("evolution_tasks_stopped", "Stopped evolution task(s): {task_ids}", task_ids=", ".join(cancelled))
+        lines.append((f"🛑 {text}", said))
+    settled = [*outcomes.get("already_settled", []), *outcomes.get("not_found", [])]
+    if settled:
+        text, said = phrase("evolution_tasks_settled", "Already settled (nothing left to cancel): {task_ids}", task_ids=", ".join(settled))
+        lines.append((f"ℹ️ {text}", said))
+    still_live = [*outcomes.get("failed", []), *outcomes.get("intent_write_failed", [])]
+    if still_live:
+        text, said = phrase("evolution_stop_incomplete", "Evolution stop INCOMPLETE — still live: {task_ids}. "
+                            "These tasks were kept (cancellation could not be made durable or the teardown failed); "
+                            "retry the stop or cancel them individually.", task_ids=", ".join(still_live))
+        lines.append((f"⚠️ {text}", said))
+    return lines, bool(still_live)
 
 
 def start_evolution_campaign(objective: str = "", *, source: str = "owner", origin: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1342,17 +1367,11 @@ def notify_owner_cycle_outcome(campaign: Dict[str, Any], tx: Dict[str, Any]) -> 
         commit_sha = str(tx.get("commit_sha") or "").strip()
         # The bounded landing list cannot establish a PASS, even when readable and empty.
         review = landed_outcome(queue.DRIVE_ROOT, commit_sha)
-        msg = (
-            "After restart, the running version's history included the evolution commit; "
-            + ("it landed despite a failed review or check, or without a review verdict." if review else
-               "the recent landing records could not be read to check its review outcome." if review is None
-               else "it is not on the recent list of commits that landed despite a failed review or check, "
-                    "or without a review verdict.")
-        )
+        msg = fixed_source("evolution_cycle_absorbed", 1 if review else 2 if review is None else 0)
         notice = fields("evolution_cycle_absorbed", step="reply_to_revert", details=f"commit {commit_sha[:12]}"
                         + (f"; review: {review}" if review else "") + f"; {objective}")
     else:
-        msg = "An evolution cycle was abandoned: no change was absorbed, and the next cycle can start."
+        msg = fixed_source("evolution_cycle_abandoned")
         notice = fields("evolution_cycle_abandoned", details=f"{tx.get('abandoned_reason') or 'unspecified'}; {objective}")
     send_with_budget(owner_chat_id, msg, progress_meta=notice, role="system", system_type="evolution_cycle_outcome")
 

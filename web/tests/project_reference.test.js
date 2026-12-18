@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { PAGE_ICONS, fluentIcon } from '../modules/page_icons.js';
 
 const AWAY = fluentIcon('arrow-up-right', 14, 'regular');
-import { nameProjectReference, openAnswerAt, projectReference } from '../modules/project_reference.js';
-import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { nameProjectReference, openAnswerAt, projectReference, resayProjectReferences } from '../modules/project_reference.js';
+import { applyPayload, currentPayload, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
 
 const WEB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -48,6 +48,33 @@ const shape = (node) => ({
     parts: node.children.map((child) => child.className),
     icon: node.children[0].innerHTML, iconHidden: node.children[0].attributes['aria-hidden'],
     arrowHidden: node.children[2].attributes['aria-hidden'],
+});
+
+test('a late dictionary translates a mounted Project reference without changing its target', () => {
+    const previous = currentPayload();
+    withDom((sent) => {
+        try {
+            const project = { id: 'test', name: 'Project', chat_id: 42 };
+            const title = new NodeStub('span');
+            title.textContent = project.name;
+            const beside = projectReference(project, { beside: title, taskId: 't1' });
+            const alone = projectReference(project, { taskId: 't1', quizId: 'q1' });
+            const icon = beside.children[0];
+            assert.equal(beside.title, 'Open project Project');
+            applyPayload({ language: 'ru', entries: { 'code:project.reference.generic': { text: 'Проект' },
+                'Open project {name}': { text: 'Открыть проект {name}' },
+                'Open this question in {name}': { text: 'Открыть вопрос в {name}' } } });
+            withPassiveLookups(() => resayProjectReferences({ querySelectorAll: () => [beside, alone] }));
+            assert.equal(beside.children[0], icon);
+            assert.equal(beside.children[1].textContent, 'Проект');
+            assert.equal(alone.children[1].textContent, 'Project', 'an authored name is never the generic key');
+            assert.deepEqual([beside.title, alone.title], ['Открыть проект Project', 'Открыть вопрос в Project']);
+            assert.equal(alone.attributes['aria-label'], alone.title);
+            assert.equal(sent.length, 0);
+            alone.listeners.get('click')({ detail: 0 });
+            assert.deepEqual(sent[0].detail, { project, task_id: 't1', quiz_id: 'q1', pointer: false });
+        } finally { applyPayload(previous); }
+    });
 });
 
 test('one intent, one control: both forms are the same node with the same name and the same press', () => {

@@ -479,6 +479,58 @@ def test_a_change_to_the_interface_runs_its_static_witnesses_and_nothing_else_do
     assert everything.tier == "full" and not any("static witness" in reason for _, reason in everything.reasons)
 
 
+def test_one_changed_runtime_python_source_selects_the_voice_census_and_a_full_run_names_no_witness(repo):
+    """#5639: the voice census reads the runtime Python roots as data, which no import traces: one changed
+    producer under them — an existing module, a new or deleted one, one under supervisor/ — selects it
+    beside the ordinary scope and nothing else; a full escalation runs everything and names no witness,
+    and a tree without the census (a synthetic one) skips it."""
+    census = selection.VOICE_CENSUS
+    write(repo, census)
+    floor = {"tests/test_floor.py"}
+    for change, importers in (("ouroboros/consumer.py", {"tests/test_indirect.py"}),
+                              ("ouroboros/new_sender.py", set()), ("ouroboros/gone.py", set()),
+                              ("supervisor/controls.py", set()), ("supervisor/deep/notice.py", set())):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert result.tier == "selected", change
+        assert set(result.files) == floor | importers | {census}, change
+        assert (census, "voice census: a scanned runtime Python source changed") in result.reasons, change
+    (repo / census).unlink()
+    for change in ("ouroboros/leaf.py", "supervisor/controls.py"):
+        assert census not in selection.select_from_paths(repo, [change], base="base").files, change
+    full = selection.select_from_paths(repo, ["ouroboros/leaf.py", "pyproject.toml"], base="base")
+    assert full.tier == "full" and not any("voice census" in reason for _, reason in full.reasons)
+
+
+def test_changes_outside_the_census_roots_select_no_census(repo):
+    """A script, the interface, a book, a prompt and a runtime pin the census does not parse: none reach it."""
+    write(repo, selection.VOICE_CENSUS)
+    for change in ("scripts/context_gate.py", "web/modules/pages.js", "docs/DESIGN.md", "prompts/SYSTEM.md",
+                   "ouroboros/claudexor_runtime_pin.json"):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert selection.VOICE_CENSUS not in result.files, change
+
+
+def test_a_real_sender_edit_selects_the_census_in_this_checkout():
+    """The proof on the living tree: the module that sent the unlocalized row (#5639) and a not-yet-existing
+    producer each select the census; a script and an interface module do not."""
+    root = Path(__file__).resolve().parents[1]
+    for change in ("ouroboros/gateway/owner_settings.py", "ouroboros/new_sender.py"):
+        assert selection.VOICE_CENSUS in selection.select_from_paths(root, [change], base="base").files, change
+    for change in ("scripts/context_gate.py", "web/modules/pages.js"):
+        assert selection.VOICE_CENSUS not in selection.select_from_paths(root, [change], base="base").files, change
+
+
+def test_the_census_selection_covers_exactly_the_sources_the_census_scans():
+    """The scan domain is the census's own (E owns tests/test_host_message_voice.py); the selector states it
+    once and this pin refuses silent divergence when the census starts scanning other roots."""
+    root = Path(__file__).resolve().parents[1]
+    from tests import test_host_message_voice as census
+
+    covered = {p.relative_to(root).as_posix() for p in root.rglob("*.py")
+               if selection.voice_census_input(p.relative_to(root).as_posix())}
+    assert covered == {p.relative_to(root).as_posix() for p in census._runtime_paths()}
+
+
 def test_reviewed_tool_binds_widening_and_force_uses_full(repo, monkeypatch):
     from types import SimpleNamespace
     from ouroboros.tools import git, review_helpers

@@ -383,10 +383,12 @@ def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, tas
         if chat_id is None:
             chat_id = (load_task_result(result_root, task_id, strict=False) or {}).get("chat_id")
         if reason and chat_id is not None:
+            from ouroboros.host_notice import carried, phrase
             from ouroboros.task_finalization import host_operation_reply_kwargs
+            text, said = phrase("update_blocks_resume", "An update is in progress; press Resume after the restart.")
             getattr(q, "send_with_budget", workers.send_with_budget)(
-                int(chat_id), "🔒 An update is in progress; press Resume after the restart.",
-                **host_operation_reply_kwargs(None, "", ""), role="system", system_type="managed_update_notice")
+                int(chat_id), f"🔒 {text}", **carried(host_operation_reply_kwargs(None, "", ""), said),
+                role="system", system_type="managed_update_notice")
     except Exception:
         log.warning("update-admission Resume notice for %s was not sent", task_id, exc_info=True)
     return {"ok": False, "error": "update_in_progress", "reason": reason, "action": "resume_after_restart"} if reason else {"ok": False, "error": "selection_authority_unavailable"}

@@ -22,6 +22,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
+from ouroboros.host_notice import phrase
 from ouroboros.runtime_limits import (SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC,
                                       SUPERVISOR_EVENT_TAKE_MAX_EVENTS)
 from ouroboros.server_event_consumers import release_delivery, restore_unserved
@@ -622,15 +623,18 @@ def _alert_chat_turn_wedge(task_id, gap: float) -> None:
     try:
         owner_chat = int((load_state() or {}).get("owner_chat_id") or 0)
         if owner_chat:
+            from ouroboros import host_notice
             from supervisor.message_bus import send_with_budget
+            text, said = host_notice.phrase(
+                "chat_turn_wedge", "A chat turn looks wedged (~{gap}s with no heartbeat). New messages "
+                "still get answered, but the stuck turn can't be cleared in-process — /restart "
+                "to fully recover it.", gap=int(gap))
             send_with_budget(
                 owner_chat,
-                f"⚠️ A chat turn looks wedged (~{int(gap)}s with no heartbeat). New messages "
-                "still get answered, but the stuck turn can't be cleared in-process — /restart "
-                "to fully recover it.",
+                f"⚠️ {text}",
                 is_progress=True,
                 task_id=str(task_id or ""),
-                progress_meta={
+                progress_meta={**said,
                     "task_incident": "chat_turn_wedge",
                     "toast_once": f"{task_id or 'direct-chat'}:chat_turn_wedge",
                 },
@@ -813,10 +817,6 @@ def _start_supervisor_liveness_watchdog(
 # the boot document and the boot coordinator
 # ---------------------------------------------------------------------------
 
-PHASES = ("starting", "serving", "ready", "failed")
-STEP_STATES = ("running", "done", "failed")
-
-
 class BootDocument:
     """The process's one boot document, the ``boot`` object of ``/api/health``.
 
@@ -879,21 +879,19 @@ class BootDocument:
 
     def step_ended(self, name: str, error: Optional[str] = None) -> None:
         with self._lock:
-            row = self._steps.get(name)
-            if row is None:
+            if (row := self._steps.get(name)) is None:
                 row = self._steps[name] = {"name": name, "started_at": utc_now_iso()}
             row.update(state="failed" if error else "done", ended_at=utc_now_iso(), error=error or None)
             row.pop("wait", None)
 
     def step_waiting(self, name: str, wait: Optional[Dict[str, str]]) -> None:
-        """A running step's ``wait`` names a closed ``code`` and, for owner action, a ``step``
-        (server_boot.SavedQueueWait). None or the step's end clears it."""
+        """Closed ``code`` and optional owner-action ``step`` (SavedQueueWait); None or step end clears it."""
         with self._lock:
-            row = self._steps.get(name)
-            if row is not None and wait:
-                row["wait"] = dict(wait)
-            elif row is not None:
-                row.pop("wait", None)
+            if (row := self._steps.get(name)) is not None:
+                if wait:
+                    row["wait"] = dict(wait)
+                else:
+                    row.pop("wait", None)
 
     @contextlib.contextmanager
     def step(self, name: str) -> Iterator[None]:
@@ -967,18 +965,24 @@ def boot_document(root: Any, app_state: Any = None, *, jobs: bool = True) -> Dic
     )
 
 
-def boot_notice(app_state: Any = None) -> str:
-    """Plain words for a chat frame that found no bridge: why the message was not saved."""
+BOOT_NOTICE_TEMPLATES = {
+    "boot_failed": ("Startup failed before the chat could accept messages, so this message was not saved. "
+                    "Restart Ouroboros and send it again. ({error})"),
+    "boot_ready": "The chat is not accepting messages right now; this message was not saved. Send it again in a moment.",
+    "boot_pending": ("The data store is still being prepared (a migration is running), so this message was not saved. "
+                     "Send it again once the chat is ready."),
+}
+
+
+def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
+    """English content plus notice fields for a chat frame that found no bridge; Reset keeps its diagnostic literal."""
     document = boot_document(None, app_state, jobs=False)
-    if document["phase"] == "failed":
-        if reset_boot_failed(document):
-            return f"⚠️ {document['error']} This message was not saved."
-        return ("⚠️ Startup failed before the chat could accept messages, so this message was not saved. "
-                f"Restart Ouroboros and send it again. ({document['error']})")
-    if document["phase"] == "ready":
-        return "⚠️ The chat is not accepting messages right now; this message was not saved. Send it again in a moment."
-    return ("⚠️ The data store is still being prepared (a migration is running), so this message was not saved. "
-            "Send it again once the chat is ready.")
+    if reset_boot_failed(document):
+        return f"⚠️ {document['error']} This message was not saved.", {}
+    phase = f"boot_{document['phase']}"
+    code = phase if phase in BOOT_NOTICE_TEMPLATES else "boot_pending"
+    text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], **({"error": document["error"]} if code == "boot_failed" else {}))
+    return "⚠️ " + text, said
 
 
 def reset_boot_failed(document: Dict[str, Any]) -> bool:

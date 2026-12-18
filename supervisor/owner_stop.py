@@ -800,15 +800,16 @@ def _arm_owner_stop_episode(
     grace_deadline = owner_stop_deadline_ts(intent, queue_grace_sec(q))
     remaining = max(0, int(grace_deadline - now)) if grace_deadline else 0
     def _write_control(_turn: Any = None) -> str:
+        from ouroboros.host_notice import phrase
+        text, said = phrase(
+            "finalization_grace", "The owner asked task {task_id} to summarize and stop. One final "
+            "answer is being produced now (≤{seconds}s); Stop now remains available and escalates the same stop "
+            "request immediately.", task_id=task_id, seconds=remaining)
         return request_finalization_grace(
             pathlib.Path(task_drive), task_id, REASON_OWNER_REQUESTED_FINALIZATION,
             chat_id=chat_id, stamp=int(_requested_ts(intent) or now),
             control_msg_id=control_id, control_text=control_text, task=task,
-            toast_text=(
-                f"⏳ The owner asked task {task_id} to summarize and stop. One final "
-                f"answer is being produced now (≤{remaining}s); Stop now remains "
-                "available and escalates the same stop request immediately."
-            ),
+            toast=(f"⏳ {text}", said),
         )
 
     if task.get(_PRESENCE_TURN):

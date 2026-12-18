@@ -11,8 +11,13 @@ import { createModelWaitController } from '../modules/model_wait.js';
 import { createTaskResumeButton, resumeEligible, taskControlBusy } from '../modules/task_control_menu.js';
 import { bindWorkPortal } from '../modules/work_portal.js';
 import { resumeAttemptWords } from '../modules/work_status.js';
+import { applyPayload, currentLanguage, currentPayload, pendingMisses } from '../modules/i18n.js';
 
 const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+const setDictionary = payload => {
+    const dom = globalThis.document;
+    try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
+};
 // Nothing of the task pending: no request awaits its answer, no Resume the read that reconciles it (the one registry).
 const free = id => resumeEligible(id, () => true);
 const find = (node, predicate) => predicate(node) ? node : node.children.reduce((found, child) => found || find(child, predicate), null);
@@ -68,11 +73,11 @@ function browserQueries(t) {
 // feed scrolls down. `CSS.escape` is the browser global the card lookup uses.
 const ROW = 1000;
 const box = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 600, width: 600 });
-function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = {}) {
+function mainPage(t, { fetchImpl, observedQuestion = () => null, windowEvents = false, ...options } = {}) {
     browserQueries(t);
     const priorCss = globalThis.CSS;
     globalThis.CSS = { escape: value => String(value) };
-    const env = installDom(fetchImpl);
+    const env = installDom(fetchImpl, { windowEvents });
     document.body = env.mount;  // toasts from the task controls land here
     let waiting;
     t.after(() => {
@@ -457,17 +462,29 @@ test('the pause row\'s Project reference does not repeat a title that already na
 });
 
 test('the message says a refused Resume as dated history and opens no message of its own for one', t => {
-    const main = mainPage(t);
+    const main = mainPage(t, { windowEvents: true });
+    const previous = currentPayload();
+    t.after(() => setDictionary(previous));
     const attempt = { at: '2026-10-17T15:05:00Z', by: { actor: 'ouroboros' }, error: 'predecessor_writers_unsettled',
         text: 'task h1 is queued to run' };
     const held = (id) => ({ work_id: id, confirmed: true, episode: { task_id: id, live: true }, last_resume: attempt,
         members: { ids: [id], states: { [id]: { activity: 'paused', last_resume: attempt } } } });
     main.waiting.snapshot({ ...census({ actions: [action('saved', { attention_reason: 'restart' })] }),
         works: [held('saved'), held('quiet')] });
-    const reason = find(main.actionNode('saved'), node => node.classList.contains('owner-action-reason')).textContent;
-    assert.equal(reason, `Needs Resume after the restart. ${resumeAttemptWords(attempt)}.`);
-    assert.match(reason, /Resume by Ouroboros refused at .+: task h1 is queued to run\.$/);
+    const bubble = main.actionNode('saved');
+    const reason = find(bubble, node => node.classList.contains('owner-action-reason'));
+    const door = find(bubble, node => node.dataset.resumeRun === '1');
+    assert.equal(reason.textContent, `Needs Resume after the restart. ${resumeAttemptWords(attempt)}.`);
+    assert.match(reason.textContent, /Resume by Ouroboros refused at .+: task h1 is queued to run\.$/);
     assert.equal(main.actionNode('quiet'), null, 'an old refusal is no action of its own');
+    setDictionary({ language: 'ru', entries: {
+        'Resume by Ouroboros refused at {time}': { text: 'В {time} Ouroboros не смог возобновить задачу' },
+        [attempt.text]: { text: 'задача h1 ждёт запуска' },
+    } });
+    window.dispatchEvent(new Event('ouro:language-changed'));
+    assert.equal(reason.textContent, `Needs Resume after the restart. ${resumeAttemptWords(attempt)}.`);
+    assert.match(reason.textContent, /Ouroboros не смог возобновить задачу: задача h1 ждёт запуска\.$/);
+    assert.equal(find(bubble, node => node.dataset.resumeRun === '1'), door);
     main.waiting.snapshot({ ...census({ actions: [action('saved', { attention_reason: 'restart' })] }), works: [] });
     assert.equal(find(main.actionNode('saved'), node => node.classList.contains('owner-action-reason')).textContent,
         'Needs Resume after the restart.', 'a body without it says the need alone');
@@ -665,7 +682,8 @@ test('the pill lands a target below the header\'s frosted edge, as every landing
     assert.equal(first.getBoundingClientRect().top, 60 + 32 + 12, 'just under the header and its edge');
 });
 
-test('an action\'s landing focuses its explicit Resume door and sends nothing', async t => {
+test('with no chosen language, the action pill lands on its explicit Resume door and focusing sends nothing', async t => {
+    assert.equal(currentLanguage(), '', 'exercise the unchosen locale, not a chosen English locale');
     const posts = [];
     const main = mainPage(t, { fetchImpl: async (url, init) => { posts.push({ url, init }); return { ok: true, json: async () => ({ ok: true }) }; } });
     main.filler('2020-01-01T08:00:00Z');
@@ -679,6 +697,27 @@ test('an action\'s landing focuses its explicit Resume door and sends nothing', 
     assert.equal(message.getBoundingClientRect().top, 72, 'the System row lands under the header');
     assert.equal(document.activeElement, door, 'the landing focuses the existing door itself (owner 18.11, A)');
     assert.deepEqual(posts, [], 'focusing the door sends no operation');
+});
+
+test('a server locale Intl rejects still paints and lands the waiting pill without a request', async t => {
+    const posts = [], previous = currentPayload();
+    const main = mainPage(t, { windowEvents: true, fetchImpl: async (...args) => posts.push(args) });
+    t.after(() => setDictionary(previous));
+    main.filler('2020-01-01T08:00:00Z');
+    const data = census({ actions: [action('paused')] });
+    main.waiting.snapshot(data);
+    const door = find(main.actionNode('paused'), node => node.dataset.resumeRun === '1');
+    setDictionary({ language: 'zh-cmn-Hans', entries: { action: { text: '操作' },
+        '{n} waiting for you: show the next one': { text: '查看下一个，共 {n} 项' } } });
+    window.dispatchEvent(new Event('ouro:language-changed'));
+    assert.equal(main.shown().text, '1 操作');
+    assert.equal(main.shown().label, '查看下一个，共 1 项');
+    assert.deepEqual(pendingMisses(), [], 'dictionary repaint only reads translations');
+    main.waiting.snapshot(data);
+    assert.equal(currentLanguage(), 'zh-cmn-Hans', 'no change to the language choice');
+    await main.press();
+    assert.equal(document.activeElement, door);
+    assert.deepEqual(posts, []);
 });
 
 test('an action without a Resume of its own lands on its message', async t => {
@@ -2421,12 +2460,7 @@ test('an owner-action message says its task\'s state as the owner\'s move, besid
     for (const id of ['limit', 'resumed', 'access']) assert.deepEqual(look(id), ['Activity unconfirmed', 'neutral', 'ring/ink'], id);
 });
 
-test('Main paints the selected wake name, never a stale stamp, and keeps the neighbouring Resume', async (t) => {
-    const { applyPayload, currentPayload } = await import('../modules/i18n.js');
-    const setDictionary = (payload) => {
-        const dom = globalThis.document;
-        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
-    };
+test('Main paints the selected wake name, never a stale stamp, and keeps the neighbouring Resume', (t) => {
     const previous = currentPayload();
     setDictionary({ language: 'ru', entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
     const main = mainPage(t);

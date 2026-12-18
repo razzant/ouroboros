@@ -715,7 +715,7 @@ for (const [name, ending] of ENDINGS) {
             // Taking the mark away from both views leaves what the card said before it: the words of its line, and every fact.
             const words = (html) => html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/[·\s]+/g, ' ').trim();
             assert.equal(words(fx.meta('q1').replace(MARK, '')), words(before.meta), 'the model fact is unchanged');
-            assert.equal(fx.facts('q1').replace(/<div class="chat-live-fact"><dt>Retry<\/dt><dd>[^<]*<\/dd><\/div>/, ''), before.facts,
+            assert.equal(fx.facts('q1').replace(/<div\b[^>]*\bdata-live-fact-key="retry"[^>]*><dt>Retry<\/dt><dd>[^<]*<\/dd><\/div>/, ''), before.facts,
                 'and so are all the other facts');
         } finally { fx.close(); }
     });

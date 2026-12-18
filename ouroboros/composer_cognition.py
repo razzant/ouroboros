@@ -306,6 +306,14 @@ class ModelChoiceChanged(ValueError):
     reason_code = "model_choice_changed"
 
 
+MODEL_CHOICE_NOTICE_TEMPLATES = {
+    "ws_model_choice_unconfirmed": ("The model for new work here could not be confirmed, so nothing was sent. "
+                                   "Check the model, then send again."),
+    "ws_model_choice_changed": ("The model for new work here was changed elsewhere before this message was saved. "
+                               "Nothing was sent: check the model, then send again."),
+}
+
+
 def _room_saved_choice(root, chat_id: int, *, settings=None) -> dict:
     from ouroboros.project_admission import reserved_project_for_chat
 
@@ -326,11 +334,9 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
     try:
         saved = _room_saved_choice(root, chat_id, settings=settings)
     except Exception as exc:
-        raise ModelChoiceChanged("The model for new work here could not be confirmed, so nothing was sent. "
-                                 "Check the model, then send again.") from exc
+        raise ModelChoiceChanged(MODEL_CHOICE_NOTICE_TEMPLATES["ws_model_choice_unconfirmed"]) from exc
     if saved["choice_token"] != token:
-        raise ModelChoiceChanged("The model for new work here was changed elsewhere before this message was saved. "
-                                 "Nothing was sent: check the model, then send again.")
+        raise ModelChoiceChanged(MODEL_CHOICE_NOTICE_TEMPLATES["ws_model_choice_changed"])
     # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
     return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
             **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}

@@ -2,12 +2,18 @@
 // for earlier captures even when the folder's aggregate ZIP cannot be built.
 import { taskArtifactArchiveUrl, taskArtifactDownloadUrl, taskWrapUpDocumentUrl } from './api_client.js';
 import { isTerminalTaskDetail } from './log_events.js';
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { formatBytes, number } from './storage_format.js';
 
 const RESULT_FILE_ROWS = 8;
 const FOLDER_TOOLTIP_PATHS = 20;
 const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
+const RETIRED_CAPTURE_GAP = 'The workspace capture is unavailable.';
+const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, RETIRED_CAPTURE_GAP,
+    'The task\'s execution files are no longer available. The shared folder was not captured again.',
+    'The shared folder was not captured again.']);
+const FILE_NOTES = new Set(['ready', 'missing', 'failed', 'unavailable', 'download unavailable', 'released', 'checked on download', 'unverified']);
 
 // Display the original bytes as \xNN, not the renderer's replacement glyph.
 // Quote literal backslashes so a spelled-out escape can't look like the byte.
@@ -90,7 +96,7 @@ export function projectResultArtifacts(taskId, records, archives = null, wrapUp 
         const file = {
             name, bytes,
             ...(historical ? { historical } : {}),
-            note: historical ? `earlier capture, ${note}` : note,
+            note,
             url,
         };
         if (folder) (folder.earlierFiles ??= []).push({ ...file, relpath });
@@ -120,7 +126,7 @@ export function syncResultFilesItem(record, detail) {
     if (gap) {
         view ??= { files: [], folders: [], fileCount: 0 };
         view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
-            || (retired ? 'The workspace capture is unavailable.' : EARLIER_CAPTURE_GAP);
+            || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
     }
     const key = `files|${record.groupId}`;
     const index = record.items.findIndex((item) => item.dedupeKey === key);
@@ -130,7 +136,7 @@ export function syncResultFilesItem(record, detail) {
     else if (current) current.resultArtifacts = view;
     else {
         record.items.push({
-            phase: 'result', headline: 'Files', fullHeadline: 'Files', body: '', fullBody: '', fullRef: '',
+            phase: 'result', body: '', fullBody: '', fullRef: '', // resultFilesItemHtml owns its visible label.
             truncated: false, receipt: false, ts: '', sourceTs: String(detail.ts || ''), count: 1,
             dedupeKey: key, lineKey: `files-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
             resultArtifacts: view,
@@ -139,34 +145,41 @@ export function syncResultFilesItem(record, detail) {
     return true;
 }
 
-const fileCountText = (count) => `${number(count)} ${count === 1 ? 'file' : 'files'}`;
+function fileCountText(count, more = false) {
+    const words = more ? (count === 1 ? '+{count} more file' : '+{count} more files')
+        : (count === 1 ? '{count} file' : '{count} files');
+    return fmt(words, { count: number(count), n: count });
+}
 const metaTail = (parts) => parts.filter(Boolean).map((part) => ` · ${escapeHtml(part)}`).join('');
 
 function folderTooltip(folder) {
     const shown = folder.relpaths.slice(0, FOLDER_TOOLTIP_PATHS);
     const more = folder.relpaths.length - shown.length;
-    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n… ${number(more)} more` : '');
+    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n${fmt('… {count} more', { count: number(more) })}` : '');
 }
 
 function fileHtml(file) {
     const label = escapeHtml(artifactNameText(file.relpath || file.name));
+    const status = FILE_NOTES.has(file.note) ? tx(file.note) : file.note;
+    const note = file.historical ? fmt('earlier capture, {status}', { status }) : status;
     return (file.url ? `<a class="md-link" href="${escapeHtmlAttr(file.url)}" download="${escapeHtmlAttr(file.name)}">${label}</a>` : label)
-        + metaTail([artifactBytes(file.bytes), file.note]);
+        + metaTail([artifactBytes(file.bytes), note]);
 }
 
 const fileRow = (html) => `<span class="md-li">• ${html}</span>`;
 
 function earlierFilesHtml(files) {
     if (!files) return '';
-    return `<details class="ui-disclosure md-li"><summary>Files from earlier captures</summary>`
+    return `<details class="ui-disclosure md-li"><summary>${escapeHtml(tx('Files from earlier captures'))}</summary>`
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.
 function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
-    const gap = view.captureGap ? `<span class="md-li">${escapeHtml(view.captureGap)}</span>` : '';
+    const reason = CAPTURE_GAPS.has(view.captureGap) ? tx(view.captureGap) : view.captureGap;
+    const gap = reason ? `<span class="md-li">${escapeHtml(reason)}</span>` : '';
     const saved = view.wrapUp
-        ? `<span class="md-li">• <a class="md-link" href="${escapeHtmlAttr(view.wrapUp.url)}" download="${escapeHtmlAttr(view.wrapUp.name)}">Work saved at Wrap up</a>${metaTail(['every saved text'])}</span>`
+        ? `<span class="md-li">• <a class="md-link" href="${escapeHtmlAttr(view.wrapUp.url)}" download="${escapeHtmlAttr(view.wrapUp.name)}">${escapeHtml(tx('Work saved at Wrap up'))}</a>${metaTail([tx('every saved text')])}</span>`
         : '';
     const rows = [
         ...view.files.map((file) => ({
@@ -182,11 +195,11 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
                     ? `<a class="md-link" href="${escapeHtmlAttr(folder.archive.url)}" download="${escapeHtmlAttr(folder.archive.name)}">${escapeHtml(artifactNameText(folder.name))}/</a>`
                     : `${escapeHtml(artifactNameText(folder.name))}/`)
                 + metaTail(folder.archive?.available
-                    ? ['folder', fileCountText(folder.archive.fileCount), artifactBytes(folder.archive.bytes),
-                        folder.archive.excluded ? `${number(folder.archive.excluded)} not archived` : '']
-                    : ['folder', fileCountText(folder.fileCount), artifactBytes(folder.bytes),
-                        folder.unavailableCount ? `${number(folder.unavailableCount)} unavailable` : '',
-                        folder.archive ? 'no archive' : ''])
+                    ? [tx('folder'), fileCountText(folder.archive.fileCount), artifactBytes(folder.archive.bytes),
+                        folder.archive.excluded ? fmt('{count} not archived', { count: number(folder.archive.excluded), n: folder.archive.excluded }) : '']
+                    : [tx('folder'), fileCountText(folder.fileCount), artifactBytes(folder.bytes),
+                        folder.unavailableCount ? fmt('{count} unavailable', { count: number(folder.unavailableCount), n: folder.unavailableCount }) : '',
+                        folder.archive ? tx('no archive') : ''])
                 + '</span>') + earlierFilesHtml(folder.earlierFiles),
         })),
     ];
@@ -194,7 +207,7 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
     const ordinary = view.captureGap ? rows.filter((row) => !row.historical) : rows;
     const hidden = ordinary.slice(limit).reduce((sum, row) => sum + row.files, 0);
     return gap + saved + [...earlier, ...ordinary.slice(0, limit)].map((row) => row.html).join('')
-        + (hidden ? `<span class="md-li">+${fileCountText(hidden).replace(/ (files?)$/, ' more $1')}</span>` : '');
+        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '');
 }
 
 /** The timeline markup of a Files item (`item.resultArtifacts`, see `syncResultFilesItem`). */
@@ -203,8 +216,8 @@ export function resultFilesItemHtml(item) {
     return `
         <div class="chat-live-line ${item.phase || 'result'}" data-live-line-key="${escapeHtmlAttr(item.lineKey || '')}" data-result-files data-expanded="0">
             <div class="chat-live-line-head">
-                <span class="chat-live-line-title">Files</span>
-                <span class="chat-live-line-time">${count ? fileCountText(count) : ''}</span>
+                <span class="chat-live-line-title">${escapeHtml(tx('Files'))}</span>
+                <span class="chat-live-line-time">${count ? escapeHtml(fileCountText(count)) : ''}</span>
             </div>
             <div class="chat-live-line-body">${resultArtifactsHtml(item.resultArtifacts)}</div>
         </div>

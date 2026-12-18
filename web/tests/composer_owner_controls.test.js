@@ -13,6 +13,7 @@ import { CHANGE_RULE } from '../modules/capsule.js';
 import { applyHandle, createEffortRangeControl, snapRange } from '../modules/composer_owner_controls.js';
 import { hoverWindow, mount, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
 import { observeContext } from '../modules/context_observation.js';
+import { applyPayload, currentPayload, translateString } from '../modules/i18n.js';
 
 test('primary and helper bounds are independent, and helper bounds cannot cross', () => {
     const base = { min: 1, rec: 2, max: 3 };
@@ -621,6 +622,70 @@ const closed = (m) => ({
     label: m.contextHead.getAttribute('aria-label'),
     fact: m.contextHint.querySelector('.ui-hint-fact').hidden ? null
         : [m.contextHint.querySelector('.ui-hint-fact-word').textContent, m.contextHint.querySelector('.ui-hint-fact-text').textContent],
+});
+
+test('the open Context hint follows a scoped mode label after a partial dictionary update', async () => {
+    const prior = currentPayload();
+    let repaint;
+    const win = { ...hoverWindow(true), MutationObserver: class {
+        constructor(callback) { repaint = callback; }
+        observe() {}
+        disconnect() {}
+    } };
+    const m = mountPair({ win });
+    const strip = m.contextEl.querySelector('.chat-context-strip');
+    const heading = m.contextHint.querySelector('.ui-hint-word');
+    const modeWord = (mode) => m.seg(mode).querySelector('.chat-seg-text');
+    const updateModeWord = (mode, english) => {
+        const node = modeWord(mode) || m.doc.createElement('span');
+        // The simple composer fixture flattens the strip's initial HTML; supply its real word node.
+        node.className = 'chat-seg-text';
+        m.seg(mode).append(node);
+        const scope = `[data-mode="${mode}"]`;
+        node.closest = (selector) => selector === scope ? m.seg(mode) : selector === '.chat-context-strip' ? strip : null;
+        // Apply the overlay's scoped text lookup and deliver its text mutation to the existing observer.
+        node.textContent = translateString(english, node);
+        repaint([{ target: { nodeType: 3, parentNode: node } }]);
+    };
+    try {
+        applyPayload({ english: true });
+        await m.press(m.contextHead);
+        assert.equal(heading.textContent, 'Max');
+        await m.choose('low');
+        assert.equal(heading.textContent, 'Low');
+        assert.equal(closed(m).fact[0], 'Unknown', 'choosing Low does not establish what ran');
+        applyPayload({ language: 'ru', entries: {
+            Low: { text: 'Низкое' }, 'Low\x1f.chat-context-strip': { text: 'Сокращённый' },
+            'Nano\x1f[data-mode="nano"]': { text: 'Компактный' },
+        } });
+        updateModeWord('low', 'Low');
+        updateModeWord('nano', 'Nano');
+        assert.equal(m.seg('low').getAttribute('aria-checked'), 'true');
+        assert.equal(modeWord('low').textContent, 'Сокращённый');
+        assert.equal(heading.textContent, modeWord('low').textContent, 'no reopen or save while the dictionary changes');
+        assert.ok(heading.hasAttribute('data-i18n-skip'), 'do not give the overlay already-resolved text');
+        assert.equal(closed(m).fact[0], 'Unknown');
+        m.controls.syncState({ active_chat_activities: [sent('low')] });
+        assert.equal(closed(m).fact[0], 'Сокращённый now', 'the dated fact keeps its own state');
+        const actual = m.contextEl.querySelector('.chat-capsule-value');
+        assert.equal(actual.textContent, 'Сокращённый', 'the closed value names the observed mode with the same pin');
+        assert.ok(actual.hasAttribute('data-i18n-skip'));
+        await m.fire(strip, 'pointerover', { pointerType: 'mouse', target: {
+            closest: (selector) => selector === '.chat-seg' ? m.seg('nano') : null,
+        } });
+        assert.equal(heading.textContent, 'Компактный');
+        assert.equal(m.seg('low').getAttribute('aria-checked'), 'true');
+        await m.previewEnd(strip);
+        assert.equal(heading.textContent, 'Сокращённый');
+        applyPayload({ english: true });
+        updateModeWord('low', 'Low');
+        assert.equal(heading.textContent, 'Low');
+        assert.equal(actual.textContent, 'Low');
+        assert.equal(m.contextHint.hidden, false);
+    } finally {
+        m.controls.destroy();
+        applyPayload(prior);
+    }
 });
 
 test('closed, Context says the mode this room\'s latest request was sent in; the saved mode is a dot on its arc only while they disagree', async () => {

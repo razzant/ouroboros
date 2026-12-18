@@ -587,6 +587,10 @@ def test_a_failed_import_is_told_to_the_owner_once_with_its_way_out(tmp_path):
     sb.prepare(tmp_path)
     notice = sb.owed_notice(tmp_path)
     assert "could not be imported" in notice and "Project rooms read as unavailable" in notice and "Restore" in notice
+    text, said = sb.owed_notice_parts(tmp_path)
+    part = said["notice"]
+    assert part["values"]["error"] and part["values"]["error"] not in part["template"]
+    assert notice == text == part["template"].format(**part["values"])
     sb.notice_told(tmp_path)
     assert sb.owed_notice(tmp_path) == "", "told once"
     sb.forget(tmp_path)
@@ -641,6 +645,7 @@ def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events].count("bindings_export_missing") == 1, "recorded once"
     assert "Put that file back" in sb.owed_notice(root), "the owner's notice names the ways out"
+    assert sb.owed_notice_parts(root)[1]["notice"]["values"]["n"] == "1"
     sb.notice_told(root)
     sb.import_legacy(root)
     assert sb.owed_notice(root) == "", "heard once"

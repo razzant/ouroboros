@@ -550,27 +550,24 @@ def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
     A deferred rollback only recorded its switch. The command for a kept stash is optional:
     unsafe restores disclose the reason, and incomplete restores stay the next start's to finish.
     """
-    from ouroboros.host_notice import fields
+    from ouroboros.host_notice import fields, managed_update_source
 
     outcome = str((result.get("observed") or {}).get("outcome") or "")
     if result.get("rollback_deferred") is True:
-        lead, code = "The last update will be rolled back as the app restarts", "managed_update_rollback_recorded"
+        code = "managed_update_rollback_recorded"
     elif result.get("rolled_back") is True or outcome == "rolled_back":
-        lead, code = "The last update was rolled back", "managed_update_rolled_back"
+        code = "managed_update_rolled_back"
     elif outcome == "not_applied":
-        lead, code = "The last update was not applied", "managed_update_not_applied"
+        code = "managed_update_not_applied"
     elif result.get("finalized") is True and outcome in ("", "applied"):
-        lead, code = "The update is in place", "managed_update_finalized"
+        code = "managed_update_finalized"
     else:
-        lead, code = "The last update did not finish cleanly", "managed_update_unfinished"
+        code = "managed_update_unfinished"
     status = str(result.get("stash_restore_status") or "")
-    tail = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
-            "preserved": "; Git kept your local changes aside, so they are not lost."}.get(
-        status, "; your local changes have not been put back yet.")
     command = str(result.get("stash_command") or "") if status == "preserved" else ""
     step = ("inspect_then_restore_kept_changes" if result.get("stash_interrupted") else "restore_kept_changes") if command else ""
-    return {"text": lead + tail, "progress_meta": fields(code, step=step, details=str(result.get("stash_note") or ""),
-                                                         instruction=command)}
+    return {"text": managed_update_source(code, status), "progress_meta": fields(
+        code, step=step, details=str(result.get("stash_note") or ""), instruction=command)}
 
 
 def rollback_to_version(tag_or_sha: str, reason: str = "manual_rollback") -> Tuple[bool, str]:

@@ -57,6 +57,19 @@ def test_an_engine_that_closes_its_socket_hands_its_own_words_to_the_owner(host_
     assert metadata['reason_code'] == 'provider_closed' and metadata['execution_status'] == 'infra_failed'
     assert endings[0][1]['detail'] == '1011 Your prepayment credits are depleted. Please go to AI Studio.'
     assert sentence == 'Call ended: 1011 Your prepayment credits are depleted. Please go to AI Studio. Its transcript is in this room.'
+    notice = metadata['host_notice_row']
+    assert notice == {'text': sentence, 'record': sentence, 'notice': {
+        'code': 'call_ended_detail', 'template': 'Call ended: {detail}. Its transcript is in this room.',
+        'values': {'detail': '1011 Your prepayment credits are depleted. Please go to AI Studio'},
+    }}
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from supervisor.terminal_delivery import delivery_id_for
+
+    frame = prepare_terminal_send_event(host.ctx.drive_root, host.task, sentence, metadata, {'text': sentence},
+                                        presence=False, custody_audit={})
+    assert frame['role'] == 'system' and frame['text'] == frame['terminal_record'] == sentence
+    assert frame['delivery_id'] == delivery_id_for(host.task['id'], sentence)
+    assert frame['progress_meta']['notice'] == notice['notice']
     assert 'failure' not in metadata and 'failure' not in trace
 
 
@@ -74,4 +87,33 @@ def test_a_call_nobody_joined_is_cancelled_as_one_notice(host_world, monkeypatch
     sentence, metadata, trace = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort='')
     assert sentence == 'The call did not start: no one joined the call.'
     assert (metadata['reason_code'], metadata['execution_status']) == ('not_connected', 'cancelled')
+    assert metadata['host_notice_row'] == {'text': sentence, 'record': sentence, 'notice': {
+        'code': 'call_not_connected', 'template': 'The call did not start: {detail}.',
+        'values': {'detail': 'no one joined the call'},
+    }}
     assert 'failure' not in metadata and endings[0][0][1] == 'not_connected'
+
+
+@pytest.mark.parametrize('opened', [False, True])
+@pytest.mark.parametrize('detail', ['', '  Literal {words}\nfrom the call.'])
+@pytest.mark.parametrize('reason, status', [
+    ('finished', 'ok'), ('cancelled', 'cancelled'), ('owner_stop', 'cancelled'),
+    ('finalize_requested', 'cancelled'), ('not_connected', 'cancelled'),
+])
+def test_ordinary_call_ending_keeps_its_existing_words_and_status(opened, detail, reason, status):
+    from ouroboros.realtime_setup import call_ending
+
+    if reason == 'not_connected':
+        code, template = 'call_not_connected', 'The call did not start: {detail}.'
+        values = {'detail': detail.removesuffix('.')}
+    elif reason == 'finished' and not opened:
+        code, template, values = 'call_ended', 'Call ended before it started.', {}
+    else:
+        # A pre-open Stop historically uses the same words as a Stop after opening.
+        code, template, values = 'call_ended', 'Call ended. Its transcript is in this room.', {}
+    words, metadata = call_ending(reason, status, detail, opened=opened)
+    assert words == template.format_map(values)
+    assert metadata == {'terminal_origin': 'host_notice', 'execution_status': status, 'reason_code': reason,
+                        'host_notice_row': {'text': words, 'record': words, 'notice': {
+                            'code': code, 'template': template, 'values': values,
+                        }}}

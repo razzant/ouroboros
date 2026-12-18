@@ -904,20 +904,10 @@ def evolution_stop_report(outcomes: Dict[str, List[str]]) -> tuple[List[str], bo
     STILL LIVE (custody failure or a refused intent write) makes the stop
     INCOMPLETE — returned as ``(lines, incomplete)``.
     """
-    lines: List[str] = []
-    if outcomes.get("cancelled"):
-        lines.append("🛑 Stopped evolution task(s): " + ", ".join(outcomes["cancelled"]))
-    settled = [*outcomes.get("already_settled", []), *outcomes.get("not_found", [])]
-    if settled:
-        lines.append("ℹ️ Already settled (nothing left to cancel): " + ", ".join(settled))
-    still_live = [*outcomes.get("failed", []), *outcomes.get("intent_write_failed", [])]
-    if still_live:
-        lines.append(
-            "⚠️ Evolution stop INCOMPLETE — still live: " + ", ".join(still_live)
-            + ". These tasks were kept (cancellation could not be made durable or "
-            "the teardown failed); retry the stop or cancel them individually."
-        )
-    return lines, bool(still_live)
+    from supervisor.evolution_lifecycle import evolution_stop_notices
+
+    lines, incomplete = evolution_stop_notices(outcomes)
+    return [text for text, _ in lines], incomplete
 
 
 # GR6-1c wind-down bounds: a durably-settled task still in the live maps is a

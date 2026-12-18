@@ -14,7 +14,7 @@ const detailRows = (details) => (details && typeof details === 'object' && Array
 /**
  * Render one caller-supplied typed detail disclosure. Values are always text;
  * callers cannot inject markup into the shared dialog.
- * @param {{summary?: string, open?: boolean, stacked?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
+ * @param {{summary?: string, summaryParams?: object, open?: boolean, stacked?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
  *   `authored`: the value is someone's own words (a place's name), which the page's translator leaves as written.
  *   `stacked`: each label stands over its value, which takes the whole measure (long paths).
  * @param {boolean} composed every label is already said (`openConfirmDialog`'s `composed`).
@@ -128,6 +128,7 @@ export function openConfirmDialog({
         };
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
+        if (details?.summaryParams && detailRows(details).length) fill(backdrop.querySelector('.confirm-dialog-details summary'), details.summary, details.summaryParams);
         let settled = false;
         const question = backdrop.querySelector('[role="dialog"]');
         const layer = `question:${++questionsAsked}`;

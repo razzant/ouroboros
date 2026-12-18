@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { projectResultArtifacts, resultFilesItemHtml, syncQuestionMaterials, syncResultFilesItem } from '../modules/result_files.js';
+import { applyPayload } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 const TASK = 'task-files';
@@ -37,6 +38,39 @@ function render(view) {
     try { return resultFilesItemHtml({ phase: 'result', lineKey: 'line-1', resultArtifacts: view }); }
     finally { restoreDom(prior); }
 }
+
+test('the Files row translates and escapes chrome but keeps the recorded filename and download', (t) => {
+    t.after(() => applyPayload({ language: 'en' }));
+    applyPayload({ language: 'ru', entries: { Files: { text: 'Файлы <тест>' },
+        '{count} file': { text: 'Файлов: {count}' }, 'report.md': { text: 'не имя' } } });
+    const html = render(projectResultArtifacts(TASK, [RECORDS[0]]));
+    assert.match(html, /Файлы &lt;тест&gt;/);
+    assert.match(html, /Файлов: 1/);
+    assert.match(html, /download="report\.md">report\.md<\/a>/);
+});
+
+test('kept Files view translates fixed notes and a capture gap at paint, with literal unknown diagnostics', (t) => {
+    const { prior } = installDom();
+    t.after(() => { restoreDom(prior); applyPayload({ language: 'en' }); });
+    applyPayload({ language: 'en' });
+    const record = { groupId: TASK, items: [] };
+    const gap = "The task's execution files are no longer available. The shared folder was not captured again.";
+    const detail = { status: 'completed', artifact_status: 'missing', workspace_capture_gap: 'retired_source', artifact_error: gap,
+        artifacts: [{ kind: 'workspace_capture_history', name: 'report.md', relpath: 'old/report.md', status: 'missing' }] };
+    assert.equal(syncResultFilesItem(record, detail), true);
+    const [item] = record.items;
+    assert.match(resultFilesItemHtml(item), /earlier capture, missing/);
+    applyPayload({ language: 'ru', entries: { [gap]: { text: 'Предыдущие файлы недоступны <сведения>' },
+        Files: { text: 'Файлы' }, missing: { text: 'отсутствует' }, 'earlier capture, {status}': { text: '{status} в прежнем снимке' },
+        'OSError: <custom>': { text: 'DO NOT TRANSLATE' } } });
+    const html = resultFilesItemHtml(item);
+    assert.match(html, />Файлы</);
+    assert.match(html, /Предыдущие файлы недоступны &lt;сведения&gt;/);
+    assert.match(html, /old\/report\.md · отсутствует в прежнем снимке/);
+    assert.equal(syncResultFilesItem(record, { ...detail, artifact_error: 'OSError: <custom>' }), true);
+    assert.equal(record.items[0], item);
+    assert.match(resultFilesItemHtml(item), /OSError: &lt;custom&gt;/);
+});
 
 const ARCHIVES = {
     repo: { name: 'repo.zip', files: 1, size: 500, excluded: 1, available: true },

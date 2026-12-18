@@ -437,12 +437,14 @@ def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_o
     if not (repo_writer_admission_closed() if closed_reason is None else closed_reason):
         return True
     try:
+        from ouroboros.host_notice import carried, phrase
         from ouroboros.task_finalization import host_operation_reply_kwargs
 
+        text, said = phrase("update_blocks_turn", "An update is using the repository. Try this message again when it finishes.")
         send_with_budget(
             chat_id,
-            "🔒 An update is using the repository. Try this message again when it finishes.",
-            **host_operation_reply_kwargs(None, "", client_message_id),
+            f"🔒 {text}",
+            **carried(host_operation_reply_kwargs(None, "", client_message_id), said),
             **({"local_only": True} if local_only else {}),
             role="system", system_type="managed_update_notice")
     except Exception:

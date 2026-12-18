@@ -52,7 +52,7 @@ from ouroboros.agent_task_pipeline import build_review_context, emit_task_result
 from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields,
 )
-from ouroboros.host_notice import phrase
+from ouroboros.host_notice import fields as host_notice_fields, fixed_source, phrase
 from ouroboros.terminal_time import source_task_attempt
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.contracts.task_constraint import normalize_task_constraint
@@ -1170,10 +1170,10 @@ class OuroborosAgent:
                 text, usage, llm_trace = _authority_source_terminal(authority_refusal, prepared=ctx is not None)
             elif str(cap_info.get("executor_blocked_reason") or ""):
                 text, usage, llm_trace = _blocked_executor_terminal(cap_info, task)
-            elif cap_info.get("realtime_refusal"):
-                text = "This call cannot resume here. Start a new call in the room."
-                usage = {"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, "execution_status": "infra_failed",
-                         "reason_code": cap_info["realtime_refusal"]}
+            elif realtime_refusal := cap_info.get("realtime_refusal"):
+                text = fixed_source("realtime_restart_required")
+                usage = {"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE, "execution_status": "infra_failed", "reason_code": realtime_refusal,
+                         "host_notice_row": {"text": text, "record": text, **host_notice_fields("realtime_restart_required")}}
             elif getattr(self, "_realtime_turn", None) is not None:
                 text, usage, llm_trace = self._realtime_turn.run(
                     ctx, messages, self.tools, task=task, initial_effort=initial_effort,

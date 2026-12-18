@@ -241,7 +241,7 @@ def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Opti
             for ref in refs]
 
 
-def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None) -> List[Dict[str, Any]]:
+def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None) -> List[Dict[str, Any]]:
     """Origin rows a Project lens can SYNTHESIZE when the canonical row is gone.
 
     Only bindings that carry ``source_text`` qualify (cross-thread origins — the
@@ -258,6 +258,7 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
     from ouroboros.answer_facts import form_reading_adds_facts, has_living_card
     from ouroboros.chat_chain import source_row_id
+    from ouroboros.host_notice import record_origin_gap
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
     from ouroboros.store_bindings import room_address, room_rows, with_texts
@@ -266,8 +267,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     for row in room_rows(drive_root, project_chat_id) if bindings is None else with_texts(drive_root, bindings):
         same_chat = room_address(row.get("project_chat_id")) == int(project_chat_id or 0)  # an exact room, never coerced
         ref, text = row.get("source_ref"), row.get("source_text")
-        if same_chat and row.get("source_text_unreadable") and gaps is not None:  # store_bindings.COPY_UNREADABLE
-            gaps.add(f"The retained opening of Project work {row.get('task_id')} could not be read (its stored copy is missing or damaged).")
+        if same_chat and row.get("source_text_unreadable"):  # store_bindings.COPY_UNREADABLE
+            record_origin_gap(gaps, gap_notices, "origin_unreadable", task=row.get("task_id"))
         if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):
@@ -290,8 +291,7 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
             except (OSError, StoreError):
                 pass
         if "source_projectable" not in row and original is None:
-            if gaps is not None:
-                gaps.add("The visibility of a retained project opening could not be verified.")
+            record_origin_gap(gaps, gap_notices, "origin_visibility")
             continue
         if original is not None and not binding_origin_allowed(int(ref["chat_id"]), original):
             continue

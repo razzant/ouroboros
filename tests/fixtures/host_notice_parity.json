@@ -1,0 +1,111 @@
+{
+  "language": "ru",
+  "plural_select": {"map": {"1": "one", "2": "few", "5": "many"}},
+  "entries": {
+    "New work in this room uses the updated context mode ({old} → {new}, changed by the owner).": {"text": "Для новых задач режим контекста изменён владельцем ({old} → {new})."},
+    "Max": {"text": "Макс"},
+    "Low": {"text": "Обычный низкий"},
+    "Low\u001f.chat-context-strip": {"text": "Сокращённый"},
+    "Low\u001f[data-mode=\"low\"]": {"text": "Короткий"},
+    "code:processing.tier.fast": {"text": "Быстрый"},
+    "code:processing.tier.economy": {"text": "Экономный"},
+    "{n} tasks await {name}.": {"forms": {"one": "{n} задача ждёт {name}.", "few": "{n} задачи ждут {name}.", "many": "{n} задач ждут {name}.", "other": "{n} задачи ожидают {name}."}},
+    "code:notice.step.try_again": {"text": "Можно повторить."},
+    "{setting}: {old} → {new}.": {"text": "{setting}: было {old}, стало {new}."},
+    "Changed by Ouroboros.": {"text": "Изменено Уроборосом."},
+    "Processing tier for new work in Main: {old} → {new}.": {"text": "Режим обработки в Main: {old} → {new}."},
+    "Set {{{old}}} → {new}.": {"text": "{new} вместо {{{old}}}; повтор: {new}."}
+  },
+  "cases": [
+    {
+      "text": "1 tasks await Low.",
+      "notice": {"code": "fixture_waiting", "template": "{n} tasks await {name}.", "values": {"n": "1", "name": "Low"}},
+      "expected": "1 задача ждёт Low."
+    },
+    {
+      "text": "5 tasks await Low.",
+      "notice": {
+        "code": "fixture_waiting",
+        "template": "{n} tasks await {name}.",
+        "values": {"n": "5", "name": "Low"},
+        "step": "try_again",
+        "step_text": "You can try it again."
+      },
+      "invalid_forms": {"many": "{{n}} задач ждут {name}.", "other": "{n} задачи ожидают {name}."},
+      "expected": "5 задач ждут Low. Можно повторить."
+    },
+    {
+      "text": "2 tasks await Low.",
+      "notice": {"code": "fixture_waiting", "template": "{n} tasks await {name}.", "values": {"n": "2", "name": "Low"}},
+      "expected": "2 задачи ждут Low."
+    },
+    {
+      "text": "2 tasks await Low.",
+      "notice": {"code": "fixture_waiting", "template": "{n} tasks await {name}.", "values": {"n": "2", "name": "Low"}},
+      "plural_select": null,
+      "expected": "2 задачи ожидают Low."
+    },
+    {
+      "text": "3 tasks await Low.",
+      "notice": {"code": "fixture_waiting", "template": "{n} tasks await {name}.", "values": {"n": "3", "name": "Low"}},
+      "expected": "3 задачи ожидают Low."
+    },
+    {
+      "text": "New work in this room uses the updated context mode (Max → Low, changed by the owner).",
+      "notice": {
+        "code": "context_mode_changed",
+        "template": "New work in this room uses the updated context mode ({old} → {new}, changed by the owner).",
+        "values": {"old": "Max", "new": "Low"},
+        "terms": {"old": {"text": "Max", "scope": ".chat-context-strip"}, "new": {"text": "Low", "scope": ".chat-context-strip"}}
+      },
+      "invalid_translations": ["Смена режима: {{old}} → {{new}}.", "Смена режима: {old}} и {new}."],
+      "expected": "Для новых задач режим контекста изменён владельцем (Макс → Короткий)."
+    },
+    {
+      "text": "EXAMPLE_MODE: Low → Max. Changed by Ouroboros.",
+      "notice": {
+        "code": "settings_changed",
+        "parts": [
+          {"template": "{setting}: {old} → {new}.", "values": {"setting": "EXAMPLE_MODE", "old": "Low", "new": "Max"}},
+          {"template": "Changed by Ouroboros.", "values": {}}
+        ]
+      },
+      "expected": "EXAMPLE_MODE: было Low, стало Max. Изменено Уроборосом."
+    },
+    {
+      "text": "OUROBOROS_CONTEXT_MODE: max → low. Changed by Ouroboros.",
+      "notice": {
+        "code": "settings_changed",
+        "parts": [
+          {"template": "{setting}: {old} → {new}.", "values": {"setting": "OUROBOROS_CONTEXT_MODE", "old": "max", "new": "low"},
+           "terms": {"old": {"text": "Max", "scope": ".chat-context-strip"}, "new": {"text": "Low", "scope": ".chat-context-strip"}}},
+          {"template": "Changed by Ouroboros.", "values": {}}
+        ]
+      },
+      "expected": "OUROBOROS_CONTEXT_MODE: было Макс, стало Короткий. Изменено Уроборосом."
+    },
+    {
+      "text": "Processing tier for new work in Main: Fast → Flex (economy). Changed by Ouroboros.",
+      "notice": {
+        "code": "settings_changed",
+        "parts": [
+          {"template": "Processing tier for new work in Main: {old} → {new}.", "values": {"old": "Fast", "new": "Flex (economy)"},
+           "terms": {"old": {"text": "Fast", "code": "processing.tier.fast"}, "new": {"text": "Flex", "code": "processing.tier.economy"}}},
+          {"template": "Changed by Ouroboros.", "values": {}}
+        ]
+      },
+      "expected": "Режим обработки в Main: Быстрый → Экономный. Изменено Уроборосом."
+    },
+    {
+      "text": "Low.",
+      "notice": {"code": "fixture_combined", "template": "{mode}.", "values": {"mode": "Low"},
+                 "terms": {"mode": {"text": "Low", "scope": ".chat-context-strip", "code": "processing.tier.economy"}}},
+      "expected": "Экономный."
+    },
+    {
+      "text": "Set {Max} → {old}.",
+      "notice": {"code": "fixture_braces", "template": "Set {{{old}}} → {new}.", "values": {"old": "Max", "new": "{old}"}},
+      "expected": "{old} вместо {Max}; повтор: {old}."
+    }
+  ]
+}

@@ -816,6 +816,11 @@ test('a task-incident toast carries the frame tone; absent tone keeps the alarm 
             task_incident: 'network_wait', toast_once: 'eph:network_wait:recovered:1', toast_tone: 'ok', content: 'again',
         }), null);
         assert.deepEqual(stack.querySelectorAll('.toast'), [recovered, waiting, fault, odd]);
+        // #5639: the incident's words are the toast's final words (a filled sentence names its task and countdown);
+        // the overlay must not report them to the generator, nor read them again as a dictionary key.
+        for (const toast of [recovered, waiting, fault, odd]) {
+            assert.ok(toast.querySelector('.toast-words').hasAttribute('data-i18n-skip'), `${toast.className}: composed words stay out of the overlay`);
+        }
     } finally {
         globalThis.document = priorDocument;
         globalThis.setTimeout = priorTimeout;

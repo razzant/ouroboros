@@ -633,25 +633,24 @@ def _stamp_presence_terminal_facts(
         task["metadata"] = {**metadata, "presence_unknown_outcome": unknown}
 
 
-def _wake_outcome_notice(text: str, loop_outcome: Dict[str, Any], custody_audit: Any = None, spoke=False) -> str:
-    """The host notice a silent run's non-clean outcome publishes (``spoke``: it sent a message); ``""`` if clean.
+def _wake_outcome_notice(text: str, loop_outcome: Dict[str, Any], custody_audit: Any = None, spoke=False) -> tuple[str, dict]:
+    """Clean silence owes no row. Errors, forced/degraded endings and current open custody owe host words.
 
-    Errors, forced or degraded outcomes and delegated custody still open in the current
-    audit (``custody_audit.unreconciled``) are not hidden behind silence, yet the words the
-    run selected as internal are never published for it: they stay the row's ``result``
-    beside this notice (``terminal_host_notice``).
-    """
+    ``spoke`` records an earlier send. Internal ``result`` bytes stay separate from ``terminal_host_notice``."""
+    from ouroboros.host_notice import composed
     from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
 
     execution = normalize_outcome_axes({"outcome_axes": loop_outcome.get("outcome_axes")}).get("execution") or {}
     status, reason = str(execution.get("status") or ""), str(loop_outcome.get("reason_code") or "")
     debt = custody_audit.get("unreconciled") if isinstance(custody_audit, dict) else None
     if status == EXECUTION_OK and not debt:
-        return ""
-    owed = f" {TASK_CAUSE_PHRASES[WARN_DELEGATED_CUSTODY_UNRECONCILED]}" if debt else ""
-    kept = " Its internal result stays in the task details." if str(text or "").strip() else ""
-    head = "sent a message earlier and then ended" if spoke else "chose to finish without a message, but it ended"
-    return f"⚠️ This run {head} {status or 'unknown'} ({reason or 'unspecified'}).{owed}{kept}"
+        return "", {}
+    template = ("⚠️ This run sent a message earlier and then ended {status} ({reason})." if spoke else
+                "⚠️ This run chose to finish without a message, but it ended {status} ({reason}).")
+    return composed("silent_run_outcome", [{"template": template, "values": {
+        "status": status or "unknown", "reason": reason or "unspecified"}},
+        *([{"template": TASK_CAUSE_PHRASES[WARN_DELEGATED_CUSTODY_UNRECONCILED]}] if debt else []),
+        *([{"template": "Its internal result stays in the task details."}] if str(text or "").strip() else [])])
 
 
 def _unavailable_cost_fields(error: str) -> Dict[str, Any]:
@@ -917,9 +916,9 @@ def emit_task_results(
         # Its report is a record on every exit, forced ones before any selection included: keep the quiet fact
         # stored, and explain a non-clean end with the host's own notice (unless the refused door already did).
         usage["wake_silent"] = True
-    notice = (_wake_outcome_notice(text, loop_outcome, custody_audit, usage.get("owner_message_sent") is True)
-              if usage.get("wake_silent") is True
-              and not (legacy_schedule and (llm_trace or {}).get("schedule_report_refused")) else "")
+    notice, said = (_wake_outcome_notice(text, loop_outcome, custody_audit, usage.get("owner_message_sent") is True)
+                    if usage.get("wake_silent") is True
+                    and not (legacy_schedule and (llm_trace or {}).get("schedule_report_refused")) else ("", {}))
     if notice:
         set_terminal_host_notice(usage, str(usage.get("terminal_host_notice") or ""), notice)
     quiet, published = legacy_schedule or (usage.get("wake_silent") is True and not notice), notice or text
@@ -990,6 +989,7 @@ def emit_task_results(
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
         from supervisor.terminal_delivery import project_terminal_result_event
 
+        send_event.setdefault("progress_meta", {}).update(said)
         send_event = project_terminal_result_event(env.drive_root, task, str(task.get("id") or ""), result_text=notice,
                                                    terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE, base_event=send_event)
     if _room_owed:  # no chat until the replay's room rule reads: never the conversation's, maybe a place

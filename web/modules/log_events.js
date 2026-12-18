@@ -5,10 +5,10 @@ import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_pr
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
     handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, resourceRefusalCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
-import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
+import { checkpointHasProgressRow, checkpointLabelFacts, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
 import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
-import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
+import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, admissionRefusalText, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
 import { acceptanceIncidentClauses } from './acceptance_incident_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
 import { historyRetentionView } from './history_retention.js';
@@ -90,6 +90,30 @@ function describeText(text, maxLen = 180, { markdown = false } = {}) {
         preview: previewSource.length > maxLen ? previewSource.slice(0, maxLen - 3) + '...' : previewSource,
         full,
     };
+}
+
+// The timeline keeps the stored row and the slot it speaks in, apart from the displayed words.
+export function noticeCardWords({ row, slot, tail, refusalExecutor, checkpoint, terminalReason }) {
+    if (terminalReason) {
+        const activityPreview = renderTaskReason(terminalReason);
+        const body = terminalBody(terminalReason, activityPreview);
+        return { activityPreview, body, fullBody: body };
+    }
+    if (checkpoint) {
+        const stop = checkpoint.service_stop && serviceCheckpointFacts(checkpoint);
+        if (stop) return { headline: stop.headline, fullHeadline: stop.headline, body: stop.body, fullBody: stop.full };
+        const headline = taskCheckpointLabel(checkpoint);
+        return { headline, fullHeadline: headline };
+    }
+    const line = noticeLine(row);
+    if (!line) return {};
+    if (slot === 'placed') {
+        const [first, ...rest] = line.split('\n');
+        return { headline: first.trim(), fullHeadline: first.trim(), body: rest.join('\n').trim() };
+    }
+    const { preview, full } = describeText(admissionRefusalText(line, refusalExecutor), 240);
+    return slot === 'child' ? { body: preview, fullBody: [full, tail].filter(Boolean).join('\n\n') }
+        : { headline: preview, fullHeadline: full };
 }
 
 function subagentId(evt) {
@@ -352,6 +376,18 @@ function joinCauseClauses(clauses) {
         .join(' · ');
 }
 
+// Keep the candidate warning's count (null for unknown) between the already resolved clauses.
+// Only this typed slot is reworded, not the surrounding prose or an opaque terminal frame.
+function renderTaskReason({ clauses, punctuate }) {
+    const line = joinCauseClauses(clauses.map(part => {
+        if (typeof part === 'string') return part;
+        const n = part.remainderCount;
+        return n === null ? tx('Uncommitted files in the saved candidate could not be checked')
+            : fmt(n === 1 ? '{n} uncommitted file remains in the saved candidate' : '{n} uncommitted files remain in the saved candidate', { n });
+    }));
+    return punctuate && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+}
+
 // The explicit author stop (TZ-2 C4): the typed author_stop, or the structured stop recorded under its TRUE
 // cause when the review rounds ran out. The twin of review_records.recorded_author_stop.
 const explicitAuthorStop = (d) => d?.reason === 'author_stop' || (d?.reason === 'review_cycles_exhausted'
@@ -493,9 +529,8 @@ function taskReasonView(evt, codes, { includeDetails = true } = {}) {
     const rationale = completion?.action === 'stop' ? plainCauseText(completion.rationale, 0) : authorStopRationale(decision);
     const remainder = record.outcome_axes?.execution?.mutation_attribution?.uncommitted_remainder;
     const count = remainder?.count;
-    const remainderClause = remainder?.state === 'unknown' ? 'Uncommitted files in the saved candidate could not be checked'
-        : remainder?.state === 'known' && Number.isInteger(count) && count > 0
-            ? `${count} uncommitted file${count === 1 ? '' : 's'} remain${count === 1 ? 's' : ''} in the saved candidate` : '';
+    const remainderSlot = remainder?.state === 'unknown' ? { remainderCount: null }
+        : remainder?.state === 'known' && Number.isInteger(count) && count > 0 ? { remainderCount: count } : '';
     const cleanupClause = String(record.outcome_axes?.execution?.evolution_cleanup?.line || '');  // the host's stored words
     const context = typeof earlier === 'string' && earlier
         ? [fmt('Earlier recorded stop: {cause}', { cause: phrase(earlier) })] : [];
@@ -503,17 +538,17 @@ function taskReasonView(evt, codes, { includeDetails = true } = {}) {
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
     const shownReviewCause = !includeDetails && reviewCause === 'previous_revision_accepted' ? '' : reviewCause;
-    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
-        ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderClause, cleanupClause,
+    const clauses = [clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
+        ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderSlot, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
-        terminalDeliveryClause(record.terminal_delivery)]);  // the host twin appends the delivery clause last too
-    const detail = (severity === 'cancelled' || remainderClause || cleanupClause) && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+        terminalDeliveryClause(record.terminal_delivery)];  // the host twin appends the delivery clause last too
+    const projection = { clauses: clauses.filter(Boolean), punctuate: severity === 'cancelled' || !!(remainderSlot || cleanupClause) };
     const primary = clause && priority ? { text: clause, priority, source: source ?? { kind: 'literal', value: clause } }
         // An artifact-only ending can be red even when the authored answer succeeded. Do not replace a more specific cause.
         : artifactCause && !clause && !reviewCause && !shortText(record.error)
             ? { text: artifactCause, priority: 1, source: { kind: 'code', value: ARTIFACT_FAILURE_CAUSE } } : null;
-    return { detail, primary };
+    return { detail: renderTaskReason(projection), primary, remainderReason: remainderSlot ? projection : null };
 }
 
 // S3 (HQ1): the ONE shared projection of a typed owner_hurry event for the
@@ -1038,6 +1073,8 @@ function chatView({
     return out;
 }
 
+const terminalBody = ({ prefix, notes }, cause) => [prefix, cause, ...notes].filter(Boolean).join('\n');
+
 // Final chat, task_done and replay share one logical completion note.
 export function taskTerminalSummary(evt = {}) {
     const terminal = evt.task_phase !== 'finalizing' && evt.outcome_final !== false
@@ -1056,10 +1093,11 @@ export function taskTerminalSummary(evt = {}) {
     const observedOutcome = OBSERVED_OUTCOME_STATUSES.has(knownStatus) ? outcome : '';
     const quiet = terminal && evt.quiet_effective === true && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
     const presentation = taskPresentation(terminal ? outcome : 'working', quiet);
-    const body = quiet ? '' : [taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '', taskReasonDetail(evt),
-        reasonCodesNote(taskReasonCodes(evt)), heldCallsLine(record?.outcome_axes?.execution),  // here alone (owner 11.11, A)
-        terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean).join('\n');
-    const cause = terminal && !quiet ? taskReasonDetail(evt) : '';
+    const codes = [], reason = !quiet && taskReasonView(evt, codes);
+    const tail = reason && { prefix: taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '',
+        notes: [reasonCodesNote(codes), heldCallsLine(record?.outcome_axes?.execution), terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean) };
+    const body = tail ? terminalBody(tail, reason.detail) : '';
+    const cause = terminal && reason ? reason.detail : '';
     const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
     return {
         ...chatView({
@@ -1069,6 +1107,10 @@ export function taskTerminalSummary(evt = {}) {
             // A task that ends with a cause states it on the collapsed line (DESIGN, activity block).
             ...(cause ? { activityPreview: cause } : {}),
         }),
+        ...(terminal || reason?.remainderReason ? { hostProjection: {
+            ...(terminal ? { terminalQuiet: evt.quiet_effective === true } : {}),
+            ...(reason?.remainderReason ? { terminalReason: { ...reason.remainderReason, ...tail } } : {}),
+        } } : {}),
         ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),
         ...(cause && outcome === 'error' && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
@@ -1136,7 +1178,12 @@ export function summarizeChatLiveEvent(evt, known = null) {
 function summarizeChatLiveEventView(evt, known) {
     const t = evt.type || evt.event || 'unknown';
     const groupId = getLogTaskGroupId(evt);
-    const progressText = describeText(String(noticeLine(evt) || evt.content || evt.text || '').replace(/^💬\s*/, ''), 240, { markdown: true });
+    const storedText = String(evt.content || evt.text || '').replace(/^💬\s*/, '');
+    const row = { role: evt.role, system_type: evt.system_type, text: storedText, notice: evt.notice,
+        narration: evt.narration, provenance: evt.provenance, declared_author: evt.declared_author };
+    const line = noticeLine(row);
+    const hostProjection = line ? { row, ...(evt.refusalExecutor && { refusalExecutor: evt.refusalExecutor }) } : null;
+    const progressText = describeText(line ? admissionRefusalText(line, evt.refusalExecutor) : storedText, 240, { markdown: !line });
     const key = (...parts) => [t, groupId, ...parts].join(':');
 
     if (t === 'history_retention') return chatView({ visible: false, dedupeKey: key(evt.status || '') });
@@ -1166,7 +1213,7 @@ function summarizeChatLiveEventView(evt, known) {
         const details = noticeBody(evt).fullBody || '', body = stale  // a notice's raw facts open from the row, not its line
             ? (lifecycle.recovery_hint || 'Progress stopped updating. Check the job details.')
             : details ? '' : (lifecycle.error || lifecycle.message || '');
-        return chatView({
+        return Object.assign(chatView({
             phase,
             headline,
             body: shortText(body, 220),
@@ -1178,7 +1225,7 @@ function summarizeChatLiveEventView(evt, known) {
             terminal: ['done', 'lifecycle_error', 'cancelled'].includes(phase),
             human: true,
             dedupeKey: lifecycle.id ? `lifecycle:${lifecycle.id}:${status}:${label}:${stale ? 'stale' : 'fresh'}` : key(status, label),
-        });
+        }), hostProjection && { hostProjection: { ...hostProjection, slot: 'lifecycle' }, bodyFormat: 'text' });
     }
 
     const delegated = delegatedActivityView(evt); // a delegated run's typed observation, root or child
@@ -1193,7 +1240,7 @@ function summarizeChatLiveEventView(evt, known) {
     }
     if ((evt.is_progress || t === 'send_message') && isSubagentEvent(evt)) {
         const note = evt.system_type === 'subagent_terminal_notice' ? { full: '', preview: '' }  // the supervisor's typed notice is recorded fact, never current speech
-            : describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
+            : line ? progressText : describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
         const sid = subagentId(evt);
         const rawEvent = String(evt.subagent_event || '').toLowerCase();
         const role = String(evt.subagent_role || '').trim();
@@ -1240,11 +1287,12 @@ function summarizeChatLiveEventView(evt, known) {
         const activity = terminal && phase === 'error' && errorText.full ? errorText
             : !terminal && note.full ? note
                 : [resultText, errorText, traceText].find(text => text.full) || (terminal ? note : traceText);
+        const fullBody = [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n');
         return Object.assign(chatView({
             phase,
             headline: subagentHeadline(role, label, evt.model),
             body: terminalCause || activity.preview || '',
-            fullBody: [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n'),  // a notice's details too
+            fullBody,
             activityPreview: terminalCause || activity.preview || '',
             activityLead: !terminalCause && activity === resultText ? report : '',
             visible: true,
@@ -1258,9 +1306,11 @@ function summarizeChatLiveEventView(evt, known) {
             // «ТУТ … субагент на codex» — the child's own executor chip.
             chip: executorChip(evt, known),
             model: evt.model,
-            dedupeKey: `subagent:${sid}:${label}:${status}:${progressText.full || resultText.full || errorText.full || ''}`,
+            dedupeKey: `subagent:${sid}:${label}:${status}:${storedText.trim() || resultText.full || errorText.full || ''}`,
         }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined,
-            childFailure: terminal && phase === 'error' ? failure : null });
+            childFailure: terminal && phase === 'error' ? failure : null,
+            ...(hostProjection && !terminal && activity === note
+                ? { hostProjection: { ...hostProjection, slot: 'child', tail: fullBody.slice(note.full.length).trimStart() } } : {}) });
     }
 
     if (evt.is_progress || t === 'send_message') {
@@ -1270,8 +1320,8 @@ function summarizeChatLiveEventView(evt, known) {
         // Voice, not wording (P5): the worker stamps `narration` on every note; a
         // host note is a typed fact, never a text match. Both stay visible rows; only
         // narration is promoted (title, collapsed line). ABSENT = predates the fact.
-        const narration = evt.narration === true || evt.narration === undefined;
-        const note = describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
+        const narration = !line && (evt.narration === true || evt.narration === undefined);
+        const note = line ? progressText : describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
         return Object.assign(chatView({  // a notice's raw details open from its line as plain text, never its toast; new details, new row
             phase: ended === 'failed' ? 'lifecycle_error' : ended ? 'done' : 'working',
             // An empty note is no narration: a placeholder would become the card title as if said (#1369).
@@ -1285,8 +1335,10 @@ function summarizeChatLiveEventView(evt, known) {
             // too whenever the frame disclosed a delegated executor.
             chip: executorChip(evt, known),
             model: evt.model,
-            dedupeKey: progressText.full ? [`progress:${progressText.full}`, noticeBody(evt).fullBody].filter(Boolean).join('\n') : `progress:${evt.task_id || ''}`,
-        }), noticeBody(evt));
+            // A refusal keys on its source notice; ordinary progress keys on stored words, never localized copy.
+            dedupeKey: evt.refusalKey ? `cardrow|admission-refusal:${evt.refusalKey}`
+                : storedText ? [`progress:${storedText}`, noticeBody(evt).fullBody].filter(Boolean).join('\n') : `progress:${evt.task_id || ''}`,
+        }), noticeBody(evt), hostProjection && { hostProjection });
     }
 
     if (t === 'llm_usage') {
@@ -1354,13 +1406,13 @@ function summarizeChatLiveEventView(evt, known) {
         const lowRetry = evt.checkpoint_kind === 'context_fit_low_retry';
         const wait = waitEpisode(evt);
         const stopRow = serviceStopCardRow(evt);  // the checkpoint family's own card-row projection
-        return stopRow || chatView({
+        return stopRow || Object.assign(chatView({
             phase: lowRetry || evt.checkpoint_kind === 'service_finalization_error' ? 'warn' : 'thinking',
             headline: taskCheckpointLabel(evt),
             visible: !checkpointHasProgressRow(evt) && !(evt.checkpoint_kind === 'prompt_prefix_break' && evt.reasoning_retired),
             dedupeKey: wait ? key('wait', wait.kind) : key(evt.checkpoint_kind || '', taskCheckpointIdentity(evt)),
             receipt: Boolean(wait), waitEpisode: wait,
-        });
+        }), wait ? {} : { hostProjection: { checkpoint: checkpointLabelFacts(evt) } });
     }
 
     if (t === 'llm_round_error' || t === 'llm_api_error') {
@@ -1392,7 +1444,7 @@ function summarizeChatLiveEventView(evt, known) {
     if (t === 'tool_call_timeout' || t === 'tool_timeout') {
         return chatView({
             phase: 'warn',
-            headline: `Tool wait ended; operation may still settle${evt.tool ? ` · ${evt.tool}` : ''}`,
+            headline: tx('Tool wait ended; operation may still settle') + (evt.tool ? ` · ${evt.tool}` : ''),
             visible: true,
             dedupeKey: toolCallKey(evt, groupId),
             toolCall: toolObservation(evt, groupId, 'wait_ended'),
@@ -1418,7 +1470,6 @@ function summarizeChatLiveEventView(evt, known) {
         // treating it as terminal closed the card early — a live card mid-"Finalizing…" absorbs it.
         return chatView({
             phase: unavailable ? 'warn' : 'usage',
-            headline: unavailable ? 'Cost accounting unavailable' : 'Cost finalized',
             visible: false,
             terminal: false,
             meta: [ownCost, subtreeCost ? `subtree=${subtreeCost}` : ''].filter(Boolean),

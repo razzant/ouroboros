@@ -263,17 +263,21 @@ def call_ending(reason, status, detail="", notice=None, *, opened=True):
     """A call's terminal words and usage: one home for the ending every refusal and End share.
 
     ``opened`` is false when no session ever opened (the End came during preparation)."""
-    if notice is not None:
-        words = notice["record"]
-    elif reason == "not_connected":  # nobody joined: one short notice, no transcript to point at
-        words = f"The call did not start: {detail.rstrip('.')}."
-    elif reason == "finished" and not opened:
-        words = CALL_ENDED_UNSTARTED
-    else:
-        words = (CALL_ENDED if status in ("ok", "cancelled") or not detail
-                 else f"Call ended: {detail.rstrip('.')}. Its transcript is in this room.")
-    usage = {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason}
-    return words, ({**usage, "host_notice_row": notice} if notice is not None else usage)
+    if notice is None:
+        from ouroboros.host_notice import phrase
+
+        if reason == "not_connected":  # nobody joined: no transcript to point at
+            words, said = phrase("call_not_connected", "The call did not start: {detail}.", detail=detail.rstrip('.'))
+        elif reason == "finished" and not opened:
+            words, said = phrase("call_ended", CALL_ENDED_UNSTARTED)
+        elif status in ("ok", "cancelled") or not detail:
+            words, said = phrase("call_ended", CALL_ENDED)
+        else:
+            words, said = phrase("call_ended_detail", "Call ended: {detail}. Its transcript is in this room.",
+                                 detail=detail.rstrip('.'))
+        notice = {"text": words, "record": words, **said}
+    return notice["record"], {"terminal_origin": "host_notice", "execution_status": status, "reason_code": reason,
+                              "host_notice_row": notice}
 
 
 def _renewal_window(record, facts):

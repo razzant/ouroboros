@@ -287,20 +287,31 @@ def _send_progress(chat_id: int, text: str, *, progress_order: dict[str, Any] | 
         send_with_budget(chat_id, text, **fields)
 
 
+def lifecycle_progress_notice(snapshot: Dict[str, Any], phase: str) -> tuple[str, Dict[str, Any]]:
+    """Project a job snapshot into the same notice for live delivery and passive history."""
+    from ouroboros.host_notice import HISTORY_TEMPLATES, composed, phrase, skill_lifecycle_kind_terms
+
+    phase = "stale" if phase == "running" and snapshot.get("stale") else phase
+    kind = str(snapshot.get("kind") or "operation")
+    template = HISTORY_TEMPLATES[f"skill_{phase}"]
+    terms = skill_lifecycle_kind_terms(kind)
+    values = {"kind": kind, "target": snapshot.get("target") or "skill"}
+    if error := snapshot.get("error"):
+        text, said = phrase("skill_operation_error", template, details=error, terms=terms, **values)
+    else:
+        parts = [{"template": template, "terms": terms, "values": values}]
+        if message := snapshot.get("message"):
+            parts.append({"template": "— {message}", "values": {"message": message}})
+        text, said = composed("skill_lifecycle", parts)
+    return text, {"lifecycle": {**snapshot, "phase": phase}, **said}
+
+
 def _notify_chat_progress(job: LifecycleJob, phase: str) -> None:
     try:
-        from ouroboros.host_notice import phrase
-
-        lifecycle = job.to_dict()
-        lifecycle["phase"] = str(phase or "")
-        said = {"message": job.message} if job.message and not job.error else {}
-        # A failed job's raw error is the notice's detail; the skill's name and its message are never translated.
-        text, notice = phrase(f"skill_{job.kind}_{phase}", f"Skill {job.kind}: `{{target}}` — {phase}"
-                              + (" — {message}" if said else ""), details=job.error, target=job.target, **said)
+        text, meta = lifecycle_progress_notice(job.to_dict(), phase)
         _send_progress(_effective_chat_id(job), text, is_progress=True, task_id=_chat_task_id(job),
-                         progress_order=job.progress_order,
-                         progress_meta={"lifecycle": lifecycle, "notice": notice["notice"]}, role="system",
-                         system_type="skill_lifecycle")
+                       progress_order=job.progress_order,
+                       progress_meta=meta, role="system", system_type="skill_lifecycle")
     except Exception:
         log.warning("Could not deliver lifecycle progress for %s", job.id, exc_info=True)
 
