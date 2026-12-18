@@ -48,6 +48,7 @@ from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUE
 from ouroboros.shared_values import TOKEN_PATTERN, token, token_digest
 from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
 from supervisor.queue_snapshot import (QUEUE_SNAPSHOT_SCHEMA_VERSION, RESTORE_PUBLICATION, _PENDING_FIELDS,
                                        _keeps_saved_queue, retry_pausing_envelopes)
 from supervisor.restart_returns import spend_queue_return
@@ -595,7 +596,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                              **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return',
                                                         # #939: the execution budget and its carried clock offset travel with the row.
                                                         'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
-                                                        '_execution_owner',  # its carrier: a returned turn keeps its lane
+                                                        '_execution_owner', PROGRESS_ANCESTORS_FIELD,  # carrier and admitted order
                                                         '_archive_refusal_unsaid',  # restart_retention.REFUSAL_UNSAID
                                                         ) if key in t}}),
             **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),

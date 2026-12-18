@@ -467,12 +467,12 @@ def test_unknown_or_replayed_completion_cannot_refresh_progress():
     meta = {"task": {"id": "w"}, "attempt": 1, "last_progress_at": 10.0}
     ctx = SimpleNamespace(RUNNING={"w": meta})
     event = {"task_id": "w", "task_attempt": 1, "operation_id": "unknown",
-             "phase": "finished", "kind": "tool"}
+             "phase": "finished", "kind": "tool", "ts": 20.0}
     _handle_cognitive_operation(event, ctx)
     assert meta["last_progress_at"] == 10.0
     meta["active_operation_leases"] = {"unknown": {"kind": "tool", "task_attempt": 1}}
     _handle_cognitive_operation(event, ctx)
     fresh = meta["last_progress_at"]
-    assert fresh > 10.0
+    assert fresh == 20.0
     _handle_cognitive_operation(event, ctx)
     assert meta["last_progress_at"] == fresh

@@ -47,6 +47,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Iterable, Optional
 
 from ouroboros.utils import atomic_write_json
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 
 log = logging.getLogger(__name__)
 _TICK_SEC = 3  # the body's observation beat
@@ -119,12 +120,14 @@ def live_tasks(task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
                 metadata = getattr(getattr(turn, "actor", None), "_current_task_metadata", None)
                 rows[task_id] = {**(metadata if isinstance(metadata, dict) else {}), "id": task_id,
                                  "chat_id": turn.chat_id, "_is_direct_chat": True}
+    from ouroboros.terminal_time import source_task_attempt
+
     targets = {}
     for task_id, row in rows.items():
         meta = subagent_message_meta(row, task_id=task_id, event="progress")
         meta.update(initiator_meta(row))
-        targets[task_id] = {"chat_id": row.get("chat_id"), "meta": meta, "attempt": row.get("_attempt"),
-                            "direct": bool(row.get("_is_direct_chat"))}
+        targets[task_id] = {"chat_id": row.get("chat_id"), "meta": meta, "attempt": source_task_attempt(row),
+                            "direct": bool(row.get("_is_direct_chat")), PROGRESS_ANCESTORS_FIELD: progress_ancestors(row)}
     return targets
 
 
@@ -145,6 +148,8 @@ def publisher(task_id: str, target: Dict[str, Any]):
         _bus().put({"type": "send_message", "chat_id": target["chat_id"], "text": f"💬 {text}",
                     "format": "markdown", "is_progress": True, "role": "system", "system_type": "host_progress",
                     "task_id": task_id, "ts": utc_now_iso(), "progress_meta": meta,
+                    **({PROGRESS_ANCESTORS_FIELD: ancestors} if (ancestors := target.get(PROGRESS_ANCESTORS_FIELD)) else {}),
+                    **({"task_attempt": target["attempt"]} if target["attempt"] is not None else {}),
                     **({"_is_direct_chat": True} if target["direct"] else {})})
     return emit
 

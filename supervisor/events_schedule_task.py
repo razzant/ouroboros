@@ -21,6 +21,7 @@ from ouroboros.task_results import (
     write_task_result,
 )
 from ouroboros.utils import utc_now_iso
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
 from supervisor.events_subagent_admission import (
     _send_subagent_rejection,
 )
@@ -44,7 +45,7 @@ from supervisor.events_subagent_admission import _subagent_scheduled_meta
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 from supervisor.message_bus import coerce_chat_identity, notification_chat_route
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-from supervisor.task_dispatch import build_scheduled_task_payload as _build_scheduled_task_payload
+from supervisor.task_dispatch import admitted_child_progress_ancestors, build_scheduled_task_payload as _build_scheduled_task_payload
 import uuid
 from types import SimpleNamespace
 
@@ -313,7 +314,7 @@ def _resolve_admitted_subagent_constraint(
 
 
 def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
-                            parent_id: Any) -> tuple[str, Optional[dict], Optional[tuple[str, str]], list]:
+                            parent_id: Any) -> tuple[str, Optional[dict], Optional[tuple[str, str]], list, tuple[str, ...]]:
     """The room a requested child is admitted to with its basis, or the typed refusal ``(reason, detail)``, and
     the lineage rechecked at queue admission (``enqueue_task``'s ``_prepared_lineage``).
 
@@ -325,7 +326,8 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
     for new work, and an absence it recorded gives way to the room a binding of this lineage names now (the
     parent's lease stays). The lineage is the parent's own: its retry ids, parent and root from its running row or
-    stored record. Without a record only the parent id is known; an event's suggested root establishes no room."""
+    stored record. Its actual ancestor IDs are returned separately for event ordering. Without a record
+    only the parent id is known; an event's suggested root establishes no room."""
     from ouroboros.project_admission import ProjectAdmissionError, host_unscoped, lineage_project
     from ouroboros.projects_registry import project_admission_view, validate_project_admission
     from ouroboros.task_results import load_task_result
@@ -335,10 +337,12 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
         return call() if preparation is None else preparation.store_gate(call)
 
     project_id = str(evt.get("project_id") or "").strip()
-    parent = (getattr(ctx, "RUNNING", {}).get(str(parent_id)) or {}).get("task") or {}
+    running = getattr(ctx, "RUNNING", {})
+    parent = (running.get(str(parent_id)) or {}).get("task") or {}
     lineage = [parent_id] if parent_id else []
     try:
         facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
+        ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
         meta = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
         own = [facts.get(key) if facts.get(key) not in (None, "") else meta.get(key) for key in (
             "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id")]  # as its worker reads them
@@ -352,19 +356,19 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
             raise ProjectAdmissionError("project_routing_fence_changed", "The Project of this work changed while the "
                                         "subagent was prepared; scheduling it again prepares it for the current one.")
         if not project_id:
-            return "", None, None, lineage
+            return "", None, None, lineage, ancestors
         inherited = facts.get("_project_admission")  # a running row's, else the record a finished parent left
         if "_project_admission" in facts:
             validate_project_admission(inherited)
         if (isinstance(inherited, dict) and inherited.get("project_id") == project_id
                 and not inherited.get("legacy_basis") and not (inherited["project"] is None and bound == project_id)):
-            return project_id, dict(inherited), None, lineage
+            return project_id, dict(inherited), None, lineage, ancestors
         return project_id, project_admission_view(ctx.DRIVE_ROOT, project_id, allow_unregistered=bound != project_id,
-                                                  frozen=True), None, lineage
+                                                  frozen=True), None, lineage, ancestors
     except (OSError, ValueError, RuntimeError) as exc:
         reason = exc.reason if isinstance(exc, ProjectAdmissionError) else "project_routing_fence_lookup_failed"
         words = str(exc) if reason == "project_routing_fence_changed" else f"Project state could not be checked: {exc}"
-        return project_id, None, (reason, f"Task not scheduled: {words}"), lineage
+        return project_id, None, (reason, f"Task not scheduled: {words}"), lineage, ()
 
 
 def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None) -> None:
@@ -463,7 +467,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     ]
     workspace_root = str(evt.get("workspace_root") or "").strip()
     workspace_mode = str(evt.get("workspace_mode") or "").strip()
-    project_id, project_basis, project_refusal, lineage = _admitted_child_project(
+    project_id, project_basis, project_refusal, lineage, ancestors = _admitted_child_project(
         evt, ctx, preparation, parent_id)
     if project_refusal:
         reject(
@@ -525,6 +529,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     )
     result_fields = {
         **({"created_at": created_at} if created_at else {}),
+        **({PROGRESS_ANCESTORS_FIELD: ancestors} if delegation_role == "subagent" and ancestors else {}),
         "parent_task_id": parent_id,
         "root_task_id": root_task_id,
         "session_id": session_id,
@@ -836,6 +841,8 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
     if r.project_basis is not None:
         task["_project_admission"] = r.project_basis
     task["_prepared_lineage"] = [str(i) for i in r.prepared_lineage if i]  # under Q: refuses a move, keeps its room
+    if ancestors := r.result_fields.get(PROGRESS_ANCESTORS_FIELD):
+        task[PROGRESS_ANCESTORS_FIELD] = ancestors
     direct_child_count = r.direct_child_count
     scheduled_failure_reason = scheduled_failure_detail = ""
     persist_scheduled_failure = False

@@ -660,6 +660,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     child's terminal dispatch now stamps the PARENT's own progress. Silence no
     longer kills (#1376); that own progress answers the parent's silence episode,
     which borrowed subtree activity never does."""
+    from ouroboros.terminal_time import task_attempt_witness
     from supervisor import events as events_mod
     from supervisor import queue as queue_mod
 
@@ -685,7 +686,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     assert "finalization_requested_at" not in orch_meta
     assert _live_finalize_controls(tmp_path, orch) == []
 
-    tick(2050.0)  # still silent; also moves the clock the stamp reads
+    tick(2050.0)  # still silent; terminal publication is 30 seconds behind the result
     # The child's terminal result is DELIVERED — the settled task_done dispatch.
     ctx = types.SimpleNamespace(
         DRIVE_ROOT=tmp_path, RUNNING=running, PENDING=[], WORKERS={},
@@ -694,13 +695,16 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
         persist_queue_snapshot=lambda **_k: True,
         bridge=types.SimpleNamespace(push_log=lambda _e: None),
     )
+    result = {"task_id": child, "status": "completed"}
+    result["terminal_time"] = {"v": 1, "source": "executor_terminal", "occurred_at": "1970-01-01T00:33:40Z",
+                               "attempt": task_attempt_witness(result)}
     events_mod._finish_task_done_dispatch(
         {}, ctx, task_id=child, worker_id=1, task=child_task,
-        final_task_result={}, task_done_event={"type": "task_done", "task_id": child},
+        final_task_result=result, task_done_event={"type": "task_done", "task_id": child},
     )
 
     assert child not in running
-    assert orch_meta["last_progress_at"] == 2050.0, "settlement did not stamp the parent"
+    assert orch_meta["last_progress_at"] == 2020.0, "settlement did not carry the result's own time"
 
     tick(2055.0)  # own progress: the same episode is answered, parent spared
     assert orch in queue_mod.RUNNING
@@ -711,7 +715,7 @@ def test_child_settlement_stamps_parent_activity_and_answers_its_silence(
     tick(3000.0)  # the stamp is one-shot: a genuinely idle parent gets a fresh episode
     fresh = orch_meta["silence_attention"]
     assert fresh["episode_id"] != first["episode_id"] and fresh["state"] == "pending_attention"
-    assert fresh["last_progress_at"] == 2050.0 and fresh["observed_at"] == 3000.0
+    assert fresh["last_progress_at"] == 2020.0 and fresh["observed_at"] == 3000.0
     assert orch in queue_mod.RUNNING and _live_finalize_controls(tmp_path, orch) == []
 
 

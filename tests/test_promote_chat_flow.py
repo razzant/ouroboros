@@ -1710,7 +1710,7 @@ def test_bound_task_heartbeat_routes_to_project_panel(tmp_path):
         RUNNING={"task-hb": {"task": {"id": "task-hb", "type": "task", "chat_id": 1}, "started_at": time.time()}},
         bridge=types.SimpleNamespace(push_log=lambda payload: pushed.append(payload)),
     )
-    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running"}, ctx)
+    _handle_task_heartbeat({"task_id": "task-hb", "phase": "running", "ts": time.time()}, ctx)
     assert pushed
     assert pushed[0]["chat_id"] == project_chat  # binding precedence, not the original main 1
 

@@ -626,6 +626,8 @@ def test_a_tree_without_the_dialogue_store_gets_its_rows_back_at_the_restart_exi
 @pytest.mark.parametrize("cleanup, blocker", [
     (None, "worker_exits_unconfirmed"),
     (_census(live_children=[object()]), "child_processes_alive"),
+    (_census(telemetry_pass_alive=True), "telemetry_pass_alive"),
+    (_census(consciousness_pass_alive=True), "consciousness_pass_alive"),
     (_census(owned_stop={"state": "unconfirmed", "unconfirmed": ["x"]}), "owned_work_unconfirmed"),
 ])
 def test_switch_at_restart_refuses_on_an_unconfirmed_stop_and_moves_nothing(tmp_path, monkeypatch, target_repo, cleanup, blocker):

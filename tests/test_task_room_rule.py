@@ -441,6 +441,178 @@ def test_a_busy_lineage_read_puts_an_owner_facing_row_back_and_a_readable_one_de
     assert [args[0] for args, _kw in sent] == [1] and len(requeued) == 1, "readable: delivered once, nothing put back"
 
 
+@pytest.mark.parametrize("telemetry_count", [0, 3])
+def test_busy_room_retry_stays_outside_its_pass_and_keeps_priority(tmp_path, monkeypatch, telemetry_count):
+    from ouroboros import server_liveness as sl, store, store_bindings
+    from supervisor import events
+    from supervisor.event_observation import ObservedEventQueue
+
+    _world(tmp_path)
+    bridge, sent = _bus(monkeypatch, tmp_path)
+    bus, served, calls = ObservedEventQueue(), [], []
+    real_take, real_current = bus.drain_pass_batch, store_bindings._current
+    busy = [True]
+
+    def take(limit, remaining):
+        calls.append(limit)
+        return real_take(limit, remaining)
+
+    def read(*args, **kwargs):
+        if busy[0]:
+            raise store.StoreBusy("database is locked", reason="contention")
+        return real_current(*args, **kwargs)
+
+    monkeypatch.setattr(bus, "drain_pass_batch", take)
+    monkeypatch.setattr(store_bindings, "_current", read)
+    monkeypatch.setattr(sl, "SUPERVISOR_EVENT_TAKE_MAX_EVENTS", 2)
+    monkeypatch.setattr(sl, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10.0)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "task_heartbeat",
+                        lambda evt, _ctx: served.append((evt["n"], len(sent))))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=bus, send_with_budget=bridge.send_with_budget,
+                          append_jsonl=lambda *_a, **_k: None)
+    bus.put({"type": "send_message", "chat_id": 1, "task_id": "root-1", "text": "Words", "role": "system",
+             "system_type": "host_notice", "progress_meta": {"answers_owner_rows": ["row / 1 / owner"]}})
+    for n in range(telemetry_count):
+        bus.put({"type": "task_heartbeat", "n": n})
+
+    assert sl.drain_worker_events(bus, ctx, [0, {}, 0, None], on_restart=lambda *_: None) is bool(telemetry_count)
+    assert calls == [2] * (2 if telemetry_count else 1)  # second RPC meets the new control head
+    assert sent == [] and served == ([(0, 0)] if telemetry_count else [])
+    assert bus.answers_delivery_outstanding("root-1"), "the original receipt's release must leave the queued retry owed"
+    [retried, *tail] = bus.drain(10)
+    assert retried[0]["_room_retries"] == 1, "the real retry was not rehandled within its own pass"
+    bus.restore_front(retried[3])
+    busy[0] = False
+    sl.drain_worker_events(bus, ctx, [0, {}, 0, None], on_restart=lambda *_: None)
+    assert len(sent) == 1 and bus.empty()
+    assert not bus.answers_delivery_outstanding("root-1")
+    assert served == ([(0, 0), (1, 1), (2, 1)] if telemetry_count else [])
+
+
+@pytest.fixture
+def progress_retry_host(tmp_path, monkeypatch):
+    from ouroboros import store_bindings
+    from supervisor.event_observation import ObservedEventQueue
+
+    rooms = _world(tmp_path)
+    sender, sent = _bus(monkeypatch, tmp_path)
+    bus, journal = ObservedEventQueue(), []
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, EVENT_Q=bus, RUNNING={}, send_with_budget=sender.send_with_budget,
+                          append_jsonl=lambda _path, row: journal.append(row))
+    evt = dict(type="send_message", chat_id=1, task_id="root-1", text="After the reply", is_progress=True)
+    return SimpleNamespace(ctx=ctx, bus=bus, evt=evt, sent=sent, journal=journal, room=rooms["a"],
+                           read=store_bindings._current)
+
+
+@pytest.mark.parametrize("dispatch", ["plain_drain", "direct_dispatch"])
+def test_unbatched_busy_progress_requeues_without_a_running_entry(monkeypatch, progress_retry_host, dispatch):
+    import queue
+    from ouroboros import server_liveness, store, store_bindings
+    from supervisor import events, workers
+
+    h = progress_retry_host
+    bus = queue.Queue()
+    h.ctx.EVENT_Q = None
+    monkeypatch.setattr(workers, "get_event_q", lambda **_: bus)
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    if dispatch == "plain_drain":
+        bus.put(h.evt)
+        assert server_liveness.drain_worker_events(bus, h.ctx, [0, {}, 0, None], on_restart=lambda *_: None)
+    else:
+        events.dispatch_event(h.evt, h.ctx)
+    assert h.sent == [] and not _progress_rows(h.ctx.DRIVE_ROOT)
+    retry = bus.get_nowait()
+    assert retry["_local_room_retry_until"] > 0
+    assert retry == {**h.evt, "_room_retries": 1, "_local_room_retry_until": retry["_local_room_retry_until"]}
+    assert bus.empty()
+    monkeypatch.setattr(store_bindings, "_current", h.read)
+    events.dispatch_event(retry, h.ctx)
+    assert bus.empty() and h.journal == []
+    assert [args[0] for args, _ in h.sent] == [h.room]
+    assert [row["text"] for row in _progress_rows(h.ctx.DRIVE_ROOT)] == [h.evt["text"]]
+
+
+def test_busy_progress_expires_since_its_first_refusal_and_reports_one_loss(monkeypatch, progress_retry_host):
+    from ouroboros import server_liveness, store, store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor import event_observation, events
+
+    h = progress_retry_host
+    attempted, complete = [], []
+    real_dispatch = events.dispatch_event
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    def dispatch(evt, ctx):
+        if evt["type"] == "send_message":
+            attempted.append(evt.get("_room_retries", 0))
+        return real_dispatch(evt, ctx)
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    monkeypatch.setattr(events, "dispatch_event", dispatch)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "task_done", lambda *_: complete.append(True))
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(server_liveness, "time", clock)
+    monkeypatch.setattr(event_observation, "time", clock)
+    h.bus.put(h.evt)
+    h.bus.put({"type": "task_done", "task_id": h.evt["task_id"]})
+    now[0] += 20 * event_observation.SUPERVISOR_EVENT_BATCH_MAX_SEC  # already old at the *first* refusal
+
+    def drain():
+        return server_liveness.drain_worker_events(h.bus, h.ctx, [0, {}, 0, None], on_restart=lambda *_: None)
+
+    for _ in range(4):  # bridge traffic can cause several passes before the next retry is due
+        assert drain() == event_observation.ProgressRetryWait(ACQUISITION_SLICE_SEC)
+        assert h.bus.qsize() == 2 and complete == [] and attempted == [0]
+    now[0] += ACQUISITION_SLICE_SEC
+    assert drain() == event_observation.ProgressRetryWait(ACQUISITION_SLICE_SEC)
+    now[0] += event_observation.SUPERVISOR_EVENT_BATCH_MAX_SEC - ACQUISITION_SLICE_SEC
+    drain()
+    assert attempted == [0, 1, 2] and complete == [True] and h.bus.empty()
+    assert h.sent == [] and not _progress_rows(h.ctx.DRIVE_ROOT)
+    [loss] = h.journal
+    assert (loss["type"], loss["task_id"], loss["retries"]) == ("progress_room_retry_exhausted", "root-1", 2)
+    assert h.evt["text"] not in repr(loss)
+
+
+@pytest.mark.parametrize("boundary", ["unreadable", "declared", "after_append"])
+def test_progress_retries_neither_an_unproven_refusal_nor_a_declared_activity(
+    monkeypatch, progress_retry_host, boundary,
+):
+    from ouroboros import chat_references, server_liveness, store, store_bindings
+
+    h = progress_retry_host
+    if boundary == "after_append":
+        def fail_after_append(*_a, **_kw):
+            assert [row["text"] for row in _progress_rows(h.ctx.DRIVE_ROOT)] == [h.evt["text"]]
+            raise store.StoreBusy("failure after the dialogue append")
+
+        monkeypatch.setattr(chat_references, "program_turn", fail_after_append)
+        h.ctx.RUNNING["root-1"] = {"task": {"id": "root-1"}}  # the old generic exception retry was reachable
+    else:
+        def unavailable(*_a, **_kw):
+            if boundary == "declared":
+                raise store.StoreBusy("database is locked", reason="contention")
+            raise store.StoreError("bindings are damaged")
+
+        monkeypatch.setattr(store_bindings, "_current", unavailable)
+        if boundary == "declared":
+            # A valid window declares activity without a carried run-events claim.
+            h.evt["progress_meta"] = {"delegated_activity": _direct_activity("root-1", "timeline_window", 1)}
+    h.bus.put(h.evt)
+    server_liveness.drain_worker_events(h.bus, h.ctx, [0, {}, 0, None], on_restart=lambda *_: None)
+    assert h.bus.empty() and h.sent == []
+    assert [row["text"] for row in _progress_rows(h.ctx.DRIVE_ROOT)] == (
+        [h.evt["text"]] if boundary == "after_append" else [])
+    assert [row["type"] for row in h.journal] == (["send_message_event_error"] if boundary == "after_append" else [])
+
+
 def _busy_store(monkeypatch, busy):
     """``open_store`` raises StoreBusy while ``busy["on"]``: the store under contention."""
     from ouroboros import store

@@ -25,6 +25,7 @@ from ouroboros.outcomes import (
     EXECUTION_INFRA_FAILED,
     terminal_outcome_axes,
 )
+from ouroboros.utils import utc_now_iso
 from supervisor.log_addressing import resolve_project_chat
 from supervisor.queue import _queue_lock
 from supervisor.state import control_is
@@ -129,6 +130,9 @@ def _emit_task_done_terminal(
                 review_trigger="worker_terminal",
             ),
             "reason_code": reason_code,
+            # The parent's idle check can see this frame after the child left the live queue.
+            **_reaper().task_event_ancestry(task),
+            "ts": utc_now_iso(),  # first publication; file recovery reuses this frame
             **({"metadata": terminal_metadata} if terminal_metadata else {}),
             **emitted,
         })
@@ -986,7 +990,7 @@ def enqueue_terminal_file_recovery(ctx: Any, evt: dict, task: dict) -> bool:
             if stamp is not None:
                 state["event_sent"] = False
             return True
-        state = {"attempt": attempt, "event": dict(evt), "task": dict(task),
+        state = {"attempt": attempt, "event": {**_reaper().task_event_ancestry(task), **evt}, "task": dict(task),
                  "in_flight": False, "event_sent": False}
         meta["_terminal_file_recovery"] = state
     _reaper()._submit_terminal_file_recovery(ctx, task_id, meta, state)

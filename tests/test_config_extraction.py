@@ -73,6 +73,7 @@ _ADDED_OWNERS = {
     # The supervisor loop's bounded events pass and the budget-projection retry interval.
     "SUPERVISOR_EVENT_BATCH_MAX_EVENTS": runtime_limits,
     "SUPERVISOR_EVENT_BATCH_MAX_SEC": runtime_limits,
+    "SUPERVISOR_EVENT_TAKE_MAX_EVENTS": runtime_limits,
     "BUDGET_PROJECTION_RETRY_SEC": runtime_limits,
     # The usage store display read's short wait (then the fact is reported unavailable).
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,

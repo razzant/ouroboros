@@ -526,37 +526,32 @@ def _next_generation_pin():
 
 
 def _live_running_task_ids(ctx: Any) -> list:
-    """Pooled tasks with a fresh heartbeat and registered native executions.
-
-    Heartbeat staleness belongs to the generic supervisor queue, not to the
-    planning-scout wait policy.  The latter intentionally waits until terminal
-    state or its shared cutoff even when a scout heartbeat is stale. A correspondent's
-    Presence turn is not the owner's work to wait for (``restart_retention.presence_turn``).
-    """
-    from supervisor.queue import HEARTBEAT_STALE_SEC
+    """Fresh pooled work, pending physical launches, and native owners; scout waits have their own policy."""
+    from supervisor import queue
+    from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry
+    from supervisor.events_worker_reports import pending_fresh_heartbeats, pending_heartbeat_rows
     from supervisor.restart_retention import presence_turn
 
-    now = time.time()
+    beats = pending_heartbeat_rows(ctx)  # bus proxy: never under Q
+    with queue._queue_lock:  # admission moves PENDING to RUNNING under the same lock
+        snapshot = dict(ctx.RUNNING or {})
+        admitted = [str(task["id"]) for task in queue.PENDING
+                    if task.get("_launch_claim") and task.get("admitted_dispatch") == "possible"]
+    fresh = pending_fresh_heartbeats(beats, time.time(), queue.HEARTBEAT_STALE_SEC, snapshot)
     live = []
-    for tid, meta in dict(ctx.RUNNING or {}).items():
+    for tid, meta in snapshot.items():
         if not isinstance(meta, dict) or presence_turn(meta.get("task"), DATA_DIR):
             continue
         try:
             hb = float(meta.get("last_heartbeat_at") or 0.0)
         except (TypeError, ValueError):
             hb = 0.0
-        if hb and (now - hb) < HEARTBEAT_STALE_SEC:
+        if (hb and 0 <= time.time() - hb < queue.HEARTBEAT_STALE_SEC) or str(tid) in fresh:
             live.append(str(tid))
-    from supervisor import queue
-    from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry
-
-    with queue._queue_lock:
-        live.extend(str(task["id"]) for task in queue.PENDING
-                    if task.get("_launch_claim") and task.get("admitted_dispatch") == "possible")
 
     # A direct turn parked in a durable owner wait is carried by the restart's
     # owner-wait handoff, exactly as the update fence treats it (#2191).
-    return list(dict.fromkeys(live + [
+    return list(dict.fromkeys(live + admitted + [
         entry.activity_id for entry in get_direct_activity_registry().actors()
         if not is_parked_direct_entry(entry) and entry.kind != "presence"
     ]))

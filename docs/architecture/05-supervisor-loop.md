@@ -1,12 +1,14 @@
 # 5. Supervisor Loop
 
-I schedule via `server.py::_run_supervisor()`, which owns the pooled tick and lifecycle lock for admission, assignment and supervision of work, schedules and wakes. Use `start_task`, `schedule_followup` and `manage_schedules`; read the host queue via `query_data` (`queue_snapshot`). Intent precedes teardown. Distinguish intent, outcome and money.
+`server.py::_run_supervisor()` owns the pooled tick and lifecycle lock for work, schedules and wakes. Use `start_task`, `schedule_followup`, `manage_schedules` and `query_data` (`queue_snapshot`). Intent precedes teardown; outcome and money are separate.
 
 ### Tick and locks
 
-Each tick publishes liveness, rotates logs, checks workers, drains one bounded batch in one round trip (`ObservedEventQueue.drain`), control before telemetry, so no answer waits (`event_taxonomy.EventDisposition.lane`), takes bridge input (backlog skips wait/idle sleep), enforces due deadlines (`enforce_due_task_timeouts`), runs maintenance, admits/assigns, feeds the queue publisher (`start_queue_writer`), ticks consciousness and writes a busy minute's `supervisor_load` row (`loop_load.py`; Q per site). A lost bus (`EventBusLost`, read first; `bus_lost`) or three straight failures on a live bus, publication included (`loop_failed`), end a ready generation (`server_process.end_generation_on_fault`; §9 Fault door); shutdown excepted (`_SignalStopServer`).
+Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due_task_timeouts`, maintenance, admission/assignment, queue publication (`start_queue_writer`), alarm, busy-minute `supervisor_load` (`loop_load.py`; Q by site). Outside shutdown (`_SignalStopServer`), bus loss (checked first: `EventBusLost`, `bus_lost`) or three consecutive failures including publication (`loop_failed`) end a ready generation (`server_process.end_generation_on_fault`, §9).
 
-`supervisor/event_observation.py` indexes pending idle inputs, owed sends and activity seqs, and tracks outstanding deliveries (`put_unless_outstanding`); `event_taxonomy.py` names the idle-input reducers. Recovery checks overlap at put. Delegated frames follow direct turn bindings; one busy-binding retry per pass, off Q before send; only a proven no-send withdraws seqs. Heartbeats, telemetry and host narration cannot suppress attention indefinitely; dequeue certifies no failed handler's effects.
+`drain_worker_events`: one deadline, fresh bindings per batch. Serve one after a slow take; yield to bridge input or replay. Release deliveries singly. Restore tails by sequence, age intact. Retry busy progress alone for 2s from refusal; wait on the inbox only if blocked. Log exhaustion. Panic never waits (§9).
+
+`supervisor/event_observation.py` indexes pending idle inputs, owed sends (`put_unless_outstanding`) and delegated activity spans; `event_taxonomy.py` declares lanes and reducers. Recovery checks overlap at put. Delegated frames follow direct turn bindings; one busy-binding retry per pass off Q; only proven no-send withdraws seqs.
 
 `events.py` routes intents (`peer_link_wake`: §12). Free's old wire needs a Boolean; old hosts drop `free_storage_plan`. `storage_free_receipts` writes off-tick; silence bars retry.
 
@@ -70,9 +72,11 @@ Owner "hurry" is a typed task-local `kind=hurry` mailbox control (`ouroboros/own
 
 ### Event bus, timeouts and worker readiness
 
-One process-lifetime server bus serves workers, inline actors and non-task review usage; respawn cannot rotate it, lookup cannot create it, producer death cannot close it or corrupt peers' frames. Its `spawn` manager ignores SIGINT/SIGTERM; `get_event_q` raises `EventBusLost` on exit. `log_addressing.task_event_queue` stamps chat/lineage/attempt and turn receipts' `phase_generation`; stale receipts journal but do not feed Updates. `loop_messages._emit_checkpoint_event` attempts storage before streaming (nested persistence: `task_start_settings_reload_failed` only). `utils.append_jsonl` streams `logs/*.jsonl` except dedicated senders and `live=False` copies (`llm_api_error`).
+Workers, inline actors and non-task review usage share one process bus. No rotation on respawn or creation on lookup; producer death cannot close it or corrupt peers' frames. Its `spawn` manager ignores SIGINT/SIGTERM; `get_event_q` raises `EventBusLost` on exit. `log_addressing.task_event_queue` stamps chat/lineage/attempt and turn receipts' `phase_generation`; stale receipts journal only. `loop_messages._emit_checkpoint_event` tries storage before streaming (nested persistence: `task_start_settings_reload_failed` only). `utils.append_jsonl` streams `logs/*.jsonl` except dedicated senders and `live=False` copies (`llm_api_error`).
 
-Heartbeat proves liveness only, source-dated and store-free (`_handle_task_heartbeat`). `silence_attention` dates episodes on row and task doc, mailing source plus one waiting ancestor (ends only on source progress, no host role minted; projection leads with `No recorded progress since …`, reason `no_progress`; without a mail-reading waiting ancestor no mind is told).
+FIFO control passes progress even in one chat. Delivery (including Presence parks), closure and placement wait for unaddressed steps and those naming the target as task, known ancestor, subagent or review owner. Route on send: rooms move or share mirrors. `server_event_consumers` drains beats, usage and `log_event` separately.
+
+Beats show liveness (Restart checks queued ones). Pending lifecycle inputs and fresh steps of this attempt defer silence. `silence_attention` dates episodes on row and task doc; mail source plus one waiting ancestor if present. Source progress ends it; no host role minted. Projection: `No recorded progress since …` (`no_progress`).
 
 Q freezes deadline/run limits: `reaping`→`task_reaper`. Queued expiry skips dispatch. While a successor awaits its archive decision, expiry reads no payload and does not claim the row. A kept park awaits Close (`expired_park_close.py`, `parked_deadline.py`); kill/join before salvage/settlement. Unknown exit keeps custody, no terminalization/retry/replacement; `task_reaper_wedged`: Restart hint; a result proves no exit; incidents keep `TIMEOUT_TERMINAL_REASONS`.
 

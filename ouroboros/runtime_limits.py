@@ -133,12 +133,10 @@ WORKER_READY_MAX_ATTEMPTS = 3
 # One extension for a child that wrote its own entry progress, measured from birth, never from the last poll.
 WORKER_READY_CEILING_SEC = 300.0
 
-# Supervisor loop events phase (structural constants, not env knobs). One pass drains at most
-# this many worker events, and stops once this many seconds have passed (checked between
-# handlers, so a running handler can overrun it), before bridge intake runs, so a producer that
-# keeps the queue non-empty can never hide an owner message; the remainder waits for the next
-# turn and a turn that hit its bound skips the idle sleep, so a backlog still drains at full speed.
-SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 100
+# Bound the manager transfer separately from the supervisor pass. A fast backlog can use
+# several transfers before bridge intake; the time check is between handlers, not preemption.
+SUPERVISOR_EVENT_TAKE_MAX_EVENTS = 100
+SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 500
 SUPERVISOR_EVENT_BATCH_MAX_SEC = 2.0
 # Existing body bookkeeping cadence; unchanged technical debt waits for the next
 # pass while current observation and explicit requests remain independent.

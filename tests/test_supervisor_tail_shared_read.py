@@ -32,7 +32,9 @@ def test_one_read_per_log_tail_and_an_append_reads_again(tmp_path, monkeypatch):
     with supervisor.open("a", encoding="utf-8") as handle:  # an append changes size and mtime: a fresh read
         handle.write(_row(type="supervisor_load", window_sec=60.0, max_event_lag_sec=0.2, handlers={}, lanes={}))
     fact = vitals_fact(tmp_path, observed_at="2026-10-25T20:00:00+00:00")
-    assert fact["busy_minute"].startswith("18:00: lag ≤0.2 s") and reads.count(str(supervisor)) == 2
+    assert fact["busy_minute"] == ("18:00 UTC: max observed queue wait 0.2 s (60.0 s window, all lanes); "
+                                    "per-lane waits and backlog unknown")
+    assert reads.count(str(supervisor)) == 2
     vitals_fact(tmp_path, observed_at="2026-10-25T20:00:00+00:00")
     context_health.build_health_invariants(env)
     assert reads.count(str(supervisor)) == 2 and reads.count(str(events)) == 1  # unchanged files: no read

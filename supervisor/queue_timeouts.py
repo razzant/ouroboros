@@ -50,6 +50,8 @@ def _queue():
 
 log = logging.getLogger(__name__)
 
+_PendingIdleInputs = set[str] | frozenset[str] | tuple[set[str], list[dict[str, Any]]] | None
+
 # Reaper reservations for expired pending rows, keyed by row identity. The row's
 # ``_terminalization_retry`` marker stays the durable custody; a lost reservation
 # is re-made by the next timeout tick or assignment pass.
@@ -110,7 +112,7 @@ def enforce_due_task_timeouts(read_pending_events: Any) -> None:
     Hard clocks are exact (``due``). Progress only postpones them, so an event needs no pass of its
     own; what an event can bring forward (a lease cut short, a call that ended) can only request
     attention, within the cadence. A clock set back is not trusted to mean "not yet".
-    ``read_pending_events`` runs only when a pass does.
+    ``read_pending_events`` runs only when a pass does, using the same idle window as the locked consumer.
     """
     q = _queue()
     if not q.RUNNING and not q.PENDING:
@@ -119,18 +121,19 @@ def enforce_due_task_timeouts(read_pending_events: Any) -> None:
     if (_clocks["members"] == _live_members()
             and now < _clocks["due"] <= now + BODY_MAINTENANCE_INTERVAL_SEC):
         return
-    enforce_task_timeouts(pending_events=read_pending_events())
+    idle_timeout = float(q.get_task_idle_timeout_sec())
+    enforce_task_timeouts(pending_events=read_pending_events(max_age=idle_timeout), idle_timeout=idle_timeout)
 
 
-def enforce_task_timeouts(*, pending_events: set[str] | None = frozenset()) -> None:
+def enforce_task_timeouts(*, pending_events: _PendingIdleInputs = frozenset(), idle_timeout: float | None = None) -> None:
     """Expire explicit pending calendar deadlines, then enforce running-task rails.
 
     Holds the queue lock for the whole pass: RUNNING pops and worker respawn
     decisions raced with HTTP cancel handlers (double respawn → orphaned
     worker; wrong-task dequeue). The RLock keeps nested respawn/assign calls
     re-entrant. The server supplies its pending event snapshot (None means
-    unreadable) from outside Q; synchronous callers with already-current
-    observations retain the empty default. Pending inputs defer only idle.
+    unreadable) from outside Q. A set alone names lifecycle inputs. Dated progress
+    is validated against RUNNING under Q. Neither class defers hard bounds.
     """
     # Avoid circular dependency during module load.
     from supervisor import workers
@@ -145,7 +148,7 @@ def enforce_task_timeouts(*, pending_events: set[str] | None = frozenset()) -> N
         due = _queue()._expire_pending_deadlines_locked(workers, now)
         if _queue().RUNNING:
             due = min(due, _queue()._enforce_task_timeouts_locked(workers, now, owner_chat_id, st,
-                                                                  pending_events=pending_events))
+                                                                  pending_events=pending_events, idle_timeout=idle_timeout))
         _clocks.update(due=due, members=_live_members())
 
 
@@ -675,7 +678,7 @@ def _has_pending_descendant(task_id: str) -> bool:
 
 def _enforce_task_timeouts_locked(
     workers: Any, now: float, owner_chat_id: int, st: Dict[str, Any], *,
-    pending_events: set[str] | None = frozenset(),
+    pending_events: _PendingIdleInputs = frozenset(), idle_timeout: float | None = None,
 ) -> float:
     """One pass over RUNNING. Returns the next instant any hard clock of it can fall due: ``now``
     while a grace episode is open (its decisions stay per tick), else the nearest future deadline
@@ -695,9 +698,17 @@ def _enforce_task_timeouts_locked(
     )
     # The configured silence window itself (owner 30 Oct, A), deep review's included; in-flight model
     # calls, commands and waits hold their own typed leases below, so length alone is not silence.
-    idle_timeout = float(_queue().get_task_idle_timeout_sec())
+    if idle_timeout is None:
+        idle_timeout = float(_queue().get_task_idle_timeout_sec())
     global_ceiling = _queue().get_task_abs_ceiling_sec()
-    activity = _tree_activity(pending_events)
+    if isinstance(pending_events, tuple):
+        from supervisor.events_worker_reports import fresh_pending_activity
+
+        lifecycle, progress = pending_events
+        observing = lifecycle | fresh_pending_activity(progress, now, idle_timeout, _queue().RUNNING)
+    else:
+        observing = pending_events
+    activity = _tree_activity(observing)
     next_due = now + BODY_MAINTENANCE_INTERVAL_SEC
     for task_id, meta in list(_queue().RUNNING.items()):
         if not isinstance(meta, dict) or meta.get(RETAINED_FOR_BOOT):
@@ -778,10 +789,9 @@ def _enforce_task_timeouts_locked(
             continue
 
         if not ceiling_reached and not deadline_reached and (
-                pending_events is None or str(task_id) in pending_events or str(task_id) in activity.observing):
-            # Missing observation is neither progress nor permission to stop. A descendant's
-            # progress is already an input to its parent's idle policy; its producer need not
-            # stamp lineage: the current RUNNING owner has it.
+                observing is None or str(task_id) in observing or str(task_id) in activity.observing):
+            # Pending lifecycle or fresh pending progress can still change the decision. For progress,
+            # the matched producer's actual ancestors come from RUNNING, not the frame's display address.
             # Do not date silence or withdraw a grace control on a stale mirror.
             continue
 
@@ -836,7 +846,7 @@ def _enforce_task_timeouts_locked(
             meta["finalization_control_msg_id"] = _queue()._request_finalization_grace(
                 _queue()._task_drive_for_task(task, str(task_id)), str(task_id), terminal_reason,
                 chat_id=_queue().coerce_chat_identity(task.get("chat_id"), int(owner_chat_id or 0)),
-                stamp=int(now),
+                stamp=int(now), task=task,
             )
             _queue().RUNNING[task_id] = meta
             continue

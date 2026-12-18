@@ -369,8 +369,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         // The card's time is its newest event's: an older frame, live or from history, never dates it back.
         if (stop ? !behind : at >= record.at) { record.ts = ts; record.at = at; }
         if (stop && !behind) record.position = position;
-        // The card's headline settles only on the typed task_done frame. The bus
-        // serves control before telemetry, so a task's late tool or round frame
+        // Control and telemetry run independently. A late tool or round frame
         // (its own `done`/`error` phase included) can arrive after its task_done:
         // it stays a timeline row and never reopens or rewrites the settled
         // headline. Until then the headline follows the latest frame.

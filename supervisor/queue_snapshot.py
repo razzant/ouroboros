@@ -379,7 +379,7 @@ def _owe_remote_stops(root) -> None:
 def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stale: bool, certified: bool = True,
                              direct_caught: "list[str]" = (), handoffs: Optional[dict] = None, door=None,
                              strict: bool = False, read_archive: bool = True, undecided: Optional[set] = None,
-                             receipt: Optional[dict] = None, waiting=None) -> tuple:
+                             receipt: Optional[dict] = None, waiting=None, progress_context=()) -> tuple:
     """Restore saved attempts under the door that stopped them. The direct roster names non-pooled turns. Their
     result or indexed envelope supplies chat, lane, origin and attempt. Only a matching saved source lets a direct
     turn join the parked RUNNING rows (#1196); one whose records cannot be read joins ``undecided`` for the next boot.
@@ -648,7 +648,9 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
         str(task["id"]): "planned_handoff_not_retained" for task in snapshot_pending
         if task.get("id") in named_tasks and task["id"] not in kept_ids}, stop_door)
     from ouroboros.presence_carrier import adopt_saved_records
+    from supervisor.task_dispatch import restore_progress_ancestors
 
+    restore_progress_ancestors(retained, progress_context, running_tasks, snapshot_pending, retained)
     adopt_saved_records(retained, _queue().DRIVE_ROOT, read_for=selected_reader, on_gap=require_return_read_answer)
     return retained, unseen, consumed, prior_roots
 
@@ -1072,13 +1074,15 @@ def retry_pausing_envelopes(q):
         if key in _RESTORING or retry is not q.PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes"):
             return False
         _RESTORING[key] = threading.get_ident()
-        pending, running = list(q.PENDING), [{"id": tid} for tid in q.RUNNING]
+        pending = list(q.PENDING)
+        running = [{"id": tid, "task": row.get("task") if isinstance(row, dict) else None}
+                   for tid, row in q.RUNNING.items()]
     try:
         rows = _saved_envelope_rows(pending, running)
         if rows:
             from ouroboros.project_lease import spell_folders
             retained, unseen, _, prior = _retain_snapshot_pending([], rows, stale=True, door=retry["door"], strict=True,
-                                                                  read_archive=False, receipt=retry.get("receipt"))
+                read_archive=False, receipt=retry.get("receipt"), progress_context=(*pending, *(r["task"] for r in running)))
             spell_folders(retained)  # off Q, before queueing: each row's folders as its volume spells them (#5153)
             fenced = _fence_snapshot_running_rows(rows, restored_ids={task["id"] for task in retained})
             roots, malformed, budget = retry["fences"]

@@ -613,13 +613,18 @@ def _finish_task_done_dispatch(
     drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.terminal_time import terminal_time_fact
+    from supervisor.events_worker_reports import note_progress
     from supervisor.queue import _queue_lock, clear_acceptance_fence_for_root
 
-    if task_id and task_done_event.get("status") in SETTLED_STATUSES:  # #939: close its clock before the release
+    retired_presence = evt.get("_presence_waiter_retired") is True
+    if task_id and not retired_presence and task_done_event.get("status") in SETTLED_STATUSES:
+        # #939: close its clock before the release
         record_execution_close(ctx.DRIVE_ROOT, str(task_id), task, ctx.RUNNING.get(str(task_id)))
     with _queue_lock:
         if task_id:
-            ctx.RUNNING.pop(str(task_id), None)
+            if not retired_presence:
+                ctx.RUNNING.pop(str(task_id), None)
             # Real child results give the parent time to integrate. Reaper-delivered
             # terminals may have no RUNNING row; the durable result retains the lineage.
             parent_meta = ctx.RUNNING.get(str(
@@ -627,7 +632,10 @@ def _finish_task_done_dispatch(
                 or final_task_result.get("parent_task_id") or ""
             ))
             if isinstance(parent_meta, dict):
-                parent_meta["last_progress_at"] = _events().time.time()
+                # Use the actual result clock first, or the producer's publication stamp (e.g. a reaper
+                # settling a timeout). The projected task_done_event is built at handling time; it dates no work.
+                source = terminal_time_fact(final_task_result)["occurred_at"] or evt.get("ts")
+                note_progress({"ts": source}, parent_meta, clock=_events().time.time)
         if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
             # A `reaping` slot is OWNED — by the reaper or by an in-flight
             # cancellation custody. Its owner confirms process death and then
@@ -636,9 +644,10 @@ def _finish_task_done_dispatch(
             if not getattr(ctx.WORKERS[worker_id], "reaping", False):
                 ctx.WORKERS[worker_id].busy_task_id = None
     if task_id:
-        from ouroboros.presence_carrier import settle_ended_turn
+        if not retired_presence:
+            from ouroboros.presence_carrier import settle_ended_turn
 
-        settle_ended_turn(str(task_id))  # the row is released: a Host waiter its carrier never settled settles now
+            settle_ended_turn(str(task_id))  # a Host waiter its carrier never settled settles now
         try:
             clear_acceptance_fence_for_root(str(task_id))
         except Exception:
@@ -1014,7 +1023,9 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
 def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = evt.get("task_id")
     wid = evt.get("worker_id")
-    meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id else {}
+    # Stop already took this exact row and told its waiting Host. A late event still
+    # publishes the terminal, but must not treat a later intake of the id as its own.
+    meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id and not evt.get("_presence_waiter_retired") else {}
     task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
     prepared_attempt = evt.get("_files_prepared_attempt")
     if prepared_attempt is not None and (

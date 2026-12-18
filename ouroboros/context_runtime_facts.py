@@ -589,7 +589,7 @@ def _clock(stamp: Any, today: Any) -> str:
 
 
 def _sec(value: Any) -> str:
-    return f"{float(value):.1f} s" if isinstance(value, (int, float)) else "unknown"
+    return f"{value:.1f} s" if type(value) in (int, float) and 0 <= value < float("inf") else "unknown"
 
 
 def _site(site: Any) -> str:
@@ -679,10 +679,39 @@ def _stall(kind: str, row: Dict[str, Any], today: Any) -> str:
     return " ".join(part for part in (_STALL_WORDS.get(kind, kind), ident, where, "since", _clock(row.get("ts"), today)) if part)
 
 
+def _event_waits(row: Dict[str, Any], today: Any) -> str:
+    """Observed waits to dequeue in the row's window and backlog at its stamp."""
+    stamp = _clock(row.get("ts"), today)
+    when = f"{stamp} UTC" if stamp else "unknown time"
+    window = _sec(row.get("window_sec"))
+    active = row.get("telemetry_active")
+    in_flight = ""
+    if isinstance(active, dict):
+        tail = active.get("unserved")
+        waiting = tail if type(tail) is int and tail >= 0 else "unknown"
+        in_flight = (f"; telemetry batch: {active.get('kind') or 'unknown'} running for "
+                     f"{_sec(active.get('elapsed_sec'))}, {waiting} more taken and waiting")
+    lanes = row.get("lanes")
+    if not isinstance(lanes, dict) or not lanes:
+        return (f"{when}: max observed queue wait {_sec(row.get('max_event_lag_sec'))} ({window} window, all lanes); "
+                f"per-lane waits and backlog unknown{in_flight}")
+    parts = []
+    # Older rows counted all progress in control. Don't invent a third measurement for them.
+    for name in ("control", "progress", "telemetry"):
+        if name == "progress" and name not in lanes:
+            continue
+        lane = lanes.get(name)
+        lane = lane if isinstance(lane, dict) else {}
+        depth = lane.get("depth")
+        queued = depth if type(depth) is int and depth >= 0 else "unknown"
+        oldest = f", oldest {_sec(lane.get('oldest_age_sec'))}" if queued != 0 else ""
+        parts.append(f"{name} wait {_sec(lane.get('max_lag_sec'))}, queued {queued}{oldest}")
+    return f"{when}: max observed queue waits ({window} window) and backlog at sample: " + "; ".join(parts) + in_flight
+
+
 def _busy_minute(row: Dict[str, Any], today: Any) -> str:
-    """The newest ``supervisor_load`` row in one line: the worst event lag; per store, holds as
-    count/summed seconds by side, the longest hold's site after its store; the queue lock's holds."""
-    text = f"{_clock(row.get('ts'), today)}: lag ≤{_sec(row.get('max_event_lag_sec'))}"
+    """Event waits and backlog, with hold counts and summed seconds by store/side, the longest hold's site and Q holds."""
+    text = _event_waits(row, today)
     locks = row.get("store_locks")
     if isinstance(locks, dict) and locks and "error" not in locks:
         longest, parts = (0.0, "", ""), []
@@ -839,21 +868,21 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
     """The body's own dated facts beside ``storage``, one line each: the last owner turns from this serving
     process's receipt ring, or in a pooled worker from the journal's tail (wait, slowest phase, dispatch
     basis when unobserved, own transactions; the top frame of a stall episode whose end row is still in
-    the tail), stall onsets whose end was not observed in the journal's bounded tail (never «current»),
-    the last busy minute (counts and summed seconds per store and side, the longest hold's site, never a
-    percentage), the engine-and-pool row (counts and durations; a missing source says it was not observed;
-    no daemon read) and the conversation lane's carriers in that row (count, idle, each one's own last RSS),
-    the engine's per-route failure shares (the newest ``claudexor_route_health`` row, kept
-    in its own file, which the custody sweep replaces only when they change: failed/runs and the top
-    cause per route, most failed first, or a window without runs; no row, no key),
-    where the engine stands below the release that served its data (``_engine_pin_line``; otherwise no key),
-    the runtime (CPython, SQLite, journal per store, the WAL gate while a store runs a
-    rollback journal), the retained update's before/after, the boot row, and a note that names the
-    journal's reader. ``observed_at`` is the fact's own instant (the clocks' day); it is written only
-    when it differs from ``captured_at``, the Runtime JSON's ``context_captured_at`` beside it (a stale
-    snapshot), so the same instant is not printed twice. Every absent source omits its key, except
-    ``engine_pool`` and ``vendor_programs``, which name unobserved sources. Never
-    raises."""
+    the tail), and stall onsets whose end was not observed in the bounded journal tail (never «current»).
+    The last busy minute gives observed queue waits within its window and the backlog at its sample stamp,
+    then lock hold counts and summed seconds per store and side, the longest hold's site, and queue-lock holds
+    (never a percentage). The engine-and-pool row gives counts and durations and names an unobserved source;
+    no daemon read. Its conversation lane gives the carrier count, idle count and each carrier's own last RSS.
+    The engine's per-route failure shares come from the newest ``claudexor_route_health`` row in its own file,
+    replaced by the custody sweep only on change: failed/runs and the top cause per route, most failed first,
+    or a window without runs; no row, no key. ``_engine_pin_line`` shows where the engine stands below the
+    release that served its data; otherwise no key. The runtime gives CPython, SQLite, journal per store and
+    the WAL gate while a store runs a rollback journal. The retained update gives before/after; the boot row
+    and a note naming the journal reader complete the observations.
+    ``observed_at`` is the fact's own instant (the clocks' day). Print it only when it differs from
+    ``captured_at``, the Runtime JSON's ``context_captured_at`` beside it (a stale snapshot), so the same
+    instant is not printed twice. Every absent source omits its key except ``engine_pool`` and
+    ``vendor_programs``, which name unobserved sources. Never raises."""
     import os
 
     root = pathlib.Path(data_root)
@@ -915,27 +944,22 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
 
 
 def admission_observation(data_root: Any, *, observed_at: str) -> str:
-    """The body as recorded beside an admission not confirmed in time, each source with its own clock: the
-    published queue's running and waiting counts (``_queue_context_fact``; a correspondent's Presence turn
-    is not the owner's work) at the snapshot's stamp and age, and the newest ``supervisor_load`` row's worst
-    event wait in its window (``_supervisor_tail``: a past window's maximum, not the lag now). The bounded
-    readers a context build uses, once per receipt; no HTTP, no history scan, no verdict; an absent source
-    is unknown, never zero. Never raises."""
-    def at(stamp: Any) -> str:
-        clock = _clock(stamp, observed_at)
-        return f"at {clock} UTC" if clock else "at an unreadable time"
-
+    """The body as recorded beside an admission not confirmed in time, each source with its own clock.
+    The published queue gives running and waiting counts at the snapshot's stamp and age
+    (``_queue_context_fact``; a correspondent's Presence turn is not the owner's work). The newest
+    ``supervisor_load`` row gives observed max event waits in its past window and backlog at its sample
+    stamp, not the lag now. Use the same bounded readers as Runtime once per receipt; no HTTP, no history
+    scan, no verdict. An absent source is unknown, never zero. Never raises."""
     root = pathlib.Path(data_root)
     try:
         queue = _queue_context_fact({"budget_drive_root": str(root)})
         running, waiting, age = queue.get("running_count"), queue.get("pending_count"), queue.get("age_sec")
-        when = f"{at(queue.get('ts'))} ({_sec(age)} old)" if age is not None else "at an unreadable time"
+        clock = _clock(queue.get("ts"), observed_at)
+        when = f"at {clock} UTC ({_sec(age)} old)" if clock and age is not None else "at an unreadable time"
         parts = ["Queue: unknown (no readable snapshot)." if running is None else
                  f"Queue as recorded {when}: {running} running, {'unknown' if waiting is None else waiting} waiting."]
         load = _supervisor_tail(root).get("load")
-        parts.append(f"Newest server load row {at(load.get('ts'))}: events waited up to "
-                     f"{_sec(load.get('max_event_lag_sec'))} for the supervisor in its {_sec(load.get('window_sec'))} "
-                     "window." if isinstance(load, dict)
+        parts.append(f"Server load as recorded {_event_waits(load, observed_at)}." if isinstance(load, dict)
                      else "Server load: unknown (no supervisor_load row in the journal's recent tail).")
     except Exception:  # a fact beside a receipt never breaks the receipt
         log.debug("admission observation unavailable", exc_info=True)

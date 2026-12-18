@@ -194,6 +194,31 @@ def delegated_activity_meta(value: Any, *, task_id: str) -> Dict[str, Any]:
     return json.loads(raw) if len(raw) <= _ACTIVITY_MAX_CHARS else {}
 
 
+def stamp_progress_observations(
+    progress_meta: Dict[str, Any], *, task_id: str, expected_task_attempt: Any,
+    executor_observation: Any, delegated_activity: Any, narration: bool, reasoning: bool,
+) -> None:
+    """Add validated observations and explicit voice to a producer's progress metadata in place."""
+    if executor_observation is not None:
+        observation = executor_observation_meta(
+            executor_observation, task_id=task_id, task_attempt=expected_task_attempt,
+        )
+        if observation:
+            progress_meta["executor_observation"] = observation
+    if delegated_activity is not None:
+        # The executor's typed words and technical events (``delegate_activity``):
+        # host progress about the delegated run, never this turn's own narration.
+        activity = delegated_activity_meta(delegated_activity, task_id=task_id)
+        if activity:
+            progress_meta["delegated_activity"] = activity
+    # Stamped on EVERY frame, never inferred from the absence of other
+    # metadata: a reader that sees no key is reading an older worker or a
+    # row written before the fact existed, and keeps the legacy reading.
+    progress_meta["narration"] = bool(narration)
+    if reasoning and narration:
+        progress_meta["reasoning"] = True
+
+
 def initiator_meta(record: Mapping[str, Any] | None) -> Dict[str, Any]:
     """The turn's origin label — ``initiator`` from a task record or its ``metadata``, with ``place_origin`` for work a
     place started.

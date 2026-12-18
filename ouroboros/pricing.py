@@ -1022,6 +1022,8 @@ def emit_llm_usage_event(
     provider: Optional[str] = None,
     source: str = "loop",
     cost_estimated: Optional[bool] = None,
+    *,
+    response_received_at: Optional[str] = None,
 ) -> None:
     """
     Emit llm_usage event to the event queue.
@@ -1061,6 +1063,7 @@ def emit_llm_usage_event(
         event_queue.put_nowait({
             "type": "llm_usage",
             "ts": utc_now_iso(),
+            **({"response_received_at": response_received_at} if response_received_at is not None else {}),
             "task_id": task_id,
             "root_task_id": root_task_id,
             "parent_task_id": parent_task_id,

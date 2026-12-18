@@ -258,6 +258,12 @@ def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
         return  # a frame of a call that is not this task attempt's active one: only its attempt's context counted
     if phase == "dispatched":  # the ledger's dispatch of the active call: only its context, the call stays open
         return
+    if isinstance(meta, dict) and phase in {"finished", "failed"}:
+        # The matched close carries the response clock even when the response cannot be used and telemetry is
+        # waiting. An older successful close still proves a reply; a bare failed close proves no arrival.
+        # The call identity above uses queue numbering (a first direct turn's physical attempt can be 0).
+        source = evt.get("response_received_at", evt.get("ts") if phase == "finished" else None)
+        note_progress({"ts": source}, meta, clock=time.time)
     if phase == "started":
         updated = {**identity, "started_at": time.time()}
     elif phase == "observed":
@@ -306,6 +312,7 @@ from supervisor.telemetry_events import (  # noqa: E402
 from supervisor.events_chat_delivery import (  # noqa: E402, F401 -- intentional public re-exports
     EVENT_HANDLERS as _CDE,
     HOST_NARRATION,
+    RETRY_PROGRESS,
     _DELIVERED_MESSAGE_IDS,
     _handle_send_document,
     _handle_send_message,
@@ -393,6 +400,7 @@ from supervisor.events_worker_reports import (  # noqa: E402, F401 -- intentiona
     _handle_ui_i18n_updated,
     _handle_ui_preferences_changed,
     _handle_update_progress_changed,
+    note_progress,
 )
 from supervisor.queue_transitions import (  # noqa: E402, F401 -- intentional public re-exports
     _close_campaign_after_owner_stop,
@@ -508,8 +516,8 @@ def _event_shape(evt: Any) -> Dict[str, Any]:
             "value_chars": sum(len(value) for value in evt.values() if isinstance(value, str))}
 
 
-def dispatch_event(evt: Dict[str, Any], ctx: Any) -> None:
-    """Dispatch a single worker event to its handler."""
+def dispatch_event(evt: Dict[str, Any], ctx: Any) -> Any:
+    """Dispatch one event; only a proven unsent progress row can ask for restoration."""
     if not isinstance(evt, dict):
         ctx.append_jsonl(
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
@@ -550,7 +558,8 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any) -> None:
         return
 
     try:
-        handler(evt, ctx)
+        if handler(evt, ctx) is RETRY_PROGRESS:
+            return RETRY_PROGRESS
     except Exception as e:
         # Surface the failure with a full traceback. Previously this only wrote a
         # repr(e) to supervisor.jsonl, so a crashing handler (e.g. an ImportError
