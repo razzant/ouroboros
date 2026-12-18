@@ -675,14 +675,14 @@ class TaskNamedOutbound(WorkTitleField):
 
 
 class ErrorResponse(TypedDict):
-    """A refusal: ``error`` is a code or sentence; ``code`` or ``reason_code`` types it when present.
-    A Resume ``503`` marked ``resume_refused: true`` is the supervisor's own refusal of that attempt
-    (including ``root_accounting_unavailable``; ``message`` says why; a record may already be written).
-    An unmarked Resume ``503`` is unknown."""
+    """``error`` is a code or sentence. A Resume 503 with ``resume_refused: true`` is the supervisor's
+    refusal (including ``root_accounting_unavailable``; ``message`` says why; a record may exist).
+    An unmarked Resume 503 is unknown."""
 
     error: str
     code: NotRequired[str]
     reason_code: NotRequired[str]
+    error_code: NotRequired[str]
     message: NotRequired[str]
     resume_refused: NotRequired[Literal[True]]
 

@@ -318,7 +318,7 @@ test('a confirmed Save closes once with the original expected word', async (t) =
     assert.equal(h.doc.getElementById('toast-stack'), null);
 });
 
-for (const status of [400, 409, 500, 0]) {
+for (const status of [400, 409, 500, 503, 0]) {
     test(`Save failure ${status} preserves its meaning and reads unknown/stale state without replay`, async (t) => {
         const h = dialogHarness(t);
         const answer = h.open();
@@ -346,6 +346,23 @@ for (const status of [400, 409, 500, 0]) {
         await answer;
     });
 }
+
+test('the typed folder-check 503 leaves the choice unchanged without readback or replay', async (t) => {
+    const h = dialogHarness(t);
+    const answer = h.open();
+    await turn();
+    h.save();
+    const error = 'Project folder could not be checked: Git inspection has not confirmed exit.';
+    h.post.reject(Object.assign(new Error(error), { status: 503, body: { error, error_code: 'project_folder_unsettled' } }));
+    await turn();
+    assert.deepEqual(h.reads, ['room']);
+    assert.deepEqual(h.writes, [['room', { action: 'clear', expected: 'before' }]]);
+    assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, false);
+    assert.equal(h.dialog().querySelector('[data-pf-error] [data-i18n-authored]').textContent, error);
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    assert.equal(await answer, false);
+    assert.equal(h.doc.getElementById('toast-stack'), null);
+});
 
 test('a lost Save keeps its warning while other folders are opened, failed and staged', async (t) => {
     const h = dialogHarness(t);

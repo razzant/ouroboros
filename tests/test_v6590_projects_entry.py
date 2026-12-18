@@ -1239,9 +1239,12 @@ def test_project_create_reports_unsettled_workspace_before_registration(
     reply = asyncio.run(api_projects_create(Request("POST", {
         "id": "picker", "path": str(picked.resolve()), "init_git": init_git,
     })))
-    error = json.loads(reply.body)["error"]
+    payload = json.loads(reply.body)
+    error = payload["error"]
     assert reply.status_code == 503 and "has not confirmed exit" in error
-    assert ("Check the folder before trying again. A local Git snapshot may already exist." in error) is init_git
+    assert payload["error_code"] == "project_folder_unsettled"
+    lead = "A local Git snapshot may already exist. Check the folder before trying again. "
+    assert error == (lead if init_git else "") + "Project folder could not be checked: Git check has not confirmed exit"
     assert snapshots == ([picked.resolve()] if init_git else [])
     assert get_project(data, "picker") is None
 
@@ -1279,9 +1282,11 @@ def test_project_create_reports_unsettled_git_snapshot_before_registration(tmp_p
         "id": "picker", "path": str(picked.resolve()), "init_git": True,
     })))
     assert [i for i, command in enumerate(commands) if "commit" in command] == [len(commands) - 1]
-    error = json.loads(reply.body)["error"]
+    payload = json.loads(reply.body)
+    error = payload["error"]
     assert reply.status_code == 503 and "Git commit has not confirmed exit" in error
-    assert "Check the folder before trying again. A local Git snapshot may already exist." in error
+    assert payload["error_code"] == "project_folder_unsettled"
+    assert error.startswith("A local Git snapshot may already exist. Check the folder before trying again. ")
     assert get_project(data, "picker") is None
 
 
@@ -1329,7 +1334,10 @@ def test_project_folder_reports_unsettled_check_at_its_write_boundary(
     else:
         assert checks == 1
         assert reply.status_code == 503
-        assert payload == {"error": "Project folder could not be checked: Git check has not confirmed exit"}
+        assert payload == {
+            "error": "Project folder could not be checked: Git check has not confirmed exit",
+            "error_code": "project_folder_unsettled",
+        }
         assert get_project(data, "picker") == before
 
 

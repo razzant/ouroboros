@@ -583,7 +583,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/projects": Shape("200:ProjectListResponse 500:ErrorResponse", query="all chat_id id"),
     "POST /api/projects": Shape("200:ProjectCreateResponse 400,401,409,500,503:ErrorResponse", "ProjectCreateRequest",
                                 note="401 error_code auth_required: the git clone needs credentials (not the network gate); "
-                                     "503 unsettled folder check or snapshot: no project registered; "
+                                     "503 error_code project_folder_unsettled: no project registered; "
                                      "with init_git inspect the folder before retrying"),
     "POST /api/projects/from-task": Shape("200:ProjectFromTaskResponse 400,409,500:ErrorResponse", "ProjectFromTaskRequest",
                                           note="409 reason_code: a naming refusal that leaves the work in Main (error is its one "
@@ -592,11 +592,11 @@ HTTP_SHAPES: dict[str, Shape] = {
                                                     "ProjectUpdateRequest"),
     "POST /api/projects/{project_id}/delete": Shape("200:ProjectDeleteResponse 404,500:ErrorResponse"),
     "GET /api/projects/{project_id}/folder": Shape("200:ProjectFolderResponse 404,500,503:ErrorResponse",
-                                                   note="reads this one room's folder; 503 when its check is unsettled"),
+                                                   note="inspects one room's folder; 503 error_code project_folder_unsettled if unfinished"),
     "POST /api/projects/{project_id}/folder": Shape(
         "200:ProjectFolderResponse 400,404,409,500,503:ErrorResponse", "ProjectFolderRequest",
         note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder; "
-             "503 unsettled check before writing; 200 folder_error after a saved change: read again"),
+             "503 error_code project_folder_unsettled before writing; 200 folder_error after saving: read again"),
     "GET /api/fs/dirs": Shape("200:FsDirsResponse 400,403,404,500:ErrorResponse", query="path"),
     "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path filter"),
     "GET /api/files/read": Shape(f"200:FileBrowserReadResponse {_FILE_ERRORS}", query="path"),

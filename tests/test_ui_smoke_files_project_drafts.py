@@ -1850,7 +1850,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             stage()
             expect(page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")).to_be_visible()
 
-            def check_error(result, detail, frame):
+            def check_error(result, detail, frame, *, already_revealed=False):
                 expect(result.locator("[data-i18n-authored]")).to_contain_text(detail)
                 expect(result.get_by_text("Detalles", exact=True)).to_be_visible()
                 misses = page.evaluate("""async () => {
@@ -1859,7 +1859,24 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                     return [...window.folderPickerMisses, ...i18n.pendingMisses()];
                 }""")
                 assert not any(detail in key for key in misses)
-                result.scroll_into_view_if_needed()
+                if already_revealed:
+                    clear = result.locator("[data-i18n-authored]").evaluate("""async line => {
+                        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                        const body = line.closest('.ui-modal-body');
+                        const area = body.getBoundingClientRect(), style = getComputedStyle(body);
+                        const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+                            area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 1));
+                        const top = Math.max(0, area.top + (body.hasAttribute('data-scroll-above') ? depth : 0));
+                        const bottom = Math.min(innerHeight, area.bottom - (body.hasAttribute('data-scroll-below') ? depth : 0));
+                        const range = document.createRange();
+                        range.selectNodeContents(line);
+                        const lines = [...range.getClientRects()].map(rect => [rect.top, rect.bottom]);
+                        return {top, bottom, lines, fits: lines.length > 0 &&
+                            lines.every(([first, last]) => first >= top - 1 && last <= bottom + 1)};
+                    }""")
+                    assert clear["fits"], clear
+                else:
+                    result.scroll_into_view_if_needed()
                 page.screenshot(path=str(frames / f"{frame}.png"))
 
             def fail_navigation(result, frame):
@@ -1878,6 +1895,29 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
                 check_error(result, detail, frame)
                 expect(button).to_be_enabled()
                 expect(target).to_contain_text(str(selected))
+
+            def fail_folder_check(button, endpoint, result, frame, *, snapshot=False):
+                # Start at the top with the action in the fixed footer. Nothing scrolls the result into view for the test.
+                _resize(page, 390, 640)
+                body = page.locator(".new-project-dialog .ui-modal-body")
+                body.evaluate("el => { el.scrollTop = 0; }")
+                if snapshot:
+                    expect(page.locator("[data-np-name]")).to_be_in_viewport(ratio=1)
+                    assert result.evaluate("el => el.getBoundingClientRect().top >= el.parentElement.getBoundingClientRect().bottom")
+                expect(button).to_be_in_viewport(ratio=1)
+                detail = "Git inspection has not confirmed exit"
+                words = f"Project folder could not be checked: {detail}."
+                if snapshot:
+                    words = "A local Git snapshot may already exist. Check the folder before trying again. " + words
+                page.route(f"**{endpoint}", lambda route: route.fulfill(status=503, json={
+                    "error": words, "error_code": "project_folder_unsettled",
+                }), times=1)
+                button.click()
+                expect(result.locator("[data-i18n-authored]")).to_have_text(words)
+                check_error(result, detail, frame, already_revealed=True)
+                expect(button).to_be_enabled()
+                expect(target).to_contain_text(str(selected))
+                _resize(page, **viewport)
 
             use_spanish(translate_selection=True)
             settings = page.get_by_role("button", name="Repositorio Git: Settings", exact=True)
@@ -1954,13 +1994,18 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             fail_navigation(page.locator("[data-np-browse-error]"), "new-project-open-error")
             fail_save(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
                       str(selected / "New project refusal"), "new-project-save-error")
+            init_git.check()
+            fail_folder_check(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
+                              "new-project-unsettled-git", snapshot=True)
+            init_git.uncheck()
             use_english()
             with page.expect_response(lambda resp: resp.request.method == "POST" and urlparse(resp.url).path == "/api/projects") as sent:
                 page.locator("[data-np-create]").click()
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["project"]["working_dir"] == str(selected)
             expect(page.locator(".new-project-dialog")).to_have_count(0)
-            assert writes == [{"name": "Field notes", "path": str(selected), "from_picker": True, "init_git": False}] * 2
+            create = {"name": "Field notes", "path": str(selected), "from_picker": True, "init_git": False}
+            assert writes == [create, {**create, "init_git": True}, create]
 
             page.evaluate("window.openWorkingFolder()")
             save = page.locator("[data-pf-save]")
@@ -1976,10 +2021,11 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             fail_navigation(page.locator("[data-np-browse-error]"), "working-folder-open-error")
             fail_save(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"),
                       str(selected / "Working folder refusal"), "working-folder-save-error")
+            fail_folder_check(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"), "working-folder-unsettled-git")
             use_english()
             page.locator("[data-pf-cancel]").click()
             expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert len(writes) == 3
+            assert len(writes) == 5
             assert not page.request.get(f"{url}/api/projects/repair/folder").json()["folder"]["folder"]
 
             page.evaluate("window.openWorkingFolder()")
@@ -1990,9 +2036,9 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["folder"]["folder"] == str(selected)
             expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert len(writes) == 4 and writes[-1]["path"] == str(selected) and writes[-1]["from_picker"] is True
-            expected_refusals = {("/api/fs/dirs", 404): 2, ("/api/projects", 400): 1,
-                                 ("/api/projects/repair/folder", 400): 1}
+            assert len(writes) == 6 and writes[-1]["path"] == str(selected) and writes[-1]["from_picker"] is True
+            expected_refusals = {("/api/fs/dirs", 404): 2, ("/api/projects", 400): 1, ("/api/projects", 503): 1,
+                                 ("/api/projects/repair/folder", 400): 1, ("/api/projects/repair/folder", 503): 1}
             for path, status in failed:
                 if expected_refusals.get((path, status), 0):
                     expected_refusals[path, status] -= 1

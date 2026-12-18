@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import subprocess
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -414,6 +415,87 @@ def test_managed_launch_rechecks_selected_cwd_after_network_inspect(mapped, monk
             assert calls[1][:5] == ["docker", "exec", "--workdir", address, "work"]
         else:
             assert len(calls) == 2 and result["backend_cwd"] == address and result["backend_pid"] == "4321"
+
+
+@pytest.mark.parametrize("mapped", [None, "network-none"], ids=["network-host", "network-none"], indirect=True)
+@pytest.mark.parametrize("consumer", ["command", "service"])
+@pytest.mark.parametrize("state", ["intact", "missing"])
+def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypatch, consumer, state):
+    from ouroboros import owner_pause, queue_observation, tool_custody, work_domain, workspace_executor
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._workspace_executor_shared import fake_docker_cli
+
+    folder = mapped.folder
+    folder.mkdir()
+    ctx = ToolContext(repo_dir=mapped.REPO_DIR, drive_root=mapped.DRIVE_ROOT, task_id="retry-cwd",
+                      workspace_root=folder, workspace_mode="external")
+    network = workspace_executor.executor_ref_from_ctx(ctx).network
+    events = []
+    check = workspace_executor.refuse_unusable_launch_folder
+
+    def observe_check(source, cwd):
+        assert source is ctx and cwd == folder
+        events.append("check")
+        check(source, cwd)
+
+    def handoff(kind):
+        assert kind == ("workspace_process" if consumer == "command" else "backend_service")
+        events.append("handoff")
+        return lambda: events.append("confirmed")
+
+    @contextmanager
+    def launch_lock(_drive, _root, *, wait):
+        assert not wait
+        events.append("lock")
+        if events.count("lock") == 1:
+            raise owner_pause.LaunchBusy("contention")
+        yield
+        events.append("released")
+
+    def wait_for_lock(delay):
+        assert delay == ACQUISITION_SLICE_SEC and "wait" not in events
+        events.append("wait")
+        if state == "missing":
+            folder.rmdir()
+
+    def docker(cmd, *_args, **_kwargs):
+        if cmd[:3] == ["docker", "inspect", "-f"]:
+            events.append("inspect")
+            return subprocess.CompletedProcess(cmd, 0, "none\n", "")
+        if cmd[:3] == ["docker", "exec", "work"] and cmd[-1].startswith(("case ", "rm -f -- ")):
+            return subprocess.CompletedProcess(cmd, 0, "completed", "")
+        if consumer == "command":
+            assert cmd[:5] == ["docker", "exec", "--workdir", "/work/app", "work"]
+        else:
+            assert cmd[:3] == ["docker", "exec", "work"] and "cd /work/app || exit $?; " in cmd[-1]
+        events.append("spawn")
+        return subprocess.CompletedProcess(cmd, 0, "4321\n", "")
+
+    fake_docker_cli(monkeypatch, docker)
+    monkeypatch.setattr(workspace_executor, "refuse_unusable_launch_folder", observe_check)
+    monkeypatch.setattr(workspace_executor, "_SERVICES", {})
+    monkeypatch.setattr(workspace_executor, "_service_state", lambda _record: "exited")
+    monkeypatch.setattr(tool_custody, "external_handoff", handoff)
+    monkeypatch.setattr(owner_pause, "launch_lock", launch_lock)
+    monkeypatch.setattr(queue_observation, "_sleep", wait_for_lock)
+
+    def launch():
+        if consumer == "command":
+            return workspace_executor.execute(ctx, ["pwd"], folder, 30)
+        return workspace_executor.start_service(ctx, name="web", cmd=["true"], host_cwd=folder,
+                                                cwd_root="active_workspace", readiness={}, outputs=[], before_outputs={})
+
+    expected = ["check", *(["inspect"] if network == "none" else []), "handoff", "check", "lock", "wait", "check"]
+    if state == "missing":
+        with pytest.raises(work_domain.WorkDomainRefused, match=r"is unusable \(missing\)") as refused:
+            launch()
+        assert refused.value.process_not_started and not workspace_executor._SERVICES
+        assert events == [*expected, "confirmed"]
+    else:
+        result = launch()
+        assert (result.returncode if consumer == "command" else result["backend_pid"]) == (0 if consumer == "command" else "4321")
+        assert events == [*expected, "lock", "spawn", "released", "confirmed"]
 
 
 def test_child_inherits_the_direct_chats_address_even_if_the_folder_changes(mapped):

@@ -994,9 +994,10 @@ def _validate_launch(source: Any, root_resume=None):
 
 @contextmanager
 def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = None, wait: bool = True,
-                     dispatch: bool = False):
+                     dispatch: bool = False, before_lock: Callable[[], None] | None = None):
     """Validate and submit under Pause exclusion; contention waits only BEFORE yielding.
 
+    A read-only ``before_lock`` check runs before each lock attempt, including after contention.
     Money/queue holders pass wait=False and unwind to their existing retry owner.
     The yielded operation is never replayed by this context manager. ``dispatch``: the
     submission starts its own invocation's effect, so the caller's controls are read in
@@ -1014,6 +1015,8 @@ def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = Non
         owner = current_model_wait()
         if owner is not None and owner.task_id == task_id and owner.closed:
             raise OwnerPauseRefused("operation_already_returned")
+        if before_lock is not None:
+            before_lock()
         stack = ExitStack()
         review_admission = None
         try:
@@ -1238,17 +1241,18 @@ def record_mcp_call_returned(name: str) -> None:
 
 
 @contextmanager
-def operation_start(source: Any = None, *, arm_review: bool = True):
+def operation_start(source: Any = None, *, arm_review: bool = True, before_lock: Callable[[], None] | None = None):
     """Final local operation-start point after preparation, serialized with Pause.
 
     Hold only across the local submission (for example Popen), never its wait.
-    Preparation must finish first. A nested start refused here proves no effect
+    Preparation must finish first; ``before_lock`` rechecks a prepared fact
+    before each admission attempt. A nested start refused here proves no effect
     for that submission, not for an earlier start in the same invocation.
     """
     active = _TOOL_OPERATION.get()
     source = source if source is not None else (active[0] if active else None)
     own = bool(active and active[0] is source)
-    with launch_admission(source, dispatch=own):
+    with launch_admission(source, dispatch=own, before_lock=before_lock):
         if own:
             _mark_tool_start(active[2])
         yield

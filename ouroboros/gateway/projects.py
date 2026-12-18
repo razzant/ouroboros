@@ -508,8 +508,8 @@ async def api_project_delete(request: Request) -> JSONResponse:
 def _folder_check_unavailable(exc: OSError, *, snapshot_requested: bool = False) -> JSONResponse:
     error = f"Project folder could not be checked: {exc}"
     if snapshot_requested:
-        error = f"{error.rstrip('.')}. Check the folder before trying again. A local Git snapshot may already exist."
-    return json_error(error, 503)
+        error = f"A local Git snapshot may already exist. Check the folder before trying again. {error}"
+    return json_error(error, 503, error_code="project_folder_unsettled")
 
 
 async def api_project_folder(request: Request) -> JSONResponse:

@@ -170,7 +170,7 @@ def execute(
         executor, cmd, backend_cwd, timeout_sec, drive_root=drive_root, stop=stop,
         target_env=overlay_env(candidate_env, target_env) if candidate_env is not None else target_env,
         replace_env=candidate_env is not None,
-        prepare=partial(refuse_unusable_launch_folder, ctx, cwd_path) if work and executor.network == "none" else None,
+        prepare=partial(refuse_unusable_launch_folder, ctx, cwd_path) if work else None,
     )
 
 
@@ -207,7 +207,7 @@ def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None,
                       prepare: Callable[[], None] | None = None, **kwargs: Any) -> "tuple[subprocess.Popen, Any]":
     """Start ``cmd`` under the Pause gate after its external duty is retained (``tool_custody``); ``admit()``, when
     given, is the caller's last word inside that gate, just before the Popen (a command's absolute deadline).
-    ``prepare()`` rechecks the selected cwd after waits, outside the Pause gate.
+    ``prepare()`` rechecks the selected cwd before each admission attempt, outside the Pause gate.
 
     Returns ``(proc, confirmed)``: only the caller's later receipt discharges the duty. A start
     that returned no process discharges it at once; an OS refusal is ``process_not_started``."""
@@ -217,8 +217,7 @@ def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None,
     confirmed = external_handoff(kind)
     proc = None
     try:
-        prepare is not None and prepare()
-        with operation_start():
+        with (operation_start(before_lock=prepare) if prepare is not None else operation_start()):
             admit is not None and admit()
             try:
                 proc = subprocess.Popen(cmd, **kwargs)
@@ -975,7 +974,7 @@ def start_service(
         proc = _submit_service_command(
             ["docker", "exec", *[part for alias in aliases.values() for part in ("--env", alias)],
              executor.container_name, "sh", "-lc", shell],
-            prepare=partial(refuse_unusable_launch_folder, ctx, work[0]) if work and executor.network == "none" else None,
+            prepare=partial(refuse_unusable_launch_folder, ctx, work[0]) if work else None,
             # Target PATH/DOCKER_HOST/LD_PRELOAD must not reconfigure the host
             # CLI. Only inert aliases cross this hop; values stay out of argv.
             **({"env": {**os.environ, **{aliases[key]: value for key, value in target_env.items()}}} if target_env else {}),

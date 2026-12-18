@@ -15,7 +15,7 @@
 import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
-import { bindScrollFade } from './scroll_fade.js';
+import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { showToast } from './toast.js';
 
 // What one look found, as a status sentence (ui.css .ui-status): its tone and its words.
@@ -33,6 +33,9 @@ const CHOICES = {
     choose: ['Existing folder…', EXISTING_FOLDER_HELP],
 };
 let addressFields = 0;  // gives each mounted address field its own id
+
+/** The folder check stopped before the registry write; another 503 cannot establish this. */
+export const isProjectFolderUnsettled = (error) => error?.status === 503 && error.body?.error_code === 'project_folder_unsettled';
 
 // A server path reads left to right whatever direction the words around it run: its own isolated run, so its slashes
 // and any right-to-left names in it keep their order. The element's text stays exactly as written.
@@ -306,7 +309,8 @@ export function openProjectFolderDialog({ apiClient, project }) {
         let settled = false;
         let saving = false;
         let disposeFocus = () => {};
-        const setError = (result) => setResult(q('[data-pf-error]'), result || {});
+        const resultNode = q('[data-pf-error]');
+        const setError = (result) => setResult(resultNode, result || {});
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
             apiClient,
             grant: q('[data-pf-trust]'),
@@ -427,6 +431,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             } catch (e) {
                 if (settled) return;  // A late failure cannot paint or refocus a dialog the owner left.
                 const status = Number(e?.status);
+                const unsettled = isProjectFolderUnsettled(e);
                 if (status >= 400 && status < 500) saving = false;  // A refusal is known, even while its fresh read waits.
                 if (status === 409) {
                     // The choice moved since it was read (another window, Ouroboros): show it as it is now.
@@ -435,7 +440,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                         ? 'The folder changed meanwhile. This is how it is now.'
                         : 'The folder changed meanwhile, but could not be read. Close and reopen to check it.',
                     tone: 'warn', details: errorWords(e).details });
-                } else if (!(status >= 400 && status < 500)) {
+                } else if (!unsettled && !(status >= 400 && status < 500)) {
                     // A lost reply says nothing about the write. Read before offering another explicit Save;
                     // no automatic resend, even if this read still shows the previous choice.
                     await load();
@@ -445,6 +450,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                     tone: 'warn', details: errorWords(e).details });
                 } else {
                     setError(errorWords(e, { authored: true }));
+                    if (unsettled) revealPastFade(q('.ui-modal-body'), resultNode);
                 }
             } finally {
                 saving = false;

@@ -9,7 +9,7 @@
 // its Working folder… dialog (project_folder.js), whose folder browser this dialog shares.
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, translateNow } from './i18n.js';
-import { EXISTING_FOLDER_HELP, mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { EXISTING_FOLDER_HELP, isProjectFolderUnsettled, mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
 import { revealPastFade } from './scroll_fade.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
@@ -83,7 +83,8 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         let settled = false;
         let disposeFocus = () => {};
 
-        const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
+        const resultNode = q('[data-np-error]');
+        const setError = (result) => setResult(resultNode, typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
             grant: q('[data-np-trust]'),
@@ -161,6 +162,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             } catch (e) {
                 if (settled) return;
                 setError(failureWords(e));
+                if (isProjectFolderUnsettled(e)) revealPastFade(q('.ui-modal-body'), resultNode);
                 btn.disabled = false;
                 btn.textContent = 'Create project';
             }
