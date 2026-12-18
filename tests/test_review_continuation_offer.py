@@ -251,18 +251,31 @@ def test_an_open_predecessor_commit_read_checks_the_stopped_seats_window(stopped
     assert a.engine.posts == posts and not _seat(a, record_id).get("continuations")
 
 
-def test_commit_after_retaining_the_selected_outcome_checks_its_new_start(stopped_wave, monkeypatch):
+@pytest.mark.parametrize("successor_usd,wave_usd", [(None, .26), (.50, .76)], ids=["unpriced", "priced"])
+def test_commit_after_retaining_the_selected_outcome_checks_its_new_start(
+        stopped_wave, monkeypatch, successor_usd, wave_usd):
     from ouroboros import review_pause, usage_accounting
     from tests.test_receptive_commit_review import _git
 
     a = stopped_wave
     real_chat = a.reviewer.chat
+    detail = a.engine.detail
+
+    def price_successor(gateway, run_id):
+        result = detail(gateway, run_id)
+        if run_id == "run-2":
+            if successor_usd is None:
+                result["summary"].pop("spendUsd")
+            else:
+                result["summary"]["spendUsd"] = successor_usd
+        return result
 
     def priced_chat(*args, **kwargs):
         with usage_accounting.capture_attempt_ids() as ids:
             message, usage = real_chat(*args, **kwargs)
         return message, {**usage, "cost": .01, "cost_final": True, "ledger_attempt_ids": list(ids)}
 
+    monkeypatch.setattr(a.engine, "detail", price_successor)
     monkeypatch.setattr(a.reviewer, "chat", priced_chat)
     a.engine.fates["run-2"] = "stop"
     first = _commit_json(_commit_call(a))
@@ -292,9 +305,10 @@ def test_commit_after_retaining_the_selected_outcome_checks_its_new_start(stoppe
         "second", seat["operation_id"], "run-2", "no_stopped_run")
     assert _seat(a, record_id, "first")["status"] == "responded" and len(a.engine.posts) == 2
     assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "write-tree") == index
-    # The first seat's known cent belongs to the wave, not this call's still-unpriced successor.
-    assert result["cost"] == {"usd": 0.0, "unknown": True}, result
-    assert result["wave_cost"] == {"usd": .01, "unknown": True}, result
+    # Only the wave includes the first seat's cent and the original stopped run's 25 cents.
+    # The retained wave cannot rule out a separate Light reading, even if both runs report spend.
+    assert result["cost"] == {"usd": successor_usd or 0.0, "unknown": successor_usd is None}, result
+    assert result["wave_cost"] == {"usd": wave_usd, "unknown": True}, result
 
 
 def test_an_older_store_without_the_operation_index_continues_through_the_run_its_record_names(stopped_wave):
