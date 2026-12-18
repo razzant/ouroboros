@@ -740,6 +740,19 @@ service on a trusted Linux host and the work in containers of its own:
   does not apply to instruction or script skills, MCP servers or native sessions: they follow the
   work domain's rules above.
 
+The Project folder picker and both owner saves, including local terminal attachment, stay within
+`path_mappings` intersected with `OUROBOROS_USER_FILES_ROOT` if set. Use a direct ancestor of the
+mappings or a directory inside one, with its physical or configured mapping prefix and no links
+below it. The picker skips unavailable starting folders and never falls back to the service home.
+For a host path the most specific mapping
+wins, with ties in declaration order. The executor's address must map back to that host path: a
+nested mount can hide a directory while its own source remains selectable. A mounted
+directory can represent an entire volume, so **Initialize Git** applies only to the folder explicitly
+selected. It refuses a snapshot across a shadowing mount. The work executor creates the snapshot
+and local exclusions and checks mapped worktrees on save, inspection and admission. These Git
+probes use executor custody even when inspecting a folder; listing names and Git markers uses held
+directories only. If the executor reports Git missing, a plain folder without Git metadata still works.
+
 A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file
 writes, renames and removals, and every Git command the tools run over a work tree, including private

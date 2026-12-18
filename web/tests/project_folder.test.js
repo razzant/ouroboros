@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { openNewProjectDialog } from '../modules/project_create.js';
 import { folderEffects, mountFolderBrowser, openProjectFolderDialog } from '../modules/project_folder.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -82,6 +83,17 @@ test('opening another folder preserves the staged choice through superseded and 
     const address = host.querySelector('[data-np-address]');
     const open = host.querySelector('[data-np-open]');
     const pending = host.querySelector('[data-np-pending]');
+    // The waiting words sit beside the caption, never inside it, so they can cover no word of its name.
+    const caption = host.querySelector('label');
+    assert.equal(caption.getAttribute('for'), address.id);
+    assert.equal(caption.textContent, 'Folder path');
+    assert.equal(pending.parentElement, caption.parentElement);
+    // The path is its own left-to-right run, and the composed sentence keeps its words and its translation key.
+    const chosen = host.querySelector('[data-np-selected]');
+    const said = () => [chosen.textContent, chosen.querySelector('bdi')?.textContent, chosen.querySelector('bdi')?.dir];
+    assert.deepEqual(said(), ['Selected folder: /mapped', '/mapped', 'ltr']);
+    assert.equal(chosen.getAttribute('data-i18n-fmt'), 'Selected folder: {path}');
+    assert.equal(position.querySelector('strong bdi').dir, 'ltr');
     for (const path of ['/earlier', '/latest']) {
         address.value = path;
         address.emit('input');
@@ -92,6 +104,7 @@ test('opening another folder preserves the staged choice through superseded and 
     assert.equal(pending.textContent, 'Opening folder…');
     assert.equal(position.querySelector('strong').textContent, '/mapped');
     assert.equal(browser.selected(), '/mapped');
+    assert.deepEqual(said(), ['Selected folder: /mapped', '/mapped', 'ltr'], 'a waiting listing keeps the path to judge');
     latest.reject(Object.assign(new Error('Folder unavailable'), {
         status: 400, body: { error: 'Folder unavailable' },
     }));
@@ -99,6 +112,23 @@ test('opening another folder preserves the staged choice through superseded and 
     assert.equal(pending.textContent, '');
     assert.match(errors.at(-1).text, /Folder unavailable/);
     assert.equal(browser.selected(), '/mapped');
+});
+
+test('a folder name keeps its own direction beside the Git mark', async (t) => {
+    const dom = installDomDouble();
+    dom.doc.parseHtml = true;
+    t.after(() => dom.restore());
+    const host = dom.doc.createElement('div');
+    const browser = mountFolderBrowser(host, {
+        apiClient: { fsDirs: async () => ({ path: '/mapped', dirs: [{ name: 'Field notes', path: '/mapped/Field notes', is_git: true }] }) },
+    });
+    t.after(() => browser.dispose());
+    browser.show();
+    await turn();
+    const row = host.querySelector('[data-np-dirs] button');
+    assert.equal(row.querySelector('bdi').textContent, 'Field notes');
+    assert.equal(row.textContent, 'Field notes  ⎇');
+    assert.equal(row.getAttribute('aria-label'), 'Field notes (Git repository)');
 });
 
 function dialogHarness(t) {
@@ -125,6 +155,99 @@ function dialogHarness(t) {
     };
     return { ...dom, open, dialog, apiClient, post, reads, writes, save };
 }
+
+test('the New project Git consent says what the snapshot takes and what happens to an existing repository', async (t) => {
+    const h = dialogHarness(t);
+    const answer = openNewProjectDialog({ apiClient: h.apiClient });
+    const consent = h.doc.getElementById('new-project-init-git-help');
+    assert.equal(h.dialog().querySelector('[data-np-initgit]').getAttribute('aria-describedby'), consent.id);
+    for (const fact of [/selected folder and its subfolders locally as Ouroboros/,
+        /Git ignores apply/, /secrets: Cyber Pro can include them; other modes filter only some/,
+        /Existing repositories stay unchanged and must have a commit/]) {
+        assert.match(consent.textContent, fact);
+    }
+    h.dialog().querySelector('[data-np-cancel]').emit('click');
+    assert.equal(await answer, null);
+});
+
+test('the Working folder dialog shows the registered and the chosen path as left-to-right runs', async (t) => {
+    const h = dialogHarness(t);
+    h.apiClient.projectFolder = async () => ({ folder: { ...missing(),
+        work: { observed: true, kept: 0, moved: [NOTES], moved_total: 1 } } });
+    const answer = h.open();
+    await turn();
+    const registered = h.dialog().querySelector('[data-pf-path]');
+    assert.deepEqual([registered.textContent, registered.querySelector('bdi').dir], ['/gone', 'ltr']);
+    h.dialog().querySelectorAll('input').find((input) => input.value === 'choose').emit('change');
+    await turn();
+    const select = h.dialog().querySelector('[data-np-path] button');
+    select.classList.replace = () => {};
+    select.emit('click');
+    const effects = h.dialog().querySelector('[data-pf-effects]');
+    assert.match(effects.textContent, /The next start works in \/home, even if it already ran elsewhere\./);
+    assert.deepEqual([effects.querySelector('bdi').textContent, effects.querySelector('bdi').dir], ['/home', 'ltr']);
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    assert.equal(await answer, false);
+});
+
+// The staged choice reads where the dialog confirms it — the actions, above Save and the grant note — so it stays
+// visible while the browser above scrolls; one line only, and it is the staged folder, never the opened one, it names.
+test('the staged choice keeps one line at the confirmation, apart from the opened folder', async (t) => {
+    const h = dialogHarness(t);
+    const withSpaces = '/home/Field  notes';  // two spaces, as a server can spell a folder
+    h.apiClient.fsDirs = async () => ({ path: withSpaces, dirs: [] });
+    const answer = h.open();
+    await turn();
+    const line = h.dialog().querySelector('[data-np-selected]');
+    assert.ok(h.dialog().querySelector('.ui-modal-actions').contains(line), 'the choice reads beside Save');
+    assert.equal(h.dialog().querySelectorAll('[data-np-selected]').length, 1, 'one line, never a second copy');
+    assert.equal(line.hidden, true, 'a dialog not choosing a folder yet names none');
+    h.dialog().querySelectorAll('input').find((input) => input.value === 'choose').emit('change');
+    await turn();
+    assert.equal(line.hidden, false);
+    assert.equal(line.textContent, 'No folder selected.');
+    // Opening a folder stages nothing: the path bar names the opened one, and its button stays the way to stage it.
+    const path = h.dialog().querySelector('[data-np-path]');
+    assert.equal(path.querySelector('strong').textContent, withSpaces);
+    assert.equal(path.querySelector('button').textContent, 'Select this folder');
+    assert.equal(line.textContent, 'No folder selected.');
+    // Select this folder stages the exact address, double spaces and all.
+    path.querySelector('button').classList.replace = () => {};
+    path.querySelector('button').emit('click');
+    assert.deepEqual([line.textContent, line.querySelector('bdi')?.textContent, line.querySelector('bdi')?.dir],
+        [`Selected folder: ${withSpaces}`, withSpaces, 'ltr']);
+    // A folder opened afterwards is not the choice: the path bar and the confirmation line name different folders.
+    h.apiClient.fsDirs = async (requested) => ({ path: requested || '/elsewhere', dirs: [] });
+    const address = h.dialog().querySelector('[data-np-address]');
+    address.value = '/elsewhere';
+    address.emit('input');
+    h.dialog().querySelector('[data-np-open]').emit('click');
+    await turn();
+    assert.equal(h.dialog().querySelector('[data-np-path] strong').textContent, '/elsewhere');
+    assert.equal(h.dialog().querySelector('[data-np-path] button').textContent, 'Select this folder');
+    assert.equal(line.textContent, `Selected folder: ${withSpaces}`);
+    // The opened folder that is also the staged one is the one place that says so.
+    address.value = withSpaces;
+    address.emit('input');
+    h.dialog().querySelector('[data-np-open]').emit('click');
+    await turn();
+    assert.equal(h.dialog().querySelector('[data-np-path] button').textContent, 'Selected ✓');
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    assert.equal(await answer, false);
+});
+
+// The New project dialog's confirmation carries the same one line. It stays hidden while no folder source is chosen
+// (the node double carries no radio `:checked`; the browser lane reads the line through the attach source).
+test("the New project dialog's confirmation carries the same one line, hidden until a folder source is chosen", async (t) => {
+    const h = dialogHarness(t);
+    const answer = openNewProjectDialog({ apiClient: h.apiClient });
+    const line = h.dialog().querySelector('[data-np-selected]');
+    assert.ok(h.dialog().querySelector('.ui-modal-actions').contains(line), 'the choice reads beside Create');
+    assert.equal(h.dialog().querySelectorAll('[data-np-selected]').length, 1, 'one line, never a second copy');
+    assert.equal(line.hidden, true, 'fileless is the checked source: no staged folder reads yet');
+    h.dialog().querySelector('[data-np-cancel]').emit('click');
+    assert.equal(await answer, null);
+});
 
 for (const dismiss of ['button', 'escape', 'backdrop']) {
     for (const late of ['success', 'failure']) {

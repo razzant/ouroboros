@@ -187,9 +187,11 @@ def parse_execution(value: Any) -> ExecutionDomain:
                          "native sessions only through it")
     from ouroboros.workspace_executor_paths import _normalize_backend_path
 
-    work_roots = tuple(sorted({(posixpath.normpath(str(item["host_path"])), _normalize_backend_path(str(item["backend_path"])))
-                               for item in mappings}
-                              | {(str(mapping.host_path), mapping.backend_path) for mapping in executor.mappings}))
+    # Prefer the executor's stable order for equal canonical roots; keep the configured spellings too.
+    work_roots = tuple(dict.fromkeys(
+        [(str(mapping.host_path), mapping.backend_path) for mapping in executor.mappings]
+        + [(posixpath.normpath(item["host_path"]), _normalize_backend_path(item["backend_path"])) for item in mappings]
+    ))
     return ExecutionDomain(executor, descriptor, tuple(containers), state_root, staging_root, work_roots)
 
 

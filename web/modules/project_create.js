@@ -58,7 +58,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                                 <input class="ui-checkbox" type="checkbox" name="project-init-git" data-np-initgit aria-describedby="new-project-init-git-help">
                                 Initialize Git and commit current files
                             </label>
-                            <p class="ui-field-help" id="new-project-init-git-help">If this folder is not a Git repository yet, creates one and saves a snapshot of the current files using a local author identity. An existing repository is left as it is.</p>
+                            <p class="ui-field-help" id="new-project-init-git-help">Commits files in the selected folder and its subfolders locally as Ouroboros. Git ignores apply. Check for secrets: Cyber Pro can include them; other modes filter only some. Existing repositories stay unchanged and must have a commit.</p>
                         </div>
                     </div>
                     <div data-np-clone hidden>
@@ -85,6 +85,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
+            grant: q('[data-np-trust]'),
             onSelect: () => { q('[data-np-initgit]').checked = false; setError(''); syncSource(); },
             onError: setError,
         });
@@ -93,6 +94,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
             q('[data-np-help]').textContent = SOURCES.find(([value]) => value === source)?.[2] || '';
             q('[data-np-attach]').hidden = source !== 'attach';
+            q('[data-np-selected]').hidden = source !== 'attach';
             q('[data-np-clone]').hidden = source !== 'clone';
             q('[data-np-trust]').hidden = !(
                 (source === 'attach' && browser.selected()) || source === 'clone' || source === 'genesis'

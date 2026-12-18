@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from ouroboros.gateway._helpers import (
-    json_exception, request_drive_root, request_profile_scope, request_repo_dir, run_sync_to_completion,
+    UTF8JSONResponse, json_exception, request_drive_root, request_profile_scope, request_repo_dir, run_sync_to_completion,
 )
 from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
 
@@ -320,8 +320,8 @@ async def api_projects_create(request: Request) -> JSONResponse:
             )
             from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
-            resolved, error = validate_attach_path(
-                attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
+            resolved, error = await asyncio.to_thread(
+                validate_attach_path, attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
             )
             if error:
                 return JSONResponse({"error": error}, status_code=400)
@@ -399,7 +399,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
             # Other open tabs learn of the new project immediately, matching the
             # update/delete/promote siblings (scope r6: creation relied on the 20s poll).
             _broadcast_projects_changed(str(entry.get("id") or ""), entry.get("chat_id"))
-            return JSONResponse(payload)
+            return UTF8JSONResponse(payload)
 
         return await run_sync_to_completion(register)
     except Exception as exc:
@@ -555,10 +555,13 @@ def _list_project_dirs(raw: str) -> JSONResponse:
     from ouroboros import work_domain
     from ouroboros.platform_drives import windows_drive_roots
     from ouroboros.platform_layer import IS_WINDOWS
-    from ouroboros.project_sources import ProjectFolderBoundary, project_picker_path
+    from ouroboros.project_sources import OutsideProjectFolderJail, ProjectFolderBoundary, project_picker_path
 
     try:
         boundary = ProjectFolderBoundary()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return json_exception(exc, status=400)
+    try:
         managed = boundary.mapped is not None
         confined = boundary.jail is not None or managed
         home = pathlib.Path.home()
@@ -569,31 +572,31 @@ def _list_project_dirs(raw: str) -> JSONResponse:
                 "truncated": False,
             })
 
+        base = None  # a managed installation never names the service's own home in an answer
+
+        def shown():
+            return raw or (str(base) if base is not None else "the start folder")
+
         try:
-            base = home
-            base = boundary.resolve(project_picker_path(raw, pasted=True) if raw else boundary.start(home))
-            project_picker_path(str(base))
-            if error := boundary.refusal(base):
-                if not managed:
-                    error = "directory browsing is confined to the configured user files root"
-                return JSONResponse({"error": error}, status_code=400)
-            info = boundary.folder_stat(base)
-            if not stat.S_ISDIR(info.st_mode):
-                raise NotADirectoryError(f"not a directory: {base}")
+            requested = project_picker_path(raw, pasted=True) if raw else None
+            base, info = boundary.inspect(requested if requested is not None else boundary.start(home))
             if managed:
                 listed = work_domain.entries(base, pinned=True, skip_missing_children=True)
                 children = [base / name for name, kind in listed if kind == "dir"]
             else:
                 children = list(base.iterdir())
+        except OutsideProjectFolderJail as exc:
+            error = str(exc) if managed else "directory browsing is confined to the configured user files root"
+            return JSONResponse({"error": error}, status_code=400)
         except FileNotFoundError:
-            return JSONResponse({"error": f"path does not exist: {raw or base}"}, status_code=404)
+            return JSONResponse({"error": f"path does not exist: {shown()}"}, status_code=404)
         except PermissionError:
-            return JSONResponse({"error": f"permission denied: {raw or base}"}, status_code=403)
+            return JSONResponse({"error": f"permission denied: {shown()}"}, status_code=403)
         except NotADirectoryError:
-            return JSONResponse({"error": f"not a directory: {raw or base}"}, status_code=400)
+            return JSONResponse({"error": f"not a directory: {shown()}"}, status_code=400)
         except OSError as exc:
             status = 400 if exc.errno in (errno.ELOOP, errno.EINVAL) else 403
-            return JSONResponse({"error": f"folder is unavailable: {raw or home}"}, status_code=status)
+            return JSONResponse({"error": f"folder is unavailable: {shown()}"}, status_code=status)
         except (RuntimeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -605,12 +608,14 @@ def _list_project_dirs(raw: str) -> JSONResponse:
                     continue
                 project_picker_path(str(child))
                 if managed:
-                    if boundary.refusal(child):
+                    if not boundary.allows(child):
                         continue
                 else:
+                    if not child.is_dir():  # an ordinary file is no folder to resolve
+                        continue
                     resolved = child.resolve()
                     project_picker_path(str(resolved))
-                    if boundary.refusal(resolved) or not resolved.is_dir():
+                    if not boundary.allows(resolved) or not resolved.is_dir():
                         continue
             except (OSError, RuntimeError, ValueError):
                 continue
@@ -621,16 +626,16 @@ def _list_project_dirs(raw: str) -> JSONResponse:
                 marker = child / ".git"
                 if managed:
                     is_git = False
-                    if not boundary.refusal(marker):
+                    if boundary.allows(marker):
                         mode = work_domain.lstat(marker, pinned=True).st_mode
                         is_git = stat.S_ISDIR(mode) or stat.S_ISREG(mode)
                 else:
-                    is_git = (not confined or not boundary.refusal(marker.resolve())) and marker.exists()
+                    is_git = (not confined or boundary.allows(marker.resolve())) and marker.exists()
             except (OSError, RuntimeError, ValueError):
                 is_git = False
             entries.append({"name": child.name, "path": str(child), "is_git": is_git})
 
-        parent = str(base.parent) if base != base.parent and not boundary.refusal(base.parent) else ""
+        parent = str(base.parent) if base != base.parent and boundary.allows(base.parent) else ""
         if not parent and IS_WINDOWS and not confined:
             parent = "/"
         try:

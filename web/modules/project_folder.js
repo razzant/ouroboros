@@ -30,18 +30,34 @@ const CHOICES = {
     clear: ['No folder', 'Tasks work in their own temporary area. Nothing creates a folder for this project until you choose one.'],
     choose: ['Existing folder…', EXISTING_FOLDER_HELP],
 };
+let addressFields = 0;  // gives each mounted address field its own id
 
-/** The two Project dialogs browse server folders here. Navigation and pasted paths only open a listing;
- *  Select this folder stages the choice. The caller owns disclosure and saving it. */
-export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
+// A server path reads left to right whatever direction the words around it run: its own isolated run, so its slashes
+// and any right-to-left names in it keep their order. The element's text stays exactly as written.
+function isolatePath(element, path) {
+    const text = element.textContent;
+    const at = path ? text.indexOf(path) : -1;
+    if (at < 0) return;
+    const run = document.createElement('bdi');
+    run.dir = 'ltr';
+    run.textContent = path;
+    element.replaceChildren(document.createTextNode(text.slice(0, at)), run,
+        document.createTextNode(text.slice(at + path.length)));
+}
+
+/** Open navigates, Select stages. Both dialogs show the staged path next to the grant they will save. */
+export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }) {
+    const addressId = `new-project-address-${++addressFields}`;
     host.innerHTML = `
-        <div class="new-project-browser-address">
-            <label class="ui-field">
-                <span>Folder path</span>
-                <input type="text" class="files-modal-input ui-control" data-np-address spellcheck="false" autocapitalize="off" autocomplete="off">
-            </label>
-            <button type="button" class="btn btn-default" data-np-open>Open folder</button>
-            <div class="new-project-browser-pending ui-field-help" data-np-pending role="status"></div>
+        <div class="new-project-browser-address ui-field">
+            <div class="new-project-browser-caption">
+                <label for="${addressId}">Folder path</label>
+                <span class="new-project-browser-pending ui-field-help" data-np-pending role="status"></span>
+            </div>
+            <div class="new-project-browser-entry">
+                <input type="text" id="${addressId}" class="files-modal-input ui-control" data-np-address dir="ltr" spellcheck="false" autocapitalize="off" autocomplete="off">
+                <button type="button" class="btn btn-default" data-np-open>Open folder</button>
+            </div>
         </div>
         <div class="new-project-browser" data-np-listing>
             <div class="new-project-browser-path" data-np-path></div>
@@ -49,6 +65,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
         </div>
         <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
+    if (grant) {
+        selectedEl.hidden = true;  // the dialog opens before a folder source is chosen
+        grant.before(selectedEl);
+    }
     const releaseFade = bindScrollFade(listEl);
     const address = host.querySelector('[data-np-address]');
     const openButton = host.querySelector('[data-np-open]');
@@ -62,7 +82,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
     let disposed = false;
     const gitRows = new Map();
     const labelGitRow = (row, name) => row.setAttribute('aria-label', fmt('{name} (Git repository)', { name }));
-    const renderSelection = () => fmtInto(selectedEl, 'Selected folder: {path}', { path: selectedDir });
+    const renderSelection = () => {
+        fmtInto(selectedEl, 'Selected folder: {path}', { path: selectedDir });
+        isolatePath(selectedEl, selectedDir);
+    };
     const resay = () => {
         if (driveTitle) fmtInto(driveTitle, 'Drives');
         if (loaded && loading) fmtInto(pending, 'Opening folder…');
@@ -104,6 +127,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
             if (data.path) {
                 cur.setAttribute('data-i18n-authored', '');
                 cur.textContent = data.path;
+                isolatePath(cur, data.path);
             } else fmtInto(cur, 'Drives');
             pathEl.appendChild(cur);
             if (data.path && data.selectable !== false) {
@@ -133,7 +157,10 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError }) {
                 row.type = 'button';
                 row.className = 'new-project-dir-row';
                 row.setAttribute('data-i18n-authored', '');
-                row.textContent = `${dir.name}${dir.is_git ? '  ⎇' : ''}`;
+                const name = document.createElement('bdi');  // a folder's name keeps its own direction
+                name.textContent = dir.name;
+                row.append(name);
+                if (dir.is_git) row.append(document.createTextNode('  ⎇'));
                 row.title = dir.path;
                 if (dir.is_git) {
                     gitRows.set(row, dir.name);
@@ -270,12 +297,14 @@ export function openProjectFolderDialog({ apiClient, project }) {
         const setError = (result) => setResult(q('[data-pf-error]'), result || {});
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
             apiClient,
+            grant: q('[data-pf-trust]'),
             onSelect: () => { setError(null); sync(); },
             onError: setError,
         });
 
         function sync() {
             const choosing = action === 'choose';
+            q('[data-np-selected]').hidden = !choosing;
             const help = q('[data-pf-help]');
             help.textContent = CHOICES[action]?.[1] || '';
             help.hidden = !help.textContent;
@@ -288,6 +317,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                 const row = document.createElement('div');
                 row.className = 'ui-field-help';
                 row.textContent = line;
+                isolatePath(row, browser.selected());
                 return row;
             }));
             effects.hidden = !lines.length;
@@ -306,6 +336,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             const [tone, words] = STATES[view.state] || ['muted', ''];
             const path = q('[data-pf-path]');
             path.textContent = view.folder;
+            isolatePath(path, view.folder);
             path.hidden = !view.folder;
             setInlineStatus(q('[data-pf-state]'), words, tone);
             const chosen = q('[data-pf-chosen]');

@@ -177,6 +177,11 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     chat without one may use the host's ``_project_room_dir``. Its address stays
     selected if the folder disappears: existence is an operation's concern,
     never permission to switch back to the system repository.
+
+    A folder in the work domain keeps its spelling (``work_domain.settle``): the
+    service never follows a link the work made. When the turn found it unusable,
+    only its absence keeps it selected; a link, a file or a folder that cannot be
+    examined there refuses with the turn's note.
     """
     if not bool(getattr(ctx, "is_direct_chat", False)):
         return None
@@ -184,12 +189,20 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
         return None
     meta = getattr(ctx, "task_metadata", None)
     raw = str(meta.get("_project_room_dir") or "").strip() if isinstance(meta, dict) else ""
+    note = str(meta.get("_project_room_note") or "") if isinstance(meta, dict) else ""
     if not raw:
-        note = str(meta.get("_project_room_note") or "") if isinstance(meta, dict) else ""
         if note:
             raise ValueError(note)
         return None
-    return pathlib.Path(raw).resolve(strict=False)
+    from ouroboros import work_domain
+
+    room = work_domain.settle(raw)
+    if note and work_domain.is_work(room):
+        from ouroboros.workspace_admission import _mapped_folder_gap
+
+        if _mapped_folder_gap(room) not in ("", "missing"):
+            raise ValueError(note)
+    return room
 
 
 def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib.Path]:

@@ -11174,23 +11174,44 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .new-project-source-choices { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); color: var(--text-primary); }
 .new-project-source-choices > label { display: inline-flex; align-items: center; gap: var(--checkbox-gap); cursor: pointer; }
 
-.new-project-selected-target { overflow-wrap: anywhere; }
+/* The dialog's body scrolls, so it keeps a focus ring's width inside its edges: no focused field or button is cut. */
+.new-project-dialog > .ui-modal-body { padding: var(--space-1); margin: calc(-1 * var(--space-1)); }
+
+/* Even a path hundreds of characters long must leave room to change or confirm the choice. */
+.new-project-selected-target {
+    flex: 0 0 100%;
+    min-width: 0;
+    margin: 0;
+    max-block-size: min(5lh, 18dvh);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+.new-project-selected-target > bdi { color: var(--text-primary); }
 /* The folder's browser and the Git choice under it are two parts of the field, parted like the dialog's fields. */
 .new-project-attach { display: flex; flex-direction: column; gap: var(--space-3); }
 .new-project-attach[hidden] { display: none; }
 /* The Git choice's name reads like the folder choices above it; its help line stays the field's help. */
 .new-project-attach .local-toggle { color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 
-.new-project-browser-address {
-    position: relative;
-    display: flex;
-    align-items: flex-end;
-    gap: var(--space-2);
-    margin-bottom: var(--space-2);
+/* The caption spans the field and its button, so a long button name never squeezes it. The field keeps a useful width
+   (the button drops below it when both do not fit), and beside a long caption the waiting words drop to a line kept
+   for them. They ask no width of their own, so they never widen the dialog: they cover no word and, coming or going,
+   move nothing. */
+.new-project-browser-address { margin-bottom: var(--space-2); }
+.new-project-browser-caption { display: flex; flex-wrap: wrap; column-gap: var(--space-2); }
+.new-project-browser-pending {
+    flex: 1 1 8rem;
+    contain: inline-size;
+    min-block-size: 1lh;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: end;
 }
-.new-project-browser-address > label { flex: 1; min-width: 0; }
-.new-project-browser-address > button { flex: 0 0 auto; }
-.new-project-browser-pending { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
+.new-project-browser-entry { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-1) var(--space-2); }
+.new-project-browser-entry > input { flex: 1 1 12rem; }
+.new-project-browser-entry > button { flex: 0 1 auto; margin-inline-start: auto; }
 
 .new-project-browser {
     background: var(--surface-tray);
@@ -11199,8 +11220,10 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     overflow: hidden;
 }
 
+/* A long address keeps its room: the button drops to a line of its own rather than squeeze it into a column. */
 .new-project-browser-path {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -11208,8 +11231,8 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     font-size: 12px;
     line-height: var(--line-meta);
 }
-.new-project-browser-path > strong { min-width: 0; overflow-wrap: anywhere; }
-.new-project-browser-path > button { flex: 0 0 auto; white-space: nowrap; }
+.new-project-browser-path > strong { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.new-project-browser-path > button { flex: 0 0 auto; margin-inline-start: auto; white-space: nowrap; }
 
 
 .new-project-browser-list {
@@ -11221,7 +11244,9 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .new-project-browser-list > * { flex: 0 0 auto; }
 
 .new-project-dir-row {
-    text-align: left;
+    text-align: start;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
     padding: 6px 10px;
     border: none;
     background: transparent;
@@ -11232,6 +11257,17 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 
 .new-project-dir-row:hover {
     background: var(--menu-item-hover);
+}
+
+/* Inset: the list clips an outer ring. */
+.new-project-dir-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+
+/* Under a finger each row is a full target and the list keeps two of them; the path bar may wrap, so its button takes
+   the minimum height itself (DESIGN "Touch and containment"). */
+@media (pointer: coarse) {
+    .new-project-dir-row { min-height: var(--touch-target-min); }
+    .new-project-browser-list { max-block-size: max(calc(2 * var(--touch-target-min)), min(8rem, 16dvh)); }
+    .new-project-browser-path { --control-h-sm: var(--touch-target-min); }
 }
 
 .new-project-dir-up {
@@ -11259,12 +11295,15 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 }
 
 /* Working folder dialog (project_folder.js): the New Project dialog's parts, plus the registered address, which
-   wraps inside the dialog however long it is. */
+   wraps inside the dialog however long it is; both it and the effects' sentences keep the server's spelling of a
+   path — consecutive spaces included — while they wrap. */
 .project-folder-path {
     color: var(--text-primary);
     font-size: var(--type-body);
     overflow-wrap: anywhere;
+    white-space: pre-wrap;
 }
+.project-folder-effects { overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .project-panel {
     display: flex;

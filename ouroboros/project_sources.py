@@ -85,10 +85,10 @@ class TemporaryCopyRefused(ValueError):
     """A host-managed temporary copy offered as a Project's lasting folder."""
 
 
-def _one_folder(left: pathlib.Path, right: pathlib.Path) -> bool:
+def _one_folder(left: pathlib.Path, right: pathlib.Path, *, matches=None) -> bool:
     """Whether two paths name one existing folder, for a refusal's wording only (an error reads as two)."""
     try:
-        return os.path.samefile(left, right)
+        return matches(left, str(right)) if matches is not None else os.path.samefile(left, right)
     except OSError:
         return False
 
@@ -112,7 +112,7 @@ def project_picker_path(text: str, *, pasted: bool = False) -> pathlib.Path:
     return path
 
 
-def temporary_copy_refusal(path: Any, *, drive_root: Any) -> str:
+def temporary_copy_refusal(path: Any, *, drive_root: Any, observed: Optional[os.stat_result] = None) -> str:
     """Why ``path`` cannot be a Project's lasting ``working_dir``, else "" (empty names no folder).
 
     The host manages the life of everything inside its working-copies root
@@ -121,8 +121,9 @@ def temporary_copy_refusal(path: Any, *, drive_root: Any) -> str:
     lives (an earlier root, a managed deployment's staging copies), its subfolders included.
     Identity is physical, never case-folded: the folder and the root compare as their volume keeps
     them (``workspace_admission.kept_path``), and each spelling of the folder and its ancestors is
-    looked up by its own record file; when all miss, one passive read proves a record another spelling wrote
-    (``private_copy_read.records_naming``). An unreadable record of one of these spellings, or an
+    looked up by its own record file. Mapped Projects hash those spellings without resolving them; when
+    all miss, a passive read proves alternate spellings by held directory identities (``records_naming``).
+    An unreadable record of one of these spellings, or an
     unlistable records folder, refuses as unknown, never as a copy; an unreadable file that merely
     shares a folder's name ties nothing to it and is logged. These are the host's own root and
     records, never a folder's name. A folder that merely contains that root or a copy is not a copy.
@@ -132,26 +133,43 @@ def temporary_copy_refusal(path: Any, *, drive_root: Any) -> str:
         return ""
     from ouroboros.config import get_subagent_worktree_root
     from ouroboros.launch_roots import WorkRootUnavailable
-    from ouroboros.private_copy_read import checkout_registration, records_naming
+    from ouroboros.private_copy_read import checkout_registration, mapped_project_match, records_naming
     from ouroboros.workspace_admission import kept_path
+    from ouroboros import work_domain
 
-    folder = pathlib.Path(text).expanduser().resolve(strict=False)
+    spelling = work_domain.work_spelling(text)
+    folder = pathlib.Path(spelling or text).expanduser()
+    try:
+        folder = work_domain.project_path(folder) if spelling else folder.resolve(strict=False)
+    except work_domain.WorkDomainRefused as exc:
+        return f"whether {path} is a host-managed temporary copy is unknown: {exc}"
     kept = kept_path(folder)
     try:
-        copies: Optional[pathlib.Path] = pathlib.Path(get_subagent_worktree_root()).expanduser().resolve(strict=False)
+        copies: Optional[pathlib.Path] = pathlib.Path(get_subagent_worktree_root()).expanduser()
     except WorkRootUnavailable:
         copies = None  # an undecided default root holds no copy; the records still answer
-    if copies is not None and kept.is_relative_to(kept_path(copies)):  # the root itself or inside it
-        return f"{folder} is inside the host's working-copies root {copies}, whose copies are removed when their work ends"
+    if copies is not None:
+        copies_spelling = work_domain.work_spelling(copies) if spelling else ""
+        if copies_spelling:
+            copies = pathlib.Path(copies_spelling)
+            try:
+                copies = work_domain.project_path(copies)
+            except work_domain.WorkDomainRefused:
+                pass  # A shadowed path is no Project address; still check the configured root's spelling.
+        else:
+            copies = copies.resolve(strict=False)
+        if kept.is_relative_to(kept_path(copies)):  # the root itself or inside it
+            return f"{folder} is inside the host's working-copies root {copies}, whose copies are removed when their work ends"
     # One record file per spelling of each folder up the tree, the given spelling first, never the filesystem root.
     spellings = list(dict.fromkeys((folder, *folder.parents[:-1], kept, *kept.parents[:-1])))
-    found = {copy: checkout_registration(copy, drive_root) for copy in spellings}
+    found = {copy: checkout_registration(copy, drive_root, canonical=bool(spelling)) for copy in spellings}
     copy = next((copy for copy, registration in found.items() if registration == "registered"), None)
-    read = records_naming(spellings, drive_root) if copy is None else None
+    matches = mapped_project_match(folder, observed) if spelling and copy is None else None
+    read = records_naming(spellings, drive_root, matches=matches) if copy is None else None
     if read is not None and read.rows:
         copy = pathlib.Path(str(read.rows[0]["path"]))
     if copy is not None:
-        if copy in (folder, kept) or (read is not None and _one_folder(copy, folder)):
+        if copy in (folder, kept) or (read is not None and _one_folder(copy, folder, matches=matches)):
             what = "a host-managed private copy" + ("" if copy == folder else f" (recorded as {copy})")
         else:
             what = f"inside the host-managed private copy {copy}"
@@ -208,10 +226,29 @@ def apply_folder(entry: dict, key: str, value: Any, *, chosen: bool, drive_root:
         entry["routing_generation"] = int(entry.get("routing_generation") or 0) + 1
 
 
-def project_folder_jail() -> Optional[pathlib.Path]:
-    """The configured boundary for browsing and attaching Project folders."""
-    raw = (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip()
-    return pathlib.Path(raw).expanduser().resolve() if raw else None
+def _project_folder_jail(path: pathlib.Path) -> pathlib.Path:
+    """In a deployment, use only pinned mapping aliases and held traversal of the configured root."""
+    from ouroboros import work_domain
+    from ouroboros.confined_files import confined_directory
+    from ouroboros.execution_domain import current
+
+    domain = current()
+    if domain is None:
+        return path.resolve()
+    if ".." in path.parts:
+        raise ValueError("Use a direct configured user files root for a managed Project folder")
+    try:
+        if any(path.is_relative_to(root) for root, _backend in domain.work_roots):
+            root = work_domain.project_path(path)
+            if not stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode):
+                raise ValueError("The configured user files root is not a direct mapped directory")
+            return root
+        # A genuine service ancestor can still contain mappings. Do not let a live alias outside
+        # the policy enter a work suffix and lead back to a broader ancestor.
+        with confined_directory(path.anchor, path.parts[1:], search_ancestors=True, search_only=True):
+            return path
+    except OSError as exc:
+        raise ValueError("The configured user files root is not an available direct directory") from exc
 
 
 def within_project_folder_jail(path: pathlib.Path, jail: pathlib.Path) -> bool:
@@ -230,32 +267,40 @@ def within_project_folder_jail(path: pathlib.Path, jail: pathlib.Path) -> bool:
     return identity is not None and identity == directory_file_id(jail)
 
 
+class OutsideProjectFolderJail(ValueError):
+    """The address leaves the configured root; its existence must not change the refusal."""
+
+
 class ProjectFolderBoundary:
     """One read of the owner picker's jail and deployment mappings."""
 
     def __init__(self, *, owner_picker: bool = True):
         from ouroboros.execution_domain import managed_executor_ref
 
-        self.jail = project_folder_jail()
+        raw = (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip()
+        self._jail_input = pathlib.Path(raw).expanduser().absolute() if raw else None
+        self.jail = _project_folder_jail(self._jail_input) if self._jail_input is not None else None
         executor = managed_executor_ref() if owner_picker else None
         self.mapped = None if executor is None else tuple(mapping.host_path for mapping in executor.mappings)
 
-    def refusal(self, path: pathlib.Path) -> str:
-        """Check a resolved path before probing its type or existence."""
+    def jail_refusal(self, path: pathlib.Path) -> str:
+        """Check the optional user-files jail after resolving the Project address."""
+        if self.jail is None:
+            return ""
         if self.mapped is not None:
-            if not any(path.parts[:len(root.parts)] == root.parts for root in self.mapped):
-                return "path is outside the deployment's mapped work folders"
-            if self.jail is not None and path.parts[:len(self.jail.parts)] != self.jail.parts:
-                return "path is outside the configured user files root"
-            from ouroboros import work_domain
+            inside = path.parts[:len(self.jail.parts)] == self.jail.parts
+        else:
+            inside = within_project_folder_jail(path, self.jail)
+        return "" if inside else "path is outside the configured user files root"
 
+    def allows(self, path: pathlib.Path) -> bool:
+        """Check a derived picker address (already resolved for local paths)."""
+        if self.mapped is not None:
             try:
-                work_domain.exact_mapped_address(path)
-            except ValueError as exc:
-                return str(exc)
-        elif self.jail is not None and not within_project_folder_jail(path, self.jail):
-            return "path is outside the configured user files root"
-        return ""
+                path = self.resolve(path)
+            except ValueError:
+                return False
+        return not self.jail_refusal(path)
 
     def start(self, home: pathlib.Path) -> pathlib.Path:
         if self.mapped is None:
@@ -268,7 +313,8 @@ class ProjectFolderBoundary:
         for root in candidates:
             try:
                 project_picker_path(str(root))
-                if self.refusal(root):
+                root = self.resolve(root)
+                if self.jail_refusal(root):
                     continue
                 work_domain.probe_directory(root, pinned=True)
             except (OSError, RuntimeError, ValueError):
@@ -277,19 +323,61 @@ class ProjectFolderBoundary:
         raise ValueError("No mapped work folder is available within the Project folder boundary")
 
     def resolve(self, path: pathlib.Path) -> pathlib.Path:
-        """Resolve local aliases. Managed paths stay in their mapping's spelling."""
-        if self.mapped is not None:
-            if ".." in path.parts:
-                raise ValueError("use a direct path within a mapped work folder")
-            return path
-        return path.resolve()
-
-    def folder_stat(self, path: pathlib.Path) -> os.stat_result:
+        """Resolve local aliases. A managed path takes its mapping's canonical spelling, refusing
+        ``..``, a shadowed and an unmapped address alike."""
         if self.mapped is not None:
             from ouroboros import work_domain
 
-            return work_domain.lstat(path, pinned=True)
-        return path.stat()
+            return work_domain.project_path(path)
+        return path.resolve()
+
+    def inspect(self, path: pathlib.Path) -> tuple[pathlib.Path, os.stat_result]:
+        """Inspect the same traversable directory for opening and attaching, before either consumer acts."""
+        ascents = []
+        if self.mapped is None and ".." in path.parts:
+            parts = path.absolute().parts
+            ascents = [pathlib.Path(*parts[:index]) for index, part in enumerate(parts) if part == ".."]
+            if self.jail is not None:
+                self._check_ascent_boundary(ascents)
+        resolved = self.resolve(path)
+        self._require_inside_jail(resolved)
+        project_picker_path(str(resolved))  # never stage a spelling the save would rewrite
+        if self.mapped is not None:
+            from ouroboros import work_domain
+
+            info = work_domain.lstat(resolved, pinned=True)
+        else:
+            if os.name == "nt":
+                # Win32 can erase a prefix before walking it. Prove each erased folder exists.
+                for prefix in ascents:
+                    if not prefix.is_dir():
+                        raise NotADirectoryError(str(path))
+            try:
+                info = path.stat()  # resolve(strict=False) cannot establish traversal, even through a link's target
+            except FileNotFoundError as exc:
+                if ascents:
+                    raise NotADirectoryError(str(path)) from exc
+                raise
+            if path.parts != resolved.parts and (not info.st_ino or not os.path.samestat(info, resolved.stat())):
+                raise ValueError("The folder path does not name the resolved directory")
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(path))
+        return resolved, info
+
+    def _require_inside_jail(self, path: pathlib.Path) -> None:
+        if error := self.jail_refusal(path):
+            raise OutsideProjectFolderJail(error)
+
+    def _check_ascent_boundary(self, ascents: list[pathlib.Path]) -> None:
+        # First reject lexical excursions without looking at the original prefixes. Then check any link aliases
+        # reached by a spelling that stays inside. An ordinary direct pathname needs neither pass.
+        roots = tuple(root.parts for root in (self.jail, self._jail_input) if root is not None)
+        for prefix in ascents:
+            parent = pathlib.Path(os.path.normpath(prefix)).parent.parts
+            if not any(parent[:len(root)] == root for root in roots):
+                raise OutsideProjectFolderJail("path is outside the configured user files root")
+        for prefix in ascents:
+            self._require_inside_jail(prefix.resolve().parent)
 
     @staticmethod
     def is_home(path: pathlib.Path, home: pathlib.Path, info: os.stat_result) -> bool:
@@ -308,29 +396,35 @@ def validate_attach_path(
     be below a filesystem root and not be home itself, not overlap the
     Ouroboros system repo or data drive, and not be a host-managed temporary copy
     (refused here, before ``init_git`` or a registry row). Ordinary directories need no Git;
-    ``init_git`` remains an explicit optional operation. Returns (resolved, error)."""
+    ``init_git`` remains an explicit optional operation. A folder an agent names that lies in a
+    mapped work folder gets the owner picker's held-descent checks; one outside stays an ordinary
+    local attach. A local spelling must lead to the same directory the server would bind.
+    Returns (resolved, error)."""
     text = str(raw_path or "")
-    if not text:
-        return None, "path is required"
+    if not text.strip():
+        return None, "path is required"  # whitespace names no folder: never the process's own
     try:
+        from ouroboros import work_domain
+
         path = project_picker_path(text) if owner_picker else pathlib.Path(text.strip()).expanduser()
-        boundary = ProjectFolderBoundary(owner_picker=owner_picker)
-        # Refuse outside paths before strict resolution can report whether they exist.
-        resolved = boundary.resolve(path)
-        if error := boundary.refusal(resolved):
-            return None, error
+        # A folder an agent names may itself be a mapped work folder: it then gets the owner picker's held-descent
+        # checks, while a folder outside the mappings stays the agent's ordinary local attach.
+        spelling = ("" if owner_picker or not work_domain.managed() else work_domain.work_spelling(path))
+        if spelling and ".." in path.parts:
+            raise ValueError("use a direct path within a mapped work folder")
+        boundary = ProjectFolderBoundary(owner_picker=owner_picker or bool(spelling))
+        resolved, info = boundary.inspect(pathlib.Path(spelling) if spelling else path)
         if (path.anchor and path == path.parent) or resolved == resolved.parent:
             return None, "refusing to attach a drive or filesystem root; pick a project folder"
-        # A local alias may resolve to a name that workspace admission would rewrite.
-        project_picker_path(str(resolved))
-        info = boundary.folder_stat(resolved)
         home = pathlib.Path.home()
-        if not stat.S_ISDIR(info.st_mode):
-            return None, f"path is not a directory: {text}"
         if boundary.is_home(resolved, home, info):
             return None, "refusing to attach the home directory itself; pick a project folder"
+    except OutsideProjectFolderJail as exc:
+        return None, str(exc)
     except FileNotFoundError:
         return None, f"path does not exist: {text}"
+    except NotADirectoryError:
+        return None, f"path is not a directory: {text}"
     except (OSError, RuntimeError, ValueError) as exc:
         return None, f"path is not usable: {type(exc).__name__}: {exc}"
     from ouroboros.workspace_admission import protected_overlap
@@ -338,7 +432,7 @@ def validate_attach_path(
     overlap = protected_overlap(resolved, system_repo_dir=system_repo_dir, drive_root=drive_root)
     if overlap:  # the rule admission applies after init_git, here before it writes anything
         return None, f"path must not overlap the {overlap}"
-    temporary = temporary_copy_refusal(resolved, drive_root=drive_root)
+    temporary = temporary_copy_refusal(resolved, drive_root=drive_root, observed=info)
     if temporary:
         return None, f"{temporary}; a Project folder outlives its tasks: attach your own folder or clone the repository"
     return resolved, ""
@@ -399,10 +493,16 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
         def refuse_local(*_args, **_kwargs):
             raise work_domain.WorkDomainRefused("the snapshot folder is no longer mapped")
 
-        def git(*args, **options):
+        def git(*args, c_locale=False, **options):
             if managed:
                 work_domain.require_unshadowed_tree(path)
-            return work_domain.run(["git", *args], cwd=str(path), capture_output=True,
+            argv = ["git", *args]
+            if c_locale:
+                if managed:
+                    argv[:0] = ["env", "LC_ALL=C"]
+                else:
+                    options["env"] = {**os.environ, "LC_ALL": "C"}
+            return work_domain.run(argv, cwd=str(path), capture_output=True,
                                    local_run=refuse_local if managed else None, **options)
 
         marker = path / ".git"
@@ -423,6 +523,14 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
             if head.returncode != 0:
                 return "Existing Git metadata has no confirmed HEAD commit. The snapshot was not created.", []
             return "", []
+        # Name the selected folder as the Git directory itself so a parent repository cannot answer for it.
+        probe = git("--git-dir=.", "rev-parse", "--is-bare-repository", timeout=30, check=False, c_locale=True)
+        if probe.returncode == 0:
+            what = ("a bare Git repository with no working files" if probe.stdout.strip() == b"true"
+                    else "a Git metadata directory; choose its working folder instead")
+            return f"This folder is {what}. The snapshot was not created and no nested repository was initialized.", []
+        if probe.returncode and not (probe.returncode == 128 and probe.stderr.startswith(b"fatal: not a git repository:")):
+            probe.check_returncode()
         git("init", "-q", timeout=30, check=True)
         git("add", "-A", timeout=120, check=True)
         skipped = _unstage_sensitive_paths(path, git, managed=managed, warnings=warnings)

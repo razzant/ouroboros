@@ -118,7 +118,7 @@ def _rest(path: str, root: str) -> Optional[str]:
 
 
 def _mapping_of(domain: Any, host: str) -> Optional[Tuple[str, str, str]]:
-    """``(host root, container root, rest)`` of the most specific mapping holding ``host`` by spelling."""
+    """The most specific mapping by spelling, with ties in the pinned order."""
     best = None
     for root, backend in domain.work_roots:
         rest = _rest(host, root)
@@ -173,44 +173,80 @@ def container_path(path: Any) -> str:
     found = _mapping_of(_domain(), spelling) if spelling else None
     if found is None:
         raise WorkDomainRefused(f"{path} is not a work-domain path; nothing was started")
+    return _mapping_address(found)
+
+
+def _mapping_address(found: Tuple[str, str, str]) -> str:
     _root, backend, rest = found
     return posixpath.join(backend, rest) if rest else backend
 
 
-def mapped_host_path(address: str) -> pathlib.Path:
-    """Reverse an exact work-domain POSIX address without resolving a service-side path."""
+def _mapped_host_path(domain: Any, address: str) -> pathlib.Path:
     from ouroboros.workspace_executor_paths import map_backend_path_lexical
 
-    domain = _domain()
-    if domain is None:
-        raise WorkDomainRefused("No managed work-domain mapping; nothing was started")
     path = map_backend_path_lexical(domain.executor, address, posix_names=True)
-    if container_path(path) != address:
+    found = _mapping_of(domain, str(path))
+    if found is None or _mapping_address(found) != address:
         raise WorkDomainRefused(f"{address!r} does not round-trip through the work-domain mappings")
     return path
 
 
+def mapped_host_path(address: str) -> pathlib.Path:
+    """Reverse an exact work-domain POSIX address without resolving a service-side path."""
+    domain = _domain()
+    if domain is None:
+        raise WorkDomainRefused("No managed work-domain mapping; nothing was started")
+    return _mapped_host_path(domain, address)
+
+
+def _project_mapping(path: pathlib.Path, domain: Any) -> Tuple[pathlib.Path, str]:
+    if not path.is_absolute() or ".." in path.parts or "\0" in str(path):
+        raise WorkDomainRefused("Use a direct absolute path within a mapped work folder")
+    found = _mapping_of(domain, str(path)) if domain is not None else None
+    if found is None:
+        raise WorkDomainRefused("Path is outside the deployment's mapped work folders")
+    root, backend, rest = found
+    host = pathlib.Path(root)
+    roots = {mapping.host_path for mapping in domain.executor.mappings if mapping.backend_path == backend}
+    if host not in roots:
+        # Only the policy's configured alias can use the physical root pinned by the executor.
+        # A mount at a different backend prefix cannot supply that root.
+        if len(roots) != 1:
+            raise WorkDomainRefused("Configured work folder alias has no unambiguous host mapping")
+        host, = roots
+    canonical = host / rest
+    try:
+        # A configured alias supplies the host spelling, not a different executor route.
+        if selected := _mapping_of(domain, str(canonical)):
+            address = _mapping_address(selected)
+            if _mapped_host_path(domain, address) == canonical:
+                return canonical, address
+    except ValueError as exc:
+        raise WorkDomainRefused(f"{path} is shadowed by another mapped work folder") from exc
+    raise WorkDomainRefused(f"{path} is shadowed by another mapped work folder")
+
+
+def project_path(path: pathlib.Path) -> pathlib.Path:
+    """Canonical service spelling of an exact managed Project address, without opening the path.
+
+    Only a policy mapping prefix may change spelling; work-side links are never resolved.
+    Use pinned directory reads to inspect the result.
+    """
+    return _project_mapping(path, _domain())[0]
+
+
 def exact_mapped_address(path: pathlib.Path) -> str:
     """Keep the host folder selected by the owner across both mapping directions."""
-    address = container_path(path)
-    if mapped_host_path(address).parts != path.parts:
-        raise WorkDomainRefused(f"{path} is shadowed by another mapped work folder")
-    return address
+    return _project_mapping(path, _domain())[1]
 
 
 def require_unshadowed_tree(path: pathlib.Path) -> None:
     """Refuse a recursive write if a descendant mount supplies different host files."""
-    from ouroboros.workspace_executor_paths import map_backend_path_lexical
-
-    address = exact_mapped_address(path)
     domain = _domain()
-    for _, backend in domain.work_roots:
-        relative = _rest(backend, address)
-        if not relative:
-            continue
-        expected = path / relative
-        mounted = map_backend_path_lexical(domain.executor, backend, posix_names=True)
-        if mounted.parts != expected.parts:
+    canonical, address = _project_mapping(path, domain)
+    for mapping in domain.executor.mappings:
+        relative = _rest(mapping.backend_path, address)
+        if relative and mapping.host_path != canonical / relative:
             raise WorkDomainRefused(f"{path} contains a work mount that replaces host files at {relative}")
 
 
@@ -755,8 +791,11 @@ def export_tree(root: Any, rels: Sequence[str], destination: Any, *, links: bool
 
 # --- the service's own reads of work bytes: confined intake ---------------------------------------------------
 
-def _anchor(spelling: str) -> Tuple[str, List[str]]:
-    found = _mapping_of(_domain(), spelling)
+def _anchor(spelling: Any, *, pinned: bool = False) -> Tuple[str, List[str]]:
+    domain = _domain()
+    if pinned:
+        spelling = str(_project_mapping(pathlib.Path(spelling or ""), domain)[0])
+    found = _mapping_of(domain, spelling) if domain is not None else None
     if found is None:
         raise WorkDomainRefused(f"{spelling} is not a work-domain path")
     root, _backend, rest = found
@@ -764,26 +803,29 @@ def _anchor(spelling: str) -> Tuple[str, List[str]]:
 
 
 @contextlib.contextmanager
-def _hold_directory(root: str, parts: List[str], *, pinned: bool = False):
+def _hold_directory(root: str, parts: List[str], *, pinned: bool = False, search_only: bool = False):
     from ouroboros.confined_files import confined_directory
 
     if pinned:
         # A caller holding the policy's resolved spelling must refuse a replaced
         # mapping or ancestor, just as it refuses links below the mapping.
         mapped = pathlib.Path(root)
-        root, parts = mapped.anchor, [*mapped.parts[1:], *parts]
-    with confined_directory(root, parts) as directory:
+        held = confined_directory(mapped.anchor, [*mapped.parts[1:], *parts],
+                                  search_ancestors=True, search_only=search_only)
+    else:
+        held = confined_directory(root, parts)
+    with held as directory:
         yield directory
 
 
 @contextlib.contextmanager
-def _confined_parent(spelling: str, *, pinned: bool = False) -> Iterator[Tuple[Any, str]]:
+def _confined_parent(spelling: str) -> Iterator[Tuple[Any, str]]:
     """The held folder of a work path's parent (descended from the mapping's own root by plain names, no link
     followed) and the final name; the root itself has no final name."""
     root, parts = _anchor(spelling)
     if not parts:
         raise IsADirectoryError(errno.EISDIR, "a mapping's root is a folder", spelling)
-    with _hold_directory(root, parts[:-1], pinned=pinned) as directory:
+    with _hold_directory(root, parts[:-1]) as directory:
         yield directory, parts[-1]
 
 
@@ -793,19 +835,14 @@ def _final_lstat(directory: Any, name: str) -> os.stat_result:
 
 def lstat(path: Any, *, pinned: bool = False) -> os.stat_result:
     """A work path's own metadata (``lstat``), its folders descended without following a link; the mapping's own
-    root from the descriptor the descent holds for it (the administrator's folder, as configured); any other path's
-    ``os.lstat`` as before."""
-    spelling = work_spelling(path)
-    if not spelling:
-        if pinned:
-            raise WorkDomainRefused(f"{path} is no longer mapped")
+    root from the descriptor the descent holds for it. Pinned reads use only an exact Project mapping and hold
+    its canonical spelling from the filesystem root. Other local paths use ``os.lstat`` as before."""
+    spelling = path if pinned else work_spelling(path)
+    if not pinned and not spelling:
         return os.lstat(path)
-    root, parts = _anchor(spelling)
-    if not parts:
-        with _hold_directory(root, [], pinned=pinned) as directory:
-            return os.fstat(directory.handle)
-    with _confined_parent(spelling, pinned=pinned) as (directory, name):
-        return _final_lstat(directory, name)
+    root, parts = _anchor(spelling, pinned=pinned)
+    with _hold_directory(root, parts[:-1], pinned=pinned, search_only=pinned) as directory:
+        return _final_lstat(directory, parts[-1]) if parts else os.fstat(directory.handle)
 
 
 def read_bytes(path: Any, *, limit: Optional[int] = None, strict: bool = False) -> bytes:
@@ -997,11 +1034,11 @@ def kind(path: Any, *, run_work: Any = None) -> str:
 
 
 def probe_directory(path: Any, *, pinned: bool = False) -> None:
-    """Check that a work directory can be opened and searched without enumerating its entries."""
-    spelling = work_spelling(path)
-    if not spelling:
+    """Check that a work directory can be listed and searched without enumerating its entries."""
+    spelling = path if pinned else work_spelling(path)
+    if not pinned and not spelling:
         raise WorkDomainRefused(f"{path} is not a work-domain path")
-    root, parts = _anchor(spelling)
+    root, parts = _anchor(spelling, pinned=pinned)
     with _hold_directory(root, parts, pinned=pinned) as directory:
         os.stat(".", dir_fd=directory.handle)
 
@@ -1009,10 +1046,10 @@ def probe_directory(path: Any, *, pinned: bool = False) -> None:
 def entries(path: Any, *, pinned: bool = False, skip_missing_children: bool = False) -> List[Tuple[str, str]]:
     """List sorted entries from the held directory without following links.
     The picker may skip children that vanish after enumeration."""
-    spelling = work_spelling(path)
-    if not spelling:
+    spelling = path if pinned else work_spelling(path)
+    if not pinned and not spelling:
         raise WorkDomainRefused(f"{path} is not a work-domain path")
-    root, parts = _anchor(spelling)
+    root, parts = _anchor(spelling, pinned=pinned)
     listed: List[Tuple[str, str]] = []
     with _hold_directory(root, parts, pinned=pinned) as directory:
         for name in sorted(os.listdir(directory.handle)):
