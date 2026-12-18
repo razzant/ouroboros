@@ -273,7 +273,13 @@ def test_observed_review_start_joins_live_or_reports_unviewable_acceptance(tmp_p
                                       **({"reason": "generation_unavailable"} if ending == "accepted_unavailable" else {})})
     monkeypatch.setattr(execution_domain, "run_gateway", lambda *a, **k: engine.gateway())
     observed_runs = []
-    monkeypatch.setattr(review_operation, "_attach_only_run", lambda *args: observed_runs.append(args[4]))
+
+    def observe(_root, request, _slot, _operation, run_id, invocation, *_args, raise_source_busy):
+        assert not raise_source_busy
+        assert invocation["task_id"] == request.task_id and invocation["run_id"] == run_id
+        observed_runs.append(run_id)
+
+    monkeypatch.setattr(review_operation, "_attach_only_run", observe)
     slot = ReviewSlot(slot_id="slot", model="test")
     request = SimpleNamespace(task_id="buyer", surface="multi_model_review", reconciliation_identity={"root_task_id": "tree"})
     row = {"operation_id": "op", "slot_id": "slot", "pending_invocation_id": "live", "usage": {},
