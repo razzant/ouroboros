@@ -746,6 +746,10 @@ def write_task_result(
         }
         if projected_status in _TRULY_TERMINAL_STATUSES:
             merged_doc.pop("park_task", None)
+            if transition.get("terminal") or "metadata" in projected_fields:
+                from ouroboros.post_task_checkpoint import project_terminal_owner_word_copies
+
+                project_terminal_owner_word_copies(existing, merged_doc)
         return stamp_task_result_schema(normalize_task_result_cost_planes(merged_doc))
 
     stored = prepared_write(_write)
