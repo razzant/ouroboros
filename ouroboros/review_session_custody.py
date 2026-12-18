@@ -899,9 +899,10 @@ def never_handed_off(root: Any, invocation: Any) -> bool:
     return record.get("state") == "pending" and record.get("handoff") == HANDOFF_UNSENT
 
 
-def review_start_failure(exc, root, invocation, end, *, recovering, claimed, attempted, run_id):
+def review_start_failure(exc, root, invocation, end, *, recovering, claimed, attempted, run_id, state=None):
     from ouroboros.delegate_resume import StartHeld
     from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.review_session_usage import prompt_page_delivery
 
     unknown = claimed and not run_id and (attempted or isinstance(exc, StartHeld))
     fate = getattr(exc, "engine_claim", "") or ("unknown" if unknown and not never_handed_off(root, invocation) else "")
@@ -914,6 +915,9 @@ def review_start_failure(exc, root, invocation, end, *, recovering, claimed, att
             wrapped = paused_review_launch(exc, root, invocation, end, recovering=recovering or bool(fate))
         wrapped.engine_claim, wrapped.claim_resolution = fate, getattr(exc, "claim_resolution", None)
         exc = wrapped
+    # A definite closure clears the pending cell; its settled row still owes the Plan layout fact.
+    if not run_id and state and state.get("pending_invocation_id") and (page := prompt_page_delivery(state)):
+        exc.delegated_usage = {"review_source_delivery": page}
     return exc, fate
 
 

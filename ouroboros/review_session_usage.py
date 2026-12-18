@@ -212,17 +212,23 @@ def pending_custody_facts(state: Any) -> Dict[str, Any]:
     return {**ids, **(pending_source_delivery(state, include_prompt_page=True) if ids.get("pending_invocation_id") else {})}
 
 
-def pending_source_delivery(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
-    """The bare failed-preparation code and, for Plan, the prompt page, from the same start's recorded delivery."""
+def pending_delivery_fields(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
+    """Facts kept beside the pending token on both a fresh submission and a verified rejoin."""
     delivery = service_gap_fact(recorded)
     if include_prompt_page:
         delivery.update(prompt_page_delivery(recorded))
+    return delivery
+
+
+def pending_source_delivery(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
+    """The bare failed-preparation code and, for Plan, the prompt page, from the same start's recorded delivery."""
+    delivery = pending_delivery_fields(recorded, include_prompt_page=include_prompt_page)
     return {"review_source_delivery": delivery} if delivery else {}
 
 
 def join_pending_source_delivery(actor: Any, recorded: Any) -> Any:
     """Join the verified start's pending delivery facts; ``recorded_source_delivery`` admits pages only for Plan."""
-    if delivery := pending_source_delivery(recorded, include_prompt_page=True).get("review_source_delivery"):
+    if delivery := pending_delivery_fields(recorded, include_prompt_page=True):
         kept = actor.usage.get("review_source_delivery")
         kept = kept if isinstance(kept, dict) else {}
         if "turn_sources" in delivery and isinstance(kept.get("turn_sources"), dict):

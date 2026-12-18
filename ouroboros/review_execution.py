@@ -45,7 +45,6 @@ from ouroboros.delegate_custody_usage import (
     ReviewAttemptCosts, observe_failed_review_send, observe_session_usage, run_names, session_model_delta,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
-from ouroboros.helper_receipt import service_gap_fact
 from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
@@ -72,7 +71,8 @@ from ouroboros.review_session_preparation import (
     render_review_session_prompt, review_rejoin_prompt, sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
-from ouroboros.review_session_usage import (pending_custody_facts, prompt_page_delivery, review_event_identity, session_custody_attribution,
+from ouroboros.review_session_usage import (pending_custody_facts, pending_delivery_fields, prompt_page_delivery,
+                                             review_event_identity, session_custody_attribution,
                                              session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain,
                                              combined_session_usage as _combined_session_usage)
 if TYPE_CHECKING:  # annotations only — importing the substrate here would cycle
@@ -735,7 +735,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
             delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
-            state.update(**service_gap_fact(source_request), **(prompt_page_delivery(source_request) if surface == "plan_review" else {}))
+            state.update(pending_delivery_fields(source_request, include_prompt_page=surface == "plan_review"))
             shape = recorded_review_shape(run_request)  # replay original rights and checking copy
             if shape.investigation:
                 checking["custody"] = {k: str(record.get(k) or "") for k in ("authority_source", "execution_root", "target_root")}
@@ -835,8 +835,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 if not requested:  # no POST was sent, but a False write may still have landed
                     raise ReviewRouteUnavailable("the durable start-request row could not be written; the delegated "
                                                  "review session was NOT started", code="start_request_row_unwritable")
-                state.update(pending_invocation_id=invocation_id, **service_gap_fact(delivery_facts),
-                             **(prompt_page_delivery(delivery_facts) if surface == "plan_review" else {}))
+                state.update(pending_delivery_fields(delivery_facts, include_prompt_page=surface == "plan_review"),
+                             pending_invocation_id=invocation_id)
                 checkpoint_pending_invocation(
                     checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
                     state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
@@ -954,10 +954,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     except BaseException as failure:
         registry_preparation.close()
         exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
-                                         claimed=claimed, attempted=start_attempted, run_id=run_id)
-        # A definite closure clears the pending cell; its settled row still owes the Plan layout fact.
-        if not run_id and state.get("pending_invocation_id") and (page := prompt_page_delivery(state)):
-            exc.delegated_usage = {"review_source_delivery": page}
+                                         claimed=claimed, attempted=start_attempted, run_id=run_id, state=state)
         if start_attempted:
             exc.delegated_start_attempted = True
         if unrequested:  # fresh preparation only: no paid stamp or START_REQUESTED write
