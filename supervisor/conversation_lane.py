@@ -297,8 +297,12 @@ def _held_by_a_stop(rows: List[Dict[str, Any]]) -> set:
     path = _intents_path_read(_pool().DRIVE_ROOT)
     try:
         identity = (str(path), file_identity(path.stat()))
+    except FileNotFoundError:
+        # The identity read already proved absence; don't open the file under Q.
+        _STOPS_READ.update(identity=None, read=({}, []))
+        return set()
     except OSError:
-        identity = (str(path), None)  # absent: no intent, nothing read
+        identity = (str(path), None)  # unreadable identity still needs the disclosure path
     if _STOPS_READ["identity"] != identity:
         read = read_active_intents(_pool().DRIVE_ROOT, disclose_corruption=True)
         if read[1] is None:

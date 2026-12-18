@@ -16,10 +16,10 @@ see the ``task_results/quarantine/`` entry in ``docs/PERSISTENCE.md``.
 
 Exactly ONE carve-out is admitted (owner 4A), and it lives outside this module
 in ``cancel_intents.migrate_legacy_cancel_latches``: unstamped rows still
-LATCHED at ``cancel_requested`` are re-stamped in place at boot before any
-ordinary read, because quarantining them stranded the wedged task with no
-terminal at all. It re-writes, it does not convert — the status and every
-field are unchanged — and nothing else escapes the quarantine.
+LATCHED at ``cancel_requested`` receive their stamp on import (``store_import._admit``),
+before ordinary readers can quarantine them and strand the cancellation. The
+migrator replays an active latch or discharges a proved replaced attempt without
+rewriting its text or declaring a terminal. No other unstamped row is admitted.
 
 Split out of ``ouroboros/task_results.py`` (module-size discipline); the
 facade re-exports every name here, and callers keep importing through it.

@@ -154,15 +154,15 @@ def test_sweep_covers_the_tmp_scripts_fallback(tmp_path):
     fallback = tmp_path / "tmp_scripts"
     fallback.mkdir()
     aged = time.time() - 7200
-    orphan = fallback / "script_deadbeef01.py"
+    orphan = fallback / f"script_{'5' * 32}.py"
     orphan.write_text("echo orphan", encoding="utf-8")
     os.utime(orphan, (aged, aged))
-    young = fallback / "script_cafebabe02.sh"
+    young = fallback / f"script_{'b' * 32}.sh"
     young.write_text("echo young", encoding="utf-8")
-    foreign = fallback / "notes.txt"
+    foreign = fallback / "script_notes.txt"
     foreign.write_text("keep", encoding="utf-8")
     os.utime(foreign, (aged, aged))
-    drive_copy = tmp_path / "task_drives" / "t1" / "tmp_scripts" / "script_beef.py"
+    drive_copy = tmp_path / "task_drives" / "t1" / "tmp_scripts" / orphan.name
     drive_copy.parent.mkdir(parents=True)
     drive_copy.write_text("echo drive", encoding="utf-8")
     os.utime(drive_copy, (aged, aged))
@@ -173,3 +173,22 @@ def test_sweep_covers_the_tmp_scripts_fallback(tmp_path):
     assert not orphan.exists()
     assert young.exists() and foreign.exists()
     assert drive_copy.exists()  # transitively owned by the task-drive GC prune
+
+
+def test_linked_script_fallback_is_not_swept(tmp_path):
+    import pytest
+
+    from ouroboros.temp_sweep import sweep_stale_temp_files
+
+    owner, other = tmp_path / "owner", tmp_path / "other"
+    owner.mkdir()
+    other.mkdir()
+    retained = other / f"script_{'5' * 32}.py"
+    retained.write_text("a different directory's data", encoding="utf-8")
+    os.utime(retained, (1, 1))
+    try:
+        (owner / "tmp_scripts").symlink_to(other, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("creating a directory link is not allowed here")
+    assert sweep_stale_temp_files(owner, atomic_temps=False) == 0
+    assert retained.read_text(encoding="utf-8") == "a different directory's data"

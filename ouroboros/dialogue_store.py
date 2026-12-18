@@ -248,19 +248,22 @@ def hand_off(root: Any) -> bool:
     return True
 
 
-def holds_dialogue_files(root: Any) -> bool:
-    """Whether the root holds chain files the cutover would import (live rows or archive segments)."""
+def holds_dialogue_files(root: Any, *, strict: bool = False) -> bool:
+    """Whether cutover has input; strict absence proof distinguishes I/O failure from missing files."""
     root = pathlib.Path(root)
     for stream in STREAMS:
         try:
             if (root / LIVE_REL[stream]).stat().st_size:
                 return True
-        except OSError:
-            pass
+        except OSError as exc:
+            if strict and not isinstance(exc, FileNotFoundError):
+                raise
     try:
         with os.scandir(root / "archive") as entries:
             return any(entry.name.startswith(("chat_", "progress_")) and entry.name.endswith(".jsonl") for entry in entries)
-    except OSError:
+    except OSError as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise
         return False
 
 
@@ -338,7 +341,7 @@ def ensure(root: Any) -> pathlib.Path:
 
 @contextlib.contextmanager
 def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
-                existing_only: bool = False) -> Iterator[sqlite3.Connection]:
+                existing_only: bool = False, strict_legacy: bool = False) -> Iterator[sqlite3.Connection]:
     """Lease the store under its tier's lock. Ordinary access cuts over legacy files and an empty read
     uses memory. Existing-only access requires the file. Contention raises ``StoreBusy``."""
     wait_sec = store.bounded_wait(wait_sec)
@@ -347,7 +350,7 @@ def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
     if identity is None:
         if existing_only:
             raise StoreLost(f"Existing dialogue store is unavailable: {path(root)}")
-        if write or holds_dialogue_files(root):
+        if write or holds_dialogue_files(root, strict=strict_legacy):
             ensure(root)
         else:
             with store_empty.empty_store(_SCHEMA) as conn, store.transaction(conn, write=False):
@@ -1169,16 +1172,13 @@ def _bound(before: Optional[int]) -> int:
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
                max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
-               seqs: Iterable[int] = ()) -> List[Row]:
-    """Up to ``limit`` rows in ``[lower, before)`` matching a key or an exact ``seq`` in ``seqs``.
-
-    ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires a store on disk.
-    A ``ReadBudget`` charges current bodies in the same snapshot; a plain integer still
-    bounds allocated spans. Both include the crossing row. Decoding follows release.
-    """
+               seqs: Iterable[int] = (), kind: Optional[str] = None) -> List[Row]:
+    """Rows in ``[lower, before)`` matching a key or exact coordinate; ``kind`` filters before ``limit``.
+    ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires an on-disk store. Decoding follows release.
+    ``ReadBudget`` charges snapshot bodies, an integer bounds allocated spans; both include the crossing row."""
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes, seqs=seqs)
+                        max_bytes=max_bytes, seqs=seqs, kind=kind)
     return _probed(*probed)
 
 
@@ -1200,14 +1200,11 @@ def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
            lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
-           seqs: Iterable[int] = ()) -> Tuple[List[int], List[bytes]]:
-    """Capture the winning stored records; the transaction owner decodes after release.
-
-    One statement per column selects, through that column's index, the first ``limit`` coordinates
-    matching any of its values (one JSON list), so Python receives at most columns x ``limit``
-    integers however many keys a room has: a row among the union's first ``limit`` is among its own
-    column's first ``limit``, so the first ``limit`` of these is the union's."""
-    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first, seqs=seqs)
+           seqs: Iterable[int] = (), kind: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
+    """Capture the winners, decoded after release. One indexed statement per column binds its keys as one JSON list.
+    The union's first ``limit`` need only each arm's first ``limit``; adding keys does not enlarge an arm's return."""
+    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
+                        seqs=seqs, kind=kind)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
     if isinstance(max_bytes, ReadBudget):
         chosen = max_bytes.take(conn, stream, chosen)
@@ -1220,7 +1217,7 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
                 lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = ()) -> set:
+                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = (), kind: Optional[str] = None) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
@@ -1231,6 +1228,9 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
             values.setdefault(column, []).append(value)
     found = set()
     tail, bounds = " AND seq<? AND seq>=?", (_bound(before), lower)
+    if kind is not None:
+        tail += " AND kind=?"
+        bounds += (kind,)
     if only is not None:
         tail += " AND seq IN (SELECT value FROM json_each(?))"
         bounds += (json.dumps(list(only)),)
@@ -1251,8 +1251,9 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
                   f"WHERE stream=? AND {column} ")
         if column == "appearance":  # one seek per key of the derived index; absent before its first row
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
+                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if kind is not None else "")
                 found.update(json.loads(conn.execute(
-                    "SELECT json_group_array(seq) FROM (SELECT DISTINCT seq FROM room_appearances WHERE stream=? AND key IN "
+                    f"SELECT json_group_array(seq) FROM (SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN "
                     "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(listed), *bounds)).fetchone()[0]))
             continue
         if None in listed:  # the chat-less rows, through the full room index
@@ -1450,10 +1451,9 @@ def _gaps(conn: sqlite3.Connection, stream: str, lower: int, upper: int) -> int:
 
 
 
-def stream_end(root: Any, stream: str, *, existing_only: bool = False) -> int:
-    """The stream's next coordinate: a page's frozen upper bound, and the one change counter a
-    reader compares instead of a file's stat."""
-    with transaction(root, write=False, existing_only=existing_only) as conn:
+def stream_end(root: Any, stream: str, *, existing_only: bool = False, strict_legacy: bool = False) -> int:
+    """Next coordinate: a page's frozen upper bound and the change counter compared instead of a file's stat."""
+    with transaction(root, write=False, existing_only=existing_only, strict_legacy=strict_legacy) as conn:
         record = conn.execute("SELECT next_seq FROM streams WHERE stream=?", (stream,)).fetchone()
     return 0 if record is None else int(record["next_seq"])
 
@@ -1490,12 +1490,10 @@ def counts(root: Any) -> Dict[str, int]:
 
 
 def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lower: int = 0, upper: Optional[int] = None,
-                batch: int = 200, newest_first: bool = False, existing_only: bool = False) -> Iterator[Row]:
-    """Added by Q1b: iterate an addressed union in a frozen range, in short transactions.
-
-    Each page reads only the indexed keys, deduplicates overlapping probes and advances by coordinate; a caller
-    may stop early, holding no connection or read lock. ``existing_only`` never cuts a store over (``transaction``).
-    """
+                batch: int = 200, newest_first: bool = False, existing_only: bool = False,
+                kind: Optional[str] = None) -> Iterator[Row]:
+    """Deduplicated indexed probes in a frozen range, advancing by coordinate; no connection held across yields.
+    ``existing_only`` never cuts a store over (``transaction``)."""
     if batch < 1:
         raise ValueError("a dialogue probe batch must be positive")
     keys = tuple(keys)
@@ -1504,7 +1502,7 @@ def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lowe
     upper = stream_end(root, stream, existing_only=existing_only) if upper is None else int(upper)
     while lower < upper:
         rows = probe_rows(root, stream, keys, lower=lower, before=upper,
-                          limit=batch, newest_first=newest_first, existing_only=existing_only)
+                          limit=batch, newest_first=newest_first, existing_only=existing_only, kind=kind)
         yield from rows
         if len(rows) < batch:
             return

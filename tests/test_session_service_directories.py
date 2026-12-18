@@ -566,21 +566,133 @@ def test_unrelated_data_link_does_not_keep_a_retired_drive(tmp_path):
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "untouched"
 
 
-def test_failed_scratch_removal_keeps_its_ownership_record(tmp_path, monkeypatch):
-    from ouroboros import force_remove, task_custody
+def test_partial_scratch_removal_keeps_its_nonce_and_retries_through_trash(tmp_path, monkeypatch):
+    from ouroboros import task_custody
 
     grant = _prepare(tmp_path, _Catalog(GRANTED))
+    workspace = pathlib.Path(grant.scratch)
+    marker = workspace.parent / session_scratch.SCRATCH_MARKER
+    nonce = marker.read_bytes()
+    gone, busy = workspace / "removable.txt", workspace / "d18-partial-busy.txt"
+    gone.write_bytes(b"disposable")
+    busy.write_bytes(b"still on disk")
+    sibling = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED), task_id="task-2").scratch) / "sibling.txt"
+    sibling.write_bytes(b"another task")
     data = tmp_path / "data"
     drive = data / "task_drives/task-1"
     assert task_custody.settle_child_drive(data, "task-1", drive, live=lambda _tid: False,
                                           admission_rollback=True)["status"] == "removed"
     [retired] = (data / "state/custody_trash").iterdir()
-    original_remove = force_remove.force_rmtree
-    monkeypatch.setattr(force_remove, "force_rmtree",
-                        lambda path: None if pathlib.Path(path) == pathlib.Path(grant.scratch).parent else original_remove(path))
-    assert task_custody.remove_custody_trash(data)["stuck"]
-    assert pathlib.Path(grant.scratch).is_dir()
-    assert (retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json").is_file()
+    record = retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json"
+    original = os.unlink
+
+    def one_refusal(path, *args, **kwargs):
+        # shutil supplies a relative entry plus dir_fd on POSIX, an absolute path on Windows.
+        if pathlib.Path(path).name == busy.name:
+            raise PermissionError("synthetic refusal on a single scratch file")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "unlink", one_refusal)
+        report = task_custody.remove_custody_trash(data)
+    assert [hold["class"] for hold in report["holds"]] == ["removal_failed"] and report["stuck"]
+    assert not gone.exists() and busy.read_bytes() == b"still on disk"  # partial, not a refused no-op
+    assert marker.read_bytes() == nonce and session_scratch.recorded_scratch(record) == workspace.parent
+    assert task_custody.remove_custody_trash(data) == {"removed": 1, "stuck": {}, "holds": []}
+    assert not workspace.parent.exists() and not retired.exists()
+    assert sibling.read_bytes() == b"another task"
+
+
+@pytest.mark.parametrize("change", ["nonce", "container", "new_child", "after_marker"])
+def test_scratch_final_phase_refuses_changed_proof_or_payload(tmp_path, monkeypatch, change):
+    from ouroboros import force_remove, task_custody
+
+    workspace = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch)
+    container = workspace.parent
+    marker, newcomer = container / session_scratch.SCRATCH_MARKER, container / "new.txt"
+    nonce = marker.read_bytes()
+    other = (b"0" if nonce[0] != ord("0") else b"1") + nonce[1:]
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    [retired] = (data / "state/custody_trash").iterdir()
+    record = retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json"
+    remove_child, rmdir = force_remove.force_remove_child, pathlib.Path.rmdir
+    fired = []
+
+    def after_payload(path, *, remove):
+        remove_child(path, remove=remove)
+        if path == workspace and change != "after_marker":
+            fired.append(change)
+            if change == "nonce":
+                marker.write_bytes(other)
+            elif change == "container":
+                container.rename(container.with_name(container.name + "-old"))
+                container.mkdir()
+                marker.write_bytes(nonce)  # restoration at the same address is for a fresh proof, not this pass
+            else:
+                newcomer.write_bytes(b"new payload")
+
+    def during_rmdir(path):
+        if path == container and change == "after_marker":
+            assert not marker.exists() and not list(container.iterdir())
+            newcomer.write_bytes(b"new payload")
+            fired.append(change)
+        return rmdir(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(force_remove, "force_remove_child", after_payload)
+        fault.setattr(pathlib.Path, "rmdir", during_rmdir)
+        report = task_custody.remove_custody_trash(data)
+    assert fired == [change] and report["stuck"] and record.is_file()
+    assert not workspace.exists()
+    if change in ("new_child", "after_marker"):
+        assert newcomer.read_bytes() == b"new payload"
+    if change == "after_marker":
+        assert not marker.exists()
+        held = task_custody.remove_custody_trash(data)
+        assert [hold["class"] for hold in held["holds"]] == ["identity_unverified"]
+        assert newcomer.read_bytes() == b"new payload" and not marker.exists()
+    else:
+        assert marker.read_bytes() == (other if change == "nonce" else nonce)
+
+
+def test_scratch_release_unlinks_a_container_child_link_without_touching_its_target(tmp_path):
+    from ouroboros import task_custody
+
+    workspace = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel").write_bytes(b"keep outside")
+    _symlink_or_skip(workspace.parent / "linked-directory", outside)
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    assert task_custody.remove_custody_trash(data)["removed"] == 1
+    assert not workspace.parent.exists() and (outside / "sentinel").read_bytes() == b"keep outside"
+
+
+def test_scratch_retries_one_permission_refusal_on_the_same_empty_shell(tmp_path, monkeypatch):
+    from ouroboros import task_custody
+
+    container = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch).parent
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    original = pathlib.Path.rmdir
+    attempts = []
+
+    def transient(path):
+        if path == container:
+            assert not list(container.iterdir())
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("synthetic transient rmdir refusal")
+        return original(path)
+
+    monkeypatch.setattr(pathlib.Path, "rmdir", transient)
+    assert task_custody.remove_custody_trash(data) == {"removed": 1, "stuck": {}, "holds": []}
+    assert attempts == [container, container] and not container.exists()
 
 
 def test_replaced_short_directory_is_neither_granted_nor_deleted(tmp_path):

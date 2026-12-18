@@ -297,7 +297,7 @@ def test_a_child_cancelled_while_queued_frames_its_selection_without_a_running_r
               "explicit_root": {"delegation_role": "root", "metadata": lineage}}[stored_lineage]
     write_task_result(tmp_path, "queued-kid", "scheduled", chat_id=0, configured_subagent=snapshot, **stored)
     queue.PENDING.append(task)
-    cancel_intents.request_cancel(tmp_path, "queued-kid", source="http_single")
+    cancel_intents.request_cancel(tmp_path, "queued-kid", source="http_cascade", scope=cancel_intents.SCOPE_CASCADE)
     assert task_lifecycle.cancel_task_by_id("queued-kid")
     [done_event] = [evt for evt in emitted if evt.get("type") == "task_done"]
     assert "_files_prepared_attempt" not in done_event and queue.RUNNING == {}

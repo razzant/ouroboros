@@ -837,42 +837,29 @@ def _arm_owner_stop_episode(
     return True
 
 
-def graceful_summary_suppressed(q: Any, task_id: str) -> bool:
-    """Q4=A: suppress the cascade receipt after a SUCCESSFUL graceful stop.
+def graceful_completion_delivery(q: Any, task_id: str, intent: Dict[str, Any]) -> Optional[bool]:
+    """None owes the tree receipt; a completed Wrap up owes only its own answer (Q4=A).
 
-    True only when the root's open cascade intent carries the finalize policy
-    AND the root's durable result is COMPLETED — the owner already received the
-    model's own final answer through normal delivery, and the card state says
-    factual "Done" with the owner-stop marker in its details; a second summary
-    message would be the duplicate Q4 forbids. Every other outcome (expiry ->
-    cancelled, failed, replayed crash)
-    keeps the tree's ONE receipt. The suppression is recorded as a typed
-    forensic row so the crash-order evidence shows a conscious decision.
+    True means accounted, including parent handoff and quiet finishes. False leaves
+    the Stop open: a saved result alone does not prove that its send was registered.
     """
-    try:
-        from ouroboros.cancel_intents import (
-            STOP_POLICY_FINALIZE,
-            _validated_single_cancel_target,
-            active_intent,
-            stop_policy,
-        )
-        from ouroboros.task_results import STATUS_COMPLETED, load_task_result
+    from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, _validated_single_cancel_target, stop_policy
+    from ouroboros.headless import terminal_task_files_ready
+    from ouroboros.task_results import STATUS_COMPLETED, load_task_result
+    from supervisor.cancel_publication import _register_owed_terminal_delivery
 
-        intent = active_intent(q.DRIVE_ROOT, task_id) or {}
-        if stop_policy(intent) != STOP_POLICY_FINALIZE:
-            return False
-        physical_task_id = _validated_single_cancel_target(q.DRIVE_ROOT, task_id)
-        status = str(
-            (load_task_result(q.DRIVE_ROOT, physical_task_id) or {}).get("status")
-            or ""
-        )
-        if status != STATUS_COMPLETED:
-            return False
+    if stop_policy(intent) != STOP_POLICY_FINALIZE:
+        return None
+    physical_task_id = _validated_single_cancel_target(q.DRIVE_ROOT, task_id)
+    stored = load_task_result(q.DRIVE_ROOT, physical_task_id, strict=True) or {}
+    if stored.get("status") != STATUS_COMPLETED:
+        return None
+    if not terminal_task_files_ready(q.DRIVE_ROOT, stored, stored):
+        return False  # file recovery still owes the body, not a quiet finish or a missing room
+    owed = _register_owed_terminal_delivery(q, stored, physical_task_id, stored, deliver=True)
+    if owed:
         _forensic(q, task_id, "owner_stop_summary_suppressed", intent)
-        return True
-    except Exception:
-        log.debug("graceful summary suppression check failed for %s", task_id, exc_info=True)
-        return False
+    return owed
 
 
 def _forensic(q: Any, task_id: str, event: str, intent: Dict[str, Any]) -> None:

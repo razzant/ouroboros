@@ -129,20 +129,20 @@ def test_negative_control_the_former_contract_pinned_the_whole_entry(tmp_path, m
     drive (removal_failed) and with it the proven sibling's scratch. Reproduced by restoring that contract."""
     data, held, plain, _recorded, _bytes = _two_scratch_drive(tmp_path)
     entry = _settled(data)
-    real = session_scratch.recorded_scratch
+    real = session_scratch._recorded_scratch
 
-    def former(record):
+    def former(record, row):
         try:
-            return real(record)
+            return real(record, row)
         except session_scratch.ScratchIdentityMismatch as exc:
             raise ValueError(str(exc)) from exc  # what the record check raised before the hold existed
 
-    monkeypatch.setattr(session_scratch, "recorded_scratch", former)
+    monkeypatch.setattr(session_scratch, "_recorded_scratch", former)
     report = task_custody.remove_custody_trash(data)
     assert report["removed"] == 0 and list(report["stuck"]) == [entry.name]
     assert [hold["class"] for hold in report["holds"]] == ["removal_failed"]
     assert plain.is_dir() and held.is_dir(), "the disposable sibling stayed pinned by the unverified record"
-    monkeypatch.setattr(session_scratch, "recorded_scratch", real)
+    monkeypatch.setattr(session_scratch, "_recorded_scratch", real)
     report = task_custody.remove_custody_trash(data)
     assert (report["removed"], [h["class"] for h in report["holds"]]) == (1, ["identity_unverified"])
     assert not plain.exists() and held.is_dir()

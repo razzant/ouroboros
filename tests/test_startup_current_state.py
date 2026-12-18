@@ -28,12 +28,70 @@ def test_bad_cancel_row_is_a_gap_while_good_row_migrates(tmp_path, monkeypatch):
     assert migrations.prepare_startup_state(tmp_path, strict=False)["imported"]
     assert cancel_intents.active_intent(tmp_path, "good")
     assert results.load_task_result(tmp_path, "good", strict=True)["_schema_version"] == 1
-    assert o.members(tmp_path, "unknowns")["task:bad"]["reason"] == "cancel_latch_migration_failed"
+    assert o.members(tmp_path, "unknowns")["cancel-latch:bad"]["reason"] == "cancel_latch_migration_failed"
     assert migrations.watermarks(tmp_path)["cancel_latches_generation"] == migrations.SCHEMA_GENERATION
     monkeypatch.setattr(cancel_intents, "request_cancel", request)
-    migrations.prepare_startup_state(tmp_path, rebuild=True)
+    assert migrations.prepare_startup_state(tmp_path)["status"] == "unchanged"
     assert cancel_intents.active_intent(tmp_path, "bad")
     assert not o.members(tmp_path, "unknowns")
+
+
+@pytest.mark.parametrize("outcome", ["before_intent", "after_intent", "settled"])
+def test_stamped_import_interruption_rejoins_on_ordinary_start(tmp_path, monkeypatch, outcome):
+    from ouroboros import cancel_intents as ci, task_store
+
+    migrations.prepare_startup_state(tmp_path)  # both store and migration generation are current
+    results.write_task_result(tmp_path, "legacy", results.STATUS_CANCEL_REQUESTED)
+    if outcome != "before_intent":
+        o.add(tmp_path, "unknowns", "task:legacy", {"task_id": "legacy", "reason": "cancel_latch_migration_failed"})
+    if outcome == "after_intent":
+        ci.request_cancel(tmp_path, "legacy", source="boot_migration")
+    if outcome == "settled":
+        results.write_task_result(tmp_path, "legacy", results.STATUS_COMPLETED, result="natural completion")
+    projection = tmp_path / "state/cancel_intents.json"
+    original = projection.read_bytes() if projection.exists() else None
+    saved_result = results.load_task_result(tmp_path, "legacy", strict=True, signed=True)
+    monkeypatch.setattr(task_store, "list_documents", lambda *a, **kw: pytest.fail("task history enumerated"))
+    for _ in range(2):
+        migrations.prepare_startup_state(tmp_path)
+        assert o.members(tmp_path, "unknowns") == {}
+        assert results.load_task_result(tmp_path, "legacy", strict=True, signed=True) == saved_result
+        if outcome == "settled":
+            assert not projection.exists()
+        else:
+            assert ci.active_intent(tmp_path, "legacy")["source"] == "boot_migration"
+            if original is None:
+                original = projection.read_bytes()
+            assert projection.read_bytes() == original
+
+
+def test_cause_owned_claims_and_cleanup_cas_do_not_erase_other_observations(tmp_path, monkeypatch):
+    from ouroboros import cancel_intents as ci, store, task_results, task_store
+    from supervisor import workspace_preparation as preparation
+
+    migrations.prepare_startup_state(tmp_path)
+    results.write_task_result(tmp_path, "same", results.STATUS_REQUESTED, workspace_preparation={
+        "token": "legacy", "phase": "admitting"})
+    o.add(tmp_path, "unknowns", "task:same", {"task_id": "same", "reason": preparation.ADMISSION_UNCERTAIN,
+                                           "preparation_token": "legacy", "phase": "admitting"})
+    ci.migrate_legacy_cancel_latches(tmp_path, candidates={"same": {}})  # still not an admissible latch
+    real_read = task_results.load_task_result
+    with monkeypatch.context() as fault:
+        fault.setattr(task_results, "admitted_results", lambda *_: {})
+        fault.setattr(task_results, "load_task_result", lambda *a, **kw: (_ for _ in ()).throw(store.StoreBusy("busy")))
+        assert list(o.result_rows(tmp_path, "pending_drives", ids=["same"])) == []
+    read_key = "result-read:same"
+    before = o.members(tmp_path, "unknowns")
+    assert set(before) == {read_key, "cancel-latch:same", "task:same"}
+    assert before[read_key]["reason"] == "StoreBusy"
+    _, stamp = real_read(tmp_path, "same", strict=True, signed=True)
+    o.record_gap(tmp_path, read_key, task_id="same", reason="StoreBusy")
+    assert o.retire_gaps(tmp_path, [(read_key, before[read_key], stamp)]) == 0
+    current = o.members(tmp_path, "unknowns")
+    task_store.patch_document(tmp_path, "same", lambda row: {**row, "note": "later revision"})
+    assert o.retire_gaps(tmp_path, [(read_key, current[read_key], stamp)]) == 0
+    assert o.recover_result_gaps(tmp_path, current) == 1
+    assert set(o.members(tmp_path, "unknowns")) == {"cancel-latch:same", "task:same"}
 
 
 def test_unreadable_import_leaves_boot_available_and_explicit_repair_fails(tmp_path, monkeypatch):

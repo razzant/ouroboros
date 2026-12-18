@@ -328,9 +328,9 @@ _SEEN: Dict[Tuple[str, Callable[[Dict[str, Any]], bool]], Dict[str, Tuple[tuple,
 _SEEN_LOCK = threading.Lock()
 
 
-def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str, Any]], bool]) -> List[Dict[str, Any]]:
-    """The documents among STATUSES (``list_documents``' selection) that ``owes`` selects, in task-id order, each a
-    caller's own copy. A recurring pass asks with the same ``owes``: a row whose stamp (``write_seq``, ``updated_at``:
+def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str, Any]], bool]) -> List[Tuple[tuple, Dict[str, Any]]]:
+    """The signed documents among STATUSES that ``owes`` selects, in task-id order, as (stamp, private body).
+    A recurring pass asks with the same ``owes``: a row whose stamp (``write_seq``, ``updated_at``:
     every write moves it) stands since this process last read it is not read again, so an unchanged selection costs
     one indexed read of the stamps. ``owes`` is a pure function of the document; what only time or another process
     can change is the caller's to judge on each row it gets. A read that fails keeps nothing."""
@@ -355,7 +355,7 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
             kept[task_id] = (stamps[task_id], document if owes(document) else None)
     with _SEEN_LOCK:
         _SEEN[key] = kept
-    return [copy.deepcopy(kept[task_id][1]) for task_id in sorted(kept) if kept[task_id][1] is not None]
+    return [(stamp, copy.deepcopy(document)) for _, (stamp, document) in sorted(kept.items()) if document is not None]
 
 
 def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> List[Dict[str, Any]]:
