@@ -101,8 +101,10 @@ def _effective_task_result(parent: pathlib.Path, task_id: str) -> Dict[str, Any]
 
 
 # How many drive settlements one off-loop pass attempts before yielding (each may copy and
-# hash a whole child store); the caller carries the cursor so later passes continue.
-DRIVE_SETTLEMENTS_PER_PASS = 16
+# hash a whole child store); the caller carries the cursor so later passes continue. At 16 a busy
+# install created helper drives three to four times faster than the passes released them (a lap of
+# ~10k drives took days, and a transient hold waited the whole lap for its retry).
+DRIVE_SETTLEMENTS_PER_PASS = 64
 
 
 def _prompt_settlement(result: Dict[str, Any]) -> bool:
@@ -208,7 +210,9 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     """The prune both layouts share: cheap per-name facts select possible work;
     fresh strict canonical status/date and existing checks still decide eligibility.
     Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
-    most ``budget`` attempts per call; ``cursor`` is the last attempted drive, ``deferred`` the unreached rest
+    most ``budget`` attempts per call; ``cursor`` is where the next pass resumes (after it): the last attempted
+    drive, or the place before the first drive whose adoption this pass never tried (past that drive when the
+    allowance ran out before any settlement); ``deferred`` the unreached rest
     (no verdict is read and no row decoded for it). ``rested`` is the caller's durable verdicts
     (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
     them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
@@ -264,6 +268,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         return rested
 
     attempts, busy, youngest = 0, False, (None if names is None else rest.get("youngest"))
+    resume, previous = None, ""  # where the next pass starts if an adoption was never tried; the last name looked at
     if names is None:
         names = _drive_names(base)
         forget_departed(verdicts(), base.name, names)
@@ -337,11 +342,17 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     waiting.discard(task_id)
                     continue
             attempts += 1
+            cursor, adoptions = report["cursor"], adopt_budget["attempts"]
             report["cursor"] = task_id
             if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
                                               report=report, owed=owed, adopt_budget=adopt_budget, use=use,
                                               related_cutoff=cutoff if days > 0 else None))["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
+            if resume is None and outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions:
+                # Never tried: the next pass starts at it, so a lap within one budget cannot skip it forever. A pass
+                # whose allowance ran out before its first settlement starts there instead (the names it skipped come
+                # after the wrap), or past the drive itself when nothing preceded it: never the same window again.
+                resume = cursor if attempts > 1 else (previous or task_id)
             if outcome["reason"] in HOLDS or outcome["reason"] in {"task_result_unreadable", "task_live", "liveness_unknown"}:
                 waiting.add(task_id)
             else:
@@ -350,8 +361,11 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         except Exception as exc:
             report["errors"].append({"task_id": task_id, "error": f"{type(exc).__name__}: {exc}"})
         finally:
+            previous = task_id
             if progress is not None:
                 progress(report)  # each row as it is written: the pass may fail before the next drive
+    if resume is not None:
+        report["cursor"] = resume
     if basis is not None:
         rest.clear()
         if waiting:
