@@ -3219,14 +3219,13 @@ on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
-`desktop_agents` (on by default) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed
-messages without screen control. `current_turn_only` refuses rather than defers. Cursor Send Now can interrupt
-and declares the turn as a separate write. A retained possible queue entry holds its Codex thread. Queueing,
-taking the letter and answering it alone differ (see `SKILL.md`). Replies return via the tool or `/late_result`,
-else stay in the room with a `peer-reply:<ref>` pointer. A send may add a Cursor or Antigravity config entry
-with backup and one room notice (without a local room, only the settings notice goes to Main). Off leaves it
-inert; uninstall and Reset await removal (`desktop_agent_connect` or manual). `SKILL_OUTSIDE_SETTINGS` in
-`contracts/skill_payload_policy.py` alone names files to check.
+`desktop_agents` (default on) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed letters
+without screen control. Codex queues only with `delivery: next_turn`; `current_turn_only` refuses. Cursor Send Now
+can interrupt and declares a separate write. Possible Codex entries hold their thread; queueing, take and sole-input
+reply differ (`SKILL.md`). Replies use the tool or `/late_result`, else a `peer-reply:<ref>` pointer in the room.
+First use may add a Cursor or Antigravity config entry with backup and one notice (only the settings notice goes
+to Main if no local room). Off leaves it inert; uninstall and Reset await removal (`desktop_agent_connect` or
+manual). `contracts/skill_payload_policy.py::SKILL_OUTSIDE_SETTINGS` owns the file list.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and

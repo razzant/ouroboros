@@ -116,7 +116,7 @@ export function anchorCard(record, raw, at, predecessor) {
     return tied || (moves ? Boolean(order < 0 || at || record.root.isConnected) : Boolean(takes && order === 0));
 }
 
-// Monotonic causal order across history HTTP read starts and live bubble writes in this document:
-// an HTTP snapshot begun before a live revision never rolls its words back, while one begun after applies.
+// This document's causal order: history reads versus live bubble revisions, and state dispatch versus Main's look.
+// Wall-clock ties prove neither sequence; a later revision or look cannot borrow an earlier read's proof.
 let revisionOrderClock = 0;
 export function nextRevisionOrder() { return ++revisionOrderClock; }

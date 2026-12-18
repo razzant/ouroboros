@@ -88,7 +88,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     // Rows the latest census named while the socket was open: only these mount with their form
     // live. One kept from an older read (a gap, a failed read, a reconnect) mounts withheld until
     // its own canonical read confirms it.
-    let fresh = new Set(), censusAt, portalEvidence = new WeakSet();
+    let fresh = new Set(), censusEvidence, portalEvidence = new WeakSet();
     let connected = true;
     const reviewEditors = new Map();
     let reviewReads = new AbortController();
@@ -599,8 +599,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             // Outside the loaded history: a Project question's copy mounts at its own date; Main's
             // own question opens through its canonical read.
             if (target.row.project_id) {
-                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row))
-                    ? { canonical: true, requestedAt: censusAt } : { stale: true });
+                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row)) ? censusEvidence : { stale: true });
                 node = nodeOf(target);
             }
             else {
@@ -668,7 +667,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         },
         // One state snapshot feeds both halves: the decision owner's canonical questions first, then
         // task controls. `null` is a failed read: nothing current is known, so both become incomplete.
-        snapshot(data, requestedAt = Infinity) {
+        snapshot(data, requestedAt = Infinity, dispatchOrder) {
             // HTTP can answer while the socket is down, but frames sent after that body are lost until
             // the reopen, so it restores nothing: only a census the reopen sequences (app.js retires
             // reads begun before it) brings back questions and controls; the disconnect kept the rest.
@@ -678,10 +677,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             // An install can carry gaps for good (an old question whose room no import proved), so
             // incompleteness counts only for what the gaps name, never the whole list.
             const vouched = vouchedBy(data);
-            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt);
+            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt, dispatchOrder);
             const rows = (Array.isArray(data?.current_questions) ? data.current_questions : []).filter(waitsOwner);
             // A partial read keeps what it cannot see: never a count that silently drops to zero.
-            censusAt = requestedAt;
+            censusEvidence = { canonical: true, requestedAt, dispatchOrder };
             fresh = new Set(rows.map(rowKey));
             questions = [...rows, ...questions.filter(row => !fresh.has(rowKey(row)) && !vouched(row.task_id, row.quiz_id))];
             const actions = Array.isArray(data?.main_attention) ? data.main_attention : [];

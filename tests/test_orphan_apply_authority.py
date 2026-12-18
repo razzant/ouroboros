@@ -11,7 +11,8 @@ import pytest
 
 from ouroboros import delegate_custody as custody, delegate_custody_current as current
 from ouroboros.delegate_directory import capture_directory_result
-from ouroboros.subagent_worktrees import provision_execution_snapshot, provision_genesis_project, provision_worktree
+from ouroboros.genesis_project import provision_genesis_project
+from ouroboros.subagent_worktrees import provision_execution_snapshot, provision_worktree
 from ouroboros.task_results import write_task_result
 from ouroboros.tools.delegate import _capture_terminal_patch
 from ouroboros.tools.registry import ToolContext, ToolRegistry

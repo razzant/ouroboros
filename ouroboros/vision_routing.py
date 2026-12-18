@@ -939,6 +939,8 @@ def _project(messages: List[Dict[str, Any]], routing: VisionRoutingContext, purp
     if mode == "inline":
         if lane:
             return _rewrite(messages, lambda block: (_lane_marker(lane, block), 'transport_marker'))
+        if refused:
+            messages = _rewrite(messages, lambda block: (text, 'refusal_marker') if (text := _refused_marker(block, refused)) is not None else None)
         messages = prepare_route_images(messages, routing.model)
         return _rewrite(messages, lambda block: (text, 'refusal_marker') if (text := _refused_marker(block, refused))
                         is not None else None) if refused else messages
@@ -946,6 +948,8 @@ def _project(messages: List[Dict[str, Any]], routing: VisionRoutingContext, purp
         verdict = _image_input_verdict(routing.model, model_role=routing.model_role, use_local=routing.use_local,
                                        model_account_override=routing.model_account_override)
         if verdict is not False:
+            if refused:
+                messages = _rewrite(messages, lambda block: _refused_caption(block, routing, refused))
             messages = prepare_route_images(messages, routing.model)
             return _rewrite(messages, lambda block: _refused_caption(block, routing, refused)) if refused else messages
         reason = _metadata_says_no(routing.model)

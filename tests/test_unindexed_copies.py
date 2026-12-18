@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import body_candidate, review_checking as rc, review_checking_prune as rp
+from ouroboros import body_candidate, genesis_project, review_checking as rc, review_checking_prune as rp
 from ouroboros import subagent_worktrees as trees
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.tools.review_subject import ReviewSubjectSpec, checkout_token, isolated_checkout, round_checkout_repo
@@ -243,7 +243,7 @@ def test_owner_projects_are_never_born_unindexed(tmp_path, monkeypatch):
     system, data, projects = _source(tmp_path / "system"), tmp_path / "data", tmp_path / "projects"
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
-    project = trees.provision_genesis_project(repo_dir=system, task_id="genesis", projects_root=projects,
-                                              data_dir=data)
+    project = genesis_project.provision_genesis_project(repo_dir=system, task_id="genesis", projects_root=projects,
+                                                        data_dir=data)
     # The name it is born with: the test's own root may itself be unindexed (scripts/safe_test.py).
     assert _same(pathlib.Path(project.path).parent, projects) and SUFFIX not in pathlib.Path(project.path).name

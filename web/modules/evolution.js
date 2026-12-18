@@ -688,11 +688,11 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         paintCampaign();
     }
 
-    async function loadRuntime() {
+    async function loadRuntime(openEvent) {
         if (disposed) return;
         // Through the page's clock, an older answer never lands over a newer one; a read that joined another's comes
         // back null, and that read's answer reaches hydrateStateSnapshot from app.js.
-        const request = stateSnapshots ? await stateSnapshots.gate(true) : ++runtimeSeq;
+        const request = stateSnapshots ? await stateSnapshots.gate(true, openEvent) : ++runtimeSeq;
         if (!request) return;
         if (stateSnapshots) {
             await readStateSnapshot(stateSnapshots, request);
@@ -974,9 +974,9 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
         schedulePoll();
     }
 
-    function loadAll() {
+    function loadAll(openEvent) {
         if (!visible()) return;
-        loadRuntime();
+        loadRuntime(openEvent);
         loadHistory();
     }
 

@@ -568,7 +568,7 @@ export function createChatInstance({
         finally { childHoldRead = false; }
     }
 
-    function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity) {
+    function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity, dispatchOrder) {
         if (destroyed || leaving) return;
         if (document.hidden) return void held.owe();  // read again on its return
         if (data) void refreshChildProjectHolds();
@@ -589,21 +589,21 @@ export function createChatInstance({
                 return true;
             });
             for (const activity of activities) {
-                if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt);
+                if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt, dispatchOrder);
                 modelWaits.observeActivity(activity);
                 noteHandoverAttempt(liveCardRecords.get(activity.activity_id), activity, withStableViewport);
             }
         }
-        mainWaiting?.snapshot(data, snapshotRequestedAt);
+        mainWaiting?.snapshot(data, snapshotRequestedAt, dispatchOrder);
         syncChatStatus();
     }
 
     // A page-wide state read taken after this room's own change, coalesced behind one in flight (app.js polls). Hidden, it
     // waits to be shown (`handleVisibility`).
-    async function refreshHeaderControlState() {
+    async function refreshHeaderControlState(openEvent) {
         if (destroyed || leaving) return;
         if (document.hidden) { await (shownAgain ||= new Promise(resolve => { showAgain = resolve; })); if (destroyed || leaving) return; }
-        const request = await stateSnapshots.gate(true);
+        const request = await stateSnapshots.gate(true, openEvent);
         if (request) await readStateSnapshot(stateSnapshots, request);
     }
 
@@ -2094,7 +2094,6 @@ export function createChatInstance({
             pendingLiveEvictions.delete(id);
         }
     }
-    // `requestedAt` dates the question records in these rows.
     function applyHistoryMessages(messages, { archived = false, direction = '', anchor = null, requestedAt, readOrder, quiet, coverage, requestCursor } = {}) {
         let sourceRows = messages;  // even rows withheld from replay carry their exact identity
         const insertions = direction === 'older' || direction === 'around' ? new Map() : null;
@@ -2196,7 +2195,7 @@ export function createChatInstance({
                 for (const msg of messages) {
                     _historyRow = msg;
                     const taskId = msg.task_id || '';
-                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt }); continue; }
+                    if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg, { requestedAt: requestedAt ?? -Infinity, dispatchOrder: readOrder }); continue; }
                     if (isReplayEvidenceRow(msg)) continue;
                     // Owner-bound reviews attached in pass 1 are not terminal bubbles.
                     if (
@@ -3212,7 +3211,7 @@ export function createChatInstance({
         // A body polled during a real outage may predate the restart.
         if (isReconnect && reason === 'reconnect') hostStart.forget();
         mainWaiting?.setConnected(true);
-        refreshHeaderControlState(); chatDecision.look(true);
+        refreshHeaderControlState(msg); chatDecision.look(true);
         syncChatStatus();
         // Main owes a changed-code notice even if away at first open; a Project mounted later owes none.
         if (isReconnect && !wsHasConnectedOnce && !isMain) pendingRestartNotice = '';
