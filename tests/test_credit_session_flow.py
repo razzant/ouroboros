@@ -21,8 +21,10 @@ from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import usage_accounting as ua
 from ouroboros.cancel_intents import request_cancel
+from ouroboros.config import CLAUDEXOR_PROTOCOL_MAJOR
 from ouroboros.delegate_interactions import _delegate_answer
 from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+from ouroboros.gateways import claudexor_metadata as gateway_metadata
 from ouroboros.gateways import claudexor_start_claims as claim_wire
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, DaemonEndpoint
 from ouroboros.observability import persist_call
@@ -111,7 +113,11 @@ class Engine:
 
     def serve(self, request):
         method, path = request.method, request.url.path
-        if (method, path) == ("GET", "/v2/operations"):
+        if (method, path) == ("POST", "/v2/handshake"):
+            assert request.headers["x-claudexor-store-identity"] == "1"
+            payload = {"compatible": True, "protocolMajor": CLAUDEXOR_PROTOCOL_MAJOR,
+                       "engine": {"version": "99.0.0"}, "storeId": STORE}
+        elif (method, path) == ("GET", "/v2/operations"):
             payload = {"operations": self.catalog}
         elif (method, path) == ("GET", CREDIT):
             params = dict(request.url.params)
@@ -168,19 +174,22 @@ class Engine:
 @pytest.fixture
 def engine(data_root, monkeypatch):  # noqa: F811
     fake = Engine(data_root)
+    descriptor = data_root / "control-api.json"
+    descriptor.write_text("{}", encoding="utf-8")
+    endpoint = DaemonEndpoint("127.0.0.1", 1, "synthetic", str(descriptor), gateway_metadata.descriptor_stamp(descriptor))
     with ExitStack() as stack:
         stack.enter_context(install_identity.acting_as(data_root))
         install_identity.initialize_install()
         assert claudexor_credits.credit_client().startswith("ouroboros-")
         # Each caller may close its gateway. No instance or class-level session state is reused.
-        def gateway(**_kw):
-            gw = ClaudexorGateway(DaemonEndpoint("127.0.0.1", 1, "synthetic"))
+        def gateway(*, timeout_sec=None, **_kw):
+            gw = ClaudexorGateway(endpoint)
             headers = dict(gw._client.headers)
             gw.close()
             gw._client = stack.enter_context(httpx.Client(
                 base_url="http://127.0.0.1:1", headers=headers, transport=httpx.MockTransport(fake.serve)))
-            gw._engine_version = "99.0.0"
             gw.engine_ref = fake.engine_ref
+            gw.handshake(timeout_sec=timeout_sec)
             return gw
 
         monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", gateway)
@@ -997,6 +1006,8 @@ def test_fresh_review_has_one_durable_credit_bearing_send(engine, monkeypatch, t
             assert result["idempotent_recovery"] and engine.credit_reads == reads
             assert result["run_id"] == engine.starts[token][2]["runId"] and set(engine.runs) == {result["run_id"]}
             assert result["turn_id"] == engine.starts[token][2].get("turnId", "")
+            admitted = current.run(engine.root, result["run_id"])
+            assert (admitted.invocation_id, admitted.daemon_store_id) == (token, STORE)
             assert engine.lookups == [(path + "/lookup", token, _wire_identity(body)) for body in (sent, wrong, sent)]
     assert result["custody_durable"] and result["text"]
     assert paid_at_post == [1] and waves() == 1
@@ -1362,3 +1373,5 @@ def test_continued_review_uses_only_its_frozen_grant_and_never_reposts(engine, m
     assert all(lookup == (continued[0] + "/lookup", token, _wire_identity(wire)) for lookup in engine.lookups)
     if case == "lost-reply":
         assert result["run_id"] == engine.starts[token][2]["runId"] and len(engine.lookups) >= 2
+        admitted = current.run(engine.root, result["run_id"])
+        assert (admitted.invocation_id, admitted.daemon_store_id) == (token, STORE)

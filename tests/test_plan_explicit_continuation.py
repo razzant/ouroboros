@@ -192,7 +192,7 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     from ouroboros import delegate_invocation, review_custody, review_execution, store, task_store
     from ouroboros.tools.plan_review_runtime import checkpoint_participant
     from tests.test_plan_organ_03_port import _persist_prompt
-    from tests.test_review_operation_collection import _observe
+    from tests.test_review_operation_collection import ObservingGateway, _observe
 
     h = plan_session
     ctx = h.make_ctx()
@@ -245,7 +245,36 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     token = observed["pending_invocation_id"]
     assert seat["checkpoint_required"] is True
     assert seat["status"] == "pending" and seat["operation_id"] == observed["operation_id"] == "first-plan-operation"
-    assert delegate_invocation.invocation_record(h.drive, token)["run_id"] == "run-1"
+    recorded = delegate_invocation.invocation_record(h.drive, token)
+    assert (recorded["run_id"], recorded["request"]["_thread_id"]) == ("run-1", "thread-1")
+
+    class PlanObserver(ObservingGateway):
+        def get_thread(self, thread_id):
+            if thread_id != "thread-1":
+                pytest.fail(f"Plan collection read unexpected thread {thread_id}")
+            self.calls.append(("get_thread", thread_id))
+            return {"thread": {"id": thread_id, "headRunId": "run-1"},
+                    "turns": [{"id": "turn-run-1", "runId": "run-1"}]}
+
+        def get_run_artifact(self, run_id, path):
+            if (run_id, path) != ("run-1", "events.jsonl"):
+                pytest.fail(f"Plan collection read unexpected artifact {run_id}/{path}")
+            return super().get_run_artifact(run_id, path)
+
+    def assert_retained_thread(answered):
+        assert (answered["review_thread_id"], answered["review_turn_id"]) == ("thread-1", "turn-run-1")
+        assert answered["review_thread_receipt"]["run_id"] == "run-1"
+
+    reads = []
+
+    def observe_terminal(**_kwargs):
+        reads.append(("handshake",))
+        return PlanObserver({**_terminal_detail(CLEAN), "runId": "run-1"}, reads)
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", observe_terminal)
+    run_reads = [("handshake",), ("get_run", "run-1")]
+    pending_pass = [*run_reads, ("close",)]
+    settled_pass = [*run_reads, ("get_thread", "thread-1"), ("artifact", "events.jsonl"), ("close",)]
     if busy_checkpoint:
         from ouroboros import maintenance, observability, plan_collection_job
         from ouroboros.evidence_packs import EvidenceUnavailable
@@ -259,7 +288,6 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         for call_id in (checkpoint, response):
             with pytest.raises(FileNotFoundError):
                 observability.read_call_payload(h.drive, task_id="task-1", call_id=call_id)
-        reads = _observe(monkeypatch, {**_terminal_detail(CLEAN), "runId": "run-1"})
         read_call = observability.read_call_payload
         probes, collected = [], []
 
@@ -281,16 +309,18 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         monkeypatch.setattr("ouroboros.review_session_custody.full_session_answer", read_engine_answer)
         assert maintenance.run_job(h.drive, job) == {"state": "pending", "items": 0}
         assert probes == [checkpoint] and collected == [] and _participant(h)[1] == seat and _plan_marks(h.drive) == []
+        assert reads == pending_pass
         assert job in maintenance.due(h.drive, lane="ordinary")  # no task write or new producer woke it
         assert maintenance.run_job(h.drive, job) == {"state": "done", "items": 1}
         assert probes == [checkpoint, checkpoint] and collected == ["run-1"]
         _, answered = _participant(h)
         assert (answered["status"], answered["operation_id"], answered["reply"]["prose"]) == (
             "answered", seat["operation_id"], json.loads(CLEAN)["prose"])
+        assert_retained_thread(answered)
         manifest, payload, _ = read_call(h.drive, task_id="task-1", call_id=response)
         assert manifest["producer_complete"] and payload["message"]["content"] == CLEAN
         assert [m["review"]["subject"]["seat_id"] for m in _plan_marks(h.drive)] == ["s2"]
-        assert len(h.engine.turns) == 1 and reads == [("handshake",), ("get_run", "run-1"), ("close",)] * 2
+        assert len(h.engine.turns) == 1 and reads == pending_pass + settled_pass
         return
     with store.open_store(h.drive, write=True) as txn:
         txn.set_meta(delegate_invocation.COMPLETE, False)
@@ -326,8 +356,7 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     assert pending["status"] == "pending" and pending["settlement_deferred"] is True
     assert pending["room_delivery"]["prepared_inline_rows"] == 1
     assert (pending["http_status"], pending["transport_status"]) == (413, "http_error")
-    assert pending_reads == [("handshake",), ("get_run", "run-1"), ("close",)]
-    reads = _observe(monkeypatch, _terminal_detail(CLEAN))
+    assert pending_reads == pending_pass
     text, result = _call(h.make_ctx())
     assert result.status == "ok", text
     final, answered = _participant(h)
@@ -335,11 +364,12 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
     assert answered["status"] == "answered", (answered.get("failure_code"), answered.get("error"), reads)
     assert answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    assert_retained_thread(answered)
     legacy = final["participants"][1]
     assert legacy["status"] == "pending" and legacy["failure_code"] == "review_custody_legacy_gap"
     assert legacy["operation_id"] == "unbound-old-operation" and legacy["unresolved"] is True
     assert not legacy.get("pending_invocation_id")
-    assert reads == [("handshake",), ("get_run", "run-1"), ("close",)]
+    assert reads == settled_pass
     assert len(h.engine.turns) == 1
 
 

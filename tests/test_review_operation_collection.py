@@ -97,6 +97,8 @@ def _session_run(slot_id="s", operation_id="op-session", controller=None):
 class ObservingGateway:
     """The owned daemon as the collector may see it: reads only."""
 
+    engine_ref = None  # The owned engine carries no remote or work-engine binding.
+
     def __init__(self, detail, calls):
         self.detail, self.calls = detail, calls
 

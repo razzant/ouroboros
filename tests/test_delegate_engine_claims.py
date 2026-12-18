@@ -263,11 +263,17 @@ def test_credit_claim_checks_policy_before_create_but_never_blocks_settlement(tm
         assert saved["request"]["authPreference"] == engine.pending[key]["body"]["authPreference"] == "subscription"
         if case in {"budget-after-issue", "clock-during-money"}:
             reason = "credit_dispatch_not_admitted" if case == "budget-after-issue" else "task_deadline_too_close"
-            assert (result["reason"], result["pending_invocation_id"]) == (reason, key)
-            assert engine.claim_requests == [BASE + "/runs"] and not engine.creates
+            assert (result["status"], result["reason"], result["pending_invocation_id"]) == ("refused", reason, key)
+            assert "definitely_unrun" not in result and "claim_resolution" not in result
+            assert engine.claim_requests == [BASE + "/runs"] and not engine.creates and not engine.commands
             assert saved["state"] == "pending" and saved[inv.CLAIM_RETURNED] is True
+            assert saved[inv.CLAIM]["claim_id"] == CLAIM_ID and not saved["run_id"] and inv.RECEIPT not in saved
             assert not transport._rows(tmp_path, custody.START_UNSENT, key)
-            assert not transport._rows(tmp_path, custody.START_FAILED, key)
+            assert not transport._rows(tmp_path, custody.STARTED, key)
+            # A local create veto reports its cause; the filled claim still needs an engine decision to close.
+            [failure] = transport._rows(tmp_path, custody.START_FAILED, key)
+            assert (failure["reason"], failure["run_id"]) == (reason, "") and failure["definite"] is False
+            assert inv.RECEIPT not in failure
         elif case == "lost-create":
             assert result["pending_invocation_id"] == key and saved["state"] == "pending"
             assert not transport._rows(tmp_path, custody.STARTED, key)

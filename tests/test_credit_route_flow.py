@@ -329,8 +329,10 @@ def test_plan_packet_sizes_an_eligible_credited_pin_once(setup, monkeypatch, cas
     from ouroboros.llm_routing import resolve_target
     from ouroboros.review_records import ReviewSlot
     from ouroboros.reviewer_window import resolve_reviewer_window
+    from ouroboros.tools import plan_packet
     from ouroboros.tools.plan_dialogue import dialogue_slot_inputs, render_dialogue
     from ouroboros.tools.plan_review_runtime import plan_fanout_inputs
+    from tests._review_substrate_shared import user_text
 
     root, gateway, _ = setup
     wire = _wire(monkeypatch, root, gateway, max_posts=0)
@@ -376,18 +378,26 @@ def test_plan_packet_sizes_an_eligible_credited_pin_once(setup, monkeypatch, cas
             for i in range(5)]
     own = {"locator": "chat:synthetic", "lines": 1 + len(rows), "text": "snapshot\n" + "\n".join(map(json.dumps, rows))}
     manifest = {"own_dialogue": own}
-    packet = "\n".join(render_dialogue(manifest))
+    dialogue, snapshot = render_dialogue(manifest)
+    # Council fitting only replaces the two sections at their original assembly offsets.
+    packet, seams = plan_packet.participant_layout(
+        objective="Check the pinned route", owner_words="", dialogue_section=dialogue, snapshot_section=snapshot,
+        revision=None, delta=None, cross_talk="", own_objections=[], message="", evidence_section="", first_time=True)
     delivery = dialogue_slot_inputs([slot], system_prompt="governance", user_content=packet, session_task="",
-        manifest=manifest, slot_messages={}, native_mandatory_chars=0, output_contract="Answer the plan")
+        manifest=manifest, slot_messages={}, native_mandatory_chars=0, output_contract="Answer the plan", seams=seams)
     size = delivery["slot_prompt_chars"][slot.slot_id]
     coverage = delivery["dialogue_delivery"][slot.slot_id]
+    sent = user_text(delivery["slot_messages"][slot.slot_id][-1]["content"])
+    inline = coverage["conversation_inline_rows"]
+    assert coverage["conversation_rows"] == len(rows)
+    assert [i for i in range(len(rows)) if f"Row {i}:" in sent] == list(range(len(rows) - inline, len(rows)))
     if case == "disabled-unknown":
-        assert coverage["conversation_inline_rows"] == len(rows)
+        assert inline == len(rows) and "exact omitted prefix" not in sent
         assert wire.catalogs == [query] and wire.credit_models == [ROUTE["model"]]
         assert not gateway.uploads and not wire.posts and not attempt_rows_in_start_order(root)
         return
-    assert 0 < coverage["conversation_inline_rows"] < len(rows)
-    assert 0 < size < len(packet) and "exact omitted prefix" in delivery["slot_messages"][slot.slot_id][-1]["content"]
+    assert 0 < inline < len(rows) and 0 < size < len(packet)
+    assert f"exact omitted prefix: `chat:synthetic::lines=2-{1 + len(rows) - inline}`" in sent
     fit = plan_fanout_inputs([slot], prompt_chars=len(packet), slot_prompt_chars=delivery["slot_prompt_chars"],
                              packet_sizing=delivery["packet_sizing"])
     assert fit["callable_slots"] == [slot] and fit["oversize_rows"] == []
