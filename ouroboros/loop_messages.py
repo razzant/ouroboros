@@ -116,9 +116,9 @@ def transcript_growth_signature(messages: List[Dict[str, Any]]) -> Tuple[int, in
     return (len(messages), len(str(messages[-1].get("content") or "")) if messages else 0)
 
 
-def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max"):
+def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max", telemetry=None):
     from ouroboros.context_images import evict_stale_image_blocks
-    return evict_stale_image_blocks(messages, incoming=incoming, owner_mode=owner_mode)
+    return evict_stale_image_blocks(messages, incoming=incoming, owner_mode=owner_mode, telemetry=telemetry)
 
 
 def _append_or_merge_user_content(
@@ -144,8 +144,11 @@ def _append_or_merge_user_content(
     if isinstance(content, list) and any(
             isinstance(b, dict) and b.get("type") in ("image_url", "image") for b in content):
         owner_mode = getattr(getattr(stamp or slot, "context_fit_plan", None), "preferred_mode", "max")
-        if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode) and (stamp or slot) is not None:
+        eviction_facts: Dict[str, Any] = {}
+        if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode, telemetry=eviction_facts) and (stamp or slot) is not None:
             sanction_rewrite(stamp or slot, "image_eviction")
+            from ouroboros.context_images import record_image_eviction
+            record_image_eviction(stamp or slot, eviction_facts)
     if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
         # Typed words, unknown or sent content, any typed tail and a capsule stay intact (slot-less producers too).
         messages.append(bound_host_row(kind, content) if bound and kind and isinstance(content, str) else
