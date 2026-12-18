@@ -1163,7 +1163,7 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
      "Work is held"),
     # The one path that returns work after a teardown (the history reader): its outcome decides.
-    (False, ["room history reader stop unconfirmed"], True, False, "takes work again"),
+    (False, ["room history reader stop unconfirmed"], True, False, "released its hold"),
     (False, ["room history reader stop unconfirmed"], False, True, "workers did not start again"),
 ])
 def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):

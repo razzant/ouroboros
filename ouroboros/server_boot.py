@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
+import sys
 import threading
 import time
 from concurrent.futures import Future, wait
@@ -124,14 +125,20 @@ def reconcile_projects(root: pathlib.Path) -> None:
 
 def maintenance_lanes() -> Any:
     """The serving root's maintenance lanes, for a dispatch of their looks: they start no child while this server's
-    update door is closed, reading the writer gate's process-local fact. Bound here, at each dispatch and never
-    at boot: the maintenance module (also the child's own) imports no pool, and a module an interrupted merge left
-    unimportable fails that one look, not the start of the server that repairs it."""
+    update door is closed. Bound here, at each dispatch and never at boot, so the maintenance module (also the
+    child's own) imports no pool and the boot path imports nothing for it."""
     from ouroboros.maintenance import child
-    from supervisor.workers import repo_writer_gate_held
 
-    child.bind_hold(repo_writer_gate_held)
+    child.bind_hold(_writer_gate_held)
     return child
+
+
+def _writer_gate_held() -> bool:
+    """This server's writer gate as the lanes read it (``workers.repo_writer_gate_held``), asked at every check and
+    without importing the pool: a pool this process never loaded, or one an interrupted merge left unimportable,
+    never closed its latch, and a look (the providerless boot's dialogue call) does not wait on its import."""
+    held = getattr(sys.modules.get("supervisor.workers"), "repo_writer_gate_held", None)
+    return bool(held and held())
 
 
 def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:

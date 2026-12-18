@@ -791,7 +791,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
     elif returned:
-        error = (f"The update was not applied.{files} Ouroboros takes work again, and the tasks it saved for return "
+        error = (f"The update was not applied.{files} It released its hold on work, and the tasks it saved for return "
                  "are back in the queue.")
     else:
         error = ("The update was not applied: background maintenance or a handoff had not settled. This attempt stopped "

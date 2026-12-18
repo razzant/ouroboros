@@ -1388,6 +1388,32 @@ def test_a_launch_admitted_before_the_door_closed_is_named_until_it_publishes_th
     assert [(row["phase"], row["exit_code"]) for row in rows] == [("yielded", -9)], rows
 
 
+def test_a_child_that_exited_by_itself_before_its_late_publication_is_not_taken_for_one_the_door_ended(data, monkeypatch):
+    """The door may close while a launch is between its start and its publication. A child that is still alive at
+    publication is ended by its lane (the test above); one that already exited by itself was not interrupted by
+    anybody: it is not signalled, keeps its own journal phase and owes no second look."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    held = [False]
+    child = _FakeChild(json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "pending", "items": 1}}}).encode())
+    child.waited = True  # like Popen after the child's own exit: the handle reports it at once
+
+    def spawn(root, repo, purpose, **kw):
+        held[0] = True  # the door closes its gate after the launch was admitted and before it is published
+        kw["on_spawn"](child)
+        return child
+
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    unit = maintenance.MaintenanceChild("checkpoint")
+    unit.bind_hold(lambda: held[0])
+    assert unit.tick(data, REPO)
+    unit._thread.join(10)
+    assert not child.killed.is_set() and not unit.owed()
+    assert not (data / "logs" / "supervisor.jsonl").exists(), "a clean checkpoint pass writes no row; a yielded one does"
+
+
 def test_the_handoff_asks_every_lane_before_waiting_and_names_the_child_that_does_not_end(monkeypatch):
     """Every published child is asked to end before the first wait, one window serves all lanes, and a child whose
     handle reports no exit leaves its lane named. Lane threads are not part of the question."""
@@ -1551,7 +1577,11 @@ def test_the_boot_only_dialogue_call_survives_a_door_that_ended_its_child_and_re
 def test_each_dispatch_of_a_look_binds_the_lanes_to_this_servers_writer_gate(data, monkeypatch):
     """The supervisor's tick and the providerless boot's dialogue call both hand out lanes that read this server's
     writer gate, with no call on the boot path: lanes nobody dispatched never hold (the child interpreter, a manual
-    run), and a dispatched lane follows the gate both ways."""
+    run), and a dispatched lane follows the gate both ways. The read imports nothing: a look is dispatched although
+    the pool module is not loaded (a providerless boot; a module an interrupted merge left unimportable), holds
+    nothing then, and follows the gate as soon as its owner is loaded."""
+    import sys
+
     import supervisor.workers as workers
     from ouroboros import server_boot, server_maintenance
     from tests.test_evidence_packs import REPO
@@ -1561,12 +1591,18 @@ def test_each_dispatch_of_a_look_binds_the_lanes_to_this_servers_writer_gate(dat
     for dispatch in (server_maintenance._tick_maintenance_child, lambda: server_boot.recover_dialogue(data, REPO)):
         lanes = maintenance.MaintenanceChildren()
         monkeypatch.setattr(maintenance, "child", lanes)
-        monkeypatch.setattr(lanes, "tick", lambda *_a, **_kw: False)
+        ticks = []
+        monkeypatch.setattr(lanes, "tick", lambda *_a, **_kw: ticks.append(1))
         workers.close_repo_writer_admission("managed_update:smart", "return-id")
         try:
             assert not any(lane._held() for lane in lanes._lanes), "unbound lanes never hold"
+            monkeypatch.delitem(sys.modules, "supervisor.workers")
             dispatch()
-            assert all(lane._held() for lane in lanes._lanes)
+            assert ticks == [1] and "supervisor.workers" not in sys.modules, "the look went out and imported no pool"
+            assert not any(lane._held() for lane in lanes._lanes), "a pool that is not loaded closed no gate"
+            monkeypatch.setitem(sys.modules, "supervisor.workers", workers)
+            assert all(lane._held() for lane in lanes._lanes), "asked at every check: the loaded owner's gate holds"
         finally:
+            monkeypatch.setitem(sys.modules, "supervisor.workers", workers)
             workers.open_repo_writer_admission()
         assert not any(lane._held() for lane in lanes._lanes)

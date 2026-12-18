@@ -28,9 +28,10 @@ The update door (``gateway/control._stop_repo_writers``) is the one stop that ca
 serving root's writer gate is closed (``bind_hold``) no lane reserves an ordinary look or starts a child, and the
 door asks the lanes to yield before it interrupts any author (``settle``): published children end, a launch in
 flight is waited for, and a lane that cannot be settled declines the request. A pass the door refused or
-interrupted keeps that fact itself (the door may reopen before the lane reads why its child ended): it is journaled
-``yielded``, delivers no receipt and stays owed, the boot's one dialogue call included; ``stop`` remains the
-terminal, one-way door of Close, Restart, Quit, Panic and Fault.
+interrupted keeps that fact itself (the door may reopen before the lane reads why its child ended): it stays owed,
+the boot's one dialogue call included, and a child the door ended is journaled ``yielded`` and delivers no receipt
+(a refusal before any child writes no row); ``stop`` remains the terminal, one-way door of Close, Restart, Quit,
+Panic and Fault.
 
 Lanes: trash, WAL checkpoint and child-ref promotion each have one child of their own (``OWN_LANES``);
 a long promotion backlog cannot hold the ordinary jobs, and they cannot hold it. Only manual runs without a lane
@@ -663,7 +664,7 @@ class MaintenanceChild:
         def publish(process) -> None:
             with self._lock:
                 self._process = process
-                self._yield = self._yield or self._held()
+                self._yield = self._yield or (process.poll() is None and self._held())  # an exit of its own is no yield
             if self._ending():
                 self._signal(process)
         try:
