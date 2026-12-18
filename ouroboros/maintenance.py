@@ -664,7 +664,7 @@ class MaintenanceChild:
         def publish(process) -> None:
             with self._lock:
                 self._process = process
-                self._yield = self._yield or (process.poll() is None and self._held())  # an exit of its own is no yield
+                self._yield = self._yield or (self._held() and process.poll() is None)  # an exit of its own is no yield
             if self._ending():
                 self._signal(process)
         try:
