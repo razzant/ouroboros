@@ -381,7 +381,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     from ouroboros import body_candidate
     from ouroboros.owner_words import objective_author_text
     from ouroboros.tools.plan_dialogue import (
-        RoomReading, attach_own_dialogue, dialogue_slot_inputs, render_dialogue, session_input_limits)
+        RoomReading, attach_own_dialogue, dialogue_slot_inputs, render_dialogue, session_copies, session_input_limits)
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
     system_root, active_root = planning_roots(ctx)
@@ -403,6 +403,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         participant.slot = by_seat.get(participant.seat_id, participant.slot)
     manifest = attachment_manifest(ctx, attach, state_root=state_root, task_id=task_id, system_root=system_root, active_root=active_root)
     manifest = attach_own_dialogue(ctx, state_root, manifest, f"plan-ask-{task_id}-{ask_id}", persist=True)
+    if any(slot_is_session(p.slot) for p in participants):  # managed: where the work engine reads them
+        manifest = session_copies(state_root, task_id, manifest, str(active_root))
     # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
     # the newest rows it can hold before the plan, at the seams its assembly recorded, and the capture facts after the
     # plan name what it left out.

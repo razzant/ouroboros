@@ -149,12 +149,14 @@ def _quiz_answer_key(row: dict, chat_id: int) -> tuple | None:
 
 
 def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
-                     mailbox_root: Any = None) -> dict | None:
+                     mailbox_root: Any = None, with_rows: bool = True) -> dict | None:
     """Capture all retained room rows, independent of consolidation cursors.
 
     Each JSON record occupies one line even for readers that split on Unicode
     line endings. Decoding it recovers the original text.
     Missing generations remain explicit coverage facts, never invented history.
+    ``with_rows=False`` (a Plan capture, which reads the text and its facts) skips
+    decoding the text back into ``rows``, which then stays the header's count.
     """
     from ouroboros.memory import Memory, _history_timestamp
 
@@ -367,8 +369,10 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     from ouroboros.tools.plan_evidence import json_record
 
     text = "\n".join(map(json_record, [header, *unique])) + "\n"
-    return {**header, "coverage": source_coverage, "captured_at": utc_now_iso(), "rows": [json.loads(line) for line in text.split("\n")[1:-1]], "text": text,
-            "sha256": sha256(text.encode()).hexdigest(), "bytes": len(text.encode())}
+    encoded = text.encode()
+    decoded = {"rows": [json.loads(line) for line in text.split("\n")[1:-1]]} if with_rows else {}
+    return {**header, "coverage": source_coverage, "captured_at": utc_now_iso(), **decoded, "text": text,
+            "sha256": sha256(encoded).hexdigest(), "bytes": len(encoded)}
 
 
 def chat_evidence_reader(drive_root: Any):

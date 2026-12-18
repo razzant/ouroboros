@@ -216,7 +216,11 @@ def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") ->
             if exact is None else "They hold CR, which read_file shows as LF: read their exact view with read_file("
             f"root='artifact_store', path='{exact.get('path')}'), one JSON string literal per line (view line N is "
             "retained line N); the decoded literals, joined, are the retained bytes.",
-            "session": f"Read `{item.get('file')}` if reachable in your session; otherwise report the gap.",
+            # A managed session reads its copy on the work engine (``plan_dialogue.session_copies``).
+            "session": f"Not in your session ({item['session_gap']}): ask for ranges of `{item.get('file')}` in the "
+                       "next ask (offsets relative to these retained bytes)." if item.get("session_gap") else
+                       f"Read `{item.get('session_file') or item.get('file')}` if reachable in your session; otherwise "
+                       "report the gap.",
             "checking": "Use the retained attachment address in your checking instructions, not the original locator.",
             "packet": f"No file tools: ask for ranges of `{item.get('file')}` in the next ask "
                       "(offsets relative to these retained bytes).",

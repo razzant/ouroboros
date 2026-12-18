@@ -90,7 +90,8 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
         words = (exact.get("evidence_manifest_full") or {}).get("owner_words") or ""
     else:
         chat = own_room_chat(ctx, root)
-        source = read_room_source(root, chat, task_id=task_id, mailbox_root=ctx.drive_root) if chat is not None else None
+        source = (read_room_source(root, chat, task_id=task_id, mailbox_root=ctx.drive_root, with_rows=False)
+                  if chat is not None else None)
         if source is None:
             own = {"chat_id": chat, "gap": "own_room_unavailable", "text": ""}
         else:
@@ -103,6 +104,37 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
         words = owner_words_text(ctx, audience="plan")
     return {**manifest, "author_request_fingerprint": author_fingerprint,
             "own_dialogue": own, "related_rooms": pointers, **({"owner_words": words} if words else {})}
+
+
+def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_root: str) -> dict:
+    """``manifest`` with what a session seat reads by file under a managed deployment, whose work engine never
+    reaches this computer's task store: the room snapshot and each retained exhibit get a copy there
+    (``review_session_preparation.plan_work_copy``) named by ``session_file``; one that cannot be placed carries
+    ``session_gap`` instead, which the seat's reading names. Unmanaged, or with no session seat (``session_root``
+    empty), it is returned as it is. ``file`` stays this computer's address, which other readers name."""
+    from ouroboros import work_domain
+
+    if not session_root or not work_domain.managed():
+        return manifest
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_session_preparation import PLAN_WORK_COPY_ERRORS, plan_work_copy
+
+    def placed(item: dict, ref: dict) -> dict:  # the stored bytes, verified against their ref, whatever ``item`` holds
+        try:
+            name = pathlib.PurePosixPath(str(ref["path"])).name
+            data = read_actor_source_bytes(root, task_id, ref)
+            return {**item, "session_file": plan_work_copy(root, task_id, session_root, name, data)}
+        except PLAN_WORK_COPY_ERRORS as exc:  # a retained source that no longer verifies is one of them too
+            return {**item, "session_gap": f"no copy where the work engine reads: {type(exc).__name__}: {exc}"}
+
+    copied = dict(manifest)
+    own = manifest.get("own_dialogue") or {}
+    if own.get("file") and isinstance(own.get("source_ref"), dict):
+        copied["own_dialogue"] = placed(own, own["source_ref"])
+    if manifest.get("attached"):
+        copied["attached"] = [placed(row, row["ref"]) if row.get("file") and isinstance(row.get("ref"), dict) else row
+                              for row in manifest["attached"]]
+    return copied
 
 
 def _recorded_masking(root: pathlib.Path, task_id: str, wave: dict, digest: str, coverage: Any) -> dict:
@@ -140,7 +172,7 @@ def plan_chat_reader(root: pathlib.Path, task_id: str):
         except ValueError:
             return None
         if not sep:
-            return read_room_source(root, chat_id)
+            return read_room_source(root, chat_id, with_rows=False)
         from ouroboros import plan_record
 
         # The organ's asks carry the snapshot each council saw (``dialogue_ref``); an
@@ -339,12 +371,16 @@ class RoomReading:
                f"`{locator}::lines=2-{first - 1}`)" if omitted and first is not None else
                f"; all {omitted} conversation rows (nothing fit inline; exact omitted prefix: "
                f"`{locator}::lines=2-{facts['snapshot_lines']}`)" if omitted else "")
+        # A managed session reads its copy on the work engine (``session_copies``), or is told why there is none.
+        session = (f"cannot reach it ({own['session_gap']}), so it asks for lines like a participant without tools"
+                   if own.get("session_gap") else
+                   f"reads `{own.get('session_file') or own.get('file') or '(not persisted for this dry run)'}`")
         snapshot_section = (
             "## OWN ROOM SNAPSHOT (this ask)\n\n" + header + "\n\n"
             f"Captured {own.get('captured_at') or 'time unavailable'}. "
             f"Not inline: {self.progress} progress rows and {self.others - self.progress} host rows{cut}. The complete "
-            f"snapshot `{locator}` ({facts['snapshot_lines']} lines) is in task custody: a session reads "
-            f"`{own.get('file') or '(not persisted for this dry run)'}`; a native episode reads "
+            f"snapshot `{locator}` ({facts['snapshot_lines']} lines) is in task custody: a session {session}; "
+            "a native episode reads "
             f"read_file(root='artifact_store', path='{(own.get('source_ref') or {}).get('path') or ''}'); a participant "
             f"without tools asks for lines in prose, naming them (`{locator}::lines=A-B`) — the mind reads every reply "
             "and can attach them to its next ask. It holds one JSON record per line in time order after a header line, "
@@ -554,7 +590,9 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             if post_bytes(tasks[sid]) > ENGINE_POST_BODY_BYTES:  # a wide known window can hold more than one POST
                 tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, ENGINE_POST_BODY_BYTES,
                                                               measure=post_bytes, room=room, at=task_seams)
-            coverage[sid].update(window=resolved.sizing_source if known else "unknown", file=own.get("file") or "")
+            coverage[sid].update(window=resolved.sizing_source if known else "unknown",
+                                 file=own.get("session_file") or own.get("file") or "",
+                                 **({"session_gap": own["session_gap"]} if own.get("session_gap") else {}))
             if bound:
                 coverage[sid]["input_limit"] = {**bound, "prompt_chars": session_chars(tasks[sid]),
                                                 "fits": session_chars(tasks[sid]) <= bound["prompt_budget"]}

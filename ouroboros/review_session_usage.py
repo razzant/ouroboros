@@ -7,6 +7,7 @@ from typing import Any, Dict, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 from ouroboros.event_usage import event_token_counts
+from ouroboros.helper_receipt import service_gap_fact
 
 
 def _session_cost_facts(summary: dict, attempt_execution: Any) -> dict:
@@ -167,34 +168,66 @@ def claim_failure_details(usage: dict) -> dict:
     return {key: usage[key] for key in ("engine_claim", "claim_resolution") if usage.get(key)}
 
 
+def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
+    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
+    work-order source request kept them, its ``strict_model`` decision, ``service_gap`` code and Plan page addresses;
+    never a live catalog's."""
+    from ouroboros.workspace_preflight import preparation_failure
+
+    recorded = invocation.get("work_order_source_request")
+    recorded = recorded if isinstance(recorded, dict) else {}
+    strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
+    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
+                "strict_model": strict_model if isinstance(strict_model, dict) else None}
+    if invocation.get("surface") == "plan_review" and isinstance(recorded.get("turn_sources"), dict):
+        delivery["turn_sources"] = recorded["turn_sources"]
+    return {key: copy.deepcopy(value) for key, value in delivery.items() if value}
+
+
+def prompt_page_delivery(recorded: Any) -> Dict[str, Any]:
+    """On an already verified Plan start, a page of the prompt supersedes its layout's inline count."""
+    pages = recorded.get("turn_sources") if isinstance(recorded, dict) else None
+    prompt = pages.get("prompt") if isinstance(pages, dict) else None
+    return {"turn_sources": {"prompt": dict(prompt)}} if isinstance(prompt, dict) and prompt else {}
+
+
+def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
+    """An old attach-only producer may lack paging evidence. Its own already-verified run can supply it."""
+    usage = dict(payload.get("usage") or {})
+    if (invocation is not None and invocation.get("surface") == "plan_review"
+            and usage.get("delegated_run_id") and usage["delegated_run_id"] == invocation.get("run_id")):
+        delivery = usage.get("review_source_delivery") or {}
+        if (isinstance(delivery, dict) and "turn_sources" not in delivery
+                and (page := prompt_page_delivery(invocation.get("work_order_source_request")))):
+            usage["review_source_delivery"] = {**delivery, **page}
+    return usage
+
+
 def pending_custody_facts(state: Any) -> Dict[str, Any]:
     """What a seat's row repeats of its shared custody cell (``retry_state``) when no run reported for it (the waiter's
     timeout, a Pause or wait-only detach, a start whose answer was lost): the exact pending invocation and run ids and,
-    beside a pending start, the bare ``service_gap`` that start recorded, as its ``review_source_delivery``
-    (``finalize_seat_outcome`` says it). Nothing is read."""
+    beside a pending start, its recorded service gap and Plan prompt page. Nothing is read."""
     state = state.copy() if isinstance(state, dict) else {}  # the producer may clear its ids while the waiter reads
     ids = {key: str(state[key]) for key in ("pending_invocation_id", "delegated_run_id") if state.get(key)}
-    return {**ids, **(service_gap_delivery(state) if ids.get("pending_invocation_id") else {})}
+    return {**ids, **(pending_source_delivery(state, include_prompt_page=True) if ids.get("pending_invocation_id") else {})}
 
 
-def service_gap_delivery(recorded: Any) -> Dict[str, Any]:
-    """``{"review_source_delivery": {"service_gap": code}}`` for the bare failed-preparation code RECORDED names (a
-    custody cell, a start's recorded facts or a receipt kept from them), never its detail; ``{}`` if it names none."""
-    from ouroboros.helper_receipt import service_gap_fact
+def pending_source_delivery(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
+    """The bare failed-preparation code and, for Plan, the prompt page, from the same start's recorded delivery."""
+    delivery = service_gap_fact(recorded)
+    if include_prompt_page:
+        delivery.update(prompt_page_delivery(recorded))
+    return {"review_source_delivery": delivery} if delivery else {}
 
-    gap = service_gap_fact(recorded)
-    return {"review_source_delivery": gap} if gap else {}
 
-
-def join_service_gap(actor: Any, recorded: Any) -> Any:
-    """ACTOR with the bare ``service_gap`` RECORDED names (its seat's own verified start, ``recorded_source_delivery``)
-    joined beside what its ``review_source_delivery`` already says, so a cold read that leaves the seat open, bound or
-    not, still says it; its state, operation and ids stay as they are. Returns ACTOR."""
-    from ouroboros.helper_receipt import service_gap_fact
-
-    if gap := service_gap_fact(recorded):
+def join_pending_source_delivery(actor: Any, recorded: Any) -> Any:
+    """Join the verified start's pending delivery facts; ``recorded_source_delivery`` admits pages only for Plan."""
+    if delivery := pending_source_delivery(recorded, include_prompt_page=True).get("review_source_delivery"):
         kept = actor.usage.get("review_source_delivery")
-        actor.usage["review_source_delivery"] = {**(kept if isinstance(kept, dict) else {}), **gap}
+        kept = kept if isinstance(kept, dict) else {}
+        if "turn_sources" in delivery and isinstance(kept.get("turn_sources"), dict):
+            delivery["turn_sources"] = {**kept["turn_sources"], **delivery["turn_sources"]}
+        actor.usage["review_source_delivery"] = {**kept, **delivery}
     return actor
 
 
@@ -210,7 +243,7 @@ def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bo
         actor.failure_code = actor.reported_cause = ""
         actor.error = "The delegated run is bound; its outcome is not available yet."
         actor.usage.pop("custody_state", None)
-    return join_service_gap(actor, recorded)
+    return join_pending_source_delivery(actor, recorded)
 
 
 def with_open_gaps(rows: Any, sources: Any) -> list:

@@ -92,6 +92,39 @@ def _participant(h, task_id="task-1"):
     return ask, ask["participants"][0]
 
 
+def test_a_hot_plan_refusal_keeps_the_prompt_page_after_clearing_its_pending_token(plan_session, monkeypatch):
+    from ouroboros import delegate_custody, dialogue_store
+    from ouroboros.review_session_custody import review_claim_failure
+
+    h = plan_session
+    ctx = h.make_ctx()
+    ctx.current_chat_id = 1
+    marker = "ROOM_DECISION " * 1_200
+    dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": marker})
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
+    sends = []
+
+    def refuse(_self, _thread, request, *, idempotency_key):
+        _, seat = _participant(h)
+        assert seat["room_delivery"]["conversation_inline_rows"] == 1
+        recorded = delegate_custody.invocation_record(h.drive, idempotency_key)
+        assert recorded["work_order_source_request"]["turn_sources"]["prompt"]
+        assert "ROOM_DECISION" not in request["prompt"]
+        sends.append(idempotency_key)
+        raise review_claim_failure("engine_claim_refused", "The claim closed before binding a run", {
+            "status": "refused", "cost_kind": "unknown"})
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", refuse)
+    _write(ctx, ask=["s2"])
+    _, seat = _participant(h)
+    assert len(sends) == 1 and not h.engine.runs
+    assert seat["status"] == "failed" and seat["failure_code"] == "engine_claim_refused"
+    assert seat["prompt_paged"] is True and not seat.get("delegated_run_id")
+    assert seat["room_delivery"]["conversation_inline_rows"] == 0
+    assert seat["room_delivery"]["prepared_inline_rows"] == 1
+    assert "0 of 1 conversation rows inline" in _call(ctx)[0]
+
+
 def _eventually(read, ok, what):
     """The released-reply hook settles and publishes on its own thread."""
     deadline = time.monotonic() + 60

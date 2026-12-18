@@ -388,6 +388,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     if not text and not error and provenance.get("raw_transcript_gap"):  # beside its earlier report, kept as evidence
         error = f"the reply could not be read whole ({provenance['raw_transcript_gap']})"
     session = slot_is_session(slot) if slot is not None else False
+    prompt_paged = pages.get("prompt") if session else usage.get("native_initial_source")
     physical_attempt_state = str(
         usage.get("physical_attempt_state")
         or actor.get("physical_attempt_state")
@@ -423,7 +424,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
             or (HOST_FILE_READ_UNOBSERVED if session else HOST_FILE_READ_ASSEMBLED)
         ),
         **({"room_read_coverage": coverage} if (coverage := _room_read_coverage(usage)) else {}),
-        **({"prompt_paged": True} if session and pages.get("prompt") else {}),
+        **({"prompt_paged": True} if prompt_paged else {}),
         "text": text,
         "error": error or None,
         "prompt_ref": actor.get("prompt_ref") or {},

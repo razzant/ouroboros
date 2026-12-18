@@ -10,6 +10,8 @@ import json
 import hashlib
 import logging
 import math
+import subprocess
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from fractions import Fraction
@@ -362,7 +364,8 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         # beside the room kept for the instructions, read from the engine this seat runs on, so under that bound and
         # option margin the prompt overflows here only with no row inline. A prompt within that layout keeps its rows:
         # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
-        # store at an absolute path: nothing is written into the project or the seat's copy.
+        # store at an absolute path, read there or, managed, from its copy (``plan_work_copy``): nothing is written
+        # into the project or the seat's copy.
         plan = getattr(invocation, "surface", None) == "plan_review"
 
         def fits():
@@ -409,15 +412,17 @@ def _page_order(request: Dict[str, Any]) -> list[str]:
 
 def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
     """Page one turn part into exact task custody: a project view, else a loose task file read at the remote ``store``'s
-    mapped path or, ``local``, at its absolute path on this computer, as sessions read the room snapshot."""
+    mapped path or, ``local``, at its absolute path on this computer, as sessions read the room snapshot (managed: at
+    its copy where the work engine reads, ``plan_work_copy``, refused before any send when it cannot be placed)."""
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
 
     workspace = (request.get("execution") or {}).get("workspaceRoot")
     original, delegated = request[key], store is None and not local
+    raw = original.encode("utf-8")
     source = _store_review_source(Path(workspace or request["scope"]["root"]),
-        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), original.encode("utf-8"),
+        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), raw,
         f"review-turn-{key}", private=bool(workspace), loose=not delegated)
     if not source.get("path"):
         raise ReviewRouteUnavailable(
@@ -426,8 +431,52 @@ def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
     if delegated:
         return paged_review_text(original, source, label=f"review {key}", delegated=True), source, ""
     path = str((Path(store) if store else task_artifact_dir_path(source["data_root"], task_id)) / source["path"])
+    if local:
+        try:
+            placed = plan_work_copy(source["data_root"], task_id, workspace or request["scope"]["root"],
+                                    Path(path).name, raw)
+        except PLAN_WORK_COPY_ERRORS as exc:
+            raise ReviewRouteUnavailable(f"Oversized review {key} could not be placed where the work engine reads it: "
+                                         f"{type(exc).__name__}: {exc}", code="degraded_source_unreachable") from exc
+        if placed:
+            path, source = placed, {**source, "work_copy": placed}
     reader = {"mapped_path": path} if store else {"file_path": path}
     return paged_review_text(original, source, label=f"review {key}", delegated=False, **reader), source, path
+
+
+# The task-held session scratch (``session_scratch_owners/plan-sources``) that carries a Plan's sources into a managed
+# deployment's work domain, beside a delegate's ``inputs-<invocation>`` (``delegate_readonly_inputs._work_delivery``).
+PLAN_SOURCES_KEY = "plan-sources"
+# What ``plan_work_copy`` raises when its bytes cannot be placed (``work_domain`` refusals, unsettled or timed-out
+# placements among them); a Stop is not one of them.
+PLAN_WORK_COPY_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+
+
+def plan_work_copy(data_root: Any, task_id: str, execution: Any, name: str, data: bytes) -> str:
+    """Under a managed deployment (``work_domain``), where a Plan session seat runs on the work engine and never
+    reaches this computer's task store: ``data`` as ``name`` in a new folder of its own inside the task's
+    ``plan-sources`` session scratch under ``staging_root``, and that file's path. ``""`` unmanaged: the session reads
+    the task's own file. The scratch is the one a delegate's managed inputs use: made apart from ``execution`` (the
+    seat's scope), held by the task's drive, retired with the task by the custody pass. A copy is never rewritten
+    under a reader, and nothing goes into a project or a seat's copy."""
+    from ouroboros import work_domain
+
+    if not work_domain.managed():
+        return ""
+    from ouroboros.workspace_preflight import (
+        SESSION_SCRATCH_DIRNAME,
+        _note_open_scratch,
+        _owned_directory,
+        _session_scratch,
+    )
+
+    execution = work_domain.settle(execution)
+    owner = _owned_directory(data_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, PLAN_SOURCES_KEY), execution)
+    folder = _session_scratch(owner, execution)
+    _note_open_scratch(data_root, task_id, PLAN_SOURCES_KEY, owner)
+    member = f"{uuid.uuid4().hex[:16]}/{name}"
+    work_domain.import_tree(folder, [(member, data, 0o644)])
+    return str(folder / member)
 
 
 def _fit_remote_result_turn(request, original, render, facts):

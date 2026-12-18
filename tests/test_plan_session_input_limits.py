@@ -19,10 +19,8 @@ from ouroboros.tools.plan_packet import PLAN_REPLY_CONTRACT
 from ouroboros.utils import append_jsonl
 from tests import _dialogue
 from tests._review_substrate_shared import user_text
-from tests.test_plan_task_tool import _record, _slots, _write
-from tests.test_plan_task_tool import harness as _harness
-
-harness = _harness
+from tests._plan_harness import CLEAN, _record, _slots, harness  # noqa: F401 — the Plan fixture
+from tests._plan_tool_calls import _call, _write
 
 
 def _native_limit(limit=12_000, overhead=315):
@@ -428,12 +426,15 @@ def test_every_seat_fills_the_room_at_its_assemblys_seams_and_quotations_keep_th
         assert fitted == text and facts["conversation_inline_rows"] == 0
 
 
-@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("delivery", ["hot", "cold", "older-masked-producer"])
 @pytest.mark.parametrize("part", ["prompt", "instructions"])
-def test_the_record_counts_what_the_final_plan_turn_kept_inline(harness, cold, part):
-    from ouroboros.review_operation import recorded_source_delivery
-    from tests.test_plan_record_gateway import _detail
-    from tests.test_plan_task_tool import CLEAN, _call
+def test_the_record_counts_what_the_final_plan_turn_kept_inline(harness, monkeypatch, delivery, part):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.review_session_usage import recorded_source_delivery
 
     def answer(request):
         # A shorter bound discovered at dispatch pages one of the two fields after the layout is on record.
@@ -444,11 +445,38 @@ def test_the_record_counts_what_the_final_plan_turn_kept_inline(harness, cold, p
         invocation = SessionInvocation(task_id="task-1", surface="plan_review", slot_id="s1", timeout_sec=90,
             instructions=parts["instructions"], source_delivery=facts)
         route = SimpleNamespace(route_id="cursor", model="fixture-model", effort="", profile_id="")
-        prepare_review_session_request(invocation, route, prompt=parts["prompt"], root=str(harness.workspace),
+        body = prepare_review_session_request(invocation, route, prompt=parts["prompt"], root=str(harness.workspace),
             thread_id="", schema_asked=False, source_root=harness.drive,
             input_limit={"prompt_budget": len(parts["prompt"]) + (1_500 if part == "instructions" else -1)})
         assert list(facts["turn_sources"]) == [part]
-        if cold:
+        if delivery == "older-masked-producer":
+            from ouroboros import delegate_custody, review_operation
+            from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+            from ouroboros.review_records import ReviewActorRecord
+            from ouroboros.review_seat_outcome import retain_collected_outcome
+
+            [slot] = harness.state["slots"]
+            task, op, token, run = request.task_id, "cold-op", "cold-invocation", "cold-run"
+            request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=task)
+            binding = {**review_operation_binding(request, slot, op), "pending_invocation_id": token}
+            assert delegate_custody.record_start_requested(harness.drive, task_id=task, root_task_id=task,
+                slot_id=slot.slot_id, surface=request.surface, operation_id=op, invocation_id=token,
+                idempotency_key=token, route=route.route_id, request=body, work_order_source_request=facts)
+            assert delegate_custody.record_started(harness.drive, delegate_custody.RunCustody(
+                run_id=run, task_id=task, root_task_id=task, invocation_id=token, idempotency_key=token,
+                route_id=route.route_id, work_order_source_request=facts), shape={"surface": request.surface, "slot_id": slot.slot_id})
+            actor = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=CLEAN, operation_id=op,
+                operation_state="late_settled", recovery_binding=binding,
+                usage={"delegated_run_id": run, "delegated_run_started": True, "collection": "attach_only_observation"})
+            assert retain_collected_outcome(harness.drive, request, slot, actor) is not None
+            reads, real = [], delegate_custody.invocation_record
+            with monkeypatch.context() as observe:
+                observe.setattr(delegate_custody, "invocation_record", lambda root, key: reads.append(key) or real(root, key))
+                recovered = review_operation.recover_review_producer(harness.drive, request, slot, {
+                    "operation_id": op, "slot_id": slot.slot_id, "pending_invocation_id": token, "recovery_binding": binding})
+            assert reads == [token] and recovered.raw_text == CLEAN
+            return {"raw_text": recovered.raw_text, "usage": recovered.usage}
+        if delivery == "cold":
             facts = recorded_source_delivery({"surface": "plan_review", "work_order_source_request": facts})
         return {"raw_text": CLEAN, "usage": {"review_source_delivery": facts}}
 
@@ -465,7 +493,12 @@ def test_the_record_counts_what_the_final_plan_turn_kept_inline(harness, cold, p
     assert room["conversation_rows"] == 1 and room["conversation_inline_rows"] == count
     assert room.get("prepared_inline_rows") == (1 if not count else None)
     assert f"{count} of 1 conversation rows inline" in _call(ctx)[0]
-    assert _detail(harness.drive, "task-1")["plan_record"]["asks"][0]["participants"][0]["room_delivery"] == room
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get)])
+    app.state.drive_root = harness.drive
+    with TestClient(app) as client:
+        response = client.get("/api/tasks/task-1")
+    assert response.status_code == 200
+    assert response.json()["plan_record"]["asks"][0]["participants"][0]["room_delivery"] == room
 
 
 def test_one_reading_of_the_room_serves_every_seat_of_an_ask(harness, monkeypatch):

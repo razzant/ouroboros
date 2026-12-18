@@ -43,12 +43,12 @@ def test_native_first_request_has_room_for_a_real_inspection(harness, monkeypatc
         assert 'exact omitted prefix' not in request.slot_session_tasks[slot.slot_id]
 
 
-def _room_conversation(drive, ctx):
+def _room_conversation(drive, ctx, *, tail=""):
     """Two conversation rows the delivery carries inline and one progress row only the snapshot file holds."""
     from ouroboros import dialogue_store
 
     ctx.current_chat_id = 1
-    for row in ({'direction': 'in', 'text': 'Use the agreed outline'}, {'direction': 'out', 'text': 'Five slides it is'}):
+    for row in ({'direction': 'in', 'text': 'Use the agreed outline'}, {'direction': 'out', 'text': 'Five slides it is' + tail}):
         dialogue_store.append(drive, 'chat', {'chat_id': 1, **row})
     dialogue_store.append(drive, 'progress', {'chat_id': 1, 'content': 'PROGRESS ' * 40})
 
@@ -77,8 +77,8 @@ def _reads(*args_list):
     return [{'tool_calls': [_tool_call('read_file', args, f'r{i}')]} for i, args in enumerate(args_list)] + [{'content': CLEAN}]
 
 
-@pytest.mark.parametrize('case', ['part', 'whole', 'unread', 'another source', 'changed bytes'])
-def test_a_native_seats_room_reads_reach_the_record_its_mind_and_its_detail(harness, case):  # noqa: F811
+@pytest.mark.parametrize('case', ['part', 'whole', 'unread', 'another source', 'changed bytes', 'paged at dispatch'])
+def test_a_native_seats_room_reads_reach_the_record_its_mind_and_its_detail(harness, monkeypatch, case):  # noqa: F811
     """Actual host-observed reads of the exact declared snapshot survive the real native route, settlement and the
     plan record to the mind's read and the task detail, under `host_observed`. Unread, or read elsewhere, says 0 of
     the snapshot and still reports the rows it had inline; neither buys a send, a capability delta or a changed
@@ -91,34 +91,45 @@ def test_a_native_seats_room_reads_reach_the_record_its_mind_and_its_detail(harn
 
     seed_result(harness.drive, 'task-1', {'task_id': 'task-1', 'status': 'running'})
     ctx = harness.make_ctx()
-    _room_conversation(harness.drive, ctx)
+    paged = case == 'paged at dispatch'
+    if paged:
+        from ouroboros import review_native_episode
+
+        # Fit the full room first; the actual executor discovers the smaller bound later.
+        monkeypatch.setattr(review_native_episode, 'review_native_transcript_bound', lambda *a, **kw: 400_000)
+    _room_conversation(harness.drive, ctx, tail=' Dispatch marker.' * 6_000 if paged else '')
     slot = replace(harness.state['slots'][0], subagent_id='native-reader', native_retrieval_override=True)
     harness.state['slots'] = [slot]
 
     def script(room):
         target = {'root': 'artifact_store', 'path': room['path']}
         return _reads(*{'part': [{**target, 'max_lines': 1}], 'whole': [target], 'unread': [], 'another source': [{'path': 'notes.md'}],
-                        'changed bytes': [target]}[case])
+                        'changed bytes': [target], 'paged at dispatch': []}[case])
 
     def prepare(room):
         if case == 'changed bytes':
             pathlib.Path(room['file']).write_text('rewritten after the ask declared it\n', encoding='utf-8')
+        if paged:
+            monkeypatch.setattr(review_native_episode, 'native_episode_transcript_bound', lambda *_a, **_kw: 80_000)
 
     harness.install({'s1': _native_answer(slot, script, prepare=prepare)})
     _write(ctx, ask='council')
     [seat] = _record(harness)['asks'][0]['participants']
     assert seat['status'] == 'answered' and seat['reply']['prose'] == 'Looks sound to me.'
     assert seat['capability_delta'] == [] and seat['host_file_read_attestation'] == 'host_observed'
-    assert seat['room_delivery'] == {'conversation_rows': 2, 'conversation_inline_rows': 2, 'other_rows': 1}
+    inline = 0 if paged else 2
+    assert seat['room_delivery'] == {'conversation_rows': 2, 'conversation_inline_rows': inline, 'other_rows': 1,
+                                    **({'prepared_inline_rows': 2} if paged else {})}
     read = seat['room_read_coverage']
     assert read['provenance'] == 'host_observed'
     total = read['complete_chars']
     assert total > 0 and {'part': 0 < read['covered_chars'] < total, 'whole': read['covered_chars'] == total,
-                          'unread': read['covered_chars'] == 0, 'another source': read['covered_chars'] == 0,
+                          'unread': read['covered_chars'] == 0, 'paged at dispatch': read['covered_chars'] == 0,
+                          'another source': read['covered_chars'] == 0,
                           'changed bytes': read['covered_chars'] == 0}[case]
     assert read['status'] == ('complete' if case == 'whole' else 'incomplete')
     text, _result = _call(ctx)
-    assert '2 of 2 conversation rows inline' in text
+    assert f'{inline} of 2 conversation rows inline' in text
     assert f"file reads covered {read['covered_chars']} of {total} chars (host_observed)" in text
     [shown] = _detail(harness.drive, 'task-1')['plan_record']['asks'][0]['participants']
     assert shown['room_read_coverage'] == read and shown['room_delivery'] == seat['room_delivery']
