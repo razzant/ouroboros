@@ -573,6 +573,8 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
             page.evaluate("""() => { const h = document.documentElement; h.dataset.telegramFullscreen = 'active';
                 h.style.setProperty('--tg-safe-area-inset-top', '47px'); h.style.setProperty('--tg-content-safe-area-inset-top', '46px'); }""")
         page.wait_for_timeout(500)
+        if room == "project":
+            _wait_for_project_motion(page)
         facts["bar"] = page.evaluate(ROOM_BAR, [room, False])
         # A Reply between the capsules, where a press would reach it were the strip lifted.
         page.evaluate(ROOM_BAR, [room, True])
@@ -938,14 +940,18 @@ def _desk(shell_ui, *, width=1440, height=844, touch=False, sidebar=None, dictio
     return page
 
 
+def _wait_for_project_motion(page):
+    # A slow machine draws the panel's slide and its scrim's fade late: both are measured where they end.
+    page.wait_for_function("""() => ['#project-panel', '#project-panel-backdrop'].every((selector) =>
+        !document.querySelector(selector).getAnimations().some((motion) => motion.playState !== 'finished'))""")
+
+
 def _dock_project(page, width):
     page.evaluate("width => document.documentElement.style.setProperty('--project-panel-width', width)", width)
     page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
     page.wait_for_selector("#project-panel.open .chat-message-reply")
     page.wait_for_timeout(600)
-    # A slow machine draws the panel's slide and its scrim's fade late: both are measured where they end.
-    page.wait_for_function("""() => ['#project-panel', '#project-panel-backdrop'].every((selector) =>
-        !document.querySelector(selector).getAnimations().some((motion) => motion.playState !== 'finished'))""")
+    _wait_for_project_motion(page)
     return page.evaluate("() => document.querySelector('#project-panel .chat-instance-panel:not([hidden])').id")
 
 
