@@ -266,6 +266,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         return rested
 
     attempts, busy, youngest = 0, False, (None if names is None else rest.get("youngest"))
+    resume = None  # the cursor before the first drive whose adoption this pass's allowance never reached
     if names is None:
         names = _drive_names(base)
         forget_departed(verdicts(), base.name, names)
@@ -339,11 +340,14 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                     waiting.discard(task_id)
                     continue
             attempts += 1
+            cursor, adoptions = report["cursor"], adopt_budget["attempts"]
             report["cursor"] = task_id
             if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
                                               report=report, owed=owed, adopt_budget=adopt_budget, use=use,
                                               related_cutoff=cutoff if days > 0 else None))["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
+            if resume is None and outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions:
+                resume = cursor  # never tried: the next pass starts at it, so a lap within one budget cannot skip it forever
             if outcome["reason"] in HOLDS or outcome["reason"] in {"task_result_unreadable", "task_live", "liveness_unknown"}:
                 waiting.add(task_id)
             else:
@@ -354,6 +358,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
         finally:
             if progress is not None:
                 progress(report)  # each row as it is written: the pass may fail before the next drive
+    if resume is not None:
+        report["cursor"] = resume
     if basis is not None:
         rest.clear()
         if waiting:

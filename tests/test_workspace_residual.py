@@ -92,6 +92,36 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
     assert (load_task_result(canonical, "task-batch-10") or {}).get("result") == "ANS-10"
 
 
+def test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass(tmp_path, monkeypatch):
+    """A budget wider than the backlog once wrapped the carried cursor past every drive the pass's adoption allowance
+    never reached: with the first publishers busy on every pass, later finished helpers waited forever (review, 18.12)."""
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 3)
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(5):
+        tid = f"task-wrap-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+    real = headless.adopt_child_drive
+
+    def busy_publishers(root, drive, task_id, **kwargs):
+        if task_id in {"task-wrap-00", "task-wrap-01", "task-wrap-02"}:
+            raise task_custody.CustodyBusy("another publisher holds the custody lock")
+        return real(root, drive, task_id, **kwargs)
+
+    monkeypatch.setattr(headless, "adopt_child_drive", busy_publishers)
+    after, pruned = "", []
+    for _pass in range(3):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0,
+                                            budget=drive_pruning.DRIVE_SETTLEMENTS_PER_PASS, after=after)
+        after = report["cursor"]
+        pruned += [row["task_id"] for row in report["pruned"]]
+    assert sorted(pruned) == ["task-wrap-03", "task-wrap-04"]
+    assert (load_task_result(canonical, "task-wrap-04") or {}).get("result") == "ANS-4"
+
+
 def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
     # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
     assert maintenance.lane_of("child_ref_promotion") == "promotion"
