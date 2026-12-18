@@ -29,21 +29,23 @@ def starts_conversation(author):
 def capture(spoken):
     """Select samples and arrival bounds from entries already in hand, never enumerate/copy their bodies.
 
-    Bounds and counts address an aggregated selection, not complete membership:
-    a range reader can include non-arrivals. Legacy captures without bounds stay unknown.
+    Bounds use the common reader order of captured open and sealed arrivals. Counts and samples
+    still use the recorded ordinals. A range reader can include interleaved non-arrivals.
     Arrivals without a recorded author are counted here too (owner choice A).
     """
     first = last = first_text = last_known = first_unknown = last_unknown = None
     count = unknown_count = unknown_chars = 0
+    first_rank = last_rank = None
     for entry, cls in spoken:
         _, row, pos = entry
         if cls["lane"] != 1 or row.get("direction") != "in":
             continue
         count += 1
-        if first is None or pos < first[2]:
-            first = entry
-        if last is None or pos > last[2]:
-            last = entry
+        rank = row.get("_event_reader_rank", pos)
+        if first_rank is None or rank < first_rank:
+            first, first_rank = entry, rank
+        if last_rank is None or rank > last_rank:
+            last, last_rank = entry, rank
         if row.get("text_chars") and (first_text is None or pos < first_text[0][2]):
             first_text = (entry, cls["author"])
         if recorded_speaker(row):

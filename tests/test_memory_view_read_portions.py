@@ -538,6 +538,21 @@ def test_a_capture_yields_the_view_the_reads_as_they_were_give(history, monkeypa
 # --- the chronicle and the stored tail read in pages: the view, the sequence and the counts the whole reads gave ---
 
 _WHOLE_RECORDS = "SELECT json_group_array(json_array(sequence,id,kind,room,target,body)) FROM records"
+_WHOLE_SEALS = "SELECT json_group_array(json_array(room,row_ref)) FROM page_rows"
+_WHOLE_STATE = "SELECT json_group_array(json_array(key,value)) FROM state"
+_WHOLE_TAIL = ("SELECT json_group_array(json_array(pos,seq,row_sha256,json(legacy),json(meta),terminal)) "
+               "FROM tail_rows")
+
+
+class _WholeTail:
+    def __init__(self, rows):
+        self.held = sorted(json.loads(rows))
+
+    def rows(self):
+        return iter(self.held)
+
+    def terminals(self):
+        return (row for row in self.held if row[5] is not None)
 
 
 class _WholeSnapshot(chronicle_store._Snapshot):
@@ -550,17 +565,17 @@ class _WholeSnapshot(chronicle_store._Snapshot):
             bodies[row[0]] = json.loads(row[5])
         return bodies[row[0]]
 
-    def tail(self, terminal_only=False):
-        return [list(row) for row in self.tail_rows if not terminal_only or row[5] is not None]
-
-
-def _whole_snapshot(store, tail, *, read_only=False):
-    """The control: ``chronicle_store._read_snapshot`` as it was, the records in one statement and one string."""
+def _whole_snapshot(store, tail, *, read_only=False, view_plan=None, compact_pages=False):
+    """Control: fully materialize the snapshot, including terminal or full tail, without the scope or page readers."""
     terminal_only = chronicle_store._TAIL_SCOPES[tail]
     with (store._index(read_only=True) if read_only else store._index()) as db:
-        texts = [db.execute(sql).fetchone()[0] for sql in (_WHOLE_RECORDS, *chronicle_store._SNAPSHOT_SQL)]
-        held = () if terminal_only is None else (chronicle_store._tail_rows(db, terminal_only),)
-    return _WholeSnapshot([*(json.loads(text or "[]") for text in texts), *held], tail)
+        texts = [db.execute(sql).fetchone()[0] for sql in chronicle_store._SNAPSHOT_SQL]
+        records, seals, state = (db.execute(sql).fetchone()[0] for sql in (_WHOLE_RECORDS, _WHOLE_SEALS, _WHOLE_STATE))
+        held = None if terminal_only is None else db.execute(
+            _WHOLE_TAIL + (" WHERE terminal IS NOT NULL" if terminal_only else "")).fetchone()[0]
+    folded, marks, *rest = (json.loads(text or "[]") for text in texts)
+    return _WholeSnapshot([json.loads(records), folded, json.loads(seals), marks, json.loads(state),
+                           *rest, [] if held is None else [_WholeTail(held)]], tail)
 
 
 def _whole_tail(root, frontier, *, terminal_only=False):
@@ -644,10 +659,10 @@ def test_the_chronicle_and_the_tail_read_in_pages_yield_what_their_whole_reads_g
     view = "integrator in a Project"
     with monkeypatch.context() as lost:  # the newest record (a note in Main) left out: the sequence shows it
         entered = chronicle_store._Snapshot.__init__
-        lost.setattr(chronicle_store._Snapshot, "__init__", lambda self, tables, *scope: entered(
-            self, [sorted(tables[0])[:-1], *tables[1:]], *scope))
+        lost.setattr(chronicle_store._Snapshot, "__init__", lambda self, tables, *scope, **kwargs: entered(
+            self, [sorted(tables[0])[:-1], *tables[1:]], *scope, **kwargs))
         assert _seen(tmp_path, rooms, view)[2] < paged[view][2]
     with monkeypatch.context() as lost:  # the newest row read live left out: the view shows it
         projected = mi._projected
-        lost.setattr(mi, "_projected", lambda entries: list(projected(entries))[:-1])
+        lost.setattr(mi, "_projected", lambda entries, start: list(projected(entries, start))[:-1])
         assert _seen(tmp_path, rooms, view)[:2] != paged[view][:2]

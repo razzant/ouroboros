@@ -1084,12 +1084,15 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     """
     gone = {step: set(ids) for step, ids in level.addressed}
     room = snapshot.room or {}
-    rows = [(item["last_pos"], item["last"]) for item in room.get("lane2") or () if item["first"] in gone.get("F1", ())]
+    # The fallback writer stops by physical address, while exposure still credits ordinals.
+    rows = [(item["stored_rank"][-1] if "stored_rank" in item else item["last_pos"],
+             (item.get("stored_bounds") or (item["last"],))[-1])
+            for item in room.get("lane2") or () if item["first"] in gone.get("F1", ())]
     addressed = gone.get("F2", set()) | gone.get("F7", set()) | gone.get("F7p", set())  # once, not per lane-1 row
     addressed |= {i[5:] for i in addressed if i.startswith("bare:")}
-    from ouroboros.memory_view_work import folded_work_rows
+    from ouroboros.memory_view_work import folded_work_rows, word_reader_rank
     addressed |= folded_work_rows(room, gone)[0]
-    rows += [(item["pos"], item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
+    rows += [(word_reader_rank(item), item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
     status, noted = snapshot.legacy_blocks or {}, floor_forms(snapshot, level)[1]
     return {"role": snapshot.spec.role, "room_id": snapshot.spec.room_id,
             "floor": {"steps": dict(level.steps), "runs": _elements(snapshot).runs(level), "forms_version": FORMS_VERSION,

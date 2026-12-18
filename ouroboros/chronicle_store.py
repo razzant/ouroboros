@@ -66,10 +66,16 @@ import sqlite3
 import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from operator import itemgetter
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import store, store_timing
+from ouroboros.chronicle_pages import FactPage, TAIL_PAGE_SQL, coordinate_pages, read_seals, seal_pairs
 from ouroboros.chronicle_quotes import QuoteResolver, quote_refusal
+from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIEW_AVAILABLE, PAGE_VIEW_RESET,
+                                        PAGE_VIEW_SCHEMA, RECORD_PAGE_SQL as _RECORD_PAGE_SQL, RECORD_PAGE_VIEW_SQL,
+                                        acting_page_text, backfill_page_views, decode_record_page as _decode_record_page,
+                                        store_page_view)
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
                                        DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
                                        is_late_review_mark, mapping, offers, refuse)
@@ -87,7 +93,7 @@ HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap",
 _SOURCE_FIELDS = ("id", "kind", "room_id", "revision", "sha256")  # what an account freezes of each source
 _NO_BLOCK = float("inf")
 
-# A schema change bumps SCHEMA_VERSION: a reader on the lock-free path (``_current``) checks only the version.
+# A shape change bumps SCHEMA_VERSION; an additive index only changes the plan of a compatible query.
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS records (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,7 +119,7 @@ _SCHEMA = """
     CREATE INDEX IF NOT EXISTS told_account ON told(account);
     CREATE TABLE IF NOT EXISTS held_by (member_id TEXT PRIMARY KEY, holder_id TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS held_by_holder ON held_by(holder_id);
-"""
+""" + PAGE_VIEW_SCHEMA
 _RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; DELETE FROM folded; "
           "DELETE FROM tail_rows; DELETE FROM told; DELETE FROM held_by; DELETE FROM sqlite_sequence WHERE name='records'; "
           f"PRAGMA user_version={SCHEMA_VERSION};")
@@ -246,13 +252,9 @@ class _IndexLookups:
         return self.db.execute("SELECT COALESCE(MAX(sequence),0) FROM records WHERE room=? AND kind IN (%s)"
                                % ",".join("?" * len(HEAD_KINDS)), (str(room), *HEAD_KINDS)).fetchone()[0]
 
-    def tail(self, terminal_only=False):
-        return _tail_rows(self.db, terminal_only)
-
     def acting_pages(self, room=None):
         """``[sequence, room, id, author kind, ts, covered end]`` of the acting pages (one room's), in order."""
-        sql, args = (_ACTING_PAGES, ()) if room is None else (_ACTING_PAGES + " AND room=?", (str(room),))
-        return sorted(json.loads(self.db.execute(sql, args).fetchone()[0] or "[]"))
+        return sorted(json.loads(acting_page_text(self.db, room) or "[]"))
 
     def acting_parts(self):
         """``[id, author kind, metadata.candidate]`` of the parts that fold their members."""
@@ -266,17 +268,10 @@ class _IndexLookups:
         return _member_ids(*map(json.loads, (row[0] or "[]", row[1] or "[]"))) if row else []
 
 
-# One page of the stored tail facts after a position (``_tail_rows``): its rows [pos, seq, row_sha256, legacy, meta,
-# terminal] and its last position. ``_TAIL_PAGE`` rows a page is an I/O size, never a bound on the rows read.
-_TAIL_PAGE_SQL = ("SELECT json_group_array(json_array(pos,seq,row_sha256,json(legacy),json(meta),terminal)), max(pos) "
-                  "FROM (SELECT * FROM tail_rows WHERE pos>?{terminal} ORDER BY pos LIMIT ?)")
-_TERMINAL = " AND terminal IS NOT NULL"
-_TAIL_PAGE = 2_000
-# The acting pages are those whose rows a seal holds (``page_rows``: a final page, a draft not rejected, an adopted
-# candidate); the parts that fold (``folded``) act unless ``_status`` names them a candidate. No body is read whole.
-_ACTING_PAGES = ("SELECT json_group_array(json_array(sequence,room,id,json_extract(body,'$.author.kind'),"
-                 "json_extract(body,'$.ts'),json_extract(body,'$.covers.ts_span.end'))) FROM records "
-                 "WHERE kind='page' AND EXISTS (SELECT 1 FROM page_rows WHERE page_id=records.id)")
+_TERMINAL = "terminal IS NOT NULL"
+_TAIL_TERMINAL_INDEX = f"CREATE INDEX IF NOT EXISTS tail_terminal ON tail_rows(pos) WHERE {_TERMINAL}"
+_TAIL_PAGE = 2_000  # I/O size, not a bound on the rows read
+# The parts that fold (``folded``) act unless ``_status`` names them a candidate. No body is read whole.
 _ACTING_PARTS = ("SELECT json_group_array(json_array(id,json_extract(body,'$.author.kind'),"
                  "json_extract(body,'$.metadata.candidate'))) FROM records WHERE id IN (SELECT part_id FROM folded)")
 # The tellings a helper signed: a draft that acts at once, or an offer (``metadata.candidate``). No body is read whole.
@@ -287,18 +282,12 @@ _HELPER_TELLINGS = ("SELECT json_group_array(json_array(sequence,room,id,json_ex
 _TAIL_INSERT = ("INSERT OR IGNORE INTO tail_rows SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), "
                 "json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), "
                 "json_extract(value,'$[5]') FROM json_each(?)")
-# One state of the index: the records a page (an I/O size, not a bound) at a time by sequence, as bytes (a text is
-# as wide as its widest character), every other table in ONE statement: one ``sqlite3_step`` a page or table, not a row.
-# The header and its raw TEXT travel in the same frame. Non-TEXT keeps SQLite's JSON handling (including BLOB errors).
-_RECORD_PAGE_SQL = ("SELECT CAST(COALESCE(group_concat(CASE WHEN typeof(body)='text' THEN "
-                    "json_array(sequence,id,kind,room,target,length(CAST(body AS BLOB)))||char(10)||body "
-                    "ELSE json_array(sequence,id,kind,room,target,body,-1)||char(10) END,''),'') AS BLOB), "
-                    "max(sequence), count(*) FROM (SELECT * FROM records WHERE sequence>? ORDER BY sequence LIMIT ?)")
-_RECORD_PAGE = 2_000
+_RECORD_PAGE = 2_000  # aggregate bytes a page at a time by sequence, one step per page (I/O size, not a limit)
+_STATE_SQL = f"SELECT json_group_array(json_array(key,value)), {PAGE_VIEW_AVAILABLE}{{tail_version}} FROM state"
+_TAIL_VERSION_SQL = ", max(CASE WHEN key='tail' THEN json_extract(value,'$.source.meta') END)"
 _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
-                 "SELECT json_group_array(json_array(room,row_ref)) FROM page_rows",
                  "SELECT json_group_array(json_array(sequence,room,scope,body)) FROM active_marks",
-                 "SELECT json_group_array(json_array(key,value)) FROM state", _ACTING_PAGES, _ACTING_PARTS,
+                 _ACTING_PAGES, _ACTING_PARTS,
                  "SELECT json_group_array(json_array(member_id,holder_id)) FROM held_by", _HELPER_TELLINGS)
 _TAIL_SCOPES = {"all": False, "terminal": True, "none": None}  # a view's tail: every row, terminal rows only, none
 
@@ -327,16 +316,17 @@ def _member_ids(folded: Any, held: Any) -> List[str]:
     return [str(member) for member in folded or ()] + [str(ref["id"]) for ref in held or ()]
 
 
-def _tail_rows(db, terminal_only: bool) -> List[List[Any]]:
-    """The stored tail facts (only those with a terminal status: ``terminal_only``) by position, read on the
-    caller's one read transaction a page at a time: one statement and one step a page, parsed as it arrives,
-    so no answer is a string the size of the tail (whose one astral character would widen all of it)."""
-    sql, rows, after = _TAIL_PAGE_SQL.format(terminal=_TERMINAL if terminal_only else ""), [], -(1 << 63)
+def _tail_rows(db, terminal_only: bool, after_pos=None) -> List[FactPage]:
+    """The stored tail facts captured in one step per page, with the empty page marking the end."""
+    sql = TAIL_PAGE_SQL.format(terminal=f" AND {_TERMINAL}" if terminal_only else "")
+    pages, after = [], -(1 << 63) if after_pos is None else max(-(1 << 63), after_pos)
+    if after >= (1 << 63) - 1:
+        return pages  # a persisted ordinal cannot be larger
     while True:
-        text, last = db.execute(sql, (after, _TAIL_PAGE)).fetchone()
+        ordinary, terminals, last, first_seq, last_seq, count = db.execute(sql, (after, _TAIL_PAGE)).fetchone()
         if last is None:
-            return rows
-        rows.extend(sorted(json.loads(text)))  # SQLite promises no aggregate order; the pages are in order
+            return pages
+        pages.append(FactPage(ordinary, terminals, count, (first_seq, last_seq)))
         after = last
 
 
@@ -345,38 +335,16 @@ def _body(stored: Any) -> Dict[str, Any]:
     return json.loads(stored) if isinstance(stored, str) else stored
 
 
-def _decode_record_page(page: bytes) -> List[List[Any]]:
-    """Each UTF-8 frame is a JSON header with a final byte count, LF, and that many raw body bytes."""
-    data, offset, headers, bodies = memoryview(page), 0, [], []
-    while offset < len(page):
-        end = page.index(b"\n", offset)
-        size = int(page[page.rindex(b",", offset, end) + 1:end - 1])
-        headers.append(page[offset:end])
-        start = end + 1
-        offset = start + max(0, size)
-        if offset > len(page):
-            raise ValueError("truncated chronicle record page")
-        bodies.append(None if size < 0 else str(data[start:offset], "utf-8", "surrogatepass"))
-    rows = json.loads(b"[" + b",".join(headers) + b"]")  # one small JSON decode per page, even with short records
-    for row, body in zip(rows, bodies):
-        if body is None:  # -1 marks a non-TEXT value already encoded in the header by SQLite
-            row.pop()
-        else:
-            row[-1] = body
-    return rows
-
-
 class _Snapshot:
-    """``_IndexLookups`` answered from one state of the index (``_read_snapshot``, parsed after its read
-    transaction closed, and the stored tail facts its view reads, ``_tail_rows``): the same filters and order
-    and no statement. A record's stored text is parsed once for this snapshot and the record takes its place in the
-    row (``body``), every reader of it takes a copy of its top level, and none of them changes what is nested inside
-    (tests/test_chronicle_read_path.py); ``memo`` holds facts one capture derives once."""
+    """One index state answered off-lock. Seals and compatible tail pages have explicit held coverage;
+    ``ChronicleStore`` resolves wider reads. A record's body is parsed once and its nested facts stay read-only;
+    ``memo`` holds facts readers derive once."""
 
-    def __init__(self, tables, tail_scope, memo=()):
+    def __init__(self, tables, tail_scope, memo=(), all_seals=True, *, compact_pages=False):
         records, folded, sealed, marks, state, acting, self.parts, held, drafted, *tail = tables
+        self.compact_pages = compact_pages
         self.held, self.drafted, self.told = dict(held), sorted(drafted), None  # ``told``: derived when first asked
-        self.acting, self.tail_scope, self.acting_by_room = sorted(acting), tail_scope, {}
+        self.acting, self.acting_by_room = sorted(acting), {}
         for row in self.acting:
             self.acting_by_room.setdefault(row[1], []).append(row)
         self.records = sorted(records)  # [sequence, id, kind, room, target, body] by sequence
@@ -387,13 +355,16 @@ class _Snapshot:
             self.by_room.setdefault(row[3], []).append(row)
             self.by_target.setdefault(row[4], []).append(row)
         self.folded = dict(folded)
-        self.page_rows: Dict[str, set] = {}
+        self.all_seals, self.page_rows = all_seals, {}
         for room, ref in sealed:
-            self.page_rows.setdefault(room, set()).add(ref)
+            refs = self.page_rows.setdefault(room, set())
+            if ref is not None:
+                refs.add(ref)
         self.active = sorted(marks)
         self.values = dict(state)
-        self.tail_rows = sorted(tail[0]) if tail else []  # [pos, seq, row_sha256, legacy, meta, terminal] by position
-        self.memo: Dict[str, Any] = {"tail_scope": tail_scope, **dict(memo)}
+        self.tail_scope = tail_scope if tail else "none"
+        self.tail_pages = coordinate_pages(tail[0], _TAIL_PAGE) if tail else []
+        self.memo: Dict[Hashable, Any] = {"tail_scope": tail_scope, **dict(memo)}
 
     def body(self, row):
         """The record of this index row, parsed once for this snapshot: it replaces the row's stored text."""
@@ -437,6 +408,9 @@ class _Snapshot:
     def sealed(self, room):
         return set(self.page_rows.get(str(room), ()))
 
+    def holds_seals(self, room):
+        return self.all_seals or str(room) in self.page_rows
+
     def marks(self, room=None, include_global=True):
         return [body for _seq, held, scope, body in self.active
                 if room is None or held == str(room) or include_global and scope == "global"]
@@ -449,9 +423,6 @@ class _Snapshot:
 
     def holds_tail(self, terminal_only):
         return self.tail_scope == "all" or terminal_only and self.tail_scope == "terminal"
-
-    def tail(self, terminal_only=False):
-        return [list(row) for row in self.tail_rows if not terminal_only or row[5] is not None]
 
     def acting_pages(self, room=None):
         return [list(row) for row in (self.acting if room is None else self.acting_by_room.get(str(room), ()))]
@@ -475,15 +446,16 @@ _CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot, bool]]] = ContextVar("chroni
 
 
 @contextmanager
-def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
+def capture(data_root: Any, *, tail: str = "all", read_only: bool = False, view_plan=None, compact_pages=False):
     """One state of this installation's chronicle for every reader inside the block (one capture).
 
     The index is read once (``_read_snapshot``: page by page its records and the stored tail facts its view
     reads, in one read transaction closed before any reader runs, so a publisher never waits on a capture's readers) and
-    pinned for the block; inside a capture of the same chronicle this is that capture. Of the stored tail
-    facts it reads what its view reads (``tail``: every row, ``"terminal"`` rows or ``"none"``); a reader
-    asking for more reads the index. It yields the facts its readers derive once (``capture_memo``);
-    without a journal nothing is pinned and it yields None. Passive captures also suppress reader-driven
+    pinned for the block; inside a capture of the same chronicle this is that capture. A reader asking for more
+    seals or tail facts reads the index at the pinned coverage state. ``view_plan`` narrows only a new capture.
+    ``compact_pages`` lets the internal view reader use slim frames. An exact page lookup widens lazily at the
+    pinned offset, including in nested captures; entry into a capture never reopens an existing cut.
+    It yields its memo (``capture_memo``), or None without a journal. Passive captures suppress reader-driven
     tail publication and index catch-up, including inside nested ordinary reads.
     """
     store = ChronicleStore(data_root)
@@ -494,7 +466,12 @@ def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
                 raise OSError("The chronicle journal is absent")
             yield None
             return
-        snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail, **({"read_only": True} if read_only else {}))
+        options = {"read_only": True} if read_only else {}
+        if view_plan is not None:
+            options["view_plan"] = view_plan
+        if compact_pages:
+            options["compact_pages"] = True
+        snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail, **options)
     token = _CAPTURE.set((str(store.index_path), snapshot, read_only or store._passive_capture()))
     try:
         yield snapshot.memo
@@ -502,23 +479,32 @@ def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
         _CAPTURE.reset(token)
 
 
-def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = False) -> _Snapshot:
-    """One state of the index in one read transaction (``capture``). Its records and other tables are parsed after it,
-    a page or table at a time, each let go once parsed, so no capture holds the index as text beside its parse (a view
-    job's peak prices its start: ARCHITECTURE §5); the stored tail facts its view reads parse in it (``_tail_rows``)."""
+def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = False, view_plan=None,
+                   compact_pages=False) -> _Snapshot:
+    """Capture one index state. Materialize records and seals off-lock; the tail pages wait for their readers."""
     terminal_only = _TAIL_SCOPES[tail]
     with (store._index(read_only=True) if read_only else store._index()) as db:
-        pages = [db.execute(_RECORD_PAGE_SQL, (-(1 << 63), _RECORD_PAGE)).fetchone()]  # (bytes, last sequence, size)
+        scoped = view_plan is not None and terminal_only is not None
+        state, projected, *version = db.execute(_STATE_SQL.format(tail_version=_TAIL_VERSION_SQL if scoped else "")).fetchone()
+        compact = bool(compact_pages and projected)
+        record_sql = RECORD_PAGE_VIEW_SQL if compact else _RECORD_PAGE_SQL
+        pages = [db.execute(record_sql, (-(1 << 63), _RECORD_PAGE)).fetchone()]  # (bytes, last sequence, size)
         while pages[-1][2] == _RECORD_PAGE:  # a short page is the last
-            pages.append(db.execute(_RECORD_PAGE_SQL, (pages[-1][1], _RECORD_PAGE)).fetchone())
-        texts = [db.execute(sql).fetchone()[0] for sql in _SNAPSHOT_SQL]
-        held = () if terminal_only is None else (_tail_rows(db, terminal_only),)
+            pages.append(db.execute(record_sql, (pages[-1][1], _RECORD_PAGE)).fetchone())
+        texts = [acting_page_text(db, projected=bool(projected)) if sql == _ACTING_PAGES else db.execute(sql).fetchone()[0]
+                 for sql in _SNAPSHOT_SQL]
+        seals = read_seals(db, view_plan)
+        compatible = not scoped or version == [view_plan.tail_version]
+        held = () if terminal_only is None or not compatible else (_tail_rows(db, terminal_only),)
     pages.reverse()  # parsed in reading order from the end: linear in the pages
     records = [row for _held in range(len(pages)) for row in _decode_record_page(pages.pop()[0])]
-    return _Snapshot([records, *(json.loads(texts.pop(0) or "[]") for _held in range(len(texts))), *held], tail)
+    folded, marks, *rest = (json.loads(texts.pop(0) or "[]") for _ in range(len(texts)))
+    return _Snapshot([records, folded, seal_pairs(seals, _RECORD_PAGE), marks, json.loads(state or "[]"), *rest, *held],
+                     tail, {"view_tail": True} if view_plan is not None else (),
+                     view_plan is None or view_plan.seal_room is None, compact_pages=compact)
 
 
-def capture_memo(data_root: Any, key: str, compute: Callable[[], Any]) -> Any:
+def capture_memo(data_root: Any, key: Hashable, compute: Callable[[], Any]) -> Any:
     """``compute()`` once per capture of this chronicle, so its readers share one answer; outside a capture,
     each call computes."""
     snapshot = ChronicleStore(data_root)._pinned()
@@ -531,6 +517,8 @@ def capture_memo(data_root: Any, key: str, compute: Callable[[], Any]) -> Any:
 
 class ChronicleStore(RecordRules):
     """One installation's derived pages, parts, tellings, accounts, notes, corrections, decisions and marks."""
+
+    _exact_pages = True
 
     def __init__(self, data_root: Any):
         self.data_root = pathlib.Path(data_root)
@@ -622,9 +610,10 @@ class ChronicleStore(RecordRules):
                 db = store.counted_connect(str(self.index_path), self.index_path, timeout=wait_sec)
                 db.executescript(_SCHEMA)
             if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                # Only the disposable projection changes schema; replay the authority once.
-                db.executescript(_RESET)
+                # Reset leaves no older records to fill; replay projects each page with its record.
+                db.executescript("BEGIN; " + _RESET + PAGE_VIEW_RESET + "COMMIT;")
             self._catch_up(db)
+            backfill_page_views(db)
             yield db
         except sqlite3.OperationalError as exc:  # lock-free readers hold SQLite's read locks: past ``wait_sec``, busy
             if not store.busy(exc):
@@ -706,6 +695,8 @@ class ChronicleStore(RecordRules):
         try:
             seq = db.execute("INSERT INTO records(id,kind,room,target,body) VALUES (?,?,?,?,?)",
                              (record_id, kind, room, record.get("target_id", ""), encoded)).lastrowid
+            if kind == "page":
+                store_page_view(db, seq)
             if kind == "activation":
                 self._set_state(db, "activation", record)
             elif kind == "mark":
@@ -1276,17 +1267,36 @@ class ChronicleStore(RecordRules):
 
     # --- the dialogue tail's facts: a projection of state/dialog.sqlite kept beside the journal's ------
 
-    def tail_facts(self, source: Mapping[str, Any], *,
-                   terminal_only: bool = False) -> Optional[Tuple[Dict[str, Any], List[List[Any]]]]:
+    def tail_facts(self, source: Mapping[str, Any], *, terminal_only: bool = False,
+                   after_pos=None) -> Optional[Tuple[Dict[str, Any], List[List[Any]]]]:
         """``(state, rows)`` of the stored facts of the chat rows after the legacy frontier (only those with a
         terminal status: ``terminal_only``), when they were projected from ``source`` (``memory_inventory`` names
         the dialogue store and frontier, projects the rows and checks the state's ``anchor``); rows
         ``[pos, seq, row_sha256, legacy, meta, terminal]`` by position."""
-        snapshot = self._pinned()  # a capture that holds less of the tail than asked leaves it to the index
-        with self._reading(pinned=snapshot is not None and snapshot.holds_tail(terminal_only)) as look:
-            state = look.state("tail")
-            return ((state, look.tail(terminal_only)) if isinstance(state, dict) and state.get("source") == source
-                    else None)
+        held = self.tail_fact_pages(source, terminal_only=terminal_only, after_pos=after_pos)
+        if held is None:
+            return None
+        state, pages = held
+        rows = (list(row) for page in pages for row in (page.terminals() if terminal_only else page.rows())
+                if after_pos is None or row[0] > after_pos)
+        return state, sorted(rows, key=itemgetter(0))
+
+    def tail_fact_pages(self, source: Mapping[str, Any], *, terminal_only=False, after_pos=None):
+        """Matching index state and byte pages in dialogue order, with any position bound applied by the consumer."""
+        snapshot = self._pinned()
+        if snapshot is not None:
+            pinned = snapshot.state("tail")
+            if not isinstance(pinned, dict) or pinned.get("source") != source:
+                return None  # incompatibility is already proved; do not fetch obsolete pages or sample a later fill
+            if snapshot.holds_tail(terminal_only):
+                return pinned, snapshot.tail_pages  # apply an additional position bound without reopening the index
+        with self._index() as db:
+            state = self._state(db, "tail")
+            if (not isinstance(state, dict) or state.get("source") != source
+                    or snapshot is not None and state != pinned):
+                return None
+            pages = _tail_rows(db, terminal_only, after_pos)
+        return state, coordinate_pages(pages, _TAIL_PAGE)
 
     def tail_state(self) -> Any:
         with self._reading() as look:
@@ -1306,6 +1316,7 @@ class ChronicleStore(RecordRules):
                     return False
                 if replace:
                     db.execute("DELETE FROM tail_rows")
+                    db.execute(_TAIL_TERMINAL_INDEX)  # create on the empty replacement, never over the obsolete facts
                 chunk = [[pos, seq, sha, None if legacy is None else _json(legacy), _json(meta), terminal]
                          for pos, seq, sha, legacy, meta, terminal in rows]
                 if chunk:
@@ -1319,17 +1330,24 @@ class ChronicleStore(RecordRules):
     # --- reads -------------------------------------------------------------------------------------
 
     @contextmanager
-    def _reading(self, *, pinned: bool = True):
-        """A reader's lookups: the pinned capture's snapshot, else the index on its read path (``_index``)."""
-        snapshot = self._pinned() if pinned else None
-        if snapshot is not None:
+    def _reading(self, *, pinned: bool = True, pages: bool = False, record_id: Optional[str] = None):
+        """Use the captured facts, or resolve missing coverage in one transaction at the pinned offset."""
+        snapshot = self._pinned()
+        if snapshot is not None and pinned and not (self._exact_pages and snapshot.compact_pages and (
+                pages or record_id is not None and snapshot.by_id.get(record_id, (None, None, None))[2] == "page")):
             yield snapshot
             return
         with self._index() as db:
-            yield _IndexLookups(db)
+            look = _IndexLookups(db)
+            if snapshot is not None:
+                if not db.in_transaction:  # the publisher-locked read path may not have begun a transaction
+                    db.execute("BEGIN")
+                if look.state("offset", 0) != snapshot.state("offset", 0):
+                    raise OSError(f"The chronicle changed before the wider {'page' if pinned else 'seal'} read")
+            yield look
 
     def get(self, record_id: str) -> Optional[Dict[str, Any]]:
-        with self._reading() as look:
+        with self._reading(record_id=str(record_id)) as look:
             return look.get(record_id)
 
     def rejected_input(self, room_id: Any, unit_key: str, input_sha256: str,
@@ -1355,14 +1373,14 @@ class ChronicleStore(RecordRules):
     def records(self, room_id: Any = None, *, kinds: Optional[Iterable[str]] = None, after_seq: int = 0,
                 limit: Optional[int] = None, author_kind: Optional[str] = None, unfolded: bool = False) -> List[Dict[str, Any]]:
         """Stored records in order, filtered by the index (room, ``kinds``, author kind, unfolded); ``limit`` bounds the statement."""
-        with self._reading() as look:
+        kinds = tuple(kinds or ())
+        with self._reading(pages=not kinds or "page" in kinds) as look:
             return [{**_body(body), "sequence": seq} for seq, body in look.rows(
-                room_id, tuple(kinds or ()), after_seq, -1 if limit is None else int(limit), author_kind, unfolded)]
+                room_id, kinds, after_seq, -1 if limit is None else int(limit), author_kind, unfolded)]
 
     def interpret(self, records: Iterable[Mapping[str, Any]], *, revision: Optional[str] = None,
                   sources: bool = True) -> List[Dict[str, Any]]:
-        """Records as read interpreted in one read (``_interpret``, as of ``revision``): ``memory_read`` and
-        ``memory_reader`` share it, so one rule composes a record's words at every revision."""
+        """Interpret the caller's records, preserving any selected subset, with corrections from one read cut."""
         with self._reading() as look:
             return [self._interpret(look, record, revision=revision, sources=sources) for record in records]
 
@@ -1370,9 +1388,10 @@ class ChronicleStore(RecordRules):
                     limit: Optional[int] = None, author_kind: Optional[str] = None, unfolded: bool = False,
                     sources: bool = True) -> List[Dict[str, Any]]:
         """``records`` interpreted in the same one read: a listing costs one index open, never one per record."""
-        with self._reading() as look:
+        kinds = tuple(kinds)
+        with self._reading(pages=not kinds or "page" in kinds) as look:
             return [self._interpret(look, {**_body(body), "sequence": seq}, sources=sources) for seq, body in look.rows(
-                room_id, tuple(kinds), after_seq, -1 if limit is None else int(limit), author_kind, unfolded)]
+                room_id, kinds, after_seq, -1 if limit is None else int(limit), author_kind, unfolded)]
 
     def targeting(self, record_id: Any, kinds: Iterable[str], *, after_seq: int = 0,
                   limit: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -1415,7 +1434,7 @@ class ChronicleStore(RecordRules):
 
     def pages_of_room(self, room_id: Any) -> List[Dict[str, Any]]:
         """Effective pages and parts of a room, interpreted, in story order."""
-        with self._reading() as look:
+        with self._reading(pages=True) as look:
             rows = [{**_body(body), "sequence": seq} for seq, body in look.rows(room_id, ("page", "part"))]
             cache: Dict[str, Tuple[Any, ...]] = {}
             effective = [r for r in (self._interpret(look, row) for row in rows) if r.get("status") not in ("rejected", "candidate")]
@@ -1497,7 +1516,10 @@ class ChronicleStore(RecordRules):
 
     def sealed_row_refs(self, room_id: Any) -> set:
         """Row refs (``row_sha256`` and ``note:<id>``) the room's acting pages seal; the rest is open."""
-        with self._reading() as look:
+        snapshot = self._pinned()
+        if snapshot is not None and snapshot.holds_seals(room_id):
+            return snapshot.sealed(room_id)
+        with self._reading(pinned=False) as look:
             return look.sealed(room_id)
 
     def active_marks(self, room_id: Any = None, include_global: bool = True) -> List[Dict[str, Any]]:
@@ -1561,3 +1583,9 @@ class ChronicleStore(RecordRules):
         from ouroboros.chronicle_import import ensure_activated
 
         return ensure_activated(self, wait=wait)
+
+
+class ChronicleViewReader(ChronicleStore):
+    """Internal view composition: page text, states and seals without ordered ``covers.rows``."""
+
+    _exact_pages = False

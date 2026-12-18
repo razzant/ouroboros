@@ -618,7 +618,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
             tail = ("## Earlier helper retelling of this period, not a source, may be wrong\n"
                     + _indented(retold["current_text"]))
     head, label = _head(root, _PAGE, _QUOTES), _room_label(root, unit.room_id)
-    full = host_stamp(root, read["covers"]["task_ids"], rows=read["rows"])
+    full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
     n, addressed, refs = _floor(items, budget, measure,
                                 lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
@@ -632,7 +632,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     if trimmed is None:
         return None
     covers, kept = trimmed
-    stamp = host_stamp(root, covers["task_ids"], rows=[(item.entry[0], item.entry[1]) for item in kept])
+    stamp = host_stamp(root, covers["task_ids"], rows=(item.entry for item in kept))
     prompt = _compose(head, label, items, n, addressed, owners, refs,
                       {entry["task_id"]: entry for entry in stamp["tasks"]}, tail)
     return WriterInput(prompt, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),

@@ -371,8 +371,8 @@ def coalesce_room_host_items(
 
     Preserves all non-coalescible rows verbatim in place. For any group with N > 1 occurrences,
     only the newest occurrence is emitted (keeping its own ``pos``/``address``/``ts`` so read
-    accounting credits only the shown representative) while ``positions`` keeps all raw positions
-    for honest span breaks and ``occurrences`` records N.
+    accounting credits only the shown representative). ``positions`` keeps the occurrences' ordinals and
+    ``stored_bounds`` encloses them by physical coordinate for a reader, irrespective of the display order.
     """
     groups: Dict[str, list[int]] = {}
     for idx, (row_sha, item) in enumerate(pairs):
@@ -396,26 +396,32 @@ def coalesce_room_host_items(
             continue
         if idx in anchor_meta:
             members = [pairs[i][1] for i in anchor_meta[idx]]
-            first, last = members[0], members[-1]
-            stored_low = min(members, key=lambda m: m["pos"])
-            stored_high = max(members, key=lambda m: m["pos"])
-            first_ts = str(first.get("ts") or "time not recorded")
-            last_ts = str(last.get("ts") or "time not recorded")
+            reordered = any("reader_rank" in member for member in members)
+
+            def rank(member):
+                return member.get("reader_rank", member["pos"])
+
+            first, last = min(members, key=rank), max(members, key=rank)
+            positions = tuple(member["pos"] for member in members)
+            a, b = (first, last) if reordered else (members[0], members[-1])
+            first_ts = str(a.get("ts") or "time not recorded")
+            last_ts = str(b.get("ts") or "time not recorded")
             note = (
                 f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {first['address']} .. last {last['address']}; interleaved rows remain in place]"
+                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
             )
             item = {
                 **item,
                 "line": item["line"] + note,
-                "first": stored_low["address"],
-                "first_ts": str(stored_low.get("ts") or ""),
-                "first_pos": stored_low["pos"],
-                "last": stored_high["address"],
-                "last_ts": str(stored_high.get("ts") or ""),
-                "last_pos": stored_high["pos"],
-                "stored_bounds": (stored_low["address"], stored_high["address"]),
-                "positions": tuple(m["pos"] for m in members),
+                "first": first["address"],
+                "first_ts": str(first.get("ts") or ""),
+                "first_pos": min(positions),
+                "last": last["address"],
+                "last_ts": str(last.get("ts") or ""),
+                "last_pos": max(positions),
+                "stored_bounds": (first["address"], last["address"]),
+                **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
+                "positions": positions,
                 "occurrences": len(members),
             }
         out.append(item)

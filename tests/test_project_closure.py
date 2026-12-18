@@ -643,3 +643,255 @@ def test_a_closer_that_read_part_of_the_room_seals_that_part_and_is_told_the_res
         f"memory_read(room_id='{alpha}', rows=true, from='{addresses[0]}', to='{addresses[-2]}')."), said
     left = page["metadata"]["coverage_facts"]["left_open"]["not shown to this writer whole or read"]
     assert (left["count"], left["from"], left["to"]) == (rest, addresses[0], addresses[-2])
+
+
+def _resume_import_for_closure(room, monkeypatch, first, delayed, live):
+    from ouroboros import dialogue_import, store
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests import _dialogue
+
+    def interrupt(*_args):
+        raise SystemExit("interrupted cutover")
+
+    dialogue_import.cutover(room)
+    ds.append(room, "chat", first)
+    dialogue_import.export_for_older_body(room)
+    _dialogue.seed(room, live={"chat": [delayed]})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(dialogue_import, "import_segment", interrupt)
+        with pytest.raises(SystemExit, match="interrupted cutover"):
+            dialogue_import.cutover(room)
+    store.close_connections()
+    ds.append(room, "chat", live)
+    dialogue_import.cutover(room)
+    chronicle = ChronicleStore(room)
+    assert chronicle.ensure_activated()["kind"] == "activation"
+    assert chronicle.publish([], scan_state={"legacy_frontier": {"status": "exact", "pos": 0}}).ok
+    return chronicle
+
+
+@pytest.fixture
+def resumed_close_room(room, monkeypatch):
+    """One interrupted cutover: the last address is neither last by ordinal nor last by display time."""
+    from ouroboros import chat_chain, memory_inventory
+    from tests import _memory_inventory_shared as shared
+
+    chat = registry.get_project(room, "alpha")["chat_id"]
+    delayed = shared.msg("2026-11-29T00:03:00Z", "Delayed import.", chat_id=chat,
+                         source="presence:test", type="place_arrival", historical_import={"authorship": "platform_account"})
+    live = shared.msg("2026-11-29T00:02:00Z", "Continued live.", chat_id=chat, source="web")
+    chronicle = _resume_import_for_closure(
+        room, monkeypatch, shared.msg("2026-11-29T00:01:00Z", "Outside this project."), delayed, live)
+    # Keep the closure's own System notice out of the synthetic chronology.
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda *_args, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    alpha = str(chat)
+    entries = list(chat_chain.iter_room_rows(room, alpha))
+    assert [row["text"] for _address, row, _pos in entries] == [delayed["text"], live["text"]]
+    assert entries[0][2] > entries[1][2]
+    assert [address for address, _meta, _pos in memory_inventory.open_room_rows(room, alpha)] == [
+        entries[1][0], entries[0][0]]
+    return room, chronicle, alpha, entries
+
+
+def _read_for_close(ctx, room, first, last):
+    from ouroboros import memory_reading
+    from ouroboros.chat_chain import format_address
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.chronicle import _memory_read
+
+    bounds = {"from": format_address(first[0]), "to": format_address(last[0])}
+    with invocation_scope({"tool_call_id": "close-read"}):
+        result = _memory_read(ctx, room_id=room, rows=True, **bounds)
+    assert first[1]["text"] in result and last[1]["text"] in result, result
+    memory_reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "close-read", "content": result}])
+
+
+def test_close_project_seals_all_read_rows_after_resumed_import(resumed_close_room):
+    from ouroboros import memory_inventory
+    from ouroboros.tools.registry import ToolContext
+
+    root, chronicle, alpha, entries = resumed_close_room
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="closer01", current_chat_id=int(alpha))
+    _read_for_close(ctx, alpha, *entries)
+    said = _close_project(ctx, "alpha", "The interrupted conversation is settled.")
+    assert said.startswith("OK: project alpha is closed.") and "is its room's page" in said, said
+    [page] = chronicle.room_records(alpha, kinds=("page",))
+    assert page["covers"]["rows"] == [entry[0]["row_sha256"] for entry in entries], "R5_CLOSE_EDGE"
+    assert page["metadata"]["coverage_facts"]["left_open"] == {}
+    assert memory_inventory.open_room_rows(root, alpha) == []
+
+
+@pytest.mark.parametrize("read_first", [False, True], ids=["nothing-read", "first-read"])
+def test_close_project_names_unread_rows_after_resumed_import(resumed_close_room, read_first):
+    from ouroboros import chat_chain, memory_inventory
+    from ouroboros.tools.registry import ToolContext
+
+    root, chronicle, alpha, entries = resumed_close_room
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="closer01", current_chat_id=1)
+    if read_first:
+        _read_for_close(ctx, alpha, entries[0], entries[0])
+    said = _close_project(ctx, "alpha", "The conversation is closed.")
+    assert said.startswith("OK: project alpha is closed."), said
+    unread = entries[int(read_first):]
+    start, end = (chat_chain.format_address(entry[0]) for entry in (unread[0], unread[-1]))
+    assert f"{len(unread)} rows stay open there (not shown to this writer whole or read)" in said, said
+    assert f"memory_read(room_id='{alpha}', rows=true, from='{start}', to='{end}')" in said, said
+    pages = chronicle.room_records(alpha, kinds=("page",))
+    if read_first:
+        [page] = pages
+        assert page["covers"]["rows"] == [entries[0][0]["row_sha256"]]
+    else:
+        assert pages == []
+    assert {entry[0]["row_sha256"] for entry in memory_inventory.open_room_rows(root, alpha)} == {
+        entry[0]["row_sha256"] for entry in unread}
+
+
+def test_snapshot_to_bound_follows_coordinates_after_resumed_import(resumed_close_room):
+    from dataclasses import replace
+
+    from ouroboros import chat_chain, memory_inventory, memory_view as mv
+    from ouroboros.tools.chronicle import _chronicle_write
+    from ouroboros.tools.registry import ToolContext
+
+    root, chronicle, alpha, entries = resumed_close_room
+    spec = mv.ROLE_DEFAULTS["integrator"]
+    own = mv.capture_memory_view(root, {"id": "closer01", "chat_id": int(alpha)},
+                                 replace(spec, room_id=alpha, other_conversations=False))
+    elsewhere = mv.capture_memory_view(root, {"id": "closer01", "chat_id": 1}, replace(spec, room_id="1"))
+    [other] = [item for group in elsewhere.conversations for item in group["rooms"] if item["room_id"] == alpha]
+    assert own.room["newest"] == other["newest"] == chat_chain.format_address(entries[-1][0])
+    assert other["last"] == entries[0][2]
+
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="closer01", current_chat_id=1)
+    _read_for_close(ctx, alpha, *entries)
+    said = _chronicle_write(ctx, kind="page", room_id=alpha, text="The imported and live words are settled.",
+                            covers={"to": other["newest"]})
+    pages = chronicle.room_records(alpha, kinds=("page",))
+    assert len(pages) == 1 and pages[0]["covers"]["count"] == len(entries), said
+    assert memory_inventory.open_room_rows(root, alpha) == []
+
+
+def test_conversation_page_cutoff_uses_coordinates_across_resumed_import_rooms(room, monkeypatch):
+    from ouroboros import chat_chain, memory_inventory
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from ouroboros.tools.chronicle import _chronicle_write, _expand
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    def issue(thread, second, words, repo="repo.1"):
+        chat = presence_chat_id(conversation_key("github", "me", repo, thread))
+        return shared.msg(f"2026-11-29T00:00:{second:02d}Z", words, chat_id=chat, source="presence:github",
+                          transport={"provider": "github", "account_id": "me", "conversation_id": repo,
+                                     "thread_id": thread, "actor": {"platform_actor_id": "u7"}})
+
+    outside = issue("issue.3", 1, "A different repository.", "repo.2")
+    imported = issue("issue.1", 4, "An imported comment.")
+    edge = issue("issue.2", 2, "The conversation cutoff.")
+    later = issue("issue.1", 3, "A physically later comment.")
+    chronicle = _resume_import_for_closure(room, monkeypatch, outside, imported, edge)
+    ds.append(room, "chat", later)
+    first_room, edge_room = str(imported["chat_id"]), str(edge["chat_id"])
+    sha = chat_chain.source_row_id
+
+    def addr(row):
+        return chat_chain.format_address(chat_chain.row_address(row))
+
+    # Through the imported row, the live row has a smaller ordinal but a later coordinate.
+    prefix, _, _ = _expand(room, first_room, {}, to_addr=addr(imported), conversation=True)
+    assert prefix["rooms"] == {first_room: [sha(imported)]}, "R5_CONVERSATION_EDGE"
+
+    ctx = ToolContext(repo_dir=room, drive_root=room, task_id="reader01", current_chat_id=int(edge_room))
+    written = json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id=edge_room,
+                                         text="Two threads read to the cutoff.",
+                                         covers={"to": addr(edge), "conversation": True}))
+    assert written["ok"], written
+    covers = chronicle.get(written["node_id"])["covers"]
+    assert covers["rooms"] == {first_room: [sha(imported)], edge_room: [sha(edge)]}
+    assert covers["rows"] == [sha(edge), sha(imported)]  # stream order still governs the coverage record
+    for still in (later, outside):
+        assert [entry[0]["row_sha256"] for entry in memory_inventory.open_room_rows(room, still["chat_id"])] == [sha(still)]
+
+
+@pytest.fixture
+def resumed_task_rows(room, monkeypatch):
+    from tests import _memory_inventory_shared as shared
+
+    chat = registry.get_project(room, "alpha")["chat_id"]
+    task = "selected01"
+    imported = shared.msg("2026-11-29T00:03:00Z", "Unread imported result.", chat_id=chat, direction="out", task_id=task)
+    live = shared.msg("2026-11-29T00:02:00Z", "Unread live result.", chat_id=chat, direction="out", task_id=task)
+    chronicle = _resume_import_for_closure(
+        room, monkeypatch, shared.msg("2026-11-29T00:01:00Z", "Outside the task."), imported, live)
+    return room, chronicle, chat, task, imported, live
+
+
+def test_task_page_left_open_reader_opens_both_rows_after_resumed_import(resumed_task_rows):
+    from ouroboros import chat_chain, memory_reading
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.chronicle import _chronicle_write, _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    room, chronicle, chat, task, imported, live = resumed_task_rows
+    alpha = str(chat)
+    ctx = ToolContext(repo_dir=room, drive_root=room, task_id="reader01", current_chat_id=chat)
+    args = dict(kind="page", room_id=alpha, text="Both results of the selected task.", covers={"task_ids": [task]})
+    refused = json.loads(_chronicle_write(ctx, **args))
+    assert not refused["ok"] and refused["reason"] == "not_read", refused
+    left = refused["left_open"]["not shown to this writer whole or read"]
+    assert left["count"] == 2 and left["readers"] == [
+        f"memory_read(room_id='{alpha}', rows=true, from='{left['from']}', to='{left['to']}')"]
+    with invocation_scope({"tool_call_id": "left-open-read"}):
+        result = _memory_read(ctx, room_id=alpha, rows=True, **{"from": left["from"], "to": left["to"]})
+    assert imported["text"] in result and live["text"] in result, "R5_TASK_LEFT_READER"
+    assert result.index(imported["text"]) < result.index(live["text"])
+
+    memory_reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "left-open-read", "content": result}])
+    written = json.loads(_chronicle_write(ctx, **args))
+    assert written["ok"] and written["coverage_facts"]["left_open"] == {}, written
+    assert chronicle.get(written["node_id"])["covers"]["rows"] == [chat_chain.source_row_id(row) for row in (live, imported)]
+
+
+@pytest.mark.parametrize("reason", ["unread", "held", "running"])
+def test_task_telling_left_reader_opens_both_rows_after_resumed_import(resumed_task_rows, reason):
+    from ouroboros import chat_chain, memory_reading
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.chronicle import _chronicle_write, _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests._store_shared import seed_result
+
+    room, chronicle, chat, task, imported, live = resumed_task_rows
+    alpha = str(chat)
+    args = dict(kind="telling", room_id=alpha, text="Both results of the selected task.", over=[{"task_ids": [task]}])
+    metadata = {}
+    if reason == "running":
+        seed_result(room, task, {"status": "running"})
+        metadata = {"delegation_role": "subagent", "parent_task_id": task, "root_task_id": task}
+    ctx = ToolContext(repo_dir=room, drive_root=room, task_id="reader01", current_chat_id=chat, task_metadata=metadata)
+    if reason == "held":
+        holder_ctx = ToolContext(repo_dir=room, drive_root=room, task_id="holder01", current_chat_id=chat)
+        [first, last] = chat_chain.iter_room_rows(room, alpha)
+        _read_for_close(holder_ctx, alpha, first, last)
+        holder = json.loads(_chronicle_write(holder_ctx, **args))
+        assert holder["ok"] and holder["rows"] == 2, holder
+
+    refused = json.loads(_chronicle_write(ctx, **args))
+    assert not refused["ok"] and refused["reason"] == {
+        "unread": "not_read", "held": "already_held", "running": "invalid"}[reason], refused
+    [left] = refused["left"][reason]
+    assert left["count"] == 2 and left["reader"] == (
+        f"memory_read(room_id='{alpha}', rows=true, from='{left['from']}', to='{left['to']}')")
+    if reason == "held":
+        assert left["holder"] == holder["node_id"]
+    with invocation_scope({"tool_call_id": "telling-left-read"}):
+        result = _memory_read(ctx, room_id=alpha, rows=True, **{"from": left["from"], "to": left["to"]})
+    assert imported["text"] in result and live["text"] in result, f"R5_TELLING_LEFT_READER: {reason}"
+    assert result.index(imported["text"]) < result.index(live["text"])
+    if reason == "unread":
+        memory_reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "telling-left-read", "content": result}])
+        written = json.loads(_chronicle_write(ctx, **args))
+        assert written["ok"] and "left" not in written, written
+        over = chronicle.get(written["node_id"])["over"]
+        assert over["rooms"] == {alpha: [chat_chain.source_row_id(row) for row in (live, imported)]}
+        assert set(over["scope"]["rooms"][alpha].values()) == {left["from"], left["to"]}
