@@ -503,17 +503,14 @@ def project_result_counts(root: Any, project_id: str) -> Tuple[int, int]:
     return int(roots), int(results) - int(roots)
 
 
-def documents_by_ids(root: Any, task_ids: Iterable[str], *, signed: bool = False) -> Dict[str, Any]:
-    """``signed``: each value is ``(document, signature)``, both from the one read snapshot."""
+def documents_by_ids(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
     ids = [str(task_id) for task_id in task_ids]
     if not ids:
         return {}
     with open_store(root, write=False) as txn:
         fetched = _fetch(txn, f"t.task_id IN ({','.join('?' * len(ids))})", ids)
-        stamps = signatures(root, ids, txn=txn) if signed else {}
     # Keyed by each row's stored id: a body that names another task never stands for that one.
-    documents = dict(_documents(fetched))
-    return {key: (doc, stamps[key]) for key, doc in documents.items() if key in stamps} if signed else documents
+    return dict(_documents(fetched))
 
 
 _NOTE_KEYS = ("task_id", "status", "working_notes")

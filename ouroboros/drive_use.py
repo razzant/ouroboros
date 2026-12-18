@@ -61,29 +61,6 @@ class _TaskUse:
 
 
 def _load(root, task):
-    row, stamp = load_task_result(root, task, strict=True, signed=True)
-    return None if row is None else _use(row, stamp)
-
-
-def _signed_rows(root, tasks):
-    """The admitted rows of TASKS with their signatures from ONE read, decoded after it closed: a family's
-    members, which one strict read each would fetch through one store open each (a busy install waited
-    seconds per drive). A member missing here (no row, an identity or status the strict reader refuses) is
-    left to its own strict read, which keeps its refusal."""
-    from ouroboros.task_results import _admit_stored, _normalize_swarm_efficiency
-    from ouroboros.task_store import documents_by_ids
-
-    found = {}
-    for task, (row, stamp) in documents_by_ids(root, tasks, signed=True).items():
-        try:
-            _admit_stored(row, task, strict=True, noun="task result authority")
-        except ValueError:
-            continue
-        found[task] = _normalize_swarm_efficiency(row), stamp
-    return found
-
-
-def _use(row, stamp):
     from ouroboros.headless_status import ARTIFACT_TERMINAL_STATUSES
     from ouroboros.obligations import review_collection_pending
     from ouroboros.owner_mailbox import settled_mailbox_cleanup_allowed
@@ -92,6 +69,9 @@ def _use(row, stamp):
     from ouroboros.task_custody import child_drive_candidates
     from supervisor.task_ownership import settlement_control_fields
 
+    row, stamp = load_task_result(root, task, strict=True, signed=True)
+    if row is None:
+        return None
     fields = {key: row[key] for key in (*_LINEAGE, "status", "continued_by", "continuation_admission",
                                         "superseded_by", "retry_task_id", "supersedes_task_id") if key in row}
     fields.update(settlement_control_fields(row))
@@ -320,24 +300,6 @@ class DriveUse:
             if fact.stamp == stamp:
                 self.rows[task] = fact
 
-    def _prefetch(self, tasks):
-        """Hold the rows a family walk reads, from one store read. Only a speed-up: whatever this read
-        cannot give (a failed read, a row it cannot admit or fact) stays unread here, and ``_row`` reads
-        it alone, exactly as without the batch."""
-        missing = sorted(task for task in tasks if task not in self.rows)
-        if len(missing) < 2:
-            return
-        try:
-            found = _signed_rows(self.root, missing)
-        except (OSError, ValueError, TypeError, KeyError, StoreError):
-            return
-        for task, (row, stamp) in found.items():
-            try:
-                fact = _use(row, stamp)
-            except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError):
-                continue
-            self.rows[task] = self._facts[task] = fact
-
     def _row(self, task):
         task = validate_task_id(task)
         if task not in self.rows:
@@ -387,7 +349,6 @@ class DriveUse:
             # proving a link. The mover's signature selection sees it too.
             raise _Hold(RELATED_UNKNOWN)
         self._reuse_rows({logical, *selected.members})
-        self._prefetch({logical, *selected.members})
 
         def load(task):
             return found.row if (found := self._row(task)) is not None else None
