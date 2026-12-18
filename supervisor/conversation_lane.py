@@ -286,6 +286,7 @@ def _placement_waiting(meta: Dict[str, Any]) -> bool:
 
 
 _STOPS_READ: tuple = (None, ({}, []))
+_STOP_PROJECTION_UNREADABLE = object()
 
 
 def _stop_projection_identity() -> tuple:
@@ -295,8 +296,10 @@ def _stop_projection_identity() -> tuple:
     path = _intents_path_read(_pool().DRIVE_ROOT)
     try:
         return path, file_identity(path.stat())
+    except FileNotFoundError:
+        return path, None
     except OSError:
-        return path, None  # absent: no intent, nothing read
+        return path, _STOP_PROJECTION_UNREADABLE  # the canonical reader discloses the failure
 
 
 def _held_by_a_stop(rows: List[Dict[str, Any]], *, projection: tuple | None = None) -> set:
@@ -314,8 +317,12 @@ def _held_by_a_stop(rows: List[Dict[str, Any]], *, projection: tuple | None = No
     from ouroboros.cancel_intents import read_active_intents
 
     identity = _stop_projection_identity() if projection is None else projection
+    if projection is None and identity[1] is None:
+        # The tick already proved absence; do not open a missing projection under Q.
+        _STOPS_READ = (None, ({}, []))
+        return set()
     cached_identity, read = _STOPS_READ
-    if cached_identity != identity:
+    if cached_identity != identity or identity[1] is _STOP_PROJECTION_UNREADABLE:
         read = read_active_intents(_pool().DRIVE_ROOT, disclose_corruption=True)
         if read[1] is None:
             log.warning("cancel intents unreadable: awaiting conversation turns start without the Stops it held")
@@ -397,7 +404,7 @@ def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
         if meta.get("_unpublished") and (int(meta.get("attempt") or 1) > 1 or (armed() and published is not None)):
             return
 
-    # Read Stop rows off Q; only recheck the file stamp at the handoff boundary.
+    # Read Stop rows off Q (including a previously absent file); recheck only the stamp under Q.
     # An armed lane can revisit a changed stamp. A first intake with no such lane
     # rereads once instead: the change may belong to an unrelated task.
     for _ in range(2):

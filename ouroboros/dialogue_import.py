@@ -178,7 +178,7 @@ def cutover(root: Any, *, initialize_journal: bool = False) -> Dict[str, Any]:
             with store.name_lock(root, ds.LOCK_NAME, timeout_sec=ds.WAIT_SEC) if tier == store.TIER_NAME \
                     else contextlib.nullcontext():
                 report["journal_selected"] = store_journal.configure_journal(ds.path(root), tier, wait_sec=ds.WAIT_SEC)
-        if ds.meta(root, "cutover") is not None and not _replan_owed(root):
+        if ds.meta(root, "cutover") is not None and not legacy_replan_owed(root, remember_stamp=True):
             report.update(first=False, replanned=False)  # the steady boot: three stats and two meta rows, no listing
             return report
     else:
@@ -206,7 +206,7 @@ def cutover(root: Any, *, initialize_journal: bool = False) -> Dict[str, Any]:
             facts = {"at": utc_now_iso(), **{stream: marks[stream] for stream in ds.STREAMS}}
             ds._set_meta(conn, "cutover" if first else "reconciled", facts)
             stamp, tails = _archive_seen(root)
-            ds._set_meta(conn, "archive_tails", tails)  # what this plan saw (``_replan_owed``)
+            ds._set_meta(conn, "archive_tails", tails)  # what this plan saw (``legacy_replan_owed``)
             ds._set_meta(conn, "archive_stamp", stamp)
             for stream in ds.STREAMS:
                 # A live file rotated into the archive (by this run, or by one a stop interrupted after the
@@ -259,12 +259,12 @@ def _archive_tails(root: pathlib.Path) -> Dict[str, List[Any]]:
     return tails
 
 
-def _replan_owed(root: pathlib.Path) -> bool:
+def legacy_replan_owed(root: pathlib.Path, *, remember_stamp: bool = False) -> bool:
     """After the first cutover a boot plans the chains again only when another body wrote them:
     a non-empty live file (a store-unaware body appended) or archive segments the last plan did
     not see (one rotated them). The archive is listed only after its directory's stamp moved since
     the plan or the last check (one stat against one meta row, whatever the archive holds); a move
-    that brought no segment records the new stamp and costs the next boot nothing. A frozen segment
+    that brought no segment lets cutover remember the stamp; proof readers never write. A frozen segment
     that changed size is found by the import."""
     for stream in ds.STREAMS:
         try:
@@ -279,8 +279,9 @@ def _replan_owed(root: pathlib.Path) -> bool:
     stamp, tails = _archive_seen(root)  # the stamp again, right before the listing it vouches for
     if tails != recorded_tails:
         return True
-    with ds.transaction(root, write=True) as conn:
-        ds._set_meta(conn, "archive_stamp", stamp)
+    if remember_stamp:
+        with ds.transaction(root, write=True) as conn:
+            ds._set_meta(conn, "archive_stamp", stamp)
     return False
 
 

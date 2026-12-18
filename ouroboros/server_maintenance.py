@@ -1518,7 +1518,7 @@ def _run_startup_task_recovery(
             start_held_boot_stops(drive_root, providerless_hold)
 
     try:
-        require_published(drive_root)  # the store is published before any recovery write (P1)
+        boot = require_published(drive_root) or {}  # published before any recovery write (P1)
     except StoreMigrating as exc:
         report["errors"].append("store_not_published")
         log.warning("Startup task recovery deferred: %s", exc)
@@ -1558,6 +1558,11 @@ def _run_startup_task_recovery(
     report["unresolved"].extend(preparations["retained"] + preparations["uncertain"])
     report["errors"].extend(f"preparation:{item}" for item in preparations["errors"])
     report["errors"].extend(intent_errors)
+    boot_report = boot.get("report") or {}
+    if boot_report.get("cancel_latch_recheck_error"):
+        report["errors"].append("cancel_latch_recheck_deferred")  # a new latch hold might not have been recorded
+    if (boot_report.get("question_publications") or {}).get("error"):
+        report["errors"].append("question_publications_deferred")  # a new question hold might not have committed
     excluded = protected | set(report["unresolved"])
     if report["errors"]:
         log.warning("Startup task file recovery has gaps: %s", report)
@@ -1582,13 +1587,8 @@ def _run_startup_task_recovery(
     except Exception:
         report["errors"].append("synthesis_recovery_failed")
         log.warning("Root post-task synthesis recovery at startup failed", exc_info=True)
-    from ouroboros.obligations import members
-    try:
-        report["unresolved"].extend(facts.get("task_id", identity) for identity, facts in members(drive_root, "unknowns").items())
-    except Exception:
-        report["unresolved"].append("*")
-        report["errors"].append("unknown_obligations_unavailable")
-        log.warning("Startup repair gaps unavailable; destructive pruning remains deferred", exc_info=True)
+    from ouroboros.startup_task_files import recheck_recovery_gaps
+    recheck_recovery_gaps(drive_root, report, log=log)
     from ouroboros.server_boot import resume_peer_replies
 
     resume_peer_replies(drive_root)  # their producers are reconciled above

@@ -1191,13 +1191,18 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
     return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
 
 
-def _open_preflight_root(evidence, repo) -> pathlib.Path:
-    temp_root = gate_root(evidence=evidence)
-    from ouroboros.test_evidence import stamp_preflight_owner
+def _open_preflight_root(evidence, repo, ctx=None) -> pathlib.Path:
+    """Publish the sweep's ownership proof before handing out a fresh workspace."""
+    from ouroboros.install_identity import canonical_root
+    from ouroboros.preflight_receipts import canonical_data_root
+    from ouroboros.session_scratch_removal import preflight_keep_binding
+    from ouroboros.test_evidence import preflight_owner_record
 
-    with contextlib.suppress(OSError, ValueError):  # an add requires its own successful stamp before starting
-        stamp_preflight_owner(temp_root.parent, repo=repo)
-    return temp_root
+    owner = preflight_owner_record(repo)
+    task_id = str(getattr(ctx, "task_id", "") or "") or None
+    if store := canonical_data_root(ctx) or (canonical_root() if task_id is None else None):
+        owner["task_keep"] = preflight_keep_binding(store, task_id)
+    return gate_root(evidence=evidence, preflight_owner=(json.dumps(owner) + "\n").encode("utf-8"))
 
 
 def _run_hermetic_pytest(
@@ -1258,7 +1263,7 @@ def _run_hermetic_pytest(
         if evidence is not None:
             evidence["block_cause"] = "source_index"
         return source_index_error
-    temp_root = _open_preflight_root(evidence, repo)
+    temp_root = _open_preflight_root(evidence, repo, ctx)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
@@ -1513,8 +1518,9 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
 
     repo = pathlib.Path(repo_dir).resolve()
     try:
+        from ouroboros.preflight_receipts import canonical_data_root
         from ouroboros.test_evidence import sweep_abandoned_preflight_trees
-        sweep_abandoned_preflight_trees(repo)
+        sweep_abandoned_preflight_trees(repo, data_root=canonical_data_root(ctx))
     except Exception:
         pass
     try:

@@ -944,6 +944,148 @@ def _restart_snapshot(qenv, monkeypatch, *, running: list, pending: list = (), t
 SERVER_STOPPED_CANCEL = "Task cancelled: the server stopped while this task was still running."
 
 
+def _stop_as_saved_before_followup_controls(drive, task_id, intent):
+    path = drive / "state" / "cancel_intents.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["intents"][task_id].pop("followup_stop") == intent["followup_stop"]
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "explicit"])
+def test_watchdog_settles_never_started_cascade_only_after_owing_summary(qenv, monkeypatch, legacy):
+    from time import time
+
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "unstarted-cascade"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+    if legacy:
+        _stop_as_saved_before_followup_controls(drive, task_id, intent)
+    _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": task_id, "type": "task", "chat_id": 1}])
+    assert qenv.q.restore_pending_from_snapshot() == 0
+    assert qenv.q.PENDING == []
+
+    deliveries = []
+    deliver = terminal_delivery.deliver_cascade_summary
+
+    def owe(root, tid, row, outcomes, *, intent):
+        assert ci.active_intent(root, tid, strict=True)["request_id"] == intent["request_id"]
+        assert outcomes[tid] == qenv.q.CANCEL_NOT_FOUND
+        deliveries.append(intent["request_id"])
+        return len(deliveries) > 1 and deliver(root, tid, row, outcomes, intent=intent)
+
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary", owe)
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_FAILED}
+    assert ci.active_intent(drive, task_id, strict=True)["state"] == ci.INTENT_REQUESTED
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    assert load_task_result(drive, task_id, strict=True) is None
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {}
+    assert deliveries == [intent["request_id"]] * 2
+    rows = [json.loads(s) for s in (drive / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    relevant = [r for r in rows if r.get("task_id") == task_id]
+    handoff, = [i for i, r in enumerate(relevant) if r.get("type") == "terminal_delivery_handoff"]
+    settle, = [i for i, r in enumerate(relevant) if r.get("type") == "cancel_intent" and r.get("event") == "settled"]
+    assert handoff < settle and relevant[settle]["outcome"] == ci.SETTLED_NOT_FOUND
+
+
+def test_cascade_root_published_after_miss_is_not_retired_as_absent(qenv, monkeypatch):
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "late-cascade-root"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+
+    def publish(*_args, **_kwargs):
+        write_task_result(drive, task_id, STATUS_COMPLETED, result="winner")
+        return True
+
+    with monkeypatch.context() as gap:
+        gap.setattr(terminal_delivery, "deliver_cascade_summary", publish)
+        assert qenv.tl.cancel_task_by_id(task_id) is False
+    winner = load_task_result(drive, task_id, strict=True)
+    assert winner["status"] == STATUS_COMPLETED and winner["result"] == "winner"
+    assert "followup_stop" not in winner
+    assert ci.active_intent(drive, task_id, strict=True)["request_id"] == intent["request_id"]
+    assert qenv.tl.cancel_task_by_id(task_id)
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    assert load_task_result(drive, task_id, strict=True)["followup_stop"] == intent["followup_stop"]
+
+
+def test_cascade_not_found_from_presence_miss_is_not_root_absence(qenv, monkeypatch):
+    from ouroboros import presence_runner
+    from ouroboros.task_status import execution_owner_record
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "presence-root-at-custody-miss"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+    finish_miss = qenv.tl._finalize_cancel_intent_on_miss
+    published = []
+
+    def author_publishes_before_miss_recheck(q, tid, **kwargs):
+        write_task_result(drive, tid, STATUS_RUNNING,
+                          execution_owner=execution_owner_record(drive, {"id": tid}, "presence"))
+        published.append(load_task_result(drive, tid, strict=True))
+        return finish_miss(q, tid, **kwargs)
+
+    monkeypatch.setattr(qenv.tl, "_finalize_cancel_intent_on_miss", author_publishes_before_miss_recheck)
+    monkeypatch.setattr(presence_runner, "presence_execution_witness", lambda tid, **_: tid == task_id)
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary",
+                        lambda *_a, **_k: pytest.fail("the Presence author still owns the root"))
+    assert qenv.tl.cancel_task_by_id(task_id) is False
+    assert published == [load_task_result(drive, task_id, strict=True)]
+    assert ci.active_intent(drive, task_id, strict=True)["request_id"] == intent["request_id"]
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "explicit"])
+def test_watchdog_retries_single_stop_after_busy_followup_transfer(qenv, monkeypatch, legacy):
+    from time import time
+
+    from ouroboros import store, task_store
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "single-completed-before-custody"
+    write_task_result(drive, task_id, "scheduled")
+    intent = ci.request_cancel(drive, task_id, source="http_single", stop_action_id="one-press")
+    write_task_result(drive, task_id, STATUS_COMPLETED, result="natural completion")
+    before = load_task_result(drive, task_id, strict=True)
+    if legacy:
+        _stop_as_saved_before_followup_controls(drive, task_id, intent)
+    monkeypatch.setattr(terminal_delivery, "deliver_miss_lane_outcome", lambda *_a, **_k: True)
+
+    patch_document = task_store.patch_document
+    claims = []
+
+    def transfer_with_contention(root, tid, mutator, **kwargs):
+        def maybe_busy(result):
+            updated = mutator(result)
+            if tid == task_id and updated and updated.get("followup_stop") != result.get("followup_stop"):
+                claims.append(ci.active_intent(root, tid, strict=True))
+                if len(claims) == 1:
+                    raise store.StoreBusy("synthetic contention on the schedule control transfer")
+            return updated
+
+        return patch_document(root, tid, maybe_busy, **kwargs)
+
+    monkeypatch.setattr(task_store, "patch_document", transfer_with_contention)
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_ALREADY_SETTLED}
+    retry = ci.active_intent(drive, task_id, strict=True)
+    assert retry["state"] == ci.INTENT_REQUESTED and "claim_pid" not in retry
+    assert (retry["request_id"], retry["generation"]) == (intent["request_id"], claims[0]["generation"])
+    assert load_task_result(drive, task_id, strict=True) == before
+
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_ALREADY_SETTLED}
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    first, second = claims
+    assert first["request_id"] == second["request_id"] == intent["request_id"]
+    assert second["generation"] == first["generation"] + 1
+    after = load_task_result(drive, task_id, strict=True)
+    assert after["followup_stop"] == ({"control_id": intent["request_id"]} if legacy else intent["followup_stop"])
+    assert (after["status"], after["result"]) == (before["status"], before["result"])
+
+
 def test_snapshot_restore_fences_a_surviving_running_row_for_custody(qenv, monkeypatch):
     """Q11=A: work the window killed ends as Cancelled — through the ONE settle
     owner. Restore only mints the durable intent; the terminal write, the kill and

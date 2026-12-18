@@ -155,24 +155,18 @@ def bulky_temp_dir(prefix: str, suffix: str = "", *, repo=None) -> Path:
     (``disposable_parent_problem``): a refused bulky parent yields to the former, a refused former is never the
     fallback, both refused raise ``OSError``."""
     primary, chosen = default_temp_parent(), bulky_temp_parent()
-
-    def allocate(parent: Path) -> Path:
-        return Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=parent)).resolve()
-
     if repo is not None:
         if disposable_parent_problem(chosen, repo):
+            chosen = primary
             if problem := disposable_parent_problem(primary, repo):
                 raise OSError(f"the default temp parent {primary} {problem}")
-            return allocate(primary)
-        if chosen != primary and disposable_parent_problem(primary, repo):
-            return allocate(chosen)  # a failed allocation there is not retried in the refused former one
-    made = None
-    if chosen != primary:
-        try:
-            made = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=chosen)
-        except OSError:
-            pass  # nothing was made: the former parent once
-    if made is None:
+        elif chosen != primary and disposable_parent_problem(primary, repo):
+            primary = chosen  # never retry in a refused former parent
+    try:
+        made = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=chosen)
+    except OSError:
+        if chosen == primary:
+            raise
         made = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=primary)
     return Path(made).resolve()  # a failure from here on is the caller's, with this one directory made
 
@@ -409,10 +403,36 @@ def new_scratch_identity(container) -> dict:
 
 def write_scratch_marker(container, nonce) -> None:
     """Publish a new local allocation's marker, before any workspace is handed out."""
-    with (Path(container) / SCRATCH_CONTAINER_MARKER).open("xb") as stream:
-        stream.write((nonce + "\n").encode("ascii"))
-        stream.flush()
-        os.fsync(stream.fileno())
+    _stage_scratch(Path(container), (nonce + "\n").encode("ascii"))
+
+
+def _stage_scratch(container: Path, nonce: bytes | None = None, *, preflight_owner: bytes | None = None) -> dict | None:
+    """Write the session marker, or issue a new gate's markers and workspace when no nonce was supplied."""
+    gate = nonce is None
+    undo = [container.rmdir] if gate else []  # Only a fresh, empty gate container may go.
+    try:
+        identity = new_scratch_identity(container) if gate else None
+        if identity is not None:
+            nonce = (identity["nonce"] + "\n").encode("ascii")
+        markers = {container / SCRATCH_CONTAINER_MARKER: nonce}
+        if gate:
+            markers[container / PREFLIGHT_OWNER_MARKER] = preflight_owner or f'{{"pid": {os.getpid()}}}\n'.encode("utf-8")
+        for marker, contents in markers.items():
+            with marker.open("xb") as stream:
+                undo.append(marker.unlink)  # A refused exclusive create owns no file to unlink.
+                stream.write(contents)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if gate:
+            (container / SCRATCH_WORKSPACE).mkdir()
+    except OSError:
+        for remove in reversed(undo):
+            try:
+                remove()
+            except OSError:
+                pass  # Best effort: preserve the original preparation error.
+        raise
+    return identity
 
 
 # Explicit diagnostic destinations accepted by existing test producers. They
@@ -875,25 +895,18 @@ def owned_process_temp():
     return temp
 
 
-def gate_root(*, evidence=None) -> Path:
+def gate_root(*, evidence=None, preflight_owner: bytes | None = None) -> Path:
     """One gate run's fresh root. A gate a test run starts lives beneath that run's owner, whose release
     covers what it leaves, and short: the deepest listener stays inside AF_UNIX's limit. A top-level
     gate has the same ``obs-*`` container and outside marker as session scratch; its per-run evidence
     carries the issued identity to ``test_evidence.finish_gate``, never a later read of an unknown folder.
     Debug retention holds the root before anything runs (a test's folder goes unless its root is held)."""
-    nested = owned_process_temp()
-    if nested is not None:
-        root = nested.resolve()  # its outer owner already holds and releases the entire allocation
+    if (root := owned_process_temp()) is not None:
+        root = root.resolve()  # its outer owner already holds and releases the entire allocation
     else:  # its former parent as ever, whatever Git tree holds it; the disk alternate only outside Git (disk_alternate)
         container = bulky_temp_dir("obs-preflight-")
-        identity = new_scratch_identity(container)
-        write_scratch_marker(container, identity["nonce"])
-        with (container / PREFLIGHT_OWNER_MARKER).open("xb") as stream:
-            stream.write((f'{{"pid": {os.getpid()}}}\n').encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        identity = _stage_scratch(container, preflight_owner=preflight_owner)
         root = container / SCRATCH_WORKSPACE
-        root.mkdir()
         if evidence is not None:
             evidence["scratch_ownership"] = identity
     if os.environ.get("OUROBOROS_PREFLIGHT_KEEP") == "1":

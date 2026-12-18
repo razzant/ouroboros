@@ -192,6 +192,79 @@ def test_delete_cancels_orphan_child_without_a_live_root(tmp_path, isolated_proj
     _wait_for_lifecycle(tmp_path, "orph", "tombstoned")
 
 
+@pytest.mark.parametrize("remaining", ["both", "child", "neither", "before-roots", "refused-before-roots"],
+                         ids=["queued-replica", "child-after-census", "finished-after-census",
+                              "root-gone-before-selection", "root-gone-and-intent-refused"])
+def test_delete_records_cascade_for_a_completed_root_with_a_queued_replica(
+    tmp_path, isolated_project_queue, monkeypatch, remaining,
+):
+    from ouroboros import cancel_intents
+    from ouroboros.projects_registry import begin_project_deletion, create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue_transitions, task_lifecycle, terminal_delivery, workers
+
+    q = isolated_project_queue.queue
+    project = create_project(tmp_path, "replica-room", name="Replica")
+    isolated_project_queue.pending.extend([
+        {"id": "finished-root", "project_id": "replica-room"},
+        {"id": "still-queued", "parent_task_id": "finished-root", "root_task_id": "finished-root"},
+        {"id": "unrelated", "project_id": "other-room"},
+    ])
+    write_task_result(tmp_path, "finished-root", "completed", result="Its own answer")
+    write_task_result(tmp_path, "still-queued", "scheduled", parent_task_id="finished-root", root_task_id="finished-root")
+    completed = load_task_result(tmp_path, "finished-root", strict=True)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    monkeypatch.setattr(q, "cancel_task_by_id", task_lifecycle.cancel_task_by_id)
+    monkeypatch.setattr(q, "persist_queue_snapshot", lambda **_kw: None)
+    monkeypatch.setattr(q, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+    monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})
+    summaries = []
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary", lambda _drive, tid, *_a, **_kw: summaries.append(tid) or True)
+    if remaining in {"before-roots", "refused-before-roots"}:
+        settled = queue_transitions._settled_status
+
+        def finish_before_root_selection(drive, task_id):
+            if task_id == "finished-root":
+                q.PENDING[:] = [row for row in q.PENDING if row["id"] != task_id]
+            return settled(drive, task_id)
+
+        monkeypatch.setattr(queue_transitions, "_settled_status", finish_before_root_selection)
+    if remaining in {"child", "neither", "refused-before-roots"}:
+        record = cancel_intents.request_cancel
+
+        def finish_before_request(*args, **kwargs):
+            # The Project is discoverable only through the root's queue row.
+            q.PENDING[:] = [row for row in q.PENDING if row["id"] != "finished-root"]
+            if remaining == "neither":
+                q.PENDING[:] = [row for row in q.PENDING if row["id"] != "still-queued"]
+                write_task_result(tmp_path, "still-queued", "completed", result="Child finished too")
+            if remaining == "refused-before-roots":
+                raise OSError("synthetic intent write failure")
+            return record(*args, **kwargs)
+
+        monkeypatch.setattr(cancel_intents, "request_cancel", finish_before_request)
+
+    begin_project_deletion(tmp_path, "replica-room")
+    task_lifecycle.run_project_deletion(tmp_path, "replica-room", project["chat_id"])
+
+    assert not cancel_intents.active_intents(tmp_path, strict=True)
+    assert load_task_result(tmp_path, "finished-root", strict=True) == completed
+    if remaining == "refused-before-roots":
+        from ouroboros.projects_registry import get_reserved_project
+
+        room = get_reserved_project(tmp_path, "replica-room")
+        assert room["lifecycle"] == "deleting" and "cancel_intent_write_failed" in room["delete_error"]
+        assert load_task_result(tmp_path, "still-queued", strict=True)["status"] == "scheduled"
+        assert [row["id"] for row in q.PENDING] == ["still-queued", "unrelated"] and not summaries
+        return
+    _wait_for_lifecycle(tmp_path, "replica-room", "tombstoned")
+    assert [row["id"] for row in q.PENDING] == ["unrelated"]
+    assert load_task_result(tmp_path, "still-queued", strict=True)["status"] == (
+        "completed" if remaining == "neither" else "cancelled")
+    assert summaries == ([] if remaining == "neither" else ["finished-root"])
+
+
 def test_delete_failure_stays_fenced_with_visible_error(tmp_path, isolated_project_queue, monkeypatch):
     from ouroboros.projects_registry import begin_project_deletion, create_project, get_reserved_project
 
@@ -232,7 +305,7 @@ def test_bindings_the_store_cannot_read_fail_the_deletion_instead_of_tombstoning
     row = get_reserved_project(tmp_path, "busy-room")
     assert row["lifecycle"] == "deleting" and "StoreMigrating" in row["delete_error"]
     heal_bindings(tmp_path)
-    assert isolated_project_queue.lifecycle._live_project_task_ids(tmp_path, "busy-room") == ["bound-root"]
+    assert isolated_project_queue.lifecycle._live_project_tasks(tmp_path, "busy-room")[1] == {"bound-root"}
 
 
 def test_supervisor_retries_deleting_project_with_prior_error(

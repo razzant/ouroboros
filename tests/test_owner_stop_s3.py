@@ -390,30 +390,89 @@ def test_descendant_custody_failure_never_arms_the_root_final_turn(
     assert "owner_stop_descendants_pending" in forensic
 
 
+@pytest.mark.parametrize("case", ["lost-send", "already-delivered", "evicted", "evicted-other-room", "evicted-other-attempt",
+                                  "silent", "parent-handoff"])
 def test_completed_retry_leaf_settles_logical_cascade_without_duplicate_summary(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, case,
 ):
+    from ouroboros import headless
     from supervisor import task_lifecycle as lifecycle
+    from supervisor import terminal_delivery as delivery
 
     root_id, leaf_id = "complete-root", "complete-leaf"
-    _write_root_retry_pair(tmp_path, root_id, leaf_id)
+    if case == "parent-handoff":
+        root_id = leaf_id
+        write_task_result(tmp_path, "parent-wrap", "running")
+        write_task_result(tmp_path, leaf_id, "running", delegation_role="subagent", parent_task_id="parent-wrap")
+    else:
+        _write_root_retry_pair(tmp_path, root_id, leaf_id)
     _isolate_queue(monkeypatch, tmp_path)
     intent = _graceful_intent(tmp_path, root_id, scope=ci.SCOPE_CASCADE)
-    write_task_result(tmp_path, leaf_id, "completed", result="final answer")
+    answer = {"result": "final answer", "chat_id": 77, "task_attempt": 2, "terminal_origin": "model_final"}
+    if case == "lost-send":
+        child = headless.prepare_task_drive(tmp_path, leaf_id, "empty")
+        write_task_result(tmp_path, leaf_id, "running", child_drive_root=str(child), task_attempt=2)
+        write_task_result(child, leaf_id, "completed", **answer)
+    else:
+        terminal = write_task_result(tmp_path, leaf_id, "completed", wake_silent=case == "silent", **answer)
+    expected_id = delivery.delivery_id_for(leaf_id, answer["result"])
+    if case == "already-delivered":
+        assert delivery.register_delivery(tmp_path, expected_id)
+    if case.startswith("evicted"):
+        from ouroboros import terminal_outbox
+        from ouroboros.project_completion_facts import projected_delivery
+        from ouroboros.terminal_time import task_attempt_witness
+
+        # The card kept the send address; the temporary answer binding was already consumed.
+        attempt = 1 if case == "evicted-other-attempt" else 2
+        sent = {"chat_id": 78 if case == "evicted-other-room" else 77, "delivery_id": expected_id}
+        kept = write_task_result(tmp_path, leaf_id, "completed", canonical_terminal_projection={
+            "attempt": {**task_attempt_witness(terminal), "task_attempt": attempt}, "task_attempt": attempt,
+            "answer_sent_to": sent,
+        })
+        if attempt == 2:
+            assert projected_delivery(kept) == {"state": "delivered", **sent}
+        monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
+        assert delivery.register_delivery(tmp_path, expected_id, strict=True)
+        assert delivery.register_delivery(tmp_path, "later", strict=True)
+        assert not delivery.already_delivered(tmp_path, expected_id)
     summaries = []
     monkeypatch.setattr(
         "supervisor.terminal_delivery.deliver_cascade_summary",
         lambda *_args, **_kwargs: summaries.append(1) or True,
     )
 
-    outcomes = lifecycle.sweep_cancel_intents(
-        now=ostop._requested_ts(intent) + 11.0,
-    )
+    def sweep():
+        return lifecycle.sweep_cancel_intents(now=ostop._requested_ts(intent) + 11.0)
 
-    assert outcomes == {root_id: lifecycle.CANCEL_CANCELLED}
+    if case == "lost-send":
+        attempts = []
+
+        def fail_registration(_root, event):
+            attempts.append(event["delivery_id"])
+            return False  # registration and live send were lost; the canonical terminal survives
+
+        with monkeypatch.context() as fault:
+            fault.setattr(delivery, "register_pending_delivery", fail_registration)
+            assert sweep() == {root_id: lifecycle.CANCEL_FAILED}
+        assert attempts == [expected_id] and not summaries
+        assert ci.active_intent(tmp_path, root_id)["request_id"] == intent["request_id"]
+        assert load_task_result(tmp_path, leaf_id, strict=True)["result"] == answer["result"]
+        assert not delivery.pending_deliveries(tmp_path, strict=True)
+
+    assert sweep() == {root_id: lifecycle.CANCEL_CANCELLED}
     assert summaries == []
     assert ci.active_intent(tmp_path, root_id) is None
     assert load_task_result(tmp_path, leaf_id)["status"] == "completed"
+    pending = delivery.pending_deliveries(tmp_path, strict=True)
+    if case in {"lost-send", "evicted-other-room", "evicted-other-attempt"}:
+        owed, = pending
+        assert (owed["delivery_id"], owed["task_id"], owed["task_attempt"], owed["chat_id"], owed["text"]) == (
+            expected_id, leaf_id, 2, 77, answer["result"],
+        )
+    else:
+        assert not pending
+    assert not sweep() and delivery.pending_deliveries(tmp_path, strict=True) == pending
     assert not lifecycle.task_subtree_is_live(root_id, ignore_intents=True)
     forensic = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "owner_stop_summary_suppressed" in forensic

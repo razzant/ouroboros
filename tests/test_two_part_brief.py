@@ -550,7 +550,7 @@ TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbat
     ('supervisor/direct_roots.py', 'direct_roots.py — retired: old file folded/removed at boot (§5)'),
     ('ouroboros/agent_startup_checks.py', 'agent_startup_checks.py — boot health (warning-only) and self-restart host adoption (§2)'),
     ('ouroboros/evolution_checkpoints.py', 'evolution_checkpoints.py, evolution_fingerprint.py — append-only campaign checkpoints; canonical objective repeat fingerprint'),
-    ('ouroboros/cancel_intents.py', 'cancel_intents.py — sole ingress `request_cancel`, durable projection, claim fencing, fail-closed reads (§5; §10.14–15)'),
+    ('ouroboros/cancel_intents.py', 'cancel_intents.py, cancel_retry_lineage.py — ingress, fenced claims and reciprocal retry proof (§5; §10.14–15)'),
     ('ouroboros/local_custody_repair.py', 'local_custody_repair.py, custody_owed.py — ended claims retire on proof; unwritten facts stay owed (§6 Owner Continue)'),
     ('ouroboros/custody_owed.py', 'local_custody_repair.py, custody_owed.py — ended claims retire on proof; unwritten facts stay owed (§6 Owner Continue)'),
     ('ouroboros/_usage_settlement.py', '_usage_settlement.py — usage/price evidence projected outside ledger tx (§6 Budget tracking)'),

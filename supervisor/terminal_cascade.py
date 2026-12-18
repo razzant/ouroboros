@@ -24,6 +24,7 @@ def _td():
 
 def deliver_cascade_summary(
     drive_root: Any, task_id: str, root_task_row: Dict[str, Any], outcomes: Dict[str, str],
+    *, intent: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """ONE chat message for a settled cascade: root salvage + children digest.
 
@@ -42,8 +43,8 @@ def deliver_cascade_summary(
     content may differ (children settled meanwhile), and a content-derived id
     would deliver a second summary; the intent-derived id dedups it through
     the delivered registry, while a LATER separate cancel request (new
-    request_id) legitimately delivers its own. Falls back to the content id
-    when no intent row exists (direct internal callers).
+    request_id) legitimately delivers its own. Settlement passes its checked
+    row; direct callers without a recorded intent use a content id.
 
     Returns whether the summary is DURABLY accounted for (GR4-1): owed /
     already delivered / consciously handed off. ``False`` = the owed
@@ -58,10 +59,8 @@ def deliver_cascade_summary(
         from ouroboros.task_results import load_task_result
         from ouroboros.task_status import SETTLED_STATUSES
 
-        try:
+        if intent is None:
             intent = active_intent(pathlib.Path(drive_root), task_id) or {}
-        except Exception:
-            intent = {}
         stop = (task_id, str(intent.get("request_id") or ""))
         physical_task_id, _pred_ids, retry_root_ids = resolve_receipt_target(
             pathlib.Path(drive_root), task_id, stop=stop,
@@ -142,61 +141,31 @@ def deliver_cascade_summary(
                 or root_result
             )
         root_status = str(root_result.get("status") or "")
-        salvage_path = (
-            preserved_salvage_path(pathlib.Path(drive_root), physical_task_id)
-            or preserved_salvage_path(pathlib.Path(drive_root), task_id)
-        )
+        # The same attempt owns both its words and whether they can be previewed.
+        completed_result = root_result if root_status == "completed" else None
+        root = pathlib.Path(drive_root)
+        salvage_path = "" if completed_result is not None else (preserved_salvage_path(root, physical_task_id)
+                                                               or preserved_salvage_path(root, task_id))
         salvage_text = ""
-        if root_status == "completed":
-            # Completion-wins root: its own completed result is the answer.
-            salvage_text = str(root_result.get("result") or "")
-        elif salvage_path:
+        if salvage_path:
             try:
                 salvage_text = pathlib.Path(salvage_path).read_text(encoding="utf-8")
             except Exception:
                 salvage_text = ""
         # A partial digest census rides the summary's own receipt and words; Wrap up's row already names it.
         summary_gap = "" if wrap_up else membership_gap
-        delivery_id = ""
-        try:
-            from ouroboros.cancel_intents import active_intent
-
-            intent = active_intent(pathlib.Path(drive_root), task_id) or {}
-            if intent.get("request_id"):
-                delivery_id = f"cascade:{task_id}:{intent['request_id']}"
-        except Exception:
-            log.debug("cascade delivery-id intent read failed for %s", task_id, exc_info=True)
-        event = _td().build_unreviewed_salvage_event(
-            pathlib.Path(drive_root),
-            root_task_row or root_result,
-            task_id,
-            outcome=_cascade_root_outcome(root_status),
-            salvaged_text=salvage_text,
-            preserved_path=salvage_path,
-            children=children,
-            membership_gap=summary_gap,
-            settled_status=root_status,
-            delivery_id=delivery_id,
-        )
+        delivery_id = f"cascade:{task_id}:{stop[1]}" if stop[1] else ""
+        target = (root, root_task_row or root_result, task_id)
+        summary = dict(outcome=_cascade_root_outcome(root_status), salvaged_text=salvage_text,
+                       preserved_path=salvage_path, children=children, membership_gap=summary_gap,
+                       settled_status=root_status, delivery_id=delivery_id, completed_result=completed_result)
+        event = _td().build_unreviewed_salvage_event(*target, **summary)
         # GR4-1: register the owed row FIRST so the accounting result is
         # observable; deliver_unreviewed_salvage re-registers idempotently.
         owed = True
         if event is not None:
-            owed = _td().register_pending_delivery(pathlib.Path(drive_root), event)
-        _td().deliver_unreviewed_salvage(
-            pathlib.Path(drive_root),
-            root_task_row or root_result,
-            task_id,
-            outcome=_cascade_root_outcome(root_status),
-            salvaged_text=salvage_text,
-            preserved_path=salvage_path,
-            children=children,
-            membership_gap=summary_gap,
-            # GR2-12: the typed root status decides the completed-vs-salvage
-            # framing; the prose in ``outcome`` is presentation only.
-            settled_status=root_status,
-            delivery_id=delivery_id,
-        )
+            owed = _td().register_pending_delivery(root, event)
+        _td().deliver_unreviewed_salvage(*target, **summary)
         return owed
     except Exception:
         log.warning("Cascade summary delivery failed for %s", task_id, exc_info=True)

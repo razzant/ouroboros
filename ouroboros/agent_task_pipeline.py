@@ -934,12 +934,10 @@ def emit_task_results(
     execution_status = str((outcome_axes.get("execution") or {}).get("status") or "")
     reason_code = str(loop_outcome.get("reason_code") or "")
     if reason_code == REASON_OWNER_REQUESTED_FINALIZATION:
-        # Which stop the owner pressed rides the terminal it ended: this frame, the stored result
-        # (terminal_result_fields) and their readers. The loop's one reason covers both buttons.
-        from supervisor.owner_stop import owner_stop_origin
+        # One loop reason covers both buttons. Keep the cause and its owner through result storage.
+        from supervisor.owner_stop import owner_stop_terminal_fields
 
-        if stop_origin := owner_stop_origin(custody_root, str(task.get("id") or "")):
-            usage["cancel_origin"] = stop_origin
+        usage.update(owner_stop_terminal_fields(custody_root, str(task.get("id") or "")))
     # Pre-store carriers state the status observed now, as the outbox stamp does (a later race may differ).
     from ouroboros.delegate_resume import answer_publication
     publication = answer_publication(ctx)

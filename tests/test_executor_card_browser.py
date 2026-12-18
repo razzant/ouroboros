@@ -526,7 +526,7 @@ class SelectionProducers:
         patch.setattr(workers, 'get_event_q', lambda *_a, **_k: SimpleNamespace(put=emitted.append))
         patch.setattr(task_lifecycle, 'CANCELLED_ROOT_FENCES', {}, raising=False)
         patch.setattr(task_lifecycle, '_ACTIVE_CASCADE_FENCES', {}, raising=False)
-        cancel_intents.request_cancel(self.data, tid, source='http_single')
+        cancel_intents.request_cancel(self.data, tid, source='http_cascade', scope=cancel_intents.SCOPE_CASCADE)
         assert task_lifecycle.cancel_task_by_id(tid) and queue.PENDING == [] and queue.RUNNING == {}
         [done] = [event for event in emitted if event.get('type') == 'task_done']
         assert '_files_prepared_attempt' not in done, done
