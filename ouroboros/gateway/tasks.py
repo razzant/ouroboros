@@ -793,10 +793,10 @@ _TASKS_LIST_MAX_LIMIT = 500
 
 
 def _compact_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact LIST projection: drop megabyte evidence/custody carriers while preserving summary fields."""
+    """Present one effective task result as a public list row."""
     from ouroboros.gateway.task_list_projection import compact_list_row
 
-    return short_gist(compact_list_row(row))
+    return short_gist(compact_list_row(row, project_public=True))
 
 
 def _tasks_list_payload(
@@ -830,15 +830,15 @@ def _tasks_list_payload(
         rows.sort(key=lambda item: str(item.get("ts") or ""), reverse=True)
         if limit is not None:
             rows = rows[:limit]
-        return {"tasks": [_compact_list_row(public_task_result(row)) for row in rows],
+        return {"tasks": [_compact_list_row(row) for row in rows],
                 "queue": _queue_snapshot(drive_root)}
     from ouroboros.task_store import documents_by_ids, newest_ids
     # The unfiltered list keeps the raw-``ts`` slice: the newest ``limit`` stored rows, read whole.
     ids = newest_ids(drive_root, limit)
     stored = documents_by_ids(drive_root, ids)
-    rows = [_compact_list_row(public_task_result(effective_task_result(
+    rows = [_compact_list_row(effective_task_result(
         drive_root, stored[task_id], materialize_artifacts=False, _events_index=events_index,
-    ))) for task_id in ids if task_id in stored]
+    )) for task_id in ids if task_id in stored]
     # Re-sort the slice by effective ts: the child-drive merge may have replaced
     # ts, and the response order is the displayed order.
     rows.sort(key=lambda item: str(item.get("ts") or ""), reverse=True)
