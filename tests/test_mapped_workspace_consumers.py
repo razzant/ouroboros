@@ -419,10 +419,10 @@ def test_managed_launch_rechecks_selected_cwd_after_network_inspect(mapped, monk
 
 @pytest.mark.parametrize("mapped", [None, "network-none"], ids=["network-host", "network-none"], indirect=True)
 @pytest.mark.parametrize("consumer", ["command", "service"])
-@pytest.mark.parametrize("state", ["intact", "missing"])
+@pytest.mark.parametrize("state", ["intact", "missing", "publication-fails"])
 def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypatch, consumer, state):
-    from ouroboros import owner_pause, queue_observation, tool_custody, work_domain, workspace_executor
-    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros import _usage_wait, loop_messages, owner_pause, queue_observation, tool_custody, work_domain, workspace_executor
+    from ouroboros.model_wait import task_model_wait_scope
     from ouroboros.tools.tool_context import ToolContext
     from tests._workspace_executor_shared import fake_docker_cli
 
@@ -431,7 +431,8 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
     ctx = ToolContext(repo_dir=mapped.REPO_DIR, drive_root=mapped.DRIVE_ROOT, task_id="retry-cwd",
                       workspace_root=folder, workspace_mode="external")
     network = workspace_executor.executor_ref_from_ctx(ctx).network
-    events = []
+    events, checkpoints = [], []
+    clock = 100.0
     check = workspace_executor.refuse_unusable_launch_folder
 
     def observe_check(source, cwd):
@@ -450,16 +451,27 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
         events.append("lock")
         if events.count("lock") == 1:
             raise owner_pause.LaunchBusy("contention")
-        yield
-        events.append("released")
+        try:
+            yield
+        finally:
+            events.append("released")
 
     def wait_for_lock(delay):
-        assert delay == ACQUISITION_SLICE_SEC and "wait" not in events
+        nonlocal clock
+        assert delay == _usage_wait.ACQUISITION_SLICE_SEC and "wait" not in events
         events.append("wait")
+        clock = 101.0
         if state == "missing":
             folder.rmdir()
 
+    def publish(event_queue, task_id, logs, data):
+        checkpoints.append((event_queue, task_id, logs, data))
+        events.append(data["phase"])
+        if state == "publication-fails" and data["phase"] == "ended":
+            raise OSError("checkpoint sink unavailable")
+
     def docker(cmd, *_args, **_kwargs):
+        nonlocal clock
         if cmd[:3] == ["docker", "inspect", "-f"]:
             events.append("inspect")
             return subprocess.CompletedProcess(cmd, 0, "none\n", "")
@@ -470,6 +482,7 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
         else:
             assert cmd[:3] == ["docker", "exec", "work"] and "cd /work/app || exit $?; " in cmd[-1]
         events.append("spawn")
+        clock = 110.0
         return subprocess.CompletedProcess(cmd, 0, "4321\n", "")
 
     fake_docker_cli(monkeypatch, docker)
@@ -479,6 +492,8 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
     monkeypatch.setattr(tool_custody, "external_handoff", handoff)
     monkeypatch.setattr(owner_pause, "launch_lock", launch_lock)
     monkeypatch.setattr(queue_observation, "_sleep", wait_for_lock)
+    monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(loop_messages, "_emit_checkpoint_event", publish)
 
     def launch():
         if consumer == "command":
@@ -486,16 +501,25 @@ def test_managed_launch_rechecks_selected_cwd_on_presend_retry(mapped, monkeypat
         return workspace_executor.start_service(ctx, name="web", cmd=["true"], host_cwd=folder,
                                                 cwd_root="active_workspace", readiness={}, outputs=[], before_outputs={})
 
-    expected = ["check", *(["inspect"] if network == "none" else []), "handoff", "check", "lock", "wait", "check"]
-    if state == "missing":
-        with pytest.raises(work_domain.WorkDomainRefused, match=r"is unusable \(missing\)") as refused:
-            launch()
-        assert refused.value.process_not_started and not workspace_executor._SERVICES
-        assert events == [*expected, "confirmed"]
-    else:
-        result = launch()
-        assert (result.returncode if consumer == "command" else result["backend_pid"]) == (0 if consumer == "command" else "4321")
-        assert events == [*expected, "lock", "spawn", "released", "confirmed"]
+    expected = ["check", *(["inspect"] if network == "none" else []), "handoff", "check", "lock", "entered", "wait", "check"]
+    with task_model_wait_scope(task={"id": ctx.task_id, "chat_id": 7}, drive_root=mapped.DRIVE_ROOT,
+                               event_queue=None, worker_slot_held=False, owner_control=lambda: None):
+        if state == "missing":
+            with pytest.raises(work_domain.WorkDomainRefused, match=r"is unusable \(missing\)") as refused:
+                launch()
+            assert refused.value.process_not_started and not workspace_executor._SERVICES
+            assert events == [*expected, "ended", "confirmed"]
+        else:
+            result = launch()
+            assert (result.returncode if consumer == "command" else result["backend_pid"]) == (0 if consumer == "command" else "4321")
+            assert events == [*expected, "lock", "spawn", "released", "ended", "confirmed"]
+
+    entered, ended = (data for _, _, _, data in checkpoints)
+    assert entered["episode_id"] == ended["episode_id"] and ended["elapsed_sec"] == 1.0
+    for event_queue, task_id, logs, data in checkpoints:
+        assert (event_queue, task_id, logs) == (None, ctx.task_id, mapped.DRIVE_ROOT / "logs")
+        assert data["checkpoint_kind"] == "usage_lock_wait" and data["chat_id"] == 7
+        assert data["owner_visible"] is True and data["system_type"] == "task_checkpoint"
 
 
 def test_child_inherits_the_direct_chats_address_even_if_the_folder_changes(mapped):

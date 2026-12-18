@@ -1036,18 +1036,22 @@ def launch_admission(source: Any, *, root_resume: Optional[Dict[str, Any]] = Non
             stack.close()
             raise
         return stack, review_admission
-    try:
-        stack, admitted = retry_presend(enter, check=False, controls=caller) if wait else enter()
-    except PhysicalDispatchInterrupted as refused:
-        if dispatch:
-            _start_phase(refused, source)
-        raise
-    with stack, admission_acquisition():
-        token = _REVIEW_ADMISSION.set(admitted)
+    # A successful retry returns the still-held launch lock. Publish the wait's
+    # end only after submission and unlock; diagnostics must not delay that gate.
+    with ExitStack() as wait_reports:
         try:
-            yield
-        finally:
-            _REVIEW_ADMISSION.reset(token)
+            stack, admitted = (retry_presend(enter, check=False, controls=caller,
+                                            defer_wait_close=wait_reports) if wait else enter())
+        except PhysicalDispatchInterrupted as refused:
+            if dispatch:
+                _start_phase(refused, source)
+            raise
+        with stack, admission_acquisition():
+            token = _REVIEW_ADMISSION.set(admitted)
+            try:
+                yield
+            finally:
+                _REVIEW_ADMISSION.reset(token)
 
 
 def tree_member_results(root_drive: Any, root_task_id: str, *, linked: Iterable[str] = (),
