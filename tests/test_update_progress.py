@@ -449,7 +449,7 @@ def test_each_lane_announces_its_repository_step_and_only_the_drain_names_active
         source = inspect.getsource(function)
         assert source.index('update_progress.advance("applying")') < source.index(step), function.__name__
     stop = inspect.getsource(control._stop_repo_writers)
-    drained = stop.index('return [f"active:{label}" for label in blocked]')
+    drained = stop.index("for label in drain_repo_writers()")
     assert drained < stop.index("prepare_owner_wait_handoffs(") < stop.index('update_progress.advance("stopping_workers")')
     assert stop.index('update_progress.advance("stopping_workers")') < stop.index("kill_workers_for_update(")
     assert stop.index('update_progress.advance("stopping_services")') < stop.index("kill_all_services(")
