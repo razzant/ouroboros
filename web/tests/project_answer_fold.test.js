@@ -8,6 +8,9 @@ test('the Project ending, limitation and saved-context label update in place fro
     const { prior, mount } = installDom(), previous = currentPayload();
     try {
         mount.className = 'chat-messages';
+        // Match the real feed's inherited i18n exclusion before its own language pass.
+        const closest = mount.closest.bind(mount);
+        mount.closest = selector => mount.matches(selector) ? mount : closest(selector);
         const incident = 'The provider timed out again on retry.', tail = ' (raw: <vendor_code>)';
         const completionNotice = { phase: 'error', cause: incident + tail, provider_incident: incident,
             undescribed: ['example_new_reason'], salvage: 'Preserved findings.' };
@@ -22,7 +25,7 @@ test('the Project ending, limitation and saved-context label update in place fro
         };
         const system = make('system', 'Stored ending.'), answer = make('assistant', 'The audit is complete.');
         const legacy = make('assistant', 'Legacy answer.', null);
-        syncSavedProjectContext(answer.bubble, true);
+        syncSavedProjectContext(answer.bubble, true, 'original-request');
         const note = answer.bubble.querySelector('.saved-project-context');
         const warning = answer.bubble.querySelector('.project-answer-limitation');
         const outcome = system.body.querySelector('.ui-status'), cause = system.body.querySelector('.project-ending-cause');
@@ -30,6 +33,14 @@ test('the Project ending, limitation and saved-context label update in place fro
         modelChromeOverlay(document, [], [cause]);
         const causeText = cause.firstChild;
         const retained = [[causeText, incident.length + 1, causeText, incident.length + tail.length]];
+        const assertRetainedTail = () => {
+            const [start, from, end, to] = retained[0];
+            assert.equal(cause.firstChild, causeText);
+            assert.equal(start, causeText);
+            assert.equal(end, causeText);
+            assert.equal(causeText.data.slice(from, to), tail.slice(1), 'the kept range still reads the literal tail');
+            assert.equal(to, causeText.data.length, 'the saved endpoint stays in bounds for restoration');
+        };
         details.open = true;
         summary.focus();
         assert.equal(outcome.textContent, 'Failed');
@@ -44,11 +55,11 @@ test('the Project ending, limitation and saved-context label update in place fro
             'An outcome needs your attention': { text: 'Do not translate' }, [incident + tail]: { text: 'Do not translate' } };
         const resay = () => withPassiveLookups(() => resayProjectAnswerChrome(mount, retained));
         applyPayload({ language: 'ru', revision: 1, entries });
+        assert.equal(cause.textContent, incident + tail, 'the global overlay leaves mounted chat text for the room repaint');
         resay();
         assert.equal(outcome.textContent, 'Не удалось');
         assert.equal(cause.textContent, 'Провайдер не ответил.' + tail);
-        assert.equal(cause.firstChild, causeText);
-        assert.equal(causeText.data.slice(retained[0][1], retained[0][3]), tail.slice(1), 'the kept range still reads the literal tail');
+        assertRetainedTail();
         assert.equal(warning.textContent, cause.textContent);
         assert.equal(warning.title, warning.textContent);
         assert.equal(note.textContent, 'Сохранённый контекст.');
@@ -59,14 +70,19 @@ test('the Project ending, limitation and saved-context label update in place fro
         assert.deepEqual(details.children, [summary, line]);
         assert.equal(summary.textContent, 'Записанные сведения');
         assert.equal(line.textContent, 'Причина в записи: example_new_reason');
-        applyPayload({ language: 'ru', revision: 2, entries: { ...entries, [incident]: { text: 'Истекло время ответа.' } } });
+        const longer = 'Время ожидания повторного ответа провайдера истекло.';
+        applyPayload({ language: 'ru', revision: 2, entries: { ...entries, [incident]: { text: longer } } });
         resay();
-        assert.equal(cause.textContent, 'Истекло время ответа.' + tail);
+        assert.equal(cause.textContent, longer + tail);
+        assertRetainedTail();
         assert.equal(warning.title, cause.textContent);
         applyPayload({ language: 'en', revision: 3 });
         resay();
         assert.equal(outcome.textContent, 'Failed');
+        assert.equal(cause.textContent, incident + tail);
+        assertRetainedTail();
         assert.equal(warning.title, incident + tail);
+        assert.equal(answer.bubble.dataset.originId, 'original-request');
         assert.equal(answer.bubble.querySelector('.project-answer-limitation'), warning);
         assert.equal(answer.bubble.querySelector('.saved-project-context'), note);
         assert.equal(answer.bubble.querySelector('.system-message-actions'), answer.actions);

@@ -22,6 +22,7 @@ test('a sender selection names its source separately in the bubble and composer'
         const main = panel.querySelector('.chat-quote-main');
         const head = main.querySelector('.chat-quote-head');
         const words = panel.querySelector('.chat-quote-text');
+        assert.equal(panel.dataset.i18nAuthored, '', 'one overlay boundary covers the jump, sibling excerpt and composer controls');
         assert.equal(main.tagName, 'BUTTON');
         assert.equal(main.querySelector('.chat-quote-text'), null);
         assert.equal(head.children[0].textContent, 'Selected by sender · Source:');
@@ -369,7 +370,7 @@ test('built-in Main and Project destination labels translate while identically s
             const panel = createReplyQuote(input, { formatTime: fixedTime });
             const main = panel.querySelector('.chat-quote-main');
             assert.equal(panel.dataset.away, '1');
-            assert.equal(main.dataset.i18nAuthored, '', 'mixed chrome/authored quote stays outside the DOM overlay');
+            assert.equal(panel.dataset.i18nAuthored, '', 'mixed chrome/authored quote stays outside the DOM overlay');
             assert.equal(panel.querySelector('.chat-quote-room').textContent, `· ${shown}`);
             assert.equal(main.getAttribute('aria-label'),
                 `Ответ на Ouroboros, открывается в ${shown}, 00:37: Which format?`,

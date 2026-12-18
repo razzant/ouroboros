@@ -101,6 +101,11 @@ class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
+    toggleAttribute(name, force = !this.hasAttribute(name)) {
+        if (!force) this.removeAttribute(name);
+        else if (!this.hasAttribute(name)) this.setAttribute(name, '');
+        return Boolean(force);
+    }
     appendChild(node) { return this.insertBefore(node, null); }
     append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
     prepend(...nodes) { const before = this.children[0] || null; nodes.forEach((node) => this.insertBefore(node, before)); }
