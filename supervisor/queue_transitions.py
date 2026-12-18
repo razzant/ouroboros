@@ -921,6 +921,26 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     return bool(task_subtree_live_reason(task_id, ignore_intents=ignore_intents, count_runs=count_runs))
 
 
+def _task_pending_locked(q, task_id: str) -> bool:
+    return any(isinstance(row, dict) and str(row.get("id") or "") == task_id for row in q.PENDING)
+
+
+def _task_running_locked(q, workers, task_id: str) -> bool:
+    return task_id in q.RUNNING or any(worker.busy_task_id == task_id for worker in workers.WORKERS.values())
+
+
+def single_stop_miss_queue_blocked(task_id: str) -> bool:
+    """Check the saved queue, then live ownership of this id: restore may have published it meanwhile."""
+    from supervisor import workers
+    from supervisor.queue_publication import saved_queue_blocks_absence
+
+    if saved_queue_blocks_absence():
+        return True
+    q = _queue_module()
+    with q._queue_lock:
+        return _task_pending_locked(q, task_id) or _task_running_locked(q, workers, task_id)
+
+
 def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True,
                              witnessed_carrier: Optional[Callable[[str, Any], str]] = None) -> str:
     """First live part in queue, synthesis, review, bound-run, intent order; none keeps the 404 contract.
@@ -937,10 +957,7 @@ def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, coun
         def witnessed(tid):
             return witnessed_carrier(tid, q.RUNNING.get(tid)) if witnessed_carrier is not None else ""
 
-        self_pending = any(
-            isinstance(task, dict) and str(task.get("id") or "") == task_id
-            for task in q.PENDING
-        )
+        self_pending = _task_pending_locked(q, task_id)
         live = ([(task_id, "running", witnessed(task_id))] if task_id in q.RUNNING else []) + [
             (row["task_id"], "descendant", witnessed(row["task_id"]) if row["status"] == "running" else "")
             for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
@@ -1211,11 +1228,7 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         checked = ownership.recheck(accessed)
         if checked != UNCHANGED:
             return "store_busy" if checked == BUSY else "liveness_unknown"
-        if task_id in q.RUNNING:
-            return "task_live"
-        if any(
-            worker.busy_task_id == task_id for worker in workers.WORKERS.values()
-        ):
+        if _task_running_locked(q, workers, task_id):
             return "task_live"
         # Direct turns and post-task synthesis still spend after a durable terminal row.
         if workers.direct_chat_turn(task_id) is not None:
@@ -1230,16 +1243,7 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
             retry_target, _retry_settled_status = _live_retry_target_locked(q, task_id, results=ownership)
         except Exception as exc:
             return "store_busy" if isinstance(exc, StoreBusy) or isinstance(exc.__cause__, StoreBusy) else "liveness_unknown"
-        return "task_live" if (
-            retry_target != task_id
-            and (
-                retry_target in q.RUNNING
-                or any(
-                    worker.busy_task_id == retry_target
-                    for worker in workers.WORKERS.values()
-                )
-            )
-        ) else ""
+        return "task_live" if retry_target != task_id and _task_running_locked(q, workers, retry_target) else ""
 
 
 def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
@@ -1269,7 +1273,7 @@ def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
                 raise StoreBusy("ownership re-check found the store busy", reason="contention")
             if reason == "liveness_unknown":
                 return None
-            if reason or any(str(row.get("id") or "") == task_id for row in q.PENDING):
+            if reason or _task_pending_locked(q, task_id):
                 return True
             with q._reap_queue.mutex:
                 jobs = [*q._reap_queue.queue, *task_reaper._deferred_reap_jobs]

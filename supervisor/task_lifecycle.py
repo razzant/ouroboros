@@ -313,19 +313,28 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
         run_observations = _stop_open_tree_runs(q, task_id, cascade_claim)
         if not leaf_settled:
             return False  # an unconfirmed retry leaf is not a diagnosed cooperative wait
-        # UNCONDITIONAL postcondition. For a CASCADE the answer is a property of the
-        # TREE, not a tally of who did the killing: success means nothing of the
-        # subtree is live and nothing refused custody. (A concurrent cascade over
-        # an overlapping subtree may legitimately have done the work — reporting
-        # that as a failure would turn a settled tree into a 503. The endpoint's
-        # own liveness pre-check still answers 404 for a tree that was never live.)
+        from supervisor.cancel_publication import failed_cancel_is_resolved, live_presence_row
+
+        # Restore can publish a held PENDING row without writing a result. Decide the
+        # saved queue first, then take the tree's one live snapshot (including its root).
+        reads = None
+        if all_outcomes.get(task_id) == CANCEL_NOT_FOUND:
+            from supervisor.queue_publication import saved_queue_blocks_absence
+            from supervisor.task_ownership import TaskOwnershipRead
+
+            reads = TaskOwnershipRead(q.DRIVE_ROOT)
+            try:
+                if not reads.load(task_id) and saved_queue_blocks_absence():
+                    return False
+            except Exception:
+                log.warning("Cascade absence could not be confirmed for %s", task_id, exc_info=True)
+                return False
+        # A concurrent cascade may have done the work: judge the tree, not who killed it.
         # PHYSICAL liveness only (GR2-1e): the root's own cascade intent stays
         # open until this very check passes, so counting it would be circular.
         waiting = task_subtree_live_reason(task_id, ignore_intents=True,
                                            **({"witnessed_carrier": observation.witnessed_carrier}
                                               if observation.carriers else {}))
-        from supervisor.cancel_publication import failed_cancel_is_resolved, live_presence_row
-
         # Leaving the live maps does not resolve a refusal; a concurrent teardown
         # must prove both ready terminal files and released custody.
         failed = {
@@ -344,20 +353,18 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
         outcome = CANCEL_CANCELLED
         try:
             root_intent = active_intent(q.DRIVE_ROOT, task_id, strict=True)
-            if all_outcomes.get(task_id) == CANCEL_NOT_FOUND:
+            if reads is not None:
                 from ouroboros.presence_runner import presence_execution_witness
-                from supervisor.task_ownership import TaskOwnershipRead
 
-                # A custody miss also covers an interrupted predecessor or a Presence row.
-                reads = TaskOwnershipRead(q.DRIVE_ROOT)
-                result = reads.load(task_id)
+                # Recheck the signed result; a miss also covers an interrupted predecessor or Presence.
+                result = reads.prepared(task_id)
+                if result:
+                    result = reads.load(task_id)
                 if ((not result or live_presence_row(result))
                         and presence_execution_witness(task_id, drive_root=reads.root) is not False):
                     return False
                 if not result:
-                    from supervisor.queue_publication import saved_queue_blocks_absence
-
-                    if saved_queue_blocks_absence() or task_has_live_ownership(task_id, ownership=reads):
+                    if task_has_live_ownership(task_id, ownership=reads):
                         return False
                     outcome = SETTLED_NOT_FOUND
         except Exception:
@@ -986,8 +993,8 @@ def _cancel_live_retry_successor(
 def _settle_intent(
     q: Any, task_id: str, *, outcome: str, detail: str = "",
     intent: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Settle (remove) the durable intent with its terminal outcome (fail-soft).
+) -> bool:
+    """Report whether this exact claim settled (fail-soft).
 
     Only this custody's exact request and generation fence the write. Cascade
     coverage alone does not let a member settle another claim.
@@ -1004,17 +1011,18 @@ def _settle_intent(
     the same write, keeping the intent watchdog-replayable.
     """
     if not intent or not intent.get("request_id") or type(intent.get("generation")) is not int:
-        return
+        return False
     try:
         from ouroboros.cancel_intents import settle_intent
 
-        settle_intent(
+        return settle_intent(
             q.DRIVE_ROOT, task_id, outcome=outcome, detail=detail,
             expected_generation=intent["generation"], request_id=intent["request_id"],
-        )
+        ) is not None
     except Exception:
         log.debug("cancel-intent settle failed for %s", task_id, exc_info=True)
         _release_intent_claim(q, task_id, error="cancel-intent settlement failed", intent=intent)
+        return False
 
 
 def _release_intent_claim(

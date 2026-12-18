@@ -1241,16 +1241,16 @@ def _finalize_cancel_intent_on_miss(
     ``cancel_requested`` latch file) as cancelled with reconstructed cost.
 
     Three things this lane must NOT do. It must not invent a task: an intent for
-    an id that has no durable result at all names a task that never existed, and
-    fabricating a ``cancelled`` row with $0 for it would put a phantom task in the
-    ledger — it settles as ``not_found`` instead. It must not take a row whose
+    an id with no result may still be in a saved queue. Once absence is proved,
+    settle ``not_found`` instead of fabricating a ``cancelled`` row. It must not take a row whose
     execution owner is a live Presence turn (no supervisor map knows it): that
     settles ``not_found`` too, the row untouched. And it must not bury a child
     that finished: reconcile its verified drive and file debt before the cancelled write.
     Nor does a direct restore fence bury an answer the host already owes or delivered under cancel text and a
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
-    from supervisor.queue_transitions import settled_status_of
+    from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
         SETTLED_ALREADY,
         _active_intent,
@@ -1274,12 +1274,15 @@ def _finalize_cancel_intent_on_miss(
         if not active and not legacy_latch:
             return CANCEL_NOT_FOUND
         if not existing:
-            # No durable row ANYWHERE for this id: nothing was ever scheduled
-            # under it (a mistyped/stale id reaching the cancel ingress). Settle
-            # the intent honestly rather than minting a cancelled task.
-            _settle_intent(q, task_id, outcome="not_found",
-                           detail="no durable task result for this id", intent=intent)
-            return CANCEL_NOT_FOUND
+            # The tree owns its root miss and the summary. The scope CAS also
+            # returns a matching member claim if a single Stop widened meanwhile.
+            cascade = active.get("scope") == SCOPE_CASCADE
+            if not cascade and single_stop_miss_queue_blocked(task_id):
+                _release_intent_claim(q, task_id, error="queue custody unresolved after Stop miss", intent=intent)
+                return CANCEL_FAILED
+            settled = _settle_intent(q, task_id, outcome=SETTLED_NOT_FOUND,
+                                     detail="no durable task result for this id", intent=intent)
+            return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
         if live_presence_row(existing):
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only

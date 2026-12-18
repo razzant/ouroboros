@@ -1067,6 +1067,107 @@ def test_http_cascade_before_saved_queue_restore(qenv, monkeypatch, restart_canc
     assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {}
 
 
+def test_restore_crosses_missing_cascade_stop(qenv, monkeypatch, restart_cancel_queue, cancel_http):
+    from time import time
+
+    from supervisor import ended_work_helpers, queue_publication
+
+    q, drive, tid = qenv.q, qenv.drive, "cascade-crosses-restore"
+    intent = ci.request_cancel(drive, tid, scope=ci.SCOPE_CASCADE, source="http_cascade", stop_action_id="crossed")
+    _stop_as_saved_before_followup_controls(drive, tid, intent)
+    path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+    restart_cancel_queue()
+    blocks = queue_publication.saved_queue_blocks_absence
+    custody_owns = ended_work_helpers.restore_custody_owns
+    restored, faults = [], []
+
+    def fail_once(root, task_id, **kwargs):
+        if task_id == tid and not faults:
+            faults.append(task_id)
+            raise OSError("synthetic restore cancel-authority read failure")
+        return custody_owns(root, task_id, **kwargs)
+
+    def restore_before_observing_saved_queue():
+        # On the old code this point was *after* the final PENDING scan.
+        assert not q._queue_lock._is_owned() and not q.PENDING and not q.RUNNING
+        restored.append(q.restore_pending_from_snapshot())
+        return blocks()
+
+    with monkeypatch.context() as gap:
+        gap.setattr(ended_work_helpers, "restore_custody_owns", fail_once)
+        gap.setattr(queue_publication, "saved_queue_blocks_absence", restore_before_observing_saved_queue)
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": True, "stop_action_id": "crossed"})
+    assert restored == [1] and faults == [tid]
+    assert q.QUEUE_PUBLICATION is not None and blocks() is False
+    [pending] = q.PENDING
+    assert pending["id"] == tid and pending["_cancel_intent_authority_hold"] and not q.RUNNING
+    [saved] = json.loads(path.read_bytes())["pending"]
+    assert saved["task"]["id"] == tid and saved["task"]["_cancel_intent_authority_hold"]
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active and active["request_id"] == intent["request_id"], "restored row lost Stop"
+    assert active["state"] == ci.INTENT_REQUESTED
+    assert response.status_code == 202, response.text
+    assert response.json()["request_id"] == intent["request_id"]
+    assert load_task_result(drive, tid, strict=True) is None
+
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True)["status"] == STATUS_CANCELLED
+
+
+def test_single_stop_before_saved_queue_restore(qenv, monkeypatch, restart_cancel_queue, cancel_http):
+    from time import time
+
+    q, drive, tid = qenv.q, qenv.drive, "saved-rowless-single"
+    path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+    original = path.read_bytes()
+    restart_cancel_queue()
+    payload = {"cascade": False, "stop_action_id": "single-press"}
+
+    first = cancel_http.post(f"/api/tasks/{tid}/cancel", json=payload)
+    intent = ci.active_intent(drive, tid, strict=True)
+    assert intent is not None, "single Stop retired before restore"
+    assert first.status_code == 202 and first.json()["cancel_state"] == "pending", first.text
+    assert first.json()["request_id"] == intent["request_id"] and intent["state"] == ci.INTENT_REQUESTED
+    assert path.read_bytes() == original and not q.PENDING and not q.RUNNING
+
+    write = q.atomic_write_text
+
+    def refuse_snapshot(dest, data, **kwargs):
+        return False if dest == path else write(dest, data, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(q, "atomic_write_text", refuse_snapshot)
+        assert q.restore_pending_from_snapshot() == 0
+        repeated = cancel_http.post(f"/api/tasks/{tid}/cancel", json=payload)
+    assert repeated.status_code == 202 and repeated.json()["request_id"] == intent["request_id"], repeated.text
+    assert ci.active_intent(drive, tid, strict=True)["state"] == ci.INTENT_REQUESTED
+    assert path.read_bytes() == original and not q.PENDING and not q.RUNNING
+
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert json.loads(path.read_bytes())["pending"] == []
+    settle = ci.settle_intent
+
+    def refuse_settlement(root, task_id, **kwargs):
+        if task_id == tid and kwargs["outcome"] == ci.SETTLED_NOT_FOUND:
+            raise OSError("synthetic Stop settlement write refusal")
+        return settle(root, task_id, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ci, "settle_intent", refuse_settlement)
+        assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_FAILED}
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active["request_id"] == intent["request_id"] and active["state"] == ci.INTENT_REQUESTED
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_NOT_FOUND}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True) is None
+
+
 @pytest.mark.parametrize("failure", ["false", "raises"])
 def test_cascade_waits_for_chatless_handoff(qenv, monkeypatch, restart_cancel_queue, cancel_http, failure):
     from time import time
