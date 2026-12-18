@@ -1,7 +1,7 @@
 // Settings → Models owns the placement; this disclosure owns its facts and request lifetime.
 import { fetchJson } from './api_client.js';
 import { fmt, translateString } from './i18n.js';
-import { onSettingsRead, settingsReadSnapshot } from './settings_controls.js';
+import { onSettingsRead, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
 
 export const mainMemoryDisclosure = `<details class="ui-disclosure" data-main-memory hidden>
     <summary class="settings-card-note" data-setting-meta aria-live="polite"></summary>
@@ -104,16 +104,24 @@ export function bindMainMemoryMeter(container, { path, ctx, paint }) {
         const ticket = measuredRead = {};
         const moved = await memoryBudget.refresh(paint(settings) ? settings : null);
         if (ticket !== measuredRead) return;
-        if (moved && !rechecked) { rechecked = true; void read(); return; }
+        if (moved && !rechecked) { rechecked = true; void read({ fresh: true }); return; }
         if (moved) memoryBudget.settingsMoved();
         rechecked = false;
     };
     const offRead = onSettingsRead(adopt);
-    async function read() {
+    async function read({ fresh = false } = {}) {
         if (!onScreen()) return;
         const ticket = requestedRead = {}, before = settingsReadSnapshot();
+        const display = settingsSnapshot();
+        if (display) {
+            const local = paint(display);  // include guarded receipts, but measure only a matching full read
+            if (display !== before) {
+                measuredRead = undefined;
+                if (local) memoryBudget.settingsMoved(); else void memoryBudget.refresh(null);
+            }
+        }
         try {
-            await ctx.readSettings();
+            await ctx.readSettings({ join: !fresh, acceptedOnly: true });
         } catch {
             if (ticket === requestedRead && before === settingsReadSnapshot() && onScreen()) {
                 rechecked = false;
@@ -127,7 +135,7 @@ export function bindMainMemoryMeter(container, { path, ctx, paint }) {
         rechecked = false;
         void memoryBudget.refresh(null);
     };
-    const onShown = (event) => { if (event.detail?.path === path) void read(); else hideMeter(); };
+    const onShown = (event) => { if (event.detail?.path === path && (!event.detail.place || event.detail.place === 'settings')) void read(); else hideMeter(); };
     const onSaved = (event) => { if (event.detail?.source === 'settings-row') void read(); };
     const listeners = [
         [globalThis.window, 'ouro:settings-page-shown', onShown],
