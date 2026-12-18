@@ -377,6 +377,15 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
+    [schedule_request] = by_token["POST /api/schedules"]["request"]["schemas"]
+    schedule = document["schemas"][schedule_request]
+    template = schedule["properties"]["task"]
+    assert schedule["required"] == ["trigger"] and not template.get("required")
+    fields = template["properties"]
+    for field, kind in {"project_id": "string", "chat_id": "integer", "context": "string"}.items():
+        assert fields[field] == {"anyOf": [{"type": kind}, {"type": "null"}]}, field
+    for field in ("text", "description"):
+        assert fields[field] == {"type": "string"}, field
     assert by_token["GET /api/extensions/{skill}/module/{entry:path}"]["path_params"] == ["skill", "entry"]
     assert all(entry["typed"] for entry in document["http"]), "every indexed route publishes its shapes"
     assert by_token["GET /api/reset"]["responses"]["200"]["schemas"] == ["ResetResponse"]

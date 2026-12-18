@@ -13,6 +13,7 @@ from ouroboros.tools.followup import _handle_schedule_followup
 from ouroboros.usage_admission import task_billing_fields
 from supervisor import queue, queue_schedules as schedules
 from supervisor.followup_policy import observed_store, record_restart
+from tests._schedule_inputs import _gateway
 from tests.test_schedule_followup import _ctx
 
 ORIGIN = 'root-1'
@@ -121,6 +122,36 @@ def test_restart_marker_temporarily_fences_but_does_not_hold_healthy_schedules(w
     assert not row(root, related['id']).get('followup_hold')
     record_restart(root, new=True)
     assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+
+
+@pytest.mark.parametrize(('top', 'nested'), [
+    pytest.param({}, {'allowed_resources': {'network': False}}, id='metadata-resources'),
+    pytest.param({'constraints': 'Read only'}, {'objective': 'Old assignment'}, id='metadata-objective'),
+    pytest.param({'deadline_at': DEADLINE}, {'deadline_at': '2098-01-01T00:00:00+00:00'}, id='earlier-deadline'),
+])
+def test_edit_of_related_followup_keeps_both_contract_carriers_when_binding_deadline(world, top, nested):
+    _, root, pending = world
+    registered = register(world)
+    objective, label = 'Check the reconciled ledger', 'Monthly ledger review'
+    with _gateway(root) as client:
+        response = client.post('/api/schedules', json={
+            'id': registered['id'], 'trigger': registered['trigger'], 'task': {
+                'text': objective, 'description': label,
+                'task_contract': top, 'metadata': {'task_contract': nested},
+            },
+        })
+    assert response.status_code == 200 and response.json()['ok'], response.text
+    queue.check_scheduled_tasks()
+    [task] = pending
+    result = load_task_result(root, task['id'])
+    receipt = result['schedule_admission']
+    assert receipt['status'] == 'accepted'
+    deadline = nested.get('deadline_at', DEADLINE)
+    expected = {**nested, **top, 'objective': objective, 'deadline_at': deadline}
+    for admitted in (task, receipt['task'], result):
+        assert admitted['deadline_at'] == deadline
+        assert {key: admitted['task_contract'].get(key) for key in expected} == expected
+        assert admitted['description'] == label
 
 
 def test_refused_restriction_audit_blocks_without_false_persisted_hold(world, monkeypatch):

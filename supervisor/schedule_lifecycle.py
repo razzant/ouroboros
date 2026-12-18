@@ -19,7 +19,7 @@ from ouroboros.schedule_contract import (
     assignment_destination, assignment_excerpt, assignment_history_addresses, assignment_history_refs, assignment_snapshot_key,
     assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, scoped_excerpt_refs,
     uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
-    PLACE_CAPTURE_SHA, PLACE_CARRIER_FIELDS, task_followup_row,
+    PLACE_CAPTURE_SHA,
 )
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
@@ -189,7 +189,7 @@ TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_auth
 
 
 def _stamp_text_authors(current: Optional[Dict[str, Any]], incoming: Dict[str, Any],
-                        supplier: Optional[Dict[str, Any]]) -> None:
+                        supplier: Optional[Dict[str, Any]], *, cleared_context: bool = False) -> None:
     """Record, per text field, who supplied it: separate from the row's work kind and lifecycle writer.
 
     A field whose text this write leaves byte-identical keeps the CURRENT row's record of its supplier,
@@ -204,7 +204,8 @@ def _stamp_text_authors(current: Optional[Dict[str, Any]], incoming: Dict[str, A
     known = ((current or {}).get("task") or {}).get("metadata") or {}
     for field, key in TEXT_AUTHOR_KEYS:
         text = _patch_value(incoming, field)
-        if current is not None and text == _patch_value(current, field):
+        # A removed contract-only fallback can have identical public values on both sides.
+        if current is not None and (field != "context" or not cleared_context) and text == _patch_value(current, field):
             if key in known:
                 metadata[key] = copy.deepcopy(known[key])
             else:
@@ -232,7 +233,9 @@ def _patch_value(record, key):
 def _patched_definition(current, patch):
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.schedule_contract import cron_error, timezone_error
-    from supervisor.followup_policy import normalize_template
+    from supervisor.followup_policy import (
+        followup_definition, normalize_template, preserve_followup_origin, refresh_assignment_text,
+    )
 
     incoming = copy.deepcopy(current)
     note = incoming.get("kind") == "notify"
@@ -273,10 +276,13 @@ def _patched_definition(current, patch):
             incoming["trigger"] = {"type": "once", "run_at": instant.isoformat()}
     elif error := cron_error(trigger.get("expr")):
         raise ScheduleRefused("invalid_template", error)
+    preserve_followup_origin(current, incoming)
     template = normalize_template(incoming)
     _require_template_effort(template)
     if not note:
         incoming["task"] = template
+        if incoming.get("kind") != "note" and followup_definition(current):
+            refresh_assignment_text(incoming)
     changed = sorted(key for key in patch if key != "owner_corpus"
                      and _patch_value(current, key) != _patch_value(incoming, key))
     if "trigger" in changed or "timezone" in changed:
@@ -704,34 +710,38 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                           continuation_of: Optional[Dict[str, Any]] = None,
                           new_resource_intent: Optional[Dict[str, Any]] = None,
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
-                          text_supplier: Optional[Dict[str, Any]] = None, declare: bool = False) -> Dict[str, Any]:
+                          text_supplier: Optional[Dict[str, Any]] = None, declare: bool = False,
+                          default_task_text: str | None = None) -> Dict[str, Any]:
     """Create or replace a scheduled task record.
 
     Returns the stored row plus an ``audit`` field: ``recorded`` when both audit
     facts landed, ``incomplete`` when the change is durable but its outcome
-    record is not. The key rides the RETURNED COPY only — it is never persisted.
+    record is not. ``audit`` and ``ignored_fields`` (owner edits) ride only on
+    the returned copy.
     The occurrence protocol's host facts (``occurrence``, ``hold``,
     ``continuation_of``) are never taken from a payload: ``continuation_of`` is
     set only by the host follow-up path through its own keyword, and an authored
     change clears a wait so the next pass retries at once (#1315).
     ``text_supplier`` is the writing door's account of who supplies the text it
     sends (the owner's Schedules door: ``schedule_api``); without it the template's
-    host-written authors stand (``tools.followup``).
+    host-written authors stand (``tools.followup``). ``new_resource_intent`` is
+    the Schedules door's default for a new row.
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
-    with schedule_table_transaction(root):
-        data = load_schedule_store(root)
-        tasks = list(data.get("tasks") or [])
-        from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
+    from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
+    from supervisor.followup_policy import (
+        HOST_FIELDS, control_guard, followup_definition, normalize_template, policy_view, preserve_followup_origin,
+        preserve_replaced_template_facts, relation_kind, replacement_transaction,
+    )
 
-        incoming = {key: value for key, value in dict(record).items()
-                    if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA)}
-        schedule_id = str(incoming.get("id") or "").strip() or uuid.uuid4().hex[:8]
-        incoming["id"] = schedule_id
-        existing = next((item for item in tasks if str(item.get("id") or "") == schedule_id), None)
+    incoming = {key: value for key, value in dict(record).items()
+                if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA)}
+    schedule_id = str(incoming.get("id") or "").strip() or uuid.uuid4().hex[:8]
+    incoming["id"] = schedule_id
+    replacement = (incoming.get("task") or {}) if text_supplier is not None else {}
+    with replacement_transaction(root, schedule_id, replacement) as (data, tasks, existing, recovered):
         if existing is not None:
             _adopt_stored_row(root, data, existing)
-        from supervisor.followup_policy import HOST_FIELDS, origin_of, normalize_template, policy_view, control_guard, relation_kind
         # Host-only keyword is never populated from a template or public payload.
         for key in HOST_FIELDS:
             incoming.pop(key, None)
@@ -739,18 +749,16 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             for key in HOST_FIELDS:
                 if key in existing:
                     incoming[key] = copy.deepcopy(existing[key])
-            if origin_of(existing):
-                incoming["followup_origin"] = origin_of(existing)
+            preserve_followup_origin(existing, incoming)
         elif host_followup is not None:
             incoming.update(copy.deepcopy(host_followup))
         elif incoming.get("source") != "task_followup":
             incoming["source"] = "owner"
             incoming["followup_relation"] = {"kind": "independent", "revision": uuid.uuid4().hex}
-        elif origin_of(incoming):
-            # Normalization below drops template lineage; keep its provenance.
-            incoming["followup_origin"] = origin_of(incoming)
+        else:
+            preserve_followup_origin(incoming, incoming)
         from ouroboros.consciousness_authority import stamp_schedule_writer
-        from ouroboros.peer_letters import letter_origin, separate_work_refusal
+        from ouroboros.peer_letters import separate_work_refusal
 
         # The record seam: work a letter began writes no independent schedule (refused before stamp, audit and write).
         if relation_kind(incoming) == "independent" and (refusal := separate_work_refusal(writer_metadata,
@@ -760,37 +768,27 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
         incoming["task"] = normalize_template(incoming)
+        # An empty HTTP template defaults to text except when editing a task follow-up,
+        # where only the locked row can tell a retime from a changed fallback.
+        if default_task_text is not None and (existing is None or existing.get("kind") in {"note", "notify"}
+                                              or not followup_definition(existing)):
+            incoming["task"].setdefault("text", default_task_text)
         _require_template_effort(incoming["task"])  # refused before the audit intent: nothing changed
+        ignored_fields, cleared_context = [], False
         if text_supplier is not None:
-            # The owner's door: each field's supplier from the CURRENT row, a changed field this door's;
-            # the words a run carried into the row are the row's, never a caller's copy.
-            _stamp_text_authors(existing, incoming, text_supplier)
-            kept = ((existing or {}).get("task") or {}).get("metadata") or {}
-            keys = ("owner_corpus", *(PLACE_CARRIER_FIELDS if task_followup_row(existing) else ()))
-            if existing and relation_kind(existing) == "related" and letter_origin(existing.get("writer_origin")) is not None:
-                keys += ("root_cost_ceiling_usd",)  # a form may replace the template, not the letter's producer cap
-            if existing is not None and "writer_origin" not in existing:
-                # An old task can have an execution stamp without an assignment author. A public
-                # form does not carry those host facts; take their values (or absence) from disk.
-                keys += ("initiator", "usage_category", "consciousness_autonomy")
-            for key in keys:
-                if key in kept:
-                    incoming["task"]["metadata"][key] = copy.deepcopy(kept[key])
-                else:
-                    incoming["task"]["metadata"].pop(key, None)
-        elif incoming.get("followup_origin"):
+            ignored_fields, cleared_context = preserve_replaced_template_facts(
+                existing, incoming, recovered=recovered)
+            _stamp_text_authors(existing, incoming, text_supplier, cleared_context=cleared_context)
+        elif isinstance(origin := incoming.get("followup_origin"), dict) and origin.get("task_id"):
             # A host follow-up's text is its scheduling task's (the tool stamps it; an older template gains it).
             incoming["task"]["metadata"].setdefault("objective_author", {
-                "kind": "task", "task_id": incoming["followup_origin"]["task_id"]})
-        if new_resource_intent is not None:
-            # The producer may describe a NEW row. Editing an old followup cannot
-            # turn absent intent into self-work; preserve its current evidence.
-            template = dict(incoming.get("task") or {})
-            metadata = dict(template.get("metadata") or {})
-            intent = ((existing.get("task") or {}).get("metadata") or {}).get("resource_intent") if existing else new_resource_intent
+                "kind": "task", "task_id": origin["task_id"]})
+        # A resource default is independent of who supplies the text. It cannot fill a follow-up's missing proof.
+        if new_resource_intent is not None and not followup_definition(existing or incoming):
+            intent = (((existing.get("task") or {}).get("metadata") or {}).get("resource_intent")
+                      if existing is not None else new_resource_intent)
             if intent is not None:
-                metadata.setdefault("resource_intent", dict(intent))
-            incoming["task"] = {**template, "metadata": metadata}
+                incoming["task"]["metadata"].setdefault("resource_intent", copy.deepcopy(intent))
         operation_id = uuid.uuid4().hex[:12]
         action = "edit" if existing is not None else "create"
         audit = {
@@ -814,7 +812,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                          before=existing, **audit)
                 raise
             if (text_supplier is not None and incoming.get("kind") != "notify"
-                    and _assignment_changed(existing, incoming)):
+                    and (cleared_context or _assignment_changed(existing, incoming))):
                 _replace_assignment_words(existing, incoming, [], None)
         if existing is None and isinstance(continuation_of, dict):
             incoming["continuation_of"] = dict(continuation_of)
@@ -841,7 +839,8 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                             before=existing, after=incoming, **audit)
         if not recorded:
             log.error("schedule %s stored but its audit outcome is incomplete", schedule_id)
-        return {**incoming, "audit": "recorded" if recorded else "incomplete"}
+        return {**incoming, "audit": "recorded" if recorded else "incomplete",
+                **({"ignored_fields": ignored_fields} if text_supplier is not None else {})}
 
 
 def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,

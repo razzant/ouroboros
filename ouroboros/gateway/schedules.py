@@ -8,7 +8,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, PRESENCE_BINDING_RELATION_KEY
-from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
+from ouroboros.gateway._helpers import (
+    json_error, json_exception, request_drive_root, request_json_or, run_sync_to_completion,
+)
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
     HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, owner_door_intent, schedule_id_error,
@@ -88,11 +90,10 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
                 return json_error("scheduled task priority must be an integer", 400)
         if err := timezone_error(str(body.get("timezone") or "")):
             return json_error(err, 400)
+        default_task_text = None
         if not task:
-            task = {
-                "type": "task",
-                "text": str(body.get("description") or body.get("name") or "Scheduled task"),
-            }
+            task = {"type": "task"}
+            default_task_text = str(body.get("description") or body.get("name") or "Scheduled task")
         # This owner door creates Main self-work or the named room's default.
         # Existing followups retain their recorded explicit resource/none intent.
         task = {**task, "metadata": dict(task.get("metadata") or {})}
@@ -100,7 +101,7 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         # any caller's) is set aside here and named in the answer; the write derives them from the CURRENT row, so an
         # edit of a host-written Place follow-up keeps that follow-up's carrier and a new row gets none.
         host_facts = HOST_ATTESTED_TEMPLATE_FIELDS | {"presence", PRESENCE_BINDING_AUTHORITY_KEY}
-        ignored = sorted(f"task.metadata.{key}" for key in host_facts & set(task["metadata"]))
+        ignored = [f"task.metadata.{key}" for key in host_facts & task["metadata"].keys()]
         for key in host_facts:
             task["metadata"].pop(key, None)
         new_intent = owner_door_intent(task.get("project_id"))
@@ -123,22 +124,24 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
         from supervisor.queue import ScheduleRefused, ScheduleStoreUnreadable, upsert_scheduled_task
 
         try:
-            stored = upsert_scheduled_task(
-                record, drive_root=request_drive_root(request), actor="owner:gateway", writer_kind="owner",
+            stored = await run_sync_to_completion(
+                upsert_scheduled_task, record, drive_root=request_drive_root(request), actor="owner:gateway", writer_kind="owner",
                 reason=str(body.get("reason") or "").strip(), new_resource_intent=new_intent,
-                text_supplier={"kind": "schedule_api"})
+                text_supplier={"kind": "schedule_api"}, default_task_text=default_task_text)
         except ScheduleRefused as refusal:
-            # 409 when the write could not be made SAFELY (its audit is down);
+            # 409 when the write could not be made safely (audit or prior room check);
             # 400 when the request itself asks for something this door cannot do.
-            return json_error(refusal.message, 409 if refusal.status == "audit_unavailable" else 400)
+            conflict = refusal.status in {"audit_unavailable", "origin_unavailable", "schedule_changed"}
+            return json_error(refusal.message, 409 if conflict else 400)
         except ScheduleStoreUnreadable as exc:
             return json_error(str(exc), 409)
         from ouroboros.consciousness_authority import schedule_author
         from supervisor.schedule_view import schedule_display_definition
 
+        ignored.extend(stored.pop("ignored_fields", []))
         stored = schedule_display_definition({**stored, "author": schedule_author(stored)})
         return JSONResponse({"ok": stored.get("audit") == "recorded", "schedule": stored,
-                             **({"ignored_fields": ignored} if ignored else {})})
+                             **({"ignored_fields": sorted(ignored)} if ignored else {})})
     except Exception as exc:
         return json_exception(exc)
 
