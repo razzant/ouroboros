@@ -37,7 +37,7 @@ import './settings_ui.js';
 import './settings_accounts.js';
 import './settings_computers.js';
 import './subagents_settings.js';
-import './model_roles.js';
+import './settings_models.js';
 import './settings_local_model.js';
 
 // The first-level page last opened on this device (docs/DESIGN.md "Settings": a section lands on its first page the
@@ -93,7 +93,8 @@ export function initSettings(ctx = {}) {
     const shown = () => state.activePage === 'settings';
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
-        onScreen: (path) => sectionLevels.onScreen(path) };
+        onScreen: (path) => sectionLevels.onScreen(path), pageHandle: (path) => sectionLevels.handleFor(path),
+        releaseAside: (path) => sectionLevels.releasePage(path) };
     // A page both lists show is a level Settings holds and never draws: its one body stands in it while Settings shows it.
     const liveLevels = new Map();
     function liveLevel(path) {
@@ -416,6 +417,9 @@ export function initSettings(ctx = {}) {
     const onVisible = () => (document.hidden ? look() : announce());
     const offReconnect = ws?.on?.('open', (event) => {
         retireMcpStatusRead(event);
+        // The first display after a reconnect cannot join a settings read made on the old connection.
+        const models = state.settingsPath === 'models' || state.settingsPath.startsWith('models/role/');
+        if (event?.previouslyConnected && shown() && (models || listOn)) void readSettings({ acceptedOnly: true }).catch(() => {});
         announce(Boolean(event?.previouslyConnected));
     });
     // A width that puts the home beside the page, or takes it away: the layers follow, the home comes back where it

@@ -94,13 +94,14 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         level.disposeFade?.();
         try { level.handle?.unmount?.(); } catch (err) { console.error(`${place}: a page failed to let go`, level.path, err); }
     }
-    function releaseAside() {
-        for (const [path, level] of aside) {
-            if (level.handle?.unsaved?.() || heldByJump(level)) continue;
-            aside.delete(path);
-            disposeLevel(level);
-        }
+    // Back may park a page for a Save that finishes later. Release only when both reasons for keeping it are gone.
+    function releasePage(path) {
+        const level = aside.get(path);
+        if (!level || level.handle?.unsaved?.() || heldByJump(level)) return;
+        aside.delete(path);
+        disposeLevel(level);
     }
+    const releaseAside = () => { for (const path of aside.keys()) releasePage(path); };
 
     // Closing a clean page releases its bindings. Unsaved words or an actual jump keep the same nodes; the skill
     // views stay mounted under their own owner. Return custody is read from the shell, never another history here.
@@ -240,6 +241,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         aside.clear();
     }
 
-    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, announce, onScreen, capture, destroy,
+    return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, announce, onScreen, capture, destroy, releasePage,
+        handleFor: (path) => (levels.find((level) => level.path === path) ?? aside.get(path))?.handle,
         indexOf: (path) => levels.findIndex((level) => level.path === path) };
 }

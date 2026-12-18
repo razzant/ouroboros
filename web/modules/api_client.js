@@ -148,13 +148,9 @@ export async function fetchJson(url, init = {}, options = {}) {
     try {
         data = await response.json();
     } catch (error) {
-        // A body read cut by the caller's own cancellation is a cancellation,
-        // not a reply: swallowing it here once turned a navigation-aborted
-        // Widgets list into a resolved "error object" that a consumer read as
-        // an EMPTY authoritative list and stopped kept-running frames on.
+        // Cancellation yields no reply: a placeholder once turned an aborted Widgets list into empty, stopping kept-running frames.
         if (error?.name === 'AbortError' || init?.signal?.aborted) throw error;
-        // A caller whose action may already have started on the server (Storage) asks for the truth: an OK
-        // answer it cannot read is an unknown outcome with no HTTP status, never a reply carrying a placeholder.
+        // An unreadable OK body (e.g. after Storage started an action) gives no outcome or HTTP status to act on.
         if (options.requireBody && response.ok) {
             // Its sentence stays empty: the consumer says it in its own words (and language).
             throw Object.assign(new Error(''), { unreadable: true, responseStatus: response.status });
@@ -649,7 +645,11 @@ export const apiClient = {
         body.append('file', file);
         return fetchJson('/api/chat/upload', { method: 'POST', body }, { rejectOkFalse: true });
     },
-    settings: () => fetchJson('/api/settings', { cache: 'no-store' }),
+    settings: async (signal, read = fetchJson) => {
+        const data = await read('/api/settings', { cache: 'no-store', signal }, { requireBody: true });
+        if (data?._meta?.unreadable === true) throw Object.assign(new Error('Settings could not be read.'), { unreadable: true });
+        return data;
+    },
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/model_route_contracts.py::WebSearchRoute`. */
     webSearchPreview: (selection = {}) => fetchJson(
         `/api/settings?${new URLSearchParams({ websearch_preview: '1', ...selection })}`, { cache: 'no-store' }),

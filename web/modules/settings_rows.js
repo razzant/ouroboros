@@ -352,7 +352,7 @@ export const ROWS = [
         aliases: ['Refresh all', 'Refresh catalog'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Settings › Models (model_roles.js): the rows around the roles, then the fold; how images reach a model stands
+    // Settings › Models (settings_models.js): the rows around the roles, then the fold; how images reach a model stands
     // under Vision model among the roles. The roles themselves are lines the page draws (HAND_WRITTEN). Context is
     // the room's: the door shows the install's value and opens Main.
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,
