@@ -191,19 +191,21 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
             from ouroboros.server_runtime import has_startup_ready_provider
 
             # Saving the dedicated Second check (a model or explicit Off) retires any legacy Agents recheck mark
-            # atomically in the same write so two authorities never coexist.
-            if SAFETY_RECHECK_MODEL_KEY in fields and "OUROBOROS_SUBAGENTS" not in fields and current.get("OUROBOROS_SUBAGENTS"):
+            # atomically from the merged roster (whether submitted alongside or kept from current) so Off never
+            # falls back to a surviving rechecks_flags row and two authorities never coexist.
+            if SAFETY_RECHECK_MODEL_KEY in fields and proposed.get("OUROBOROS_SUBAGENTS"):
                 try:
-                    legacy = parse_configured_subagents(current["OUROBOROS_SUBAGENTS"])
+                    raw_sub = proposed["OUROBOROS_SUBAGENTS"]
+                    legacy = parse_configured_subagents(raw_sub)
                     if any(item.rechecks_flags for item in legacy.items):
                         import json as _json
-                        raw_sub = current["OUROBOROS_SUBAGENTS"]
                         doc = _json.loads(raw_sub) if isinstance(raw_sub, str) else dict(raw_sub)
                         doc["items"] = [{k: v for k, v in item.items() if k != "rechecks_flags"}
                                         for item in (doc.get("items") or ())]
                         proposed["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(doc)[1]
                 except ValueError:
-                    pass
+                    if "OUROBOROS_SUBAGENTS" in fields:
+                        raise
 
             # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
             stored = load_settings_lock_held(persist_upgrades=False)
@@ -216,9 +218,10 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
                 # A row editor must not turn an unreadable placement map into an empty one.
                 if COMPUTERS_KEY in changes and (error := normalize_subagent_computers(stored.get(COMPUTERS_KEY))[2]):
                     raise ValueError(error)
-                if error := settings_roster_error(changes["OUROBOROS_SUBAGENTS"], stored, changes):
+                merged_sub = proposed["OUROBOROS_SUBAGENTS"]
+                if error := settings_roster_error(merged_sub, stored, {**changes, "OUROBOROS_SUBAGENTS": merged_sub}):
                     raise ValueError(error)
-                if error := review_pool_save_judgement(changes["OUROBOROS_SUBAGENTS"], stored, allow_empty=allow_empty):
+                if error := review_pool_save_judgement(merged_sub, stored, allow_empty=allow_empty):
                     raise _EmptyReviewPool(error)
                 proposed.pop(REVIEW_LANES_KEY, None)
         return proposed

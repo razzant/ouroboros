@@ -413,11 +413,16 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     // A door without a More draws none after it.
     assert.equal(page.row('permissions:supervisor').nextElementSibling, door);
 
-    // Mount the dedicated Second check page: saves through /api/owner/safety-model and Turn off clears it.
+    // Mount the dedicated Second check page: Source picker composes provider routes, no Ultrafast option,
+    // sends app origin + if_unchanged tokens, distinguishes dormant legacy marks, and Turn off clears it.
     const recheckPage = await open(t, 'permissions/second-check', { values: { OUROBOROS_MODEL_SAFETY_RECHECK: '' } });
+    const sourceSelect = recheckPage.container.querySelector('[data-recheck-source]');
     const modelInput = recheckPage.container.querySelector('[data-recheck-model]');
     const procSelect = recheckPage.container.querySelector('[data-recheck-processing]');
-    modelInput.value = 'anthropic/claude-opus-5.5';
+    assert.doesNotMatch(procSelect.innerHTML, /ultrafast/, 'Processing never offers Main-only Ultrafast');
+    sourceSelect.value = 'anthropic';
+    await sourceSelect.fire('change', { target: sourceSelect });
+    modelInput.value = 'claude-opus-5.5';
     await modelInput.fire('input', { target: modelInput });
     procSelect.value = 'standard';
     await procSelect.fire('change', { target: procSelect });
@@ -425,22 +430,32 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     const offBtn = recheckPage.container.querySelector('[data-recheck-off]');
     await saveBtn.fire('click');
     await settle();
-    assert.deepEqual(recheckPage.server.writes('/api/owner/safety-model').at(-1), {
-        settings: {
-            OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic/claude-opus-5.5',
-            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
-            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard',
-        },
+    const firstWrite = recheckPage.server.writes('/api/owner/safety-model').at(-1);
+    assert.deepEqual(firstWrite.settings, {
+        OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic::claude-opus-5.5',
+        OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard',
     });
     await offBtn.fire('click');
     await settle();
-    assert.deepEqual(recheckPage.server.writes('/api/owner/safety-model').at(-1), {
-        settings: {
-            OUROBOROS_MODEL_SAFETY_RECHECK: '',
-            OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
-            OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
-        },
+    const secondWrite = recheckPage.server.writes('/api/owner/safety-model').at(-1);
+    assert.deepEqual(secondWrite.settings, {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
     });
+
+    // A dormant legacy mark (disabled row) is NOT pre-filled as active or called "Currently using".
+    const dormant = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'old', enabled: false, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+    } });
+    assert.equal(dormant.container.querySelector('[data-recheck-model]').value, '');
+    assert.match(dormant.container.querySelector('[data-recheck-legacy]').textContent, /currently off/i);
+    assert.doesNotMatch(dormant.container.querySelector('[data-recheck-legacy]').textContent, /Currently using/);
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {

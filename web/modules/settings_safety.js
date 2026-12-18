@@ -4,9 +4,10 @@
 // deployment closes, and how many checks were let through. Your rules is its own page: one text with its own Save,
 // written by the row helper through the owner endpoint (its writer `safetyRules`) and read again by Ouroboros and the
 // Supervisor from the next task or turn.
-import { apiClient } from './api_client.js';
+import { APP_SETTINGS_ORIGIN, apiClient } from './api_client.js';
 import { recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
-import { parseModelSource } from './route_editor_primitives.js';
+import { API_PROVIDER_LABELS } from './harness_presentation.js';
+import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, parseModelSource, processingLabel } from './route_editor_primitives.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -63,6 +64,7 @@ export function secondCheckWords(recheck, settings = {}) {
     if (!recheck?.rowId) return 'Off';
     if (recheck.offReason === 'row_disabled') return 'Off: the legacy marked agent is disabled';
     if (recheck.offReason === 'delegation_off') return 'Off: Delegation is off in Agents';
+    if (recheck.offReason === 'remote_engine') return 'Off: the legacy marked agent runs on a remote engine';
     return `${agentRowHandle(recheck.rowId, settings)} (from Agents)`;
 }
 
@@ -243,38 +245,68 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
 /** Forget the unsaved text (a test). */
 export function forgetUnsavedRules() { unsavedRules = null; }
 
+const SECOND_CHECK_SOURCES = [
+    ...API_PROVIDER_ORDER.map((id) => ({ value: id, label: API_PROVIDER_LABELS[id] || id })),
+    { value: 'local', label: 'Local model' },
+    { value: 'subscription', label: 'Subscription (this computer’s engine)' },
+];
+
+function splitSecondCheckRoute(rawValue) {
+    const raw = String(rawValue || '').trim();
+    if (!raw) return { source: 'openrouter', model: '' };
+    if (raw.endsWith(' (local)')) return { source: 'local', model: raw.slice(0, -' (local)'.length).trim() };
+    const parsed = parseModelSource(raw);
+    if (parsed.source.startsWith('subscription:')) {
+        return { source: 'subscription', model: `${parsed.source.slice('subscription:'.length)}=${parsed.model}` };
+    }
+    if (API_PROVIDER_ORDER.includes(parsed.source)) return { source: parsed.source, model: parsed.model };
+    return { source: 'openrouter', model: raw };
+}
+
+function buildSecondCheckRoute(source, modelInput, anchor = '') {
+    const value = String(modelInput || '').trim();
+    if (!value) return '';
+    if (source === 'local') return value.endsWith(' (local)') ? value : `${value} (local)`;
+    if (source === 'subscription') return value.includes('::') ? value : `claudexor::${value}`;
+    return composeModelSource(source, value, anchor);
+}
+
 /** Dedicated Second check page (`permissions/second-check`): one optional blind model route, Off by default,
- *  saved via POST /api/owner/safety-model (which atomically clears any legacy Agents mark). */
+ *  saved via POST /api/owner/safety-model with app origin and optimistic read tokens (atomically clears any legacy
+ *  Agents mark). */
 export function mountSecondCheckPage(container, { ctx, save = saveCheckerSettings } = {}) {
+    const sourceOptions = SECOND_CHECK_SOURCES.map(({ value, label }) => `<option value="${value}">${label}</option>`).join('');
+    const procOptions = PROCESSING_CHOICES.map((value) => `<option value="${value}">${processingLabel(value)}</option>`).join('');
     container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RECHECK_MODEL_KEY}">
             <p class="settings-card-lead">Optional blind second model run only when the Safety Supervisor flags an action (zero cost on SAFE calls). Its verdict replaces the first, while both stay recorded.</p>
             <p class="settings-card-note" data-recheck-legacy hidden></p>
             <p class="settings-card-note" data-recheck-fixed hidden>Managed by your organization: its Safety Supervisor decides alone.</p>
+            <label class="ui-field"><span>Source</span>
+                <select id="settings-safety-recheck-source" class="ui-control" data-recheck-source disabled>${sourceOptions}</select>
+            </label>
             <label class="ui-field"><span>Model</span>
-                <input id="settings-safety-recheck-model" type="text" class="ui-control" spellcheck="false"
+                <input id="settings-safety-recheck-model" type="text" class="ui-control" spellcheck="false" disabled
                     placeholder="Off (empty disables second check)" data-recheck-model />
-                <span class="ui-field-help">Any API model, subscription API route (e.g. claudexor::...), or local model with “ (local)”. Runs on this computer’s engine or an API key, without tools.</span>
+                <span class="ui-field-help">Pick the provider or local lane and enter its model ID (or paste a full route). Runs on this computer’s engine or an API key, without tools.</span>
             </label>
             <label class="ui-field"><span>Account (optional)</span>
-                <input id="settings-safety-recheck-account" type="text" class="ui-control" spellcheck="false"
+                <input id="settings-safety-recheck-account" type="text" class="ui-control" spellcheck="false" disabled
                     placeholder="Auto" data-recheck-account />
             </label>
             <label class="ui-field"><span>Processing</span>
-                <select id="settings-safety-recheck-processing" class="ui-control" data-recheck-processing>
+                <select id="settings-safety-recheck-processing" class="ui-control" data-recheck-processing disabled>
                     <option value="">Default</option>
-                    <option value="economy">Economy</option>
-                    <option value="standard">Standard</option>
-                    <option value="fast">Fast</option>
-                    <option value="ultrafast">Ultrafast</option>
+                    ${procOptions}
                 </select>
             </label>
             <div class="ui-action-row">
-                <button type="button" class="btn btn-save" data-editor-save>Save</button>
-                <button type="button" class="btn btn-default" data-recheck-off hidden>Turn off</button>
+                <button type="button" class="btn btn-save" data-editor-save disabled>Save</button>
+                <button type="button" class="btn btn-default" data-recheck-off hidden disabled>Turn off</button>
                 <span class="ui-result" data-editor-result role="status" aria-live="polite"></span>
             </div>
-            <p class="settings-card-note">Applies to subsequent Safety checks. Stored in its own top-level settings keys.</p>
+            <p class="settings-card-note">Applies from the next task; running tasks keep their captured checker.</p>
         </section>`;
+    const sourceSelect = container.querySelector('[data-recheck-source]');
     const modelInput = container.querySelector('[data-recheck-model]');
     const accountInput = container.querySelector('[data-recheck-account]');
     const procSelect = container.querySelector('[data-recheck-processing]');
@@ -286,15 +318,25 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     let gone = false;
     let dirty = false;
     let fixed = false;
+    let saving = false;
+    let baseline = null;
+    let anchor = '';
+    let readSeq = 0;
     const say = (words) => setResult(result, words || {});
-    const syncOff = () => { offBtn.hidden = fixed || !modelInput.value.trim(); };
-    const setDisabled = (on) => {
-        modelInput.disabled = accountInput.disabled = procSelect.disabled = saveBtn.disabled = offBtn.disabled = on;
+    const locked = () => fixed || saving || !baseline;
+    const syncDisabled = () => {
+        const on = locked();
+        sourceSelect.disabled = modelInput.disabled = accountInput.disabled = procSelect.disabled = saveBtn.disabled = offBtn.disabled = on;
+    };
+    const syncOff = () => {
+        const hasLegacy = Boolean(baseline && !String(baseline[SAFETY_RECHECK_MODEL_KEY] ?? '').trim()
+            && recheckFromSettings(baseline).rowId);
+        offBtn.hidden = fixed || !baseline || (!modelInput.value.trim() && !hasLegacy);
     };
     const adopt = (settings) => {
+        baseline = settings;
         fixed = Boolean(deploymentOf(settings?._meta)?.checker);
         fixedNote.hidden = !fixed;
-        setDisabled(fixed);
         const dedicated = String(settings?.[SAFETY_RECHECK_MODEL_KEY] ?? '').trim();
         const recheck = recheckFromSettings(settings || {});
         let legacyRow = null;
@@ -305,56 +347,105 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                 legacyRow = (parsed?.items || []).find((item) => String(item?.subagent_id || '') === recheck.rowId) || null;
             } catch { legacyRow = null; }
         }
+        const legacyActive = Boolean(legacyRow && !recheck.offReason);
         legacyNote.hidden = !legacyRow;
         if (legacyRow) {
-            legacyNote.textContent = `Currently using legacy Agents mark (${agentRowHandle(recheck.rowId, settings)}). Save here to manage it directly, or choose Turn off.`;
+            const handle = agentRowHandle(recheck.rowId, settings);
+            legacyNote.textContent = legacyActive
+                ? `Currently using legacy Agents mark (${handle}). Save here to manage it directly, or choose Turn off.`
+                : `Legacy Agents mark (${handle}) is currently off (${secondCheckWords(recheck, settings)}). Save a model here to turn Second check on, or choose Turn off to clear the mark.`;
         }
         if (!dirty) {
-            modelInput.value = dedicated || String(legacyRow?.route?.target_id || '');
+            const initialRaw = dedicated || (legacyActive ? String(legacyRow?.route?.target_id || '') : '');
+            anchor = initialRaw;
+            const split = splitSecondCheckRoute(initialRaw);
+            sourceSelect.value = split.source;
+            modelInput.value = split.model;
             accountInput.value = dedicated ? String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '')
-                : String(legacyRow?.route?.credential_profile_id || '');
-            procSelect.value = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
-                : String(legacyRow?.processing_preference || '');
+                : (legacyActive ? String(legacyRow?.route?.credential_profile_id || '') : '');
+            const proc = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
+                : (legacyActive ? String(legacyRow?.processing_preference || '') : '');
+            procSelect.value = PROCESSING_CHOICES.includes(proc) ? proc : '';
         }
+        syncDisabled();
         syncOff();
     };
     async function read() {
-        let settings;
-        try { settings = await ctx.readSettings(); } catch { settings = settingsSnapshot(); }
-        if (gone || !settings) return;
+        const seq = ++readSeq;
+        if (!baseline) say({ text: settingsReadMessage(), tone: 'muted' });
+        let settings = null;
+        try {
+            settings = await ctx.readSettings();
+        } catch {
+            if (gone || seq !== readSeq) return;
+            if (!baseline) say({ text: 'Could not be read', tone: 'danger' });
+            return;
+        }
+        if (gone || seq !== readSeq || !settings) return;
+        if (!baseline) say(null);
         adopt(settings);
     }
+    const buildIfUnchanged = () => {
+        const tokens = baseline?._meta?.tokens;
+        if (!tokens || typeof tokens !== 'object') return null;
+        const keys = [SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY];
+        if (recheckFromSettings(baseline).rowId) keys.push('OUROBOROS_SUBAGENTS');
+        const map = Object.fromEntries(keys.filter((k) => tokens[k]).map((k) => [k, tokens[k]]));
+        return Object.keys(map).length ? map : null;
+    };
     const write = async (payload) => {
-        if (fixed || saveBtn.disabled) return;
-        setDisabled(true);
+        if (locked()) return;
+        saving = true;
+        syncDisabled();
         saveBtn.setAttribute('aria-busy', 'true');
         try {
-            await save(payload);
+            const answer = await save(payload, { ifUnchanged: buildIfUnchanged(), headers: APP_SETTINGS_ORIGIN });
             if (gone) return;
             dirty = false;
             await read();
-            say({ text: payload[SAFETY_RECHECK_MODEL_KEY] ? 'Saved · applies to subsequent Safety checks' : 'Saved · Second check is off', tone: 'ok' });
+            if (gone) return;
+            if (answer?.saved === true && answer?.ok === false) {
+                say({ text: `Saved, with a follow-up error: ${answer.error || 'environment update failed'}`, tone: 'warn' });
+            } else {
+                say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
+                    ? 'Saved · applies from the next task'
+                    : 'Saved · Second check is off from the next task', tone: 'ok' });
+            }
         } catch (err) {
             if (gone) return;
-            say({ text: `Not saved. ${err?.message || String(err)}`, tone: 'danger' });
+            if (err?.saved === true) {
+                dirty = false;
+                await read();
+                if (gone) return;
+                say({ text: `Saved, with a follow-up error: ${err?.message || String(err)}`, tone: 'warn' });
+            } else {
+                const prefix = err?.code === 'settings_changed_elsewhere' ? 'Changed elsewhere.' : 'Not saved.';
+                say({ text: `${prefix} ${err?.message || String(err)}`, tone: 'danger' });
+                if (err?.code === 'settings_changed_elsewhere') void read();
+            }
         } finally {
+            saving = false;
             if (!gone) {
                 saveBtn.removeAttribute('aria-busy');
-                setDisabled(fixed);
+                syncDisabled();
                 syncOff();
             }
         }
     };
     const onInput = () => { dirty = true; say(null); syncOff(); };
-    const onSave = () => write({
-        [SAFETY_RECHECK_MODEL_KEY]: modelInput.value.trim(),
-        [SAFETY_RECHECK_ACCOUNT_KEY]: modelInput.value.trim() ? accountInput.value.trim() : '',
-        [SAFETY_RECHECK_PROCESSING_KEY]: modelInput.value.trim() ? procSelect.value : '',
-    });
+    const onSave = () => {
+        const composed = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
+        return write({
+            [SAFETY_RECHECK_MODEL_KEY]: composed,
+            [SAFETY_RECHECK_ACCOUNT_KEY]: composed ? accountInput.value.trim() : '',
+            [SAFETY_RECHECK_PROCESSING_KEY]: composed ? procSelect.value : '',
+        });
+    };
     const onOff = () => write({
         [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '',
     });
     const onShown = (event) => { if (event.detail?.path === 'permissions/second-check') void read(); };
+    sourceSelect.addEventListener('change', onInput);
     modelInput.addEventListener('input', onInput);
     accountInput.addEventListener('input', onInput);
     procSelect.addEventListener('change', onInput);
@@ -365,6 +456,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     void read();
     return { unmount() {
         gone = true;
+        sourceSelect.removeEventListener('change', onInput);
         modelInput.removeEventListener('input', onInput);
         accountInput.removeEventListener('input', onInput);
         procSelect.removeEventListener('change', onInput);

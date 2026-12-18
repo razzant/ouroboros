@@ -105,10 +105,45 @@ def test_dedicated_safety_recheck_is_owner_guarded_refuses_remote_and_retires_le
     sub = json.loads(stored["OUROBOROS_SUBAGENTS"])
     assert not any(item.get("rechecks_flags") for item in sub["items"])
 
-    # Explicit Off clears dedicated key cleanly.
-    off = client.post("/api/owner/safety-model", json={"settings": {"OUROBOROS_MODEL_SAFETY_RECHECK": ""}})
-    assert off.status_code == 200, off.json()
-    assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_MODEL_SAFETY_RECHECK"] == ""
+    # Explicit Off clears dedicated key cleanly, even when combined with a legacy marked roster in the same save.
+    combined_off = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "",
+        "OUROBOROS_SUBAGENTS": catalog(review_eligible=True),
+    }})
+    assert combined_off.status_code == 200, combined_off.json()
+    stored_after = json.loads(path.read_text(encoding="utf-8"))
+    assert stored_after["OUROBOROS_MODEL_SAFETY_RECHECK"] == ""
+    assert not any(item.get("rechecks_flags") for item in json.loads(stored_after["OUROBOROS_SUBAGENTS"])["items"])
+
+    # Whole-document save omitting dedicated Second check preserves stored value (does not drop it silently).
+    ok2 = client.post("/api/owner/safety-model", json={"settings": {
+        "OUROBOROS_MODEL_SAFETY_RECHECK": "anthropic/claude-opus-5.5",
+    }})
+    assert ok2.status_code == 200
+    from ouroboros import config as _cfg
+    current_doc = json.loads(path.read_text(encoding="utf-8"))
+    omitted = {k: v for k, v in current_doc.items() if k != "OUROBOROS_MODEL_SAFETY_RECHECK"}
+    prepared = _cfg.prepare_settings_for_persist(omitted)
+    assert prepared["OUROBOROS_MODEL_SAFETY_RECHECK"] == "anthropic/claude-opus-5.5"
+
+    # Under a managed deployment fixed checker, all three dedicated Second check keys (including Off) are refused,
+    # while unrelated writes preserve dormant stored choices across policy removal.
+    from ouroboros import deployment_policy as _dp
+    pol_path = path.parent.parent / "managed_policy.json"
+    pol_path.write_text(json.dumps({"version": 1, "safety": {"checker": {"model": "openai/org-checker"}}}), encoding="utf-8")
+    orig_state = _dp._STATE
+    try:
+        _dp._STATE = ("ok", _dp.parse_policy(pol_path.read_bytes(), path=str(pol_path)))
+        for bad_payload in (
+            {"OUROBOROS_MODEL_SAFETY_RECHECK": ""},
+            {"OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "pin-a"},
+            {"OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "fast"},
+        ):
+            refused = client.post("/api/owner/safety-model", json={"settings": bad_payload})
+            assert refused.status_code == 403, (bad_payload, refused.json())
+        assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_MODEL_SAFETY_RECHECK"] == "anthropic/claude-opus-5.5"
+    finally:
+        _dp._STATE = orig_state
 
 
 def test_catalog_owner_endpoint_uses_same_roster_judgement(settings_client):

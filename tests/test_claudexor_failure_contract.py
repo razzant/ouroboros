@@ -820,6 +820,53 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
     assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol"]
     assert place_res[0] is False and place_res.status == "UNAVAILABLE"
 
+    # A typed denial during repair rejoins the walk to the remaining eligible spare (A09).
+    called_models.clear()
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_a, **_kw: [
+        ("claudexor::codex=gpt-6.2-sol", False, "safety", ("claudexor::codex=gpt-6.2-sol", False, "acc1")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "acc2")),
+        ("openai/next-spare", False, "fallback:1", ("openai/next-spare", False, "")),
+    ])
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _sel=None: (False, False, None))
+    def repair_denies(**kw):
+        called_models.append((kw["light_model"], kw["call_type"], kw.get("account", "")))
+        if kw["call_type"] == "safety_supervisor_repair":
+            raise denial
+        if kw["light_model"] == "openai/next-spare":
+            return {"content": '{"status":"SAFE","reason":"repaired on spare"}'}, {}
+        return {"content": "not json"}, {}
+    monkeypatch.setattr(safety, "_safety_model_call", repair_denies)
+    rep_res = safety._run_llm_check(
+        "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
+        SimpleNamespace(drive_root=tmp_path, task_id="t4", task_metadata={"work_kind": "owner"}),
+    )
+    assert called_models == [
+        ("claudexor::codex=gpt-6.2-sol", "safety_supervisor", "acc1"),
+        ("claudexor::codex=gpt-6.2-sol", "safety_supervisor_repair", "acc1"),
+        ("openai/next-spare", "safety_supervisor", ""),
+    ]
+    assert rep_res[0] is True and rep_res.status == "SAFE"
+
+    # Primary quota on pin A + sibling pin B typed denial + exhausted chain settles on the denial, never rethrowing
+    # the stale quota exception (A10).
+    quota_err = llm_claudexor.ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "Quota exhausted"}, model_role="safety",
+    )
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_a, **_kw: [
+        ("claudexor::codex=gpt-6.2-sol", False, "safety", ("claudexor::codex=gpt-6.2-sol", False, "acc1")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "acc2")),
+    ])
+    def quota_then_denial(**kw):
+        if kw.get("account") == "acc1":
+            raise quota_err
+        raise denial
+    monkeypatch.setattr(safety, "_safety_model_call", quota_then_denial)
+    settled_res = safety._run_llm_check(
+        "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
+        SimpleNamespace(drive_root=tmp_path, task_id="t5", task_metadata={"work_kind": "owner"}),
+    )
+    assert settled_res[0] is False and settled_res.status == "UNAVAILABLE"
+
 
 def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
     # Elapsed time in _ended() uses live monotonic clock, and vendor_paced redial failure never says "Provider connection restored" (Neon #5, Astra #25, Opus #M3/L5).

@@ -122,7 +122,8 @@ def cancel_cause_clauses(
     request_origin = origin.get("request_origin")
     is_agent = isinstance(request_origin, dict) and request_origin.get("kind") == "agent_task"
     actor = str(request_origin.get("task_id") or "") if is_agent else ""
-    actor_label = " ".join(strip_markdown(str(request_origin.get("label") or "")).split())[:80] if is_agent else ""
+    raw_label = " ".join(strip_markdown(str(request_origin.get("label") or "")).split()) if is_agent else ""
+    actor_label = (raw_label[:179].rstrip() + "\u2026") if len(raw_label) > 180 else raw_label
     reason_omitted = bool(request_origin.get("reason_omitted")) if is_agent else False
     source = str(origin.get("source") or "")
     asked = str(origin.get("requested_by") or "")

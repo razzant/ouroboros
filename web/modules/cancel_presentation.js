@@ -46,7 +46,9 @@ export function cancelCauseClauses(origin, record = {}) {
     const root = String(record.root_task_id || '');
     const isAgent = origin.request_origin?.kind === 'agent_task';
     const actor = isAgent ? String(origin.request_origin.task_id || '') : '';
-    const actorLabel = isAgent ? plainCauseText(origin.request_origin.label || '', 0).slice(0, 80) : '';
+    const rawLabel = isAgent ? plainCauseText(origin.request_origin.label || '', 0) : '';
+    const labelPoints = [...rawLabel];
+    const actorLabel = labelPoints.length > 180 ? `${labelPoints.slice(0, 179).join('').trimEnd()}\u2026` : rawLabel;
     const reasonOmitted = isAgent && Boolean(origin.request_origin.reason_omitted);
     // Ouroboros's own cancel_task stamps the run that asked, not a swept root, so there the relation is
     // the asker's. A deadline Close is never "with" its parent or ancestor: only its typed actor — the

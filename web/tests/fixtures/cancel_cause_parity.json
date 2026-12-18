@@ -33,5 +33,6 @@
   {"record":{"status":"cancelled","cancel_origin":{"source":"work_finished"}},"text":"Closed with the work it helped."},
   {"record":{"status":"cancelled","cancel_origin":{"source":"work_finished","reason":"the work it helped has ended"}},"text":"Closed with the work it helped."},
   {"record":{"status":"cancelled","cancel_origin":{"source":"agent_tool","reason":"duplicate run","request_origin":{"kind":"agent_task","task_id":"wake-1","label":"Background wake"}}},"text":"Stopped by Ouroboros · duplicate run · Requested by Background wake."},
-  {"record":{"status":"cancelled","cancel_origin":{"source":"agent_tool","request_origin":{"kind":"agent_task","task_id":"wake-2","label":"Background wake","reason_omitted":true}}},"text":"Stopped by Ouroboros · no reason supplied · Requested by Background wake."}
+  {"record":{"status":"cancelled","cancel_origin":{"source":"agent_tool","request_origin":{"kind":"agent_task","task_id":"wake-2","label":"Background wake","reason_omitted":true}}},"text":"Stopped by Ouroboros · no reason supplied · Requested by Background wake."},
+  {"record":{"status":"cancelled","cancel_origin":{"source":"agent_tool","reason":"superseded","request_origin":{"kind":"agent_task","task_id":"wake-3","label":"Long Project Name That Exceeds Eighty Characters Easily For Verification Purpose › Specific Task 🦊"}}},"text":"Stopped by Ouroboros · superseded · Requested by Long Project Name That Exceeds Eighty Characters Easily For Verification Purpose › Specific Task 🦊."}
 ]

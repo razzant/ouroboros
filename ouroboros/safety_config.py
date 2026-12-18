@@ -80,63 +80,10 @@ def _resolved_recheck_signature(values: Mapping) -> tuple:
 
 def resolve_safety_second_check(settings: Optional[Mapping] = None, *, authored_keys: Optional[Sequence[str]] = None,
                                 declined_ids: Any = (), reader: Any = None) -> dict:
-    """One shared resolution of the optional blind second Safety reader (dedicated top-level keys first; absent an
-    explicit dedicated choice, any legacy enabled ``rechecks_flags`` subagent row). Never mutates settings."""
-    from ouroboros.configured_subagents import normalize_configured_subagents
-    from ouroboros.deployment_policy import checker
-    from ouroboros.loop_routes import route_identity
-    from ouroboros.provider_models import claudexor_engine
-    from ouroboros.remote_placement import second_check_refusal
-    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
-    from ouroboros.utils import sanitize_tool_result_for_log
+    """Re-exported from protected ``ouroboros.safety_evidence`` so second-check admission stays on the protected side."""
+    from ouroboros.safety_evidence import resolve_safety_second_check as _resolve
 
-    base = {"active": False, "source": "off", "model": "", "use_local": False,
-            "account": "", "processing": "", "effort": "low", "row_id": "", "refusal": ""}
-    if checker() is not None:
-        return {**base, "source": "deployment_policy"}
-    if settings is None:
-        try:
-            settings = (reader or runtime_catalog_settings)()
-        except (ValueError, SettingsDocumentUnknown) as exc:
-            return {**base, "source": "unreadable",
-                    "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
-    dedicated_raw = str(settings.get(SAFETY_RECHECK_MODEL_KEY) or "").strip()
-    dedicated_authored = (SAFETY_RECHECK_MODEL_KEY in authored_keys if authored_keys is not None else bool(dedicated_raw))
-    if dedicated_raw:
-        use_local = dedicated_raw.endswith(" (local)")
-        model = dedicated_raw.removesuffix(" (local)") if use_local else dedicated_raw
-        if not use_local and (remote := claudexor_engine(model)):
-            return {**base, "source": "dedicated", "model": model,
-                    "refusal": f"the second check names {remote}, and reads a flagged step only on this computer's engine or a key; nothing was sent"}
-        if declined_ids and route_identity(model, use_local) in declined_ids:
-            return {**base, "source": "dedicated", "model": model, "refusal": "its model declined this check earlier"}
-        return {**base, "active": True, "source": "dedicated", "model": model, "use_local": use_local,
-                "account": str(settings.get(SAFETY_RECHECK_ACCOUNT_KEY) or "").strip(),
-                "processing": str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip(), "effort": "low"}
-    if dedicated_authored:
-        return base
-    raw = settings.get("OUROBOROS_SUBAGENTS")
-    if not raw:
-        return base
-    try:
-        catalog, _ = normalize_configured_subagents(raw)
-    except ValueError as exc:
-        return {**base, "source": "unreadable",
-                "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
-    row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
-    if row is None:
-        return base
-    if refusal := second_check_refusal(row, settings):
-        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id, "refusal": refusal}
-    target = str(row.route.target_id or "")
-    use_local = target.endswith(" (local)")
-    model = target.removesuffix(" (local)") if use_local else target
-    if declined_ids and route_identity(model, use_local) in declined_ids:
-        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id,
-                "refusal": "its model declined this check earlier"}
-    return {**base, "active": True, "source": "legacy_subagent", "model": model, "use_local": use_local,
-            "account": str(row.route.credential_profile_id or ""), "processing": str(row.processing_preference or ""),
-            "effort": str(row.effort or "low"), "row_id": row.subagent_id}
+    return _resolve(settings, authored_keys=authored_keys, declined_ids=declined_ids, reader=reader)
 
 
 def safety_configuration_requires_owner(previous: dict, settings: dict, *, before: dict | None = None,

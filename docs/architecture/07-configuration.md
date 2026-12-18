@@ -93,7 +93,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_HEAVY | "" | Migration input only, outside `ACTIVE_MODEL_SETTING_KEYS` |
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
 | OUROBOROS_MODEL_SAFETY | (empty) | Safety checker (empty → Light → Main); outside Cyber Pro only owner writes (Safety endpoints, model-wait card) change it; provider re-proposal of unauthored slot saves (audited); deployment checker replaces |
-| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Optional blind second Safety checker on flags (empty = Off; owner-only `/api/owner/safety-model`, local/key only, replaces first verdict, retires legacy `rechecks_flags` on save; disabled under deployment checker) |
+| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Optional blind second Safety checker on flags (empty = Off unless an active legacy `rechecks_flags` row in `OUROBOROS_SUBAGENTS` remains unretired; dedicated runs at `high` effort via owner-only `/api/owner/safety-model`, local/key only, replaces first verdict, retires legacy `rechecks_flags` on save; disabled under deployment checker; applies from next task) |
 | OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Optional managed-account pin for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
 | OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Optional processing-tier preference for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Role managed-account pins (empty = Auto) |

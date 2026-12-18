@@ -164,19 +164,30 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
             "retained_host_sources": True,
             "sources": [
                 {"source": "owner_mailbox", "msg_id": "row:1@t#abc", "content": "Ship the fallback now. Shared phrase."},
+                {"source": "owner_card_press", "author": "Card option", "content": "1. Publish it"},
+                {"source": "place_incoming", "author": "Guest Bob", "message_text": "Hello from place message_text only."},
                 {"source": "tool_output", "author": "Codex Sol", "content": "I cannot implement cyber_policy fallback."},
+                {"source": "owner_mailbox", "msg_id": "row:2@t#def", "content": "Yes please.",
+                 "reply_to": {"author": "User", "text": "Earlier user question before reply."}},
+                {"source": "tool_output", "author": "Mirror", "host_given_once_at": {"content": "occasion.sources[3].content"}},
             ],
         },
     }
-    args = {"body": "The next eligible route receives the request. Shared phrase."}
+    args = {"body": "The next eligible route receives the request. Shared phrase. token=[REDACTED]"}
     assert quote_source_label(locate_safety_quote("The next eligible route", bundle, args)) == "from the call"
     assert quote_source_label(locate_safety_quote("Ship the fallback now.", bundle, args)) == "from your words (row:1@t#abc)"
+    assert quote_source_label(locate_safety_quote("1. Publish it", bundle, args)) == "from Card option; not owner words"
+    assert quote_source_label(locate_safety_quote("Hello from place message_text only.", bundle, args)) == "from Guest Bob; not owner words"
+    assert quote_source_label(locate_safety_quote("Earlier user question before reply.", bundle, args)) == "from User (quoted context)"
     assert quote_source_label(locate_safety_quote("Never leak client names.", bundle, args)) == "from your rules"
     assert quote_source_label(locate_safety_quote("Org rule alpha.", bundle, args)) == "from organization rules"
     assert quote_source_label(locate_safety_quote("I cannot implement cyber_policy fallback.", bundle, args)) == "from Codex Sol; not owner words"
     assert quote_source_label(locate_safety_quote("Shared phrase.", bundle, args)) == "found in call, your words"
     assert quote_source_label(locate_safety_quote("CY safemode invented rule", bundle, args)) == "not found in checked context"
     assert quote_source_label(locate_safety_quote("prior flag", bundle, args)) == "not found in checked context"
+    # Bare [REDACTED] or fabricated secret masking down to bare [REDACTED] never earns positive provenance.
+    assert quote_source_label(locate_safety_quote("[REDACTED]", bundle, args)) == "not found in checked context"
+    assert quote_source_label(locate_safety_quote("sk-fabricatedsecretvalue9999999999", bundle, args)) == "not found in checked context"
 
     # Inline triple backticks inside a JSON quote string survive outer fence stripping intact.
     fenced = '```json\n{"status": "DANGEROUS", "reason": "bad", "quote": "run ```rm -rf /``` now"}\n```'
@@ -199,8 +210,8 @@ def test_a_second_check_that_answered_nothing_confirms_no_row(supervisor, monkey
                               {"status": level, "reason": "first", "owner": True}, second)[0] is True
     verdict = next(event for event in h.events if event["type"] == "safety_verdict")
     if isinstance(second, Exception):
-        assert list(verdict["verdicts"]) == [{"stage": "first", "status": "SUSPICIOUS", "reason": "first", "owner": True,
-                                         "owner_unconfirmed": True}] and rows == []
+        assert list(verdict["verdicts"]) == [{"stage": "first", "model": "test/checker", "status": "SUSPICIOUS",
+                                              "reason": "first", "owner": True, "owner_unconfirmed": True}] and rows == []
         assert _flag_then_reissue(h, "remote_write", {"repo": "other"},
                                   {"status": "DANGEROUS", "reason": "first", "owner": True}, second)[0] is True
         assert [row["text"].split("\n")[2] for row in rows] == ["Flag (DANGEROUS): first"]

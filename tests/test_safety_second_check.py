@@ -37,7 +37,7 @@ def test_second_verdict_final_for_write(supervisor, second, allowed):
     assert len(h.calls) == 2
     call = h.calls[1]
     assert call["light_model"] == "claudexor::source=model"
-    assert call["model_role"] == "subagent:second" and call["account"] == "account"
+    assert call["model_role"] == "safety_recheck" and call["account"] == "account"
     assert call["effort"] == "high" and call["attempts_limit"] == 1 and call["latch"] is False  # outside the first's latch
     assert call["system_prompt"] == h.calls[0]["system_prompt"]
     assert call["user_prompt"] == h.calls[0]["user_prompt"]
@@ -101,10 +101,10 @@ def _refused():  # the second route's provider refused its request as too large 
     return error
 
 
-@pytest.mark.parametrize("bad", ["broken JSON", {"status": "SAFE", "reason": ""}, RuntimeError("offline"),
+@pytest.mark.parametrize("bad", ["broken JSON", RuntimeError("offline"),
                                  "quota", "unknown", "refused"])
 def test_a_failed_second_check_keeps_the_first_verdict(supervisor, monkeypatch, bad):
-    """A second check that answers nothing (unparseable, a SAFE without a reason, an error, an unknown outcome, its
+    """A second check that answers nothing (unparseable, an error, an unknown outcome, its
     quota or sign-in refused, or a provider 413) leaves the first verdict standing: the call returns with the
     first reading, never as unread, in one attempt that never waits for resources."""
     h = supervisor
@@ -132,11 +132,11 @@ OFFLINE = "RuntimeError: the community hall's printer is offline"
                    "refusal, not quoted here, provider body code 400); nothing was truncated"),
     ("body_413", "its route's provider refused the second check's request as too large (provider body code 413 "
                  "alone); nothing was truncated"),
-    ("raised_other", OFFLINE), ("no_reason", "it returned no verdict with a reason")])
+    ("raised_other", OFFLINE), ("unparseable", "it returned no verdict")])
 def test_a_second_checks_own_failure_is_named_as_its_own_and_the_first_verdict_stands(supervisor, monkeypatch, second,
                                                                                       error):
     """Whatever kept the optional second check from a verdict (its own provider's size refusal, raised or carried as
-    a body error, another failure, or an answer without a reason) is recorded as the
+    a body error, another failure, or an unparseable answer) is recorded as the
     second check's, sizes and categories only (a body error's code as the provider body code it is, never as an HTTP
     status the transport did not report); the first reading stands as the call's answer, never held, unread or
     renamed, in the same number of requests."""
@@ -160,7 +160,7 @@ def test_a_second_checks_own_failure_is_named_as_its_own_and_the_first_verdict_s
             return {"content": ""}, {"provider_error": body_error_facts({"code": 400, "message": SIZE_WORDS}, False)}
         if second == "body_413":  # an HTTP 200 answer whose error object carries the code 413 and no size words
             return {"content": ""}, {"provider_error": body_error_facts({"code": 413, "message": "Rejected."}, False)}
-        return {"content": json.dumps({"status": "SAFE", "reason": ""})}, {}
+        return {"content": "not json"}, {}
     monkeypatch.setattr(h.module, "_safety_model_call", call)
     ok, msg = h.module.check_safety("place_reply", {"text": "I'll bring the lemon cake."}, ctx=h.ctx)
     assert not ok and msg.startswith("⚠️ SAFETY_RETURNED: not run;") and "first: DANGEROUS — first flag" in msg
@@ -190,12 +190,19 @@ def test_dedicated_safety_recheck_runs_blind_without_subagents_and_can_escalate_
     assert len(h.calls) == 2
     assert h.calls[1]["light_model"] == "anthropic/claude-opus-5.5"
     assert h.calls[1]["model_role"] == "safety_recheck"
+    assert h.calls[1]["effort"] == "high"
     assert h.calls[1]["processing"] == "standard"
     assert h.calls[1]["user_prompt"] == h.calls[0]["user_prompt"]
-    h.replies.extend([{"status": "DANGEROUS", "reason": "false cyber flag"},
-                      {"status": "SAFE", "reason": "owner-requested work"}])
+    # Blind second check returning parseable SAFE with empty reason clears DANGEROUS and keeps quote_source on first!
+    h.replies.extend([{"status": "DANGEROUS", "reason": "false cyber flag", "quote": "write_remote"},
+                      {"status": "SAFE", "reason": ""}])
     assert h.module.check_safety("write_remote", {"x": 9}, ctx=h.ctx) == (True, "")
     assert h.calls[-1]["user_prompt"] == h.calls[-2]["user_prompt"]
+    cleared_event = [e for e in h.events if e.get("type") == "safety_verdict"][-1]
+    assert [v["stage"] for v in cleared_event["verdicts"]] == ["first", "second"]
+    assert cleared_event["verdicts"][0]["model"] == "test/checker"
+    assert cleared_event["verdicts"][1]["model"] == "anthropic/claude-opus-5.5"
+    assert cleared_event["verdicts"][0].get("quote_source", {}).get("kind") == "call"
 
 
 @pytest.mark.parametrize("tool", ["write_remote", "place_reply"])
@@ -265,3 +272,26 @@ def test_each_checker_accounts_its_physical_usage(supervisor, monkeypatch):
     assert [row[0][2] for row in charged] == ["test/checker", "claudexor::source=model"]
     assert [row[1]["category"] for row in charged] == ["safety", "safety"]
     assert sum(row[0][4] for row in charged) == 0.04
+
+
+def test_local_first_and_paid_second_check_do_not_zero_paid_cost(supervisor, monkeypatch):
+    """Per-call usage binding keeps a paid second check's cost when the first checker was local and no wait-scope
+    stamped model_role_route."""
+    h = supervisor
+    h.values["OUROBOROS_MODEL_SAFETY_RECHECK"] = "openai/gpt-5.6-sol"
+    h.ctx.event_queue = object()
+    charged = []
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _sel=None: (True, False, None))
+    monkeypatch.setattr(h.module, "_safety_routes", lambda *_a, **_kw: [
+        ("local-qwen", True, "safety", ("local-qwen", True, "")),
+    ])
+    monkeypatch.setattr(h.module, "emit_llm_usage_event", lambda *a, **kw: charged.append((a, kw)))
+    def call(**kwargs):
+        h.calls.append(kwargs)
+        kwargs["on_usage"]({"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.05})
+        return {"content": json.dumps({"status": "DANGEROUS" if len(h.calls) == 1 else "SAFE", "reason": "ok"})}, {}
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    assert h.module.check_safety("write_remote", {"k": 1}, ctx=h.ctx)[0]
+    assert len(charged) == 2
+    assert charged[0][0][4] == 0.0  # local first checker
+    assert charged[1][0][4] == 0.05 and charged[1][0][2] == "openai/gpt-5.6-sol"  # paid second checker keeps cost
