@@ -67,11 +67,10 @@ test('opening another folder preserves the staged choice through superseded and 
     dom.doc.parseHtml = true;
     t.after(() => dom.restore());
     const host = dom.doc.createElement('div');
-    const earlier = deferred(), latest = deferred(), errors = [];
+    const earlier = deferred(), latest = deferred();
     const reads = new Map([['/earlier', earlier.promise], ['/latest', latest.promise]]);
     const browser = mountFolderBrowser(host, {
         apiClient: { fsDirs: async (path) => reads.get(path) ?? { path: '/mapped', dirs: [] } },
-        onError: (result) => errors.push(result),
     });
     t.after(() => browser.dispose());
     browser.show();
@@ -110,7 +109,10 @@ test('opening another folder preserves the staged choice through superseded and 
     }));
     await turn();
     assert.equal(pending.textContent, '');
-    assert.match(errors.at(-1).text, /Folder unavailable/);
+    // A failed open reads in the browser's own result line, not in any dialog's save line.
+    const browseError = host.querySelector('[data-np-browse-error]');
+    assert.equal(browseError.dataset.tone, 'danger');
+    assert.match(browseError.textContent, /Folder unavailable/);
     assert.equal(browser.selected(), '/mapped');
 });
 
@@ -327,6 +329,53 @@ for (const status of [400, 409, 500, 0]) {
         await answer;
     });
 }
+
+test('a lost Save keeps its warning while other folders are opened, failed and staged', async (t) => {
+    const h = dialogHarness(t);
+    const answer = h.open();
+    await turn();
+    h.dialog().querySelectorAll('input').find((input) => input.value === 'choose').emit('change');
+    await turn();
+    const stage = () => {
+        const select = h.dialog().querySelector('[data-np-path] button');
+        select.classList.replace = () => {};
+        select.emit('click');
+    };
+    stage();
+    const read = deferred();
+    h.apiClient.projectFolder = (id) => { h.reads.push(id); return read.promise; };
+    h.dialog().querySelector('[data-pf-save]').emit('click');
+    h.post.reject(Object.assign(new Error('response lost'), { status: 0 }));
+    await turn();
+    read.resolve({ folder: missing('fresh') });
+    await turn();
+    const saveError = h.dialog().querySelector('[data-pf-error]');
+    assert.match(saveError.textContent, /not confirmed.*may still finish/);
+    // An open that fails reads in the browser's own line; the Save's warning stays untouched.
+    h.apiClient.fsDirs = async (path) => (path === '/gone'
+        ? Promise.reject(Object.assign(new Error('Folder unavailable'), { status: 400, body: { error: 'Folder unavailable' } }))
+        : { path, dirs: [] });
+    const address = h.dialog().querySelector('[data-np-address]');
+    address.value = '/gone';
+    address.emit('input');
+    h.dialog().querySelector('[data-np-open]').emit('click');
+    await turn();
+    const browseError = h.dialog().querySelector('[data-np-browse-error]');
+    assert.match(browseError.textContent, /Folder unavailable/);
+    assert.match(saveError.textContent, /not confirmed.*may still finish/);
+    // Staging another folder clears the navigation result, never the Save's.
+    h.apiClient.fsDirs = async () => ({ path: '/elsewhere', dirs: [] });
+    address.value = '/elsewhere';
+    address.emit('input');
+    h.dialog().querySelector('[data-np-open]').emit('click');
+    await turn();
+    stage();
+    assert.equal(browseError.textContent, '');
+    assert.match(saveError.textContent, /not confirmed.*may still finish/);
+    assert.equal(h.writes.length, 1);
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    await answer;
+});
 
 test('a lost Save followed by a failed read cannot reuse the old expected word', async (t) => {
     const h = dialogHarness(t);

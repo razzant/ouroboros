@@ -369,13 +369,16 @@ class ProjectFolderBoundary:
             raise OutsideProjectFolderJail(error)
 
     def _check_ascent_boundary(self, ascents: list[pathlib.Path]) -> None:
-        # First reject lexical excursions without looking at the original prefixes. Then check any link aliases
-        # reached by a spelling that stays inside. An ordinary direct pathname needs neither pass.
-        roots = tuple(root.parts for root in (self.jail, self._jail_input) if root is not None)
-        for prefix in ascents:
-            parent = pathlib.Path(os.path.normpath(prefix)).parent.parts
-            if not any(parent[:len(root)] == root for root in roots):
-                raise OutsideProjectFolderJail("path is outside the configured user files root")
+        # Reject lexical excursions before any lookup. A Windows case match only nominates a root:
+        # a case-sensitive directory can hold distinct names, so prove the matching ancestor's identity.
+        roots = tuple(root for root in (self.jail, self._jail_input) if root is not None)
+        parents = [pathlib.Path(os.path.normpath(prefix)).parent for prefix in ascents]
+        candidates = [[root for root in roots if parent.is_relative_to(root)] for parent in parents]
+        if not all(candidates) or not all(
+            any(within_project_folder_jail(parent, root) for root in matching)
+            for parent, matching in zip(parents, candidates)
+        ):
+            raise OutsideProjectFolderJail("path is outside the configured user files root")
         for prefix in ascents:
             self._require_inside_jail(prefix.resolve().parent)
 
@@ -455,7 +458,9 @@ def _unstage_sensitive_paths(path: pathlib.Path, git, *, managed: bool, warnings
     ]
     if not skipped:
         return []
-    git("--literal-pathspecs", "rm", "-q", "--cached", "--", *skipped, timeout=60, check=True)
+    # These are exact index names, kept out of argv (including Docker's single shell argument).
+    git("-c", "core.precomposeunicode=false", "update-index", "-z", "--force-remove", "--stdin",
+        input=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in skipped), timeout=60, check=True)
     exclude = path / ".git" / "info" / "exclude"
     suffix = "\n# ouroboros attach-snapshot: credential-shaped files stay untracked\n"
     if any("\n" in rel or "\r" in rel for rel in skipped):

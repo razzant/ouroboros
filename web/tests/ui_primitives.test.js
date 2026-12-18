@@ -231,6 +231,32 @@ test('errorWords says the server\'s own reason when it gave one, generic words o
     assert.equal(portable.errorWords(undefined).text, "Didn't work.");
 });
 
+test('an authored server reason marks its own words for the overlay, and the neutral fallback keeps the plain line', () => {
+    // A refusal the server explained for a person: those words, marked as the server's own, so the overlay leaves them.
+    const said = { status: 400, body: { error: 'That folder does not exist.', reason_code: 'bad_path' } };
+    const authored = portable.errorWords(said, { authored: true });
+    assert.deepEqual(authored, { text: 'That folder does not exist.', tone: 'danger',
+        details: 'bad_path: That folder does not exist.', authored: true });
+    const { node } = resultNode();
+    portable.setResult(node, authored);
+    const span = node.children.find((child) => child.dataset?.i18nAuthored === '');
+    assert.equal(span.textContent, 'That folder does not exist.');
+    assert.match(node.textContent, /^That folder does not exist\./);
+    // The same refusal without its sentence, or one that only repeats its code: the neutral words, and no authored mark.
+    const silent = Object.assign(new Error('x'), { status: 503 });
+    const fallback = portable.errorWords(silent, { authored: true });
+    assert.equal(fallback.text, "Ouroboros couldn't do this.");
+    assert.ok(!('authored' in fallback), 'the neutral words are not marked authored');
+    portable.setResult(node, fallback);
+    assert.ok(node.textContent.startsWith(fallback.text));
+    assert.equal(node.children.find((child) => child.tagName.toLowerCase() === 'details').children[1].textContent, 'x');
+    assert.equal(node.children.find((child) => child.dataset?.i18nAuthored === ''), undefined,
+        'a neutral line carries no authored span');
+    const echo = portable.errorWords({ status: 409, body: { error: 'card_stale', reason_code: 'card_stale' } }, { authored: true });
+    assert.equal(echo.text, 'Ouroboros refused this.');
+    assert.ok(!('authored' in echo), 'a line that repeats its code is not authored either');
+});
+
 // ---- the shared button role and the result/action composition --------------------------------------------------------
 
 test('neutral controls have one shared button role in both UI shells', () => {

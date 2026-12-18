@@ -1950,7 +1950,8 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             page.screenshot(path=str(frames / "new-project-rtl.png"))
             page.evaluate("document.documentElement.dir = window.dirBefore")
             use_spanish()
-            fail_navigation(page.locator("[data-np-error]"), "new-project-open-error")
+            # A failed open reads in the folder browser's own result line, never in the dialog's create/save line.
+            fail_navigation(page.locator("[data-np-browse-error]"), "new-project-open-error")
             fail_save(page.locator("[data-np-create]"), "/api/projects", page.locator("[data-np-error]"),
                       str(selected / "New project refusal"), "new-project-save-error")
             use_english()
@@ -1972,7 +1973,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             expect(page.locator("[data-pf-trust]")).to_be_in_viewport(ratio=1)
             page.screenshot(path=str(frames / "working-folder.png"))
             use_spanish()
-            fail_navigation(page.locator("[data-pf-error]"), "working-folder-open-error")
+            fail_navigation(page.locator("[data-np-browse-error]"), "working-folder-open-error")
             fail_save(save, "/api/projects/repair/folder", page.locator("[data-pf-error]"),
                       str(selected / "Working folder refusal"), "working-folder-save-error")
             use_english()

@@ -727,6 +727,42 @@ def test_managed_attach_snapshot_uses_the_work_executor(client, managed_picker, 
     assert any("commit" in argv and cwd == str(folder) for argv, cwd in calls)
 
 
+def test_managed_snapshot_sends_large_literal_exclusion_list_on_stdin(managed_picker, monkeypatch):
+    import subprocess
+
+    from ouroboros import config, project_sources, work_domain
+
+    folder = _folder(managed_picker[0], "snapshot")
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "advanced")
+    names = [f"{i:04d}/".encode() + b"x" * 130 + b"/.env" for i in range(1024)]
+    names.extend((b"[draft]*?/--name.env", b"-raw-\xff.env", b':name".env'))
+    payload = b"\0".join(names) + b"\0"
+    assert len(payload) > 128 * 1024
+    calls = []
+
+    def run(argv, *, cwd=None, stdin=None, **_kwargs):
+        calls.append((argv, cwd, stdin))
+        if "--git-dir=." in argv:
+            result = subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository: '.'\n")
+        else:
+            result = subprocess.CompletedProcess(argv, 0, payload if "diff" in argv else b"", b"")
+        result.backend_settled = result.cli_settled = True
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", run)
+    error, skipped = project_sources.attach_snapshot_init(folder)
+    assert error == ""
+    assert [name.encode("utf-8", "surrogateescape") for name in skipped] == names
+    [removal] = [(argv, cwd, stdin) for argv, cwd, stdin in calls if "update-index" in argv or "rm" in argv]
+    assert removal == (
+        ["git", "-c", "core.precomposeunicode=false", "update-index", "-z", "--force-remove", "--stdin"],
+        str(folder), payload,
+    )
+    assert [argv[-1] for argv, _cwd, _stdin in calls if argv[0] == "sh"] == [
+        work_domain.container_path(folder / ".git" / "info" / "exclude")
+    ]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs a filesystem that accepts non-UTF-8 names")
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
 def test_create_snapshot_receipt_keeps_posix_filename_bytes(client, data, tmp_path, monkeypatch, mode):
@@ -756,11 +792,14 @@ def test_create_snapshot_receipt_keeps_posix_filename_bytes(client, data, tmp_pa
 def test_local_snapshot_excludes_literal_credentials_and_preserves_existing_index(tmp_path, monkeypatch):
     import subprocess
 
-    from ouroboros import project_sources, work_domain
+    from ouroboros import config, project_sources, work_domain
 
     folder = _folder(tmp_path, "snapshot")
     name = "[draft] .env"
+    monkeypatch.setattr(config, "get_runtime_mode", lambda: "advanced")
     (folder / name).write_text("EXAMPLE=placeholder\n", encoding="utf-8")
+    (folder / "[draft].txt").write_bytes(b"-----BEGIN PRIVATE KEY-----\nsynthetic marker, no key material\n")
+    (folder / "d.txt").write_bytes(b"ordinary content\n")
     git_run = work_domain.run
 
     def fail_commit(argv, **kwargs):
@@ -774,6 +813,8 @@ def test_local_snapshot_excludes_literal_credentials_and_preserves_existing_inde
 
     assert subprocess.run(["git", "check-ignore", "--", name], cwd=folder).returncode == 0
     assert subprocess.run(["git", "check-ignore", "--", "d .env"], cwd=folder).returncode == 1
+    assert subprocess.check_output(["git", "ls-files", "-z"], cwd=folder) == b"d.txt\0"
+    assert (folder / name).is_file() and (folder / "[draft].txt").is_file()
     index = folder / ".git" / "index"
     before = index.read_bytes()
     error, skipped = project_sources.attach_snapshot_init(folder)
@@ -1370,6 +1411,29 @@ def test_picker_rejects_outside_ascent_prefixes_before_lookup(client, data, tmp_
     assert listed.status_code == 200 and listed.json()["path"] == str(target)
     changed = client.post(endpoint, json={"action": "choose", "expected": before["expected"], "path": walked})
     assert changed.status_code == 200 and changed.json()["folder"]["folder"] == str(target)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path spelling")
+def test_windows_picker_checks_identity_of_case_variant_ascent(client, tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+
+    jail = _folder(tmp_path, "jail")
+    target = _folder(jail, "target")
+    _folder(jail, "inside")
+    alternate = jail.with_name("JAIL")
+    if not alternate.is_dir():
+        pytest.skip("fixture volume distinguishes these case variants")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
+    walked = str(alternate / "inside" / ".." / target.name)
+    listed = client.get("/api/fs/dirs", params={"path": walked})
+    assert listed.status_code == 200 and listed.json()["path"] == str(target)
+
+    identity = workspace_admission.directory_file_id
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path:
+                        (0, 0) if path.parts == alternate.parts else identity(path))
+    refused = client.get("/api/fs/dirs", params={"path": walked})
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "directory browsing is confined to the configured user files root"
 
 
 def test_local_listing_resolves_folders_but_no_plain_file(client, tmp_path, monkeypatch):

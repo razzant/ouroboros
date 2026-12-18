@@ -8,7 +8,9 @@
  * attaches an existing folder; nothing is created, copied or deleted here. Before saving, the dialog says what the
  * change means for the project's work: work already running or waiting keeps its folder, and only work moved into
  * the project that has not restarted since takes the new default at its next start. A change sends the read's
- * `expected` back, so a choice that moved meanwhile is read again, never overwritten.
+ * `expected` back, so a choice that moved meanwhile is read again, never overwritten. The folder browser renders its
+ * own navigation result (a failed open) in its own line (`data-np-browse-error`), apart from the dialog's save result,
+ * so a lost Save's warning survives viewing and staging another folder.
  */
 import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
@@ -45,8 +47,9 @@ function isolatePath(element, path) {
         document.createTextNode(text.slice(at + path.length)));
 }
 
-/** Open navigates, Select stages. Both dialogs show the staged path next to the grant they will save. */
-export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }) {
+/** Open navigates, Select stages. Both dialogs show the staged path next to the grant they will save; an open that
+ * fails says so in the browser's own result line, while the staging keeps what the last good listing showed. */
+export function mountFolderBrowser(host, { apiClient, onSelect, grant }) {
     const addressId = `new-project-address-${++addressFields}`;
     host.innerHTML = `
         <div class="new-project-browser-address ui-field">
@@ -63,13 +66,18 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }
             <div class="new-project-browser-path" data-np-path></div>
             <div class="new-project-browser-list scroll-fade-y" data-np-dirs></div>
         </div>
-        <p class="new-project-selected-target ui-field-help" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
+        <div class="new-project-error ui-result" data-np-browse-error role="alert"></div>
+        <p class="new-project-selected-target ui-field-help scroll-fade-y" data-np-selected role="status" aria-live="polite">No folder selected.</p>`;
     const [pathEl, listEl, selectedEl] = ['[data-np-path]', '[data-np-dirs]', '[data-np-selected]'].map((sel) => host.querySelector(sel));
     if (grant) {
         selectedEl.hidden = true;  // the dialog opens before a folder source is chosen
         grant.before(selectedEl);
     }
     const releaseFade = bindScrollFade(listEl);
+    // The staged choice's one line scrolls only when a path outgrows it: the shared binder lends the keyboard its stop
+    // exactly while it does (ui.css .scroll-fade-y; scroll_fade.js `stop`) and takes the stop back once the line fits.
+    const releaseSelectedFade = bindScrollFade(selectedEl, { stop: true });
+    const browseError = host.querySelector('[data-np-browse-error]');
     const address = host.querySelector('[data-np-address]');
     const openButton = host.querySelector('[data-np-open]');
     const listing = host.querySelector('[data-np-listing]');
@@ -98,6 +106,9 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }
         if (selectedDir === path) return;
         selectedDir = path;
         renderSelection();
+        // The path's end names the folder it chooses: the one line rests on it, without a second line of the choice.
+        selectedEl.scrollTop = selectedEl.scrollHeight;
+        setResult(browseError, {});  // a new selection supersedes the navigation result it is read beside
         onSelect?.(path);
     }
     const openAddress = () => { if (address.value) open(address.value); };
@@ -113,7 +124,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }
         const mine = ++request;
         loading = true;
         listing.setAttribute('aria-busy', 'true');
-        onError?.(null);
+        setResult(browseError, {});
         if (loaded) fmtInto(pending, 'Opening folder…');
         else listEl.textContent = 'Loading…';
         try {
@@ -186,7 +197,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }
         } catch (e) {
             if (disposed || mine !== request) return;
             if (!loaded) listEl.textContent = '';
-            onError?.(errorWords(e, { authored: true }));
+            setResult(browseError, errorWords(e, { authored: true }));
         } finally {
             if (!disposed && mine === request) {
                 loading = false;
@@ -204,6 +215,7 @@ export function mountFolderBrowser(host, { apiClient, onSelect, onError, grant }
             disposed = true;
             languageEvents.removeEventListener('ouro:language-changed', resay);
             releaseFade();
+            releaseSelectedFade();
         },
     };
 }
@@ -298,8 +310,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
         const browser = mountFolderBrowser(q('[data-pf-browser]'), {
             apiClient,
             grant: q('[data-pf-trust]'),
-            onSelect: () => { setError(null); sync(); },
-            onError: setError,
+            onSelect: sync,
         });
 
         function sync() {

@@ -754,7 +754,9 @@ def _inherited_workspace_from_active_repo(
     if workspace_root:
         return workspace_root, workspace_mode
     try:  # a folderless parent's scratch is a default cwd, never an inherited workspace (#1315)
-        active = active_repo_dir_for(ctx).resolve(strict=False)
+        from ouroboros import work_domain
+
+        active = work_domain.settle(active_repo_dir_for(ctx))
         system = system_repo_dir_for(ctx).resolve(strict=False)
         if active != system and folderless_scratch_dir(ctx) is None:
             return str(active), workspace_mode or "external"

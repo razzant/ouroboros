@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import stat
 import subprocess
 import uuid
 from typing import Any, Dict, Optional
@@ -401,6 +402,7 @@ def _named_notes_admission_refusal(ctx: Any, task: Dict[str, Any]) -> str:
 def _admitted_reader(ctx: Any, task: Dict[str, Any]) -> Any:
     """The reader the child's worker builds from this payload (``agent.py``): the serving body as its system root,
     its own drive, admitted folder, constraint and contract, and the metadata dispatch gives it."""
+    from ouroboros import work_domain
     from ouroboros.contracts.task_constraint import normalize_task_constraint
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.tools.tool_context import ToolContext
@@ -410,7 +412,7 @@ def _admitted_reader(ctx: Any, task: Dict[str, Any]) -> Any:
     drives = {key: task[key] for key in ("drive_root", "child_drive_root", "budget_drive_root") if task.get(key)}
     return ToolContext(
         repo_dir=repo, system_repo_dir=repo, drive_root=pathlib.Path(drives.get("child_drive_root") or ctx.DRIVE_ROOT),
-        workspace_root=pathlib.Path(task["workspace_root"]).resolve(strict=False), workspace_mode=task["workspace_mode"],
+        workspace_root=work_domain.settle(task["workspace_root"]), workspace_mode=task["workspace_mode"],
         budget_drive_root=drives.get("budget_drive_root", ""), project_id=resolve_project_id(task),
         task_metadata={**(task.get("metadata") or {}), **drives}, task_id=str(task["id"]),
         task_depth=int(task.get("depth") or 0), task_constraint=normalize_task_constraint(task.get("task_constraint")),
@@ -467,10 +469,11 @@ class WorkspaceRefusal(str):
     reason_code = "subagent_workspace_unprepared"
 
 
-def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", operation: str = "in_place") -> str:
+def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", operation: str = "in_place",
+                                 admitted: Optional[list[pathlib.Path]] = None) -> str:
     """Use the same ordinary-folder/Git geometry admission as project tasks. ``operation="copy"`` is a worktree child's
     copy source, which may lie in ``own_task_drive`` (``validate_workspace_root``'s ``copy_source_area``). A folder
-    it refuses comes back as a ``WorkspaceRefusal``."""
+    it refuses comes back as a ``WorkspaceRefusal``; ``admitted`` receives the validated address for in-place work."""
     from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint, validate_workspace_root
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
@@ -484,14 +487,39 @@ def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", op
     except (WorkspaceRootError, OSError, ValueError) as exc:
         hint = child_source_hint(exc, operation=operation, own_task_drive=own_task_drive)
         return WorkspaceRefusal(f"Subagent rejected: invalid external workspace: {exc}{hint}")
+    if admitted is not None:
+        admitted.append(root)
     return ""
 
 
 def _external_workspace_head(path: str) -> tuple[str, str]:
     """Return a Git base or an empty base for an admitted ordinary directory."""
+    from ouroboros import work_domain
     from ouroboros.workspace_admission import has_git_metadata
 
-    p = pathlib.Path(path).expanduser().resolve(strict=False)
+    p = pathlib.Path(path).expanduser()
+    if work_domain.is_work(p):
+        from ouroboros.workspace_preflight import git_head_basis
+
+        try:
+            if not stat.S_ISDIR(work_domain.lstat(p, pinned=True).st_mode):
+                raise NotADirectoryError(str(p))
+            # The validator has already excluded nested repositories and bare Git stores. An admitted
+            # worktree root keeps its own marker; service ancestors are unrelated to executor Git.
+            try:
+                work_domain.lstat(p / ".git", pinned=True)
+            except FileNotFoundError:
+                return "", ""
+            head, state = git_head_basis(p)
+        except (OSError, ValueError) as exc:
+            return "", f"Subagent rejected: cannot inspect external_workspace HEAD: {type(exc).__name__}: {exc}"
+        if state == "known":
+            return head, ""
+        if state == "unborn":
+            return _GIT_UNBORN_HEAD, ""
+        return "", "Subagent rejected: external_workspace HEAD is unavailable in the work domain."
+
+    p = p.resolve(strict=False)
     if p.is_dir() and not has_git_metadata(p):
         return "", ""
     try:
@@ -669,9 +697,11 @@ def _resolve_subagent_constraint(
         return readonly, workspace_root, workspace_mode, (
             "Subagent rejected: external_workspace requires write_root or a parent workspace_root."
         )
-    ext_detail = _validate_external_workspace(ctx, resolved)
+    admitted: list[pathlib.Path] = []
+    ext_detail = _validate_external_workspace(ctx, resolved, admitted=admitted)
     if ext_detail:
         return readonly, workspace_root, workspace_mode, ext_detail
+    resolved = str(admitted[0])
     current_head, head_detail = _external_workspace_head(resolved)
     if head_detail:
         return readonly, workspace_root, workspace_mode, head_detail
@@ -681,7 +711,6 @@ def _resolve_subagent_constraint(
             "Subagent rejected: external_workspace base_sha is stale "
             f"(requested {requested_base}, current {current_head})."
         )
-    resolved = str(pathlib.Path(resolved).expanduser().resolve(strict=False))
     constraint["write_root"] = resolved
     # Pinned as the admission-time PATCH BASE (so work the parent later commits
     # is still captured in the child's patch) — NOT a moved-HEAD tripwire: in a

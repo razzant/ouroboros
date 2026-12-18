@@ -806,9 +806,8 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
         address = str(intent.get("root") or "").strip()
         if not address:
             return ("workspace_unusable", "the recorded explicit_resource intent names no folder"), None
-        root, error = resolve_room_workspace(
-            drive_root=_queue().DRIVE_ROOT, system_repo_dir=workers.REPO_DIR, project_id=project_id,
-            explicit_workspace=address, project_admission=task.get("_project_admission"))
+        root, error = resolve_room_workspace(drive_root=_queue().DRIVE_ROOT, system_repo_dir=workers.REPO_DIR,
+                                             project_id="", explicit_workspace=address)
         return bind_or_hold(root, error, address), None
     return None, None  # explicit_none, system_repo, template: nothing to bind
 

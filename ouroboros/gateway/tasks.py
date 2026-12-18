@@ -531,6 +531,8 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
         return json_error(f"task_id already exists: {task_id}", 409)
     if (drive_root / HEADLESS_TASKS_DIR / task_id).exists() or (drive_root / ARTIFACTS_DIR / task_id).exists():
         return json_error(f"task_id already has headless state: {task_id}", 409)
+    from ouroboros.work_domain import WorkDomainUnsettled
+
     try:
         workspace_root = _resolve_workspace_root(
             body.get("workspace_root"),
@@ -539,6 +541,8 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
         )
     except ValueError as exc:
         return json_error(str(exc), 400)
+    except WorkDomainUnsettled as exc:  # nothing is reserved yet: the folder's Git check may still run in the work
+        return json_error(f"workspace_root could not be checked: {exc}", 503)
     workspace_mode = str(body.get("workspace_mode") or ("external" if workspace_root else "")).strip()
     memory_mode = str(body.get("memory_mode") or ("forked" if workspace_root else "shared")).strip().lower()
     if memory_mode not in {"forked", "empty", "shared"}:

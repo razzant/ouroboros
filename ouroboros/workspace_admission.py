@@ -23,10 +23,10 @@ Two invariants this module enforces (BIBLE P3/P5):
 The heavy per-task preflight (git snapshot + toolchain probes) stays on the
 creation surface that can afford it: the async gateway handler runs it inline;
 the promote path runs it under a hard time cap. ``resolve_room_workspace`` does
-only the registry read and the folder validation. For a Project folder inside a
-deployment's mapping that validation includes a bounded Git check in the work
-container: ``git rev-parse``, and a look for Git itself when that exits 127,
-each with a 5-second timeout.
+only the registry read and the folder validation. For a folder inside a
+deployment's mapping, whichever surface names it, that validation includes a
+bounded Git check in the work container: ``git rev-parse``, and a look for Git
+itself when that exits 127, each with a 5-second timeout.
 """
 from __future__ import annotations
 
@@ -118,16 +118,20 @@ def _run_work_probe(argv: list[str], root: pathlib.Path, **kwargs: Any) -> subpr
 
 def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched: str = "") -> bool:
     """Check mapped Git markers along the executor's directory ancestry, up to the folder Git named as the first one
-    on another filesystem (``unsearched``): a ``.git`` there or above belongs to a tree Git never examined."""
+    on another filesystem (``unsearched``): a ``.git`` there or above belongs to a tree Git never examined. The folder's
+    own marker must round-trip through the mappings; an ancestor's is read at the host path its container address names
+    (the most specific backend mapping), even when another mapping of that host folder spells it first."""
     from ouroboros import work_domain
-    from ouroboros.workspace_executor_paths import BackendPathNoMatch
+    from ouroboros.execution_domain import managed_executor_ref
+    from ouroboros.workspace_executor_paths import BackendPathNoMatch, map_backend_path_lexical
 
     backend = pathlib.PurePosixPath(address)
     for parent in (backend, *backend.parents):
         if parent != backend and str(parent) == unsearched:
             break
         try:
-            marker = work_domain.mapped_host_path(str(parent / ".git"))
+            marker = (work_domain.mapped_host_path(str(parent / ".git")) if parent == backend else
+                      map_backend_path_lexical(managed_executor_ref(), str(parent / ".git"), posix_names=True))
         except BackendPathNoMatch:
             continue
         try:
@@ -137,13 +141,13 @@ def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched:
         return True
     if not check_bare:
         return False
-    # Bare repositories have no .git marker. Require both pieces of their layout
-    # so a plain folder with a file called HEAD can still be attached.
+    # Bare repositories have no .git marker. Require their layout as Git does (HEAD, objects/ and refs/), so a plain
+    # folder with a file called HEAD beside a folder called objects can still be attached.
     try:
-        head = work_domain.mapped_host_path(str(backend / "HEAD"))
-        objects = work_domain.mapped_host_path(str(backend / "objects"))
+        head, objects, refs = (work_domain.mapped_host_path(str(backend / name))
+                               for name in ("HEAD", "objects", "refs"))
         return (stat.S_ISREG(work_domain.lstat(head, pinned=True).st_mode)
-                and stat.S_ISDIR(work_domain.lstat(objects, pinned=True).st_mode))
+                and all(stat.S_ISDIR(work_domain.lstat(path, pinned=True).st_mode) for path in (objects, refs)))
     except FileNotFoundError:
         return False
 
@@ -183,11 +187,10 @@ def _mapped_project_path(root: pathlib.Path) -> pathlib.Path:
 
 def validate_project_workspace(value: Any, *, system_repo_dir: Any, drive_root: Any,
                                owner_picker: bool = False) -> Optional[pathlib.Path]:
-    """Classify a Project's mapped folder in the work domain wherever it is read."""
-    from ouroboros import work_domain
-
+    """Classify a Project's folder as every reader does (``validate_workspace_root``); the owner's picker also refuses
+    one outside the deployment's mappings."""
     return validate_workspace_root(value, system_repo_dir=system_repo_dir, drive_root=drive_root,
-                                   project_picker=owner_picker or work_domain.is_work(value))
+                                   project_picker=owner_picker)
 
 
 def validate_workspace_root(
@@ -202,24 +205,31 @@ def validate_workspace_root(
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
     existing repository must resolve to its worktree root, not a subdirectory:
     the root Git names or another name of that same directory (#5153). The
-    folder keeps the spelling it was given; a Project's mapped folder takes the
+    folder keeps the spelling it was given; a mapped folder takes the
     deployment's own (``work_domain.project_path``). Repo/data overlap and broken
     addresses never become workspace-less tasks.
+
+    One domain for every reader: under a managed deployment a folder inside its mappings is examined where its work
+    runs, by Git there and held metadata here, whichever surface names it (a Project's folder view, an explicit
+    ``workspace_root``, a promotion, a due follow-up, a delegated child's folder). ``project_picker`` (the owner's
+    choice in a picker) also refuses a folder outside the mappings; any other unmapped folder is a task's own, checked
+    by the service's Git.
 
     ``copy_source_area`` is the one folder of runtime data a worktree child's copy SOURCE may lie in: the
     scheduling work's own task drive. The child writes its copy outside runtime data (its destination keeps
     ``subagent_worktrees._provision_git_copy``'s own refusal); only the copy's Git records reach the source's
     repository: a worktree entry and a branch, removed when the child's copy is retired, and the snapshot's
     objects, which that repository's own gc or the drive's pruning removes. Every other overlap still refuses.
+    A mapping never overlaps runtime data (DEPLOYMENT), so that area is always the service's own.
     """
     text = str(value or "").strip()
     if not text:
         return None
     from ouroboros import work_domain
 
-    managed_picker = project_picker and work_domain.managed()
     root = pathlib.Path(text).expanduser()
-    if managed_picker:
+    in_work = work_domain.managed() and (project_picker or work_domain.is_work(root))
+    if in_work:
         # Recheck the named folder without following work links, in the deployment's spelling (a configured alias,
         # an older row's link of the service's own).
         try:
@@ -236,13 +246,13 @@ def validate_workspace_root(
     _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
     if not directory:
         raise WorkspaceRootError(f"workspace_root is not a directory: {text}")
-    if not managed_picker:
+    if not in_work:
         bootstrap_process_path()
 
     failure = ""
     argv = ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
     try:
-        if managed_picker:
+        if in_work:
             # Set the locale in the executor even if the service already uses C.
             res = _run_work_probe(["env", "LC_ALL=C", *argv], root, text=True)
         else:
@@ -266,7 +276,7 @@ def validate_workspace_root(
     if output.splitlines()[:1] == ["true"]:
         raise WorkspaceRootError("workspace_root must be a Git worktree, not a bare repository")
     git_root_text = output.partition("\n")[2] if res is not None and res.returncode == 0 else ""
-    if managed_picker:
+    if in_work:
         try:
             git_missing = False
             if res is not None and res.returncode == 127:
@@ -525,10 +535,7 @@ def resolve_room_workspace(
     LLM's/owner's decision; this only supplies the room's folder as transport):
 
     - ``workspace_sentinel == "none"`` → no workspace (explicit opt-out), returns ("","").
-    - an ``explicit_workspace`` the caller passed → validated and used as-is. The room's own folder, as
-      ``project_admission`` records it, keeps the Project's check (``validate_project_workspace``): ``source=``
-      names the folder it just chose this way. So does any folder inside the deployment's mappings, such as a
-      follow-up's recorded folder after its room moved on. Any other is the task's own.
+    - an ``explicit_workspace`` the caller passed → validated and used as-is.
     - else the project's registered ``working_dir`` (if any) → validated and used.
     - else no workspace (a file-less project), returns ("","").
 
@@ -536,21 +543,15 @@ def resolve_room_workspace(
     REQUESTED (explicit path or a set project working_dir) but is unusable, AND when
     the project's registry entry cannot be READ at all — the caller MUST fail the task
     loudly rather than fall back to a workspace-less self_modification profile (the
-    loud-fail invariant)."""
+    loud-fail invariant). A check whose Git the work container did not confirm ended is
+    such an error too: it keeps that diagnostic, and the caller's refusal (with its
+    cleanup) runs as for an unusable folder."""
     if str(workspace_sentinel or "").strip().lower() == WORKSPACE_NONE:
         return "", ""
 
     requested = str(explicit_workspace or "").strip()
     source, validate = "explicit workspace_root", validate_workspace_root
-    if requested:
-        from ouroboros import work_domain
-        from ouroboros.project_admission import admitted_folder
-
-        # A mapped folder keeps the Project's check when the room names it otherwise now (rebound since, or recorded
-        # through an alias): its Git answers only in the work.
-        if requested == admitted_folder(project_admission, project_id) or work_domain.is_work(requested):
-            validate = validate_project_workspace
-    elif str(project_id or "").strip():
+    if not requested and str(project_id or "").strip():
         try:
             from ouroboros.projects_registry import project_admission_view
 
@@ -578,6 +579,8 @@ def resolve_room_workspace(
     if not requested:
         return "", ""  # file-less project (or no working_dir): a non-workspace task
 
+    from ouroboros.work_domain import WorkDomainUnsettled
+
     try:
         resolved = validate(
             requested, system_repo_dir=system_repo_dir, drive_root=drive_root
@@ -586,6 +589,8 @@ def resolve_room_workspace(
         # LOUD FAIL: a set-but-broken working_dir must never silently degrade to a
         # workspace-less (self_modification-profile) task over the system repo.
         return "", f"{source} is unusable: {exc}"
+    except WorkDomainUnsettled as exc:  # Git may still run there: neither a usable folder nor a broken one
+        return "", f"{source} could not be checked: {exc}"
     return (str(resolved) if resolved else ""), ""
 
 

@@ -152,6 +152,20 @@ def _view(data) -> dict:
     return project_folder.folder_view(data, "room", repo_dir=REPO)
 
 
+def _git_exit_unconfirmed(monkeypatch) -> None:
+    """The container answers the Git probe but does not confirm that it ended."""
+    from ouroboros import work_domain
+
+    answer = work_domain.run_in_work
+
+    def unconfirmed(argv, **options):
+        result = answer(argv, **options)
+        result.backend_settled = argv[0] != "env"
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", unconfirmed)
+
+
 # --- which Git answers for the folder a task names ---------------------------------------------------------------
 
 def test_the_first_task_of_a_source_project_starts_in_its_mapped_worktree(
@@ -187,11 +201,12 @@ def test_the_first_task_of_a_source_project_starts_in_its_mapped_worktree(
     assert (GIT_PROBE, str(folder)) in container.calls
 
 
-@pytest.mark.parametrize("now", ["worktree", "gone", "link", "blank"])
+@pytest.mark.parametrize("now", ["worktree", "gone", "link", "blank", "unconfirmed"])
 def test_a_due_followup_checks_the_rooms_folder_as_the_project_does(
-        scheduler, tmp_path, deploy, container, plain_preflight, now):
+        scheduler, tmp_path, monkeypatch, deploy, container, plain_preflight, now):
     """That task's follow-up carries the folder by value. When it is due, an absent folder starts it at the same
-    address, while a link the work left there is held: it is neither the folder nor its absence."""
+    address, while a link the work left there is held: it is neither the folder nor its absence. So is a check whose
+    Git the container did not confirm ended, which says so."""
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.projects_registry import create_project
 
@@ -213,12 +228,16 @@ def test_a_due_followup_checks_the_rooms_folder_as_the_project_does(
         folder.rmdir()
     if now == "link":
         folder.symlink_to(host / "moved-away")
+    if now == "unconfirmed":
+        _git_exit_unconfirmed(monkeypatch)
 
     scheduler.queue.check_scheduled_tasks()
 
     [row] = scheduler.queue.list_scheduled_tasks(scheduler.root)["tasks"]
-    if now in ("link", "blank"):
+    if now in ("link", "blank", "unconfirmed"):
         assert scheduler.pending == [] and row["hold"]["reason"] == "workspace_unusable"
+        detail = row["hold"]["detail"]
+        assert now != "unconfirmed" or "could not be checked: " in detail and "custody stays open" in detail
         return
     [task] = scheduler.pending
     assert task["workspace_root"] == str(folder)
@@ -262,37 +281,48 @@ def test_a_due_followup_keeps_the_projects_check_when_its_room_names_the_folder_
     assert (GIT_PROBE, str(folder)) in container.calls
 
 
-def test_only_the_rooms_recorded_folder_takes_the_projects_check(tmp_path, monkeypatch):
-    """Outside the deployment's mappings any other folder a start names is that task's own and keeps the one-off check.
-    A mapped one keeps the Project's check wherever it is named (the follow-up above)."""
-    from ouroboros import workspace_admission
+def test_every_reader_asks_the_git_where_a_mapped_folder_works(data, tmp_path, deploy, container):
+    """One folder, one domain, whichever surface names it: the owner's picker, the Project's record, an explicit
+    ``workspace_root`` of a start in no room or in a room that names another folder now, the API's, a child's copy
+    source. The service could not read this worktree at all, so each asks the container's Git, once."""
+    from ouroboros.gateway.tasks import _resolve_workspace_root
+    from ouroboros.projects_registry import create_project
+    from ouroboros.workspace_admission import (
+        resolve_room_workspace, validate_project_workspace, validate_workspace_root,
+    )
+    from supervisor.events_subagent_admission import _validate_external_workspace
 
-    own, other = str(tmp_path / "app"), str(tmp_path / "other")
-    basis = {"project_id": "room", "project": {"id": "room", "working_dir": own}, "frozen": True}
-    project, one_off, checked = "validate_project_workspace", "validate_workspace_root", []
-    for check in (project, one_off):
-        monkeypatch.setattr(workspace_admission, check,
-                            lambda value, *, check=check, **_roots: checked.append(check) or value)
+    host = _folder(tmp_path, "work")
+    folder = _linked_worktree(host / "app")
+    (host / "next").mkdir()
+    deploy((host, "/work"))
+    container.git = (0, b"false\n/work/app\n", b"")
+    create_project(data, "room", name="Room", working_dir=str(host / "next"))
+    roots = {"system_repo_dir": REPO, "drive_root": data}
+    child = types.SimpleNamespace(REPO_DIR=REPO, DRIVE_ROOT=data)
+    readers = {
+        "owner's picker": lambda path: validate_project_workspace(path, owner_picker=True, **roots),
+        "Project's record": lambda path: validate_project_workspace(path, **roots),
+        "explicit": lambda path: validate_workspace_root(path, **roots),
+        "start in no room": lambda path: resolve_room_workspace(project_id="", explicit_workspace=path, **roots),
+        "start in a room": lambda path: resolve_room_workspace(project_id="room", explicit_workspace=path, **roots),
+        "API": lambda path: _resolve_workspace_root(path, **roots),
+        "child's copy source": lambda path: _validate_external_workspace(
+            child, path, own_task_drive=str(data / "task"), operation="copy"),
+    }
+    expected = {"start in no room": (str(folder), ""), "start in a room": (str(folder), ""),
+                "child's copy source": ""}
 
-    for explicit, admission, check in (
-        (own, basis, project),
-        ("", basis, project),  # the room's default
-        (other, basis, one_off),
-        (f"{own}/.", basis, one_off),  # another spelling is not the recorded folder
-        (own, None, one_off),  # a task of no room
-        (own, {**basis, "project": {"id": "room", "working_dir": ""}}, one_off),
-        (own, {**basis, "project_id": "hall"}, one_off),
-        (own, {**basis, "legacy_basis": True}, one_off),
-    ):
-        answer = workspace_admission.resolve_room_workspace(
-            drive_root=tmp_path, system_repo_dir=REPO, project_id="room", explicit_workspace=explicit,
-            project_admission=admission)
-        assert (answer, checked) == ((explicit or own, ""), [check]), (explicit, admission)
-        checked.clear()
+    for name, read in readers.items():
+        container.calls.clear()
+        assert read(str(folder)) == expected.get(name, folder), name
+        assert container.calls == [(GIT_PROBE, str(folder))], name
 
 
 def test_a_tasks_own_unmapped_repository_keeps_the_services_git(data, tmp_path, deploy, container):
-    from ouroboros.workspace_admission import resolve_room_workspace
+    """Outside the deployment's mappings a folder a start names is that task's own, checked by the service's Git. Only
+    the owner's picker refuses it: a Project's folder is chosen among the mapped ones."""
+    from ouroboros.workspace_admission import WorkspaceRootError, resolve_room_workspace, validate_project_workspace
 
     deploy((_folder(tmp_path, "work"), "/work"))
     own = git_repository(tmp_path / "folders" / "own", unborn=True).resolve()
@@ -302,6 +332,9 @@ def test_a_tasks_own_unmapped_repository_keeps_the_services_git(data, tmp_path, 
     assert admit(explicit_workspace=str(own)) == (str(own), "")
     root, error = admit(explicit_workspace=str(own / "src"))
     assert root == "" and "must be the git worktree root" in error
+    assert validate_project_workspace(str(own), system_repo_dir=REPO, drive_root=data) == own
+    with pytest.raises(WorkspaceRootError, match="outside the deployment's mapped work folders"):
+        validate_project_workspace(str(own), system_repo_dir=REPO, drive_root=data, owner_picker=True)
     assert container.calls == []
 
 
@@ -574,6 +607,52 @@ def test_a_marker_git_never_searched_leaves_a_plain_mapped_folder(
             _admit(folder, data)
 
 
+@pytest.mark.parametrize("marked", [False, True], ids=["plain", "marked above"])
+def test_without_git_a_marker_above_is_read_where_the_container_sees_it(data, tmp_path, deploy, container, marked):
+    """One host folder mapped at two addresses, and the Project's folder mapped inside the second. Without Git, the
+    container would meet the ``.git`` above that folder at ``/src/.git``: the shared folder's own, first spelled
+    ``/workspace/.git``. The service reads that one host file: present, it refuses; absent, the plain folder is
+    admitted, never refused for the shared folder's second name."""
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    shared, app = _folder(tmp_path, "shared"), _folder(tmp_path, "app")
+    deploy((shared, "/workspace"), (shared, "/src"), (app, "/src/app"))
+    container.git = (127, b"", b"env: 'git': No such file or directory\n")
+    container.path = (0, b"git-missing\n", b"")
+    if marked:
+        (shared / ".git").mkdir()
+        with pytest.raises(WorkspaceRootError, match="Git worktree could not be resolved"):
+            _admit(app, data)
+    else:
+        assert _admit(app, data) == app
+
+
+@pytest.mark.parametrize("names,admitted", [(("HEAD", "objects/"), True), (("HEAD", "objects/", "refs/"), False)],
+                         ids=["an ordinary folder", "a bare repository"])
+def test_without_git_only_a_bare_repositorys_whole_layout_refuses(data, tmp_path, deploy, container, names, admitted):
+    """Git takes a folder for a repository only with HEAD, objects/ and refs/. Where the container has no Git, a folder
+    of notes called HEAD beside a folder called objects stays an ordinary folder."""
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    host = _folder(tmp_path, "work")
+    folder = host / "app"
+    folder.mkdir()
+    for name in names:
+        if name.endswith("/"):
+            (folder / name).mkdir()
+        else:
+            (folder / name).write_text("Notes\n", encoding="utf-8")
+    deploy((host, "/work"))
+    container.git = (127, b"", b"env: 'git': No such file or directory\n")
+    container.path = (0, b"git-missing\n", b"")
+
+    if admitted:
+        assert _admit(folder, data) == folder
+    else:
+        with pytest.raises(WorkspaceRootError, match="Git worktree could not be resolved"):
+            _admit(folder, data)
+
+
 @pytest.mark.parametrize("probe", ["git", "path"])
 @pytest.mark.parametrize("refusal", ["stopped", "unmapped"])
 def test_a_probe_that_never_started_refuses_the_folder(data, tmp_path, deploy, container, probe, refusal):
@@ -637,6 +716,70 @@ def test_a_probe_whose_exit_is_unconfirmed_says_so(data, tmp_path, monkeypatch, 
     monkeypatch.setattr(work_domain, "run_in_work", unconfirmed)
     with pytest.raises(work_domain.WorkDomainUnsettled, match="custody stays open"):
         _admit(host / "app", data)
+
+
+def test_a_promotion_whose_folder_check_did_not_end_is_refused_with_its_cleanup(
+        data, tmp_path, monkeypatch, deploy, container):
+    """When the container does not confirm that the room folder's Git check ended, the folder is neither usable nor
+    broken: the start is refused as for an unusable folder, handing its cleanup on, and the refusal says the check
+    did not end."""
+    import supervisor.workers as workers
+    from ouroboros.projects_registry import create_project
+    from ouroboros.workspace_admission import resolve_room_workspace
+
+    host = _folder(tmp_path, "work")
+    folder = _linked_worktree(host / "app")
+    deploy((host, "/work"))
+    container.git = (0, b"false\n/work/app\n", b"")
+    _git_exit_unconfirmed(monkeypatch)
+    create_project(data, "room", name="Room", working_dir=str(folder))
+    root, error = resolve_room_workspace(drive_root=data, system_repo_dir=REPO, project_id="room")
+    assert root == "" and error.startswith("project 'room' working_dir could not be checked: ")
+    assert "is unconfirmed; custody stays open" in error
+    enqueued = []
+    monkeypatch.setattr(workers, "get_event_q", lambda: types.SimpleNamespace(put=lambda _event: None))
+    ctx = types.SimpleNamespace(
+        DRIVE_ROOT=data, REPO_DIR=REPO, enqueue_task=enqueued.append, persist_queue_snapshot=lambda **_options: True,
+        load_state=lambda: {"owner_chat_id": 1}, send_with_budget=lambda *_args, **_options: None)
+
+    outcome = workers.promote_chat_to_task({"type": "promote_chat_to_task", "task_id": "first",
+                                            "objective": "Do the work", "project_id": "room", "chat_id": 1}, ctx)
+
+    assert (outcome["status"], outcome["reason"]) == ("needs_manual_target", "workspace_unusable"), outcome
+    assert outcome["never_admitted"] is True and "_admission_cleanup_manifest" in outcome
+    assert error in outcome["detail"] and enqueued == []
+
+
+def test_an_api_start_whose_folder_check_did_not_end_answers_503_before_reserving(
+        data, tmp_path, monkeypatch, deploy, container):
+    """``POST /api/tasks`` checks an explicit mapped folder before it reserves the task. When the container does not
+    confirm that Git ended there, the answer is a 503 that says so: nothing was queued or recorded, and the same
+    ``task_id`` may be sent again."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.tasks import api_tasks_create
+    from ouroboros.task_results import load_task_result
+
+    host = _folder(tmp_path, "work")
+    folder = _linked_worktree(host / "app")
+    deploy((host, "/work"))
+    container.git = (0, b"false\n/work/app\n", b"")
+    _git_exit_unconfirmed(monkeypatch)
+    queued = []
+    monkeypatch.setattr("supervisor.queue.enqueue_task", queued.append)
+    app = Starlette(routes=[Route("/api/tasks", api_tasks_create, methods=["POST"])])
+    app.state.drive_root, app.state.repo_dir = data, REPO
+
+    answer = TestClient(app).post("/api/tasks", json={
+        "task_id": "mapped-start", "description": "Revise the worktree.", "workspace_root": str(folder)})
+
+    assert answer.status_code == 503, answer.text
+    message = answer.json()["error"]
+    assert message.startswith("workspace_root could not be checked: ") and "custody stays open" in message
+    assert container.calls == [(GIT_PROBE, str(folder))]
+    assert queued == [] and load_task_result(data, "mapped-start") is None
 
 
 # --- the service's own Git ---------------------------------------------------------------------------------------

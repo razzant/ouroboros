@@ -11177,13 +11177,14 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 /* The dialog's body scrolls, so it keeps a focus ring's width inside its edges: no focused field or button is cut. */
 .new-project-dialog > .ui-modal-body { padding: var(--space-1); margin: calc(-1 * var(--space-1)); }
 
-/* Even a path hundreds of characters long must leave room to change or confirm the choice. */
+/* Keep the end of a long path readable without pushing the confirmation out of view. */
 .new-project-selected-target {
     flex: 0 0 100%;
     min-width: 0;
     margin: 0;
     max-block-size: min(5lh, 18dvh);
     overflow-y: auto;
+    overscroll-behavior: contain;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
 }

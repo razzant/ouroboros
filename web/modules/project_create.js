@@ -87,7 +87,6 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             apiClient,
             grant: q('[data-np-trust]'),
             onSelect: () => { q('[data-np-initgit]').checked = false; setError(''); syncSource(); },
-            onError: setError,
         });
 
         function syncSource() {

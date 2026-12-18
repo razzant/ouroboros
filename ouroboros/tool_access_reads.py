@@ -45,6 +45,7 @@ def canonical_runtime_path(ctx: Any, canonical_root: pathlib.Path, rel: str) -> 
 
 def capture_parent_workspace(ctx: Any) -> dict[str, str]:
     """Capture the parent's actual focus before choosing the child's folder."""
+    from ouroboros import work_domain
     from ouroboros.tools.tool_resolution import active_repo_dir_for
 
     access = _access()
@@ -61,7 +62,7 @@ def capture_parent_workspace(ctx: Any) -> dict[str, str]:
         source = "task_drive"
     else:
         source = "system_repo"
-    return {"root": str(active_repo_dir_for(ctx).resolve(strict=False)),
+    return {"root": str(work_domain.settle(active_repo_dir_for(ctx))),
             "mode": str(getattr(ctx, "workspace_mode", "") or ""), "source": source}
 
 
