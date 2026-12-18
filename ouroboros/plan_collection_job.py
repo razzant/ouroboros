@@ -7,15 +7,21 @@ keeps the pass due even if another read failed. That failure stays recorded unti
 a successful pass; by itself it rests until boot or a new change. Neither a failed
 read nor an examined wake settles a plan seat.
 """
+import json
 import logging
 import pathlib
 import threading
+from time import time as _now
 
 from ouroboros import maintenance_jobs, store
 
 JOB = "ended_plan_asks"
 SOURCE = "plan_collection_source"  # obsolete install-wide publication marker
 CHANGED = "plan_collection_changed"
+# A missed exact engine lookup has no producer to nudge us. Its next chance rides the existing
+# reconcile cadence, never today's repeated producer wakes or the history discovery branch.
+CREDIT_RECHECK_SEC = 300
+_DUE = "set_name=? AND COALESCE(CASE WHEN json_valid(facts) THEN json_extract(facts,'$.retry_at') END, 0)<=?"
 _owed = {}
 _owed_lock = threading.Lock()
 
@@ -79,7 +85,7 @@ def due(root, row, facts, child):
     if row.get("state") == "pending" or not row.get("addressed"):
         return True
     with store.open_store(root, write=False) as txn:
-        return txn.conn.execute("SELECT 1 FROM obligations WHERE set_name=? LIMIT 1", (CHANGED,)).fetchone() is not None
+        return txn.conn.execute(f"SELECT 1 FROM obligations WHERE {_DUE} LIMIT 1", (CHANGED, _now())).fetchone() is not None
 
 
 def run(root, should_stop):
@@ -89,9 +95,12 @@ def run(root, should_stop):
 
     row = maintenance_jobs.job(root, JOB) or {}
     with store.open_store(root, write=False) as txn:
-        queued = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name=? ORDER BY id", (CHANGED,)).fetchall()
-    changes = dict(queued)  # opaque SQL values; a damaged wake still names a candidate
-    retry, error, acknowledged = False, "", []
+        queued = txn.conn.execute(f"SELECT id, facts FROM obligations WHERE {_DUE} ORDER BY id", (CHANGED, _now())).fetchall()
+    changes = dict(queued)  # retain the opaque SQL value for CAS; a damaged wake still names a candidate
+    discover = row.get("state") in ("pending", "failed") or not row.get("addressed")
+    operations = {} if discover else {
+        task: set(ops) for task, facts in changes.items() if (ops := _timed_operations(facts))}
+    retry, error, acknowledged, rechecks = False, "", [], {}
 
     def unavailable(exc):
         nonlocal retry, error
@@ -102,31 +111,48 @@ def run(root, should_stop):
         return False
 
     def selected():
-        if row.get("state") in ("pending", "failed") or not row.get("addressed"):
+        if discover:
             try:
                 yield from plan_collection_candidates(root, stop=should_stop, on_unavailable=unavailable)
             except (store.StoreError, OSError, ValueError) as exc:
                 unavailable(exc)
         yield from changes  # an interrupted index scan does not hide queued candidates
 
-    def checked(task_id, failure, contention):
+    def checked(task_id, failure, contention, external):
         nonlocal retry
         if failure is not None:
             contention |= unavailable(failure)
         if contention:
             retry = True
             return  # also retry a contended candidate that has no wake left
+        if external:
+            rechecks[task_id] = sorted(external)
+            return
         if task_id in changes:
             acknowledged.append((CHANGED, task_id, changes[task_id]))
 
-    settled = _collect_ended_plan_asks(root, should_stop, candidates=selected(), on_check=checked)
+    settled = _collect_ended_plan_asks(root, should_stop, candidates=selected(), on_check=checked, retry_operations=operations)
     state = "pending" if retry or should_stop() else "failed" if error else "done"
     # Record failed examination and retire exactly the observed wake together. Queue I/O failures
     # reach maintenance's own exception boundary; a replacement token survives the compare-and-delete.
     with store.open_store(root, write=True) as txn:
         txn.conn.executemany("DELETE FROM obligations WHERE set_name=? AND id=? AND facts=?", acknowledged)
+        retry_at = _now() + CREDIT_RECHECK_SEC
+        for task_id, ops in rechecks.items():
+            # Don't replace a fresh writer signal or resurrect a task whose collector already settled it.
+            seen = txn.conn.execute("SELECT facts FROM obligations WHERE set_name=? AND id=?", (CHANGED, task_id)).fetchone()
+            if (seen[0] if seen else None) == changes.get(task_id) and txn.row(task_id, "plan_collection_pending") == 1:
+                txn.put_row(CHANGED, task_id, {"retry_at": retry_at, "credit_operations": ops})
         maintenance_jobs.forget_in(txn, JOB, "inputs", *(("error",) if state == "done" else ()))
         maintenance_jobs.record_in(txn, JOB, state=state, addressed=True,
                                    **({"error": error} if error else {}))
         txn.conn.execute("DELETE FROM meta WHERE key=?", (SOURCE,))
     return {"state": state, "items": settled}
+
+
+def _timed_operations(raw):
+    try:
+        ops = json.loads(raw).get("credit_operations")
+        return ops if isinstance(ops, list) and all(isinstance(op, str) and op for op in ops) else ()
+    except (ValueError, TypeError, AttributeError):
+        return ()

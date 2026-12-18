@@ -627,11 +627,20 @@ def round_failure_words(usage: dict, round_idx) -> str:
 
 
 def round_display_failure(usage: dict, round_idx) -> dict:
-    """The exact round's last potentially sent failure (display only). A later summary answer or skipped route
-    cannot displace it. If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    """The exact round's failure for both terminal text and cause. A final host credit veto owns the display,
+    subject to unresolved custody; ordinary skips and summary answers leave the last potentially sent failure.
+    If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import _unsent_call, deciding_failure
 
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
+    if usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
+        from ouroboros.loop_routes import round_unknown_attempt
+
+        veto = usage.get("_last_llm_failure") or {}
+        if (veto.get("failure_code") == HOST_DISPATCH_WITHHELD
+                and (round_idx is None or veto.get("round_id") == this_round)):
+            return round_unknown_attempt(usage, veto.get("round") if round_idx is None else round_idx) or veto
     deciding = deciding_failure(usage)
     if round_idx is None or not usage.get("llm_call_refs"):
         return deciding if round_idx is None or deciding.get("round_id") == this_round else {}

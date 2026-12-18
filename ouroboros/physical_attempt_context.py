@@ -147,6 +147,75 @@ def check_wire_admission(request, candidate, reservation) -> None:
         check(request, candidate, reservation)
 
 
+_BOUND_API_PAID_STAMP: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "ouroboros_review_api_paid_stamp", default=None,
+)
+
+
+@contextlib.contextmanager
+def bind_api_review_paid_stamp(stamp: Any) -> Iterator[None]:
+    """Bind the caller's write-ahead callback; it is not part of a ledger row."""
+    token = _BOUND_API_PAID_STAMP.set(stamp)
+    try:
+        yield
+    finally:
+        _BOUND_API_PAID_STAMP.reset(token)
+
+
+def bound_api_review_paid_stamp() -> Any:
+    return _BOUND_API_PAID_STAMP.get()
+
+
+@contextlib.contextmanager
+def defer_api_review_paid_stamp(enabled: bool) -> Iterator[Any]:
+    """Give a two-phase transport the same callback at create, not at its ledger claim."""
+    stamp = bound_api_review_paid_stamp() if enabled else None
+    if not callable(stamp):
+        yield None
+        return
+    with bind_api_review_paid_stamp(None):
+        try:
+            yield stamp
+        except BaseException as exc:
+            exc.review_stamp_at_handoff = True
+            raise
+
+
+_REVIEW_STAMP_CONTROL = contextvars.ContextVar("review_stamp_control", default=None)
+
+
+class ReviewStampControlRefused(Exception):
+    """A writer never reached the paid mutation; a sibling can still acquire the stamp."""
+
+
+def check_review_stamp_control() -> None:
+    """A narrow caller control probe after acquiring a stamp lock, never a money or provider read."""
+    if check := _REVIEW_STAMP_CONTROL.get():
+        try:
+            check()
+        except Exception as exc:
+            raise ReviewStampControlRefused() from exc
+
+
+def invoke_review_paid_stamp(stamp: Any, *, require_current: Optional[Callable[[], None]] = None) -> None:
+    """Invoke the captured callback, carrying one fresh sender's control through its stamp writes."""
+    if not callable(stamp):
+        if require_current is not None:
+            require_current()
+        return
+    token = _REVIEW_STAMP_CONTROL.set(require_current)
+    try:
+        stamp()
+    except ReviewStampControlRefused as refused:
+        raise refused.__cause__  # Local veto, even for a fail-open stamp.
+    except Exception:
+        if bool(getattr(stamp, "fail_closed", False)):
+            raise
+        log.debug("review paid dispatch stamp failed (fail-open)", exc_info=True)
+    finally:
+        _REVIEW_STAMP_CONTROL.reset(token)
+
+
 class LinkedRowsWithheld(ProviderNotDispatched):
     """A prepared request whose queue wait outlasted its permission to show a linked conversation's rows: never sent;
     its caller's next attempt withdraws them and prepares anew (``held_note_relay.queue_wait_admission``)."""

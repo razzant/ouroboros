@@ -330,8 +330,8 @@ def test_format_falls_back_to_the_english_row_when_a_generated_template_does_not
 
 
 def test_format_fills_the_fields_str_format_reads_so_an_escaped_slot_never_drops_the_value(plugin, tmp_path, monkeypatch):
-    """An import of ``{{info_text}}`` passes the memory's placeholder rule, yet ``str.format`` reads no field there: such
-    a template, as text or as plural forms, renders the English row with its value; a fitting one puts each value once."""
+    """New imports reject escaped slots. An older dictionary can still contain one, so the bridge
+    must keep the value in its English fallback for both text and plural forms."""
     root, english = tmp_path / "data", "📊 **Ouroboros live metrics**\n\n{info_text}\n---"
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "fr")
 
@@ -341,7 +341,14 @@ def test_format_fills_the_fields_str_format_reads_so_an_escaped_slot_never_drops
         return plugin._LOCALIZED_TEXTS["fr"]
 
     for escaped in ({"text": "📊 État\n\n{{info_text}}\n---"}, {"forms": {"other": "📊 État\n\n{{info_text}}\n---"}}):
-        assert pin(escaped).format("metrics_title", info_text="12 works") == english.format(info_text="12 works")
+        with pytest.raises(memory.MemoryFormatError, match="interpolation slots"):
+            pin(escaped)
+        key = "code:tg.menu.metrics_title"
+        entry = {**escaped, "source": english, "provenance": "imported"}
+        memory.update_memory(root, "fr", lambda doc: {**doc, "entries": {key: entry}}, create=True)
+        texts = plugin._LOCALIZED_TEXTS["fr"]
+        assert texts["metrics_title"] == "📊 État\n\n{{info_text}}\n---"
+        assert texts.format("metrics_title", info_text="12 works") == english.format(info_text="12 works")
     texts = pin({"text": "📊 État\n\n{info_text}\n---"})
     assert texts.format("metrics_title", info_text="12 works") == "📊 État\n\n12 works\n---"
     assert texts.format("metrics_title", info_text="{info_text} {0} {{x}}") == "📊 État\n\n{info_text} {0} {{x}}\n---"

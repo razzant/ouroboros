@@ -511,8 +511,8 @@ def test_proven_authentication_opens_the_exact_profiles_sign_in(waiting_ui):
     capture(page, 'waiting-access-auth-accounts')
 
 
-def test_remote_authentication_opens_the_named_engine_without_local_login(waiting_ui):
-    ui, page = waiting_ui, waiting_ui['page']
+def _named_wait_engine(ui):
+    page = ui['page']
     engine, store = 'build-box', 'fixture-remote-store'
     connection = {'name': engine, 'ssh_host': 'build-box.example', 'trusted': True}
     ui['settings'].update(OUROBOROS_ENGINE_CONNECTIONS=[connection],
@@ -526,7 +526,12 @@ def test_remote_authentication_opens_the_named_engine_without_local_login(waitin
         'accounts_state': 'ok', 'accounts': [{'harness_id': 'codex', 'profile_id': 'work',
                                             'enabled': True, 'verification': 'failed'}],
     }))
+    return engine
 
+
+def test_remote_authentication_opens_the_named_engine_without_local_login(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    engine = _named_wait_engine(ui)
     # The local subscription fixture already lists Codex gpt-test and the same work profile.
     row = ui['rows']['light-wait']
     row.update(revision=2, reason='auth', access_reason='auth', worker_slot_held=False,
@@ -545,6 +550,29 @@ def test_remote_authentication_opens_the_named_engine_without_local_login(waitin
     assert top_path(page) == f'engines/{engine}'
     capture(page, 'waiting-access-remote-auth-engine')
     assert label == 'Remote sign-in'
+    assert ui['logins'] == []
+    assert page.locator('[data-login-card]').count() == 0
+
+
+def test_remote_mixed_access_wait_opens_the_named_engine_settings(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    engine = _named_wait_engine(ui)
+    row = ui['rows']['light-wait']
+    row.update(revision=2, reason='auth_quota', access_reason='auth_quota',
+               credential_harness='', credential_profile_id='', worker_slot_held=False,
+               model=f'claudexor@{engine}::codex=gpt-test')
+    ui['emit'](row)
+    card = page.locator('[data-wait-id="light-wait"]')
+    card.get_by_text('Waiting for access', exact=True).wait_for()
+    assert card.locator('[data-wait-login]').is_hidden()
+    control = card.locator('[data-wait-settings]')
+    assert control.inner_text() == 'Accounts'
+    control.click()
+
+    path = f'engines/{engine}'  # Neither local Accounts nor its Resources row.
+    destination = settings_page(page, path)
+    destination.locator('[data-computer-harness="codex"]').filter(has_text='work').wait_for(timeout=10_000)
+    assert top_path(page) == path
     assert ui['logins'] == []
     assert page.locator('[data-login-card]').count() == 0
 

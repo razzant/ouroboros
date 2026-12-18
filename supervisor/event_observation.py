@@ -56,7 +56,7 @@ from multiprocessing.managers import SyncManager
 from threading import Condition
 from typing import Any
 
-from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.deadline_utils import activity_now, parse_deadline_ts
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
 from ouroboros.runtime_limits import MAX_SUBAGENT_DEPTH_HARD_CAP, SUPERVISOR_EVENT_BATCH_MAX_SEC
 from supervisor.event_taxonomy import (
@@ -669,7 +669,7 @@ class ObservedEventQueue(queue.Queue):
         The lookup visits each attempt and the two bounded taken batches, never the telemetry backlog.
         """
         with self.mutex:
-            now = time.time()
+            now = activity_now(time.time)
             latest = {key: beat for key, stamps in self._heartbeats.items()
                       if (beat := stamps.at_or_before(now, self._seq)) is not None}
             for beat in (*self._telemetry_taken, *(row.heartbeat for row in self._taken.values())):
@@ -709,7 +709,7 @@ class ObservedEventQueue(queue.Queue):
         with self.mutex:
             if now is None and max_age is None:
                 return self._pending.keys() | self._pending_progress_addresses.keys()
-            now = time.time() if now is None else now
+            now = activity_now(time.time) if now is None else now
             max_age = 0 if max_age is None else max_age
             rows = [{"task_id": stamp.task, "task_attempt": stamp.attempt, "ts": stamp.spoken}
                     for stamps in self._pending_progress.values()

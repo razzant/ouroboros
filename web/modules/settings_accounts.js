@@ -17,7 +17,9 @@
 
 import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
-import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel } from './claudexor_status_store.js';
+import { revealAccountResources } from './account_resources.js';
+import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel,
+    quotaWindowCoversText, quotaWindowIsGeneral } from './claudexor_status_store.js';
 import { accountGroups, daemonAnswered, destroyHarnessAccounts, familyAction, initHarnessAccounts, needsSignIn, quotaSummary,
     renderAgentsServiceBanner, serviceBannerLine } from './harness_accounts.js';
 import { createHarnessMaintenanceController, currentMissing, knownProgram, maintenanceLatestLine, maintenanceOperationLine,
@@ -162,7 +164,8 @@ export function quotaLeft(payload, row) {
         if (String(subject.harness || '') !== String(row.harness) || String(subject.subject_id || '') !== String(row.profile_id)
             || String(snap?.freshness || '') !== 'fresh') continue;
         for (const constraint of snap.constraints || []) {
-            if (Array.isArray(constraint.applies_to_models) && constraint.applies_to_models.some(Boolean)) continue;
+            if (!quotaWindowCoversText(constraint)) continue; // an image-only counter is no text reading
+            if (!quotaWindowIsGeneral(constraint)) continue;
             const ratio = constraint.used_ratio;
             if (typeof ratio === 'number' && Number.isFinite(ratio) && (used === null || ratio > used)) used = ratio;
         }
@@ -180,7 +183,8 @@ export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = R
     const known = accountsRead === READ_OK;
     const rank = { ok: 0, spent: 1, away: 2, need: 3, off: 4 };
     const bars = rows.map((row) => {
-        const spent = quotaSummary(payload?.quota || [], row.harness, row.profile_id, { quotaRead, absences: payload?.quota_absences || [] }).exhausted;
+        const spent = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
+            { quotaRead, absences: payload?.quota_absences, availabilityScope: payload?.availability_scope }).exhausted;
         const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : row.location_refusal ? 'away' : spent ? 'spent' : 'ok';
         return { state, left: state === 'ok' && quotaRead === READ_OK ? quotaLeft(payload, row) : null };
     }).sort((a, b) => rank[a.state] - rank[b.state] || (b.left ?? -1) - (a.left ?? -1));
@@ -595,7 +599,7 @@ function mountList(container, { ctx = {} }) {
 
 let providerMounts = 0;  // one provider's page is mounted at a time: a page let go late leaves its successor alone
 
-function mountProvider(container, { path }) {
+function mountProvider(container, { path, ctx }) {
     const store = claudexorStatus;
     const harness = decodeURIComponent(String(path).split('/')[1] || '');
     container.innerHTML = `<p class="settings-page-lead" data-provider-lead></p>
@@ -628,7 +632,8 @@ function mountProvider(container, { path }) {
         writeText(find('[data-provider-turns]'), glance.words);
     };
     const mine = providerMounts += 1;
-    void initHarnessAccounts({ family: harness, path, paintOverview, mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });
+    void initHarnessAccounts({ family: harness, path, paintOverview, onScreen: () => ctx.onScreen?.(path) ?? true,
+        mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });
     if (pressed?.harness === harness && familyAction(harness, pressed.action)) pressed = null;
     return { unmount() {
         if (mine === providerMounts) destroyHarnessAccounts();
@@ -666,4 +671,4 @@ function title(path) {
     return familyLabel(decodeURIComponent(path.split('/')[1] || ''), claudexorStatus.snapshot, { catalogKnown: claudexorStatus.catalogKnown });
 }
 
-registerSettingsPage('accounts', { title, mount });
+registerSettingsPage('accounts', { title, mount, revealRow: revealAccountResources });

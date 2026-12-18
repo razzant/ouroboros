@@ -60,7 +60,7 @@ from ouroboros.config import (
     get_task_idle_timeout_sec,
 )
 from ouroboros.deadline_utils import parse_deadline_ts
-from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
+from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
 from ouroboros.llm_claudexor import (
     CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, DIAGNOSTIC_VENDOR_TYPES, codex_content_policy_denial, daemon_not_delivered,
 )
@@ -189,8 +189,8 @@ def new_generation_after_unknown(ctx: Any, accumulated_usage: Optional[Dict[str,
     pending = usage.get("_pending_transport_outcome") or {}
     return bool(ctx is not None and getattr(ctx, "task_id", "")
                 and not isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
-                and not (pending.get("same_operation_recoverable") or pending.get("processing_refusal_conflict")
-                         or pending.get("retain_partial_reply")))
+                and not any(pending.get(key) for key in ("same_operation_recoverable", "processing_refusal_conflict",
+                                                       "retain_partial_reply", "new_generation_forbidden")))
 
 
 def append_unknown_recovery_input(messages: list, accumulated_usage: dict, previous: Dict[str, Any], *,
@@ -358,8 +358,8 @@ def fallback_chain_allowed(
         return False  # a place's work keeps its denial terminal; the owner's work walks on (owner, 15.12)
     if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
-    if str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
-        return False  # the host withheld its own stale request after a queue wait: no model failed
+    if last_error_kind == HOST_DISPATCH_WITHHELD or str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
+        return False  # the host withheld the request locally: no model failed
     if getattr(ctx, "route_wait_on_primary", False) and (
             last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter", CODEX_CONTENT_POLICY_DENIED)
             or last_error_kind in PRIMARY_ACCESS_WAIT_REASONS or usage.get("_last_llm_resource_refusal")):
@@ -424,6 +424,12 @@ def reconcile_transport_wait(
     """
     from ouroboros.failure_classification import format_wait_duration, vendor_retry_after_wait
     usage_dict = getattr(ctx, "_accumulated_usage", None)
+    if not msg_present and error_kind == HOST_DISPATCH_WITHHELD:
+        if episode is not None:
+            if episode.outcome_custody and isinstance(usage_dict, dict) and not usage_dict.get("_pending_transport_outcome"):
+                usage_dict["_pending_transport_outcome"] = dict(episode.outcome_custody)
+            end_episode_budget(episode, drive_logs, task_id, model, detail=HOST_DISPATCH_WITHHELD)
+        return None  # refusing before create neither tests connectivity nor grants an alternative
     pending = dict((usage_dict or {}).get("_pending_transport_outcome") or {})
     unknown_again = error_kind == "provider_outcome_unknown" and new_generation_after_unknown(ctx)
     acting_fail = usage_dict.get("_acting_route_failure") if isinstance(usage_dict, dict) else None
@@ -543,8 +549,7 @@ def reconcile_transport_wait(
         return episode
     elapsed = time.monotonic() - episode.started_monotonic
     if msg_present and by_configured_route:  # the waited route proved nothing
-        emit_network_wait_event(drive_logs, task_id=task_id, phase="ended", elapsed_sec=elapsed,
-                                redials=episode.redials, model=model, detail="configured_route_answered")
+        end_episode_budget(episode, drive_logs, task_id, model, detail="configured_route_answered")
         return None
     if msg_present:
         emit_network_wait_event(
@@ -719,13 +724,9 @@ def transport_wait_step(
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
 
     def _ended(detail: str) -> bool:
-        now_el = time.monotonic() - episode.started_monotonic
-        emit_network_wait_event(
-            drive_logs, task_id=task_id, phase="ended", elapsed_sec=now_el,
-            redials=episode.redials, model=model, detail=detail,
-        )
+        end_episode_budget(episode, drive_logs, task_id, model, detail=detail)
         if episode.interactive:
-            emit_progress(f"🌐 Stopped waiting for {waiting_for} after {now_el / 60.0:.1f} min — " + (
+            emit_progress(f"🌐 Stopped waiting for {waiting_for} after {(time.monotonic() - episode.started_monotonic) / 60.0:.1f} min — " + (
                 "its last request was not sent, and this turn ends without an answer." if unsent
                 else "this turn ends as an outage."), incident=None)
         return False
@@ -795,11 +796,7 @@ def finalize_now_transport_terminal(
     cause and prior attempt costs. Close the durable episode first; the caller's
     ``_handle_provider_unavailable`` keeps terminal composition in loop.py.
     """
-    emit_network_wait_event(
-        drive_logs, task_id=task_id, phase="ended",
-        elapsed_sec=time.monotonic() - episode.started_monotonic,
-        redials=episode.redials, model=model, detail="finalize_now",
-    )
+    end_episode_budget(episode, drive_logs, task_id, model, detail="finalize_now")
     return handle_provider_unavailable(
         error_kind=episode.wait_cause,
         wait_cause=episode.wait_cause,
@@ -1084,6 +1081,7 @@ _FAILURE_KIND_WORDS = {
     "access_refused": "a refusal of access by the provider",
     "unattributed_403": "HTTP 403 reported on a stream not tied to this request",
     CODEX_CONTENT_POLICY_DENIED: CODEX_CONTENT_POLICY_WORDS,
+    HOST_DISPATCH_WITHHELD: "the host withholding the account-credit request before dispatch",
     "provider_body_error": "an error in the provider's response",
     "provider_error": "a provider error",
     "model_substituted": "an answer from a model other than the requested one",
@@ -1094,6 +1092,7 @@ _PRESEND_WORDS = {
     "subscription_window_exhausted": "The engine reported a spent subscription window before dispatch.",
     "auth_error": "The host could not authorize the connection before dispatch.",
     "provider_policy_refusal": "The route was unavailable for this request before dispatch.",
+    HOST_DISPATCH_WITHHELD: "The host withheld the account-credit request before sending it.",
     "transport_unavailable": "The request did not reach the provider.",
 }
 # Logs may retain only a bounded stream-error excerpt, not the whole provider sentence.

@@ -2,6 +2,7 @@
 // application of an action; this view only preserves and presents those facts.
 import { APP_SETTINGS_ORIGIN, apiClient, fetchJson, fetchTaskDetailStrict, jsonPost } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
+import { resourceSettingsRow } from './account_resources.js';
 import { startLogin } from './harness_accounts.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelRolesHost, parseModelSource } from './model_roles.js';
 import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, MODEL_PROCESSING_PREFERENCES_KEY, routeModelFields } from './route_editor_primitives.js';
@@ -22,6 +23,14 @@ export function connectionSettingsPath(connectionId = '') {
     const kind = at > 0 ? raw.slice(0, at) : raw;
     const name = at > 0 ? raw.slice(at + 1) : '';
     return kind ? keyPath(kind, name) : '';
+}
+
+function quotaSettings(row) {
+    if (row.reason !== 'quota' || (row.access_reason ?? row.reason) !== 'quota'
+        || row.availability_observation === 'unavailable' || row.managed === true || !row.credential_harness
+        || !parseModelSource(row.model).source.startsWith('subscription:')) return null;
+    return { path: `accounts/${encodeURIComponent(row.credential_harness)}`,
+        row: row.pinned_credential_profile_id ? resourceSettingsRow(row.pinned_credential_profile_id) : '' };
 }
 
 /** Only the provider credential fields and the connection list; no other setting reaches the picker draft. */
@@ -833,10 +842,16 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         node.querySelector('[data-wait-retry]').addEventListener('click', () => { void submit(taskId, view, 'retry'); });
         node.querySelector('[data-wait-persist]').addEventListener('change', () => { onDomWrite(() => paint(taskId)); });
         node.querySelector('[data-wait-repeat]').addEventListener('click', () => { void submit(taskId, view, '', {}, true); });
-        node.querySelector('[data-wait-settings]').addEventListener('click', () => {
-            const current = view.row;
-            const engine = current.reason === 'auth_quota' && signInEngine(current);
-            void openSettings(connectionSettingsPath(current.connection) || (engine ? enginePath(engine) : 'accounts'));
+        node.querySelector('[data-wait-settings]').addEventListener('click', event => {
+            const row = view.row;
+            const current = () => !destroyed && node.isConnected && row === view.row
+                && (node.getClientRects?.().length ?? 1) > 0;
+            if (!current()) return;
+            const target = quotaSettings(row);
+            const engine = row.reason === 'auth_quota' && signInEngine(row);
+            const directPath = connectionSettingsPath(row.connection) || (engine ? enginePath(engine) : '');
+            void openSettings(directPath || target?.path || 'accounts', { row: directPath ? '' : target?.row || '',
+                current, opener: event.currentTarget });
         });
         node.querySelector('[data-wait-login]').addEventListener('click', async () => {
             // Keep the pressed account through navigation. The remote page shows that computer's accounts.

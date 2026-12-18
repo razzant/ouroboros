@@ -11,9 +11,10 @@ import logging
 import math
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
+_SYSTEM_TIME = time.time
 _ACCEPTED_READ_CLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("caller_accepted_read_clock", default=False)
 
 
@@ -159,6 +160,25 @@ def task_deadline(task: dict, *, late_phase: bool = False) -> Optional[datetime]
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def activity_clock(clock: Callable[[], float]) -> tuple[float, float]:
+    """Read one tick as ordinary seconds and as the latest activity stamp it can produce.
+
+    time.time() rounds nanoseconds to float before division. UTC messages truncate to
+    whole microseconds first. Either representation can be later on the very same tick.
+    Keep deadlines on ordinary seconds and leave caller-supplied clocks exact.
+    """
+    if clock is not _SYSTEM_TIME:
+        now = clock()
+        return now, now
+    ns = time.time_ns()
+    seconds = float(ns) / 1e9
+    return seconds, max(seconds, (ns // 1_000) / 1_000_000)
+
+
+def activity_now(clock: Callable[[], float]) -> float:
+    return activity_clock(clock)[1]
 
 
 def span_text(seconds: float) -> str:

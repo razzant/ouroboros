@@ -37,6 +37,8 @@ import threading
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, review_credit_observed
+
 if TYPE_CHECKING:  # annotation-only; review_records imports this module's leaves at call time
     from ouroboros.review_records import ReviewSlot
 
@@ -345,25 +347,6 @@ def review_strictness(mode: Optional[str] = None) -> str:
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
     return "cyber_pro" if mode_has_unrestricted_agency(mode if mode is not None else get_runtime_mode()) else "advisory"
-
-
-def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
-                      observed: Any = None) -> Dict[str, Any]:
-    """Measured money, subscription delivery or unknown; never estimate a receipt.
-
-    ``route``/``model`` are the requested row, ``provider`` the one it resolves to where the caller knows its
-    lane. ``observed`` is the route the attempt was witnessed on (an execution row's or a ledger seat's
-    ``effective``): once it names a session, a model or a provider, that route decides the kind, so money measured
-    on another provider is never filed under the requested subscription. The amount never decides the route."""
-    from ouroboros.provider_models import provider_for_model
-
-    seen = observed if isinstance(observed, dict) and observed.get("route") else {}
-    if str(seen.get("route") or "").split(":", 1)[0] == ROUTE_KIND_SESSION or seen.get("model") or seen.get("provider"):
-        route, model, provider = str(seen["route"]).split(":", 1)[0], str(seen.get("model") or ""), str(seen.get("provider") or "")
-    subscription = route == ROUTE_KIND_SESSION or (provider or provider_for_model(model)) == "claudexor"
-    known = isinstance(cost, (int, float)) and not isinstance(cost, bool)
-    return {"cost_usd": cost if known else None,
-            "cost_kind": "subscription" if subscription else "measured" if known else "unknown"}
 
 
 # Surfaces with a counted floor outside Cyber Pro: a named subset needs at least one
@@ -838,7 +821,8 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
             "capability_delta": usage.get("capability_delta") or [],
             "status": str(getattr(actor, "status", "") or ""),
             **review_cost_facts(reported_review_cost(usage), route=route_kind, model=str(getattr(slot, "model", "") or ""),
-                                observed=effective),
+                                observed=effective, incomplete=incomplete_review_cash(usage),
+                                credit_selected=dispatched and review_credit_observed(usage)),
             **({"review_record_id": str(record_id)} if record_id else {}),
         }
         # B1: typed failure facts, present only when the substrate carried them
@@ -964,10 +948,10 @@ def public_slot_executions(entries: Dict[str, Any]) -> Dict[str, Any]:
     """GET /api/review-pool shows review-card ``cost: {kind, usd}`` (§11.4), never ``cost_usd``.
     Keep the stored receipts and their money intact."""
     from ouroboros.review_execution_projection import public_slot_execution
-    from ouroboros.review_projection import _seat_cost
+    from ouroboros.review_session_usage import seat_operation_cost
 
     return {slot: {**{key: value for key, value in shown.items() if key not in ("cost_usd", "cost_kind")},
-                   "cost": _seat_cost(shown)}
+                   "cost": seat_operation_cost(shown)}
             if isinstance(shown, dict) and {"cost_usd", "cost_kind"} & shown.keys() else shown
             for slot, entry in (entries or {}).items() for shown in (public_slot_execution(entry),)}
 

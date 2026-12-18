@@ -40,7 +40,7 @@ from ouroboros.tools import ToolRegistry
 from ouroboros.tools.registry import ToolContext
 from ouroboros.memory import Memory
 from ouroboros.context import build_llm_messages
-from ouroboros.loop import carried_inline_round_cap, run_llm_loop
+from ouroboros.loop import _resolve_task_cost_ceiling, carried_inline_round_cap, run_llm_loop
 from ouroboros.observability import task_timing_scope
 from ouroboros.process_custody import current_custody_session_id
 from ouroboros.agent_startup_checks import (
@@ -833,6 +833,21 @@ class OuroborosAgent:
             ctx.inline_max_rounds = carried_inline_round_cap(task_metadata)
         self.tools.set_context(ctx)
 
+        canonical_drive = pathlib.Path(ctx.budget_drive_root or self.env.drive_root)
+        budget_remaining = None
+        budget_accounting_status = "available"
+        try:
+            from ouroboros.usage_accounting import usage_projection
+
+            total_budget = resolve_total_budget_usd()
+            projection = usage_projection(canonical_drive, global_limit_usd=total_budget)
+            if total_budget is not None:  # known spend alone binds the reservation
+                budget_remaining = float(projection.get("remaining_known_usd") or 0.0)
+            _resolve_task_cost_ceiling(ctx, budget_remaining)  # shared by fit and the loop, before a configured leaf can start
+        except Exception:
+            budget_accounting_status = "unavailable"
+            log.error("Budget authority unavailable while building task context", exc_info=True)
+
         dispatch, _preflight_amended = self._run_delegate_preflight(drive_logs, task, dispatch)
         if _preflight_amended:
             # F10 sync: the metadata projection + ToolContext model override
@@ -848,14 +863,12 @@ class OuroborosAgent:
             route_choice.bind_task_route(ctx, task_metadata, presence=bool(task.get("_presence_turn")))
         startup_wake = subagent_bootstrap.bootstrap_before_context(ctx, task, dispatch)
         self._emit_typing_start()
-        canonical_drive = pathlib.Path(task.get("budget_drive_root") or self.env.budget_drive_root or self.env.drive_root)
         from ouroboros.config import get_context_mode
         from ouroboros.tool_policy import initial_tool_schemas  # the schemas count in the memory view's floor
         from ouroboros.context_timing import collector_rests, measured_sections
         from ouroboros.owner_wait import context_start_route
 
-        # A live call's native session answers the fit's route question: read as an attribute, so the executor
-        # inventory sees this door (tests/test_executor_inventory.py).
+        # A live call answers the route question (attribute read for the executor inventory).
         turn = self._realtime_turn if getattr(self, "_realtime_turn", None) is not None else None
         # A call sends its own Nano base, the selectors and its feature's tools (``live_conversation``): its start is
         # fitted on that set, never on the standing work set an ordinary turn carries.
@@ -906,20 +919,6 @@ class OuroborosAgent:
                 or getattr(ctx, "_nanny_physical_activity_seed", False)
             ),
         )
-
-        budget_remaining = None
-        budget_accounting_status = "available"
-        try:
-            from ouroboros.usage_accounting import usage_projection
-
-            budget_root = pathlib.Path(ctx.budget_drive_root) if ctx.budget_drive_root else self.env.drive_root
-            total_budget = resolve_total_budget_usd()
-            projection = usage_projection(budget_root, global_limit_usd=total_budget)
-            if total_budget is not None:  # the reservation's own room above KNOWN spend: 0 where its fence says reached
-                budget_remaining = float(projection.get("remaining_known_usd") or 0.0)
-        except Exception:
-            budget_accounting_status = "unavailable"
-            log.error("Budget authority unavailable while building task context", exc_info=True)
 
         cap_info["budget_remaining"] = budget_remaining
         cap_info["budget_accounting_status"] = budget_accounting_status

@@ -42,6 +42,26 @@ const percent = (share) => {
     return `${rounded}%`;
 };
 
+function creditRows(rows) {
+    const payersByProfile = new Map();
+    const profileKey = ({ harness, profile }) => JSON.stringify([harness, profile]);
+    for (const row of rows) {
+        const key = profileKey(row);
+        if (!payersByProfile.has(key)) payersByProfile.set(key, new Set());
+        payersByProfile.get(key).add(row.payer);
+    }
+    return rows.map(({ harness, profile, payer, admissions }) => {
+        const others = [...payersByProfile.get(profileKey({ harness, profile }))];
+        let length = 6;
+        while (length < payer.length && others.some((other) => other !== payer && other.slice(-length) === payer.slice(-length))) {
+            length += 1;
+        }
+        const label = payer.length > length ? `…${payer.slice(-length)}` : payer;
+        return { key: JSON.stringify([harness, profile, payer]), account: `${harness} · ${profile} · ${label}`,
+            admissions: number(admissions) };
+    });
+}
+
 /** The card's words for one period view: models by cost, each with its parts, and the cache writes by what they followed. */
 export function costPeriodPresentation(view) {
     if (!view || view.available !== true) {
@@ -136,16 +156,18 @@ export function costPeriodPresentation(view) {
         tokens: compactTokens(row.uncached_tokens),
     }));
     const observed = String(view.tariff_observed_at || '').slice(0, 10);
+    const credits = creditRows(view.account_credits || []);
     return {
-        state: models.length ? 'available' : 'empty',
+        state: models.length || credits.length ? 'available' : 'empty',
         models,
         writes,
         uncached,
+        credits,
         note: models.length
             ? `Each call’s recorded cost is shared among the four classes by the model’s price list${observed ? ` (as recorded on ${observed})` : ''}: `
                 + 'a share of the recorded cost, not the provider’s invoice lines. A period holds the model calls started in it; '
-                + 'delegated subscription sessions are not listed here.'
-            : 'No model calls started in this period.',
+                + 'delegated subscription sessions are not included in the model breakdown.'
+            : credits.length ? 'No entries in the model breakdown for this period.' : 'No model calls started in this period.',
     };
 }
 
@@ -164,6 +186,10 @@ const WRITES_HTML = `<h4 class="costs-period-subtitle">Cache writes by what they
 const UNCACHED_HTML = `<h4 class="costs-period-subtitle">Uncached input by what preceded it</h4>
         <table class="cost-table costs-period-writes costs-period-uncached"><thead><tr><th>Before the uncached input</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Uncached</th></tr></thead><tbody></tbody></table>`;
 
+const CREDITS_HTML = `<h4 class="costs-period-subtitle">Account credits</h4>
+        <p class="costs-copy">Claudexor selected credits on these requests. The count does not show whether a charge occurred or how much it was. Delegated sessions appear after collection.</p>
+        <table class="cost-table costs-period-credits"><thead><tr><th scope="col">Account</th><th scope="col" class="cost-cell-right">Selections</th></tr></thead><tbody></tbody></table>`;
+
 const partRow = {
     key: (part) => part.key,
     make: (part) => rowFrom(`<div><dt><i data-cost-class="${part.key}"></i>${part.label}</dt><dd></dd></div>`),
@@ -181,6 +207,16 @@ const cellRow = (fields) => ({
 });
 const writeRow = cellRow(['label', 'calls', 'tokens', 'cost']);
 const uncachedRow = cellRow(['label', 'calls', 'tokens']);
+const creditCells = cellRow(['account', 'admissions']);
+const creditRow = {
+    ...creditCells,
+    key: (row) => row.key,
+    make() {
+        const row = creditCells.make();
+        row.children[0].setAttribute('data-i18n-authored', '');
+        return row;
+    },
+};
 const upstreamRow = cellRow(['provider', 'calls', 'cost', 'perM', 'cacheHit']);
 const MORE_MODELS = Symbol('more models');
 
@@ -213,10 +249,10 @@ const modelRows = (openUpstreams) => ({
                 .map((part) => `<i data-cost-class="${part.key}" style="--share:${part.share * 100}"></i>`).join(''))].some(Boolean);
     },
 });
-// The writes host's two captioned tables, each there while it has rows: a section keeps its heading, table and rows.
-const WRITE_SECTIONS = [['writes', WRITES_HTML, writeRow], ['uncached', UNCACHED_HTML, uncachedRow]];
-function paintWrites(host, writes, uncached = []) {
-    const rows = { writes, uncached };
+// The writes host's captioned tables, each there while it has rows: a section keeps its heading, table and rows.
+const WRITE_SECTIONS = [['credits', CREDITS_HTML, creditRow], ['writes', WRITES_HTML, writeRow], ['uncached', UNCACHED_HTML, uncachedRow]];
+function paintWrites(host, writes, uncached = [], credits = []) {
+    const rows = { writes, uncached, credits };
     patchRows(host, WRITE_SECTIONS.filter(([name]) => rows[name].length), {
         key: ([name]) => name,
         make: ([, html]) => rowFrom(`<div>${html}</div>`),
@@ -289,7 +325,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         status.textContent = '';
         lastModels = shown.models;
         paintModels();
-        paintWrites(writesEl, shown.writes, shown.uncached);
+        paintWrites(writesEl, shown.writes, shown.uncached, shown.credits);
         writeText(noteEl, shown.note);
     }
     host.addEventListener('toggle', (event) => {

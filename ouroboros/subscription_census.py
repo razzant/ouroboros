@@ -29,7 +29,7 @@ from decimal import ROUND_DOWN, Decimal
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from ouroboros.claudexor_observations import (
-    _applicable_measurement, _future_instant, quota_availability, scope_honored,
+    QUOTA_EVIDENCE_CONFLICTING, _applicable_measurement, _future_instant, quota_availability, scope_honored,
 )
 
 log = logging.getLogger(__name__)
@@ -62,6 +62,7 @@ _DELEGATION_TOOLS = ("schedule_subagent", "delegate_start")  # the entries the d
 # Counted classes in their text order; with room and at limit carry their own details.
 _CLASSES = (("with_room", "with room"), ("at_limit", "at limit"), ("verification_failed", "verification failed"),
             ("no_measured_window", "available (no measured general window)"),
+            ("conflicting_quota", "with conflicting quota evidence"),
             ("no_quota_source", "no quota source"), ("not_freshly_read", "not freshly read"))
 _SAFE_CODE = re.compile(r"[a-z0-9_]{1,64}")
 
@@ -139,6 +140,8 @@ def _judge(rows: List[dict], gone: List[dict], status: Mapping[str, Any], harnes
         return "at_limit", (at, verdict["resets_at"]) if at is not None else None
     if verdict["state"] == "available":
         return "with_room", None
+    if verdict.get("reason") == QUOTA_EVIDENCE_CONFLICTING:
+        return "conflicting_quota", None
     fresh = [row for row in rows if row.get("freshness") == "fresh"]
     if rows and not gone and len(fresh) == len(rows) and all(_state(row) == "available" for row in rows):
         return "no_measured_window", None  # the engine says available; no finite general text window measured it

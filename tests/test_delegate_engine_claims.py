@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import json
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -17,6 +18,7 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.gateways import claudexor_start_claims as wire
 from tests import _delegated_transport_shared as transport
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
+from tests.fixtures_usage_store import data_root  # noqa: F401
 
 NOW = "2026-12-13T12:01:01.000Z"
 CLAIM_ID = "sc-" + "1" * 32
@@ -32,6 +34,7 @@ class ClaimEngine(transport.Engine):
         self.settle_requests = []
         self.support = True
         self.after_issue = None
+        self.issue_state = "open"
         self.before_create_reply = None
         self.before_settle_reply = None
         self.create_result = "lost"
@@ -56,7 +59,7 @@ class ClaimEngine(transport.Engine):
             self.pending[key] = {"echo": echo, "body": body, "job": None, "sealed": False}
             if self.after_issue is not None:
                 self.after_issue(key)
-            return httpx.Response(200, json={**echo, "state": "open", "issuedAt": NOW})
+            return httpx.Response(200, json={**echo, "state": self.issue_state, "issuedAt": NOW})
         row = self.pending[key]
         echo = row["echo"]
         claim_id = echo["claimId"]
@@ -109,6 +112,212 @@ def test_a_lost_claimed_create_binds_the_original_job_once(tmp_path, monkeypatch
     assert c_record(tmp_path, token)["state"] == "started"
     assert transport._start(registry, retry_of=token)["reason"] == "invocation_already_started"
     assert len(transport._rows(tmp_path, custody.STARTED, token)) == 1
+
+
+def _credit_tool(tmp_path, monkeypatch, *, claimed=True):
+    from ouroboros import claudexor_credits
+    from tests.test_credit_session_flow import CREDIT_OPERATIONS, CreditClaimEngine
+
+    class LegacyCreditEngine(CreditClaimEngine):
+        def __call__(self, request):
+            if request.url.path == "/v2/operations":
+                return httpx.Response(200, json={"operations": [*CREDIT_OPERATIONS, *transport.LOOKUPS]})
+            return super().__call__(request)
+
+    registry, engine = _tool(tmp_path, monkeypatch, CreditClaimEngine if claimed else LegacyCreditEngine)
+    approval = {"client": "ouroboros-" + "a" * 32, "revisions": ["revision-a"]}
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "codex=weak-model:low")
+    monkeypatch.setattr(claudexor_credits, "credit_client", lambda: approval["client"])
+    return registry, engine, approval
+
+
+@contextmanager
+def _contend_at_claim_create(monkeypatch, root, root_task_id, during_wait):
+    """Block the creating gate once, delegating both admission and retry to the real lock code."""
+    from ouroboros import owner_pause, queue_observation
+
+    admit = owner_pause.admitted_again
+    held = waited = False
+    with ExitStack() as lock, monkeypatch.context() as inject:
+        def admit_with_lock(*, create=False, **kwargs):
+            nonlocal held
+            if create and not held:
+                lock.enter_context(owner_pause.launch_lock(root, root_task_id, wait=False))
+                held = True
+            return admit(create=create, **kwargs)
+
+        def after_contention(_seconds):
+            nonlocal waited
+            assert held and not waited, "only the final claim admission should have to wait"
+            waited = True
+            lock.close()
+            during_wait()
+
+        inject.setattr(owner_pause, "admitted_again", admit_with_lock)
+        inject.setattr(queue_observation, "_sleep", after_contention)
+        yield lambda: waited
+
+
+def _accept_one_claim(engine, key, body):
+    job = engine.pending[key]["job"] = engine.accept(key, body, state="succeeded")
+    return httpx.Response(200, json={**engine._handle(job), "storeId": engine.store})
+
+
+@pytest.mark.parametrize("change", ["budget", "clear"])
+def test_delegated_credit_claim_rechecks_budget_at_creating_egress(data_root, monkeypatch, change):  # noqa: F811
+    from datetime import timedelta
+
+    from ouroboros import claudexor_credit_dispatch as credits, deadline_utils, usage_accounting as ua
+
+    registry, engine, approval = _credit_tool(data_root, monkeypatch)
+    ctx = registry._ctx
+    member = ctx.task_id
+    now = deadline_utils.utc_now()
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: now)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    ctx.task_metadata["deadline_at"] = (now + timedelta(seconds=300)).isoformat()
+    claim_at_wait = []
+
+    def after_wait():
+        [key] = engine.pending
+        start = c_record(data_root, key)
+        assert start["state"] == "pending" and start[inv.CLAIM]["claim_id"] == CLAIM_ID
+        assert start["request"]["creditApproval"] == approval and not engine.creates
+        assert credits.paid_dispatch_allowed(ctx)
+        claim_at_wait.append((key, start[inv.CLAIM]))
+        if change == "budget":
+            ua.record_subscription_session("settled-during-claim-launch", drive_root=data_root, route="claudexor:codex",
+                                           task_id=member, root_task_id=member, spend_usd=2.0)
+            assert not credits.paid_dispatch_allowed(ctx)
+
+    engine.before_create_reply = lambda key, body: _accept_one_claim(engine, key, body)
+    with (ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id=member, root_task_id=member)),
+          _contend_at_claim_create(monkeypatch, data_root, member, after_wait) as waited):
+        result = transport._start(registry)
+
+    assert waited() and not engine.lookups and not engine.settle_requests
+    [(key, claim)] = claim_at_wait
+    start = c_record(data_root, key)
+    if change == "clear":
+        assert (result["status"], result["invocation_id"]) == ("started", key), result
+        assert engine.claim_requests == [BASE + "/runs", f"{BASE}/{CLAIM_ID}/runs"]
+        assert start["state"] == "started" and len(engine.creates) == len(engine.commands) == 1
+        assert engine.creates[0][2]["creditApproval"] == approval
+    else:
+        assert (result["reason"], result["pending_invocation_id"]) == ("credit_dispatch_not_admitted", key), result
+        assert start["state"] == "pending" and start[inv.CLAIM_RETURNED] is True and start[inv.CLAIM] == claim
+        assert not result.get("definitely_unrun") and not start["run_id"]
+        assert not engine.creates and not engine.commands and engine.claim_requests == [BASE + "/runs"]
+
+
+@pytest.mark.parametrize("case", ["budget-after-issue", "clock-during-money", "lost-create", "consumed-on-issue"])
+def test_credit_claim_checks_policy_before_create_but_never_blocks_settlement(tmp_path, monkeypatch, case):
+    from datetime import timedelta
+
+    from ouroboros import claudexor_credit_dispatch as credits, deadline_utils
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    registry, engine, approval = _credit_tool(tmp_path, monkeypatch)
+    ctx = registry._ctx
+    clock = [deadline_utils.utc_now()]
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: clock[0])
+    ctx.task_metadata["deadline_at"] = (clock[0] + timedelta(seconds=300)).isoformat()
+    allowed = True
+
+    def money(_ctx):
+        if case == "clock-during-money" and engine.pending:
+            clock[0] += timedelta(seconds=301)
+        return allowed
+
+    def change_policy():
+        nonlocal allowed
+        allowed = False
+        # A late reader must neither refresh the old approval nor use this different payer's grant.
+        engine.accounts[0].update(payerId="payer-b", revision="revision-b")
+
+    def issue(key):
+        assert c_record(tmp_path, key)["request"]["creditApproval"] == approval
+        if case == "consumed-on-issue":
+            engine.issue_state = "consumed"
+            row = engine.pending[key]
+            row["job"] = engine.accept(key, row["body"], state="succeeded")
+        if case in {"budget-after-issue", "consumed-on-issue"}:
+            change_policy()
+
+    def lose_reply(key, body):
+        engine.pending[key]["job"] = engine.accept(key, body, state="succeeded")
+        change_policy()
+        raise httpx.ReadTimeout("create accepted before its reply was lost")
+
+    monkeypatch.setattr(credits, "paid_dispatch_allowed", money)
+    engine.after_issue = issue
+    if case == "lost-create":
+        engine.before_create_reply = lose_reply
+        engine.settle_result = (503, {})  # even the first settlement reply is unusable
+
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id=ctx.task_id, root_task_id=ctx.task_id)):
+        result = transport._start(registry)
+        [key] = engine.pending
+        saved = c_record(tmp_path, key)
+        assert saved["request"]["creditApproval"] == engine.pending[key]["body"]["creditApproval"] == approval
+        assert saved["request"]["authPreference"] == engine.pending[key]["body"]["authPreference"] == "subscription"
+        if case in {"budget-after-issue", "clock-during-money"}:
+            reason = "credit_dispatch_not_admitted" if case == "budget-after-issue" else "task_deadline_too_close"
+            assert (result["status"], result["reason"], result["pending_invocation_id"]) == ("refused", reason, key)
+            assert "definitely_unrun" not in result and "claim_resolution" not in result
+            assert engine.claim_requests == [BASE + "/runs"] and not engine.creates and not engine.commands
+            assert saved["state"] == "pending" and saved[inv.CLAIM_RETURNED] is True
+            assert saved[inv.CLAIM]["claim_id"] == CLAIM_ID and not saved["run_id"] and inv.RECEIPT not in saved
+            assert not transport._rows(tmp_path, custody.START_UNSENT, key)
+            assert not transport._rows(tmp_path, custody.STARTED, key)
+            # A local create veto reports its cause; the filled claim still needs an engine decision to close.
+            [failure] = transport._rows(tmp_path, custody.START_FAILED, key)
+            assert (failure["reason"], failure["run_id"]) == (reason, "") and failure["definite"] is False
+            assert inv.RECEIPT not in failure
+        elif case == "lost-create":
+            assert result["pending_invocation_id"] == key and saved["state"] == "pending"
+            assert not transport._rows(tmp_path, custody.STARTED, key)
+            engine.settle_result = None
+            result = transport._start(registry, retry_of=key)
+            assert result["recovered_without_start"] and len(engine.settle_requests) == 2
+
+    assert engine.credit_reads == [approval["client"]]  # exactly one fresh read, never reboot/retry approval
+    assert not engine.lookups and ("POST", "/v2/runs") not in engine.paths
+    assert len(engine.creates) == int(case == "lost-create")
+    if case in {"lost-create", "consumed-on-issue"}:
+        [command] = engine.commands.values()
+        assert (result["status"], result["run_id"], result["invocation_id"]) == ("started", command["run"], key)
+        assert command["body"]["creditApproval"] == approval
+        assert len(transport._rows(tmp_path, custody.STARTED, key)) == 1
+
+
+def test_legacy_credit_retry_uses_only_lookup_after_miss_and_payer_change(tmp_path, monkeypatch):
+    from ouroboros import claudexor_credit_dispatch as credits
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    registry, engine, approval = _credit_tool(tmp_path, monkeypatch, claimed=False)
+    member = registry._ctx.task_id
+    monkeypatch.setattr(credits, "paid_dispatch_allowed", lambda _ctx: True)
+    engine.lose = 1
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id=member, root_task_id=member)):
+        first = transport._start(registry)
+        key = first["pending_invocation_id"]
+        [(sent_key, _, sent)] = engine.creates
+        assert sent_key == key and sent["creditApproval"] == approval
+        assert c_record(tmp_path, key)["request"]["creditApproval"] == approval
+        engine.accounts[0].update(payerId="payer-b", revision="revision-b")
+        engine.answer = (200, {"status": "not_found", "storeId": engine.store})
+        missing = transport._start(registry, retry_of=key)
+        assert missing["reason"] == "delegated_start_lookup_only" and missing["pending_invocation_id"] == key
+        assert not missing.get("definitely_unrun") and len(engine.creates) == 1
+        engine.answer = None
+        found = transport._start(registry, retry_of=key)
+
+    [command] = engine.commands.values()
+    assert found["recovered_without_start"] and found["run_id"] == command["run"]
+    assert engine.lookups == [("run", key, sent), ("run", key, sent)] and not engine.claim_requests
+    assert engine.credit_reads == [approval["client"]] and len(engine.creates) == 1
+    assert len(transport._rows(tmp_path, custody.STARTED, key)) == 1
 
 
 _PERSISTENT_WORDS = "Use Persistent for this run."
@@ -2321,7 +2530,8 @@ def test_review_claim_rejoins_with_its_measured_remote_body(tmp_path, monkeypatc
     assert engine.settle_requests == [(key, None)] and not engine.lookups and not engine.cancels
 
 
-def _continued_review(root, engine, monkeypatch, *, already_entered=False, surface="scope_review"):
+def _continued_review(root, engine, monkeypatch, *, already_entered=False, surface="scope_review",
+                      credit_approval=None, window_sec=180):
     from datetime import timedelta
 
     from ouroboros import execution_domain, review_custody, review_ledger
@@ -2342,11 +2552,13 @@ def _continued_review(root, engine, monkeypatch, *, already_entered=False, surfa
     request = {"prompt": "Read the recorded index", "mode": "ask", "access": "readonly",
                "scope": {"kind": "project", "root": str(root)}, "primaryHarness": "some-route",
                "harnesses": ["some-route"], "authPreference": "subscription", "model": "review-model"}
+    if credit_approval is not None:
+        request.update(primaryHarness="codex", harnesses=["codex"], creditApproval=credit_approval)
     with engine.gateway() as gateway:
         mode = claims.opt_in(gateway)
-    end = review_custody.utc_now() + timedelta(minutes=-1 if already_entered else 3)
+    end = review_custody.utc_now() + timedelta(seconds=-60 if already_entered else window_sec)
     assert custody.record_start_requested(root, task_id=task, root_task_id=task, invocation_id=key,
-        idempotency_key=key, request=request, route="some-route", daemon_store_id=engine.store,
+        idempotency_key=key, request=request, route=request["primaryHarness"], daemon_store_id=engine.store,
         source="deep_self_review" if surface == "deep_self_review" else f"review_substrate:{surface}",
         operation_id=operation, surface=surface,
         slot_id=slot, generation_end_at=end.isoformat(),
@@ -2358,6 +2570,71 @@ def _continued_review(root, engine, monkeypatch, *, already_entered=False, surfa
                                          first_send_only=True, operation_id=operation, review_record_id="original-review"))
 
     return task, key, request, run, subject_reads
+
+
+@pytest.mark.parametrize("change", ["expired", "clear", "budget"])
+def test_continued_credit_claim_rechecks_original_window_at_creating_egress(data_root, monkeypatch, change):  # noqa: F811
+    import time
+
+    from ouroboros import owner_pause, review_custody
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.usage_accounting import UsageScope, record_subscription_session, usage_scope
+
+    _, engine, approval = _credit_tool(data_root, monkeypatch)
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    now, clock_offset, window_sec = review_custody.utc_now(), [0.0], 30
+    monotonic = time.monotonic
+    monkeypatch.setattr(review_custody, "utc_now", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic() + clock_offset[0])
+    task, key, body, run, _ = _continued_review(data_root, engine, monkeypatch, credit_approval=approval,
+                                               window_sec=window_sec)
+    state = {"pending_invocation_id": key}
+    original = c_record(data_root, key)
+    claim_at_wait = []
+
+    def after_wait():
+        start = c_record(data_root, key)
+        assert start["state"] == "pending" and start["handoff"] == inv.HANDOFF_ENTERED
+        assert start["generation_end_at"] == original["generation_end_at"]
+        assert start[inv.CLAIM]["claim_id"] == CLAIM_ID and start["request"] == original["request"]
+        assert not owner_pause.episode_armed(episode) and not engine.creates
+        claim_at_wait.append(start[inv.CLAIM])
+        if change == "expired":
+            clock_offset[0] += window_sec + 1  # Age the saved monotonic window while wall time stays fixed.
+        elif change == "budget":
+            record_subscription_session("settled-during-continuation", drive_root=data_root, route="claudexor:codex",
+                                        task_id=task, root_task_id=task, spend_usd=2.0)
+
+    def accept(key, body):
+        assert owner_pause.episode_armed(episode)
+        return _accept_one_claim(engine, key, body)
+
+    engine.before_create_reply = accept
+    with (usage_scope(UsageScope(drive_root=data_root, task_id=task, root_task_id=task)),
+          owner_pause.review_episode(task) as episode,
+          _contend_at_claim_create(monkeypatch, data_root, task, after_wait) as waited):
+        if change != "clear":
+            with pytest.raises(ReviewRouteUnavailable) as refused:
+                run(state)
+        else:
+            result = run(state)
+
+    assert waited() and not engine.lookups and not engine.settle_requests
+    [claim] = claim_at_wait
+    start = c_record(data_root, key)
+    assert start["generation_end_at"] == original["generation_end_at"] and start["request"] == original["request"] == body
+    if change != "clear":
+        assert refused.value.code == {"expired": "continuation_window_ended", "budget": "credit_dispatch_not_admitted"}[change]
+        assert refused.value.held_before_send is False and refused.value.engine_claim == "unknown"
+        assert not owner_pause.episode_armed(episode) and not engine.creates and not engine.commands
+        assert state["pending_invocation_id"] == key and engine.claim_requests == [BASE + "/runs"]
+        assert start["state"] == "pending" and start[inv.CLAIM_RETURNED] is True and start[inv.CLAIM] == claim
+        assert start["handoff"] == inv.HANDOFF_ENTERED and not start["run_id"]
+    else:
+        assert result["custody_durable"] and result["answer_read_invocation_id"] == key
+        assert owner_pause.episode_armed(episode) and len(engine.creates) == len(engine.commands) == 1
+        assert engine.claim_requests == [BASE + "/runs", f"{BASE}/{CLAIM_ID}/runs"]
+        assert start["state"] == "started" and engine.creates[0][2]["creditApproval"] == approval
 
 
 @pytest.mark.parametrize("fence", ["pause", "pause_resume", "source_changed"])

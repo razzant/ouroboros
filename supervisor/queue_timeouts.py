@@ -25,6 +25,7 @@ import time
 from typing import Any, Dict, NamedTuple, Optional
 
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
+from ouroboros.deadline_utils import activity_clock
 from supervisor.cognitive_operations import _active_operation_progressing
 from ouroboros.model_wait import execution_elapsed_seconds, record_execution_close
 from ouroboros.runtime_limits import resolve_task_execution_timeout_sec
@@ -140,7 +141,7 @@ def enforce_task_timeouts(*, pending_events: _PendingIdleInputs = frozenset(), i
 
     if not _queue().RUNNING and not _queue().PENDING:
         return
-    now = time.time()
+    now, activity_at = activity_clock(time.time)
     st = _queue().load_state()
     owner_chat_id = int(st.get("owner_chat_id") or 0)
 
@@ -148,7 +149,8 @@ def enforce_task_timeouts(*, pending_events: _PendingIdleInputs = frozenset(), i
         due = _queue()._expire_pending_deadlines_locked(workers, now)
         if _queue().RUNNING:
             due = min(due, _queue()._enforce_task_timeouts_locked(workers, now, owner_chat_id, st,
-                                                                  pending_events=pending_events, idle_timeout=idle_timeout))
+                                                                  pending_events=pending_events, idle_timeout=idle_timeout,
+                                                                  activity_at=activity_at))
         _clocks.update(due=due, members=_live_members())
 
 
@@ -679,6 +681,7 @@ def _has_pending_descendant(task_id: str) -> bool:
 def _enforce_task_timeouts_locked(
     workers: Any, now: float, owner_chat_id: int, st: Dict[str, Any], *,
     pending_events: _PendingIdleInputs = frozenset(), idle_timeout: float | None = None,
+    activity_at: float | None = None,
 ) -> float:
     """One pass over RUNNING. Returns the next instant any hard clock of it can fall due: ``now``
     while a grace episode is open (its decisions stay per tick), else the nearest future deadline
@@ -705,7 +708,8 @@ def _enforce_task_timeouts_locked(
         from supervisor.events_worker_reports import fresh_pending_activity
 
         lifecycle, progress = pending_events
-        observing = lifecycle | fresh_pending_activity(progress, now, idle_timeout, _queue().RUNNING)
+        observed_at = now if activity_at is None else activity_at
+        observing = lifecycle | fresh_pending_activity(progress, observed_at, idle_timeout, _queue().RUNNING)
     else:
         observing = pending_events
     activity = _tree_activity(observing)

@@ -186,26 +186,64 @@ def test_plan_turn_refuses_carrier_or_mode_substitution(plan_setup, options, rea
     assert p.start("Implement", continue_from=prior.run_id, mode="agent")["status"] == "started"
 
 
-def test_missing_plan_artifact_never_implements_a_bare_prompt(plan_setup, monkeypatch):
+@pytest.mark.parametrize("financial_failure", [False, True], ids=["temporary_read_gap", "cost_unverifiable"])
+def test_missing_plan_artifact_never_implements_a_bare_prompt(plan_setup, monkeypatch, financial_failure):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     p = plan_setup
     p.engine.questions = {"parse": "found", "questions": []}
     started = p.start(mode="plan")
+    run_id = started["run_id"]
     original = p.engine.get_run_artifact
 
     def missing(run_id, path):
-        if path == "final/plan.md":
+        if path == "final/plan.md" or (financial_failure and path == "final/questions.json"):
             raise ClaudexorUnavailable("artifact_not_found", path, status_code=404)
         return original(run_id, path)
 
     monkeypatch.setattr(p.engine, "get_run_artifact", missing)
-    prior, receipt = p.finish(started["run_id"])
-    assert not receipt["plan"].get("plan_sha256")
-    assert p.start("Implement", continue_from=prior.run_id, mode="agent")["reason"] == "plan_artifact_unavailable"
+    detail = p.engine.get_run(run_id)
+    detail["summary"]["state"] = "succeeded"
+    if financial_failure:
+        detail["summary"].update(state="failed", outcomeFacts={"lifecycle": "failed", "reason": "cost_unverifiable"})
+        detail.update(planReadiness=None, primaryOutput={"kind": "report", "path": "final/diagnostic-plan.md",
+            "text": "Diagnostic report", "truncated": False})
+    p.engine.runs[run_id]["summary"] = detail["summary"]
+    collected = delegate_collection.collect_terminal(p.root, run_id, detail=detail, gateway=p.engine)
+    assert collected["status"] == "collected", collected
+    prior = current.run(p.root, run_id)
+    receipt = delegate_collection.retained_payload(p.root, prior)
+    plan = receipt["plan"]
+    assert plan["readiness"] == "unverified" and not plan.get("plan_sha256")
+    assert plan["questions"] == [] and "reply_to" not in plan
+    note = plan["note"]
+    assert "final/plan.md" in note and "primary_output" in note and "override_plan_readiness" in note
+    assert all(verb not in note for verb in ("mode=agent", "mode=plan", "delegate_answer", "reply_to", "retry"))
+    assert ("cost_unverifiable" in note) is financial_failure
+    if financial_failure:
+        assert receipt["state"] == "failed" and receipt["outcome_facts"]["reason"] == "cost_unverifiable"
+        assert receipt["primary_output"]["text"] == "Diagnostic report"
+    for options in ({}, {"override_plan_readiness": True}):
+        assert p.start("Implement", continue_from=prior.run_id, mode="agent", **options)["reason"] == "plan_artifact_unavailable"
     assert len(p.engine.calls) == 2
-    monkeypatch.setattr(p.engine, "get_run_artifact", original)
-    assert p.start("Implement", continue_from=prior.run_id, mode="agent")["status"] == "started"
+    if not financial_failure:
+        monkeypatch.setattr(p.engine, "get_run_artifact", original)
+        assert p.start("Implement", continue_from=prior.run_id, mode="agent")["status"] == "started"
+
+
+def test_terminal_plan_note_keeps_addressed_answers_and_explicit_implementation(plan_setup):
+    from ouroboros.delegate_interactions import _delegate_answer
+
+    p = plan_setup
+    prior, receipt = p.finish(p.start(mode="plan")["run_id"])
+    plan = receipt["plan"]
+    note = plan["note"]
+    assert plan["readiness"] == "needs_answers" and plan["reply_to"]["question_ids"] == ["q1"]
+    assert all(affordance in note for affordance in ("delegate_answer", "reply_to", "mode=agent", "override_plan_readiness"))
+    answered = json.loads(_delegate_answer(p.ctx, prior.run_id, reply_to=plan["reply_to"],
+        answers=[{"question_id": "q1", "free_text": "Edit README.md"}]).text)
+    assert answered["status"] == "started", answered
+    assert p.engine.calls[-1][1]["answersPlanRunId"] == prior.run_id
 
 
 def test_readiness_comes_from_server_projection_not_question_count(plan_setup):
@@ -220,7 +258,9 @@ def test_readiness_comes_from_server_projection_not_question_count(plan_setup):
     detail["planReadiness"] = {"state": "unverified", "questionCount": 0}
     assert terminal_plan(prior, p.engine, detail)["readiness"] == "unverified"
     detail["planReadiness"]["state"] = "ready"
-    assert terminal_plan(prior, p.engine, detail)["readiness"] == "ready"
+    ready = terminal_plan(prior, p.engine, detail)
+    assert ready["readiness"] == "ready"
+    assert "mode=agent" in ready["note"] and "delegate_answer" not in ready["note"]
 
 
 def test_override_does_not_attach_to_an_ordinary_continuation(plan_setup):

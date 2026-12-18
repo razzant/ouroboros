@@ -319,10 +319,10 @@ def test_retrieving_seat_sends_under_the_row_plan_profile_not_the_original_slot(
 
     root, gateway, client = setup
     monkeypatch.setattr(config, "DATA_DIR", root)
-    catalog_profiles = []
+    catalog_reads = []
 
-    def catalog(source, profile=None, *, requested_model=None):
-        catalog_profiles.append(profile)
+    def catalog(source, profile=None, *, requested_model=None, for_dispatch=False):
+        catalog_reads.append((source, profile, requested_model, for_dispatch))
         return {"source": source, "credentialProfileId": profile, "accountFingerprint": "fingerprint-b",
                 "observedAt": ce.utc_now_iso(), "provenance": "fixture",
                 "models": [{"id": "exact-model", "contextWindow": 200_000 if profile == "account-b" else 800_000}]}
@@ -346,7 +346,7 @@ def test_retrieving_seat_sends_under_the_row_plan_profile_not_the_original_slot(
     # its row was PREPARED with, and that account's profile is what gets pinned.
     assert "error" not in payload and payload["choices"][0]["message"]["content"]
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-b"}
-    assert catalog_profiles and set(catalog_profiles) == {"account-b"}
+    assert set(catalog_reads) == {("codex", "account-b", "exact-model", True)}
     assert payload["usage"]["prompt_tokens"] == 20 and ledger(root)[-1]["state"] == "settled"
     assert payload["prompt_ref"]  # The real substrate persisted its actual request.
     # Every seat of the one wave reserves the one review output budget

@@ -11,6 +11,9 @@ from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
 
 from ouroboros._usage_response import provider_cost_value
+from ouroboros.credit_admission_evidence import (
+    HOST_USAGE_FIELDS, OPERATION, captured_create_refusal, create_refusal_fields, failure_fields, host_refused_create, raw_fields,
+)
 
 log = logging.getLogger(__name__)
 
@@ -530,7 +533,7 @@ def observe_review_usage(
                 **_review_attempt_rows([key for key in earlier_ids if not recorded.get(key)])}
     for attempt_id in earlier_ids:
         receipt = receipts.get(attempt_id)
-        if receipt is not None and _proven_unsent(receipt):
+        if receipt is not None and _proven_unsent(receipt, attempt_id):
             continue
         observer({
             **_receipt_route(receipt), "ledger_attempt_ids": [attempt_id],
@@ -590,9 +593,9 @@ def _unsent_states() -> frozenset:
     return PHYSICAL_ATTEMPT_STATES - POSITIVE_PHYSICAL_ATTEMPT_STATES
 
 
-def _proven_unsent(receipt: Dict[str, Any]) -> bool:
-    """A read receipt in one of those states: its id stays in custody, no send is presented."""
-    return receipt.get("state") in _unsent_states()
+def _proven_unsent(receipt: Dict[str, Any], attempt_id: str) -> bool:
+    """An unsent hold or exact host veto is not a generation, even if the release is still owed."""
+    return receipt.get("state") in _unsent_states() or host_refused_create(receipt, attempt_id)
 
 
 def _settled_receipt_price(receipt: Dict[str, Any]) -> Dict[str, Any]:
@@ -630,17 +633,25 @@ def observe_failed_review_send(observer: Any, exc: BaseException) -> Dict[str, O
         attempt_ids[capture_id] = None
     rows = _review_attempt_rows(list(attempt_ids))
     capture_state = str(getattr(capture, "state", "") or "")
+    local_refusal = captured_create_refusal(exc)
     any_read = any(row is not None for row in rows.values())
     for attempt_id, receipt in rows.items():
         row = receipt or {}
         state = str(row.get("state") or (capture_state if attempt_id == capture_id else ""))
+        if attempt_id == capture_id and local_refusal and "physical_failure" not in row:
+            row = rows[attempt_id] = {"provider": "claudexor", **row, "state": state,
+                                    "physical_failure": {"stage": "raised_exception", **create_refusal_fields(exc, capture_id)}}
+        if _proven_unsent(row, attempt_id):
+            continue
         if state not in POSITIVE_PHYSICAL_ATTEMPT_STATES and not (
             not any_read and attempt_id != capture_id
         ):
             continue
         if attempt_id == capture_id:  # share this exact route with its event and seat, never with another id
-            row = rows[attempt_id] = {**row, "state": state, **{
+            row = rows[attempt_id] = {**failure_fields(exc, capture_id), **row, "state": state, **{
                 key: row.get(key) or getattr(capture, key, None) for key in ("model", "provider")}}
+            if receipt is None and not _retained_included_failure(exc, row):
+                row["cost_partial"] = True  # the capture alone does not report a bill or prove included use
         usage = {**_receipt_route(row), "ledger_attempt_ids": [attempt_id]}
         if receipt is not None:
             usage.update(_settled_receipt_price(receipt))
@@ -651,6 +662,18 @@ def observe_failed_review_send(observer: Any, exc: BaseException) -> Dict[str, O
     return rows
 
 
+def _retained_included_failure(error: BaseException, row: Dict[str, Any]) -> bool:
+    """An exact settled engine reply may survive on the exception even when the ledger read is busy."""
+    usage = getattr(error, "usage", None)
+    cx = usage.get("claudexor") if isinstance(usage, dict) else None
+    op = getattr(error, "operation_id", "")
+    return (row.get("state") == "settled" and row.get("provider") == "claudexor"
+            and bool(op) and isinstance(cx, dict) and cx.get("operation_id") == op
+            and "cost" in usage and usage["cost"] is None
+            and not any(usage.get(key) for key in ("cost_partial", "cost_invalid", "cost_estimated"))
+            and not raw_fields(row, op))
+
+
 class ReviewAttemptCosts:
     """Project an API review seat's settled spend once per physical id, not once per answer."""
 
@@ -658,10 +681,11 @@ class ReviewAttemptCosts:
         self._observed: Dict[str, Optional[Dict[str, Any]]] = {}
         self._unread: dict[str, None] = {}
         self._returned_reply = False
+        self._credit_selected = False
         self._last_failed_route: Optional[Dict[str, Any]] = None
 
     def observe(self, usage: Optional[Dict[str, Any]], observer: Any) -> None:
-        from ouroboros.usage_accounting import last_physical_attempt_capture
+        from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, last_physical_attempt_capture
 
         self._returned_reply = True
         self._last_failed_route = None  # a subsequent returned reply supersedes an earlier transport failure
@@ -672,6 +696,9 @@ class ReviewAttemptCosts:
                 self._observed[attempt_id] = None
                 self._unread[attempt_id] = None
         capture = last_physical_attempt_capture()
+        if (ids and capture is not None and capture.attempt_id == ids[-1] and getattr(capture, "provider", None) == "claudexor"
+                and capture.state in POSITIVE_PHYSICAL_ATTEMPT_STATES):
+            self._credit_selected |= bool(raw_fields(reply, reply.get(OPERATION)))
         # Exact ordinary receipts already pass through settle_attempt. Read back only prices not
         # accounted for by that receipt (internal resends, nonfinal and unreadable settlement);
         # the accounted fact stays in this module's own row vocabulary, not the store's, and
@@ -694,9 +721,10 @@ class ReviewAttemptCosts:
 
         for attempt_id, row in (rows or {}).items():
             self._unread.pop(attempt_id, None)
-            if row is not None or not self._observed.get(attempt_id):
-                self._observed[attempt_id] = row
-            if row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+            previous = self._observed.get(attempt_id)
+            if not previous or (row is not None and not _settled_receipt_price(previous)["cost_final"]):
+                self._observed[attempt_id] = row  # a late failure/gap cannot erase this attempt's exact price
+            if row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES and not _proven_unsent(row, attempt_id):
                 self._last_failed_route = _receipt_route(row)
 
     def project(self, usage: Dict[str, Any], *, failed: bool = False) -> Dict[str, Any]:
@@ -709,26 +737,44 @@ class ReviewAttemptCosts:
         self._unread.clear()
         amounts = []
         states = set()
-        partial = estimated = False
-        for row in (receipt or {} for receipt in self._observed.values()):
+        partial = estimated = unsent = False
+        credit_selected = self._credit_selected
+        for attempt_id, receipt in self._observed.items():
+            row = receipt or {}
+            if _proven_unsent(row, attempt_id):
+                unsent = True
+                partial |= row.get("state") == "reserved"  # an ordinary open reservation still leaves a gap
+                continue
             state = row.get("state")
             states.add(state)
-            if state == "released":
-                continue
-            cash = amount(_receipt_cash(row)) if state == "settled" else None
-            partial |= cash is None or row.get("cost_partial") is True
+            credit = (state in POSITIVE_PHYSICAL_ATTEMPT_STATES and row.get("provider") == "claudexor"
+                      and bool(raw_fields(row, row.get(OPERATION))))
+            credit_selected |= credit
+            stated = _receipt_cash(row)
+            cash = amount(stated) if state == "settled" else None
+            incomplete = (row.get("settle_reason") == "abandoned" or row.get("cost_partial") is True
+                          or row.get("cost_invalid") is True)
+            # Keep the same non-cash case as UsageStore.review_seat_costs. A malformed stated amount,
+            # an unpaid bill and an ordinary settled subscription without cash are different facts.
+            included = (state == "settled" and stated is None and not credit
+                        and (row.get("provider") == "claudexor" or row.get("kind") == "subscription_session"))
+            partial |= incomplete or (cash is None and not included)
             if cash is not None:
                 amounts.append(cash)
                 estimated |= _review_receipt_estimated(row)
         with exact_money():
             subtotal = float(sum(amounts)) if amounts else None
         projected = dict(usage)
+        for key in HOST_USAGE_FIELDS:
+            projected.pop(key, None)  # only the addressed attempt fold may attest a physical selection
         projected.pop("cost_invalid", None)  # the ledger, not the last reply's price, is the projection's source
         projected.update(ledger_attempt_ids=list(self._observed), cost=subtotal, cost_partial=partial,
                          cost_estimated=estimated, cost_final=subtotal is not None and not (partial or estimated))
+        if credit_selected:
+            projected["credit_selection_observed"] = True
         # Billing IDs can include holds that never left the host. Disambiguate only
         # those receipts; an ordinary returned reply keeps its existing projection.
-        if states & _unsent_states():
+        if unsent:
             projected["physical_dispatch_observed"] = self._returned_reply or bool(states & POSITIVE_PHYSICAL_ATTEMPT_STATES)
         if failed and self._last_failed_route is not None:
             projected.update(self._last_failed_route, physical_dispatch_observed=True)

@@ -17,7 +17,7 @@ import hashlib
 from typing import Any, Dict
 from urllib.parse import quote, urlencode
 
-from ouroboros.gateways.claudexor_metadata import STORE_IDENTITY
+from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL, STORE_IDENTITY
 from ouroboros.runtime_limits import CLAUDEXOR_WHOLE_BYTES_READ_SEC
 
 THREAD_RETIRE_OPERATION = ("POST", "/v2/threads/:id/retire")
@@ -80,7 +80,7 @@ class ClaudexorThreadGateway:
 
     def get_thread(self, thread_id: str) -> Dict[str, Any]:
         """Read turns, native-session bindings, and continuity receipts."""
-        body = self._request("GET", _thread_path(thread_id))
+        body = self._request("GET", _thread_path(thread_id), headers=ACCOUNT_CREDITS_DETAIL)
         return body if isinstance(body, dict) else {}
 
     def thread_retirement_supported(self) -> bool:

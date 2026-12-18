@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Dict
 from ouroboros.cost_projection import LIVE_ROOT_COSTS
+from ouroboros.deadline_utils import activity_now
 from ouroboros.terminal_time import captured_task_attempt
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.outcomes import normalize_outcome_axes
@@ -62,7 +63,7 @@ def note_progress(evt: Dict[str, Any], meta: Dict[str, Any], *, now: float | Non
     if source is None or source <= 0:
         return None
     with _ACTIVITY_LOCK:
-        now = (clock or time.time)() if now is None else now
+        now = activity_now(clock or time.time) if now is None else now
         if source > now:
             return None  # a delayed frame from before a wall-clock rollback must not become fresh work
         started = _source_epoch(meta.get("started_at")) or 0.0
@@ -130,7 +131,7 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
             return
         phase = str(evt.get("phase") or "")
         with _ACTIVITY_LOCK:
-            now = time.time()
+            now = activity_now(time.time)
             spoken = _activity_source_time(evt, meta, now)
             prior = _source_epoch(meta.get("last_heartbeat_at")) or 0.0
             newest = spoken is not None and (prior > now or spoken > prior)

@@ -754,14 +754,20 @@ def test_busy_store_at_entry_is_typed_and_starts_no_preparation(env, monkeypatch
     assert env.gen.wait_idle(_WAIT_SEC)
     assert calls == [] and env.pending_ids() == [] and queue.ADMISSION_RESERVATIONS == {}
     row = env.row("busy1")
-    texts = [text for _chat, text, _kw in env.ctx.sent]
+    (text, meta), = [(text, kw["progress_meta"]) for _chat, text, kw in env.ctx.sent
+                     if (kw.get("progress_meta") or {}).get("subagent_task_id") == "busy1"]
+    assert meta["subagent_event"] == "rejected" and meta["notice"]["code"] == "task_schedule_refused"
+    assert meta["error"] == meta["notice"]["template"]
+    assert text == "⚠️ " + meta["error"] and "scheduled_result_authority_unknown" not in text
+    recovery = "The refusal was not recorded; recovery keeps the request."
     if busy == "marker":
+        assert recovery not in text
         assert row["status"] == "failed" and row["reason_code"] == "preparation_marker_unwritable"
         assert row["admission_outcome"] == "never_admitted" and row["artifact_status"] == "failed"
         assert drive_cleanup == ["workspace-preparation"]  # refusal cleanup left the event thread
     else:
         assert result_signature(env.data, "busy1") == before and "workspace_preparation" not in row
-        assert any("scheduled_result_authority_unknown" in text or "unreadable" in text for text in texts)
+        assert text.endswith(recovery)
         assert drive_cleanup == []
 
 

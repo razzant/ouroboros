@@ -386,6 +386,7 @@ def test_single_exact_review_reply_keeps_the_no_read_fast_path(monkeypatch):
     reply = {**legacy, "ledger_attempt_ids": ["ordinary"], "cost_final": True}
     costs.observe(reply, emitted.append)
     assert emitted == [reply]
+    costs.failed({"ordinary": {"state": "settled"}})  # the same id, observed late without its bill
     assert costs.project(reply) == {**reply, "cost_partial": False, "cost_estimated": False}
 
 

@@ -28,7 +28,7 @@ from ouroboros.storage_free import (  # noqa: F401 -- public re-exports
 )
 from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-exports
     ClaudexorReadState, ClaudexorStatusReads, ClaudexorPassiveReadError, ClaudexorQuotaResponse,
-    ClaudexorStatusResponse,
+    ClaudexorStatusResponse, ClaudexorAccountCredit, ClaudexorAccountCredits, ClaudexorAccountCreditsPatchRequest,
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
     ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
@@ -1575,7 +1575,7 @@ __all__ = [
     "TaskListResponse", "TaskCostBreakdown", "TaskDetailResponse", "QuestionRoom",
     "ClaudexorReadState",
     "ClaudexorStatusReads", "ClaudexorPassiveReadError", "ClaudexorQuotaResponse",
-    "ClaudexorStatusResponse",
+    "ClaudexorStatusResponse", "ClaudexorAccountCredit", "ClaudexorAccountCredits", "ClaudexorAccountCreditsPatchRequest",
     "ClaudexorLoginJobResponse",
     "ClaudexorLoginJobProblem",
     "ClaudexorVendorCredentialDisposition",

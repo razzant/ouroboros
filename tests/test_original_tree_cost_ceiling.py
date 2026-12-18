@@ -1,8 +1,10 @@
 """The original early threshold survives actual scheduler/payload/scope handoffs."""
 
 import queue
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,7 @@ from ouroboros.task_results import load_task_result
 from ouroboros.tools import control
 from ouroboros.tools.control_scheduling import _schedule_task
 from ouroboros.tools.registry import ToolContext
+from ouroboros.usage_admission import optional_paid_dispatch_allowed
 from supervisor.task_dispatch import build_scheduled_task_payload
 from tests.test_available_subagents_runtime import _api_row, _settings
 
@@ -101,7 +104,7 @@ def test_an_ordinary_root_hands_its_children_no_number(tmp_path, monkeypatch):
     assert payload["root_cost_ceiling_usd"] is None
 
 
-def _root_row(tmp_path, *, profile=None, metadata=None, contract=True):
+def _root_row(tmp_path, *, profile=None, metadata=None, contract=True, **row_fields):
     """The canonical RUNNING row a root's start writes (``agent._persist_running_record``)."""
     from ouroboros.task_results import write_task_result
 
@@ -109,17 +112,189 @@ def _root_row(tmp_path, *, profile=None, metadata=None, contract=True):
     if contract:
         fields["task_contract"] = build_task_contract(
             {"id": "root", "type": "task", "task_contract": {"budget_profile": profile or {}}})
-    write_task_result(tmp_path, "root", "running", **fields)
+    write_task_result(tmp_path, "root", "running", **fields, **row_fields)
 
 
 def _member(tmp_path, inherited):
     """A child scheduled before the upgrade: an inherited number, no percentage of its own."""
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     ctx.task_id, ctx.task_contract = "child", build_task_contract({"id": "child", "type": "task"})
-    scope = accounting.UsageScope(drive_root=tmp_path, task_id="child", root_task_id="root",
-                                  parent_task_id="root", root_limit_usd=400.0, root_cost_ceiling_usd=inherited)
+    ctx.budget_drive_root, ctx.task_metadata = tmp_path, {"root_task_id": "root"}
+    scope = _member_scope(tmp_path, inherited)
     with accounting.usage_scope(scope):
-        return ctx, task_pacing.resolve_task_cost_ceiling(ctx, 480.0)
+        ctx._cost_ceiling = task_pacing.resolve_task_cost_ceiling(ctx, 480.0)
+    return ctx, ctx._cost_ceiling
+
+
+def _member_scope(tmp_path, inherited):
+    return accounting.UsageScope(drive_root=tmp_path, task_id="child", root_task_id="root", parent_task_id="root",
+                                 root_limit_usd=400.0, root_cost_ceiling_usd=inherited)
+
+
+def _charge_root(scope, charged):
+    """An already billed root receipt, including when the next dispatch is a member's."""
+    with accounting.usage_scope(replace(scope, task_id=scope.root_task_id, parent_task_id="")):
+        accounting.record_received_attempt(accounting.AttemptRequest(model="earlier-call", provider="openai"),
+                                           {}, cost_usd=charged)
+
+
+@pytest.fixture
+def credit_wallet(monkeypatch):
+    # The installed limit is an input; all spend, cap and wallet-room reads remain real.
+    limit = 108.0
+
+    def set_limit(value):
+        nonlocal limit
+        limit = value
+
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: limit)
+    return set_limit
+
+
+def _detach_credit_reviewer(ctx, scope):
+    from ouroboros.model_wait import operation_wait_scope, task_model_wait_scope
+    from ouroboros.review_operation import ReviewOperation
+    from ouroboros.review_substrate import build_review_usage_scope
+
+    with task_model_wait_scope(task={"id": ctx.task_id, "_attempt": 1}, drive_root=scope.drive_root,
+                               event_queue=None, worker_slot_held=False) as author:
+        author.tool_context = ctx
+        author.author_detached = True
+        op = ReviewOperation(parent=author, request=SimpleNamespace(surface="plan_review"),
+                             task_id=ctx.task_id, result_root=scope.drive_root)
+        reviewer_scope = build_review_usage_scope(ctx, drive_root=scope.drive_root, surface="plan_review")
+        assert op.wait.tool_context is None and reviewer_scope.root_cost_ceiling_usd == scope.root_cost_ceiling_usd
+    return reviewer_scope, operation_wait_scope(op.wait)
+
+
+@pytest.mark.parametrize("sender", ["root", "member", "detached-review"])
+def test_credits_follow_the_explicit_stop_a_graceful_resume_refreshed(tmp_path, credit_wallet, sender):
+    """A member's old $7 must not veto its refreshed stop; detached review carries the same stop,
+    but must still read new spend. An explicit percentage is over only strictly past its point."""
+    from ouroboros import budget_pause
+
+    _root_row(tmp_path, profile={"cost_hard_stop_pct": 20})
+    if sender == "root":
+        credit_wallet(35.0)
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        ctx.task_id, ctx.task_metadata = "root", {"root_task_id": "root"}
+        ctx.task_contract = load_task_result(tmp_path, "root")["task_contract"]
+        scope = replace(_member_scope(tmp_path, None), task_id="root", parent_task_id="")
+        with accounting.usage_scope(scope):
+            wallet = accounting.usage_projection(tmp_path)["remaining_known_usd"]
+            ctx._cost_ceiling = task_pacing.resolve_task_cost_ceiling(ctx, wallet)
+        credit_wallet(108.0)
+    else:
+        ctx, _ = _member(tmp_path, 7.0)
+        scope = _member_scope(tmp_path, 7.0)
+    assert ctx._cost_ceiling.ceiling_usd == 7.0
+    _charge_root(scope, 8.0)
+
+    wait = nullcontext()
+    with accounting.usage_scope(scope):
+        assert not optional_paid_dispatch_allowed(ctx), "the old explicit stop binds before refresh"
+        refresh = budget_pause._refresh_planning_threshold(ctx, budget_remaining_usd=35.0)
+        assert refresh["refreshed"] is True
+        assert refresh["spent_usd"] == 8.0 and refresh["global_remaining_usd"] == 100.0
+        assert refresh["root_cap_usd"] == 400.0
+        assert ctx._cost_ceiling.ceiling_usd == 28.0
+        if sender == "detached-review":
+            scope, wait = _detach_credit_reviewer(ctx, scope)
+
+    with accounting.usage_scope(scope), wait:
+        caller = None if sender == "detached-review" else ctx
+        assert optional_paid_dispatch_allowed(caller), "$8 is above the old $7 but below the refreshed stop"
+        _charge_root(scope, 20.0)
+        assert optional_paid_dispatch_allowed(caller), "$28 is exactly the explicit stop"
+        _charge_root(scope, 0.001)
+        assert not optional_paid_dispatch_allowed(caller), "$28.001 is past the explicit stop"
+
+
+@pytest.mark.parametrize(("sender", "root_pct", "member_pct", "producer"), [
+    ("root", 20, None, 9.0),
+    ("member", 20, None, 9.0),
+    ("detached-review", 20, None, 9.0),
+    ("member", None, 20, 9.0),
+    ("member", None, 20, None),
+])
+def test_explicit_refresh_does_not_replace_a_separate_producer_allowance(
+        tmp_path, credit_wallet, sender, root_pct, member_pct, producer):
+    from ouroboros import budget_pause
+    from ouroboros.usage_admission import set_work_cap
+    from ouroboros.usage_origin import task_usage_scope
+
+    group = {"billing_group_id": "root", "billing_group_limit_usd": 10.0,
+             "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "2026-01-01"}
+    _root_row(tmp_path, profile={"cost_hard_stop_pct": root_pct}, billing_group=group, root_task_id="root",
+              metadata={"root_cost_ceiling_usd": producer} if producer is not None else {})
+    row = load_task_result(tmp_path, "root", strict=True)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx.task_metadata = {"root_task_id": "root"}
+    ctx.budget_drive_root = tmp_path
+    root_billing = {**group, "root_limit_usd": 10.0}  # ordinary, not an independently fixed hard root limit
+    scope = task_usage_scope({**row, "id": "root"}, drive_root=tmp_path, root_task_id="root",
+                             parent_task_id="", billing=root_billing)
+    assert scope.root_cost_ceiling_usd == producer
+    if sender == "root":
+        ctx.task_id, ctx.task_contract = "root", row["task_contract"]
+    else:
+        ctx.task_id = "child"
+        ctx.task_contract = build_task_contract({"id": "child", "type": "task",
+            "task_contract": {"budget_profile": {"cost_hard_stop_pct": member_pct}}})
+        # Same old carrier in the with/without-producer cases; only the root's row distinguishes them.
+        scope = replace(scope, task_id="child", parent_task_id="root", root_cost_ceiling_usd=6.0)
+    credit_wallet(30.0)
+    with accounting.usage_scope(scope):
+        wallet = accounting.usage_projection(tmp_path)["remaining_known_usd"]
+        ctx._cost_ceiling = task_pacing.resolve_task_cost_ceiling(ctx, wallet)
+    assert ctx._cost_ceiling.ceiling_usd == 6.0
+    _charge_root(scope, 8.0)
+    credit_wallet(108.0)
+    raised = set_work_cap(tmp_path, row, "root", limit_usd=400.0, by={"actor": "owner", "task_id": "test"},
+                          basis={"kind": "owner_words", "source": {"ts": "2026-01-01T00:00:00Z"}})
+    assert raised["ok"] and raised["previous_limit_usd"] == 10.0, raised
+    wait = nullcontext()
+    with accounting.usage_scope(scope):
+        assert not optional_paid_dispatch_allowed(ctx), "raising the hard cap is not a percentage refresh"
+        refresh = budget_pause._refresh_planning_threshold(ctx, budget_remaining_usd=30.0)
+        assert refresh["refreshed"] and refresh["root_cap_usd"] == 400.0 and refresh["ceiling_usd"] == 28.0
+        if sender == "detached-review":
+            scope, wait = _detach_credit_reviewer(ctx, scope)
+    with accounting.usage_scope(scope), wait:
+        caller = None if sender == "detached-review" else ctx
+        assert optional_paid_dispatch_allowed(caller), "$8 is below either real stop"
+        _charge_root(scope, 0.999)
+        assert optional_paid_dispatch_allowed(caller), "$8.999 is below the producer stop"
+        _charge_root(scope, 0.001)
+        assert optional_paid_dispatch_allowed(caller) is (producer is None), "only the genuine $9 stop binds at equality"
+        _charge_root(scope, 19.0)
+        assert optional_paid_dispatch_allowed(caller) is (producer is None), "$28 is exactly the explicit stop"
+        _charge_root(scope, 0.001)
+        assert not optional_paid_dispatch_allowed(caller), "$28.001 is beyond the explicit stop"
+
+
+@pytest.mark.parametrize(("charged", "allowed"), [(7.0, True), (7.001, False)])
+def test_an_unrefreshed_explicit_member_keeps_its_inherited_stop(tmp_path, credit_wallet, charged, allowed):
+    """No Resume refreshed this member: its $7 stays the stop, strictly past it for credits too."""
+    _root_row(tmp_path, profile={"cost_hard_stop_pct": 20})
+    ctx, ceiling = _member(tmp_path, 7.0)
+    assert ceiling.ceiling_usd == 7.0
+    scope = _member_scope(tmp_path, 7.0)
+    _charge_root(scope, charged)
+    with accounting.usage_scope(scope):
+        assert optional_paid_dispatch_allowed(ctx) is allowed
+
+
+@pytest.mark.parametrize(("charged", "allowed"), [(8.999, True), (9.0, False)])
+def test_a_producers_allowance_stops_credits_once_reached(tmp_path, credit_wallet, charged, allowed):
+    """A producer allowance is spent once known spend reaches it, as the loop paces it: exactly at $9."""
+    _root_row(tmp_path, metadata={"root_cost_ceiling_usd": 9.0, "initiator": "consciousness"})
+    ctx, ceiling = _member(tmp_path, 6.0)
+    assert ceiling.ceiling_usd == 9.0
+    scope = _member_scope(tmp_path, 6.0)
+    _charge_root(scope, charged)
+    with accounting.usage_scope(scope):
+        assert optional_paid_dispatch_allowed(ctx) is allowed
 
 
 def test_a_pre_upgrade_child_of_an_ordinary_root_loses_the_removed_default(tmp_path):

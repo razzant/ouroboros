@@ -30,7 +30,7 @@ from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.loop_llm_call import (
-    CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY, TIMEOUT_REPEAT_KEY, forced_response_cut,
+    CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY, HOST_DISPATCH_WITHHELD, TIMEOUT_REPEAT_KEY, forced_response_cut,
     forced_response_is_incomplete,
     forced_response_parts, timeout_repeat_blocked,
 )
@@ -1473,9 +1473,10 @@ def _forced_final_answer(
         late = _loop()._drain_forced_owner_directives(ctx, llm_trace)
         failure_kind = str(ctx.accumulated_usage.get("_last_llm_error_kind") or "")
         unknown = round_provider_outcome_unknown(ctx.accumulated_usage)
-        # Stop now outranks a late directive; a carried row is no directive: the forced final stands, no fallback.
+        # Stop still wins. After a host veto, keep the drained directive without preparing another request.
         if (stop_now := presence_stop_now(tools_ctx) or bool(
                 llm_trace.get("_forced_direct_stop_now") or getattr(ctx, "_forced_direct_stop_now", False))) or not late or (
+                failure_kind == HOST_DISPATCH_WITHHELD and not unknown) or (
                 late == "carried" and (single_semantic_turn or attempt == 1 or unknown
                                         or failure_kind == CODEX_CONTENT_POLICY_DENIED)):
             break
@@ -1587,6 +1588,13 @@ def _forced_final_answer(
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
         return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace
+    notice = CODEX_CONTENT_POLICY_DISPLAY if failure_kind == CODEX_CONTENT_POLICY_DENIED else ""
+    source = "host_fallback"
+    if failure_kind == HOST_DISPATCH_WITHHELD:
+        source, _ = _loop().provider_no_call_source(ctx.accumulated_usage, False)
+        if not provider_terminal:  # the provider-unavailable caller already projects its own notice
+            notice = _loop()._provider_terminal_fallback_text(ctx.accumulated_usage, round_idx=ctx.round_idx,
+                is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
     return _loop()._forced_fallback_result(
-        ctx, llm_trace, fallback_text, reason_code, provider_terminal=provider_terminal, host_words=fallback_host_words,
-        provider_notice=CODEX_CONTENT_POLICY_DISPLAY if failure_kind == CODEX_CONTENT_POLICY_DENIED else "")
+        ctx, llm_trace, fallback_text, reason_code, source=source, provider_terminal=provider_terminal,
+        host_words=fallback_host_words, provider_notice=notice)

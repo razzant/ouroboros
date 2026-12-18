@@ -690,7 +690,8 @@ def test_a_remote_model_operation_recovers_only_through_its_recorded_engine(host
 
     def fake_bound(bound_ref, **_kwargs):
         opened.append(bound_ref["connection"])
-        return SimpleNamespace(get_model_operation=lambda *_a, **_k: {"state": "running"}, close=lambda: None)
+        return SimpleNamespace(get_model_operation=lambda *_a, **_k: {"id": "op-1", "state": "running"},
+                               close=lambda: None)
 
     monkeypatch.setattr(remote_engines, "bound_gateway", fake_bound)
     assert recover_model_attempt(data, {"task_id": "t-op", "attempt_id": "att-1"}) is None
@@ -1746,7 +1747,7 @@ def test_remote_model_recovery_honours_retry_after_on_its_own_engine_through_the
                 refused = ClaudexorUnavailable("engine_busy", "busy", status_code=503)
                 refused.retry_after = "120"
                 raise refused
-            return {"state": "succeeded", "dispatch": {"state": "response_received"},
+            return {"id": "op-remote", "state": "succeeded", "dispatch": {"state": "response_received"},
                     "response": {"state": "ready", "ref": {"sha256": "sha256:" + hashlib.sha256(raw.encode()).hexdigest(),
                                                            "sizeBytes": len(raw.encode())}}}
 

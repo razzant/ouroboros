@@ -316,11 +316,11 @@ test('cost dashboard sets the limit against known spend, open holds beside it (#
     // $2 known of $10: the $24 of holds is said beside it and kept in Details, never added in as spending.
     assert.deepEqual([shown.spent, shown.of], ['$2', 'of $10']);
     assert.equal(shown.left, '$8 left');
-    assert.equal(shown.open, 'Not counted: up to $20 in calls without a known price', 'the unresolved upper bound, said as a worst case and never as spending');
+    assert.equal(shown.open, 'Not counted: up to $20 in tracked unresolved charges');
     assert.equal(shown.reached, false);
     assert.equal(shown.share, 20);
     assert.deepEqual(shown.facts.map(([label]) => label), ['Final', 'Confirmed', 'Estimated', 'Reserved',
-        'Unresolved upper bound', 'Calls without a price', 'Physical attempts'], 'the accounting terms are the record\'s');
+        'Unresolved upper bound', 'Usage records without a complete price', 'Physical attempts'], 'the accounting terms are the record\'s');
     assert.deepEqual(['Confirmed', 'Estimated', 'Reserved', 'Unresolved upper bound'].map((label) => Object.fromEntries(shown.facts)[label]),
         ['$1.50', '$0.50', '$4.00', '$20.00']);
 });
@@ -342,6 +342,29 @@ test('the known spend leads grouped like money, says what is left, and a reached
     assert.equal(reached.share, 100);
     const unlimited = view({ settled_usd: 12.5, limit_usd: 0 });
     assert.deepEqual([unlimited.spent, unlimited.of, unlimited.left, unlimited.share], ['$13', '', 'No limit set', null]);
+});
+
+test('the Total budget note names unpriced usage even without a dollar bound or a physical call', () => {
+    const view = (unknown, calls, known = 0, bound = 0) => costDashboardPresentation({ total_calls: calls, accounting: {
+        available: true, limit_usd: 200, settled_usd: known, confirmed_usd: known, estimated_usd: 0,
+        reserved_usd: 0, unresolved_upper_bound_usd: bound, unknown_unmetered: unknown,
+    } });
+    const session = view(1, 0);
+    assert.equal(session.open, 'For 1 usage record without a complete price, only known amounts count.');
+    assert.deepEqual([session.spent, session.of, session.left], ['$0', 'of $200', '$200 left']);
+    assert.deepEqual(Object.entries(Object.fromEntries(session.facts)).slice(-3), [
+        ['Unresolved upper bound', '$0.00'], ['Usage records without a complete price', '1'], ['Physical attempts', '0'],
+    ]);
+    // Raw attempts and delegated sessions can share the ledger; the two counts are not interchangeable.
+    const mixed = view(14, 10);
+    assert.equal(mixed.open, 'For 14 usage records without a complete price, only known amounts count.');
+    assert.equal(Object.fromEntries(mixed.facts)['Physical attempts'], '10');
+    const partial = view(1_402, 8, 3, 1.25);
+    assert.equal(partial.spent, '$3');
+    assert.equal(partial.open,
+        'For 1,402 usage records without a complete price, only known amounts count. Not counted: up to $2 in tracked unresolved charges');
+    assert.equal(view(0, 0).open, '');
+    assert.deepEqual(view(null, 0), { state: 'unavailable' });
 });
 
 test('a breakdown cell is its amount in the card\'s words, what it leaves out on the face under it, never a free zero', () => {
@@ -802,13 +825,13 @@ test('the allowance under its field: the clock\'s own spend, what it leaves out,
             meter: { spent: '$13', of: 'of $300', share: (12.4 / 300) * 100, left: '$287 left', reached: false, note: '' } });
     const open = allowancePresentation(state({ status: 'sleeping', spent_24h_usd: 12.4, daily_usd: 300,
         allowance_status: 'available', allowance_open_rows: 2, unknown_unmetered: 3 }), { now });
-    // What the number leaves out is said after it in words, where a floor sign stood before it.
-    assert.equal(open.spend, '$13 of $300 in the last 24 hours; 3 calls without a known price and calls in progress are not counted',
-        'calls still open beside calls without a price: both are said, as the meter\'s note says them');
-    assert.equal(open.meter.note, 'Not counted: 3 calls without a known price and calls in progress');
+    const coverage = 'For 3 usage records without a complete price, only known amounts count. The total may change as accounting settles.';
+    assert.equal(open.spend, `$13 of $300 in the last 24 hours. ${coverage}`);
+    assert.equal(open.meter.note, coverage);
     const pending = allowancePresentation(state({ status: 'sleeping', spent_24h_usd: 0, daily_usd: 20,
         allowance_status: 'available', allowance_open_rows: 1 }), { now });
     assert.equal(pending.spend, '$0 so far of $20 in the last 24 hours', 'a call still open is no final $0');
+    assert.equal(pending.meter.note, 'The total may change as accounting settles.');
     const unread = allowancePresentation(state({ status: 'allowance_unknown', daily_usd: 300, allowance_status: 'allowance_unknown' }), { now });
     assert.equal(unread.spend, 'What it spent in the last 24 hours is unknown.');
     assert.deepEqual(unread.lines, [{ text: 'The usage ledger could not be read, so whether consciousness has room is unknown.', tone: 'muted' }]);

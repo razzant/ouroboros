@@ -192,6 +192,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/claudexor/maintenance/operations/{operation_id}",
     "POST /api/claudexor/maintenance/operations/{operation_id}/cancel",
     "POST /api/claudexor/quota/refresh",
+    "GET /api/owner/claudexor/account-credits",
+    "PATCH /api/owner/claudexor/account-credits",
     "POST /api/claudexor/account-resets",
     "GET /api/claudexor/account-resets/{operation_id}",
     "POST /api/claudexor/wake",
@@ -855,6 +857,13 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ClaudexorAccountResetReceipt 400:ErrorResponse 409:ClaudexorProblem 503:ClaudexorProblem|ErrorResponse",
         "ClaudexorAccountResetRequest", headers="Idempotency-Key!",
         note="the same key and body replay one receipt; after a lost answer resend both or read the receipt"),
+    "GET /api/owner/claudexor/account-credits": Shape(
+        "200:ClaudexorAccountCredits 400,401,403,404,409,501,503:ClaudexorProblem|ErrorResponse", query="model",
+        note="passive and not cached; 501 means unsupported; eligibility does not grant a send"),
+    "PATCH /api/owner/claudexor/account-credits": Shape(
+        "200:ClaudexorAccountCredits 400,401,403,404,409,501,503:ClaudexorProblem|ErrorResponse",
+        "ClaudexorAccountCreditsPatchRequest",
+        note="owner write; reread GET after 409 or an unconfirmed result; never retry blindly"),
     "GET /api/claudexor/account-resets/{operation_id}": Shape(
         "200:ClaudexorAccountResetReceipt 404:ClaudexorProblem 503:ClaudexorProblem|ErrorResponse",
         note="poll while state is running"),
