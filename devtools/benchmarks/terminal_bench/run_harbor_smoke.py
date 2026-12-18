@@ -409,6 +409,7 @@ def main() -> int:
         args.model,
         light_model=effective_light,
         target=child_env,
+        target_is_env=True,
     )
     actor_slots = fixed_actor["model_slots"]
     settings_path = pathlib.Path(args.settings_path).expanduser() if args.settings_path else default_settings_path()
