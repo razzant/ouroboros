@@ -882,6 +882,7 @@ class AvailableSubagentsSettingsMeta(TypedDict, total=False):
 
 
 class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta` of `GET /api/settings`.
+    unreadable: bool  # The stored document could not be read; defaults cannot confirm a write.
     custom_secret_keys: list[str]
     setup_contract: Dict[str, Any]
     available_subagents: AvailableSubagentsSettingsMeta

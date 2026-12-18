@@ -4,6 +4,7 @@ import { activeModelWaits, createModelWaitController, isModelWaitReference, MAIN
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { setup as setupSettingsDom } from './dashboard_dom_fixture.js';
 import { room } from './work_fixture.js';
 
 const row = (patch = {}) => ({ wait_id: 'wait-light', revision: 1, task_attempt: 1,
@@ -525,6 +526,43 @@ test('saving a new Main model from its wait card says once, before Apply, that M
     // Another role saved in Settings takes nothing of Main's tier.
     main(3, 'light');
     assert.doesNotMatch(scope(), /tier/);
+});
+
+test('the wait picker retries a Settings document flagged unreadable rather than mounting from defaults', async (t) => {
+    // The model editor queries within its nested groups and rows; use the Settings DOM fixture that keeps that markup.
+    const { document } = setupSettingsDom(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    document.body.append(root);
+    let reads = 0;
+    const store = { snapshot: {}, accountsKnown: true, subscribe: () => () => {} };
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }), store,
+        read: async (url, init, options) => {
+            if (url !== '/api/settings') return { items: [], errors: [], model_sources: [] };
+            assert.equal(init.cache, 'no-store');
+            assert.equal(init.signal.aborted, false);
+            assert.equal(options.requireBody, true);
+            if (++reads === 1) return { _meta: { unreadable: true } };
+            return { OPENAI_API_KEY: 'fixture', _meta: { connections: [] } };
+        } });
+    t.after(() => controller.destroy());
+    const waiting = row({ model: 'openai::wait-model', source: '', credential_harness: '', credential_profile_id: '' });
+    controller.observe('task', { model_waits: { [waiting.wait_id]: waiting } });
+    const notice = () => root.querySelector('[data-wait-notice]').textContent;
+    const model = () => root.querySelector('[data-wait-picker]').querySelector('[data-model-role-model]');
+    const apply = root.querySelector('[data-wait-apply]');
+    const open = async () => {
+        await root.querySelector('[data-wait-change]').fire('click');
+        await new Promise(setImmediate);
+    };
+    await open();
+    assert.deepEqual([reads, apply.disabled, notice()], [1, true, 'Settings could not be read.']);
+    assert.equal(model(), null);
+    await open();
+    assert.deepEqual([reads, apply.disabled, notice()], [2, false, '']);
+    assert.ok(model(), 'a fresh readable document mounts the model editor');
+    assert.equal(model().getAttribute('value'), 'wait-model');
+    assert.equal(document.activeElement, model(), 'the mounted editor takes focus');
 });
 
 test('live wait -> terminal refusal -> retry live wait transitions cleanly and deep-links key path', (t) => {

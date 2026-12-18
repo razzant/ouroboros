@@ -507,7 +507,7 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
     from hmac import digest
     from ouroboros.config import normalize_settings_raw, retained_tier_fact, tier_edit_facts
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, _parse_model_list
-    from ouroboros.server_runtime import MODEL_SLOT_KEYS, apply_runtime_provider_defaults
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults
     from ouroboros.settings_defaults import explicit_blank_choices
     from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, has_role_map_layer, list_layer_key
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY as only
@@ -536,8 +536,10 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
             if effective is None:
                 effective = settings_in_place_of(source)
             facts.extend((has_role_map_layer(canonical, key), effective.get(key)))
-        elif key in MODEL_SLOT_KEYS or key.startswith("USE_LOCAL_"):
-            # A role option depends on the model and lane shown in Settings, even when neither was saved.
+        elif key.startswith("USE_LOCAL_") or key in (
+            *SAVED_MODEL_ROLE_KEYS, "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL",
+        ):
+            # Conditional model edits bind the values shown in Settings, including inherited launch inputs.
             if effective is None:
                 effective = settings_in_place_of(source)
             if served is None:
@@ -546,7 +548,7 @@ def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = No
                 facts.extend((canonical.get(only), _parse_model_list(served.get(key))))
             else:
                 facts.append(served.get(key))
-        elif key in blanks:
+        if key in blanks:
             facts.append(True)
         data = json.dumps(facts, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         tokens[key] = (digest(_CONNECTION_SALT, data, "sha256") if key in LAUNCH_LIST_KEYS else sha256(data).digest()).hex()[:24]

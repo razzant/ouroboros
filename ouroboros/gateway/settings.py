@@ -870,10 +870,16 @@ def _main_memory_budget_response(drive_root) -> JSONResponse:
 
 
 async def api_settings_get(request: Request) -> JSONResponse:
-    from ouroboros.safety_config import SUPERVISOR_AXES, supervisor_process_inputs
-
+    """The whole response — read, projections, both preview starts — is built in a worker thread, as the
+    save body is: a slow read behind a file writer must not hold the loop. A pure read: nothing to unwind."""
     if request.query_params.get("main_memory_budget") == "1":
         return await asyncio.to_thread(_main_memory_budget_response, request_drive_root(request))
+    return await asyncio.to_thread(_settings_get_response, request)
+
+
+def _settings_get_response(request: Request) -> JSONResponse:
+    from ouroboros.safety_config import SUPERVISOR_AXES, supervisor_process_inputs
+
     preview = any(request.query_params.get(name) == "1" for name in ("websearch_preview", "response_limit_preview"))
     snapshot = {}
     coverage_inputs, coverage_stable = {}, False
@@ -905,7 +911,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
         route = _active_main_route(settings, model_override=request.query_params.get("model", ""),
             use_local_override=request.query_params.get("local") == "true")
         try:
-            return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
+            return JSONResponse(response_limit_preview(request_drive_root(request), route,
                 account=request.query_params.get("account", ""), settings=settings,
                 role=request.query_params.get("role", "main"), window=window,
                 window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
@@ -935,8 +941,9 @@ async def api_settings_get(request: Request) -> JSONResponse:
     except (ValueError, OSError):
         port = _default_port(request)
     meta = _build_network_meta(_current_bind_host(request), port)
-    coverage_unknown = snapshot.get("unreadable", False) or not coverage_stable
-
+    if unreadable := snapshot.get("unreadable", False):
+        meta["unreadable"] = True
+    coverage_unknown = unreadable or not coverage_stable
     try:
         meta["policy_state"] = _build_policy_state(settings, raw=snapshot.get("raw"),
                                                    unreadable=coverage_unknown, environ=coverage_inputs)
@@ -1297,6 +1304,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         LocalCodeChoiceFailure, code_copy_credential_effect_keys, commit_local_code_choice,
         local_code_choice_refusal, local_code_fields,
     )
+    from ouroboros.gateway.owner_authorship import check_fallback_options, role_map_request, role_maps_in_force
     from ouroboros.repo_remotes import settings_keep_code_local
 
     boundary = CommitBoundary()
@@ -1313,8 +1321,6 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
         role_options = ""
         if "role_options" in body:
-            from ouroboros.gateway.owner_authorship import role_map_request
-
             role_options = role_map_request(body.pop("role_options"),
                 {key: value for key, value in body.items() if key != "if_unchanged"}, body.get("if_unchanged"), fallback=True)
         channel_key = "OUROBOROS_UPDATE_CHANNEL"
@@ -1365,8 +1371,6 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return unsaved_error(effort_error, 400)
         old_settings, document = settings_read_view(strict=True)
         if role_options:
-            from ouroboros.gateway.owner_authorship import role_maps_in_force
-
             body = role_maps_in_force(old_settings, body, role_options)
         subagents_key = "OUROBOROS_SUBAGENTS"
         catalog_saved = subagents_key in body and body.get(subagents_key) not in (None, "")
@@ -1436,6 +1440,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unauthored = repropose_unedited_slots(current, document, body, shown)
         current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
+        if role_options == "fallback":
+            check_fallback_options(current, shown, authored)
         # The old tier a document keeps fills on the routes this save puts in force: a consequence, never written.
         tiers_read = read_retained_tiers(current, document, unauthored=unauthored,
                                          chosen="OUROBOROS_MODEL_PROCESSING_PREFERENCES" in (*body, *unset))
@@ -1445,9 +1451,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model.")
         if str(current.get("LOCAL_MODEL_SOURCE", "") or "").strip() and not has_startup_ready_provider(current):
             return unsaved_error("Local-only setups must route at least one model to the local runtime.", 400)
-        # A catalog save retires the former review lanes: the pool replaces them.
         if catalog_saved:
-            current.pop(REVIEW_LANES_KEY, None)
+            current.pop(REVIEW_LANES_KEY, None)  # the saved pool replaces the former review lanes
         # The fallback's saved chain may differ from what's shown; untouched fallback metadata remains untouched.
         fallback_edited = bool({"USE_LOCAL_FALLBACK", "OUROBOROS_MODEL_FALLBACKS", LOCAL_FALLBACK_ONLY_KEY} & (body.keys() | set(unset)))
         written = {key: fallback.get(key, current[key]) for key in authored - unauthored

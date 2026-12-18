@@ -678,8 +678,8 @@ def test_frontend_evolution_and_consciousness_controls_are_present():
     consciousness = next(row for row in build_setup_contract()["modelSlots"] if row["slot"] == "consciousness")
     assert consciousness["settingKey"] == "OUROBOROS_MODEL_CONSCIOUSNESS"
     assert consciousness["settingsToggleId"] == "s-local-consciousness"
-    # Settings › Models draws that slot's page with the shared role editor (model_roles.js mountRole).
-    assert "modelRolesHost(hostId)" in (root / "web" / "modules" / "model_roles.js").read_text(encoding="utf-8")
+    # Settings › Models draws that slot's page with the shared role editor (settings_models.js mountRole).
+    assert "modelRolesHost(hostId)" in (root / "web" / "modules" / "settings_models.js").read_text(encoding="utf-8")
     # The role effort keys are retired: evolution and wakes start at the top of the owner's
     # effort range, which only the composer's Effort control shows and edits.
     assert "OUROBOROS_EFFORT_CONSCIOUSNESS" not in settings and "OUROBOROS_EFFORT_EVOLUTION" not in settings

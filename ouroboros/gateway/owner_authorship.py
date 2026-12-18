@@ -128,6 +128,25 @@ def role_maps_in_force(view: Mapping, fields: dict, role: str) -> dict:
             for key, value in fields.items()}
 
 
+def check_fallback_options(current: Mapping, shown: Mapping, authored: set[str]) -> None:
+    """Check new positional options against the resulting chain, after proposals and local-only choice resolution."""
+    from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS, MODEL_ROLE_SETTINGS, _parse_model_list, normalize_model_role_options
+
+    keys = authored.intersection(MODEL_ROLE_OPTION_KEYS)
+    if not keys:
+        return
+    count = len(_parse_model_list(current[MODEL_ROLE_SETTINGS["fallback"]]))
+    for key in keys:
+        proposed = normalize_model_role_options(key, current[key])[0].get("fallback", [])
+        if not any(proposed[count:]):
+            continue  # removing an option is fine
+        previous = normalize_model_role_options(key, shown[key])[0].get("fallback", [])
+        # A carried legacy or launch entry is not a new option.
+        if any(value and (index >= len(previous) or value != previous[index])
+               for index, value in enumerate(proposed[count:], count)):
+            raise ValueError("A fallback option has no model in the resulting list. Choose a fallback model before saving its options.")
+
+
 def check_role_map_sources(role: str, before: dict, after: dict, conditions: Mapping) -> None:
     """A scoped option also stands on the route it follows; the writer already compared the supplied tokens."""
     from ouroboros.gateway.owner_settings import SettingsChangedElsewhere
