@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { applyPayload, CODE_PREFIX, currentPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, currentPayload, flushMisses, pendingMisses, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW,
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
@@ -21,7 +21,7 @@ import { summarizeRoom } from '../modules/project_activity.js';
 import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
     emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
-    resumeAttemptWords,
+    resayCardWorkView, resumeAttemptWords,
     resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
@@ -1017,6 +1017,22 @@ test('a work card says its work\'s word alone, its line beside it; plain running
     assert.equal(applyCardWorkViews(records, stateOf('paused_by_owner')), false, 'an equal view is no change');
 });
 
+test('a dictionary updates the current card view without replaying its control state or reviving a dropped view', () => {
+    const prior = currentPayload(), record = { groupId: 'o' };
+    applyCardWorkViews([record], stateOf('paused_by_owner'));
+    assert.equal(record.workView.text, 'Paused');
+    try {
+        applyPayload({ language: 'ru', entries: { 'code:task.chip.paused': { text: 'Пауза' } } });
+        withPassiveLookups(() => resayCardWorkView(record));
+        assert.equal(record.workView.text, 'Пауза');
+        assert.deepEqual(record.workLook, { mark: 'pause', owner: false });
+        assert.deepEqual(pendingMisses(), []);
+        record.workLook = record.workView = null;
+        withPassiveLookups(() => resayCardWorkView(record));
+        assert.equal(record.workView, null);
+    } finally { applyPayload(prior); }
+});
+
 test('member confirmation, finalization and Stop each belong to the addressed card', () => {
     const body = CASES.paused_by_owner;
     const parent = body.works[0];
@@ -1322,6 +1338,7 @@ test('a refused Resume\'s words read in the install language by their exact text
         assert.equal(resumeAttemptWords(attempt('  task h2 is queued to run ')), `Resume отклонён в ${REFUSED}: task h2 is queued to run`);
         assert.equal(resumeAttemptWords(attempt('')), `Resume отклонён в ${REFUSED}`);
         assert.equal(resumeAttemptWords({ text: 'task h1 is queued to run' }), '', 'no dated clause: nothing is said');
+        assert.deepEqual(pendingMisses(), [], 'an untranslated recorded reason is never offered to the translation service');
     } finally { applyPayload(prior); }
 });
 

@@ -1,14 +1,17 @@
 // Chat timeline ordering, keyed item reconciliation and reading anchors.
 // These helpers own no history source, navigation or task authority.
 import { adoptsCardRowAddress, timelineReadFields } from './chat_history_replay.js';
-import { foldWaitRow } from './task_checkpoints.js';
+import { foldWaitRow, syncWaitFace, waitFoldLine } from './task_checkpoints.js';
+import { noticeCardWords, taskPresentation } from './log_events.js';
+import { syncHistoryRetentionItem } from './history_retention.js';
 import { keepPlace, measure, scrollPlace, timelineContentPoint } from './layout_batch.js';
 import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from './delegated_activity.js';
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
-import { bindInteractionRelease, heldWithin, keepSelection, restoreSelection } from './selection_lifecycle.js';
+import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
+import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 import { anchorTaskId, contentTaskOf, historyNodeInRoom, timelineItemForAnchor } from './chat_history_reveal.js';
 export { keepSelection, restoreSelection };
@@ -97,8 +100,8 @@ export function createHistoryControls(messagesDiv, {
             const gapText = incomplete ? tr('history.gap', GAP_NOTE) : '';
             // The state at the edge: an upgrading store or the archive's refusal (the gap beside them), else the gap or
             // the beginning; an empty feed still loading says only its loading state.
-            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && !snapshot.canOlder && coverage.complete ? 'Beginning of saved history' : '');
-            const stateText = migrating ? 'Saved history is being upgraded…' : archiveNote || edgeState;
+            const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && !snapshot.canOlder && coverage.complete ? tx('Beginning of saved history') : '');
+            const stateText = migrating ? tx('Saved history is being upgraded…') : archiveNote || edgeState;
             const failed = Boolean(error) && !migrating && !archiveNote;
             if (failed || !loading) settle(episodes.failed, failed && !changedView);  // an upgrade or the archive's refusal ends it too
             settle(episodes.approximate, Boolean(approximate));
@@ -112,8 +115,8 @@ export function createHistoryControls(messagesDiv, {
             const buttonHidden = migrating || (!retry && !snapshot.canOlder
                 && !(coverage.horizonGap && !snapshot.away) && !hydrating);
             const fields = [
-                [button, { textContent: hydrating ? 'Loading saved history…' : loading ? 'Loading…'
-                    : changedView && !reanchors ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
+                [button, { textContent: tx(hydrating ? 'Loading saved history…' : loading ? 'Loading…'
+                    : changedView && !reanchors ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history'),
                     disabled: loading, hidden: buttonHidden }],
                 [note, { textContent: edgeText, hidden: !edgeText }],
                 [gapNote, { textContent: separateGap ? gapText : '', hidden: !separateGap }],
@@ -287,6 +290,50 @@ export function syncLiveCardToggle(record) {
     }
 }
 
+/** The collapsed outcome line has its own current authority; a timeline row may be older or not mounted. */
+export function syncOutcomeActivity(record, summary, preview, showUntitledCause) {
+    if (preview) {
+        record.collapsedActivity = preview;
+        record.collapsedActivityLead = summary.activityLead || '';  // a child's "Report to parent"
+        record.causeHeld = !record.isSubagent;
+        record.showUntitledCause = showUntitledCause;
+        const projection = summary.hostProjection;
+        record.terminalActivity = record.causeHeld && projection?.terminalReason ? { projection, preview } : null;
+    } else if (summary.currentOutcome && record.causeHeld) {
+        record.collapsedActivity = record.lastHumanHeadlineSource?.preview || '';
+        record.causeHeld = false;
+        record.terminalActivity = null;
+    }
+}
+
+export function resayTerminalActivity(record, bound) {
+    const cause = record.terminalActivity;
+    if (!cause || !record.causeHeld || record.collapsedActivity !== cause.preview) return false;
+    const preview = bound(noticeCardWords(cause.projection).activityPreview);
+    if (preview === cause.preview) return false;
+    record.collapsedActivity = cause.preview = preview;
+    return true;
+}
+
+// Reproject source facts, then paint one keyed pass (including Files and evidence rendered from their source on demand).
+export function resayLiveCard(record, repaint, toolEvidenceView) {
+    syncLiveCardToggle(record);
+    syncWaitFace(record);
+    for (const item of record.items) {
+        if (item.hostProjection) {
+            Object.assign(item, noticeCardWords(item.hostProjection));
+            // Repaint this row's accepted outcome, which can differ from the card's current phase.
+            const { terminalQuiet } = item.hostProjection;
+            if (typeof terminalQuiet === 'boolean') item.headline = item.fullHeadline = taskPresentation(item.phase, terminalQuiet).headline;
+        } else if (toolEvidenceView && record.toolFold && item.dedupeKey === toolFoldKey(record)) {
+            const { headline, fullBody } = toolEvidenceView(record.toolFold);
+            Object.assign(item, { headline, fullHeadline: headline, fullBody });
+        } else if (item.waitKind) item.headline = item.fullHeadline = waitFoldLine(item.waitKind, record.waitFolds[item.waitKind]);
+        else if (item.retentionFact) syncHistoryRetentionItem(record, { history_retention: item.retentionFact, ts: item.sourceTs });
+    }
+    return repaint(record);
+}
+
 /** A card timeline's scroll before a write (layout_batch.js `scrollPlace`): whether it rests at its end, where it is, its
  * newest line and the line it shows. A timeline shows only while its card is expanded or its episode open (style.css
  * `.chat-live-timeline`); hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not
@@ -297,18 +344,21 @@ export function timelineScroll(record) {
     return scrollPlace(el);
 }
 
-export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
-    measureTimelinePin = measure, retainedRanges = () => null }) {
-    // Remember generated markup, not the enhanced DOM: a timestamp update must
-    // not undo markdown controls or replace a body the reader has selected.
-    const rendered = new WeakMap(), generated = new WeakMap();
+// Remember generated markup, not the enhanced DOM: a timestamp or label update must not disturb the reader's nodes.
+function createCardNodePatcher() {
+    const rendered = new WeakMap(), defaultOpen = new WeakSet();
     const markup = (node) => node.outerHTML ?? node.nodeValue;
+    const rememberOpen = (node, source) => {
+        if (source.hasAttribute('open')) defaultOpen.add(node);
+        else defaultOpen.delete(node);
+    };
     const remember = (node) => {
         rendered.set(node, markup(node));
+        if (node.nodeName === 'DETAILS') rememberOpen(node, node);
         for (const child of Array.from(node.childNodes || [])) remember(child);
         return node;
     };
-    const patchNode = (current, next) => {
+    const patchNode = (current, next, selection) => {
         const source = markup(next);
         if (rendered.get(current) === source) return false;
         if (markup(current) === source) {
@@ -320,27 +370,86 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             return true;
         }
         if (current.nodeType !== 1) {
+            if (selection && current.nodeType === 3) rebaseSelectionText(current, next.nodeValue, ...selection);
             current.nodeValue = next.nodeValue;
         } else {
             const keptOutput = current.matches?.('.chat-live-line-body-full') && next.matches?.('.chat-live-line-body-full');
+            const disclosure = current.nodeName === 'DETAILS';
+            // Preserve the reader's open state until the generated default changes (e.g. an older page adds speech).
+            if (disclosure && defaultOpen.has(current) !== next.hasAttribute('open')) {
+                current.toggleAttribute('open', next.hasAttribute('open'));
+                rememberOpen(current, next);
+            }
             for (const attr of Array.from(current.attributes)) {
                 if (!next.hasAttribute(attr.name) && !attr.name.startsWith('data-scroll-')
+                    && !(attr.name === 'open' && disclosure)
                     && !(keptOutput && ['tabindex', 'role', 'aria-label'].includes(attr.name))) current.removeAttribute(attr.name);
             }
             for (const attr of Array.from(next.attributes)) {
+                if (attr.name === 'open' && disclosure) continue;
                 if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
             }
-            const children = Array.from(next.childNodes);
-            children.forEach((child, index) => {
-                const own = current.childNodes[index];
-                if (own) patchNode(own, child);
-                else current.appendChild(remember(child));
-            });
-            while (current.childNodes.length > children.length) current.lastChild.remove();
+            patchChildren(current, next, selection);
         }
         rendered.set(current, source);
         return true;
     };
+    const patchChildren = (current, next, selection) => {
+        const children = Array.from(next.childNodes);
+        children.forEach((child, index) => {
+            const own = current.childNodes[index];
+            if (own) patchNode(own, child, selection);
+            else current.appendChild(remember(child));
+        });
+        while (current.childNodes.length > children.length) current.lastChild.remove();
+    };
+    return { remember, patchNode, patchChildren };
+}
+
+const cardFacts = createCardNodePatcher(), factMarkup = new WeakMap();
+
+export function paintCardFactRows(el, rows, kept, retained) {
+    const html = rows.filter(([, , value]) => value).map(([key, label, value, translated]) =>
+        `<div class="chat-live-fact" data-live-fact-key="${escapeHtmlAttr(key)}"${translated ? ' data-i18n-fmt=""' : ''}><dt>${escapeHtmlText(label)}</dt><dd>${value}</dd></div>`).join('');
+    const changed = paintCardFactMarkup(el, html, { kept, retained, keyed: true }), hidden = !html;
+    if (el.hidden === hidden) return changed;
+    el.hidden = hidden;
+    return true;
+}
+
+/** Facts keep their own semantic rows when an adjacent fact appears or a label changes. */
+export function paintCardFactMarkup(el, html, { kept, retained, keyed = false } = {}) {
+    if (!el || factMarkup.get(el) === html) return false;
+    factMarkup.set(el, html);
+    if (el.innerHTML === html) return false;
+    // A locale batch has already sampled the native range. Routine telemetry draws need no extra layout read.
+    const restore = kept && (kept.ranges.some(([a, , b]) => el.contains(a) || el.contains(b)) || (kept.active && el.contains(kept.active)));
+    if (!el.firstElementChild || (!restore && !retained?.length)) { el.innerHTML = html; return true; }
+    const doc = el.ownerDocument, next = doc.createElement(el.tagName);
+    next.innerHTML = html;
+    const selection = restore || retained?.length ? [kept, retained] : null;
+    if (keyed) {
+        const key = (row) => row.dataset.liveFactKey;
+        const planned = Array.from(next.children), keys = new Set(planned.map(key));
+        const old = new Map();
+        for (const row of Array.from(el.children)) {
+            if (keys.has(key(row))) old.set(key(row), row);
+            else row.remove();
+        }
+        planned.forEach((desired, index) => {
+            const current = old.get(key(desired));
+            if (current) cardFacts.patchNode(current, desired, selection);
+            const row = current || cardFacts.remember(desired);
+            if (el.children[index] !== row) el.insertBefore(row, el.children[index] || null);
+        });
+    } else cardFacts.patchChildren(el, next, selection);
+    if (restore) restoreSelection(doc, el, kept, true);
+    return true;
+}
+
+export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
+    measureTimelinePin = measure, retainedRanges = () => null }) {
+    const { remember, patchNode } = createCardNodePatcher(), generated = new WeakMap();
     const defer = (record) => {
         if (!isReplayActive() && (!record?.isSubagent || record.root?.dataset?.expanded === '1')) return false;
         record._timelineDirty = true;
@@ -355,8 +464,8 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
         if (next) generated.set(next, source);
         return next;
     };
-    const patchLine = (current, next) => {
-        const changed = patchNode(current, next);
+    const patchLine = (current, next, selection) => {
+        const changed = patchNode(current, next, selection);
         generated.set(current, generated.get(next));
         return changed;
     };
@@ -372,8 +481,9 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             const at = owed.get(el) || before || { scroll: timelineScroll(record) };
             const { scroll } = at;
             const byKey = new Map(Array.from(el.children).map((node) => [node.dataset.liveLineKey, node]));
-            const saved = scroll ? at.kept || keepSelection(el.ownerDocument) : null;
-            const holds = saved && heldWithin(el, saved, retainedRanges());
+            const saved = scroll ? (before?.language ? before.kept : at.kept) || keepSelection(el.ownerDocument) : null;
+            const retained = retainedRanges(), holds = saved && heldWithin(el, saved, retained);
+            const selection = before?.language && (holds || retained?.length) ? [saved, retained] : null;
             heldLines.delete(record);
             reconcileDelegatedItems(record, holds ? {
                 holds: (item) => holds(byKey.get(item.lineKey)),
@@ -392,7 +502,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
                 const node = current || remember(next);
                 if (current) byKey.delete(key);
                 const before = current === next ? null : innerBox(current);
-                if (!current || (current !== next && patchLine(current, next))) { updateInnerFade(before, node); changed = true; }
+                if (!current || (current !== next && patchLine(current, next, selection))) { updateInnerFade(before, node); changed = true; }
                 if (el.children[index] !== node) {
                     moved = moved || node.parentNode === el;
                     el.insertBefore(node, el.children[index] || null);
@@ -405,7 +515,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
                 node.remove();
                 changed = true;
             }
-            if (moved && saved) restoreSelection(el.ownerDocument, el, saved, true);
+            if ((moved || before?.language && changed && holds) && saved) restoreSelection(el.ownerDocument, el, saved, true);
             // Only a new newest line keeps a pinned timeline at its end; a disclosure or late full output keeps the line
             // being read where it is, as do older lines arriving or others released before it. The scroll is written once
             // the batch's writes are done, with every other card's (layout_batch.js).
@@ -897,7 +1007,7 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     const lastIdx = record.items.length - 1;
     // Full-array dedup keeps routine history syncs from growing Notes.
     const existingIdx = record.items.findIndex((it) => it.dedupeKey === syntheticKey || it.occurrenceKey === syntheticKey);
-    if (existingIdx !== -1 && (inPlaceByKey || summary.serviceStop)) {
+    if (existingIdx !== -1 && (inPlaceByKey || syntheticKey.startsWith('cardrow|'))) {
         const it = record.items[existingIdx];
         if (Number.isSafeInteger(it.cardRowRevision)
             && (!Number.isSafeInteger(summary.cardRowRevision) || summary.cardRowRevision <= it.cardRowRevision)) {
@@ -942,7 +1052,7 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             replyAddress: summary.replyAddress,
             replyRole: summary.replyRole,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || 'working',
-            headline: headline || 'Update', fullHeadline: summary.fullHeadline || headline || 'Update',
+            headline: headline || tx('Update'), fullHeadline: summary.fullHeadline || headline || tx('Update'),
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
             ...timelineReadFields(summary),
             // A late-review row's exact record link (#1369); null on every other row.
@@ -955,9 +1065,11 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
     return { timelineUpdate, patchIndex };
 }
 
+const toolFoldKey = record => `tools|${record.groupId}`;
+
 /** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
-    const syntheticKey = `tools|${record.groupId}`;
+    const syntheticKey = toolFoldKey(record);
     const first = !record.items.some((item) => item.dedupeKey === syntheticKey);
     return updateLiveTimelineItem(record, view, {
         ts: first ? ts : '', rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true,

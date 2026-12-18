@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any, Dict, Optional
-from ouroboros.host_notice import fields
+from typing import Any, Dict
+
+from ouroboros.host_notice import PROMOTION_CLAIM_INVALID, PROMOTION_FAILED, PROMOTION_SUCCESS, fields, fixed_source, phrase
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -30,13 +31,15 @@ def _handle_deep_self_review_request(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import BODY_REFUSAL, body_replacement_refusal
     from supervisor.git_ops import promote_branch_exact
 
     if refusal := body_replacement_refusal():  # the recovery branch a failed restart serves is the administrator's
         st = ctx.load_state()
         if st.get("owner_chat_id"):
-            ctx.send_with_budget(int(st["owner_chat_id"]), f"❌ Promotion to stable refused: {refusal}",
+            text, said = phrase("promotion_policy_refused", "Promotion to stable refused: {reason}",
+                                reason=refusal, terms={"reason": {"text": BODY_REFUSAL}} if refusal == BODY_REFUSAL else None)
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"❌ {text}", progress_meta=said,
                                  role="system", system_type="promotion_notice")
         return
     from supervisor.update_merge import (
@@ -65,7 +68,7 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
             if st.get("owner_chat_id"):
                 ctx.send_with_budget(
                     int(st["owner_chat_id"]),
-                    "Evolution's promotion was refused: its reviewed campaign claim is no longer valid.",
+                    PROMOTION_CLAIM_INVALID,
                     progress_meta=fields("promotion_claim_invalid", details=authority.get("reason") or "unknown"),
                     role="system", system_type="promotion_notice")
             return
@@ -88,7 +91,7 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
         st = ctx.load_state()
         if st.get("owner_chat_id"):
             ctx.send_with_budget(
-                int(st["owner_chat_id"]), "Promotion to Stable failed.",
+                int(st["owner_chat_id"]), PROMOTION_FAILED,
                 progress_meta=fields("promotion_failed", details=result.get("error") or "unknown error"),
                 role="system", system_type="promotion_notice")
         return
@@ -96,11 +99,10 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
     st = ctx.load_state()
     if st.get("owner_chat_id"):
         new_sha = str(result["sha"])
-        pushed = " and pushed to origin" if result.get("remote_pushed") else (
-            ", but only here: its push to origin failed" if result.get("remote_error") else "")
+        outcome = "pushed" if result.get("remote_pushed") else "push_failed" if result.get("remote_error") else "local"
         push_error = "".join(f"; push: {result[key]}" for key in ("remote_error", "remote_skipped") if result.get(key))
         ctx.send_with_budget(  # the branches and the commit are its details (DESIGN principle 7)
-            int(st["owner_chat_id"]), f"Development is promoted to Stable{pushed}.",
+            int(st["owner_chat_id"]), PROMOTION_SUCCESS[outcome],
             progress_meta=fields("promoted", details=f"{ctx.BRANCH_DEV} → {ctx.BRANCH_STABLE} at {new_sha[:12]}{push_error}"),
             role="system", system_type="promotion_notice")
 
@@ -203,10 +205,15 @@ EVOLUTION_CONTROL_KEYS = ("evolution_mode_enabled", "evolution_owner_stopped",
 
 
 def owner_evolution_stop_controls(reason: str) -> str:
+    """The Stop's persistence disclosure for callers that still consume English words."""
+    template, values = _owner_evolution_stop_controls(reason)
+    return template.format(**values)
+
+
+def _owner_evolution_stop_controls(reason: str) -> tuple[str, dict]:
     """The owner Stop's control half (#1307): the live latch and the durable campaign
     ``stop_intent`` first, then the state flags — each attempted whatever the other
-    did, none waiting on cancellation. Returns "" or a disclosure of what did not
-    persist (the Stop still holds in this process)."""
+    did, none waiting on cancellation. The disclosure names what could not be saved."""
     from supervisor.evolution_lifecycle import record_evolution_stop_intent
     from supervisor.state import StateUnavailable, update_state
 
@@ -216,11 +223,13 @@ def owner_evolution_stop_controls(reason: str) -> str:
 
     _STOP_LATCH["stopped"] = True
     missing = []
+    values = {}
     try:
         if not record_evolution_stop_intent("owner", reason):
             missing.append("campaign stop intent")
     except Exception as exc:
-        missing.append(f"campaign stop intent ({type(exc).__name__})")
+        missing.append("campaign stop intent ({campaign_error})")
+        values["campaign_error"] = type(exc).__name__
 
     def _owner_stop(live: Dict[str, Any]) -> None:
         live["evolution_mode_enabled"] = False
@@ -231,9 +240,9 @@ def owner_evolution_stop_controls(reason: str) -> str:
     try:
         update_state(_owner_stop, confirm=EVOLUTION_CONTROL_KEYS)
     except (StateUnavailable, OSError) as exc:
-        missing.append(f"runtime state ({getattr(exc, 'reason', type(exc).__name__)})")
-    return ("" if not missing else
-            f" The Stop holds in this process, but {' and '.join(missing)} did not persist.")
+        missing.append("runtime state ({reason})")
+        values["reason"] = getattr(exc, "reason", type(exc).__name__)
+    return (f" The Stop holds in this process, but {' and '.join(missing)} did not persist." if missing else ""), values
 
 
 def _enable_evolution_controls(live: Dict[str, Any]) -> None:
@@ -246,7 +255,7 @@ def _enable_evolution_controls(live: Dict[str, Any]) -> None:
 def _start_unsaved(exc: Any) -> Dict[str, Any]:
     """Either authorized start whose activation the runtime state could not save: its phrase, with the state lock's
     reason as the notice's detail (DESIGN principle 7), never "ON" and the raw reason."""
-    return {"text": "Evolution did not turn on: the runtime state could not be saved.",
+    return {"text": fixed_source("evolution_start_unsaved"),
             **fields("evolution_start_unsaved", details=exc.reason)}
 
 
@@ -255,12 +264,12 @@ def owner_evolution_start(objective: str, *, source: str = "owner_chat", origin:
     is minted), starts the campaign (which alone clears a recorded stop intent), then
     enables the projection. Returns ``{}`` on success, else the refusal: its ``text`` and, when it has raw facts
     (a state lock's reason), its host ``notice`` (DESIGN principle 7), which the command and the switch both send."""
-    from supervisor.evolution_lifecycle import evolution_block_reason, start_evolution_campaign
+    from supervisor.evolution_lifecycle import evolution_block_reason, evolution_light_notice, start_evolution_campaign
     from supervisor.state import StateUnavailable, control_value, mark_unconfirmed, update_state
 
     block = evolution_block_reason()
     if block:
-        return {"text": block}
+        return {"text": block, **evolution_light_notice()}
     prior: Dict[str, Any] = {}
 
     def _clear_owner_stop(live: Dict[str, Any]) -> None:
@@ -277,7 +286,7 @@ def owner_evolution_start(objective: str, *, source: str = "owner_chat", origin:
     try:
         update_state(_clear_owner_stop, confirm=("evolution_owner_stopped", "evolution_stop_source"))
     except StateUnavailable as exc:
-        return {"text": "Evolution stayed off: the runtime state could not be read, so no campaign was started.",
+        return {"text": fixed_source("evolution_start_refused"),
                 **fields("evolution_start_refused", details=exc.reason)}
     try:
         started = start_evolution_campaign(objective, source=source, **({"origin": origin} if origin else {}))
@@ -287,7 +296,8 @@ def owner_evolution_start(objective: str, *, source: str = "owner_chat", origin:
     try:
         if not started:
             update_state(_restore)
-            return {"text": "🧬 Evolution stayed OFF: campaign state could not be created."}
+            text, said = phrase("evolution_campaign_not_created", "Evolution stayed OFF: campaign state could not be created.")
+            return {"text": f"🧬 {text}", **said}
         update_state(_enable_evolution_controls, confirm=EVOLUTION_CONTROL_KEYS)
     except StateUnavailable as exc:
         owner_evolution_stop_controls("owner Start could not persist activation")
@@ -313,36 +323,40 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
     st = ctx.load_state()
     owner_chat = int(st.get("owner_chat_id") or 0)  # a notice route (display), not an authority
 
-    def _notify(text: str, said: Optional[Dict[str, Any]] = None) -> None:  # said: a host notice's fields
+    def _notify(text: str, said: Dict[str, Any]) -> None:
         if owner_chat:
-            ctx.send_with_budget(owner_chat, text, **({"progress_meta": said} if said else {}), role="system",
+            ctx.send_with_budget(owner_chat, text, progress_meta=said, role="system",
                                  system_type="evolution_notice")
 
     if enabled:
-        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_stop_reason, start_evolution_campaign
+        from supervisor.evolution_lifecycle import (
+            evolution_block_reason, evolution_light_notice, evolution_stop_reason, start_evolution_campaign,
+        )
         from ouroboros.consciousness_authority import consciousness_origin_metadata
 
         origin = consciousness_origin_metadata(evt)
         if owner_sourced:
             refusal = owner_evolution_start(str(evt.get("objective") or ""), origin=origin)
             if refusal:
-                _notify(refusal["text"], {key: refusal[key] for key in ("notice",) if key in refusal})
+                _notify(refusal["text"], {"notice": refusal["notice"]})
                 return
         else:
             stopped_known, stopped = control_value(st, "evolution_owner_stopped")
             source_known, stop_source = control_value(st, "evolution_stop_source")
             agent_may_clear = stopped_known and source_known and stop_source == "agent_tool"
             block = evolution_block_reason()
-            if not block and (not stopped_known or (stopped and not agent_may_clear) or evolution_stop_reason()):
-                block = (
-                    "🧬 Evolution stayed OFF: the owner stopped evolution (/evolve off), and that stop "
+            if block:
+                _notify(block, evolution_light_notice())
+                return
+            if not stopped_known or (stopped and not agent_may_clear) or evolution_stop_reason():
+                text, said = phrase(
+                    "evolution_start_blocked", "Evolution stayed OFF: the owner stopped evolution (/evolve off), and that stop "
                     "is sticky against toggle_evolution. Only the owner's /evolve start re-arms it; "
                     "no campaign was started." if stopped_known else
-                    "🧬 Evolution stayed OFF: whether the owner stopped evolution is unknown right now "
+                    "Evolution stayed OFF: whether the owner stopped evolution is unknown right now "
                     "(runtime state unavailable); only the owner's /evolve start re-arms it."
                 )
-            if block:
-                _notify(block)
+                _notify(f"🧬 {text}", said)
                 return
             try:
                 if not start_evolution_campaign(str(evt.get("objective") or ""), source="agent_tool",
@@ -350,9 +364,11 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
                     raise RuntimeError("campaign write was refused")
             except Exception:
                 log.warning("Failed to start evolution campaign from agent tool", exc_info=True)
-                _notify("🧬 Evolution stayed OFF: campaign state could not be created.")
+                text, said = phrase("evolution_campaign_not_created", "Evolution stayed OFF: campaign state could not be created.")
+                _notify(f"🧬 {text}", said)
                 return
     persisted = ""
+    persistence_values = {}
     if enabled and not owner_sourced:
         try:
             update_state(_enable_evolution_controls, confirm=EVOLUTION_CONTROL_KEYS)
@@ -361,7 +377,7 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
             _notify(refusal["text"], {"notice": refusal["notice"]})
             return
     elif not enabled and owner_sourced:
-        persisted = owner_evolution_stop_controls("disabled via owner toggle")
+        persisted, persistence_values = _owner_evolution_stop_controls("disabled via owner toggle")
     elif not enabled:
         def _agent_stop(live: Dict[str, Any]) -> None:
             # The stop remembers who placed it, and the key never outlives the stop it
@@ -376,7 +392,7 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
         try:
             update_state(_agent_stop, confirm=("evolution_mode_enabled", "post_task_autostop"))
         except StateUnavailable as exc:
-            persisted = f" — not persisted: runtime state unavailable ({exc.reason})"
+            persisted, persistence_values = " — not persisted: runtime state unavailable ({reason})", {"reason": exc.reason}
     stop_lines: list = []
     stop_incomplete = False
     if not enabled:
@@ -389,13 +405,14 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
         # the caller's view while Evolution was still declared stopped.
         from ouroboros.post_task_evolution import drop_pending_request
         from supervisor import state as _evo_state
-        from supervisor.queue import evolution_stop_report, stop_evolution_tasks
+        from supervisor.evolution_lifecycle import evolution_stop_notices
+        from supervisor.queue import stop_evolution_tasks
 
         drop_pending_request(_evo_state.DRIVE_ROOT)
         stopped = stop_evolution_tasks("disabled via agent tool")
         ctx.sort_pending()
         ctx.persist_queue_snapshot(reason="evolve_off_via_tool")
-        stop_lines, stop_incomplete = evolution_stop_report(stopped)
+        stop_lines, stop_incomplete = evolution_stop_notices(stopped)
     try:
         from supervisor.evolution_lifecycle import complete_evolution_campaign
 
@@ -416,8 +433,8 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
                 complete_evolution_campaign("disabled via agent tool", status="stopped")
     except Exception:
         log.debug("Failed to update evolution campaign toggle state", exc_info=True)
-    for line in stop_lines:
-        _notify(line)
+    for line, said in stop_lines:
+        _notify(line, said)
     if enabled:
         state_str = "ON"
     elif stop_incomplete:
@@ -427,7 +444,8 @@ def _handle_toggle_evolution(evt: Dict[str, Any], ctx: Any) -> None:
                      "/evolve start")
     else:
         state_str = "OFF — post-task auto-evolution also paused until /evolve start"
-    _notify(f"🧬 Evolution: {state_str} (via agent tool){persisted}")
+    text, said = phrase("evolution_toggled", f"Evolution: {state_str} (via agent tool){persisted}", **persistence_values)
+    _notify(f"🧬 {text}", said)
 
 
 def _handle_toggle_consciousness(evt: Dict[str, Any], ctx: Any) -> None:
@@ -513,16 +531,13 @@ def _handle_rollback_request(evt: Dict[str, Any], ctx: Any) -> None:
             # The door's facts say what happened: a deferred switch only recorded the intent, and a restart that could
             # not be requested leaves the rollback (or its switch) waiting for the owner's Restart.
             deferred, restarting = bool(payload.get("switch_deferred")), payload.get("restarting") is True
-            text = {(False, True): "Ouroboros rolled its code back at its own request, and it is restarting.",
-                    (False, False): "Ouroboros rolled its code back at its own request, but its restart could not be requested.",
-                    (True, True): "Ouroboros recorded a rollback at its own request; the code switches as it restarts.",
-                    (True, False): "Ouroboros recorded a rollback at its own request; the code switches at the next restart, "
-                                   "which could not be requested."}[(deferred, restarting)]
-            notice = fields("rollback_recorded" if deferred else "rollback_done", step="" if restarting else "restart",
+            code = "rollback_recorded" if deferred else "rollback_done"
+            text = fixed_source(code, restarting)
+            notice = fields(code, step="" if restarting else "restart",
                             details=f"to {label}: {payload.get('message') or 'done'}")
         else:
             blockers = payload.get("blockers")
-            text = "Ouroboros asked to roll its code back, and the rollback was refused."
+            text = fixed_source("rollback_refused")
             notice = fields("rollback_refused", details=f"to {label}: {payload.get('error') or payload.get('message') or status}"
                             + (f"; blockers: {blockers}" if blockers else ""))
         try:

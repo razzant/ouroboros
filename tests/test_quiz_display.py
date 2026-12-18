@@ -189,7 +189,7 @@ def test_send_quiz_broadcasts_publishes_and_persists_row(monkeypatch, tmp_path, 
         # "quiz:{task_id}:{quiz_id}" without it.
         "message_origin", "chat_id", "transport", "quiz_id", "task_id", "question", "options",
         "stake", "assumption", "state", "ts", "wait_for_answer", "question_delivery",
-        "row_address", "row_client_message_id", "reply_author_label",
+        "row_address", "row_client_message_id", "reply_author_label", "reply_author_default",
     }
     assert payload["message_origin"] == {}
     row = json.loads(dialogue_test.log_text(tmp_path / "logs" / "chat.jsonl").splitlines()[-1])
@@ -204,6 +204,7 @@ def test_send_quiz_broadcasts_publishes_and_persists_row(monkeypatch, tmp_path, 
     assert live["row_client_message_id"] == payload["row_client_message_id"] == row["client_message_id"]
     assert row["client_message_id"] == "quiz_publication:task-quiz:qz-1"
     assert row["direction"] == "out" and live["reply_author_label"] == payload["reply_author_label"] == "Ouroboros"
+    assert live["reply_author_default"] is payload["reply_author_default"] is True
 
 
 # The criterion question of #5052 (synthetic): emphasis, code holding link syntax and `**`, a hidden link, a formula.

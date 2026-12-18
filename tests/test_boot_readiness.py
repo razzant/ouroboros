@@ -274,7 +274,8 @@ def test_interrupted_reset_serves_recovery_without_opening_the_old_profile(boot_
             assert response.json()["saved"] is False and response.json()["code"] == "reset_interrupted"
         assert not (root / "settings.json").exists(), "a held boot authored no replacement profile"
         assert client.get("/api/reset").json()["status"] == "interrupted"
-        assert reason in boot_notice(srv.app.app.state) and "not saved" in boot_notice(srv.app.app.state)
+        text, said = boot_notice(srv.app.app.state)
+        assert reason in text and "not saved" in text and said == {}
         # The held boot applies exactly one read-only UI choice, even a disabled or custom main interface.
         assert loads == [{}], "the held boot requests no settings migration"
         assert applied == [{"OUROBOROS_UI_DIR": selected}]
@@ -590,36 +591,52 @@ def test_a_provider_saved_during_providerless_recovery_owns_readiness(boot_app, 
 
 # --- the notice a frame gets before the dialogue opened -------------------------------------
 
-def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatch):
+def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatch, tmp_path):
     import types
 
     from starlette.applications import Starlette
     from starlette.routing import WebSocketRoute
     from starlette.testclient import TestClient
 
+    from ouroboros import i18n_memory, server_control
     from ouroboros.gateway.ws import ws_endpoint
     from ouroboros.server_liveness import BOOT, boot_notice
     from supervisor import message_bus
 
     monkeypatch.setattr(message_bus, "try_get_bridge", lambda: None)
+    calls = []
+    monkeypatch.setattr(server_control, "request_panic", lambda _bridge, payload, **_kw: calls.append(payload) or True)
+
+    async def confirmed(**_kw):
+        return True
+
+    monkeypatch.setattr(server_control, "panic_input_confirmed", confirmed)
+    for name in ("current_language", "cached_memory", "record_missing"):
+        monkeypatch.setattr(i18n_memory, name, lambda *_a, **_kw: calls.append("i18n"))
     BOOT.reset()
     BOOT.serving()
     state = types.SimpleNamespace(supervisor_ready_event=threading.Event(), supervisor_init_done_event=threading.Event(),
                                   get_supervisor_error=lambda: None)
-    assert "still being prepared" in boot_notice(state) and "not saved" in boot_notice(state)
     app = Starlette(routes=[WebSocketRoute("/ws", ws_endpoint)])
+    app.state.drive_root = tmp_path
     app.state.supervisor_ready_event = state.supervisor_ready_event
     app.state.supervisor_init_done_event = state.supervisor_init_done_event
     app.state.get_supervisor_error = state.get_supervisor_error
     try:
         with TestClient(app) as client, client.websocket_connect("/ws") as socket:
             socket.send_json({"type": "chat", "content": "hello", "chat_id": 3, "client_message_id": "cm-early"})
+            socket.send_json({"type": "command", "cmd": "/panic"})
             reply = socket.receive_json()
+            assert socket.receive_json() == {"type": "panic_accepted", "persisted": True}
+        assert calls == ["/panic"], "notice and Panic reached without any i18n read, lookup, or write"
         assert reply["system_type"] == "initialization_notice" and reply["client_message_id"] == "cm-early"
         assert reply["chat_id"] == 3 and "still being prepared" in reply["content"]
+        assert reply["notice"]["code"] == "boot_pending" and "line" not in reply["notice"]
         state.get_supervisor_error = lambda: "Supervisor init failed: boot dependency refused"
-        notice = boot_notice(state)
-        assert notice.startswith("⚠️ Startup failed") and "boot dependency refused" in notice
+        text, said = boot_notice(state)
+        assert text.startswith("⚠️ Startup failed") and "boot dependency refused" in text
+        assert said["notice"]["values"] == {"error": "Supervisor init failed: boot dependency refused"}
+        assert "boot dependency refused" not in said["notice"]["template"]
     finally:
         BOOT.reset()
 
@@ -673,6 +690,7 @@ def test_a_busy_dialogue_store_is_named_instead_of_initialization(busy):
 
     asyncio.run(_accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
     assert sent and sent[0]["client_message_id"] == "cm-1" and sent[0]["system_type"] == "initialization_notice"
+    assert sent[0]["notice"]["code"] == ("ws_store_busy" if busy else "ws_initializing")
     assert ("dialogue store is busy" in sent[0]["content"]) is busy
     assert ("still initializing" in sent[0]["content"]) is (not busy)
 

@@ -548,6 +548,7 @@ class PreparationClaim:
         from supervisor.events_schedule_task import _reject_schedule_task
 
         route = self.route
+        fixed = _AUTHORITY_UNKNOWN if reason_code == "scheduled_result_authority_unknown" else _DETAILS.get(reason_code)
         root_task_id = str(route.get("root_task_id") or self.task_id)
         return _reject_schedule_task(
             self.ctx, tid=self.task_id, chat_id=route.get("chat_id"),
@@ -557,8 +558,8 @@ class PreparationClaim:
                            "delegation_role": "subagent", "role": str(route.get("role") or ""),
                            **{key: self.event[key] for key in ("configured_subagent", "parent_cognitive_route")
                               if key in self.event}},
-            detail=detail, reason_code=reason_code, extra_fields=extra_fields,
-            persist_result=persist_result and not disclose_only, preparation=None if disclose_only else self)
+            detail=detail, fallback=(fixed, {}) if fixed and fixed == detail else ("", {}), reason_code=reason_code,
+            extra_fields=extra_fields, persist_result=persist_result and not disclose_only, preparation=None if disclose_only else self)
 
     def disclose_unknown(self) -> None:
         """Unreadable authority before any claim: the existing notice only, nothing reserved or written."""
@@ -953,7 +954,8 @@ def _recover_unmarked(root: pathlib.Path, row: Dict[str, Any]) -> str:
         parent_id=route.get("parent_id"), root_task_id=route["root_task_id"], role=route["role"],
         result_fields={"parent_task_id": route.get("parent_id"), "root_task_id": route["root_task_id"],
                        "delegation_role": "subagent", "role": route["role"], **claim.event},
-        detail=_DETAILS[reason], reason_code=reason, extra_fields={"admission_outcome": "never_admitted"})
+        detail=_DETAILS[reason], fallback=(_DETAILS[reason], {}), reason_code=reason,
+        extra_fields={"admission_outcome": "never_admitted"})
     return "settled" if confirmed else "retained"
 
 

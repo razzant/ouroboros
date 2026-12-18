@@ -831,7 +831,7 @@ def test_the_sidebar_keeps_every_project_while_the_archive_imports(tmp_path):
     assert projects_summary(tmp_path, chat_id=quiet["chat_id"])[0]["has_thread_activity"] is False
 
 
-def test_a_pre_identity_project_opening_resolves_to_its_one_original_and_refuses_a_rival(tmp_path):
+def test_a_pre_identity_project_opening_resolves_to_its_one_original_and_refuses_a_rival(tmp_path, monkeypatch):
     """A binding older than client ids and times names only a room and a checksum. Its Project still holds the one
     readable original of those words (lens refs, retained opening, memory membership, room rows), every such address
     of a read checked by one walk of its room; a second distinct row with the same words leaves nothing to project,
@@ -860,6 +860,17 @@ def test_a_pre_identity_project_opening_resolves_to_its_one_original_and_refuses
     assert projected() == ([ref], [original["text"]], set(), frozenset({project["chat_id"]}), [original])
     ds.append(tmp_path, "chat", owner("rival", ts="2026-01-03T00:00:00+00:00"))  # the same words, a distinct row
     assert projected() == ([], [], {"The visibility of a retained project opening could not be verified."}, None, [])
+    from ouroboros import host_notice, i18n_memory as memory
+    from ouroboros.gateway.history import _origin_fallback_rows
+    from tests.test_telegram_i18n import _seed
+
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    template = host_notice.HISTORY_TEMPLATES["origin_visibility"]
+    _seed(tmp_path, "ru", {template: {"text": "Видимость начала проекта не подтверждена."}})
+    [gap] = _origin_fallback_rows(tmp_path, project["chat_id"], [])
+    assert (gap["text"], gap["notice"]["line"], gap["notice"]["template"]) == (
+        template, "Видимость начала проекта не подтверждена.", template)
+    assert "history_id" not in gap and not memory.pending_path(tmp_path, "ru").exists()
 
 
 @pytest.mark.parametrize("reader", ["refs", "origins", "membership", "room"])

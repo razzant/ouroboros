@@ -1,3 +1,5 @@
+import { tx } from './i18n.js';
+
 // History placement is independent of task completion. Ordinary progress belongs
 // in details and Logs; only a storage problem belongs on the collapsed card.
 export function historyRetentionView(record) {
@@ -10,11 +12,10 @@ export function historyRetentionView(record) {
         .map((row) => `${Number.isInteger(row.count) && row.count > 1 ? `${row.count} × ` : ''}${row.reason}`).join('\n');
     return {
         status, phase: problem ? 'warn' : 'info',
-        headline: problem ? 'Task history needs attention'
-            : status === 'complete' ? 'Task history saved' : 'Saving task history',
-        body: problem ? `Some task history could not be saved.\n${reasons || 'No failure reason was recorded.'}`
-            : status === 'complete' ? 'Task history has been saved.'
-                : 'Task history is being saved in the background.',
+        headline: tx(problem ? 'Task history needs attention'
+            : status === 'complete' ? 'Task history saved' : 'Saving task history'),
+        body: problem ? `${tx('Some task history could not be saved.')}\n${reasons || tx('No failure reason was recorded.')}`
+            : tx(status === 'complete' ? 'Task history has been saved.' : 'Task history is being saved in the background.'),
         problem: problem ? 'History storage problem' : '',
         meta: ['pending_count', 'problem_count', 'promoted_ref_count', 'promoted_source_handle_count']
             .filter((key) => Number.isInteger(fact[key]) && fact[key] >= 0)
@@ -27,11 +28,14 @@ export function syncHistoryRetentionItem(record, detail) {
     if (!record || !view) return false;
     const key = `history-retention|${record.groupId}`;
     const current = record.items.find((item) => item.dedupeKey === key);
-    if (current?.body === view.body && record.historyRetentionProblem === view.problem) return false;
+    const { status, problem_reasons } = detail.history_retention || detail;
+    const fact = { status, problem_reasons };
+    if (current) current.retentionFact = fact;
+    if (current?.body === view.body && current.headline === view.headline && record.historyRetentionProblem === view.problem) return false;
     record.historyRetentionProblem = view.problem;
     const item = {
         phase: view.phase, headline: view.headline, fullHeadline: view.headline,
-        body: view.body, fullBody: view.body, receipt: true, count: 1,
+        body: view.body, fullBody: view.body, receipt: true, count: 1, retentionFact: fact,
         ts: '', sourceTs: String(detail.ts || ''), dedupeKey: key,
         lineKey: `history-retention-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
     };

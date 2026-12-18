@@ -813,6 +813,52 @@ def test_admission_writes_the_fact_before_its_row_and_a_refused_one_leaves_none(
     assert refused != minted[0]["id"] and refused not in workers.RUNNING and _intake(main.root, refused) is None
 
 
+def test_stop_projection_churn_reports_one_keyed_translatable_nonstart(main, monkeypatch):
+    from itertools import count
+
+    from ouroboros import host_notice
+    from supervisor import message_bus, queue
+    from tests.test_telegram_i18n import _seed
+
+    # Each handoff recheck sees a new projection, but no Stop is directed at this turn and no lane can retry it.
+    stamps, events = count(), []
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    monkeypatch.setattr(conversation_lane, "_stop_projection_identity", lambda: (next(stamps),))
+    monkeypatch.setattr(conversation_lane, "_held_by_a_stop", lambda *a, **kw: set())
+    monkeypatch.setattr(conversation_lane, "hand_to_carrier", lambda *a, **kw: pytest.fail("turn was assigned"))
+    monkeypatch.setattr(worker_chat_lane, "_degrade_if_no_carrier_can_start",
+                        lambda *a, **kw: pytest.fail("turn started inline"))
+    monkeypatch.setattr(worker_chat_lane, "owner_conversation_admitted", lambda *a: True)
+    monkeypatch.setattr(queue, "owns_live_queue", lambda _root: True)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda *, reason: events.append(
+        (reason, [row["task"]["id"] for row in _turns()])) or True)
+    monkeypatch.setattr(worker_chat_lane, "append_jsonl", lambda _path, row: events.append(("log", row)))
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(
+        send_chat_action=lambda *a, **kw: events.append(("action", kw))))
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: events.append(("send", (a, kw))))
+
+    assert worker_chat_lane.admit_owner_turn(1, "New turn", task_metadata={"client_message_id": "cm-stop"}) is None
+    assert [kind for kind, _ in events] == ["conversation_turn_admitted", "conversation_turn_stop_projection_changed",
+                                           "log", "action", "send"]
+    [turn_id] = events[0][1]
+    assert events[1][1] == [] and turn_id not in workers.RUNNING and _intake(main.root, turn_id) is None
+    log, action, (args, sent) = [record for _, record in events[2:]]
+    english = "Stops changed during admission; the turn did not start."
+    assert (log["type"], log["task_id"], log["chat_id"]) == ("direct_chat_error", turn_id, 1)
+    assert english in log["error"]
+    assert (action["activity_id"], action["client_message_id"], action["phase"]) == (turn_id, "cm-stop", "preparing")
+    assert args == (1, english) and (sent["role"], sent["system_type"], sent["task_id"]) == (
+        "system", "task_not_started", turn_id)
+    assert sent["progress_meta"]["task_terminal_status"] == "failed"
+    notice = sent["progress_meta"]["notice"]
+    assert notice == {"code": "conversation_admission_unconfirmed", "template": english, "values": {}}
+    russian = "Команды остановки изменились при запуске. Работа не началась."
+    _seed(main.root, "ru", {english: {"text": russian}})
+    row = {"role": "system", "system_type": "task_not_started", "text": english, "notice": notice}
+    assert host_notice.view(row, lang="ru", drive_root=main.root)["notice"]["line"] == russian
+    assert row["text"] == english
+
+
 def test_a_stop_takes_the_joined_words_with_the_turn_unread_and_continue_still_carries_them(main, monkeypatch):
     """Shared Stop: one custody ends the work both messages reached; a later message is its own turn; the joined
     words and their file stay with the stopped work, unread, never answered or replayed, for Continue to read."""

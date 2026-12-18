@@ -6,9 +6,12 @@ import {
     SKILL_REVIEW_DETAIL_CAP,
     loadSkillReviewDetail,
     renderSkillReviewDisclosure,
+    resaySkillReviewDetail,
     summarizeSkillReviewMessage,
     wireSkillReviewDisclosure,
 } from '../modules/skill_review_card.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 const REFERENCE_TEXT = 'Skill review round 2 — snapshot abc123def456 (attempt 1): `alpha` — status=clean, source=skills';
 
@@ -108,6 +111,49 @@ test('transient non-OK detail parses JSON and retains Retry', async () => {
     assert.equal(state, 'error');
     assert.match(full.innerHTML, /HTTP 503: temporary ledger read failure/);
     assert.match(full.innerHTML, /data-skill-review-retry/);
+});
+
+test('loading and failed skill-review reads reword their mounted controls without fetching again', async () => {
+    const prior = currentPayload(), env = installDom();
+    const full = env.mount.appendChild(document.createElement('div'));
+    const ref = { skill: 'alpha', jobId: 'j1' };
+    const payload = { language: 'ru', english: false, entries: {
+        'Loading review details…': { text: 'Читаю отзыв…' },
+        'Review details unavailable ({error}).': { text: 'Нет отзыва ({error}).' },
+        Retry: { text: 'Повторить' }, 'Cost unavailable': { text: 'Цена неизвестна' },
+    } };
+    let attempts = 0, resolve;
+    const response = new Promise(done => { resolve = done; });
+    try {
+        applyPayload({ language: 'en', english: true, entries: {} });
+        const read = loadSkillReviewDetail(full, ref, { fetchImpl: () => { attempts += 1; return response; } });
+        const loading = full.querySelector('.skill-review-loading');
+        applyPayload(payload);
+        resaySkillReviewDetail(full);
+        assert.equal(full.querySelector('.skill-review-loading'), loading);
+        assert.equal(loading.textContent, 'Читаю отзыв…');
+        assert.equal(full.getAttribute('aria-busy'), 'true');
+        applyPayload({ language: 'en', english: true, entries: {} });
+        resolve({ ok: false, status: 503, json: async () => ({ error: 'Ledger <busy>' }) });
+        assert.equal(await read, 'error');
+        const retry = full.querySelector('[data-skill-review-retry]');
+        retry.focus();
+        const markup = full.innerHTML;
+        applyPayload(payload);
+        resaySkillReviewDetail(full);
+        assert.equal(full.querySelector('[data-skill-review-retry]'), retry);
+        assert.equal(document.activeElement, retry);
+        assert.equal(retry.textContent, 'Повторить');
+        assert.equal(full.querySelector('.skill-review-error-text').textContent, 'Нет отзыва (HTTP 503: Ledger <busy>).');
+        assert.equal(full.querySelector('.skill-review-cost-unavailable').textContent, 'Цена неизвестна');
+        assert.equal(full.innerHTML, markup, 'the flat double tracks writes to the detail container separately');
+        applyPayload({ ...payload, entries: {} });
+        const before = pendingMisses().length;
+        resaySkillReviewDetail(full);
+        assert.equal(retry.textContent, 'Retry');
+        assert.equal(pendingMisses().length, before);
+        assert.equal(attempts, 1);
+    } finally { restoreDom(env.prior); applyPayload(prior); }
 });
 
 test('retry after failure refetches once the state is cleared', async () => {

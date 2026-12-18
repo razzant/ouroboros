@@ -175,11 +175,11 @@ def _disclose(task: Dict[str, Any], executor: str, reason: str) -> None:
         log.debug("inline executor row not written", exc_info=True)
     if executor == EXECUTOR_INLINE_DEGRADED:
         try:
-            from ouroboros.host_notice import notice
+            from ouroboros.host_notice import fixed_source, notice
 
             _pool().send_with_budget(
                 int(task.get("chat_id") or 0),
-                "No conversation carrier could start, so this turn continues inside the server process.",
+                fixed_source("conversation_degraded_executor"),
                 is_progress=True, task_id=str(task.get("id") or ""),
                 progress_meta={"task_incident": "conversation_degraded_executor",
                                "toast_once": f"{task.get('id')}:conversation_degraded_executor",
@@ -327,7 +327,7 @@ def arm_inline_stop(task_id: str) -> None:
         return
     workers.arm_direct_chat_turn(task_id, lambda live: request_finalization_grace(
         pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
-        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), toast_text="", quiet=True,
+        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), quiet=True,
         control_text=f"{REASON_OWNER_STOPPED_DIRECT_TURN}\n{HOST_STOP_PREFIX}server_shutdown"))
 
 
@@ -370,7 +370,7 @@ def run_inline_turn(
     from supervisor.active_activity import reply_expected
     from supervisor.conversation_lane import admit_turn, publish_awaiting_rows
     from supervisor.worker_chat_lane import (
-        _announce_turn_start, _client_message_id, _host_operation_failure,
+        _announce_turn_start, _client_message_id, _restart_intake_refusal,
         _report_direct_chat_error, _seed_task, owner_conversation_admitted,
     )
 
@@ -389,8 +389,8 @@ def run_inline_turn(
             if not owner_conversation_admitted(chat_id, client_msg_id):
                 return None
             if agent_restart_pending() and queue.RETURNS_NAMED:
-                _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
-                    **_host_operation_failure(task_metadata), role="system", system_type="task_not_started")
+                text, kwargs = _restart_intake_refusal(task_metadata)
+                _pool().send_with_budget(chat_id, text, **kwargs, role="system", system_type="task_not_started")
                 return None
             # Reserved: the row is this executor's from its admission (the tick's lane pass in the barrier
             # window hands it to no carrier) until ``start_inline_turn`` binds it.
@@ -561,13 +561,13 @@ def stop_direct_chat_turn(task_id: str, turn: Dict[str, Any], *, deliver: bool =
         # The canonical drive: an inline turn runs on the main data root, and
         # its loop drains that root's owner mailbox (the same root custody
         # settles the intent on).
+        from ouroboros.host_notice import phrase
+        text, said = phrase("finalization_grace", "The owner stopped chat turn {task_id}; it ends at its next "
+                            "step without further work.", task_id=task_id)
         return request_finalization_grace(
             pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
             chat_id=int(live_turn.get("chat_id") or 0), stamp=int(time.time()),
-            toast_text=(
-                f"⏹ The owner stopped chat turn {task_id}; it ends at its next "
-                "step without further work."
-            ) if deliver else "",
+            toast=(f"⏹ {text}", said),
             quiet=not deliver,
         )
 

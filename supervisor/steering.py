@@ -147,8 +147,7 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
 
     It replies to the act's own owner message, never to the target task's origin.
     """
-    from ouroboros.project_dialogue import routing_refusal_cause
-    from supervisor.events_project_routing import _routing_notice_reply
+    from supervisor.events_project_routing import _routing_notice_reply, routing_refusal_notice
     from supervisor.message_bus import notification_chat_route
 
     chat = notification_chat_route(evt.get("chat_id"))
@@ -162,10 +161,11 @@ def _refusal_row(ctx: Any, evt: Dict[str, Any], target: str, target_label: str, 
                 reply = {}
         else:
             reply = _routing_notice_reply(ctx, evt, chat)
+        text, said = routing_refusal_notice("steer_task", status, reason, target_label or "Task")
         ctx.send_with_budget(
-            chat, f"{target_label or 'Task'} · {routing_refusal_cause('steer_task', status, reason, None)}",
+            chat, text,
             role="system", system_type="steer_not_delivered", task_id=target,
-            progress_meta={"routing_notice_carrier": "system", "reply_to": reply},
+            progress_meta={"routing_notice_carrier": "system", "reply_to": reply, "notice": said["notice"]},
         )
     except Exception:
         log.warning("steer refusal row failed for %s", target, exc_info=True)

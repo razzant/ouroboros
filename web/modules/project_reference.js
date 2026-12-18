@@ -13,6 +13,7 @@
  */
 import { AWAY_ICON, PAGE_ICONS } from './page_icons.js';
 import { fmt, tr } from './i18n.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 
 // Two forms only: anything else a caller names is the inline capsule. The arrow alone says "opens". The capsule
 // keeps a finger's target wherever its row makes it shorter (a question's 28px voice line, a portal's action row):
@@ -44,18 +45,25 @@ function shownName(node, name) {
 /** One name for the tooltip and the accessible name, so they cannot disagree; the visible text is that name, or
  *  `Project` beside a title that already says it. Without `project` it names the reference again from its own
  *  target: what the owner of the title beside it calls after renaming that title. */
-export function nameProjectReference(node, project = targets.get(node)) {
+export function nameProjectReference(node, project = targets.get(node), retained) {
     const name = displayName(project);
     const target = targets.get(node);
-    if (target && project?.name) target.name = project.name;
+    if (target && target !== project && project?.name) target.name = project.name;
     const label = node.querySelector('.chat-live-project-name');
     const shown = shownName(node, name);
-    if (label && label.textContent !== shown) label.textContent = shown;
+    if (label) writeTextInPlace(label, shown, retained);
     const spoken = fmt(node.dataset.opensQuestion ? 'Open this question in {name}' : node.dataset.opensAnswer ? 'Open this answer in {name}'
         : node.dataset.opensWork ? 'Open this work in {name}' : 'Open project {name}', { name });
-    node.title = spoken;
-    node.setAttribute('aria-label', spoken);
+    if (node.title !== spoken) node.title = spoken;
+    if (node.getAttribute?.('aria-label') !== spoken) node.setAttribute('aria-label', spoken);
     return node;
+}
+
+/** A locale repaint says each mounted reference again from the same target and door. */
+export function resayProjectReferences(root, retained) {
+    for (const node of root.querySelectorAll('[data-intent="open-project"]')) {
+        if (targets.has(node)) nameProjectReference(node, undefined, retained);
+    }
 }
 
 /** `beside` is the title element the reference stands next to, if any; the reference holds no watch on it.

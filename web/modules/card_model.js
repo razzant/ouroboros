@@ -35,10 +35,12 @@ import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './p
 import { apiKeyRefusalLabel, modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { modalNotice, showToast } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { clockTime } from './utils.js';
 
 // When a change of a work's model takes effect, in the answer's own code (`applied`).
 export const APPLIED_WORDS = Object.freeze({
@@ -368,10 +370,14 @@ function nextChoice({ lead, said, main }) {
         explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
+function cardLeadView(lead, view, index) {
+    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued) });
+}
+
 /**
- * Paints one card's model fact. `view` is `{ lead, target, canWait, main, queued, since, processing, tiers }`: the published
+ * Paints one card's model fact. `view` is `{ lead, target, canWait, main, queued, sinceMs, processing, tiers }`: the published
  * fact, the task id the server's `model` control acts on ('' when it offers none), whether the turn's surface allows
- * `Wait`, Main's route, whether the work has not started, the fact's `since` in the viewer's clock, the work's tier fact
+ * `Wait`, Main's route, whether the work has not started, the fact's `since` in epoch milliseconds, the work's tier fact
  * (`works[].processing`) and the tiers Main and a lead take (`processing_tiers`); null (or a fact without a model) takes
  * the fact away. Returns whether a fact stands on the card.
  */
@@ -383,7 +389,7 @@ export function paintCardModel(record, view, deps = {}) {
     const state = record.cardModel || buildFact(record, { store: modelCatalog, act: taskModel, toast: showToast,
         rerender: renderLiveCardMeta, coarse: isCoarsePointer, stack: isStackLayout,
         place: (popup, anchor) => bindPopoverPosition(popup, { anchor, align: 'start' }), ...deps });
-    const said = leadView(lead, { index: state.deps.store.index(), since: view.since || '', queued: Boolean(view.queued) });
+    const said = cardLeadView(lead, view, state.deps.store.index());
     // A repaint of the view a card already holds brings no new tiers, so it adopts none; only a view from the server does.
     const replay = view === state.view;
     const nextTarget = String(view.target || '');
@@ -402,18 +408,6 @@ export function paintCardModel(record, view, deps = {}) {
     if (said.said.lane === 'subscription' || said.said.lane === 'remote' || said.said.kind === 'openai') {
         askCatalog(state.deps.store);
     }
-    const [leads, id, tail] = state.name.children;
-    // The amber line wraps; ordinary source and model words are kept together.
-    write(leads, said.parts[0] ? `${said.parts[0]}${said.fallback ? ' ' : '\u00a0· '}` : '');
-    leads.hidden = !said.parts[0];
-    write(id, said.parts[1]);
-    write(tail, said.parts[2] ? ` ${said.parts[2]}` : '');
-    tail.hidden = !said.parts[2];
-    const tier = workTier(state.view);
-    const namedTier = tierNamed(tier) ? tierWord(tier) : '';
-    const inPillTier = !said.fallback ? namedTier : '';
-    write(state.pillTier, inPillTier ? ` ·\u00a0${inPillTier}` : '');
-    state.pillTier.hidden = !inPillTier;
     const where = said.said.computer ? (said.said.computerLabel || said.said.computer) : '';
     const computerKey = said.said.computer ? `${said.said.computer}\0${where}` : '';
     if (computerKey !== state.computerKey) {
@@ -423,14 +417,52 @@ export function paintCardModel(record, view, deps = {}) {
             : '';
     }
     state.computer.hidden = !said.said.computer;
-    write(state.whyWords, said.faceWhy);
-    write(state.pendingWords, said.pending);
+    // Whose model this is rides the node as its look: the default is quiet, a choice stronger, a fallback amber.
+    state.part.dataset.basis = said.fallback ? 'fallback' : said.basis === 'main' ? 'main' : 'own';
+    state.fact.classList.toggle('model-fallback', said.fallback);
+    if (pressable) {
+        state.fact.classList.toggle('btn-warn', said.fallback);
+        state.fact.classList.toggle('btn-ghost', !said.fallback);
+    }
+    if (sayCardModel(record, state, where) || fresh) state.deps.rerender(record);
+    if (openPopover?.record === record) openPopover.sync();
+    return true;
+}
+
+// A dictionary arrival changes the mounted face and the derived Details, not the offer or its gesture.
+// The sheet has separate reads and can rebuild its controls in sync(); a passive repaint must not call it.
+export function resayCardModel(record, retained) {
+    const state = record?.cardModel, view = state?.view;
+    if (!view) return;
+    const said = cardLeadView(view.lead, view, state.deps.store.index());
+    if (!said) return;
+    state.view = { ...view, said };  // an in-flight press can still hold the prior snapshot
+    sayCardModel(record, state, said.said.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
+}
+
+function sayCardModel(record, state, where, retained) {
+    const { said } = state.view;
+    const say = (node, words) => writeTextInPlace(node, words, retained);
+    const [leads, id, tail] = state.name.children;
+    // The amber line wraps; ordinary source and model words are kept together.
+    say(leads, said.parts[0] ? `${said.parts[0]}${said.fallback ? ' ' : '\u00a0· '}` : '');
+    leads.hidden = !said.parts[0];
+    say(id, said.parts[1]);
+    say(tail, said.parts[2] ? ` ${said.parts[2]}` : '');
+    tail.hidden = !said.parts[2];
+    const tier = workTier(state.view);
+    const namedTier = tierNamed(tier) ? tierWord(tier) : '';
+    const inPillTier = !said.fallback ? namedTier : '';
+    say(state.pillTier, inPillTier ? ` ·\u00a0${inPillTier}` : '');
+    state.pillTier.hidden = !inPillTier;
+    say(state.whyWords, said.faceWhy);
+    say(state.pendingWords, said.pending);
     state.why.hidden = !said.faceWhy;
     state.pending.hidden = !said.pending;
     // A fallback's named tier follows what it left; a gap parts it from the other facts, so a wrap strands no separator.
     // The newest call's receipt is Details' (below), never the face's.
     const outsideTier = said.fallback ? namedTier : '';
-    write(state.tierWords, outsideTier);
+    say(state.tierWords, outsideTier);
     state.tier.hidden = !outsideTier;
     // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.
     const leadDetail = [
@@ -446,12 +478,7 @@ export function paintCardModel(record, view, deps = {}) {
         : fmt('Default · {tier}', { tier: tierWord(tier) }), receipt }) : '';
     const detailChanged = (record.processingDetail || '') !== detail;
     record.processingDetail = detail;
-    // Whose model this is rides the node as its look: the default is quiet, a choice stronger, a fallback amber.
-    state.part.dataset.basis = said.fallback ? 'fallback' : said.basis === 'main' ? 'main' : 'own';
-    state.fact.classList.toggle('model-fallback', said.fallback);
-    if (pressable) {
-        state.fact.classList.toggle('btn-warn', said.fallback);
-        state.fact.classList.toggle('btn-ghost', !said.fallback);
+    if (state.pressable) {
         // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full route, basis & role.
         const visible = [said.fallback ? said.parts.filter(Boolean).join(' ') : said.name, inPillTier, where].filter(Boolean).join(' · ');
         const fullId = said.said.id && said.said.id !== said.said.short && !visible.includes(said.said.id) ? said.said.id : '';
@@ -461,9 +488,7 @@ export function paintCardModel(record, view, deps = {}) {
         const label = [visible, fullId, extraSource, extraBasis, tr('model.card.aria_role', "this work's model")].filter(Boolean).join(', ');
         if (state.fact.getAttribute('aria-label') !== label) state.fact.setAttribute('aria-label', label);
     }
-    if (fresh || detailChanged || leadDetailChanged) state.deps.rerender(record);
-    if (openPopover?.record === record) openPopover.sync();
-    return true;
+    return detailChanged || leadDetailChanged;
 }
 
 const sameFact = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -481,7 +506,7 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
     const next = { ...now };
     let took = false;
     if (normalizeRoute(lead) && sameFact(now.lead, before.lead)) {
-        Object.assign(next, { lead, since: lead.since === now.lead.since ? now.since : '' });
+        Object.assign(next, { lead, sinceMs: lead.since === now.lead.since ? now.sinceMs : null });
         if (next.processing) {
             next.processing = { ...next.processing };
             delete next.processing.resolved; // the prior acting route's resolution is no longer this route's

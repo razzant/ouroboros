@@ -311,15 +311,24 @@ def _close_start(root, member, iid, kind, facts):
         return False
 
 
-def risk_words(decision):
+def risk_notice(decision):
+    from ouroboros.host_notice import phrase
+
     by = decision["by"]
-    who = "The owner" if by["actor"] == "owner" else f"Ouroboros (task {by['task_id']})"
+    owner = by["actor"] == "owner"
+    who = "The owner" if owner else "Ouroboros (task {actor_task_id})"
     effect = ("The earlier request was read-only, without permission to change files; its work may still be running "
               "or spending money." if decision.get("successor_of") else
               "The work may still be running, changing files or spending money.")
-    return (f"{who} accepted the unknown outcome of start {decision['invocation_id']} from task "
-            f"{decision['task_id']} in tree {decision['root_task_id']} for Resume of {decision['resuming_task_id']}. "
-            f"{effect} Retries can only look up this start. Reason: {decision['reason']}")
+    return phrase("delegate_start_risk_accepted", f"{who} accepted the unknown outcome of start {{invocation_id}} "
+                  "from task {task_id} in tree {root_task_id} for Resume of {resuming_task_id}. "
+                  f"{effect} Retries can only look up this start. Reason: {{reason}}",
+                  **{k: decision[k] for k in ("invocation_id", "task_id", "root_task_id", "resuming_task_id", "reason")},
+                  **({} if owner else {"actor_task_id": by["task_id"]}))
+
+
+def risk_words(decision):
+    return risk_notice(decision)[0]
 
 
 def _update_task(txn, task_id, change):

@@ -886,9 +886,10 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
             from supervisor.terminal_delivery import ENQUEUE_UNAVAILABLE, enqueue_terminal_delivery_outcome
 
             attempt = getattr(ctx, "task_attempt", None) or 1
-            low_start_episode(root, plan, mode, task_id, lambda text: enqueue_terminal_delivery_outcome(root, {
+            low_start_episode(root, plan, mode, task_id, lambda text, meta: enqueue_terminal_delivery_outcome(root, {
                 "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "", "text": text, "role": "system",
-                "system_type": "low_start_notice", "delivery_id": f"low_start:{task_id}:{attempt}"},
+                "system_type": "low_start_notice", "delivery_id": f"low_start:{task_id}:{attempt}",
+                "progress_meta": meta},
                 event_queue=event_queue) != ENQUEUE_UNAVAILABLE)
     except Exception:
         log.warning("The Low-start line of task %s was not queued", task_id, exc_info=True)

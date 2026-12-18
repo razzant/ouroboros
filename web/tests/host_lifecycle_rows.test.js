@@ -10,6 +10,7 @@ import { foldWaitRow, waitEpisode } from '../modules/task_checkpoints.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { projectResultArtifacts } from '../modules/result_files.js';
 import { causeOf, contextShown, lowMissedOf, observeContext } from '../modules/context_observation.js';
+import { applyPayload, SCOPE_SEPARATOR, translateString } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 import {
@@ -119,6 +120,29 @@ test('a lowered start names its recorded reason in the Context capsule\'s own wo
     assert.equal(taskCheckpointLabel(row({ cause: 'after_start' })), moved);
     assert.equal(taskCheckpointLabel(row({})), 'Context starts in a smaller mode', 'a row written before the reason was');
     assert.equal(taskCheckpointLabel(row({ cause: '' })), 'Context starts in a smaller mode', 'an unknown start');
+});
+
+test('physical lowering names the same modes as the selector, ahead of unrelated global pins', () => {
+    const scope = '.chat-context-strip';
+    const selected = (mode) => `[data-mode="${mode}"]`;
+    const speak = (word) => translateString(word, { closest: (candidate) => candidate === scope
+        || candidate === selected(word.toLowerCase()) });
+    const lower = (effective_mode, preferred_mode) => taskCheckpointLabel({ checkpoint_kind: 'context_fit_physical_mode',
+        cause: 'memory', books: 'body_map', preferred_mode, effective_mode });
+    try {
+        applyPayload({ language: 'ru', english: false, revision: 1, entries: {
+            Low: { text: 'Общее Low', provenance: 'owner' },
+            Nano: { text: 'Общее Nano', provenance: 'owner' },
+            [`Low${SCOPE_SEPARATOR}${scope}`]: { text: 'Low в полосе', provenance: 'owner' },
+            [`Low${SCOPE_SEPARATOR}${selected('low')}`]: { text: 'Компактный', provenance: 'owner' },
+            [`Nano${SCOPE_SEPARATOR}${scope}`]: { text: 'Малый', provenance: 'owner' },
+        } });
+        assert.equal(speak('Low'), 'Компактный');
+        assert.equal(speak('Nano'), 'Малый');
+        assert.match(lower('low', 'max'), /Компактный for now, not Max:/);
+        assert.match(lower('nano', 'low'), /Малый for now, not Компактный:/);
+        assert.equal(translateString('Low'), 'Общее Low');
+    } finally { applyPayload({ language: '', english: true, entries: {} }); }
 });
 
 test('where Low is chosen, a room whose last owner-Low start missed the target says what the rest took', () => {

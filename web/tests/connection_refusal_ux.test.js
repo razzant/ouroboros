@@ -5,6 +5,7 @@ import { keyHeadChip, keyRefusalBannerHtml } from '../modules/connection_server_
 import { routePreferencesPresentation } from '../modules/costs.js';
 import { connectionSettingsPath, createModelWaitController } from '../modules/model_wait.js';
 import { connectionRowFacts, keyHeads } from '../modules/settings_connections.js';
+import { domDouble } from './dom_double.js';
 
 test('keyHeads surfaces active refusal_episode on both owner and fixed org-managed keys without breaking door anatomy', () => {
     const refusal = {
@@ -100,40 +101,16 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
     assert.equal(connectionSettingsPath('openrouter@or-anth'), 'accounts/key/openrouter/or-anth');
     assert.equal(connectionSettingsPath('claudexor::codex'), '');
 
-    // Minimal DOM stub for failed task card terminal refusal paint.
-    const makeEl = (tag) => {
-        const listeners = {};
-        const el = {
-            tagName: tag.toUpperCase(),
-            className: '',
-            textContent: '',
-            dataset: {},
-            children: [],
-            parentElement: null,
-            attrs: {},
-            setAttribute(k, v) { this.attrs[k] = v; },
-            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
-            click() { (listeners.click || []).forEach((fn) => fn()); },
-            append(...nodes) { for (const n of nodes) { n.parentElement = this; this.children.push(n); } },
-            replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
-            before(node) { if (this.parentElement) { node.parentElement = this.parentElement; this.parentElement.children.unshift(node); } },
-            remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((c) => c !== this); this.parentElement = null; } },
-        };
-        return el;
-    };
-    const origDoc = globalThis.document;
-    globalThis.document = { createElement: makeEl, activeElement: null, body: null };
+    const { doc, el } = domDouble();
+    const opened = [];
+    const timelineEl = el();
+    const root = el('div', {}, timelineEl);
+    const record = { root, timelineEl, finished: true };
+    const ctrl = createModelWaitController({
+        doc, getRecord: () => record,
+        openSettings: (path) => { opened.push(path); },
+    });
     try {
-        const opened = [];
-        const root = makeEl('div');
-        const timelineEl = makeEl('div');
-        root.append(timelineEl);
-        const record = { root, timelineEl, finished: true };
-        const ctrl = createModelWaitController({
-            getRecord: () => record,
-            openSettings: (path) => { opened.push(path); },
-            onDomWrite: (fn) => fn(),
-        });
         ctrl.observe('t-fail', {
             type: 'task_done',
             task_attempt: 1,
@@ -151,8 +128,9 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
         });
         let host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
         assert.ok(host, 'failed card with task_attempt=1 should mount terminal connection refusal host');
-        const row = host.children[0];
-        const btn = row.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
+        assert.equal(host.getAttribute('aria-label'), 'Connection refusal');
+        assert.equal(host.querySelector('[data-wait-refusal-status]').textContent, 'Refusing · HTTP 404');
+        const btn = host.querySelector('[data-terminal-refusal-settings]');
         assert.ok(btn, 'owner key refusal should render Open Accounts and keys button');
         assert.equal(btn.textContent, 'Open Accounts and keys');
         btn.click();
@@ -176,12 +154,10 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
         });
         host = root.children.find((c) => c.dataset.terminalConnectionRefusal === '1');
         assert.ok(host, 'retry attempt=2 terminal refusal should still mount host');
-        const orgRow = host.children[0];
-        const orgBtn = orgRow.children.flatMap((c) => c.children).find((c) => c.dataset.terminalRefusalSettings);
-        assert.equal(orgBtn, undefined);
-        assert.ok(orgRow.children.some((c) => /contact your administrator/.test(c.textContent)));
-        ctrl.destroy();
+        assert.equal(host.querySelector('[data-terminal-refusal-settings]'), null);
+        assert.equal(host.querySelector('[data-wait-refusal-status]').textContent, 'Refusing · HTTP 402');
+        assert.equal(host.querySelector('[data-wait-refusal-managed]').textContent, 'Managed by your organization — contact your administrator.');
     } finally {
-        globalThis.document = origDoc;
+        ctrl.destroy();
     }
 });

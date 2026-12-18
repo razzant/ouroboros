@@ -48,7 +48,8 @@ class El {
     get className() { return [...this._classes].join(' '); }
     set className(value) { this._classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
     get classList() {
-        return { add: (...n) => n.forEach((x) => this._classes.add(x)), remove: (...n) => n.forEach((x) => this._classes.delete(x)) };
+        return { add: (...n) => n.forEach((x) => this._classes.add(x)), remove: (...n) => n.forEach((x) => this._classes.delete(x)),
+            contains: name => this._classes.has(name) };
     }
 
     get textContent() {

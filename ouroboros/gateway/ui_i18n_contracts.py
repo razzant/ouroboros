@@ -164,6 +164,7 @@ class UiI18nRegenerateResponse(TypedDict):
     language: str
     revision: int
     removed: int  # generated entries dropped; progress shows in GET /api/ui/i18n stats.pending
+    host_templates_not_requeued: NotRequired[int]  # unique host offers, including catalog keys, the queue did not take
     stats: UiI18nStats
 
 

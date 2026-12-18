@@ -1683,6 +1683,16 @@ def test_the_terminal_of_a_main_turn_its_worker_never_placed_keeps_only_its_open
     assert row.get("_is_direct_chat") is (True if case in stored else None)
     assert row.get("origin_message_ref") == (task["origin_message_ref"] if stub or case in stored else None)
     assert (row.get("reason_code") == HOLD_REASON) is case.startswith("held-")
+    if case in ("refusal-before-running-row", "adopted-refusal-before-stub"):
+        from supervisor.terminal_delivery import delivery_id_for
+
+        actual = [frame for frame in frames.queue if frame.get("type") == "send_message"]
+        [notice_frame] = actual
+        assert notice_frame["delivery_id"] == delivery_id_for(tid, refusal.owner_text)
+        assert notice_frame["role"] == "system" and "system_type" not in notice_frame
+        assert notice_frame["progress_meta"]["notice"] == {
+            "code": "attachment_admission_rejected", "template": refusal.owner_text, "values": {}}
+        assert notice_frame["terminal_record"] == row["result"] == refusal.owner_text
     without = {key: value for key, value in row.items() if key != ADMITTED_OPENING_REF}
     assert offer_view(row, tid) == offer_view(without, tid)
     assert owner_sources(root, row, tid) == owner_sources(root, without, tid)

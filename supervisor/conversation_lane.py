@@ -364,7 +364,12 @@ def publish_awaiting_rows() -> bool | None:
 class ConversationAdmissionUnconfirmed(RuntimeError):
     """A first intake did not start; an exact Presence resend may first need to check its withdrawal."""
 
-    def __init__(self, message: str = "The queue write could not be confirmed; the turn did not start."):
+    def __init__(self, message: str | None = None, *, template: str = ""):
+        from ouroboros.host_notice import phrase
+        self.notice = {}
+        if message is None:
+            message, self.notice = phrase("conversation_admission_unconfirmed", template or
+                                          "The queue write could not be confirmed; the turn did not start.")
         super().__init__(message)
 
 
@@ -449,7 +454,7 @@ def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
         if reason:
             if published is True and queue.owns_live_queue(_pool().DRIVE_ROOT):
                 queue.publish_queue_snapshot(reason=reason)
-            raise ConversationAdmissionUnconfirmed("Stops changed during admission; the turn did not start.")
+            raise ConversationAdmissionUnconfirmed(template="Stops changed during admission; the turn did not start.")
     withdraw_refused_presence_intake(meta)
 
 

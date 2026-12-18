@@ -600,17 +600,19 @@ def _announce_finishing_reviews(root_drive: Any, root_task_id: str, before: Any,
     if before == after:
         return
     try:
+        from ouroboros.host_notice import phrase
         from ouroboros.task_results import load_task_result
         from supervisor.message_bus import send_with_budget
 
         chat_id = (load_task_result(pathlib.Path(root_drive), root_task_id) or {}).get("chat_id")
         if chat_id is None:
             return
-        text = ("Paused. Review work is finishing separately; Resume does not wait. Received results "
-                "can be collected after Resume without buying the same review again. Nothing is committed, "
-                "applied or published meanwhile." if after else
-                "The review that was finishing under the Pause has ended; the task stays paused until Resume.")
-        send_with_budget(int(chat_id), text, is_progress=True, task_id=root_task_id, role="system",
+        text, said = phrase("pause_review_finishing" if after else "pause_review_finished",
+                            "Paused. Review work is finishing separately; Resume does not wait. Received results "
+                            "can be collected after Resume without buying the same review again. Nothing is committed, "
+                            "applied or published meanwhile." if after else
+                            "The review that was finishing under the Pause has ended; the task stays paused until Resume.")
+        send_with_budget(int(chat_id), text, is_progress=True, task_id=root_task_id, progress_meta=said, role="system",
                          system_type="owner_pause_notice")
     except Exception:
         log.debug("Finishing-review notice of %s was not sent", root_task_id, exc_info=True)

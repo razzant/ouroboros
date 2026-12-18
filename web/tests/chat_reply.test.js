@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { apiClient } from '../modules/api_client.js';
 import { createChatReplies } from '../modules/chat_reply.js';
 import { createHistoryReveal } from '../modules/chat_history_reveal.js';
 import { excerptBody } from '../modules/chat_reply_excerpt.js';
@@ -15,7 +16,7 @@ import { mountChatMarkdown } from '../modules/chat_markdown.js';
 import { fixture as decisionFixture, WS_MSG } from './chat_decision_fixture.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { appendHtml, installDomDouble } from './dom_double.js';
-import { applyPayload } from '../modules/i18n.js';
+import { applyPayload, currentPayload, flushMisses, pendingMisses, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 
 function fixture({ actions = undefined } = {}) {
@@ -186,6 +187,37 @@ test('a reveal that moves nothing hands a following reader the live edge back; a
     arrive();
     assert.equal(reading.nearBottom(), true, 'and the next reply is followed, with no ↓');
 
+    const priorDictionary = currentPayload();
+    t.after(() => applyPayload(priorDictionary));
+    env.doc.documentElement = env.el('html');
+    env.doc.createTreeWalker = () => ({ nextNode: () => null });
+    env.doc.implementation = { createHTMLDocument: () => env.doc };
+    const createText = env.doc.createTextNode;
+    env.doc.createTextNode = text => Object.assign(createText(text), { nodeType: 3, data: text });
+    t.mock.method(apiClient, 'chatSearch', async () => ({ candidates: [
+        { row_address: address, history_id: 'chat:1', role: 'assistant', msg_type: 'photo', caption: 'needle' },
+    ], searched: { beginning: true } }));
+    replies.search.open();
+    const field = replies.search.cover().querySelector('.chat-find-input');
+    field.value = 'needle';
+    field.emit('input');
+    field.emit('keydown', { key: 'Enter' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(replies.revealing, true, 'Find has started an exact read of the unloaded match');
+    assert.equal(reading.stick, false);
+    arrive();
+    applyPayload({ language: 'en', revision: (priorDictionary?.revision || 0) + 1 });
+    replies.search.retranslate();
+    assert.match(replies.search.cover().querySelector('.chat-find-note').textContent, /Translations changed/);
+    assert.equal(field.value, 'needle');
+    answers.shift()({ target: env.el('div') });
+    await new Promise(resolve => setImmediate(resolve));
+    settle();
+    assert.equal(reading.stick, true, 'a cancelled Find landing that never moved still gives back the live edge');
+    assert.equal(reading.nearBottom(), true);
+    assert.equal(env.doc.activeElement, field);
+    replies.search.close();
+
     shown = replies.reveal(address);
     feed.emit('wheel', { deltaY: -120 });  // the reader turns back while it loads
     settle();
@@ -251,6 +283,40 @@ test('a quote that cannot land says why; only a read that may answer differently
         'Could not load the quoted message. Try again.',
         'Could not load the quoted message. Try again.',
     ]);
+    const en = { language: '', english: true, revision: 0, entries: {} };
+    Object.defineProperty(env.doc, 'documentElement', { value: env.el('html'), configurable: true });
+    env.doc.createTreeWalker = () => ({ nextNode: () => null });
+    const reports = [];
+    setMissTransport(payload => reports.push(...payload.items));
+    try {
+        const english = 'The quoted message was not found in saved history.';
+        applyPayload({ language: 'ru', english: false, revision: 31, entries: {
+            ['code:chat.reply.absent']: { text: 'Нет в истории', source: english, provenance: 'generated' },
+            ['Нет в истории']: { text: 'Перевели ещё раз', provenance: 'owner' },
+            ['code:chat.reply.migrating']: { text: 'Идёт обновление', source: 'Former source', provenance: 'imported' },
+            ['quoted message']: { text: 'цитата', provenance: 'owner' },
+            ['code:chat.reply.ambiguous']: { text: 'Ответ неоднозначен', source: 'This reference matches more than one saved message.', provenance: 'generated' },
+            ['This reference matches more than one saved message.']: { text: 'Несколько совпадений', provenance: 'owner' },
+            ['code:toast.dismiss']: { text: 'Закрыть' },
+        } });
+        for (const [answer, expected] of [
+            [{ state: 'absent' }, 'Нет в истории'],
+            [{ state: 'unknown', error: typed(503, 'migrating') }, 'Идёт обновление'],
+            [{ state: 'ambiguous' }, 'Несколько совпадений'],
+            [{ state: 'unknown' }, 'Could not load the quoted message. Try again.'],
+        ]) {
+            answers.push(answer);
+            bubble.querySelector('.chat-quote-main').click();
+            await new Promise(resolve => setImmediate(resolve));
+            const rendered = env.doc.body.querySelectorAll('.toast-words').at(-1);
+            assert.equal(rendered.textContent, expected);
+            assert.ok(rendered.hasAttribute('data-i18n-skip'));
+        }
+        await flushMisses();
+        assert.deepEqual(reports.map(({ key, context }) => [key, context.source]), [
+            ['code:chat.reply.unknown', 'Could not load the quoted message. Try again.'],
+        ]);
+    } finally { applyPayload(en); setMissTransport(null); }
 });
 
 test('a link to a saved row in Ouroboros\'s words opens that row like a quote, by pointer or Enter, and says its own miss', async t => {
@@ -475,19 +541,21 @@ test('an owner press is still a whole-row Reply target, not an authored passage'
     assert.deepEqual(f.replies.frameField(), { reply_to: 'row:1@press#1' });
 });
 
-test('a Reply to a System row signs System, whatever sender line it wears or label an older frame stamped', t => {
+test('a Reply to a host System row signs System, whatever sender line it wears', t => {
     const f = fixture();
     t.after(() => f.close());
     const opening = f.bubble('system', 'Call opened: say hello.');  // this double's sender line says Ouroboros
     const summary = f.bubble('system', 'Task finished.');
     summary.querySelector('.sender').textContent = 'Task Summary';   // a sender line System rows wear
     f.feed.append(opening, summary);
-    f.replies.decorate(opening, { row_address: 'row:1@call#1', role: 'system', text: 'Call opened', reply_author_label: 'You' });
+    f.replies.decorate(opening, { row_address: 'row:1@call#1', role: 'system', text: 'Call opened',
+        reply_author_label: 'System', reply_author_default: true });
     f.replies.decorate(summary, { row_address: 'row:1@sum#2', role: 'system', text: 'Task finished.' });
     for (const row of [opening, summary]) assert.equal(f.replies.bubbleRef(row).author_label, 'System');
     opening.querySelector('.chat-message-reply').click();
     const staged = JSON.parse(f.storage.get('ouro_chat_reply'));
-    assert.deepEqual([staged.role, staged.author_label], ['system', 'System']);
+    // The default word is marked chrome, not frozen data: the strip still signs System at paint.
+    assert.deepEqual([staged.role, staged.author_label, staged.author_default], ['system', '', true]);
     assert.equal(f.strip().querySelector('.chat-quote-author').textContent, 'System');
     const mine = f.bubble('user', 'a note');  // the owner's own bubble keeps the host's label for its author
     f.feed.append(mine);
@@ -964,7 +1032,7 @@ test('syncDerivedQuestion adds, updates, no-ops and removes only derived questio
     } finally { f.close(); }
 });
 
-test('retranslateDerivedQuotes follows a dictionary change in place: chrome and aria re-render, data and focus stay', () => {
+test('derived question quotes follow the dictionary change: chrome and aria re-render, data and focus stay', () => {
     const EN = { language: '', english: true, revision: 0, entries: {} };
     const f = fixture();
     // The DOM double has no <html> element; i18n's payload application writes the document's language onto it.
@@ -994,7 +1062,7 @@ test('retranslateDerivedQuotes follows a dictionary change in place: chrome and 
             ['code:chat.reply.reply_to']: { text: '\u041e\u0442\u0432\u0435\u0442 \u043d\u0430' },
             ['code:project.reference.generic']: { text: '\u041f\u0440\u043e\u0435\u043a\u0442' },
         } });
-        assert.equal(f.replies.retranslateDerivedQuotes(), true);
+        assert.equal(f.replies.retranslate(), true);
         const translated = f.quote(answer);
         assert.notEqual(translated, mounted);
         assert.equal(translated.querySelector('.chat-quote-room').textContent, '\u00b7 \u041f\u0440\u043e\u0435\u043a\u0442');
@@ -1010,19 +1078,207 @@ test('retranslateDerivedQuotes follows a dictionary change in place: chrome and 
             ['code:chat.reply.reply_to']: { text: '\u041e\u0442\u0432\u0435\u0442 \u043d\u0430' },
             ['code:project.reference.generic']: { text: '\u041f\u0440\u043e\u0435\u043a\u0442' },
         } });
-        assert.equal(f.replies.retranslateDerivedQuotes(), true);
+        assert.equal(f.replies.retranslate(), true);
         const refocused = f.quote(answer);
         assert.notEqual(refocused, translated);
         assert.equal(f.doc.activeElement, refocused.querySelector('.chat-quote-main'));
 
         // An unchanged dictionary writes nothing: the same node and focus remain.
-        assert.equal(f.replies.retranslateDerivedQuotes(), false);
+        assert.equal(f.replies.retranslate(), false);
         assert.equal(f.quote(answer), refocused);
         assert.equal(f.doc.activeElement, refocused.querySelector('.chat-quote-main'));
     } finally {
         applyPayload(EN);
         f.close();
     }
+});
+
+test('mounted Reply controls, named and default quotes, and the staged strip re-say chrome without replacing selections', () => {
+    const EN = { language: '', english: true, revision: 0, entries: {} };
+    const f = fixture();
+    Object.defineProperty(f.doc, 'documentElement', { value: f.el('html'), configurable: true });
+    f.doc.createTreeWalker = () => ({ nextNode: () => null });
+    const refresh = () => withPassiveLookups(f.replies.retranslate);
+    try {
+        applyPayload(EN);
+        const ref = { address: 'row:1@q#1', role: 'system', author_label: 'System', author_default: true,
+            snippet: 'System details', excerpt: { text: 'details', start_utf16: 7 } };
+        const addQuote = (reply_to) => {
+            const row = f.bubble('user', 'Read this');
+            f.feed.append(row);
+            f.replies.decorate(row, { role: 'user', row_address: `row:1@reply#${f.feed.children.length}`, reply_to });
+            return f.quote(row);
+        };
+        const explicit = addQuote(ref);
+        const literal = addQuote({ ...ref, author_default: false });  // a supplied name can equal the English default
+        const named = { ...ref, author_default: false, author_label: 'Night  Shift', excerpt: { text: 'de  tails', start_utf16: 7 } };
+        f.replies.start(named);
+        const strip = f.strip();
+        const staged = f.replies.echoRow().reply_to;
+        const target = explicit.querySelector('.chat-quote-main');
+        const namedTarget = literal.querySelector('.chat-quote-main');
+        const stripTarget = strip.querySelector('.chat-quote-main');
+        const words = explicit.querySelector('.chat-quote-text');
+        const stripWords = strip.querySelector('.chat-quote-text');
+        const namedToggle = literal.querySelector('.chat-clamp-toggle');
+        const stripToggle = strip.querySelector('.chat-clamp-toggle');
+        stripToggle.click();
+        assert.equal(stripToggle.getAttribute('aria-expanded'), 'true');
+        const reply = literal.parentElement.querySelector('.chat-message-reply');
+        assert.equal(target.getAttribute('aria-label'), 'Selected by sender · Source: System: details');
+        assert.equal(reply.getAttribute('aria-label'), 'Reply');
+        namedTarget.focus();
+        applyPayload({ language: 'ru', english: false, revision: 2, entries: {
+            ['code:chat.sender.system']: { text: 'Система', source: 'System', provenance: 'generated' },
+            ['code:chat.reply.sender_selection']: { text: 'Выделено · Источник:' },
+            ['code:chat.reply.reply']: { text: 'Ответить' },
+            ['code:chat.clamp.show_all']: { text: 'Показать всё' },
+            ['code:chat.clamp.show_less']: { text: 'Свернуть' },
+            'Night Shift': { text: 'Другая смена' },
+        } });
+        assert.equal(refresh(), true);
+        assert.equal(explicit.querySelector('.chat-quote-author').textContent, 'Система');
+        assert.equal(target.getAttribute('aria-label'), 'Выделено · Источник: Система: details');
+        assert.equal(f.doc.activeElement, namedTarget);
+        assert.equal(explicit.querySelector('.chat-quote-text'), words);
+        assert.equal(words.textContent, 'details');
+        assert.equal(explicit.dataset.address, ref.address);
+        assert.equal(literal.querySelector('.chat-quote-author').textContent, 'System');
+        assert.equal(literal.querySelector('.chat-quote-main'), namedTarget);
+        assert.equal(namedTarget.getAttribute('aria-label'), 'Выделено · Источник: System: details');
+        assert.equal(literal.querySelector('.chat-clamp-toggle'), namedToggle);
+        assert.equal(namedToggle.textContent, 'Показать всё');
+        assert.equal(namedToggle.getAttribute('aria-expanded'), 'false');
+        assert.equal(literal.parentElement.querySelector('.chat-message-reply'), reply);
+        assert.equal(reply.title, 'Ответить');
+        assert.equal(reply.getAttribute('aria-label'), 'Ответить');
+        assert.equal(f.strip(), strip);
+        assert.equal(strip.querySelector('.chat-quote-main'), stripTarget);
+        assert.equal(stripTarget.getAttribute('aria-label'), 'Выделено · Источник: Night  Shift: de  tails');
+        assert.equal(strip.querySelector('.chat-quote-text'), stripWords);
+        assert.equal(stripWords.textContent, 'de  tails');
+        assert.equal(strip.querySelector('.chat-clamp-toggle'), stripToggle);
+        assert.equal(stripToggle.textContent, 'Свернуть');
+        assert.equal(stripToggle.getAttribute('aria-expanded'), 'true');
+        assert.equal(f.input.getAttribute('aria-describedby'), stripTarget.id);
+        assert.equal(f.replies.echoRow().reply_to, staged);
+        assert.deepEqual(f.replies.frameField(), { reply_to: named.address, reply_excerpt: named.excerpt });
+        assert.equal(refresh(), false);
+        stripTarget.focus();
+        applyPayload(EN);
+        assert.equal(refresh(), true);
+        assert.equal(explicit.querySelector('.chat-quote-author').textContent, 'System');
+        assert.equal(strip.querySelector('.chat-quote-author').textContent, 'Night  Shift');
+        assert.equal(namedTarget.getAttribute('aria-label'), 'Selected by sender · Source: System: details');
+        assert.equal(reply.getAttribute('aria-label'), 'Reply');
+        assert.equal(f.doc.activeElement, stripTarget);
+    } finally {
+        applyPayload(EN);
+        f.close();
+    }
+});
+
+test('mounted reply fallback, clock and cancel follow the dictionary in place without emitting misses', () => {
+    const en = { language: '', english: true, revision: 0, entries: {} };
+    const f = fixture();
+    Object.defineProperty(f.doc, 'documentElement', { value: f.el('html'), configurable: true });
+    f.doc.createTreeWalker = () => ({ nextNode: () => null });
+    const day = new Date();
+    day.setDate(day.getDate() - 1);
+    day.setHours(12, 34, 0, 0);
+    const ref = { address: 'row:1@q#1', role: 'user', author_label: 'Photo', ts: day.toISOString() };
+    const attachment = { kind: 'image', available: true, name: 'frame.png', url: `/api/files/download?upload=${'0'.repeat(32)}_frame.png` };
+    const fragments = { 'chat.reply.photo': 'Фото', 'chat.reply.attachment': 'Вложение',
+        'chat.reply.unresolved_retry': 'Открыть цитату', 'chat.reply.cancel': 'Отменить ответ', 'time.yesterday': 'Вчера' };
+    const add = (options) => {
+        const bubble = f.bubble('user', 'Read this');
+        f.feed.append(bubble);
+        f.replies.decorate(bubble, { role: 'user', reply_to: { ...ref, ...options } });
+        return f.quote(bubble).querySelector('.chat-quote-text');
+    };
+    try {
+        applyPayload(en);
+        const photo = add({ attachment }), file = add({}), unresolved = add({ unresolved: true });
+        const literal = add({ snippet: 'Photo' });
+        f.replies.start(ref);
+        const strip = f.strip();
+        const cancel = strip.querySelector('.chat-quote-cancel');
+        const clock = strip.querySelector('.chat-quote-when');
+        const main = strip.querySelector('.chat-quote-main');
+        const words = () => [photo, file, unresolved, literal].map((el) => el.textContent);
+        const label = () => main.getAttribute('aria-label');
+        const assertEnglish = () => {
+            assert.deepEqual(words(), ['Photo', 'Attachment', 'Open quoted message', 'Photo']);
+            assert.equal(clock.textContent, '· Yesterday, 12:34');
+            assert.equal(cancel.title, 'Cancel reply');
+            assert.equal(cancel.getAttribute('aria-label'), cancel.title);
+            assert.match(label(), /Photo, Yesterday, 12:34: Attachment$/);
+        };
+        assertEnglish();
+        cancel.focus();
+        applyPayload({ language: 'ru', english: false, revision: 5,
+            entries: Object.fromEntries(Object.entries(fragments).map(([code, text]) => [`code:${code}`, { text }])) });
+        assert.equal(withPassiveLookups(f.replies.retranslate), true);
+        assert.deepEqual(words(), ['Фото', 'Вложение', 'Открыть цитату', 'Photo']);
+        assert.equal(clock.textContent, '· Вчера, 12:34');
+        assert.equal(cancel.title, 'Отменить ответ');
+        assert.equal(cancel.getAttribute('aria-label'), cancel.title);
+        assert.match(label(), /Photo, Вчера, 12:34: Вложение$/);
+        assert.deepEqual(pendingMisses(), [], 'missing chrome and time keys are read passively on repaint');
+        assert.equal(withPassiveLookups(f.replies.retranslate), false);
+        assert.equal(f.doc.activeElement, cancel);
+        applyPayload(en);
+        assert.equal(withPassiveLookups(f.replies.retranslate), true);
+        assertEnglish();
+        assert.equal(f.strip(), strip);
+        assert.equal(f.doc.activeElement, cancel);
+    } finally {
+        applyPayload(en);
+        f.close();
+    }
+});
+
+test('live and replayed row authors stage and reopen by provenance, even for names equal to the English default', () => {
+    const en = { language: '', english: true, revision: 0, entries: {} };
+    const f = fixture();
+    Object.defineProperty(f.doc, 'documentElement', { value: f.el('html'), configurable: true });
+    f.doc.createTreeWalker = () => ({ nextNode: () => null });
+    try {
+        applyPayload({ language: 'ru', english: false, revision: 42, entries: {
+            ['code:chat.sender.you']: { text: 'Вы', source: 'You', provenance: 'generated' },
+            ['code:chat.sender.ouroboros']: { text: 'Уроборос', source: 'Ouroboros', provenance: 'generated' },
+            ['code:chat.sender.system']: { text: 'Система', source: 'System', provenance: 'generated' },
+        } });
+        for (const [role, label, localized, attach] of [
+            ['user', 'You', 'Вы', (bubble, row) => f.replies.adopt(row, bubble)],
+            ['assistant', 'Ouroboros', 'Уроборос', f.replies.decorate],
+            ['system', 'System', 'Система', f.replies.stamp],
+        ]) {
+            for (const isDefault of [true, false]) {
+                const address = `row:1@${role}#${+isDefault}`;
+                const row = { row_address: address, role, reply_author_label: label,
+                    ...(isDefault ? { reply_author_default: true } : {}) };
+                const bubble = f.bubble(role, 'Authored words');
+                bubble.querySelector('.sender').textContent = localized;
+                f.feed.append(bubble);
+                attach(bubble, row);
+                bubble.querySelector('.chat-message-reply').click();
+                const staged = JSON.parse(f.storage.get('ouro_chat_reply'));
+                const expected = isDefault ? localized : label;
+                assert.equal(f.strip().querySelector('.chat-quote-author').textContent, expected);
+                assert.equal(staged.author_default, isDefault ? true : undefined);
+                assert.equal(staged.author_label, isDefault ? '' : label);
+                assert.deepEqual(f.replies.frameField(), { reply_to: address });
+                const reopened = f.bubble('user', 'More');
+                f.feed.append(reopened);
+                const reply_to = { address, role, author_label: label, snippet: 'Authored words',
+                    ...(isDefault ? { author_default: true } : {}) };
+                f.replies.decorate(reopened, { role: 'user', reply_to });
+                assert.equal(f.quote(reopened).querySelector('.chat-quote-author').textContent, expected);
+                assert.equal(f.quote(reopened).querySelector('.chat-quote-text').textContent, 'Authored words');
+            }
+        }
+    } finally { applyPayload(en); f.close(); }
 });
 
 test('adopt mounts a derived_question quote on an owner echo without disturbing explicit replies or removing derived quotes on sparse live frames', () => {

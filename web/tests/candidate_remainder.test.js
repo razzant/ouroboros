@@ -4,7 +4,7 @@ import { taskTerminalSummary, taskTerminalPhase } from '../modules/log_events.js
 import { buildTimelineItemHtml, candidateRemainderBody, readCandidateRemainder, syncCandidateRemainderItem } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
-import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
 
 const id = 'candidate-task';
 const fact = (state = 'known', count = 2) => ({ state, count, surfaces: [{ root: '/saved/candidate', commit: 'abc123', paths: count ? ['src/one.py', 'src/two.py'] : [] }] });
@@ -23,6 +23,23 @@ test('one short fact, zero omitted, unknown not zero, no outcome mutation', () =
         assert.equal(taskTerminalPhase(record), 'done');
         assert.equal(JSON.stringify(record), before);
     }
+});
+
+test('candidate remainder clause translates counts from the same terminal fact', () => {
+    const prior = currentPayload();
+    const words = {
+        'Uncommitted files in the saved candidate could not be checked': { text: 'Не удалось проверить файлы' },
+        '{n} uncommitted file remains in the saved candidate': { text: 'Остался {n} файл' },
+        '{n} uncommitted files remain in the saved candidate': { text: 'Осталось файлов: {n}' },
+    };
+    try {
+        applyPayload({ language: 'ru', english: false, entries: words });
+        const show = (remainder) => withPassiveLookups(() => taskTerminalSummary(detail(remainder)).activityPreview || '');
+        assert.equal(show(fact('known', 1)), 'Остался 1 файл.');
+        assert.equal(show(fact()), 'Осталось файлов: 2.');
+        assert.equal(show(fact('unknown', null)), 'Не удалось проверить файлы.');
+        assert.equal(show(fact('known', 0)), '');
+    } finally { applyPayload(prior); }
 });
 
 test('paths and HEAD use the existing keyed Details item, clearing known zero', () => {
@@ -124,9 +141,45 @@ test('an unread list\'s closed line names no control, in English or under a tran
     try {
         assert.deepEqual(unread({ language: '', english: true, entries: {} }), ['Show full', body]);
         assert.deepEqual(unread({ language: 'fr', english: false, entries: {
-            [CODE_PREFIX + 'chat.live.show_full']: { text: 'Tout afficher' } } }), ['Tout afficher', body],
+            [CODE_PREFIX + 'chat.live.show_full']: { text: 'Tout afficher' },
+            '{n} recorded file paths are not loaded.': { text: '{n} chemins à charger.' },
+            'Opening this line reads the saved file list.': { text: 'Ouvrir la liste enregistrée.' },
+        } }), ['Tout afficher', '2 chemins à charger.\n\nOuvrir la liste enregistrée.'],
             'the command is the install\'s; the words under it name none');
     } finally { applyPayload(prior); }
+});
+
+test('repaint rewords the remainder labels and keeps the exact fetched list', (t) => {
+    const prior = currentPayload(), { prior: dom } = installDom();
+    t.after(() => { applyPayload(prior); restoreDom(dom); });
+    applyPayload({ language: 'en' });
+    const record = { groupId: id, items: [], expandedLineKeys: new Set() };
+    const value = { state: 'known', count: 2, paths_omitted: 2, snapshot_at: 'ts', baseline_hash: 'base' };
+    syncCandidateRemainderItem(record, detail(value));
+    const [item] = record.items;
+    const snapshot = { captured_at: 'ts', baseline_hash: 'base', surfaces: [
+        { canonical_root: 'Files:', base_commit: 'HEAD', uncommitted_paths: ['Candidate:  two spaces', '<file>'] },
+    ] };
+    const english = readCandidateRemainder(item, { mutation_evidence: { terminal_candidate_snapshot: snapshot } });
+    item.fetchedFull = english;
+    record.expandedLineKeys.add(item.lineKey);
+    const source = JSON.stringify(snapshot);
+    applyPayload({ language: 'ru', entries: {
+        'Uncommitted files': { text: 'Несохранённые файлы' }, 'Files:': { text: 'Файлы:' },
+        'Candidate: {root}': { text: 'Копия: {root}' }, 'HEAD: {commit}': { text: 'Коммит: {commit}' },
+        '{n} recorded file paths.': { text: 'Путей: {n}.' },
+    } });
+    const markup = () => buildTimelineItemHtml(item, record);
+    assert.match(markup(), /Несохранённые файлы/);
+    assert.match(markup(), /Копия: Files:\nКоммит: HEAD\n\nФайлы:\nCandidate:  two spaces\n&lt;file&gt;/);
+    assert.match(markup(), /aria-expanded="true"/);
+    assert.equal(item.fetchedFull, english);
+    assert.equal(JSON.stringify(snapshot), source);
+    record.expandedLineKeys.clear();
+    assert.match(markup(), /Путей: 2\./);
+    applyPayload({ language: 'en' });
+    assert.match(markup(), /2 recorded file paths\./);
+    assert.equal(record.items[0], item);
 });
 
 test('the remainder sentence is terminated before the existing task-time note', () => {
@@ -136,14 +189,19 @@ test('the remainder sentence is terminated before the existing task-time note', 
 });
 
 for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay' : 'live terminal'} keeps Done and a visible remainder`, async () => {
+    const previous = currentPayload();
+    applyPayload({ language: 'en' });
+    const requests = [];
     const rows = [
         { task_id: id, chat_id: 1, role: 'system', is_progress: true, content: 'Saving the candidate', ts: '2026-10-25T12:00:00Z' },
         { ...detail(fact()), chat_id: 1, role: 'system', system_type: 'task_summary', content: 'Finished.',
-            task_terminal_status: 'completed', ts: '2026-10-25T12:01:00Z' },
+            task_terminal_status: 'completed', ts: '2026-10-25T12:01:00Z', terminal_time: { source: 'unknown' } },
     ];
-    const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () =>
-        String(url).startsWith('/api/tasks/') ? detail(fact())
-            : String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: replay ? rows : [] } : { active_direct_turns: [] } }));
+    const { prior, mount } = installDom(async (url) => {
+        requests.push(String(url));
+        return { ok: true, json: async () => String(url).startsWith('/api/tasks/') ? detail(fact())
+            : String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: replay ? rows : [] } : { active_direct_turns: [] } };
+    }, { windowEvents: true, timelineText: true });
     const handlers = new Map();
     let instance;
     try {
@@ -158,7 +216,41 @@ for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay
         assert.equal(card.querySelector('[data-live-phase]').textContent, 'Done');
         const activity = card.querySelector('[data-live-activity]');
         assert.match(activity.textContent, /2 uncommitted files remain in the saved candidate/);
+        const disclosure = card.querySelector('[data-live-disclosure]');
+        if (card.dataset.expanded !== '1') disclosure.listeners.get('click')[0]({ detail: 0 });
+        assert.equal(disclosure.getAttribute('aria-expanded'), 'true');
         const timeline = card.querySelector('[data-live-timeline]');
         assert.equal(timeline.children.filter(node => node.dataset.liveLineKey === `candidate-remainder-${id}`).length, 1);
-    } finally { instance?.destroy(); restoreDom(prior); }
+        const terminal = timeline.children.find(node => node !== timeline.querySelector(`[data-live-line-key="candidate-remainder-${id}"]`)
+            && node.querySelector('.chat-live-line-title')?.textContent === 'Done');
+        const title = terminal.querySelector('.chat-live-line-title');
+        const time = terminal.querySelector('.chat-live-line-time'), timeText = time?.textContent;
+        const body = () => terminal.querySelector('.chat-live-line-body');
+        assert.match(body().textContent, /2 uncommitted files remain in the saved candidate\.\s+Task end time not recorded/);
+        const chip = card.querySelector('[data-live-phase]'), expanded = card.dataset.expanded;
+        const readCount = requests.length;
+        applyPayload({ language: 'ru', entries: { 'code:task.headline.done': { text: 'Готово' },
+            'Task status: {status}': { text: 'Статус: {status}' }, 'Uncommitted files': { text: 'Несохранённые файлы' },
+            '{n} uncommitted files remain in the saved candidate': { text: 'В сохранённой копии осталось файлов: {n}' },
+            'Saving the candidate': { text: 'Do not translate the author' } } });
+        assert.equal(card.querySelector('[data-live-phase]'), chip);
+        assert.equal(chip.textContent, 'Готово');
+        assert.equal(chip.getAttribute('aria-label'), 'Статус: Готово');
+        assert.equal(card.dataset.finished, '1');
+        assert.equal(card.dataset.expanded, expanded);
+        assert.equal(disclosure.getAttribute('aria-expanded'), 'true');
+        assert.ok(timeline.children.includes(terminal));
+        assert.equal(terminal.querySelector('.chat-live-line-title'), title);
+        assert.equal(title.textContent, chip.textContent);
+        assert.equal(terminal.querySelector('.chat-live-line-time'), time);
+        assert.equal(time?.textContent, timeText);
+        assert.match(activity.textContent, /осталось файлов: 2\./);
+        assert.match(body().textContent, /осталось файлов: 2\.\s+Task end time not recorded/);
+        assert.ok(timeline.children.some(node => node.querySelector('.chat-live-line-title')?.textContent === 'Saving the candidate'));
+        applyPayload({ language: 'en' });
+        assert.equal(title.textContent, 'Done');
+        assert.match(activity.textContent, /2 uncommitted files remain/);
+        assert.match(body().textContent, /2 uncommitted files remain/);
+        assert.equal(requests.length, readCount);
+    } finally { instance?.destroy(); applyPayload(previous); restoreDom(prior); }
 });

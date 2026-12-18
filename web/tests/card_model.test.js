@@ -6,13 +6,16 @@
 // contract's shapes; geometry and the real page are covered by the browser tests.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords } from '../modules/card_model.js';
+import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel, followCardCatalogue, leadView, openCardModel, paintCardModel, refusalWords, resayCardModel } from '../modules/card_model.js';
+import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 import { cardFaceSourcePrefix, describeRoute, buildModelIndex } from '../modules/chat_model_routes.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { applyCardWorkViews, emptyWorkState, reconcileWorkState, workModelControl } from '../modules/work_status.js';
 import { confirmRecipients } from '../modules/recipient_disclosure.js';
+import { clockTime } from '../modules/utils.js';
+import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { modelSheetOutline, modelSheetRows, stubDocument } from './composer_controls_fixture.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
@@ -20,6 +23,7 @@ const OPUS = 'anthropic::claude-opus-5.5';
 const GLM = 'z-ai/glm-5.3';
 const route = (model, local = false) => ({ model, use_local: local });
 const lead = (model, basis, extra = {}) => ({ ...route(model), basis, ...extra });
+const todayAt0214 = () => new Date().setHours(2, 14, 0, 0);
 const STANDARD = { main: '', default: 'standard' };
 const CATALOG = {
     model_sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }],
@@ -91,7 +95,7 @@ function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATA
                 : { ok: true, task_id: taskId, applied: 'next_step', lead: lead(act.model || ASTRA, act.action === 'follow' ? 'main' : 'owner') };
         },
     };
-    const paint = (view) => paintCardModel(record, view && { target: 't1', main: route(ASTRA), since: '', queued: false, ...view }, deps);
+    const paint = (view) => paintCardModel(record, view && { target: 't1', main: route(ASTRA), queued: false, ...view }, deps);
     const part = () => model.children.find((node) => node.classList.contains('card-model')) || null;
     const fact = () => part()?.querySelector('.card-model-fact') || null;
     // A part's words as a reader gets them; the name is its visible spans, joined by their own (no-break) separators.
@@ -215,7 +219,7 @@ test('an accepted cited primary awaiting its first call is named as pending, not
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
         'Model for this work · follows Main · → glm-5.3 at the next step · you asked for it');
     assert.equal(c.popup().querySelector('.card-model-cited').textContent, cited.text);
-    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary, pending: route(GLM), cause: 'auth_error' }), since: '02:14' });
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary, pending: route(GLM), cause: 'auth_error' }), sinceMs: todayAt0214() });
     assert.equal(c.said('why'), '');
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent,
         'fallback from Settings · claude-opus-5.5 · since 02:14 · → glm-5.3 at the next step · Sign-in required · you asked for it');
@@ -477,6 +481,34 @@ test('unchanged why and pending word nodes stay mounted across repaints', () => 
     assert.equal(c.part().querySelector('.card-model-pending').children[0], words, 'unchanged words stay mounted');
 });
 
+test('a late dictionary updates the model face without a next-step act or sheet replacement', async () => {
+    const previous = currentPayload(), c = card();
+    try {
+        c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }) });
+        const button = c.fact();
+        const words = c.part().querySelector('.card-model-pending').children[0];
+        assert.equal(c.said('why'), 'you chose it');
+        const handle = openCardModel(c.record);
+        await flush();
+        const popup = handle.popup;
+        const before = structuredClone(c.reads);
+        applyPayload({ language: 'ru', entries: { 'code:model.basis.owner': { text: 'ты выбрал' },
+            'code:model.card.aria_role': { text: 'модель этой работы' },
+            '→ {model} at the next step': { text: 'Следом {model}' } } });
+        withPassiveLookups(() => resayCardModel(c.record));
+        assert.equal(c.fact(), button);
+        assert.equal(c.said('name'), 'glm-5.3');
+        assert.equal(c.said('why'), 'ты выбрал');
+        assert.match(c.record.leadModelDetail, /z-ai\/glm-5.3 · ты выбрал$/);
+        assert.match(button.getAttribute('aria-label'), /ты выбрал, модель этой работы$/);
+        assert.match(words.textContent, /^Следом .*gpt-6-astra/);
+        assert.equal(words, c.part().querySelector('.card-model-pending').children[0]);
+        assert.equal(handle.popup, popup);
+        assert.deepEqual(c.reads, before);
+        assert.deepEqual(c.calls, []);
+    } finally { closeCardModel(); applyPayload(previous); }
+});
+
 test('the fact is a button where the server offers the model control and plain text where it does not', () => {
     const c = card();
     c.paint({ lead: lead(GLM, 'owner') });
@@ -514,7 +546,7 @@ test('a fallback is amber and a follower is not; amber ends when the server\'s f
     assert.equal(c.fact().classList.contains('btn-ghost'), true);
     assert.equal(c.fact().classList.contains('btn-warn'), false);
     assert.equal(c.part().dataset.basis, 'main');
-    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'), since: 5 }), since: '02:14' });
+    c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'), since: 5 }), sinceMs: todayAt0214() });
     assert.equal(c.fact().classList.contains('model-fallback'), true);
     assert.equal(c.fact().classList.contains('btn-warn'), true, 'pressable fallback switches to btn-warn');
     assert.equal(c.fact().classList.contains('btn-ghost'), false);
@@ -834,7 +866,7 @@ test('a fallback\'s popover offers Return, Wait and Keep, each its own act', asy
     const fell = lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner'), since: '2026-11-11T02:14:00Z', cause: 'auth_error' });
     for (const [action, toast] of [['return', APPLIED_WORDS.next_step], ['wait', 'Waits for glm-5.3: no paid calls until it answers.'],
         ['keep', 'Stays on claude-opus-5.5: your choice from now on.']]) {
-        c.paint({ lead: fell, since: '02:14' });
+        c.paint({ lead: fell, sinceMs: todayAt0214() });
         c.fact().click();
         await flush();
         assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Left glm-5.3 at 02:14 · Sign-in required');
@@ -845,7 +877,7 @@ test('a fallback\'s popover offers Return, Wait and Keep, each its own act', asy
         assert.deepEqual(c.calls.at(-1), ['t1', { action }]);
         assert.deepEqual(c.toasts.at(-1), [toast, 'ok']);
     }
-    c.paint({ lead: { ...fell, primary: lead(ASTRA, 'main') }, since: '02:14' });
+    c.paint({ lead: { ...fell, primary: lead(ASTRA, 'main') }, sinceMs: todayAt0214() });
     c.fact().click();
     await flush();
     assert.deepEqual(c.acts()[0], ['return', 'Return to Main', 'gpt-6-astra · at the next step'], 'a work that followed Main returns to Main');
@@ -1417,13 +1449,14 @@ const work = (extra = {}) => ({ work_id: 'w1', room: 42, name: 'Fix the parser',
     episode: { task_id: 't1', live: true }, activity: 'working', transition: 'none', call: '', because: [], tails: [], live: true,
     turn: [], release: 'none', members: { ids: ['t1'] }, controls: [], since: 1, confirmed: true, mark: 'moving', ...extra });
 const body = (extra = {}) => ({ supervisor_ready: true, works_complete: true, works: [], rooms: {}, main_route: route(ASTRA), ...extra });
-function liveCard(t) {
-    const doc = stubDocument();
-    doc.body = doc.createElement('body');
+function liveCard(t, doc = stubDocument()) {
+    doc.body ||= doc.createElement('body');
     // The line's own writer (chat_activity.js) escapes through the page's document.
-    const prior = globalThis.document;
-    globalThis.document = doc;
-    t.after(() => { globalThis.document = prior; });
+    if (globalThis.document !== doc) {
+        const prior = globalThis.document;
+        globalThis.document = doc;
+        t.after(() => { globalThis.document = prior; });
+    }
     const model = doc.createElement('div');
     model.className = 'chat-live-model';
     model.hidden = true;
@@ -1460,6 +1493,26 @@ test('a card shows its work\'s published fact, pressable only with the offered c
     assert.equal(c.part(), null);
     assert.equal(c.model.hidden, true);
     assert.match(c.meta.innerHTML, /glm-5\.3/, 'the line names the model again, as today');
+});
+
+test('a mounted fallback date and accessible name follow the language before another work poll', (t) => {
+    const previous = currentPayload(), { prior } = installDom(), c = liveCard(t, document);
+    const since = new Date(2020, 10, 11, 2, 14).getTime();
+    const payload = body({ works: [work({ controls: [{ action: 'model', target: 't1' }],
+        lead: lead(OPUS, 'fallback', { since: since / 1000, role: 'fallback:0', primary: lead(ASTRA, 'main') }) })] });
+    try {
+        const en = clockTime(since);
+        c.read(payload);
+        const button = c.part().querySelector('.card-model-fact');
+        assert.ok(c.name().endsWith(`claude-opus-5.5 since ${en}`));
+        applyPayload({ language: 'ru', entries: { 'since {time}': { text: 'с {time}' } } });
+        const ru = clockTime(since);
+        assert.notEqual(ru, en, 'the month in the retained instant must change, not just the since-template');
+        withPassiveLookups(() => resayCardModel(c.record));
+        assert.ok(c.name().endsWith(`claude-opus-5.5 с ${ru}`));
+        assert.equal(c.part().querySelector('.card-model-fact'), button);
+        assert.ok(button.getAttribute('aria-label').includes(`claude-opus-5.5 с ${ru}`));
+    } finally { applyPayload(previous); restoreDom(prior); }
 });
 
 test('a direct turn\'s card takes its fact from its activity row; a Main portal shows none', (t) => {

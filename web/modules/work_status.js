@@ -26,7 +26,7 @@ import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
     TASK_CONTROL_TRIGGER_LABEL, createTaskResumeButton, createTaskCloseButton, closeExpiredOffer, deadlineExpiredWord,
     hurryTaskAction, isRootTaskRow, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumePending, resumeTaskAction,
-    taskControlActions, taskControlBusy,
+    taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
@@ -337,12 +337,16 @@ export function behindWords(work = {}) {
     return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane: fmt('the folder {path}', { path: String(behind.folder) }) });
 }
 
+function workTimeMs(at) {
+    const ms = Number.isFinite(Number(at)) ? Number(at) * 1000 : Date.parse(String(at ?? ''));
+    return ms && Number.isFinite(ms) ? ms : null;
+}
+
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
  *  so an old one never reads as today's; '' when there is none. It is the chat's one compact clock (utils.js
  *  clockTime: the 24-hour day, the interface language), so a Pause's time reads as the row and the menu beside it do. */
 export function clock(at) {
-    const ms = Number.isFinite(Number(at)) ? Number(at) * 1000 : Date.parse(String(at ?? ''));
-    return ms && Number.isFinite(ms) ? clockTime(ms) : '';
+    return clockTime(workTimeMs(at));
 }
 
 /** A held work's latest refused Resume (`last_resume`, work_stop.last_resume on the server) as its line's last clause,
@@ -357,10 +361,10 @@ export function resumeAttemptClause(attempt) {
 }
 
 /** The same attempt with the door's own words after its clause (the card's details, Main's owner-action message):
- *  a host sentence, read in the install's language by its exact text (`tx`). */
+ *  read an exact dictionary entry when available, without submitting the recorded reason for translation. */
 export function resumeAttemptWords(attempt) {
     const clause = resumeAttemptClause(attempt);
-    const text = clause ? tx(attempt.text) : '';
+    const text = clause ? tx(attempt.text, '', { passive: true }) : '';
     return text ? `${clause}: ${text}` : clause;
 }
 
@@ -587,6 +591,16 @@ function projectedCardView(work, member, census = true) {
     };
 }
 
+// The look's lifetime is the projection's. Dropping it on a new child frame drops its source too.
+const workSources = new WeakMap();
+export function resayCardWorkView(record) {
+    const source = workSources.get(record.workLook);
+    if (!source) return;
+    // Only translate an existing view. A census, a portal or an unconfirmed episode may own the chip instead.
+    const view = record.workView && projectedCardView(source, record.isSubagent, false);
+    applyCardWorkLook(record, source, view);
+}
+
 // What waits in the work, said as the room says it: the chip's name names that, never only "something".
 function applyCardWorkLook(record, subject, view) {
     const note = amberNote(turnAmber(subject?.turn));
@@ -595,6 +609,7 @@ function applyCardWorkLook(record, subject, view) {
     const changed = JSON.stringify([view, look]) !== JSON.stringify([record.workView || null, record.workLook || null]);
     record.workView = view;
     record.workLook = look;
+    if (look) workSources.set(look, subject);
     return changed;
 }
 
@@ -653,7 +668,7 @@ export function applyCardWorkViews(records, state) {
         if (lead) {
             const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
             paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
-                main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
+                main: state.main, queued: work?.activity === 'queued', sinceMs: workTimeMs(lead.since),
                 processing, tiers: state.tiers || null });
         } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
@@ -993,6 +1008,18 @@ function openCardControls(anchor, record, read, { stop, afterAction }) {
 
 let cardNameSeq = 0;
 
+/** Say the card's already-mounted buttons again; their authority, focus and listeners stay as they are. */
+export function resayWorkControls(record) {
+    const say = (button, label) => {
+        if (!button) return;
+        const words = label();
+        if (button.textContent !== words) button.textContent = words;
+    };
+    say(record?.cancelRunBtn, () => tx(TASK_CONTROL_TRIGGER_LABEL));
+    say(record?.resumeRunBtn, taskResumeLabel);
+    say(record?.closeRunBtn, taskCloseLabel);
+}
+
 /** Reconcile a card's Resume and Stop… doors in place from the same current offer each press will read. */
 export function syncCardControls(record, { read, actionsOf, stop, afterAction }) {
     if (!record?.root) return false;
@@ -1027,29 +1054,31 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
     }
     const existing = record.root.querySelector('[data-cancel-run]');
     if (!menu && (offer.work || !legacy)) {
-        if (!existing) return changed;
-        existing.remove(); record.cancelRunBtn = null;
-        return true;
+        if (existing) { existing.remove(); changed = true; }
+        record.cancelRunBtn = null;
+        resayWorkControls(record);
+        return changed;
     }
     if (existing) {
         record.cancelRunBtn = existing;
         if (record.finished) existing.disabled = false;
+        resayWorkControls(record);
         return changed;
     }
     const actions = actionsOf(record);
-    if (!actions) return changed;
+    if (!actions) { resayWorkControls(record); return changed; }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn btn-sm btn-default ui-hit-area';  // Resume or Continue stays the one primary.
     btn.dataset.cancelRun = '1';
-    btn.textContent = TASK_CONTROL_TRIGGER_LABEL;
     btn.addEventListener('click', (event) => {
         event.stopPropagation();
         if (btn.isConnected && !btn.disabled) openCardControls(btn, record, read,
             { stop: (action) => stop(record, action), afterAction });
     });
-    actions.appendChild(btn);
     record.cancelRunBtn = btn;
+    resayWorkControls(record);
+    actions.appendChild(btn);
     return true;
 }
 

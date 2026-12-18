@@ -26,6 +26,7 @@ import uvicorn
 
 from ouroboros import store_switch
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+from ouroboros.host_notice import SAVED_QUEUE_WORDS as _SAVED_QUEUE_WORDS
 from ouroboros.server_entrypoint import bound_service_socket, finish_admitted_start
 from ouroboros.server_liveness import BOOT, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
@@ -870,22 +871,6 @@ def restore_delegated_work(root, pending, waiting: "SavedQueueWait", stopping: C
                 return
     finally:
         waiting.release()
-
-
-# The phrase, then the owner's next step (``host_notice.STEPS``), for each saved-queue event the boot records in Main:
-# a cause only the owner ends, said as what this start met, the loss warning, and the read that closes them. A cause
-# Ouroboros retries by itself is the start status alone (DESIGN, Notifications): no history row outlives it (#5136).
-_SAVED_QUEUE_WORDS = {
-    "damaged": ("At start, work was held: the saved task queue was damaged and Emergency Stop could not be confirmed, "
-                "so the file was left unchanged.", "restore_saved_queue"),
-    "ambiguous": ("At start, work was held: the saved task queue contained an unresolved reference, so the file was "
-                  "left unchanged.", "restore_saved_queue"),
-    "newer": ("At start, work was held: the saved task queue was written by a newer version of Ouroboros, so the file "
-              "was left unchanged.", "update_ouroboros"),
-    "set_aside": ("The saved task queue is damaged. An exact copy was kept. If startup continues, work listed only in "
-                  "that file will not return.", ""),
-    "read": ("The saved task queue can be read again.", ""),
-}
 
 
 class SavedQueueWait:

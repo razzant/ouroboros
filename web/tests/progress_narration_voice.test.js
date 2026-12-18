@@ -486,7 +486,7 @@ test('a finished run\'s Details say the line its card says, not the cut its name
         f.handlers.get('log')(done('sched', { suggested_name: 'Weekly check', schedule_name: 'Weekly check', wake_summary: cut, wake_line: line }));
         assert.deepEqual([f.title('sched'), f.activity('sched')], ['Weekly check', line]);
         assert.match(f.card('sched').querySelector('[data-live-facts]').innerHTML,
-            /^<div class="chat-live-fact"><dt>In its words<\/dt><dd><span data-i18n-authored>Проверил оба формата, в т\. ч\. таблицы\.<\/span>/);
+            /^<div\b[^>]*\bdata-live-fact-key="wake"[^>]*><dt>In its words<\/dt><dd><span data-i18n-authored>Проверил оба формата, в т\. ч\. таблицы\.<\/span>/);
     } finally { f.close(); }
 });
 

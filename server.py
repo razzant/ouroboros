@@ -59,9 +59,9 @@ from ouroboros.server_process import (  # noqa: F401
     _request_restart_exit, _restart_requested,
     _supervisor_stop, _exit_signalled,
     _SignalStopServer,
-    capture_server_source_baseline, server_stop_cause, log, restart_gate_line, restored_queue_sentence,
+    capture_server_source_baseline, server_stop_cause, log, restart_notice, restored_queue_parts,
     FAULT_BUS_LOST, FAULT_LOOP_FAILED, bind_fault_exit, end_generation_on_fault, fault_cancel_reason,
-    fault_exit, held_saved_work_count, previous_fault_sentence, end_fault_held_runs, raise_open_file_limit,
+    fault_exit, held_saved_work_count, previous_fault_parts, end_fault_held_runs, raise_open_file_limit,
 )
 from ouroboros.server_routing_context import (  # noqa: F401
     _addressable_root_tasks,
@@ -357,7 +357,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         st = ctx.load_state()
         if getattr(bridge, "panic", None) is not None:
             bridge.panic.observe_owner(st)
-        from ouroboros.server_control import external_owner_binding
+        from ouroboros.server_control import command_line, external_owner_binding
 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
@@ -399,11 +399,12 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
 
         if is_external_transport and is_slash_command:
             if not external_identity_present:
-                reply("⚠️ Command ignored: this transport did not provide owner identity.", "failed")
+                reply(*command_line("⚠️ ", "failed", "command_ignored_no_identity", "Command ignored: this transport did not provide owner identity."))
                 continue
             if not ext_known:
-                reply("⚠️ Command ignored: the bound owner chat is unknown right now (runtime state "
-                      "is unavailable or recovering), so no command runs and no chat is registered.", "failed")
+                reply(*command_line("⚠️ ", "failed", "command_ignored_no_owner_chat",
+                                     "Command ignored: the bound owner chat is unknown right now (runtime state is unavailable or recovering), "
+                                     "so no command runs and no chat is registered."))
                 continue
             if owner_ext_id is None:
                 bound = {"ok": False}
@@ -421,19 +422,19 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                         bridge.panic.observe_owner(saved_owner)
                 except StateUnavailable:
                     pass
-                reply("✅ Owner chat registered. Send the command again to execute it." if bound["ok"] else
-                      "⚠️ Command ignored: the owner chat could not be registered right now.",
-                      "completed" if bound["ok"] else "failed")
+                reply(*(command_line("✅ ", "completed", "owner_chat_registered", "Owner chat registered. Send the command again to execute it.") if bound["ok"] else
+                         command_line("⚠️ ", "failed", "owner_chat_not_registered", "Command ignored: the owner chat could not be registered right now.")))
                 continue
             if bound_pair != (user_id, chat_id):
-                reply("⚠️ Command ignored: this transport is not the bound owner chat.", "failed")
+                reply(*command_line("⚠️ ", "failed", "command_ignored_other_chat", "Command ignored: this transport is not the bound owner chat."))
                 continue
 
         if lowered.startswith("/restart"):
-            reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")
+            body, said = restart_notice(REPO_DIR, DATA_DIR)
+            reply(body, "", said)
             ok, restart_msg = _perform_owner_restart(ctx, reply)
             if not ok:
-                reply("The restart was cancelled.", "failed", host_notice.fields("restart_cancelled", details=restart_msg))
+                reply(host_notice.fixed_source("restart_cancelled"), "failed", host_notice.fields("restart_cancelled", details=restart_msg))
                 continue
             _preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
@@ -456,9 +457,10 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 from supervisor.events_runtime_controls import owner_evolution_start
 
                 refusal = owner_evolution_start(objective, source="owner_chat")
-                reply(refusal.get("text") or "🧬 Evolution campaign: ON", "failed" if refusal else "completed", refusal)
+                reply(*((refusal["text"], "failed", refusal) if refusal else
+                        command_line("🧬 ", "completed", "evolution_campaign_on", "Evolution campaign: ON")))
             else:
-                reply(f"🧬 Evolution campaign: {_owner_evolution_stop(ctx, chat_id)}")
+                reply(*_owner_evolution_stop(ctx, chat_id, said=True))
         elif lowered.startswith("/bg"):
             parts = lowered.split()
             action = parts[1] if len(parts) > 1 else "status"
@@ -475,8 +477,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         elif lowered.startswith("/status"):
             from supervisor.state import status_text
 
-            status = status_text(ctx.WORKERS, ctx.PENDING, ctx.RUNNING)
-            reply(status)
+            reply(status_text(ctx.WORKERS, ctx.PENDING, ctx.RUNNING))
         else:
             _route_owner_message(
                 bridge,
@@ -727,21 +728,20 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         run_startup_phase(_loop_liveness, "startup:prune", lambda: _startup_prune_sweeps(recovery_report=recovered_files,
             saved_queue_gap=saved_queue.set_aside, preserve_task_sources=any(recovered_files[k] for k in ("unresolved", "protected", "errors"))))
 
-        previous_fault = previous_fault_sentence(held_saved_work_count(PENDING))  # the last generation's fault, if one
+        previous_fault = previous_fault_parts(held_saved_work_count(PENDING))  # the last generation's fault, if one
         if restored_pending > 0 or interrupted_running or previous_fault:
             st_boot = load_state()
             if st_boot.get("owner_chat_id"):
                 # The second clause states an INTENT, not an outcome: restore only fences an interrupted task with a
                 # durable cancel intent; cancellation custody writes its terminal a watchdog window later (task_lifecycle._INTENT_WATCHDOG_MIN_AGE_SEC).
-                notice = ["♻️"]
-                if restored_pending > 0:
-                    notice.append(restored_queue_sentence(restored_pending, PENDING, DATA_DIR))
+                parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
                 if interrupted_running:
                     count = len(interrupted_running)
-                    notice.append(f"Settling {count} task{'' if count == 1 else 's'} that "
-                                  f"{'was' if count == 1 else 'were'} still running when the server stopped.")
-                notice.extend(filter(None, [previous_fault, places.paused_places_sentence(DATA_DIR)]))
-                send_with_budget(int(st_boot["owner_chat_id"]), " ".join(notice), role="system", system_type="startup_notice")
+                    noun = "task that was" if count == 1 else "tasks that were"
+                    parts.append({"template": f"Settling {{n}} {noun} still running when the server stopped.", "values": {"n": count}})
+                text, meta = host_notice.composed("startup_restore", parts + previous_fault + places.paused_places_parts(DATA_DIR))
+                send_with_budget(int(st_boot["owner_chat_id"]), f"♻️ {text}", role="system", system_type="startup_notice",
+                                 progress_meta=meta)
         _startup_retired_settings_notice(settings)
         _startup_environment_review_notice()
         _startup_review_pool_notice(settings)
@@ -1024,12 +1024,13 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         context = SimpleNamespace(REPO_DIR=REPO_DIR, safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
                                   RUNNING=workers.RUNNING, kill_workers=workers.kill_workers)
         if reply is not None:
-            reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")
+            body, said = restart_notice(REPO_DIR, DATA_DIR)
+            reply(body, "", said)
         ok, message = _perform_owner_restart(context, reply)
         if not ok:
             log.error("Startup owner restart cancelled: %s", message)
             if reply is not None:
-                reply("The restart was cancelled.", "failed", host_notice.fields("restart_cancelled", details=message))
+                reply(host_notice.fixed_source("restart_cancelled"), "failed", host_notice.fields("restart_cancelled", details=message))
         return True
 
     return execute

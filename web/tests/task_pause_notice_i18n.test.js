@@ -97,10 +97,13 @@ test('the words a pause recorded stay as written on both paths; only the frame a
         assert.equal(hostSentenceText(SAID), shown);
         assert.equal(cardRowSummary(said, 'warn', said.ts).headline, shown);
         assert.equal(hostSentenceText(ENGLISH), ENGLISH, 'a press without words is still one exact sentence');
-        // A frame the memory lacks shows the English and reports the frame alone, never the author's words.
+        applyPayload({ language: 'ru', english: false, entries: { [FRAME]: { text: 'Задача на паузе: {{words}}.' } } });
+        assert.equal(hostSentenceText(SAID), SAID, 'old imported wording cannot hide the recorded words');
+        assert.equal(cardRowSummary(said, 'warn', said.ts).headline, SAID);
+        // Only the server's send offers the template. Replaying an older row is passive.
         applyPayload({ language: 'ru', english: false, entries: {} });
         assert.equal(hostSentenceText(SAID), SAID);
-        assert.ok(pendingMisses().includes(FRAME));
+        assert.ok(!pendingMisses().includes(FRAME));
         assert.ok(!pendingMisses().some((key) => key.includes('stop the export')));
         // Ouroboros's own sentence rides the same frame; the English reads exactly as stored.
         applyPayload({ language: 'en', english: true });

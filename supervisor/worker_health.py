@@ -18,7 +18,7 @@ import pathlib
 import time
 from typing import Any, Dict, List, Optional
 
-from ouroboros.host_notice import notice
+from ouroboros.host_notice import fixed_source, notice
 from ouroboros.model_wait import execution_close
 from ouroboros.outcomes import (
     EXECUTION_FAILED,
@@ -584,15 +584,11 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
     if budget_pausing:
-        reason_code, result_text = "worker_crash_budget_pausing", (
-            "Worker process died with budget-continuation evidence. The checkpoint was "
-            "incomplete, unreadable, or already consumed. Completed actions were not retried; "
-            "no exact continuation is available for this attempt.")
+        reason_code = "worker_crash_budget_pausing"
+        result_text = fixed_source(reason_code)
     elif replay_unsafe:
-        reason_code, result_text = "worker_crash_owner_wait", (
-            "Worker process died after an owner-wait checkpoint. Completed actions were not "
-            "retried; Continue starts a new work from this one's notes, and the saved state "
-            "goes after the days set in Keep finished work for.")
+        reason_code = "worker_crash_owner_wait"
+        result_text = fixed_source(reason_code)
     else:
         log.warning("Task %s exceeded crash retry limit (%d/%d) — marking failed",
                     task_id, attempt, _pool().QUEUE_MAX_RETRIES)
@@ -634,7 +630,7 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
     try:
         # A crash that exhausted its retries says so in words; its ids and exit code are the notice's details. Only that
         # ordinary crash offers a new try: past an owner-wait or budget checkpoint a repeat could redo completed actions.
-        user_msg = result_text if replay_unsafe else "The task failed because its worker process kept crashing."
+        user_msg = result_text if replay_unsafe else fixed_source("worker_crash_retry_exhausted")
         incident_task_id = str(task_id or "")
         _pool().send_with_budget(chat_id, user_msg, is_progress=True, task_id=incident_task_id, progress_meta={
             "task_incident": reason_code, "toast_once": f"{incident_task_id}:{reason_code}:{attempt}",

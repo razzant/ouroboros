@@ -608,8 +608,11 @@ def _deliver_to_reader(
     return ""
 
 
-def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
-    """The ``/evolve off`` stop transaction; returns the final status wording.
+def _owner_evolution_stop(ctx: Any, chat_id: int, *, said: bool = False) -> str | tuple[str, str, dict]:
+    """The ``/evolve off`` stop transaction; returns the final status wording, or with ``said`` the owner
+    command's reply: that wording under its mark, the terminal status the reply always carried (``completed``:
+    the stop's own report, complete or not, is a settled answer — an empty status would leave the owner's
+    submission and the operation views reading it as still open), and its notice.
 
     Cancels live evolution work BEFORE the terminal campaign close:
     ``complete_evolution_campaign`` runs the per-cycle worktree cleanup, which
@@ -619,14 +622,15 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
     intent, no terminal result and no ``task_done``, and a stop with still-live
     leftovers was declared clean.
     """
-    from supervisor.events_runtime_controls import owner_evolution_stop_controls
+    from supervisor.events_runtime_controls import _owner_evolution_stop_controls
 
     # The control half first (#1307): latch, durable campaign stop intent, state flags —
     # none of them waits for cancellation and none skips another's failure.
-    not_persisted = owner_evolution_stop_controls("disabled via owner chat")
+    persistence, values = _owner_evolution_stop_controls("disabled via owner chat")
     stop_incomplete = False
     try:
-        from supervisor.queue import evolution_stop_report, stop_evolution_tasks
+        from supervisor.evolution_lifecycle import evolution_stop_notices
+        from supervisor.queue import stop_evolution_tasks
         from ouroboros.post_task_evolution import drop_pending_request
 
         # Fast path: drop any queued post-task promotion so it cannot re-arm on
@@ -638,9 +642,9 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
         stopped = stop_evolution_tasks("disabled via owner chat")
         ctx.sort_pending()
         ctx.persist_queue_snapshot(reason="evolve_off")
-        stop_lines, stop_incomplete = evolution_stop_report(stopped)
-        for line in stop_lines:
-            ctx.send_with_budget(chat_id, line, role="system", system_type="evolution_notice")
+        stop_lines, stop_incomplete = evolution_stop_notices(stopped)
+        for line, meta in stop_lines:
+            ctx.send_with_budget(chat_id, line, role="system", system_type="evolution_notice", progress_meta=meta)
     except Exception:
         log.warning("Evolution stop transaction failed", exc_info=True)
         stop_incomplete = True
@@ -664,11 +668,14 @@ def _owner_evolution_stop(ctx: Any, chat_id: int) -> str:
             complete_evolution_campaign("disabled via owner chat", status="stopped")
     except Exception:
         log.warning("Failed to update evolution campaign state", exc_info=True)
-    if stop_incomplete:
-        return ("OFF (mode disabled) — but the stop is INCOMPLETE: see the "
-                "still-live task(s) above. The campaign stays open until they "
-                "settle. Post-task auto-evolution stays paused until /evolve start" + not_persisted)
-    return "OFF — post-task auto-evolution also paused until /evolve start" + not_persisted
+    template = ("OFF (mode disabled) — but the stop is INCOMPLETE: see the still-live task(s) above. The campaign "
+                "stays open until they settle. Post-task auto-evolution stays paused until /evolve start"
+                if stop_incomplete else "OFF — post-task auto-evolution also paused until /evolve start") + persistence
+    if said:
+        from ouroboros.server_control import command_line
+
+        return command_line("🧬 ", "completed", "evolution_campaign_off", "Evolution campaign: " + template, **values)
+    return template.format(**values)
 
 
 def _record_routing_receipt(

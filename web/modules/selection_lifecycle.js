@@ -141,7 +141,23 @@ export function keepSelection(doc) {
     return { active, caret, selection, ranges, endpoints, liveRanges };
 }
 
-const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
+function intactPoint(node, offset) {
+    const length = (node?.nodeValue ?? node?.data)?.length ?? node?.childNodes?.length;
+    return node?.isConnected && node.nodeType !== 10 && Number.isInteger(offset) && offset >= 0
+        && (length == null || offset <= length);
+}
+
+export const intactRange = ([start, from, end, to]) => intactPoint(start, from) && intactPoint(end, to);
+
+/** A saved range can outlive a rewrite; its coordinates, not just its nodes, must still exist. */
+export function rangeFromEndpoints(doc, pair) {
+    if (!intactRange(pair)) return null;
+    const [start, from, end, to] = pair;
+    const range = doc.createRange();
+    range.setStart(start, from); range.setEnd(end, to);
+    return range;
+}
+
 export function restoreSelection(doc, scope, saved, partial = false) {
     const { active, caret, selection, ranges, endpoints } = saved;
     if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
@@ -150,12 +166,11 @@ export function restoreSelection(doc, scope, saved, partial = false) {
     if (!connected.length) return;
     // Moving a selected node can collapse the old ranges. Restoration installs new ones.
     saved.liveRanges = null;
-    if (endpoints && typeof selection.setBaseAndExtent === 'function') return selection.setBaseAndExtent(...endpoints);
-    selection.removeAllRanges();
-    for (const [start, from, end, to] of connected) {
-        const range = doc.createRange();
-        range.setStart(start, from); range.setEnd(end, to); selection.addRange(range);
+    if (endpoints && intactRange(endpoints) && typeof selection.setBaseAndExtent === 'function') {
+        return selection.setBaseAndExtent(...endpoints);
     }
+    selection.removeAllRanges();
+    for (const pair of connected) selection.addRange(rangeFromEndpoints(doc, pair));
 }
 
 /** A focus or noncollapsed range in this scope, including a retained room selection. A range can cross a row without
@@ -164,10 +179,9 @@ export function heldWithin(scope, saved, retained) {
     const { active } = saved;
     const focused = active && scope.contains(active) ? active : null;
     const ranges = (saved.liveRanges ??= selectedRanges(saved.selection)).filter(range => !range.collapsed);
-    for (const [start, from, end, to] of (retained || []).filter(intactRange)) {
-        const range = scope.ownerDocument.createRange();
-        range.setStart(start, from); range.setEnd(end, to);
-        if (!range.collapsed) ranges.push(range);
+    for (const pair of retained || []) {
+        const range = rangeFromEndpoints(scope.ownerDocument, pair);
+        if (range && !range.collapsed) ranges.push(range);
     }
     const owned = ranges.filter(range => range.intersectsNode?.(scope));
     return focused || owned.length ? node => Boolean(node && (focused && node.contains(focused)
@@ -203,8 +217,9 @@ export function writeUnselected(node, state, onDomWrite, write, stale = () => fa
     const paint = () => {
         if (state.destroyed || stale() || node.isConnected === false) return stop();
         const selection = doc?.getSelection?.();
-        if (doc?.hidden || state.keptSelection?.() || (!selection?.isCollapsed && Array.from({ length: selection?.rangeCount || 0 },
-            (_, i) => selection.getRangeAt(i)).some(range => range.intersectsNode?.(node)))) {
+        const reaches = range => range && !range.collapsed && range.intersectsNode?.(node);
+        if (doc?.hidden || state.keptSelection?.() || (state.retainedRanges?.() || []).some(pair => reaches(rangeFromEndpoints(doc, pair)))
+            || (!selection?.isCollapsed && selectedRanges(selection).some(reaches))) {
             if (!state.deferred.has(stop)) {
                 state.deferred.add(stop);
                 for (const event of events) doc.addEventListener(event, paint);
@@ -266,19 +281,45 @@ function keptOffsets(before, after, from, to, startsInside) {
     return from < to ? [start, end] : [end, start];
 }
 
+/** A keyed batch sampled selection before its first write. Rebase that snapshot and any retained room ranges as
+ * each selected text changes, so its later restoration does not undo the linguistic offset correction. */
+export function rebaseSelectionText(node, value, saved, retained) {
+    const before = node.nodeValue ?? node.data;
+    const adjust = (pair, starts = pair[0] === node) => {
+        const [first, from, last, to] = pair;
+        if (first !== node && last !== node) return;
+        if ((first === node && (from < 0 || from > before.length)) || (last === node && (to < 0 || to > before.length))) return;
+        const [a, b] = keptOffsets(before, value, first === node ? from : null, last === node ? to : null, starts);
+        pair[1] = a ?? from;
+        pair[3] = b ?? to;
+    };
+    if (saved?.endpoints) adjust(saved.endpoints, saved.ranges[0]?.[0] === node);
+    for (const pair of saved?.ranges || []) adjust(pair);
+    for (const pair of retained || []) adjust(pair);
+}
+
 /** Write `value` as the one line of text `node` shows, in place (docs/DESIGN.md principle 6: fresh data rewrites only
  *  what changed and holds the reading place): an equal line is not written again, and while the document's one
  *  selection has an end in its text node, that end keeps the words it held, never an old character index. Other
  *  content is replaced whole. */
-export function writeTextInPlace(node, value) {
+export function writeTextInPlace(node, value, retained) {
     if (node.textContent === value) return;
     const leaf = node.firstChild;
     if (leaf?.nodeType !== 3 || node.childNodes.length !== 1) { node.textContent = value; return; }
-    writeTextNodeInPlace(leaf, value, node.ownerDocument);
+    writeTextNodeInPlace(leaf, value, node.ownerDocument, retained);
+}
+
+/** Reword a leading line while keeping its adjacent links or action buttons. */
+export function writeLeadingText(node, value, retained) {
+    if (!node) return;
+    const first = node.firstChild;
+    if (first?.nodeType === 3) writeTextNodeInPlace(first, value, node.ownerDocument, retained);
+    else if (!first) writeTextInPlace(node, value, retained);
+    else if (value) node.insertBefore(node.ownerDocument.createTextNode(value), first);
 }
 
 /** The same write for a Text beside other retained children, e.g. a headline's status mark. */
-export function writeTextNodeInPlace(leaf, value, doc = leaf.ownerDocument) {
+export function writeTextNodeInPlace(leaf, value, doc = leaf.ownerDocument, retained) {
     const before = leaf.data;
     if (before === value) return;
     const selection = doc?.getSelection?.();
@@ -286,6 +327,7 @@ export function writeTextNodeInPlace(leaf, value, doc = leaf.ownerDocument) {
     const at = selection?.anchorOffset, to = selection?.focusOffset;
     const held = selection?.rangeCount === 1 && (anchor === leaf || focus === leaf);
     const startsInside = held && anchor !== focus && selection.getRangeAt?.(0)?.startContainer === leaf;
+    if (retained?.length) rebaseSelectionText(leaf, value, null, retained);
     leaf.data = value;
     if (!held) return;
     const [base, extent] = keptOffsets(before, value, anchor === leaf ? at : null, focus === leaf ? to : null, startsInside);

@@ -1,23 +1,14 @@
-// The shared task control menu used by Chat live cards and the Activity tab:
-// "Wrap up" (soft finalize-then-stop), "Hurry up" (typed task-local hurry
-// control, never a chat message), "Pause"/"Resume" (root-only, whole tree; the
-// request_id survives uncertain or latch_pending replies until a confirmed
-// Pause or Resume retires it), "Stop earlier attempt" (a work's earlier
-// Continue attempt that still owns live helpers) and "Stop now" (hard stop).
-// Dismissing the menu continues the run. While a cancel intent is pending, the
-// only offered action is "Stop now", the monotonic escalation of the same
-// durable stop intent; "Hurry up" is refused then and never offered.
-//
-// Which actions a work offers is the server's decision (`/api/state` works,
-// work_status.js lays them on this menu); endpoints, stop policy, request-id
-// retry and verbatim refusals are shared.
+// Chat and Activity share controls from /api/state via work_status.js, endpoints, retries and verbatim refusals.
+// Wrap up finalizes before stopping; Hurry up is a task control. Pending cancellation offers only Stop now,
+// escalating the same intent. Stop earlier attempt reaches helpers the prior attempt still owns after Continue.
+// Root Pause/Resume keep their request id through uncertain or latch_pending replies until confirmation.
 
 import { cancelTask, closeExpiredTask, hurryTask, pauseTask, resumeTask } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { haptic } from './haptics.js';
 import { formatUsd } from './storage_format.js';
 import { showToast } from './toast.js';
-import { fmt, tr, translateNow, tx } from './i18n.js';
+import { fmt, sentence, tr, translateNow, tx, withPassiveLookups } from './i18n.js';
 import { bindScrollFade, restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
 import { popupScrollBody } from './ui_interactions.js';
 
@@ -28,23 +19,13 @@ export const ACTION_RESUME = 'resume';
 export const ACTION_STOP_EARLIER = 'stop_earlier';
 export const ACTION_STOP_NOW = 'stop_now';
 
-// Logical slots that may host multiple independent cycles (v6.82: shared so
-// control eligibility and the chat card layer read the same truth). A
-// consciousness wake-up is NOT one of them: it is an ordinary direct turn with
-// its own task id and its own durable result.
+// Slots reused across cycles. A consciousness wake has its own id and result.
 export const REUSABLE_TASK_IDS = new Set(['active']);
 
 /**
- * v6.82 (P5): may this live card offer the stop/hurry control?
- * Card shape alone cannot answer it — a subagent narration replayed without
- * its lineage would mint a root-shaped card with a live Cancel. So eligibility
- * requires the supervisor's host-attested `cancelable` marker or current census on
- * top of the structural gates: a ROOT (non-subagent) card, not a reusable
- * slot, not finished, not converted into a project chip. The marker is stamped
- * from the ONE ownership seam the cancel endpoint itself consults — a pooled
- * root's RUNNING row, or the in-process direct-chat turn (which has no queue
- * row but is stopped cooperatively through the same owner mailbox) — so a
- * card that shows the control is a task the endpoint will actually stop.
+ * A replayed child without lineage can look like a root. Require `cancelable` or a current census as well:
+ * the supervisor checks the same RUNNING root or direct chat turn as the cancel endpoint. Direct turns
+ * have no queue row and stop cooperatively through their owner mailbox.
  */
 export function cancelRunEligibility({
     groupId = '', isSubagent = false, finished = false, cancelable = false, converted = false,
@@ -68,6 +49,8 @@ const resumeReads = new Set();
 // (`taskControlBusy`, which a menu reads) or the reconciling read its answered Resume still awaits.
 export const resumePending = (taskId) => taskControlBusy(taskId) || resumeReads.has(String(taskId || '').trim());
 export const resumeEligible = (taskId, canResume) => Boolean(canResume?.()) && !resumePending(taskId);
+export const taskResumeLabel = () => tr('task.control.resume', 'Resume');
+export const taskCloseLabel = () => tr('task.control.close_expired', 'Close');
 
 // The direct button and the menu use the same request owner. Only a work's Resume control enables this door
 // (the server offers it where the Resume door accepts now); the caller re-checks that control on click.
@@ -78,7 +61,7 @@ export function createTaskResumeButton(taskId, { canResume, onSettled = () => {}
     // Resume is the one primary of a paused card (its Stop… beside it stays neutral).
     button.className = 'btn btn-sm btn-primary ui-hit-area';
     button.dataset.resumeRun = '1';
-    button.textContent = tr('task.control.resume', 'Resume');
+    button.textContent = taskResumeLabel();
     button.addEventListener('click', async (event) => {
         event.stopPropagation();
         if (!resumeEligible(taskId, canResume)) return;
@@ -122,7 +105,7 @@ export function createTaskCloseButton(taskId, { tokenNow, onSettled, nameId = ''
     button.className = 'btn btn-sm btn-default ui-hit-area';
     button.dataset.closeExpiredRun = '1';
     if (nameId) button.setAttribute('aria-describedby', nameId);
-    button.textContent = tr('task.control.close_expired', 'Close');
+    button.textContent = taskCloseLabel();
     button.addEventListener('click', async (event) => {
         event.stopPropagation();
         const token = tokenNow?.();
@@ -134,7 +117,7 @@ export function createTaskCloseButton(taskId, { tokenNow, onSettled, nameId = ''
     return button;
 }
 
-// Frozen owner wording (Q2/HQ1) — exact strings, never localized/reworded here.
+// Frozen English source wording (Q2/HQ1); render it through the seam inside the menu.
 // "Stop earlier attempt" stops what still runs of a held Continue's earlier attempt; the Continue itself stays.
 export const TASK_CONTROL_LABELS = Object.freeze({
     [ACTION_FINALIZE]: 'Wrap up',
@@ -374,7 +357,7 @@ export function membershipGapWords(gaps, action) {
  *  row, has no other on-screen home (docs/DESIGN.md: a warning whose line is its only home stays). */
 export function announceMembershipGap(gaps, action, toast = showToast) {
     const words = membershipGapWords(gaps, action);
-    if (words) toast(words, 'warn', { ttl: 0, dismissLabel: 'Dismiss notice' });
+    if (words) toast(words, 'warn', { ttl: 0, dismissLabel: 'Dismiss notice', translate: false });
     return words;
 }
 
@@ -389,25 +372,27 @@ async function resumeWithoutUnknown(id, refusal, { resume, askOwner }) {
     const starts = blockers.some((b) => b.kind === 'delegated_run' && b.choice_id);
     // `read_only`: custody proved each earlier request read-only; whether it started is still unknown.
     const readOnly = starts && blockers.every((b) => !(b.kind === 'delegated_run' && b.choice_id) || b.read_only === true);
-    const facts = heldWorkFacts(blockers, Infinity);
     const one = named.length === 1;  // one decision in all: said in the singular, whatever it names
-    const confirmed = await askOwner({
-        title: one ? 'Resume without this result?' : 'Resume without these results?',
-        body: starts ? `Resume the saved task ${id} without waiting for the listed ${one ? 'result' : 'results'}? `
-            + (readOnly ? `${one ? 'The earlier request was' : 'The earlier requests were'} read-only, without permission `
-                + `to change files; ${one ? 'its' : 'their'} work may still be running or spending money. `
-                : 'The delegated work may still be running, changing files or spending money. ')
-            + `Resuming will not send ${one ? 'this request' : 'these requests'} again. `
-            + 'Your decision is recorded in the task history.'
-            : `${facts.charAt(0).toUpperCase()}${facts.slice(1)}. If you resume, ${one ? 'this call is' : 'these calls are'} `
-            + `never run again, whatever ${one ? 'it' : 'they'} changed outside stays as it is, `
-            + 'and your decision is recorded on the task.',
-        details: { open: true, summary: one ? 'Inspect the request' : `Inspect all ${named.length} requests`,
-            rows: blockers.map((b) => ({ label: `Task ${b.task_id}`,
-                value: b.kind === 'delegated_run' && b.choice_id ? `Start request ${b.invocation_id}`
-                    : `${heldWorkFacts([b])} (${b.operation_id || b.attempt_id || b.receipt_id})` })) },
-        confirmLabel: 'Resume anyway',
+    const compose = () => ({
+        body: starts ? [fmt(one ? 'Resume the saved task {id} without waiting for the listed result?'
+            : 'Resume the saved task {id} without waiting for the listed results?', { id }),
+            tx(!readOnly ? 'The delegated work may still be running, changing files or spending money.' : one
+                ? 'The earlier request was read-only, without permission to change files; its work may still be running or spending money.'
+                : 'The earlier requests were read-only, without permission to change files; their work may still be running or spending money.'),
+            tx(one ? 'Resuming will not send this request again.' : 'Resuming will not send these requests again.'),
+            tx('Your decision is recorded in the task history.')].join(' ')
+            : fmt(one ? 'Held work: {facts}. If you resume, this call is never run again, whatever it changed outside stays as it is, and your decision is recorded on the task.'
+                : 'Held work: {facts}. If you resume, these calls are never run again, whatever they changed outside stays as it is, and your decision is recorded on the task.',
+                { facts: heldWorkFacts(blockers, Infinity, { localized: true }) }),
+        details: { open: true, summary: one ? 'Inspect the request' : 'Inspect all {n} requests',
+            summaryParams: one ? null : { n: named.length },
+            rows: blockers.map((b) => ({ label: fmt('Task {id}', { id: b.task_id }), authored: true,
+                value: b.kind === 'delegated_run' && b.choice_id ? fmt('Start request {id}', { id: b.invocation_id })
+                    : `${heldWorkFacts([b], 3, { localized: true })} (${b.operation_id || b.attempt_id || b.receipt_id})` })) },
+        confirmLabel: tx('Resume anyway'),
     });
+    const confirmed = await askOwner({ title: one ? 'Resume without this result?' : 'Resume without these results?',
+        ...compose(), composed: true, recompose: () => withPassiveLookups(compose) });
     return confirmed ? resume(id, { accept_unknown: named, reason: starts
         ? `The owner accepted that the listed ${one ? 'start' : 'starts'} may still be working or spending money.`
         : `The owner resumed without ${one ? 'this result' : 'these results'}.` })
@@ -424,32 +409,36 @@ export function resumeAcceptedWords(ack) {
     const hold = ack?.project_admission_hold;
     const held = typeof hold?.explanation === 'string' && hold.explanation ? hold.explanation
         : typeof hold?.label === 'string' && hold.label ? `${hold.label}.` : '';
-    const earlier = heldWorkFacts(ack?.blockers) || 'earlier work is not proven settled';
-    const words = ack?.held && held ? `Resume accepted. It waits for the earlier attempt's work: ${earlier}. ${held}`
-        : ack?.held ? `Resume accepted; it starts by itself when the earlier attempt's work finishes: ${earlier}.`
-        : held ? `Resume accepted. ${held}`
-        : ack?.tree_only ? 'Resumed. Ouroboros or you choose which subagents continue.'
-        : ack?.late_phase ? 'Resuming: the work left after the delivered answer continues.'
-        : 'Resuming: the task returns to the queue.';
+    const earlier = ack?.held ? heldWorkFacts(ack.blockers, 3, { localized: true }) || tx('earlier work is not proven settled') : '';
+    const words = ack?.held && held ? fmt("Resume accepted. It waits for the earlier attempt's work: {earlier}. {hold}", { earlier, hold: held })
+        : ack?.held ? fmt("Resume accepted; it starts by itself when the earlier attempt's work finishes: {earlier}.", { earlier })
+        : held ? fmt('Resume accepted. {hold}', { hold: held })
+        : ack?.tree_only ? tx('Resumed. Ouroboros or you choose which subagents continue.')
+        : ack?.late_phase ? tx('Resuming: the work left after the delivered answer continues.')
+        : tx('Resuming: the task returns to the queue.');
     // A consciousness wake held at its daily share goes on with the room this Resume gave it (`consciousness_resume`),
     // and the total budget, its own limit beside the allowance, may leave less of it now (`available_now_usd`).
     const more = ack?.consciousness_resume?.additional_usd;
     if (typeof more !== 'number' || !Number.isFinite(more) || more < 0) return words;
     const now = ack.consciousness_resume.available_now_usd;
-    const narrower = typeof now === 'number' && Number.isFinite(now) && now >= 0 && now < more
-        ? `; ${now > 0 ? formatUsd(now) : 'none'} of it is available now under the total budget` : '';
-    return `${words} ${more > 0 ? `It may spend up to ${formatUsd(more)} more of the consciousness allowance${narrower}.`
-        : 'The consciousness allowance gives it nothing more, so it may pause again.'}`;
+    const amount = formatUsd(more);
+    const allowance = more === 0 ? tx('The consciousness allowance gives it nothing more, so it may pause again.')
+        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the total budget.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
+            : fmt('It may spend up to {amount} more of the consciousness allowance.', { amount });
+    return `${words} ${allowance}`;
 }
 
 /** A refused Resume: the server names it (replay_unsafe, fence missing, not budget-paused, a wake's money refusals:
  *  `work_stop.resume_outcome`, the one owner of those words), said verbatim instead of a generic failure, and a held
  *  Continue's observed blockers as facts (#1721). */
 export function resumeRefusalWords(exc) {
-    const facts = heldWorkFacts(exc?.body?.blockers);
-    const message = exc?.body?.cause && exc.body.message ? tx(exc.body.message) : exc?.body?.message;
-    return facts ? `Resume refused: ${facts}.${exc.body.action === 'wait_or_stop_the_previous_work'
-        ? ' Wait for that work or stop it.' : ''}` : message || `Resume refused: ${exc?.message || exc}`;
+    const { blockers, action, error, message, project_admission_hold: hold } = exc?.body || {};
+    const facts = heldWorkFacts(blockers, 3, { localized: true });
+    if (facts) return fmt(action === 'wait_or_stop_the_previous_work'
+        ? 'Resume refused: {facts}. Wait for that work or stop it.' : 'Resume refused: {facts}.', { facts });
+    // Resume's typed error envelope supplies the host sentence. Free-form messages and project-hold detail stay literal.
+    if (message) return (typeof error === 'string' && error && !hold ? sentence(message) : null) || message;
+    return fmt('Resume refused: {reason}', { reason: exc?.message || exc });
 }
 
 /**
@@ -497,7 +486,7 @@ export async function resumeTaskAction(taskId, { resume = resumeTask, toast = sh
         if (ack === KEPT_PAUSED) return;
         if (ack?.ok !== true) throw new Error('Resume acknowledgement is unknown; retry this action.');
         pauseRequestIds.delete(id);
-        toast(resumeAcceptedWords(ack), 'info');
+        toast(resumeAcceptedWords(ack), 'info', { translate: false });
         announceMembershipGap(ack.membership_gaps, 'resume', toast);  // read from the Pause's current record
     } catch (exc) {
         // Handled here, never rethrown: the menu callback is fire-and-forget.
@@ -508,7 +497,7 @@ export async function resumeTaskAction(taskId, { resume = resumeTask, toast = sh
         const refused = (status >= 400 && status < 500) || (status === 503 && exc?.body?.resume_refused === true);
         toast(refused ? resumeRefusalWords(exc)
             : tx('The Resume outcome is unknown; read the task.'),
-            refused ? 'error' : 'muted');
+            refused ? 'error' : 'muted', { translate: false });
     } finally {
         release();
         resumeReads.add(id);
@@ -707,30 +696,17 @@ function watchTaskControlMenu(anchor, menu, body) {
     const isCurrentMenu = () => openMenu === menu && openTrigger === anchor;
     let openedAt = anchor.getBoundingClientRect();
     let moveFrame = 0;
-    const unmoved = () => {
-        const now = anchor.isConnected && anchor.getBoundingClientRect();
-        return Boolean(now) && ['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5);
-    };
-    // Its owner's repaint can move the trigger without a scroll or a resize (a row above re-worded, its own words
-    // re-wrapped): the menu follows it there, the new place the one a later scroll is measured from. A trigger the
-    // repaint hid closes it here; one it dropped is no longer inside its view, so its observer closes it a frame later,
-    // as everywhere. While a scroll's frame is still to measure the trigger, that frame decides: the repaint never moves
-    // its base and so never absorbs a scroll that moved the trigger.
-    // A primary press anywhere on the menu holds it where it was pressed until that press ends (released, cancelled,
-    // lost with the window) and through its click: the browser's click then lands where the press was, on the item
-    // pressed or, after a drag out, on none, and the menu moves after it (DESIGN principle 6). Any other pointer or
-    // button leaves the menu's layout free. A focused item the reader could see stays clear of the fade when the menu
-    // gets shorter; one they scrolled out of sight stays where they left it.
-    let pressId = null, heldPlace = false, releaseTimer = 0, press = null;
+    const sameBox = (now, was) => ['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - was[edge]) < 0.5);
+    const unmoved = () => anchor.isConnected && sameBox(anchor.getBoundingClientRect(), openedAt);
+    // Follow a repainted anchor without absorbing a scroll whose frame is still due. During a primary press
+    // and its click, hold both placement and words: a longer label can move the next item inside a fixed menu.
+    let pressId = null, heldPlace = false, heldWords = false, releaseTimer = 0, pressedBoxes = null;
     const place = () => {
         const focused = body.contains(document.activeElement) ? document.activeElement : null;
         const box = focused && body.getBoundingClientRect(), at = focused?.getBoundingClientRect();
         const seen = Boolean(focused) && at.top >= box.top && at.bottom <= box.bottom;
         const before = body.clientHeight;
-        const pressedAt = press && [menu.offsetLeft, menu.offsetTop, body.scrollTop];
-        if (!positionTaskControlMenu(anchor, menu, body)) return;
-        if (seen && body.clientHeight < before) revealPastFade(body, focused);
-        if (pressedAt && [menu.offsetLeft, menu.offsetTop, body.scrollTop].some((value, i) => value !== pressedAt[i])) press.moved = true;
+        if (positionTaskControlMenu(anchor, menu, body) && seen && body.clientHeight < before) revealPastFade(body, focused);
     };
     refitMenu = () => {
         if (!isCurrentMenu() || moveFrame || unmoved()) return;
@@ -743,16 +719,16 @@ function watchTaskControlMenu(anchor, menu, body) {
         window.clearTimeout(releaseTimer);  // a newer press holds the place an earlier release would have moved
         releaseTimer = 0;
         pressId = event.pointerId;
-        press = { item: event.target.closest('.task-control-item'), moved: false };
+        pressedBoxes = Array.from(body.children, item => [item, item.getBoundingClientRect()]);
     };
     const settle = (delay = 0) => {
         pressId = null;
         window.clearTimeout(releaseTimer);
         releaseTimer = window.setTimeout(() => {
             releaseTimer = 0;
-            if (!heldPlace) return;
+            if (!isCurrentMenu()) return;
+            if (heldWords) resay(); else if (heldPlace) place();
             heldPlace = false;
-            if (isCurrentMenu()) place();
         }, delay);
     };
     // A mouse clicks in the release task. A tap can hit-test in a later task; keep the menu still for that click.
@@ -764,11 +740,12 @@ function watchTaskControlMenu(anchor, menu, body) {
     const onEnd = (event) => {
         if (event.type === 'click') {
             if (!menu.contains(event.target)) return;
-            // After a move a late click must not run a neighbour; without a move, native tap adjustment still applies.
-            if (press?.moved && event.detail && event.target.closest('.task-control-item') !== press.item) event.stopPropagation();
+            // A delayed tap is safe only while the actual item boxes still match the press. Keyboard activation
+            // and native tap adjustment in a still menu do not need a new gesture.
+            if (event.detail && pressedBoxes?.some(([item, was]) => !sameBox(item.getBoundingClientRect(), was))) event.stopPropagation();
         }
         if (pressId !== null || releaseTimer) settle();
-        press = null;
+        pressedBoxes = null;
     };
     menu.addEventListener('pointerdown', onPress);
     document.addEventListener('pointerup', onRelease, true);
@@ -798,6 +775,16 @@ function watchTaskControlMenu(anchor, menu, body) {
     };
     document.addEventListener('scroll', closeForViewportChange, true);
     window.addEventListener('resize', closeForViewportChange);
+    const resay = () => {
+        if (pressId !== null || releaseTimer) { heldWords = true; return; }
+        heldWords = false;
+        for (const item of body.querySelectorAll('[data-task-control]')) {
+            const words = tx(TASK_CONTROL_LABELS[item.dataset.taskControl], '', { passive: true });
+            if (item.textContent !== words) item.textContent = words;
+        }
+        place();
+    };
+    window.addEventListener('ouro:language-changed', resay);
 
     const observer = new IntersectionObserver((entries) => {
         if (!isCurrentMenu()) return;
@@ -821,6 +808,7 @@ function watchTaskControlMenu(anchor, menu, body) {
         observer.disconnect();
         document.removeEventListener('scroll', closeForViewportChange, true);
         window.removeEventListener('resize', closeForViewportChange);
+        window.removeEventListener('ouro:language-changed', resay);
     };
 }
 
@@ -943,7 +931,7 @@ export function openTaskControlMenu(anchor, {
         item.className = `task-control-item${action === ACTION_STOP_NOW ? ' danger' : ''}`;
         item.dataset.taskControl = action;
         item.setAttribute('role', 'menuitem');
-        item.textContent = TASK_CONTROL_LABELS[action];
+        item.textContent = tx(TASK_CONTROL_LABELS[action]);
         if (busy) item.disabled = true;
         item.addEventListener('click', (event) => {
             event.stopPropagation();
