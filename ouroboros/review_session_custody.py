@@ -235,7 +235,6 @@ def checkpoint_pending_invocation(
             cause += f"; cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}"
         state.pop("pending_invocation_id", None)
         state.pop("service_gap", None)  # the gap its start recorded leaves the shared cell with its token
-        state.pop("turn_sources", None)
         if isinstance(exc, ReservedReviewSlotRefused):
             refusal = ReviewRouteUnavailable(
                 f"the delegated review invocation was refused by its reserved commit-review slot ({exc}); "
@@ -461,8 +460,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_live_join import recorded_live_review_attempt
     from ouroboros.review_operation import START_UNBOUND, _row_actor
-    from ouroboros.review_session_usage import (claim_failure_details, join_pending_source_delivery,
-                                                prompt_page_delivery, recorded_source_delivery)
+    from ouroboros.review_session_usage import claim_failure_details, join_service_gap, recorded_source_delivery
 
     operation_id = str(row.get("operation_id") or "")
     attach_only = attach_only or bool(subject_error)
@@ -482,8 +480,6 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if not current or tokens != {token} or invocation_mismatch(current, expected, set()):
             raise ReviewRouteUnavailable("the original start does not belong to this review operation",
                                          code="review_recovery_request_mismatch")
-        if request.surface == "plan_review":  # the exact invocation is known even if the claim already closed
-            owned = prompt_page_delivery(current.get("work_order_source_request"))
         claimed = opted_in(current)
         if current.get("state") == "pending" and attach_only:
             state = "in_flight"  # retain the original operation even if the attach or its acknowledgement fails
@@ -526,7 +522,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             if claimed and read["action"] == "invocation_closed":
                 actor = claim_closure_actor(slot, operation_id, row, words(read), read.get("claim_resolution"),
                                             code=read["reason"], reset_at=read.get("reset_at", ""))
-                return False, join_pending_source_delivery(actor, owned)
+                return False, join_service_gap(actor, owned)
             if facts := read.get("claim_resolution") or facts:
                 reason = f"{reason}. {words(read)}" if subject_error else words(read)
             if not claimed and read["reason"] in NO_REPLAY:
@@ -537,7 +533,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if getattr(exc, "engine_claim", "") in {"refused", "unsent"}:
             actor = claim_closure_actor(slot, operation_id, row, str(exc), getattr(exc, "claim_resolution", None),
                                         code=exc.code, reset_at=getattr(exc, "reset_at", ""))
-            return False, join_pending_source_delivery(actor, owned)
+            return False, actor
     except Exception:
         pass
     finally:
@@ -553,7 +549,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         actor.usage.update(engine_claim="accepted" if facts.get("accepted_as") else "unknown", **review_cost_gap(facts))
         actor.failure_details.update(claim_failure_details(actor.usage))
         with_transport_status(actor, None, recorded_failure=current.get(CLAIM_FAILURE))
-    return False, join_pending_source_delivery(actor, owned)
+    return False, join_service_gap(actor, owned)
 
 
 def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subject_error="", decision_attempt=None):
@@ -731,7 +727,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
         _attach_only_run, _row_actor)
     from ouroboros.review_seat_outcome import raise_review_read_contention
     from ouroboros.review_session_usage import (bound_run_pending, claim_failure_details, join_pending_source_delivery,
-                                                recorded_source_delivery)
+                                                prompt_page_delivery, recorded_source_delivery)
 
     if not opted_in(record) or record.get("state") == "started":
         return None
@@ -764,7 +760,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
             record.get("state") == "failed_definite" and CLAIM in record and record[CLAIM] is None and not facts):
         actor = claim_closure_actor(slot, operation_id, row, words({**read, "action": "invocation_closed"}), facts,
                                     code=read.get("reason") or "engine_claim_not_issued", reset_at=read.get("reset_at", ""))
-        return join_pending_source_delivery(actor, gap if facts else {}), COLLECTED if facts else NEVER_DISPATCHED
+        return join_pending_source_delivery(actor, gap if facts else prompt_page_delivery(gap)), COLLECTED if facts else NEVER_DISPATCHED
     accepted = bool((facts or {}).get("accepted_as"))
     actor = with_transport_status(_row_actor(slot, operation_id, row, state="custody_lost" if accepted else "in_flight",
                                              reason=words({**read, "claim_resolution": facts})), delivery_status,
@@ -899,10 +895,9 @@ def never_handed_off(root: Any, invocation: Any) -> bool:
     return record.get("state") == "pending" and record.get("handoff") == HANDOFF_UNSENT
 
 
-def review_start_failure(exc, root, invocation, end, *, recovering, claimed, attempted, run_id, state=None):
+def review_start_failure(exc, root, invocation, end, *, recovering, claimed, attempted, run_id):
     from ouroboros.delegate_resume import StartHeld
     from ouroboros.owner_pause import OwnerPauseRefused
-    from ouroboros.review_session_usage import prompt_page_delivery
 
     unknown = claimed and not run_id and (attempted or isinstance(exc, StartHeld))
     fate = getattr(exc, "engine_claim", "") or ("unknown" if unknown and not never_handed_off(root, invocation) else "")
@@ -915,9 +910,6 @@ def review_start_failure(exc, root, invocation, end, *, recovering, claimed, att
             wrapped = paused_review_launch(exc, root, invocation, end, recovering=recovering or bool(fate))
         wrapped.engine_claim, wrapped.claim_resolution = fate, getattr(exc, "claim_resolution", None)
         exc = wrapped
-    # A definite closure clears the pending cell; its settled row still owes the Plan layout fact.
-    if not run_id and state and state.get("pending_invocation_id") and (page := prompt_page_delivery(state)):
-        exc.delegated_usage = {"review_source_delivery": page}
     return exc, fate
 
 
@@ -1537,7 +1529,6 @@ def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[st
     if definite:
         state.pop("pending_invocation_id", None)
         state.pop("service_gap", None)  # with its token; an unknown start keeps both
-        state.pop("turn_sources", None)
     elif invocation_id:
         state["pending_invocation_id"] = invocation_id
     return definite

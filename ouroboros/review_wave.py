@@ -311,11 +311,11 @@ def hold_unsaved_answer(entry, slot, actor, exc, *, save, publish, result_queue)
 
 def relay_answer(entry, slot, *, request_save=False):
     """Read a returned seat without filesystem I/O, including when its save is still in progress: a pending row
-    then keeps the held answer's ids, start's bare ``service_gap`` code and Plan prompt page, never the answer itself."""
+    then keeps the held answer's ids and its start's bare ``service_gap`` code, never the answer itself."""
     from ouroboros.review_operation import stamp_review_controller
     from ouroboros.review_records import ReviewActorRecord
     from ouroboros.review_custody import _ACTIVE_LOCK
-    from ouroboros.review_session_usage import pending_source_delivery
+    from ouroboros.review_session_usage import service_gap_delivery
 
     with _ACTIVE_LOCK:
         actor = entry.actor
@@ -324,15 +324,13 @@ def relay_answer(entry, slot, *, request_save=False):
             entry.save_requested.set()
     if ready:
         return copy.deepcopy(actor)
-    binding = dict(actor.recovery_binding or entry.recovery_binding)
     actor = ReviewActorRecord(slot.slot_id, slot.model, "error", operation_id=entry.operation_id,
                               operation_state="in_flight", awaiting_since=entry.started_at, late_result_pending=True,
-                              recovery_binding=binding,
+                              recovery_binding=dict(actor.recovery_binding or entry.recovery_binding),
                               prompt_ref=dict(actor.prompt_ref),
                               usage={**{key: actor.usage[key] for key in ("pending_invocation_id", "delegated_run_id")
                                         if actor.usage.get(key)},
-                                     **pending_source_delivery(actor.usage.get("review_source_delivery"),
-                                         include_prompt_page=binding.get("surface") == "plan_review")},
+                                     **service_gap_delivery(actor.usage.get("review_source_delivery"))},
                               error="The reviewer answered, but saving its answer failed. "
                                     "The answer stays in this process for a save-only retry. Collect the same review.")
     stamp_review_controller(actor, entry)

@@ -432,9 +432,10 @@ def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
         return paged_review_text(original, source, label=f"review {key}", delegated=True), source, ""
     path = str((Path(store) if store else task_artifact_dir_path(source["data_root"], task_id)) / source["path"])
     if local:
+        name = Path(path).name
         try:
             placed = plan_work_copy(source["data_root"], task_id, workspace or request["scope"]["root"],
-                                    Path(path).name, raw)
+                                    {name: raw}).get(name)
         except PLAN_WORK_COPY_ERRORS as exc:
             raise ReviewRouteUnavailable(f"Oversized review {key} could not be placed where the work engine reads it: "
                                          f"{type(exc).__name__}: {exc}", code="degraded_source_unreachable") from exc
@@ -447,22 +448,26 @@ def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
 # The task-held session scratch (``session_scratch_owners/plan-sources``) that carries a Plan's sources into a managed
 # deployment's work domain, beside a delegate's ``inputs-<invocation>`` (``delegate_readonly_inputs._work_delivery``).
 PLAN_SOURCES_KEY = "plan-sources"
-# What ``plan_work_copy`` raises when its bytes cannot be placed (``work_domain`` refusals, unsettled or timed-out
-# placements among them); a Stop is not one of them.
+# What ``plan_work_copy`` raises when its bytes cannot be placed (``work_domain`` refusals, the executor's own refused
+# start among them, unsettled or timed-out placements, a task id no drive holds); a Stop is not one of them.
 PLAN_WORK_COPY_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
 
 
-def plan_work_copy(data_root: Any, task_id: str, execution: Any, name: str, data: bytes) -> str:
+def plan_work_copy(data_root: Any, task_id: str, execution: Any, members: Dict[str, bytes]) -> Dict[str, str]:
     """Under a managed deployment (``work_domain``), where a Plan session seat runs on the work engine and never
-    reaches this computer's task store: ``data`` as ``name`` in a new folder of its own inside the task's
-    ``plan-sources`` session scratch under ``staging_root``, and that file's path. ``""`` unmanaged: the session reads
-    the task's own file. The scratch is the one a delegate's managed inputs use: made apart from ``execution`` (the
-    seat's scope), held by the task's drive, retired with the task by the custody pass. A copy is never rewritten
-    under a reader, and nothing goes into a project or a seat's copy."""
+    reaches this computer's task store: each of ``members`` (file name to bytes) in one new folder inside the task's
+    ``plan-sources`` session scratch under ``staging_root``, sent in one import, and each name's path there. ``{}``
+    unmanaged: the session reads the task's own file. The scratch is the one a delegate's managed inputs use: made
+    apart from ``execution`` (the seat's scope), held by the task's drive, retired with the task by the custody pass.
+    A copy is never rewritten under a reader, and nothing goes into a project or a seat's copy. A start the executor
+    refused before it ran (an unproven ``network: none`` among them) is ``WorkDomainRefused``; a Stop
+    (``CommandAdmissionClosed``) and any other error pass as they are."""
     from ouroboros import work_domain
 
-    if not work_domain.managed():
-        return ""
+    if not members or not work_domain.managed():
+        return {}
+    from ouroboros.task_results import validate_task_id
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
     from ouroboros.workspace_preflight import (
         SESSION_SCRATCH_DIRNAME,
         _note_open_scratch,
@@ -470,13 +475,19 @@ def plan_work_copy(data_root: Any, task_id: str, execution: Any, name: str, data
         _session_scratch,
     )
 
-    execution = work_domain.settle(execution)
-    owner = _owned_directory(data_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, PLAN_SOURCES_KEY), execution)
-    folder = _session_scratch(owner, execution)
-    _note_open_scratch(data_root, task_id, PLAN_SOURCES_KEY, owner)
-    member = f"{uuid.uuid4().hex[:16]}/{name}"
-    work_domain.import_tree(folder, [(member, data, 0o644)])
-    return str(folder / member)
+    task_id = validate_task_id(task_id)  # before any folder or note names it
+    try:
+        execution = work_domain.settle(execution)
+        owner = _owned_directory(data_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, PLAN_SOURCES_KEY), execution)
+        folder = _session_scratch(owner, execution)
+        _note_open_scratch(data_root, task_id, PLAN_SOURCES_KEY, owner)
+        stem = uuid.uuid4().hex[:16]
+        work_domain.import_tree(folder, [(f"{stem}/{name}", data, 0o644) for name, data in members.items()])
+    except RuntimeError as exc:
+        if isinstance(exc, CommandAdmissionClosed) or getattr(exc, "process_not_started", None) is not True:
+            raise
+        raise work_domain.WorkDomainRefused(f"the work engine refused the copy before starting it: {exc}") from exc
+    return {name: str(folder / stem / name) for name in members}
 
 
 def _fit_remote_result_turn(request, original, render, facts):

@@ -45,6 +45,7 @@ from ouroboros.delegate_custody_usage import (
     ReviewAttemptCosts, observe_failed_review_send, observe_session_usage, run_names, session_model_delta,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
+from ouroboros.helper_receipt import service_gap_fact
 from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
@@ -71,8 +72,7 @@ from ouroboros.review_session_preparation import (
     render_review_session_prompt, review_rejoin_prompt, sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
-from ouroboros.review_session_usage import (pending_custody_facts, pending_delivery_fields, prompt_page_delivery,
-                                             review_event_identity, session_custody_attribution,
+from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
                                              session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain,
                                              combined_session_usage as _combined_session_usage)
 if TYPE_CHECKING:  # annotations only — importing the substrate here would cycle
@@ -735,7 +735,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
             delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
-            state.update(pending_delivery_fields(source_request, include_prompt_page=surface == "plan_review"))
+            state.update(service_gap_fact(source_request))
             shape = recorded_review_shape(run_request)  # replay original rights and checking copy
             if shape.investigation:
                 checking["custody"] = {k: str(record.get(k) or "") for k in ("authority_source", "execution_root", "target_root")}
@@ -835,8 +835,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 if not requested:  # no POST was sent, but a False write may still have landed
                     raise ReviewRouteUnavailable("the durable start-request row could not be written; the delegated "
                                                  "review session was NOT started", code="start_request_row_unwritable")
-                state.update(pending_delivery_fields(delivery_facts, include_prompt_page=surface == "plan_review"),
-                             pending_invocation_id=invocation_id)
+                state.update(pending_invocation_id=invocation_id, **service_gap_fact(delivery_facts))
+                if surface == "plan_review" and (delivery_facts.get("turn_sources") or {}).get("prompt"):
+                    state["paged_invocation"] = invocation_id
                 checkpoint_pending_invocation(
                     checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
                     state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
@@ -924,7 +925,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             if use_thread:
                 thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
                     continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
-        for key in ("pending_invocation_id", "delegated_run_id", "service_gap", "turn_sources"):
+        for key in ("pending_invocation_id", "delegated_run_id", "service_gap"):  # the gap leaves with its token
             state.pop(key, None)
         if run_state != "succeeded":
             raise stopped_review_failure(gateway, run_id, detail, summary)
@@ -954,7 +955,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     except BaseException as failure:
         registry_preparation.close()
         exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
-                                         claimed=claimed, attempted=start_attempted, run_id=run_id, state=state)
+                                         claimed=claimed, attempted=start_attempted, run_id=run_id)
         if start_attempted:
             exc.delegated_start_attempted = True
         if unrequested:  # fresh preparation only: no paid stamp or START_REQUESTED write
@@ -1286,8 +1287,6 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             if started:
                 self._session_usage = dict(getattr(exc, "delegated_usage", None) or session_usage_facts(self._run_id))
                 observe_session_usage(self.usage_observer, {**self._session_usage, "cost": None})
-            elif (page := (getattr(exc, "delegated_usage", None) or {}).get("review_source_delivery")):
-                self._session_usage["review_source_delivery"] = page
             self._session_usage["checking_evidence"] = getattr(exc, "checking_evidence", None) or {}  # this attempt's own
             if not self._retry_state.get("pending_invocation_id") or getattr(exc, "code", "") == "review_continuation_handoff_unknown":
                 self._settled_failure = exc
@@ -1303,10 +1302,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         run_id = self._run_id or str(getattr(failure, "delegated_run_id", "") or "")
         pending = str(self._retry_state.get("pending_invocation_id") or "")
         evidence = self._session_usage.get("checking_evidence")  # the last attempt's own, settled or pending
-        custody = session_failure_identity(self._session_usage) if run_id else pending_custody_facts(self._retry_state)
-        if not run_id and (page := prompt_page_delivery(self._session_usage.get("review_source_delivery"))):
-            custody.setdefault("review_source_delivery", {}).update(page)
-        return {**custody,
+        return {**(session_failure_identity(self._session_usage) if run_id else pending_custody_facts(self._retry_state)),
                 "delegated_run_started": bool(run_id), "delegated_run_id": run_id,
                 "pending_invocation_id": pending, **({"checking_evidence": evidence} if isinstance(evidence, dict) and evidence else {}),
                 **({"review_continuations": self._session_usage["review_continuations"]}

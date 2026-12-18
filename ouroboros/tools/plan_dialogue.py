@@ -106,34 +106,57 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
             "own_dialogue": own, "related_rooms": pointers, **({"owner_words": words} if words else {})}
 
 
-def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_root: str) -> dict:
-    """``manifest`` with what a session seat reads by file under a managed deployment, whose work engine never
-    reaches this computer's task store: the room snapshot and each retained exhibit get a copy there
-    (``review_session_preparation.plan_work_copy``) named by ``session_file``; one that cannot be placed carries
-    ``session_gap`` instead, which the seat's reading names. Unmanaged, or with no session seat (``session_root``
-    empty), it is returned as it is. ``file`` stays this computer's address, which other readers name."""
+def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_root: str, slots: Any) -> dict:
+    """``manifest`` with what the session seats among ``slots`` read by file under a managed deployment, whose work
+    engine never reaches this computer's task store: the room snapshot, and each retained exhibit when a read-only
+    seat reads it there (a writable one gets them through its checking instructions,
+    ``plan_packet.evidence_delivery``). Their stored bytes, verified against their refs, go once per distinct file
+    in one placement (``review_session_preparation.plan_work_copy``), named by ``session_file``; one that cannot be
+    read or placed carries ``session_gap`` instead, which the seat's reading names. Unmanaged, or with no session
+    seat, it is returned as it is. ``file`` stays this computer's address, which other readers name."""
     from ouroboros import work_domain
+    from ouroboros.tools.plan_packet import evidence_delivery
+    from ouroboros.tools.plan_review_runtime import slot_is_session
 
-    if not session_root or not work_domain.managed():
+    sessions = [slot for slot in slots if slot_is_session(slot)]
+    if not sessions or not work_domain.managed():
         return manifest
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.review_session_preparation import PLAN_WORK_COPY_ERRORS, plan_work_copy
 
-    def placed(item: dict, ref: dict) -> dict:  # the stored bytes, verified against their ref, whatever ``item`` holds
-        try:
-            name = pathlib.PurePosixPath(str(ref["path"])).name
-            data = read_actor_source_bytes(root, task_id, ref)
-            return {**item, "session_file": plan_work_copy(root, task_id, session_root, name, data)}
-        except PLAN_WORK_COPY_ERRORS as exc:  # a retained source that no longer verifies is one of them too
-            return {**item, "session_gap": f"no copy where the work engine reads: {type(exc).__name__}: {exc}"}
+    exhibits = any(evidence_delivery(slot) == "session" for slot in sessions)
 
-    copied = dict(manifest)
-    own = manifest.get("own_dialogue") or {}
-    if own.get("file") and isinstance(own.get("source_ref"), dict):
-        copied["own_dialogue"] = placed(own, own["source_ref"])
-    if manifest.get("attached"):
-        copied["attached"] = [placed(row, row["ref"]) if row.get("file") and isinstance(row.get("ref"), dict) else row
-                              for row in manifest["attached"]]
+    def gap(exc: BaseException) -> str:
+        return f"no copy where the work engine reads: {type(exc).__name__}: {exc}"
+
+    own, rows = manifest.get("own_dialogue") or {}, list(manifest.get("attached") or [])
+    items = {"own": (own, own.get("source_ref"))} if own.get("file") else {}
+    items.update({index: (row, row.get("ref")) for index, row in enumerate(rows) if exhibits and row.get("file")})
+    names, members, gaps = {}, {}, {}
+    for key, (_item, ref) in items.items():
+        if not isinstance(ref, dict):
+            continue
+        try:
+            names[key] = pathlib.PurePosixPath(str(ref["path"])).name  # it carries the digest: one file, one copy
+            if names[key] not in members:
+                members[names[key]] = read_actor_source_bytes(root, task_id, ref)
+        except PLAN_WORK_COPY_ERRORS as exc:  # a retained source that no longer verifies is one of them too
+            gaps[key] = gap(exc)
+    try:
+        placed = plan_work_copy(root, task_id, session_root, members)
+    except PLAN_WORK_COPY_ERRORS as exc:
+        placed = {}
+        gaps.update({key: gap(exc) for key in names if key not in gaps})
+    copied, done = dict(manifest), {}
+    for key, (item, _ref) in items.items():
+        if key in gaps:
+            done[key] = {**item, "session_gap": gaps[key]}
+        elif names.get(key) in placed:
+            done[key] = {**item, "session_file": placed[names[key]]}
+    if "own" in done:
+        copied["own_dialogue"] = done["own"]
+    if rows:
+        copied["attached"] = [done.get(index, row) for index, row in enumerate(rows)]
     return copied
 
 
@@ -266,16 +289,41 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         author = "the host's" if host_written_card(quiz) else "the asking task's"
         label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
-        files = ([str(f.get("name") or "attachment") for f in quiz.get("attachments") or [] if isinstance(f, dict)]
-                 if provenance else [])
-        chosen = (f"chose ({index + 1}) {options[index]}{label}"
-                  if isinstance(index, int) and 0 <= index < len(options)
+        # The council's view also keeps the answer's attachment facts: a file this work received by
+        # its name, a declaration whose file never arrived by the transport's own reason (the
+        # chat_uploads shapes: name and reason only, never a stored id, a path, a URL or contents).
+        # A reception the recorded facts do not state is never claimed; ordinary views keep the
+        # host frame's own words for every answer shape.
+        received: list[str] = []
+        missed: list[str] = []
+        if provenance:
+            from ouroboros.chat_uploads import DELIVERY_FAILURES, delivery_failure_line
+
+            for ordinal, ref in enumerate(quiz.get("attachments") or []):
+                if not isinstance(ref, dict):
+                    continue
+                name = str(ref.get("name") or "attachment")
+                if ref.get("unavailable") in DELIVERY_FAILURES and not ref.get("upload"):
+                    missed.append(delivery_failure_line(name, ref["unavailable"], ref.get("ordinal", ordinal), ref))
+                elif ref.get("unavailable"):
+                    missed.append(f"- {name}: unavailable ({ref['unavailable']})")
+                else:
+                    received.append(name)
+        pressed = isinstance(index, int) and 0 <= index < len(options)
+        files_only = bool(received or missed) and not quiz.get("comment") and not pressed
+        chosen = (f"chose ({index + 1}) {options[index]}{label}" if pressed
                   # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
-                  else f"answered with files only, no words and no offered option: {', '.join(files)}"
-                  if files and not quiz.get("comment")
+                  else f"answered with files only, no words and no offered option: {', '.join(received)}"
+                  if files_only and received
+                  else "answered without words or a choice; attachments unavailable"
+                  if files_only
                   else f'own answer: "{quiz.get("comment") or row.get("text") or ""}"')
         comment = str(quiz.get("comment") or "")
-        return f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and isinstance(index, int) else "")
+        # Beside a press or written words the answer's files are named by the host, never in owner words.
+        note = f"[answer attachments: {', '.join(received)}]" if received and not files_only else ""
+        return "\n".join(part for part in (
+            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and isinstance(index, int) else ""),
+            note, *missed) if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
     text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
@@ -590,8 +638,9 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             if post_bytes(tasks[sid]) > ENGINE_POST_BODY_BYTES:  # a wide known window can hold more than one POST
                 tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, ENGINE_POST_BODY_BYTES,
                                                               measure=post_bytes, room=room, at=task_seams)
+            # A seat without a copy where it runs is named no file it cannot reach: its gap says why.
             coverage[sid].update(window=resolved.sizing_source if known else "unknown",
-                                 file=own.get("session_file") or own.get("file") or "",
+                                 file=own.get("session_file") or ("" if own.get("session_gap") else own.get("file") or ""),
                                  **({"session_gap": own["session_gap"]} if own.get("session_gap") else {}))
             if bound:
                 coverage[sid]["input_limit"] = {**bound, "prompt_chars": session_chars(tasks[sid]),

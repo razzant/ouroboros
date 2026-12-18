@@ -123,23 +123,70 @@ def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
 
 def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_room_view_keeps_its_bytes():
     """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
-    read as their own answer. A card the host writes under the asking task (here a computer offer) said so on its
-    answer only. The council's view names both; an ordinary room view, an answer with words and an answer without
-    attachments keep their text."""
+    read as their own answer, naming the files itself — a file this work received by its name, a declaration whose
+    file never arrived by the transport's reason, so no reception is claimed the recorded facts do not state. The same
+    facts ride a press or written words; a card the host writes under the asking task (here a computer offer) said so
+    on its answer only. An ordinary room view, an answer with words and an answer without attachments keep their text."""
     from ouroboros.answer_facts import question_text
+    from ouroboros.chat_uploads import delivery_ref
     from ouroboros.tools.plan_dialogue import _quiz_text
 
     frame = "The owner answered with an attachment and no words, without choosing an offered option."
     files = {"quiz_id": "q3", "state": "answered", "options": ["Ship", "Wait"],
-             "attachments": [{"name": "deck.pdf", "path": "deck.pdf"}, {"name": "notes.md"}]}
+             "attachments": [{"name": "deck.pdf", "path": "uploads/deck.pdf"}, {"name": "notes.md"}]}
     answer = {"type": "quiz_answer", "text": frame, "quiz": files}
     council = _quiz_text(answer, provenance=True)
     assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
+    assert "uploads/" not in council  # a host path never rides the council's view
     assert _quiz_text(answer) == f'[answer q3] own answer: "{frame}"'
     worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
-    assert _quiz_text(worded, provenance=True) == _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
+    assert _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
+    assert _quiz_text(worded, provenance=True) == ('[answer q3] own answer: "See the deck."\n'
+                                                   "[answer attachments: deck.pdf, notes.md]")
     bare = {**answer, "quiz": {key: value for key, value in files.items() if key != "attachments"}}
     assert _quiz_text(bare, provenance=True) == f'[answer q3] own answer: "{frame}"'
+    # Only declarations of files that never arrived: no file is named as received.
+    never = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q5", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [delivery_ref({"name": "clip.mp4", "unavailable": "too_large",
+                                      "size": 30000000, "limit_bytes": 26214400}),
+                       delivery_ref({"name": "notes.md", "unavailable": "download_failed"})]}}
+    assert _quiz_text(never, provenance=True) == (
+        "[answer q5] answered without words or a choice; attachments unavailable\n"
+        "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
+        "limit_bytes=26214400, ordinal=0)\n"
+        "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=1)")
+    assert _quiz_text(never) == f'[answer q5] own answer: "{frame}"'
+    # Mixed beside no words: the received file is named, the never-received one keeps its reason and place.
+    mixed = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q6", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [{**delivery_ref({"name": "notes.md", "unavailable": "download_failed"}), "ordinal": 7},
+                        {"name": "deck.pdf", "mime": "application/pdf", "size": 1200}]}}
+    assert _quiz_text(mixed, provenance=True) == (
+        "[answer q6] answered with files only, no words and no offered option: deck.pdf\n"
+        "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=7)")
+    assert _quiz_text(mixed) == f'[answer q6] own answer: "{frame}"'
+    # A press beside mixed files: the choice, its words, the received file and the never-received one.
+    pressed = {"type": "quiz_answer", "text": "host frame", "quiz": {
+        "quiz_id": "q7", "state": "answered", "options": ["Ship", "Wait"],
+        "answered_index": 0, "comment": "After the tests.",
+        "attachments": [delivery_ref({"name": "clip.mp4", "unavailable": "too_large",
+                                      "size": 30000000, "limit_bytes": 26214400}),
+                        {"name": "deck.pdf", "mime": "application/pdf", "size": 1200}]}}
+    assert _quiz_text(pressed, provenance=True) == (
+        "[answer q7] chose (1) Ship (the choice is my human's; the option's words are the asking task's) "
+        '— "After the tests."\n'
+        "[answer attachments: deck.pdf]\n"
+        "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
+        "limit_bytes=26214400, ordinal=0)")
+    assert _quiz_text(pressed) == '[answer q7] chose (1) Ship — "After the tests."'
+    # A vanished upload is named and unavailable, still never a received file.
+    vanished = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q8", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [{"name": "gone.md", "unavailable": "missing"}]}}
+    assert _quiz_text(vanished, provenance=True) == (
+        "[answer q8] answered without words or a choice; attachments unavailable\n"
+        "- gone.md: unavailable (missing)")
     offer = {"quiz_id": "q4", "question": "Run the job once on this Mac?", "computer_offer": True,
              "options": [{"label": "Run once", "detail": "On this computer"}, {"label": "Not now"}]}
     asked = {"type": "quiz", "text": offer["question"], "quiz": offer}

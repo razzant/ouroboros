@@ -389,15 +389,16 @@ def handoff_owner_unproven(record: pathlib.Path, task: str) -> bool:
     return True
 
 
-def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path) -> bool:
+def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path, *, published: List[pathlib.Path] | None = None) -> bool:
     """Hand OWNER's record to the custody trash, then drop OWNER; False when no folder was there. The
     record file itself moves through the drive, private staging (published by the next pass after an
     interruption), then trash, byte for byte. Stage its source task's binding beside it before moving it.
     A child's Keep still counts an unaccepted handoff. Callers serialize relocation with that child's
-    custody lock. A failed binding or move leaves the record where it was."""
+    custody lock. A failed binding or move leaves the record where it was. An isolated caller without
+    a maintenance process can request its one published entry and run the remover on just that entry."""
     from ouroboros.force_remove import force_rmtree
     from ouroboros.session_scratch import has_record
-    from ouroboros.task_custody import _STAGING_DIR
+    from ouroboros.task_custody import _STAGING_DIR, _TRASH_DIR
     from ouroboros.utils import atomic_write_json, fsync_folder
 
     if not _plain_directory(owner):
@@ -416,6 +417,8 @@ def _retire_record(root: pathlib.Path, task_id: str, owner: pathlib.Path) -> boo
             force_rmtree(staged)  # it holds no record yet
             raise
         _publish_released(root, staged)
+        if published is not None:
+            published.append(root / _TRASH_DIR / staged.name)
     force_rmtree(owner)  # only its preparation lock is left; a survivor names no scratch
     return True
 

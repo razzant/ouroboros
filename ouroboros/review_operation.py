@@ -1252,8 +1252,14 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "No durable start request was found for this reviewer; the custody history cannot prove "
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
-        return _row_actor(slot, operation_id, row, state="not_dispatched",
-                          reason="The daemon definitively refused this reviewer's start."), NEVER_DISPATCHED
+        actor = _row_actor(slot, operation_id, row, state="not_dispatched",
+                           reason="The daemon definitively refused this reviewer's start.")
+        # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
+        from ouroboros.review_session_usage import prompt_page_delivery
+
+        if page := prompt_page_delivery(recorded_source_delivery(record)):
+            actor.usage["review_source_delivery"] = page
+        return actor, NEVER_DISPATCHED
     actor = with_transport_status(lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=(
         "A start was requested but no run was ever bound to it; its outcome stays unknown and it is never re-posted.")), delivery_status)
     actor.operation_state = "custody_lost"  # no worker to wait for; final collection can still close this as unknown

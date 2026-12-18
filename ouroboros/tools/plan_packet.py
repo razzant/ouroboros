@@ -128,6 +128,7 @@ def build_stable_prompt(
     architecture_locator: str = "docs/ARCHITECTURE.md",
     architecture_chapter_locators: Sequence[str] = (),
     governance_by_retrieval: bool = False,
+    managed_session: bool = False,
     design_nav_map: Optional[str] = None,
 ) -> str:
     """The byte-stable part of every delivery of one plan (role, checklist, reply
@@ -146,7 +147,7 @@ def build_stable_prompt(
             raise PlanPacketError("a body plan's pack requires BIBLE.md; none supplied")
         if not architecture_text:
             raise PlanPacketError("a body plan's pack requires ARCHITECTURE.md; none supplied")
-        if governance_by_retrieval:
+        if governance_by_retrieval and not managed_session:
             # The entrypoint of a chaptered book is its map and membership list; the book is its chapters.
             chapters = "".join(f"- `{locator}`\n" for locator in architecture_chapter_locators)
             parts.append(
@@ -166,6 +167,8 @@ def build_stable_prompt(
         if design_nav_map:
             parts.append("\n" + design_nav_map + "\n")
             parts.append(
+                "The work engine cannot read the serving checkout. Use attached DESIGN sections and name any gaps.\n"
+                if managed_session else
                 "Read relevant original DESIGN sections with your own tools.\n" if governance_by_retrieval else
                 "This participant has no repository tools: relevant DESIGN text must be attached as evidence; "
                 "a heading map is not those excerpts.\n"

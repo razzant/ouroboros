@@ -279,8 +279,9 @@ def _task_objective(ctx: Any) -> str:
     return objective
 
 
-def stable_prompts(*, body: bool, system_root: pathlib.Path) -> tuple[str, str]:
-    """The packet seat's and the retrieving seat's stable prompts from one governance capture."""
+def stable_prompts(*, body: bool, system_root: pathlib.Path, managed_session: bool = False) -> tuple[str, ...]:
+    """One governance capture: packet, retrieving and (only if needed) managed work engine.
+    The latter reads the serving books in its assignment, which the transport can itself page."""
     from ouroboros.tools.review_checklist import load_checklist_section
 
     try:
@@ -289,8 +290,11 @@ def stable_prompts(*, body: bool, system_root: pathlib.Path) -> tuple[str, str]:
         log.warning("Could not load the Plan Review Checklist section: %s", exc)
         checklist = ""
     pack = plan_packet.body_governance(system_root, _governance_text) if body else {}
-    return tuple(plan_packet.build_stable_prompt(checklist_section=checklist, body=body, governance_by_retrieval=by_retrieval,
-                                                 **pack) for by_retrieval in (False, True))
+    layouts = [(False, False), (True, False)]
+    if body and managed_session:
+        layouts.append((True, True))
+    return tuple(plan_packet.build_stable_prompt(checklist_section=checklist, body=body, governance_by_retrieval=retrieve,
+                                                 managed_session=managed, **pack) for retrieve, managed in layouts)
 
 
 def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -373,11 +377,12 @@ class PreparedAsk:
 
 def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mapping[str, Any]], ask: Any, message: str,
                 attach: List[str], reviewer_effort: str, state_root: pathlib.Path, task_id: str,
-                legacy: Optional[Mapping[str, Any]] = None, reason: str = "") -> PreparedAsk:
+                legacy: Optional[Mapping[str, Any]] = None, reason: str = "", place_copies: bool = True) -> PreparedAsk:
     """Everything that can refuse, before anything is written: participants, the deadline rail, each
     participant's delivery, fit and lane health, the budget admission (``legacy``: the imported v2 state).
     ``revision=None`` is a reading of the request before any plan: no paths are declared, so its body
-    fact is the task's own declaration (``plan_is_body`` with no paths)."""
+    fact is the task's own declaration (``plan_is_body`` with no paths). ``place_copies=False`` (a preview
+    that sends nothing) places no managed session copy where the work engine reads."""
     from ouroboros import body_candidate
     from ouroboros.owner_words import objective_author_text
     from ouroboros.tools.plan_dialogue import (
@@ -403,15 +408,18 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         participant.slot = by_seat.get(participant.seat_id, participant.slot)
     manifest = attachment_manifest(ctx, attach, state_root=state_root, task_id=task_id, system_root=system_root, active_root=active_root)
     manifest = attach_own_dialogue(ctx, state_root, manifest, f"plan-ask-{task_id}-{ask_id}", persist=True)
-    if any(slot_is_session(p.slot) for p in participants):  # managed: where the work engine reads them
-        manifest = session_copies(state_root, task_id, manifest, str(active_root))
+    if place_copies:  # managed: where the work engine reads them
+        manifest = session_copies(state_root, task_id, manifest, str(active_root), [p.slot for p in participants])
     # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
     # the newest rows it can hold before the plan, at the seams its assembly recorded, and the capture facts after the
     # plan name what it left out.
     room = RoomReading(manifest["own_dialogue"])
     dialogue_section, snapshot_section = render_dialogue(manifest, room=room, keep=0)
     try:
-        system_prompt, session_prompt = stable_prompts(body=body, system_root=system_root)
+        from ouroboros import work_domain
+
+        managed = body and any(slot_is_session(s) for s in slots) and work_domain.managed()
+        system_prompt, session_prompt, *work = stable_prompts(body=body, system_root=system_root, managed_session=managed)
     except plan_packet.PlanPacketError as exc:
         raise PlanAskRefused("TOOL_ERROR", f"ERROR: PLAN_ASK_PACK_INCOMPLETE: {exc}. Nothing was written.") from exc
     contents, seams, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}, {}
@@ -421,7 +429,8 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
         contents[sid], seams[sid] = participant_content(
             ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
             legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author, snapshot_section=snapshot_section)
-        session_tasks[sid] = _session_task_text(session_prompt, contents[sid], str(active_root))
+        frame = work[0] if work and slot_is_session(participant.slot) else session_prompt
+        session_tasks[sid] = _session_task_text(frame, contents[sid], str(active_root))
         _ask, prior = plan_delivery.last_answer_row(record, sid)
         if prior is None:
             continue
@@ -642,8 +651,9 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     }
     record = plan_record.append_ask(state_root, task_id, dispatched_ask)
 
-    def bind_invocation(seat_id: str, operation_id: str, token: str) -> None:
-        checkpoint_participant(state_root, task_id, prepared.ask_id, seat_id, operation_id, token, retry_key=prepared.retry_key)
+    def bind_invocation(seat_id: str, operation_id: str, token: str, prompt_paged: bool = False) -> None:
+        checkpoint_participant(state_root, task_id, prepared.ask_id, seat_id, operation_id, token,
+                               retry_key=prepared.retry_key, prompt_paged=prompt_paged)
         # The barrier can see this producer's answer after the Plan row has been replaced.
         participants[seat_id]["operation_id"] = operation_id
 
@@ -659,7 +669,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             session_task=prepared.session_tasks.get(first, ""), session_root=str(prepared.active_root),
             output_contract=plan_packet.PLAN_REPLY_CONTRACT, slot_messages=prepared.delivery["slot_messages"],
             slot_session_tasks=prepared.delivery["slot_session_tasks"], request_policy=prepared.delivery["request_policy"],
-            session_threads=prepared.session_threads, retry_key=prepared.retry_key, release_at_dispatch=True,
+            session_threads=prepared.session_threads, retry_key=prepared.retry_key,
+            release_at_dispatch=not (session and getattr(ctx, "_plan_wait_for_seats", False)),
             reserved_operations=reserved,
             # only a session seat sends through a write-ahead invocation; an API seat runs under its reserved address
             **({"bind_pending_invocation": bind_invocation} if session else {}),
@@ -872,6 +883,8 @@ def _original_reply(root, task_id, ask, participant, row):
             if answer := recorded_answer(root, task_id, participant, saved):
                 ref, raw = answer
                 facts = reply_facts_from_row({**row, "text": raw, "cost": saved.get("usd")})
+                if (saved.get("receipts") or {}).get("prompt_paged") is True:
+                    facts["prompt_paged"] = True
                 if saved["status"] != "responded" or facts["status"] == "answered":
                     return ref, facts
     except (OSError, ValueError, *PLAN_CALL_READ_ERRORS) as exc:

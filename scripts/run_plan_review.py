@@ -7,7 +7,9 @@ done_when JSON, affected paths, attachments — against the configured reviewer 
 ISOLATED drive root, and prints the recorded plan record (the revision, every participant's
 typed state and reply) plus the tool's own text, untruncated. Nothing here is a second
 engine. ``--dry-run`` builds every participant's delivery and prints its size and the
-participants, then stops BEFORE any paid dispatch.
+participants, then stops BEFORE any paid dispatch, placing nothing where a managed
+deployment's work engine reads. A real run's managed session copies (``plan-sources``)
+are released at its end once its seats settle (``_release_managed_copies``).
 
 Usage (from anywhere):
     python scripts/run_plan_review.py --goal "..." --plan /path/to/plan.md \\
@@ -22,6 +24,7 @@ first revision requires the list (none given = ``[]``, the work changes no files
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -68,8 +71,13 @@ def _read_done_when(path_text: str) -> list:
 def _context(args: argparse.Namespace):
     import tempfile
 
+    from ouroboros.task_results import validate_task_id
     from ouroboros.tools.registry import ToolContext
 
+    try:  # it names folders of the drive and of managed copies
+        task_id = validate_task_id(str(getattr(args, "task_id", "") or "plan-review-cli"))
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: --task-id: {exc}") from exc
     drive_root = (
         pathlib.Path(args.drive_root).expanduser().resolve(strict=False)
         if args.drive_root
@@ -81,7 +89,6 @@ def _context(args: argparse.Namespace):
         pathlib.Path(getattr(args, "subject_root", "")).expanduser().resolve(strict=False)
         if getattr(args, "subject_root", "") else REPO
     )
-    task_id = str(getattr(args, "task_id", "") or "plan-review-cli")
     ctx = ToolContext(
         repo_dir=REPO,
         system_repo_dir=REPO,
@@ -92,6 +99,44 @@ def _context(args: argparse.Namespace):
         task_metadata={"root_task_id": task_id},
     )
     return ctx, drive_root, subject_root, task_id
+
+
+def _release_managed_copies(drive_root: pathlib.Path, task_id: str) -> dict:
+    """No supervisor sweeps an isolated CLI drive. Retire just this run's Plan scratch through the usual
+    custody checks. A pending reader, interruption or failed handoff keeps the recorded copies."""
+    from ouroboros import plan_record
+    from ouroboros.maintenance_retirement import _remove_entry
+    from ouroboros.review_operation import drain_local_review_attempts
+    from ouroboros.review_session_preparation import PLAN_SOURCES_KEY
+    from ouroboros.session_scratch import _run_hold, has_record, release_trash_entry
+    from ouroboros.workspace_preflight import OPEN_SCRATCH_DIR, SESSION_SCRATCH_DIRNAME, _retire_record
+
+    owner = drive_root / "task_drives" / task_id / SESSION_SCRATCH_DIRNAME / PLAN_SOURCES_KEY
+    if not has_record(owner):
+        return {}
+    if not drain_local_review_attempts(task_id, timeout_sec=0).get("drained"):
+        return {"record": str(owner), "held": "review_pending"}
+    record = plan_record.load_plan_record(drive_root, task_id)
+    if any(p.get("route") == "agent_session" for _, p in plan_record.pending_participants(record)):
+        return {"record": str(owner), "held": "review_pending"}
+    hold = _run_hold(drive_root, task_id)
+    if hold:
+        return {"record": str(owner), "held": hold}
+    entries = []
+    try:
+        _retire_record(drive_root, task_id, owner, published=entries)
+        if not entries:
+            return {"record": str(owner), "held": "handoff_not_observed"}
+        with contextlib.suppress(OSError):
+            (drive_root / OPEN_SCRATCH_DIR / task_id / f"{PLAN_SOURCES_KEY}.json").unlink(missing_ok=True)
+        entry, = entries
+        stays, retained = release_trash_entry(drive_root, entry)
+        if stays:
+            return {"record": str(entry), "held": [r["class"] for r in retained]}
+        _remove_entry(entry)
+    except (OSError, ValueError) as exc:
+        return {"record": str(entries[0] if entries else owner), "held": f"{type(exc).__name__}: {exc}"}
+    return {"released": str(owner)}
 
 
 def _run(args: argparse.Namespace) -> str:
@@ -129,7 +174,7 @@ def _run(args: argparse.Namespace) -> str:
         revision = dict(fields, n=1, body=body, body_note=body_note, ts="")
         prepared = plan_ask.prepare_ask(
             ctx, record=plan_record.empty_record(), revision=revision, ask=ask, message=str(args.message or ""),
-            attach=attach, reviewer_effort="", state_root=state_root, task_id=task_id)
+            attach=attach, reviewer_effort="", state_root=state_root, task_id=task_id, place_copies=False)
         first = prepared.participants[0].seat_id
         packet = prepared.delivery["slot_messages"].get(first)
         sent = ("\n\n".join(extract_plain_text_from_content(message["content"]) for message in packet) if packet
@@ -154,16 +199,24 @@ def _run(args: argparse.Namespace) -> str:
             }, ensure_ascii=False, indent=2, default=str),
             sep, "FIRST PARTICIPANT'S FITTED TASK (before transport framing or paging)", sep, sent,
         ])
+    from ouroboros import work_domain
+
+    # An isolated drive has no later collection pass. Let the ordinary seat waits finish here when
+    # they have managed files to release. There is no second wait or independent CLI deadline.
+    ctx._plan_wait_for_seats = work_domain.managed()
     write_task_result(drive_root, task_id, "running", root_task_id=task_id, task_attempt=1)
     text = plan_review._handle_plan_task(
         ctx, goal=str(args.goal or ""), plan=plan, done_when=done_when, affected_paths=affected_paths,
         ask=ask, message=str(args.message or ""), attach=attach)
+    copies = _release_managed_copies(drive_root, task_id)
     record = plan_record.load_plan_record(drive_root, task_id)
     return "\n".join([
         sep, "RESOLVED PLAN CONFIG", sep, json.dumps(config, ensure_ascii=False, indent=2, default=str),
         sep, "PLAN RECORD (the revision, every participant's typed state and reply)", sep,
         json.dumps(record, ensure_ascii=False, indent=2, default=str),
         sep, "PLAN TASK OUTPUT", sep, text,
+        *([sep, "MANAGED SESSION COPIES", sep, json.dumps(copies, ensure_ascii=False, indent=2, default=str)]
+          if copies else []),
     ])
 
 

@@ -894,25 +894,37 @@ def append_ask(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, Any
 _PARTICIPANT_ADDRESS = ("operation_id", "pending_invocation_id")
 
 
+def _paged_room(participant: Mapping[str, Any], paged: Any) -> Dict[str, Any]:
+    # Paging the prompt changes the inline count, not custody or what the reviewer read.
+    room = participant.get("room_delivery") or {}
+    if paged is True and (inline := room.get("conversation_inline_rows")):
+        return {"room_delivery": {**room, "prepared_inline_rows": inline, "conversation_inline_rows": 0}}
+    return {}
+
+
 def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) -> Mapping[str, Any]:
     """Reduce one seat observation the same way in the free reader and under the record lock."""
     if participant.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""):
         return {}  # only the successor can update a reopened seat
     if participant["status"] == "answered" and facts.get("status") is not None:
         return {}  # the recorded answer stands unless explicitly reopened; a stale observation cannot retract it
-    # The final turn can page the whole prompt (e.g. a tighter gateway limit at dispatch). Keep the original
-    # layout count alongside the zero delivered inline. Paging only the instructions leaves it unchanged.
-    room = participant.get("room_delivery") or {}
-    if facts.get("prompt_paged") and room.get("conversation_inline_rows"):
-        facts = {**facts, "room_delivery": {**room, "prepared_inline_rows": room["conversation_inline_rows"],
-                                            "conversation_inline_rows": 0}}
+    room = _paged_room(participant, facts.get("prompt_paged"))
+    same_operation = bool(facts.get("operation_id")) and facts["operation_id"] == participant.get("operation_id")
+    room_observation = {"prompt_paged": True, **room} if room and same_operation else {}
+    if facts.get("room_delivery_only"):
+        return room_observation if participant["status"] == "pending" else {}
+    if room:
+        facts = {**facts, **room}
     pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
         unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
         if participant["status"] != "pending" or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))):
-            return {}  # neither the barrier nor a lost return undoes newer custody
+            return room_observation if participant["status"] == "pending" else {}
         if participant.get("settlement_deferred") and not facts.get("settlement_deferred"):
-            return {}  # a pending/read-gap observation cannot retract the returned operation
+            return room_observation  # delivery alone cannot retract the returned operation
+    if same_operation and facts.get("status") in {"pending", "not_dispatched", "failed"}:
+        facts = {**facts, **{key: participant[key] for key in ("http_status", "transport_status")
+                            if participant.get(key) and not facts.get(key)}}
     if not pending:
         return {**facts, "settlement_deferred": False} if participant.get("settlement_deferred") else facts
     observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
@@ -942,7 +954,8 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
         if checkpoint and (participant["status"] != "pending" or participant.get("route") != "agent_session" or participant.get("superseded_operation_ids")
                            or any(not facts.get(k) or participant.get(k) not in (None, "", facts[k]) for k in _PARTICIPANT_ADDRESS)):
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: invocation conflicts with seat {seat_id!r} in ask {ask_id!r}")
-        if not (updates := facts if checkpoint else participant_patch(participant, facts)):
+        if not (updates := {**facts, **_paged_room(participant, facts.get("prompt_paged"))} if checkpoint
+                else participant_patch(participant, facts)):
             return None  # includes another collector winning after the unlocked read
         if (ref := updates.get("reply_ref")) and ref == participant.get("reply_ref"):
             updates = {k: v for k, v in updates.items() if k != "answered_at"}  # one acceptance date for the same source

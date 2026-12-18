@@ -206,29 +206,28 @@ def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
 def pending_custody_facts(state: Any) -> Dict[str, Any]:
     """What a seat's row repeats of its shared custody cell (``retry_state``) when no run reported for it (the waiter's
     timeout, a Pause or wait-only detach, a start whose answer was lost): the exact pending invocation and run ids and,
-    beside a pending start, its recorded service gap and Plan prompt page. Nothing is read."""
+    beside a pending start, its recorded service gap. Nothing is read."""
     state = state.copy() if isinstance(state, dict) else {}  # the producer may clear its ids while the waiter reads
     ids = {key: str(state[key]) for key in ("pending_invocation_id", "delegated_run_id") if state.get(key)}
-    return {**ids, **(pending_source_delivery(state, include_prompt_page=True) if ids.get("pending_invocation_id") else {})}
+    return {**ids, **(service_gap_delivery(state) if ids.get("pending_invocation_id") else {})}
 
 
-def pending_delivery_fields(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
-    """Facts kept beside the pending token on both a fresh submission and a verified rejoin."""
-    delivery = service_gap_fact(recorded)
-    if include_prompt_page:
-        delivery.update(prompt_page_delivery(recorded))
-    return delivery
+def service_gap_delivery(recorded: Any) -> Dict[str, Any]:
+    """Project the recorded preparation failure code (no detail) in its delivery receipt."""
+    return {"review_source_delivery": gap} if (gap := service_gap_fact(recorded)) else {}
 
 
-def pending_source_delivery(recorded: Any, *, include_prompt_page: bool) -> Dict[str, Any]:
-    """The bare failed-preparation code and, for Plan, the prompt page, from the same start's recorded delivery."""
-    delivery = pending_delivery_fields(recorded, include_prompt_page=include_prompt_page)
-    return {"review_source_delivery": delivery} if delivery else {}
+def join_service_gap(actor: Any, recorded: Any) -> Any:
+    return _join_source_delivery(actor, service_gap_fact(recorded))
 
 
 def join_pending_source_delivery(actor: Any, recorded: Any) -> Any:
-    """Join the verified start's pending delivery facts; ``recorded_source_delivery`` admits pages only for Plan."""
-    if delivery := pending_delivery_fields(recorded, include_prompt_page=True):
+    """An attach-only read already proved this start; old Plan checkpoints use its prompt page as a fallback."""
+    return _join_source_delivery(actor, {**service_gap_fact(recorded), **prompt_page_delivery(recorded)})
+
+
+def _join_source_delivery(actor: Any, delivery: dict) -> Any:
+    if delivery:
         kept = actor.usage.get("review_source_delivery")
         kept = kept if isinstance(kept, dict) else {}
         if "turn_sources" in delivery and isinstance(kept.get("turn_sources"), dict):
