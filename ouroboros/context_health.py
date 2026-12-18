@@ -17,7 +17,7 @@ import json
 import pathlib
 import re
 from collections import Counter
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional
 
 from ouroboros.jsonl_tail import cached_tail_objects
 from ouroboros.utils import read_text
@@ -348,9 +348,43 @@ def _unread_output_line(custody_root: Any, run: Any, task_id: str) -> str:
             f"EOF (owner task {run.task_id or '?'}). {action}")
 
 
+def _foreign(run: Any, task_id: str) -> bool:
+    """Whether this reader is a different task from the run's recorded owner."""
+    return bool(task_id and run.task_id and task_id != run.task_id)
+
+
 def _foreign_owner(run: Any, task_id: str) -> str:
     """The run's owner task when this reader is ANOTHER task, else "" (its own run or an unattributed reader)."""
-    return str(run.task_id) if task_id and run.task_id and task_id != run.task_id else ""
+    return str(run.task_id) if _foreign(run, task_id) else ""
+
+
+class _Slim(NamedTuple):
+    """Another task's run as only the facts its folded line reads (#4646)."""
+    task_id: Any
+    run_id: Any
+    target_root: Any = None
+    patch_captured: Any = None
+
+
+def _kept(kept: Optional[List[Any]], select) -> Optional[List[Any]]:
+    """``kept`` extended by ``select()``; None once a selection failed for any run, so its block names none."""
+    if kept is None:
+        return None
+    try:
+        kept.extend(select())
+    except Exception:
+        return None
+    return kept
+
+
+def _slim(predicate: Callable[..., List[Any]], custody_root: Any, state: Mapping[str, Any],
+          task_id: str, *facts: str) -> List[Any]:
+    """Keep matching own or unattributed runs whole and foreign runs as ``_Slim`` with ``facts``.
+    Format the owner only when writing the line, in the original rendering order."""
+    return [
+        _Slim(run.task_id, run.run_id, *(getattr(run, fact) for fact in facts)) if _foreign(run, task_id) else run
+        for run in predicate(custody_root, state)
+    ]
 
 
 def _foreign_work_line(root: Any, foreign: Dict[str, Dict[str, List[str]]]) -> str:
@@ -440,20 +474,17 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
     Called once when a task's context is built (a task-start snapshot, not
     refreshed per round).
 
-    ``task_id`` names the READING task so delegated-run obligations follow
-    ownership: they stay globally visible (owner doctrine D7 — a
-    preserved-and-invisible result is how work rots on disk), the OWNER task
-    receives each run's line with its call-shaped instruction, and another
-    task's runs fold into ONE line per owner task with their run ids, the
-    authority rule and a run's exact reader (owner decision Q3=A, 18.10.2026).
-    Empty ``task_id`` (legacy callers) keeps every line call-shaped — an
-    unattributed reader may be the owner.
+    ``task_id`` names the reader. Unread outputs and pending patch dispositions
+    for its own runs or runs without an owner keep their individual instructions.
+    An empty reader id keeps those lines individual for all runs. Otherwise, all
+    foreign owners share one line pointing to the exact owner/run list via
+    ``query_data``; if retention fails, the line includes the list inline.
 
-    ``active_root`` names that reader's own active Git root, which this module
-    cannot look up (it has no ``ctx``) and the caller already holds. One
-    comparison through the apply gate's own predicate then names, inside the
-    owner's line, the concrete call for another task's patches the reader's
-    root already satisfies.
+    ``active_root`` is the reader's active root. The list labels a foreign patch
+    ``yours`` when its resolved target equals that root, or is nested under it
+    and the active root is within the configured subagent-projects root.
+    The label describes geometry; the integration tool checks disposition
+    authority separately.
 
     ``attempt_key`` is the reader's actual task attempt, normalized exactly as the
     supervision acknowledgement records it; with ``task_id`` it names the reader's
@@ -546,18 +577,35 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
     if plan_note:
         checks.append(plan_note)
     # The three delegated-run blocks below share ONE selected custody read of the rows
-    # they can name (``health_runs``: own, held, maybe-unread), so a build decodes neither
+    # they can name (``visit_health_runs``: own, held, maybe-unread), so a build decodes neither
     # every settled run nor each block's own copy (I18); their predicates and order
-    # decide. A read that fails is said as such, with the addressed reader, and those
-    # blocks are skipped: each would otherwise replay every row for itself, and an empty
-    # replay proves no absence of obligations. Containment faults keep their own read.
+    # decide. Both filters must remain independent per run: this pass asks them of each
+    # run alone and keeps what the lines print: the
+    # reader's own and unattributed runs whole, another task's slimmed (#4646); a predicate
+    # that fails for any run empties its block. A read that fails is said as such, with
+    # the addressed reader, and those blocks are skipped: each would otherwise replay every
+    # row for itself, and an empty replay proves no absence of obligations. Containment
+    # faults keep their own read.
     custody_root = getattr(env, "drive_root", None) or env.drive_path("state").parent
-    custody_state = None
     custody_gap = ""
-    try:
-        from ouroboros.delegate_custody_current import health_runs
+    own: Dict[str, Any] = {}
+    unread: Optional[List[Any]] = []
+    patches: Optional[List[Any]] = []
 
-        custody_state = health_runs(custody_root, task_id)
+    def keep(run_id: str, run: Any) -> None:
+        nonlocal unread, patches
+        if task_id and run.task_id == task_id:
+            own[run_id] = run
+        state = {run_id: run}
+        unread = _kept(unread, lambda: _slim(settled_unread_outputs, custody_root, state, task_id))
+        patches = _kept(patches, lambda: _slim(undisposed_patches, custody_root, state, task_id,
+                                               "target_root", "patch_captured"))
+
+    try:
+        from ouroboros.delegate_custody import settled_unread_outputs, undisposed_patches
+        from ouroboros.delegate_custody_current import visit_health_runs
+
+        visit_health_runs(custody_root, task_id, keep)
     except Exception as exc:
         log.debug("Selected custody read failed", exc_info=True)
         custody_gap = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -567,6 +615,8 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
             "nothing here proves their absence. Read them with query_data(op='sql', db='current', "
             "query=\"SELECT run_id, task_id, state FROM custody_runs WHERE state='held' OR output_unread=1\")."
         )
+        own.clear()
+        unread = patches = None
 
     foreign: Dict[str, Dict[str, List[str]]] = {}  # exact source for one line covering all foreign owners
 
@@ -574,9 +624,7 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         return foreign.setdefault(owner, {"unread": [], "patches": [], "yours": []})
 
     try:
-        from ouroboros.delegate_custody import settled_unread_outputs
-
-        for run in settled_unread_outputs(custody_root, custody_state) if not custody_gap else ():
+        for run in unread or ():
             # Owner doctrine D7, made load-bearing: a delegated result that was paid for
             # and never read to EOF is the launched-never-collected class. Not CRITICAL —
             # nothing is live and nothing is mutating — but it stays visible until the
@@ -591,12 +639,11 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
         pass
 
     try:
-        checks.extend(_own_run_outcome_lines(custody_root, custody_state, task_id, attempt_key))
+        checks.extend(_own_run_outcome_lines(custody_root, None if custody_gap else own, task_id, attempt_key))
     except Exception:
         pass
 
     try:
-        from ouroboros.delegate_custody import undisposed_patches
         from ouroboros.config import get_subagent_projects_root
         from ouroboros.launch_roots import WorkRootUnavailable
 
@@ -604,7 +651,7 @@ def build_health_invariants(env: Any, task_id: str = "", active_root: str = "",
             projects_root = pathlib.Path(get_subagent_projects_root()).expanduser().resolve()
         except WorkRootUnavailable:  # undecided: no folder is "yours" through it; every warning still shows
             projects_root = None
-        for run in undisposed_patches(custody_root, custody_state) if not custody_gap else ():
+        for run in patches or ():
             # C1: a settled mutating run's work lives in its private snapshot (and its
             # captured patch, once one exists) until someone explicitly applies or
             # rejects it. The GC preserves the material, but preserved-and-invisible is
