@@ -304,7 +304,10 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # With #5483's shorter chapter 10 (151 fewer characters), the same edges are 266, 272 and 568.
 # On #5540's base (#5528 shortens invariant 32 by 60 characters), 262/263 was the design edge for both titles;
 # 565 fit only on release and 566 was refused on both. With #5147's shorter checklist and §6.3 opening,
-# both titles give the same edges: whole design through 267, whole file through 273, and diff through 569.
+# both titles gave the same edges: whole design through 267, whole file through 273, and diff through 569.
+# Re-measured 18 Dec 2026 with both the release and development titles. The module directory opening
+# in #5676 takes 41 fewer characters in the packet. With the former opening (5c9aa9d282), 570 was
+# refused and 274 gave the diff. Now 570 fits and 274 carries the whole file. The design edge stays at 267.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
@@ -343,9 +346,10 @@ MEASURED_DELIVERY = [
     (150, 565, 100_000, "diff"),
     (150, 566, 100_000, "diff"),
     (150, 568, 100_000, "diff"),
-    (150, 569, 100_000, "diff"),     # the last reviewed size: rules and diff; the protocol is named as left out
-    (150, 570, 100_000, "refused"),  # one line more: even the irreducible packet does not fit
-    (150, 571, 100_000, "refused"),
+    (150, 569, 100_000, "diff"),
+    (150, 570, 100_000, "diff"),     # the last reviewed size: rules and diff; the protocol is named as left out
+    (150, 571, 100_000, "refused"),  # one line more: even the irreducible packet does not fit
+    (150, 572, 100_000, "refused"),
     (261, 0, 100_000, "full"),
     (262, 0, 100_000, "full"),
     (268, 0, 100_000, "full"),       # former whole-source edge (that target: 311; ca7009c149c1: 286;
@@ -356,8 +360,9 @@ MEASURED_DELIVERY = [
     (269, 0, 100_000, "full"),
     (270, 0, 100_000, "full"),
     (272, 0, 100_000, "full"),
-    (273, 0, 100_000, "full"),       # the last measured size with the whole source
-    (274, 0, 100_000, "diff"),       # one line more: the staged diff still fits
+    (273, 0, 100_000, "full"),
+    (274, 0, 100_000, "full"),       # the last measured size with the whole source
+    (275, 0, 100_000, "diff"),       # one line more: the staged diff still fits
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -383,10 +388,12 @@ SELECTED = {
     (150, 566): _RULES,
     (150, 568): _RULES,
     (150, 569): _RULES,
+    (150, 570): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
 LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (150, 565): _PROTOCOL,
-            (150, 566): _PROTOCOL, (150, 568): _PROTOCOL, (150, 569): _PROTOCOL, (900, 0): None}
+            (150, 566): _PROTOCOL, (150, 568): _PROTOCOL, (150, 569): _PROTOCOL, (150, 570): _PROTOCOL,
+            (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
