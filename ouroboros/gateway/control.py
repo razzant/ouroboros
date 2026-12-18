@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict
@@ -683,10 +684,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
     update_progress.advance("draining_writers")
     blocked = [f"active:{label}" for label in drain_repo_writers()]
     if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
-        from ouroboros.maintenance import child as maintenance
         from ouroboros.config import REPO_WRITER_DRAIN_SEC
 
-        blocked = [f"maintenance:{lane}" for lane in maintenance.settle(REPO_WRITER_DRAIN_SEC)]
+        lanes = getattr(sys.modules.get("ouroboros.maintenance"), "child", None)  # never loaded: no lane, no child
+        blocked = [f"maintenance:{lane}" for lane in (lanes.settle(REPO_WRITER_DRAIN_SEC) if lanes else ())]
     if blocked:
         open_repo_writer_admission()
         return blocked
@@ -769,10 +770,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
 
 
 def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
-    """What the refused stop left behind, said from facts only. Restart is required while this server's writer gate is
-    closed (work is held, by this attempt or by an earlier refused stop) and when the one path that returns work after
-    a teardown (RETURNED) left no pool to take it. An open gate with no teardown means this attempt stopped nothing.
-    A stash note speaks for the local files itself, so no sentence beside one calls the repository unchanged."""
+    """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
+    Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
+    refused stop) and when the one path that returns work after a teardown (RETURNED) left no pool to take it. An
+    open gate with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself,
+    so no sentence beside one calls the repository unchanged."""
     from supervisor.workers import repo_writer_gate_held
 
     held = repo_writer_gate_held()
@@ -782,8 +784,8 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
     if restart_required:
         left = ("Work is held: it could not be proven stopped or brought back." if held
                 else "Work was interrupted and the workers did not start again.")
-        error = (f"The update was not applied.{files} {left} Restart Ouroboros to continue; the blockers name what "
-                 "did not settle.")
+        error = (f"Nothing was applied.{files} {left} Restart Ouroboros to continue; the blockers name what did "
+                 "not settle.")
     elif active and len(active) == len(blockers):
         error = (
             f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
@@ -791,10 +793,10 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
     elif returned:
-        error = (f"The update was not applied.{files} It released its hold on work, and the tasks it saved for return "
-                 "are back in the queue.")
+        error = (f"Nothing was applied.{files} The request released its hold on work, and the tasks it saved for "
+                 "return are back in the queue.")
     else:
-        error = ("The update was not applied: background maintenance or a handoff had not settled. This attempt stopped "
+        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
     return JSONResponse(
         {

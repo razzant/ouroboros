@@ -1195,7 +1195,7 @@ def test_a_fence_refusal_beside_a_stash_note_leaves_the_local_files_to_the_note(
     finally:
         workers.open_repo_writer_admission()
     assert body["restart_required"] is True and body["stash_note"] == "they stay in update stash aaaaaaaaaaaa"
-    assert "not applied" in body["error"] and "Work is held" in body["error"]
+    assert "Nothing was applied" in body["error"] and "Work is held" in body["error"]
     assert "repository was not changed" not in body["error"]
 
 
@@ -1235,6 +1235,32 @@ def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
 
     assert control._quiesce_repo_writers("test") == ["maintenance:promotion"]
     assert calls == ["close", "drain", ("yield", REPO_WRITER_DRAIN_SEC), "open"]
+
+
+def test_the_door_asks_no_lane_of_a_maintenance_module_this_process_never_loaded(monkeypatch):
+    """A process that never loaded the maintenance module has no lane and no child. The door settles nothing there
+    and imports nothing after its gate is closed, so Restore still works on a tree where that module cannot be
+    imported; a loaded module's lanes are asked (the order test above)."""
+    import sys
+
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+
+    calls = []
+
+    def capture(*_a, **_kw):
+        calls.append("capture")
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: pytest.fail("no lane was ever dispatched"))
+    monkeypatch.setattr(returns, "capture_update_returns", capture)
+    monkeypatch.delitem(sys.modules, "ouroboros.maintenance")
+
+    assert control._quiesce_repo_writers("test") == ["saved_work_handoff:RuntimeError: far enough"]
+    assert calls == ["close", "drain", "capture"] and "ouroboros.maintenance" not in sys.modules
 
 
 def test_durable_assisted_tx_keeps_pending_tasks_behind_the_writer_gate(

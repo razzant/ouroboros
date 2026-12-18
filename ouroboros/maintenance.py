@@ -711,12 +711,8 @@ class MaintenanceChild:
         return launching or (process is not None and process.poll() is None)
 
     def bind_hold(self, held: Callable[[], bool]) -> None:
-        """This lane as the whole door (``MaintenanceChildren.bind_hold``)."""
+        """One lane takes the binding like the collection (``MaintenanceChildren.bind_hold``)."""
         self._held = held
-
-    def settle(self, window_sec: float) -> List[str]:
-        """This lane as the whole door (``MaintenanceChildren.settle``)."""
-        return _settle((self,), window_sec)
 
     def _report_refusal(self, root, held, record, previous):
         if held and held != previous and not self._stopped.is_set():
@@ -826,18 +822,6 @@ class MaintenanceChild:
             self._release(retry)
 
 
-def _settle(lanes: Any, window_sec: float) -> List[str]:
-    """``MaintenanceChildren.settle`` over LANES: ask every lane first, then one shared window."""
-    for lane in lanes:
-        lane.end_for_update()
-    deadline = time.monotonic() + max(0.0, float(window_sec))
-    while True:
-        unsettled = [lane._lane or "ordinary" for lane in lanes if lane.unsettled()]
-        if not unsettled or time.monotonic() >= deadline:
-            return unsettled
-        time.sleep(0.05)
-
-
 class MaintenanceChildren:
     """The server's one maintenance door over its lanes (module docstring): each call reaches every lane, but a
     request with no lane every lane but the checkpoint's."""
@@ -881,7 +865,14 @@ class MaintenanceChildren:
         for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread, a
         report or a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
         here latches: the terminal ``stop`` stays the only one-way door."""
-        return _settle(self._lanes, window_sec)
+        for lane in self._lanes:
+            lane.end_for_update()
+        deadline = time.monotonic() + max(0.0, float(window_sec))
+        while True:
+            unsettled = [lane._lane or "ordinary" for lane in self._lanes if lane.unsettled()]
+            if not unsettled or time.monotonic() >= deadline:
+                return unsettled
+            time.sleep(0.05)
 
     def live_children(self) -> list:
         return [unit for lane in self._lanes for unit in lane.live_children()]
