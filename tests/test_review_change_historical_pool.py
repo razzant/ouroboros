@@ -1,6 +1,5 @@
 """Public change/preflight collection keeps the original operation across pool edits."""
 import json
-import threading
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,7 @@ from ouroboros.tools.preflight_review import _handle_preflight_review
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change import run_review_change
 from tests._review_session_route_shared import (  # noqa: F401
-    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route,
+    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route, hold_first_observation,
 )
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_review_change_end_to_end import staged_body  # noqa: F401
@@ -42,28 +41,8 @@ def test_public_collection_keeps_paid_request_and_operation(
 
         ctx._commit_review_frames = freeze_frames_manifest(
             _frames_manifest(tmp_path / "shots"), data_root=ctx.drive_root, task_id=ctx.task_id)
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    timeout = review_custody._late_or_timeout_actor
     FakeGateway.detail = _terminal_detail("[]", conformance="passed")
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    def admitted_timeout(*args, **kwargs):
-        assert entered.wait(10)
-        return timeout(*args, **kwargs)
-
-    monkeypatch.setattr(FakeGateway, "get_run", delayed)
-    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
-    monkeypatch.setattr(review_custody, "_late_or_timeout_actor", admitted_timeout)
-    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: .1)
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
         if surface == "commit_look":  # the gate's own send of its look; what the look returned is its record, read back
@@ -161,28 +140,8 @@ def test_rejoin_keeps_the_paid_waves_history_binding_not_todays_heads(
     ctx.task_attempt = 1
     set_review_pool(monkeypatch, pool_roster(pool_seat(
         "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly")))
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    timeout = review_custody._late_or_timeout_actor
     FakeGateway.detail = _terminal_detail("[]", conformance="passed")
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    def admitted_timeout(*args, **kwargs):
-        assert entered.wait(10)
-        return timeout(*args, **kwargs)
-
-    monkeypatch.setattr(FakeGateway, "get_run", delayed)
-    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
-    monkeypatch.setattr(review_custody, "_late_or_timeout_actor", admitted_timeout)
-    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: .1)
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
         return run_review_change(ctx, root="system_repo", subject="index", goal="same paid task")

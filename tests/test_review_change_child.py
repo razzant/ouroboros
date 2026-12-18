@@ -10,7 +10,7 @@ from ouroboros.review_ledger import load_record
 from ouroboros.review_state import load_state
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._review_session_route_shared import (  # noqa: F401
-    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route as _fake_route,
+    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route as _fake_route, hold_first_observation,
 )
 from tests import _contributor_packet_shared as shared
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
@@ -185,38 +185,17 @@ def test_public_copy_shares_its_proven_source_pool(tree, tmp_path, monkeypatch):
 @pytest.mark.parametrize(("legacy", "surface"), [(False, 'preflight'), (True, 'change'), ('lost', 'preflight')])
 def test_child_cold_rejoin_survives_drive_removal_at_cap(tree, monkeypatch, surface, legacy):
     import shutil
-    import threading
     from ouroboros import review_custody, review_pause
     from ouroboros.observability import read_call_payload
     from ouroboros.review_ledger import read_source, record_sources_resolvable
     from ouroboros.review_state import save_state, AdvisoryReviewState
 
     parent, child, project = tree
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    timeout = review_custody._late_or_timeout_actor
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(15)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    def admitted_timeout(*args, **kwargs):
-        assert entered.wait(15)
-        return timeout(*args, **kwargs)
-
-    monkeypatch.setattr(FakeGateway, 'get_run', delayed)
-    monkeypatch.setattr(review_custody, '_settle_review_attempt', completed)
-    monkeypatch.setattr(review_custody, '_late_or_timeout_actor', admitted_timeout)
-    monkeypatch.setattr(review_custody, '_logical_timeout', lambda *_: .1)
+    entered, release, settled = hold_first_observation(monkeypatch, timeout=15)
     ask = {'surface': surface, 'reviewers': ['independent']}
     try:
         original = _call(child, **ask)
-        assert original['state'] == 'pending' and len(_starts()) == 1, original
+        assert entered.is_set() and original['state'] == 'pending' and len(_starts()) == 1, original
         [attempt] = load_state(parent.drive_root).attempts
         operation = attempt.triad_raw_results[0]['operation_id']
         assert attempt.triad_raw_results[0]['pending_invocation_id']
