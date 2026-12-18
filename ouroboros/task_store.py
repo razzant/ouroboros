@@ -57,8 +57,8 @@ def exists(root: Any, task_id: str) -> bool:
         return txn.row(str(task_id), "task_id") is not None
 
 
-def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
-    """``(root_task_id, root_has_swarm_receipt)`` of one task without decoding a body.
+def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optional[int]]]:
+    """Root id, receipt presence and optional revision in one snapshot, without decoding a body in Python.
 
     The root is the task's typed column, else the body's ``metadata.root_task_id``,
     else the task itself; ``None`` for an absent task. A publication hook asks this
@@ -71,9 +71,14 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
         if record is None:
             return None
         root_id = str(record["root_id"])
-        receipt = txn.conn.execute("SELECT json_type(body, '$.swarm_receipt') AS kind FROM task_bodies WHERE task_id = ?",
-                                   (root_id,)).fetchone()
-    return root_id, bool(receipt is not None and receipt["kind"] not in (None, "null"))
+        receipt = txn.conn.execute(
+            "SELECT json_type(body, '$.swarm_receipt') AS kind, "
+            "CASE WHEN json_type(body, '$.swarm_receipt.revision')='integer' "
+            "THEN json_extract(body, '$.swarm_receipt.revision') END AS revision "
+            "FROM task_bodies WHERE task_id = ?", (root_id,)).fetchone()
+    if receipt is None or receipt["kind"] in (None, "null"):
+        return root_id, False, None
+    return root_id, True, receipt["revision"]
 
 
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
