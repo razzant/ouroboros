@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-I group selected modules and file groups by tree in my hand-kept directory, with purpose and owning section. Other modules and pages exist. `query_code`'s `module_map` projects the same addresses live with each file's lead.
+I maintain this directory of selected modules and file groups by tree, purpose and owning section. `query_code`'s `module_map` projects the same addresses live with each file's lead.
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
