@@ -795,7 +795,10 @@ def test_safetys_second_check_finds_its_row_in_the_task_or_the_document_and_an_u
     supervisor.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "overturned"}])
     with config.task_settings_scope(snapshot):
         assert safety.check_safety("write_remote", {"n": 1}, ctx=supervisor.ctx)[0]
-    assert supervisor.calls[1]["model_role"] == "subagent:row-00"  # the marked row, read with no environment copy
+    assert supervisor.calls[1]["model_role"] == "safety_recheck"
+    assert supervisor.calls[1]["light_model"] == "openai::row-0"
+    verdict = next(event for event in supervisor.events if event["type"] == "safety_verdict")
+    assert verdict["verdicts"][1]["row_id"] == "row-00"  # the marked row, read with no environment copy
     config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
     supervisor.replies.append({"status": "DANGEROUS", "reason": "first flag"})
     ok, message = safety.check_safety("write_remote", {"n": 2}, ctx=supervisor.ctx)
