@@ -26,6 +26,7 @@ _LEAVES = (settings_defaults, settings_scales, model_slots, review_model_routes,
 _ADDED_OWNERS = {
     # Factory helper composition was added in this leaf, never moved out of the config facade.
     "OPENROUTER_HELPER_DEFAULTS": settings_defaults,
+    "retired_setting_keys_parts": settings_defaults,
     "VALID_SUBAGENTS_MODES": settings_scales,
     "normalize_subagents_mode": settings_scales,
     "OWNER_COVERAGE_KEY": safety_config,
