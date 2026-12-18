@@ -850,7 +850,7 @@ def _reflection_rows(root, project_id, count):
 def _snapshot(text):
     import re
 
-    match = re.search(r"snapshot='([0-9a-f]{64})'", text)
+    match = re.search(r"snapshot='(j2:[0-9]+:[0-9a-f]{64})'", text)
     assert match is not None, text
     return match.group(1)
 
