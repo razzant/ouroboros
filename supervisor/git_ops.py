@@ -18,7 +18,7 @@ from supervisor.state import (
     append_jsonl, atomic_write_text, load_state, save_state, update_state,  # noqa: F401
 )
 from ouroboros import config as _config
-from ouroboros.git_observation import host_git_env
+from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args, host_git_env
 from ouroboros.git_selection import BootCheckoutUnverified, selected_git
 from ouroboros.utils import utc_now_iso  # noqa: F401
 from supervisor import git_ops_updates as _update_checkout
@@ -437,22 +437,24 @@ def _run_git_process_bounded(
 def git_capture(
     cmd: List[str], *, timeout: Optional[float] = None, repair_index: bool = False, require_settled: bool = False,
 ) -> Tuple[int, str, str]:
-    # Only a writer explicitly requests repair; host_git_env pins the locale for its parsed stderr.
-    # Its final stderr cannot describe an earlier attempt or rebuild. Bounds remain opt-in.
-    # Bounded or not, the process starts through the tracked runner: Panic is never bypassed.
-    env = host_git_env()
-    repo = current_repo_dir()
+    """Only writers may request index repair. Return the final attempt's diagnostics; bounds are opt-in."""
+    status = cmd in (["git", "status", "--porcelain"], ["git", "--no-optional-locks", "status", "--porcelain"])
+    path_output = status or cmd[:2] == ["git", "clean"] or cmd[:3] == ["git", "stash", "apply"]
+    env, repo = (git_scan_env() if status else host_git_env()), current_repo_dir()
+    if status:
+        cmd = [*cmd[:-2], *git_status_args(expand_untracked="--no-optional-locks" not in cmd)]
     for _attempt in range(2):
-        returncode, stdout, raw_stderr = _run_git_process_bounded(
-            cmd, timeout=timeout, cwd=repo, env=env, text=True,
+        returncode, stdout, raw_stderr = _run_git_process_bounded(  # Panic owns this tracked child even without a bound.
+            cmd, timeout=timeout, cwd=repo, env=env, text=not path_output,
             **({"require_settled": True} if require_settled else {}),
         )
+        if path_output:
+            stdout, raw_stderr, warning = git_scan_output(stdout, raw_stderr)
+            if status and not returncode and warning:
+                return 1, "", warning
         stderr = str(raw_stderr or "").strip()
-        if returncode == 0:
-            return returncode, str(stdout or "").strip(), stderr
-        if repair_index and _maybe_repair_git_index(stderr, timeout=timeout):
-            continue
-        return returncode, str(stdout or "").strip(), stderr
+        if not (returncode and repair_index and _maybe_repair_git_index(stderr, timeout=timeout)):
+            break
     return returncode, str(stdout or "").strip(), stderr
 
 
@@ -750,7 +752,7 @@ def _attach_detached_head_locked(branch: str, head: str) -> Tuple[bool, str]:
         rc, _named, _err = rescue_git_capture(["git", "symbolic-ref", "-q", "HEAD"])
         if rc != 1 or _detached_repair_blocked():
             raise RuntimeError("HEAD is no longer detached, or a checkout transition owns it")
-        rc, dirty, _err = rescue_git_capture(["git", "--no-optional-locks", "status", "--porcelain"])
+        rc, dirty, _err = rescue_git_capture(["git", "status", "--porcelain"])  # host proof: locks stay off via env
         if rc or dirty:
             raise RuntimeError("the tree is no longer known clean")
         output, _ = proc.communicate(input=b"commit\n", timeout=timeout)

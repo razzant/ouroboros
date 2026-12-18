@@ -1025,11 +1025,14 @@ def _executor(attempt, body):
 
 def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check(real_marker, monkeypatch):
     from ouroboros import store_switch
-    from supervisor import git_ops, update_merge
+    from supervisor import git_ops, git_ops_rescue, update_merge
 
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", lambda: {})
+    # The progress fixture uses synthetic SHAs and checks real marker/UI consumers.
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda _branch, _reason: ("fixture-rescue", ""))
     monkeypatch.setattr(update_merge, "destructive_apply_guard", lambda *_args: "")
+    checked = []
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal",
+                        lambda plan_commit, **_kw: checked.append(plan_commit) or "")
     monkeypatch.setattr(update_merge, "apply_managed_merge_update", lambda *_args: (True, ""))
     monkeypatch.setattr(update_merge, "update_restart_smoke", real_marker.checked(True))
     # The ordinary clean merge, from the clean-tree prologue's transaction (control._stash_local_work_fenced).
@@ -1038,6 +1041,7 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
                 "attempt_id": "tx-merge", "stash_sha": "", "local_work_carrier": "none", "requested_at": "2026-11-25"}
     answer = _executor("tx-merge", lambda: control._apply_clean_merge_fenced(None, dict(_PLAN), dict(prologue)))
     assert json.loads(answer.body)["status"] == "restart_required"
+    assert checked == [_COMMIT]  # the late check cleared the exact merge commit first
     real_marker.status("merge:after")
     # The Replace lane, its check before the restart and its store-less form whose check waits for the next start.
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
@@ -1055,6 +1059,7 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
         answer = control._apply_replace_recovery_fenced(None, expected_base_sha=_BASE, expected_target_sha=_TARGET)
         assert json.loads(answer.body)["status"] == "restart_required"
         real_marker.status(f"replace:{'deferred' if deferred else 'checked'}")
+    assert checked == [_COMMIT, _TARGET, _TARGET]
     statuses, seen = real_marker.statuses, real_marker.consumers()
     checking = [label for label in statuses if label.startswith("checking:")]
     assert len(checking) == 2, "the merge and the checked Replace each ran their check once; the deferred one none"

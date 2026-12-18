@@ -1035,8 +1035,6 @@ def test_assisted_apply_reports_started_only_for_an_admitted_resolver(pool, monk
     txs, rollbacks = [], []
     monkeypatch.setattr(reviewer_slot_config, "review_pool_slots", lambda **_kw: [])
     monkeypatch.setattr(git_ops, "BRANCH_DEV", branch)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
     write_update_tx = update_merge.write_update_tx
 
@@ -1062,7 +1060,9 @@ def test_assisted_apply_reports_started_only_for_an_admitted_resolver(pool, monk
     if bindings == "torn":
         break_bindings(pool.root)
     plan = {"base_sha": base, "target_sha": "b" * 40, "local_snapshot": base, "kind": "conflicting",
-            "code_conflict_paths": ["ouroboros/config.py"], "doc_conflict_paths": []}
+            "code_conflict_paths": ["ouroboros/config.py"], "doc_conflict_paths": [],
+            # The prebuilt-tree precheck and rescue both use the real, isolated checkout.
+            "_ignored_merge_tree": base, "_ignored_conflict_trees": (), "_ignored_displaced_paths": ()}
     response = control._start_assisted_merge_fenced(
         plan, {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none",
                "attempt_id": "1234567890ab",

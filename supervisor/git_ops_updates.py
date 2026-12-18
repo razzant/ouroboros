@@ -892,6 +892,16 @@ def prepare_managed_update(
     if not status["available"]:
         return False, {"error": "No managed update is available.", "status": status}
 
+    # Before the snapshot, whose stash commit would archive an ignored file that the index already dropped.
+    from supervisor.git_ops_rescue import ignored_transition_refusal
+
+    if at_risk := ignored_transition_refusal(target_sha):
+        return False, {
+            "error": f"The update was not applied because Git-ignored files could not be kept safe: {at_risk}",
+            "reason": "ignored_files_at_risk", "outcome": "not_applied", "status": status,
+        }
+
+    rescue_refusal = {"reason": "update_rescue_incomplete", "outcome": "not_applied", "status": status}
     rescue_info: Dict[str, Any] = {}
     try:
         rescue_info = _go()._create_rescue_snapshot(
@@ -900,12 +910,14 @@ def prepare_managed_update(
             repo_state=repo_state,
         )
     except Exception as exc:
-        return False, {"error": f"Rescue snapshot failed: {exc!r}", "status": status}
+        return False, {"error": f"Rescue snapshot failed: {exc!r}", **rescue_refusal}
+    if isinstance(path := rescue_info.get("path"), str) and path:
+        rescue_refusal["rescue_path"] = path
     if rescue_info.get("diff_error"):
-        return False, {"error": f"Rescue diff capture failed: {rescue_info.get('diff_error')}", "status": status}
+        return False, {"error": f"Rescue diff capture failed: {rescue_info['diff_error']}", **rescue_refusal}
     incomplete = _go()._rescue_untracked_incomplete(rescue_info)
     if incomplete:
-        return False, {"error": f"Untracked-file rescue incomplete: {incomplete}", "status": status}
+        return False, {"error": f"Untracked-file rescue incomplete: {incomplete}", **rescue_refusal}
 
     target_sha = str(status.get("latest_sha") or "").strip()
     if not target_sha:

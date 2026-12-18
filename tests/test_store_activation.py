@@ -784,7 +784,13 @@ def test_restore_keeps_inline_history_only_for_a_known_continuing_store(tmp_path
             assert get().status_code == 503 and len(commands) == 1
         else:
             status, payload = rollback()
-            assert status == (500 if failure == "prepare" else 200), payload
+            if failure == "prepare":
+                assert status == 409 and payload == {
+                    "error": "Rollback preparation failed; checkout was left unchanged: cannot read working tree status",
+                    "reason": "restore_not_applied", "outcome": "not_applied",
+                }
+            else:
+                assert status == 200 and payload["status"] == "restart_required" and not payload["restarting"]
             assert len(commands) == (0 if failure == "prepare" else 1)
             result = get()
             assert (result.status_code, result.body) == (200, baseline.body)

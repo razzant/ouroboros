@@ -1510,14 +1510,15 @@ def test_this_applies_cuts_do_not_revoke_a_deferred_quiz_save_already_in_flight(
 def test_smart_apply_preserves_quiz_deferral_until_the_assisted_resolver_opens_chat(apply_gate, monkeypatch):
     from ouroboros.gateway import control
     from ouroboros.tools import review_admission
-    from supervisor import git_ops, queue_snapshot, update_merge, worker_chat_lane
+    from supervisor import git_ops, git_ops_rescue, queue_snapshot, update_merge, worker_chat_lane
 
     runtime, lane, notices = apply_gate
     root = runtime.root
     _cut(root, runtime)
     tx_seen = {}
     base, target = "a" * 40, "b" * 40
-    plan = {"base_sha": base, "target_sha": target, "local_snapshot": base}
+    plan = {"base_sha": base, "target_sha": target, "local_snapshot": base,
+            "_ignored_merge_tree": "c" * 40, "_ignored_conflict_trees": (), "_ignored_displaced_paths": ()}
     tx = {"phase": "stashing_local_work", "pre_update_sha": base, "pre_update_branch": "ouroboros"}
 
     def answer(quiz_id):
@@ -1542,8 +1543,9 @@ def test_smart_apply_preserves_quiz_deferral_until_the_assisted_resolver_opens_c
         return "resolved-fixture"
 
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", dict)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_args: None)
+    # The synthetic plan has no Git checkout; exercise the resolver and quiz handoff.
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda _branch, _reason: (str(root / "rescue"), ""))
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_a, **_k: "")
     monkeypatch.setattr(control.update_progress, "advance", lambda *_args: None)
     monkeypatch.setattr(queue_snapshot, "saved_queue_ready", lambda: True)
     monkeypatch.setattr(review_admission, "managed_update_wave_estimate", lambda _budget: {})

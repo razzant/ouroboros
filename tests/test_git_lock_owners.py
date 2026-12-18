@@ -859,8 +859,11 @@ def update_lanes(replace_scene, monkeypatch):
     scene = replace_scene
 
     def post(lane):
+        # Give the real late ignore check a Git tree to inspect even when the
+        # planning seam simulates the assisted lane.
         fields = ({"merge_commit": scene.target} if lane == "auto_merge"
-                  else {"kind": "conflicting", "code_conflict_paths": ["official.txt"]})
+                  else {"kind": "conflicting", "code_conflict_paths": ["official.txt"],
+                        "_ignored_merge_tree": _git(scene.repo, "rev-parse", f"{scene.target}^{{tree}}")})
         return scene.post(lane, scene.target, local_snapshot=scene.base, **fields)
 
     return post

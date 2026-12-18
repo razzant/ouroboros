@@ -147,6 +147,7 @@ _RELEASE_MACHINERY_PATHS = frozenset({
     # labelling — pinned by tests/test_git_ops_owner_facades.py).
     "supervisor/git_ops_remotes.py",
     "supervisor/git_ops_rescue.py",
+    "supervisor/git_ignore_transition.py",
     "supervisor/git_ops_reset.py",
     "supervisor/git_ops_updates.py",
 })
