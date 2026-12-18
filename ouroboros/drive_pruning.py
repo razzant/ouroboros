@@ -101,8 +101,10 @@ def _effective_task_result(parent: pathlib.Path, task_id: str) -> Dict[str, Any]
 
 
 # How many drive settlements one off-loop pass attempts before yielding (each may copy and
-# hash a whole child store); the caller carries the cursor so later passes continue.
-DRIVE_SETTLEMENTS_PER_PASS = 16
+# hash a whole child store); the caller carries the cursor so later passes continue. At 16 a busy
+# install created helper drives three to four times faster than the passes released them (a lap of
+# ~10k drives took days, and a transient hold waited the whole lap for its retry).
+DRIVE_SETTLEMENTS_PER_PASS = 64
 
 
 def _prompt_settlement(result: Dict[str, Any]) -> bool:
