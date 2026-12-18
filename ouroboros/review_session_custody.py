@@ -17,6 +17,19 @@ def review_lookup_only(actor: Any) -> bool:
             or (getattr(actor, "usage", None) or {}).get("engine_claim") in {"unknown", "accepted"})
 
 
+def with_transport_status(actor: Any, status: Any, *, recorded_failure: Any = None) -> Any:
+    """``actor`` of an unresolved start, its error led once by the transport status (400-599) its verified producer
+    recorded. A neutral fact: a lookup may have answered and a 503 may be the client's own, so it proves neither an
+    HTTP reply nor that no request reached the engine. A bound run or a closed claim never carries it.
+    A verified invocation's claim failure supplies the original status when settlement masked it."""
+    if not (type(status) is int and 400 <= status < 600) and isinstance(recorded_failure, dict):
+        status = recorded_failure.get("status_code")
+    note = f"Recorded transport status {status}. " if type(status) is int and 400 <= status < 600 else ""
+    if note and not str(actor.error or "").startswith(note):
+        actor.error = note + str(actor.error or "")
+    return actor
+
+
 def owned_started_review_custody(
     custody: Any,
     custody_drive: Any,
@@ -259,11 +272,12 @@ def exact_recovery_join(executor: Any, custody_root: Any, retry_state: Optional[
 
 
 def validate_producer_invocation(root: Any, token: str, expected: dict, payload: dict,
-                                outcome: dict, *, error_source: bool, retry_unavailable: bool = False) -> None:
+                                outcome: dict, *, error_source: bool, retry_unavailable: bool = False) -> Optional[dict]:
     """Session-specific proof behind a complete, already-bound producer outcome.
 
     Only positive preparation provenance needs no START_REQUESTED row. An absent
-    token, contradictory start facts or a legacy source never establish that proof.
+    token, contradictory start facts or a legacy source never establish that proof. Return the verified
+    invocation so its own delivery can accompany a retained answer without reading it again.
     """
     from ouroboros.delegate_custody import invocation_record
 
@@ -271,7 +285,7 @@ def validate_producer_invocation(root: Any, token: str, expected: dict, payload:
     if (error_source and usage.get("delegated_start_unrequested") is True
             and outcome.get("status") == "error" and bool(outcome.get("error"))
             and not (token or usage.get("delegated_run_id") or usage.get("delegated_run_started"))):
-        return
+        return None
     invocation = invocation_record(root, token) if token else None
     if invocation is not None and invocation.get("state") == "legacy_gap":
         raise ValueError(f"legacy_gap: {invocation['reason']}; completed producer custody needs repair")
@@ -285,6 +299,7 @@ def validate_producer_invocation(root: Any, token: str, expected: dict, payload:
     if run_id and run_id != str(invocation.get("run_id") or ""):
         if not review_continuation_descends_from(root, run_id, invocation, retry_unavailable=retry_unavailable):
             raise ValueError("completed producer delegated run mismatch")
+    return invocation
 
 
 def review_continuation_descends_from(root: Any, run_id: str, anchor: dict, *, retry_unavailable: bool = False) -> bool:
@@ -438,14 +453,14 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_accepted import NO_REPLAY, recover
     from ouroboros.delegate_engine_claims import opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import RECEIPT
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, RECEIPT
     from ouroboros.execution_domain import run_gateway, seat_gateway
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_live_join import recorded_live_review_attempt
-    from ouroboros.review_operation import START_UNBOUND, _row_actor, recorded_source_delivery
-    from ouroboros.review_session_usage import claim_failure_details, join_service_gap
+    from ouroboros.review_operation import START_UNBOUND, _row_actor
+    from ouroboros.review_session_usage import claim_failure_details, join_service_gap, recorded_source_delivery
 
     operation_id = str(row.get("operation_id") or "")
     attach_only = attach_only or bool(subject_error)
@@ -533,6 +548,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     if claimed:
         actor.usage.update(engine_claim="accepted" if facts.get("accepted_as") else "unknown", **review_cost_gap(facts))
         actor.failure_details.update(claim_failure_details(actor.usage))
+        with_transport_status(actor, None, recorded_failure=current.get(CLAIM_FAILURE))
     return False, join_service_gap(actor, owned)
 
 
@@ -698,18 +714,20 @@ def review_run_store_matches(root, gateway, invocation, run_id):
 
 
 def pending_claim_observation(root, request, slot, row, operation_id, record, *, decide, usage_ctx, prompt_ref=None,
-                              raise_source_busy=False):
-    """The verified seat joins its claim; only a caller admitted to recovery can ask for a decision."""
+                              raise_source_busy=False, delivery_status=None):
+    """The verified seat joins its claim; only a caller admitted to recovery can ask for a decision. A claim still
+    unresolved, accepted or unknown, names the transport status its producer recorded (``delivery_status``)."""
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_engine_claims import closed_result, opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import CLAIM, RECEIPT
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, RECEIPT
     from ouroboros.execution_domain import run_gateway
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_operation import (
         COLLECTED, DEFERRED, NEVER_DISPATCHED, START_UNBOUND, UNAVAILABLE, _OBSERVE_TIMEOUT_SEC,
-        _attach_only_run, _row_actor, recorded_source_delivery)
+        _attach_only_run, _row_actor)
     from ouroboros.review_seat_outcome import raise_review_read_contention
-    from ouroboros.review_session_usage import bound_run_pending, claim_failure_details, join_service_gap
+    from ouroboros.review_session_usage import (bound_run_pending, claim_failure_details, join_pending_source_delivery,
+                                                prompt_page_delivery, recorded_source_delivery)
 
     if not opted_in(record) or record.get("state") == "started":
         return None
@@ -718,7 +736,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
         facts = own["facts"]
         actor = claim_closure_actor(slot, operation_id, row, own["detail"], facts["claim_resolution"],
                                     code=own["reason"], reset_at=facts.get("reset_at", ""))
-        return join_service_gap(actor, gap), COLLECTED
+        return join_pending_source_delivery(actor, gap), COLLECTED
     retained = resolution(record.get(RECEIPT))
     read = {"claim_resolution": retained}
     if record.get("state") == "pending" and record.get("invocation_id"):
@@ -742,10 +760,11 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
             record.get("state") == "failed_definite" and CLAIM in record and record[CLAIM] is None and not facts):
         actor = claim_closure_actor(slot, operation_id, row, words({**read, "action": "invocation_closed"}), facts,
                                     code=read.get("reason") or "engine_claim_not_issued", reset_at=read.get("reset_at", ""))
-        return join_service_gap(actor, gap if facts else {}), COLLECTED if facts else NEVER_DISPATCHED
+        return join_pending_source_delivery(actor, gap if facts else prompt_page_delivery(gap)), COLLECTED if facts else NEVER_DISPATCHED
     accepted = bool((facts or {}).get("accepted_as"))
-    actor = _row_actor(slot, operation_id, row, state="custody_lost" if accepted else "in_flight",
-                       reason=words({**read, "claim_resolution": facts}))
+    actor = with_transport_status(_row_actor(slot, operation_id, row, state="custody_lost" if accepted else "in_flight",
+                                             reason=words({**read, "claim_resolution": facts})), delivery_status,
+                                  recorded_failure=record.get(CLAIM_FAILURE))
     actor.late_result_pending = True
     actor.usage.update(pending_invocation_id=record.get("invocation_id") or "", custody_state=START_UNBOUND,
                        engine_claim="accepted" if accepted else "unknown")
@@ -753,7 +772,7 @@ def pending_claim_observation(root, request, slot, row, operation_id, record, *,
     actor.failure_details.update(claim_failure_details(actor.usage))
     if accepted:
         actor.failure_code = "accepted_start_unbound"
-    return join_service_gap(actor, gap), UNAVAILABLE if accepted else DEFERRED
+    return join_pending_source_delivery(actor, gap), UNAVAILABLE if accepted else DEFERRED
 
 
 def review_start_submission(invocation, end, root, launch_source, submit, *, request, start=None, token="", claimed=False,

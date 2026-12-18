@@ -963,8 +963,8 @@ answered about when you answered before; everything said in the council since yo
 peers attributed by seat and model; your own open objections; the mind's message; and attached
 evidence (bounded, every absence named). A body intention — its declared `affected_paths` reach
 Ouroboros's own body, or the task declares body work with a recognized design source — carries
-BIBLE.md and ARCHITECTURE.md in full (inline for an api reviewer; mandatory full reads with its own
-tools for a retrieving reviewer). Any other plan carries no Ouroboros governance and no navigation
+BIBLE.md and ARCHITECTURE.md in full (mandatory full reads by tool, including staged copies on a
+managed engine; inline for packet seats or if staging fails). Any other plan carries no Ouroboros governance and no navigation
 maps: judge it in its own domain. Judge only the evidence actually present; nothing missing is ever
 silent.
 
@@ -976,10 +976,10 @@ challenge, preference or repetition alone is not an objection; a demonstrated fa
 height rule below. No compulsory competing plan or finding quota. The mind authors the plan and is
 the addressee of everything the council produces (P0).
 
-**Before any plan, the question is the reading:** is this what the owner asked, and which direction
-would you take? Compare their words with each account the work rests on — the objective, an issue, a
-brief, an earlier plan, each labelled with its author — and say where one narrows, widens or replaces
-what they asked. Nothing raised before a plan holds, and the plan that follows is judged as below.
+**Before any plan, the question is the reading:** what was asked, and where would you go? Check
+each author's account (objective, issue, brief, earlier plan) against the source. Where does it
+narrow, widen or replace the aim? Distinguish a proposal from the owner's decision. Nothing raised
+before a plan holds; judge the eventual plan as below.
 
 ### The plan you are reviewing
 
@@ -1001,7 +1001,7 @@ stay stable across revisions.
 | 3 | constraints and invariants | Are the real constraints named — budget, deadline, safety, irreversibility, commitments to others? |
 | 4 | deferrals | Is anything deferred that will be expensive to change once the work has started? |
 | 5 | evidence sufficiency | Is the evidence enough to judge? If not, read what is missing with your own tools when you have them, or name exactly what is missing — a locator, or a question for the mind — instead of inventing a gap. |
-| 6 | direction and health | Is this the right way to the outcome? Does an existing owner, primitive or contract in the subject already give the same owner-chosen result? Would the plan add a second home for a fact, a duplicate mechanism, state or a background loop nothing needs, or a concept a reader must trace across files (why it matters: DEVELOPMENT "Pragmatic SOLID")? Such an objection names all three: the plan element that adds the cost, the existing simpler path to the same owner-chosen outcome, and the concrete cost. Without all three it is advice, and a preference is advice. A method the owner fixed is not objectionable this way. For a new capability or control: is it on the lowest rung that delivers it, and does a new seam ship with its first consumer (DEVELOPMENT "Capability placement")? Offering a lower rung is advice, also where the owner fixed the method. |
+| 6 | direction and health | Compare the best current path (including combinations) and proposed change for the same person and aim. What evidence decides the difference? Look for duplicate facts or mechanisms, needless state or loops, concepts scattered across files (DEVELOPMENT "Pragmatic SOLID"). Such an objection names all three: the costly plan element, the existing simpler path to the same intended outcome, and the concrete cost. Otherwise it is advice, as are preferences and lower-rung suggestions. A method the owner fixed is not objectionable this way. For a capability or control, is the gain worth the lasting complexity, on the lowest rung delivering it? Does a new seam ship with its first consumer (DEVELOPMENT "Capability placement")? |
 | 7 | governance (body plans only) | Does the intention contradict BIBLE.md or a frozen contract? Name the principle or contract. A plan that narrows what an integrating focus holds — other rooms, time, people's words — to save room, money or time is a P1 horizon change, not a saving: removing what carries no meaning and the mind's own folding come first, the option that keeps the horizon leads, and the narrowing needs a recorded horizon decision; asking the owner does not make it the recommendation. |
 
 ### Height rule — what is an objection

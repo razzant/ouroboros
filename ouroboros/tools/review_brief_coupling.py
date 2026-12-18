@@ -448,13 +448,16 @@ def _paged_diff_pointer(brief: BriefInputs, body: str, source: Dict[str, Any]) -
     )
 
 
-def paged_review_text(text: str, source: dict, *, label: str, delegated: bool, mapped_path: str = "") -> str:
-    """Disclose an exact, readable source in place of an oversized inline part."""
+def paged_review_text(text: str, source: dict, *, label: str, delegated: bool, mapped_path: str = "",
+                      file_path: str = "") -> str:
+    """Disclose an exact, readable source in place of an oversized inline part (``file_path``: its absolute path)."""
     path = source.get("session_relative_path") if delegated else source["path"]
     reader = (f"Read project-relative file `{path}` with your file tools" if delegated else
               f'Read with read_file(root="artifact_store", path="{path}")')
     if mapped_path:
         reader = f"Read the file mapped from `{mapped_path}` in HOST PATH MAP with your file tools"
+    elif file_path:
+        reader = f"Read the file `{file_path}` with your file tools"
     return (f"The complete {label} is not inlined because of the initial delivery size. "
             f"Nothing was truncated: {len(text)} characters, sha256 `{source['sha256']}`.\n"
             f"{reader}, in ranges (start_line/max_lines or start_char for long lines), "

@@ -1147,13 +1147,18 @@ def test_recorded_review_collection_resolves_only_the_admitted_exact_claim(tmp_p
         assert saved["state"] == "pending" and observed["operation_state"] == "in_flight"
 
 
-@pytest.mark.parametrize("reset_at,close_during_send", [
-    pytest.param("2026-12-14T22:30:00Z", True, id="dated-closed"),
-    pytest.param("2026-12-14T22:30:00Z", False, id="dated-reconciled"),
-    pytest.param("", True, id="undated-closed"),
+@pytest.mark.parametrize("reset_at,ending", [
+    pytest.param("2026-12-14T22:30:00Z", "closed", id="dated-closed"),
+    pytest.param("2026-12-14T22:30:00Z", "refused", id="dated-reconciled"),
+    pytest.param("", "closed", id="undated-closed"),
+    pytest.param("", "unknown", id="claim-still-unavailable"),
+    pytest.param("", "accepted", id="claim-accepted-unretained"),
+    pytest.param("", "plan-refused", id="closed-plan-keeps-prompt-page"),
+    pytest.param("", "plan-unknown", id="pending-plan-keeps-transport-status"),
 ])
-def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path, monkeypatch, reset_at, close_during_send):
-    """A real HTTP 429 supplies the date; a cold collector and attempt repair recover it without a producer outcome."""
+def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path, monkeypatch, reset_at, ending):
+    """A real HTTP 429 supplies the reset; cold collection of an unresolved claim can still report its status
+    when the sender's settlement failed with a status-less exception and no producer outcome was retained."""
     from dataclasses import asdict
     from types import SimpleNamespace
 
@@ -1171,9 +1176,11 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     from tests.test_delegate_engine_claims import ClaimEngine
     from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
 
+    close_during_send = ending in {"closed", "plan-refused"}
+    surface = "plan_review" if ending.startswith("plan-") else SURFACE
     token, operation, code = "quota-invocation", "quota-review-operation", "subscription_window_exhausted"
     ctx, engine = _ctx(tmp_path), ClaimEngine(tmp_path)
-    request = ReviewRequest(task_id=COLLECT_TASK, surface=SURFACE, goal="Read the original subject",
+    request = ReviewRequest(task_id=COLLECT_TASK, surface=surface, goal="Read the original subject",
                             session_root=str(tmp_path), retry_key="quota-wave")
     slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
     request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=COLLECT_TASK)
@@ -1191,6 +1198,17 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
 
     body = {"prompt": "Review this candidate", "primaryHarness": "some-route", "harnesses": ["some-route"],
             "scope": {"kind": "project", "root": str(tmp_path)}, "authPreference": "subscription", "mode": "ask", "access": "readonly"}
+    delivery = {}
+    if ending == "plan-refused":
+        from ouroboros.review_execution import SessionInvocation
+        from ouroboros.review_session_preparation import prepare_review_session_request
+
+        invocation = SessionInvocation(task_id=COLLECT_TASK, surface=surface, slot_id=slot.slot_id, timeout_sec=90,
+                                       instructions="Read the plan.", source_delivery=delivery)
+        route = SimpleNamespace(route_id="some-route", model="reviewer", effort="high", profile_id="")
+        body = prepare_review_session_request(invocation, route, prompt="ROOM ROW " * 1_000, root=str(tmp_path),
+            thread_id="", schema_asked=False, source_root=tmp_path, input_limit={"prompt_budget": 4_000})
+        assert delivery["turn_sources"]["prompt"] and "ROOM ROW" not in body["prompt"]
     engine.before_create_reply = lambda *_: httpx.Response(429, json={
         "code": code, "message": "Window spent", **({"context": {"resetsAt": reset_at}} if reset_at else {})})
     if not close_during_send:
@@ -1198,8 +1216,9 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     source = SimpleNamespace(task_id=COLLECT_TASK, root_task_id=COLLECT_TASK, drive_root=tmp_path)
     with engine.gateway() as gateway:
         assert custody.record_start_requested(tmp_path, task_id=COLLECT_TASK, root_task_id=COLLECT_TASK,
-            invocation_id=token, idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=SURFACE,
-            request=body, route="some-route", daemon_store_id=engine.store, source=f"review_substrate:{SURFACE}",
+            invocation_id=token, idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=surface,
+            request=body, route="some-route", daemon_store_id=engine.store, source=f"review_substrate:{surface}",
+            work_order_source_request=delivery,
             **claims.opt_in(gateway))
         with pytest.raises(ClaudexorUnavailable) as failure:
             owner_pause.run_operation(source, claims.armed(tmp_path, token, COLLECT_TASK,
@@ -1209,15 +1228,60 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
         assert (failure.value.code, failure.value.status_code, failure.value.reset_at) == (code, 429, reset_at)
     else:
         assert failure.value.code == "engine_claim_unsettled"
+        assert not failure.value.status_code
     saved = custody.invocation_record(tmp_path, token)
     assert saved["state"] == ("failed_definite" if close_during_send else "pending")
     assert saved[inv.CLAIM_FAILURE] == {"code": code, "status_code": 429, **({"reset_at": reset_at} if reset_at else {})}
 
     custody._CUSTODY.clear()  # recover from durable request, failure and claim, not the live exception or run cache
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    if ending == "plan-unknown":
+        from ouroboros.plan_record import empty_record, participant_patch
+        from ouroboros.tools.plan_review import render_record
+        from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+        seat = {**row, "seat_id": slot.slot_id, "status": "pending"}
+        pending = collect_plan_participant(tmp_path, COLLECT_TASK, {"retry_key": request.retry_key}, seat, usage_ctx=ctx)
+        facts = plan_participant_observation(pending)
+        update = participant_patch(seat, facts)
+        assert set(update) == {"error"} and update["error"].startswith("Recorded transport status 429. ")
+        assert not participant_patch({**seat, **update}, facts)
+        assert not participant_patch({**seat, "operation_id": "a later operation"}, facts)
+        assert not participant_patch({**seat, "status": "answered"}, facts)
+        ask = {"ask_id": "a1", "revision": None, "participants": [{**seat, **update}]}
+        assert "dispatch not confirmed (Recorded transport status 429." in render_record({**empty_record(), "asks": [ask]}, {})
+        assert engine.creates == [(token, engine.store, body)]
+        return
+    if ending == "plan-refused":
+        from ouroboros.plan_record import participant_patch
+        from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+
+        actor, disposition = review_operation._observe_delegated_review(tmp_path, request, slot, row, operation)
+        assert (disposition, actor.operation_state, actor.failure_code) == (review_operation.COLLECTED, "settled", code)
+        assert not actor.usage.get("delegated_run_id")
+        assert actor.usage["review_source_delivery"]["turn_sources"] == delivery["turn_sources"]
+        projected = _plan_row_from_actor(asdict(actor), slot)
+        seat = {"status": "pending", "room_delivery": {"conversation_rows": 1, "conversation_inline_rows": 1}}
+        assert participant_patch(seat, {"status": "failed", "prompt_paged": projected["prompt_paged"]})["room_delivery"] == {
+            "conversation_rows": 1, "conversation_inline_rows": 0, "prepared_inline_rows": 1}
+        assert engine.creates == [(token, engine.store, body)] and engine.settle_requests == [(token, None)]
+        return
+    if ending in {"accepted", "unknown"}:
+        if ending == "accepted":
+            engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "original-job"}})
+        for _ in range(2):
+            actor = collect_recorded_commit_actor(ctx, SURFACE, slot.slot_id, request.retry_key)
+            assert actor["error"].startswith("Recorded transport status 429. "), actor
+            assert actor["error"].count("Recorded transport status") == 1
+            assert (actor["operation_state"], actor["usage"]["engine_claim"]) == (
+                ("custody_lost", "accepted") if ending == "accepted" else ("in_flight", "unknown"))
+        assert custody.invocation_record(tmp_path, token)["state"] == "pending"
+        assert engine.creates == [(token, engine.store, body)] and not engine.cancels
+        return
     engine.settle_result = None
     actor = collect_recorded_commit_actor(ctx, SURFACE, slot.slot_id, request.retry_key)
     assert (actor["operation_state"], actor["failure_code"], actor.get("reset_at", "")) == ("settled", code, reset_at)
+    assert not actor["error"].startswith("Recorded transport status")
     assert actor["failure_details"]["claim_resolution"]["cost_kind"] == "unknown"
     observed_settles = list(engine.settle_requests)
     assert observed_settles == [(token, None)] * (1 if close_during_send else 2)
@@ -1235,3 +1299,79 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
     assert saved["state"] == "failed_definite" and saved[inv.RECEIPT]["status"] == "refused"
     assert engine.settle_requests == observed_settles and engine.creates == [(token, engine.store, body)]
     assert not engine.commands and not engine.cancels
+
+
+def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_settles(tmp_path, monkeypatch):
+    """A lost create left a Plan seat awaiting dispatch beside its recorded transport status. A later read of the same
+    operation's claim binds the run while it still runs (``pending_claim_observation``): the seat takes the binding,
+    drops the start's diagnostic and stays pending. It never replaces another operation, a settled or unknown outcome
+    or another run, and the run's own settlement still lands. A sibling's later callback that replays custody's earlier
+    in-flight copy of the seat neither unbinds the run nor restores the start's diagnostic."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from ouroboros import plan_record
+    from ouroboros.plan_record import awaits_dispatch, empty_record, participant_patch
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewActorRecord, ReviewSlot
+    from ouroboros.review_session_usage import bound_run_pending
+    from ouroboros.tools.plan_ask import reply_facts_from_row, settle_released_reply
+    from ouroboros.tools.plan_review import render_record
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+    operation = "bound-review-operation"
+    slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    stale = "Recorded transport status 429. The engine has not decided this start yet."
+    seat = {"seat_id": slot.slot_id, "model": slot.model, "route": slot.route.value, "status": "pending",
+            "operation_id": operation, "pending_invocation_id": "bound-invocation", "operation_state": "in_flight",
+            "late_result_pending": True, "error": stale}
+    ask = {"ask_id": "a1", "revision": None, "retry_key": "bound-wave"}
+
+    def shown(participant):
+        return render_record({**empty_record(), "asks": [{**ask, "participants": [participant]}]}, {})
+
+    def still_running(_root, *, row, **_kw):  # the claim's settlement bound the run; its outcome is not available yet
+        return asdict(bound_run_pending(review_custody._frozen_actor(row, slot), "run-1", {}, lookup_only=True))
+
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", still_running)
+    assert awaits_dispatch(seat) and f"dispatch not confirmed ({stale})" in shown(seat)
+    facts = plan_participant_observation(collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None))
+    assert participant_patch(seat, facts) == {"delegated_run_id": "run-1", "error": ""}
+    bound = {**seat, **participant_patch(seat, facts)}
+    assert bound["status"] == "pending" and not awaits_dispatch(bound)
+    assert "dispatch not confirmed" not in shown(bound) and "Recorded transport status" not in shown(bound)
+    assert not participant_patch(bound, facts)  # a repeat writes nothing
+    assert collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None) is None  # nothing new to deliver
+    for other in ({"operation_id": "a later operation"}, {"status": "answered"}, {"unresolved": True},
+                  {"settlement_deferred": True}, {"delegated_run_id": "run-0"}):
+        assert not participant_patch({**seat, **other}, facts), other
+
+    # Recorded: the seat's own callback left it in flight, the free read bound its run, then a sibling settles.
+    sibling = ReviewSlot(slot_id="sibling", model="other-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    sibling_seat = {"seat_id": sibling.slot_id, "model": sibling.model, "route": sibling.route.value, "status": "pending",
+                    "operation_id": "sibling-operation"}
+    plan_record.append_ask(tmp_path, "task-1", {**ask, "participants": [seat, sibling_seat]})
+    plan_record.update_participant(tmp_path, "task-1", ask_id="a1", seat_id=slot.slot_id, facts=facts, retry_key="bound-wave")
+    in_flight = ReviewActorRecord(slot.slot_id, slot.model, "error", error=stale, operation_id=operation,
+                                  operation_state="in_flight", late_result_pending=True)
+    failed = ReviewActorRecord(sibling.slot_id, sibling.model, "error", error="run ended failed",
+                               operation_id="sibling-operation", failure_code="run_failed")
+    settle_released_reply(
+        SimpleNamespace(drive_root=tmp_path, task_id="task-1"), task_id="task-1", actor=failed,
+        request=SimpleNamespace(surface="plan_review", retry_key="bound-wave", reconciliation_identity={"plan_ask_id": "a1"}),
+        settled_wave={slot.slot_id: review_custody.RELEASED_UNRESOLVED, sibling.slot_id: "error"},
+        settled_actors={slot.slot_id: {"actor": in_flight, "slot": slot}, sibling.slot_id: {"actor": failed, "slot": sibling}})
+    recorded = {p["seat_id"]: p for p in plan_record.load_plan_record(tmp_path, "task-1")["asks"][0]["participants"]}
+    assert recorded[sibling.slot_id]["status"] == "failed"
+    assert {k: recorded[slot.slot_id].get(k) for k in ("status", "delegated_run_id", "error")} == {
+        "status": "pending", "delegated_run_id": "run-1", "error": ""}
+
+    reply = '{"prose": "The rollback path is missing.", "objections": [], "withdrawn": []}'
+    answer = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=reply, operation_id=operation,
+                               usage={"delegated_run_id": "run-1"})
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda _root, **_kw: asdict(answer))
+    settled = participant_patch(bound, reply_facts_from_row(
+        collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)))
+    assert (settled["status"], settled["reply"]["prose"], settled["delegated_run_id"]) == (
+        "answered", "The rollback path is missing.", "run-1")
+    assert not settled["error"]

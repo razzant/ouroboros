@@ -119,7 +119,7 @@ _SCHEMA = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "goal": {"type": "string", "description": "The outcome the work serves, in your words (what the owner's ask means)."},
+            "goal": {"type": "string", "description": "Your reading of the original aim. What would change for whom?"},
             "done_when": _DONE_WHEN_SCHEMA,
             "affected_paths": {
                 "type": "array", "items": {"type": "string"},
@@ -582,7 +582,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                 tag = ("pending — outcome unknown" + (f" ({p['error']})" if p.get("error") else "")
                        + "; a reply may still arrive, and a new ask to it may pay twice")
             elif p.get("awaits_dispatch"):
-                tag = "pending — dispatch not confirmed"
+                tag = "pending — dispatch not confirmed" + (f" ({p['error']})" if p.get("error") else "")
             elif p.get("settlement_deferred"):
                 tag = "returned — settlement deferred; plan_task() collects at $0"
             tag += p.get("earlier_report_hint") or ""
