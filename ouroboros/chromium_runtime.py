@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterable, Mapping, Optional
 
-CHROMIUM_VERSION = "159.0.8154.107"
+CHROMIUM_VERSION = "159.0.8154.112"
 SANDBOX_ENV = "OUROBOROS_CHROMIUM_SANDBOX"
 UNAVAILABLE = "BROWSER_CHROMIUM_UNAVAILABLE"
 PREPARING = "BROWSER_PREPARING"  # a browser engine is still being installed beside the calls
@@ -102,18 +102,18 @@ class ChromiumPin:
 
 
 PINS: Mapping[str, ChromiumPin] = MappingProxyType({
-    "linux-arm64": ChromiumPin("linux-arm64", 130052307,
-                               "d7ed30fd4414c0d0dbd05f2b250f741a3cf78905e1785ad7bfac1b1b59c689a7"),
-    "linux64": ChromiumPin("linux64", 131925368,
-                           "1d9dc38e80e56bf5e2924cb884b0a28323657c10def0a600649c95b48a245fad"),
-    "mac-arm64": ChromiumPin("mac-arm64", 105902845,
-                             "9a9c2cff56c9ffc05461394b616f8783e4fa78fafc8b25a719f73230589dcc89", (13, 0)),
-    "mac-x64": ChromiumPin("mac-x64", 111951406,
-                           "f5e2e42b5e6fcf59c18423fbfee617595a105833b563230ba89490f9029c72f4", (13, 0)),
-    "win32": ChromiumPin("win32", 120179453,
-                         "6f71610c696be6049b85397175de30ad5850a8f361d79db86a3b6366133913b9"),
-    "win64": ChromiumPin("win64", 130119108,
-                         "e0bdeaf6b4a999e5b88e5ca095a3a9f1d936d67def0af2175559b8b3144b0604"),
+    "linux-arm64": ChromiumPin("linux-arm64", 130065932,
+                               "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00"),
+    "linux64": ChromiumPin("linux64", 131970436,
+                           "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802"),
+    "mac-arm64": ChromiumPin("mac-arm64", 105866992,
+                             "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54", (13, 0)),
+    "mac-x64": ChromiumPin("mac-x64", 112225692,
+                           "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8", (13, 0)),
+    "win32": ChromiumPin("win32", 119836995,
+                         "05114b94562f38218fcf7fc85ff58f88228f123c73680366206074f2b13dad92"),
+    "win64": ChromiumPin("win64", 130120919,
+                         "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd"),
 })
 
 
