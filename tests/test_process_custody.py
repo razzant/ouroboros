@@ -194,8 +194,7 @@ _PROCESS_KINDS = {
     "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
     "ouroboros/local_model.py::LocalModelManager._spawn": "local model",  # a start and its one processor start
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
-    "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
-    "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
+    "ouroboros/maintenance.py::MaintenanceChild._spawn": "maintenance child",  # the one start of both lane passes
     "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
     "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",

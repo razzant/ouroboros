@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict
 
 from starlette.requests import Request
@@ -454,17 +456,19 @@ async def api_update_check(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
-def _respawn_workers_after_failed_update(expected_reason: str = "") -> None:
+def _respawn_workers_after_failed_update(expected_reason: str = "") -> bool:
     """Revive workers when an update aborts after they were stopped (no restart follows), once this generation's boot
     started its pool after restoring its saved queue, its first tick or not; before that, that boot starts them (#5136).
-    """
+    True when this server can take work again: admission reopened, and the pool started or is that boot's to start."""
     try:
         from supervisor import workers
 
-        if workers.open_repo_writer_admission_after_update_abort(expected_reason) and workers.BOOT_POOL_STARTED:
-            workers.ensure_worker_pool_started(allow_disabled_restart=True)
+        if not workers.open_repo_writer_admission_after_update_abort(expected_reason):
+            return False
+        return not workers.BOOT_POOL_STARTED or workers.ensure_worker_pool_started(allow_disabled_restart=True)
     except Exception:
         log.warning("update_apply: failed to respawn workers after aborted update", exc_info=True)
+        return False
 
 
 async def api_update_preflight(_request: Request) -> JSONResponse:
@@ -666,7 +670,7 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 
 
 def _stop_repo_writers(reason: str) -> list[str]:
-    """Close new writers, drain in-process turns, then prove the pool stopped."""
+    """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
     from supervisor.workers import (
         close_repo_writer_admission,
@@ -675,15 +679,18 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission,
     )
 
-    import uuid
-
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
     close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = drain_repo_writers()
+    blocked = [f"active:{label}" for label in drain_repo_writers()]
+    if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
+        from ouroboros.config import REPO_WRITER_DRAIN_SEC
+
+        lanes = getattr(sys.modules.get("ouroboros.maintenance"), "child", None)  # never loaded: no lane, no child
+        blocked = [f"maintenance:{lane}" for lane in (lanes.settle(REPO_WRITER_DRAIN_SEC) if lanes else ())]
     if blocked:
         open_repo_writer_admission()
-        return [f"active:{label}" for label in blocked]
+        return blocked
     from supervisor import workers as worker_state
     from supervisor import restart_retention as returns
 
@@ -762,21 +769,35 @@ def _stop_repo_writers(reason: str) -> list[str]:
     return blockers
 
 
-def _fence_failure(blockers: list[str], stash_note: str = "") -> JSONResponse:
-    active_only = bool(blockers) and all(str(item).startswith("active:") for item in blockers)
-    restart_required = not active_only
-    if active_only:
-        names = ", ".join(str(item)[len("active:"):] for item in blockers)
+def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
+    """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
+    Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
+    refused stop) and when the one path that returns work after a teardown (RETURNED) left no pool to take it. An
+    open gate with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself,
+    so no sentence beside one calls the repository unchanged."""
+    from supervisor.workers import repo_writer_gate_held
+
+    held = repo_writer_gate_held()
+    restart_required = held or returned is False
+    active = [str(item)[len("active:"):] for item in blockers if str(item).startswith("active:")]
+    files = "" if stash_note else " The repository was not changed."
+    if restart_required:
+        left = ("Work is held: it could not be proven stopped or brought back." if held
+                else "Work was interrupted and the workers did not start again.")
+        error = (f"Nothing was applied.{files} {left} Restart Ouroboros to continue; the blockers name what did "
+                 "not settle.")
+    elif active and len(active) == len(blockers):
         error = (
-            f"Active work is still running or finishing review ({names}). No work was stopped and the repository "
+            f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
             "was not changed; wait for it to finish, pause it, or restart Ouroboros to clear the blocker. Paused work "
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
+    elif returned:
+        error = (f"Nothing was applied.{files} The request released its hold on work, and the tasks it saved for "
+                 "return are back in the queue.")
     else:
-        error = (
-            "Could not prove every repository writer stopped. The repository was not "
-            "changed, but runtime shutdown may be incomplete."
-        )
+        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
+                 f"no work.{files} Try again later.")
     return JSONResponse(
         {
             "error": error,
@@ -901,8 +922,6 @@ def _stash_local_work_fenced(
 
     The writer fence is already closed. The pre-stash marker binds this archive
     and this stash attempt so a crash can return the work without guessing."""
-    import uuid as _uuid
-
     from ouroboros.git_observation import git_directory_scan_warning
     from supervisor.git_ops import git_capture
     from supervisor.git_ops_rescue import checked_update_rescue, ignored_transition_refusal
@@ -914,7 +933,7 @@ def _stash_local_work_fenced(
     )
     from supervisor.update_recovery import stash_recovery_details
 
-    attempt_id = _uuid.uuid4().hex[:12]
+    attempt_id = uuid.uuid4().hex[:12]
     tx = {
         "phase": "stashing_local_work",
         "pre_update_sha": base_sha,
@@ -1110,9 +1129,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         owner_chat_id = int(st.get("owner_chat_id") or 0)
     except (TypeError, ValueError):
         owner_chat_id = 0
-    import uuid as _uuid
-
-    task_id = "update_assisted_merge_" + _uuid.uuid4().hex[:8]
+    task_id = "update_assisted_merge_" + uuid.uuid4().hex[:8]
     prior_attempt_ref = existing_failed_update_ref(target_sha, not_at=base_sha)
     tx.update({
         "phase": "materializing_assisted",
@@ -1277,9 +1294,8 @@ def _apply_smart_update_fenced(
         from ouroboros.gateway.history_reader import reader
         from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
-        if blocked := reader.retire_for_checkout(DRIVE_ROOT):
-            _respawn_workers_after_failed_update()  # the pool stopped; no checkout ran
-            return _fence_failure([blocked])
+        if blocked := reader.retire_for_checkout(DRIVE_ROOT):  # the pool stopped; no checkout ran
+            return _fence_failure([blocked], returned=_respawn_workers_after_failed_update())
         # Q9: stash first so the replan's lane and conflicts describe the exact clean tree.
         update_progress.advance("preparing")
         tx, stash_failure = _stash_local_work_fenced(
@@ -1361,8 +1377,6 @@ def _apply_replace_recovery_fenced(
     expected_base_sha: str,
     expected_target_sha: str,
 ) -> JSONResponse:
-    import uuid
-
     from ouroboros.store_switch import HistoryHandoff, switch_or_reset
     from supervisor.git_ops import (
         BRANCH_DEV,

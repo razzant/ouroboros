@@ -69,6 +69,7 @@ _ADDED_OWNERS = {
     # The server's young-generation collection threshold (``server_entrypoint.raise_gc_threshold``).
     "SERVER_GC_THRESHOLD0": runtime_limits,
     "STOP_ADMISSION_DRAIN_SEC": runtime_limits,
+    "REPO_WRITER_DRAIN_SEC": runtime_limits,
     "MACOS_HANDOFF_FULLSCREEN_WAIT_SEC": runtime_limits,
     # The supervisor loop's bounded events pass and the budget-projection retry interval.
     "SUPERVISOR_EVENT_BATCH_MAX_EVENTS": runtime_limits,
