@@ -880,18 +880,14 @@ def test_the_passive_reader_follows_the_owners_rule_for_a_record_and_never_parse
     assert read.import_pending and "/elsewhere/copy" not in {row["path"] for row in read.rows}
 
 
-def test_the_genesis_owner_imports_one_way_and_the_old_names_still_answer():
+def test_the_genesis_owner_imports_one_way():
     import ast
     import subprocess
     import sys
 
-    from ouroboros import genesis_project
-
-    assert sw.provision_genesis_project is genesis_project.provision_genesis_project
-    assert sw.remove_genesis_project is genesis_project.remove_genesis_project
     module_level = [node for node in ast.parse(Path(sw.__file__).read_text(encoding="utf-8")).body
                     if isinstance(node, (ast.Import, ast.ImportFrom))]
     assert not [node for node in module_level if "genesis_project" in ast.dump(node)]
     for first in ("genesis_project", "subagent_worktrees"):
-        subprocess.run([sys.executable, "-c", f"import ouroboros.{first}; from ouroboros.subagent_worktrees import remove_genesis_project"],
+        subprocess.run([sys.executable, "-c", f"import ouroboros.{first}; from ouroboros.genesis_project import remove_genesis_project"],
                        check=True, cwd=Path(sw.__file__).parents[1])

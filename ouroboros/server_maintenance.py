@@ -866,7 +866,7 @@ def _prune_worktrees() -> None:
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=_stop_requested)
         holds = maintenance_jobs.Holds()
         for path, reason in sorted(reasons.items()):
             holds.note(reason, path)

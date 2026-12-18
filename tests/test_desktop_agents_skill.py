@@ -1022,11 +1022,11 @@ def test_codex_timeout_reconciles_only_the_exact_late_text_without_resending(ski
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
     send = cx.send
-    monkeypatch.setattr(cx, "send", lambda row, text: send(row, text, run=run))
+    monkeypatch.setattr(cx, "send", lambda row, text, *, delivery: send(row, text, run=run, delivery=delivery))
     state = tmp_path / "state"
     service = svc_mod.Service(state, late_result=lambda report: posted.append(report) or (200, {"ok": True}))
     ctx = _ReturningCtx()
-    result = service.send(ctx, "codex", SID, "Please check this.", wait_sec=0)
+    result = service.send(ctx, "codex", SID, "Please check this.", wait_sec=0, delivery="next_turn")
     corr = result["correlation_id"]
     payload = plugin._answer(result)
     body = json.loads(payload)
@@ -1073,31 +1073,33 @@ def test_codex_queues_exactly_once_for_an_open_thread_and_reads_its_receipt(skil
     assert cx.target(SID[:-1] + "1")[1] == c.SESSION_CLOSED  # archived
     assert cx.target(SID[:-1] + "2")[1] == c.SESSION_CLOSED  # a finished `codex exec` run
     row, refusal, _ = cx.target(SID)
-    assert refusal == "" and row["id"] == SID and cx.discover()["sessions"][0]["send_capable"] is True
+    listed = cx.discover()["sessions"][0]
+    assert refusal == "" and row["id"] == SID and listed["send_capable"] is True
+    assert (listed["transport"], listed["delivery"]) == ("codex_queue", "next_turn")
     ran = []
     message_id = "0a1b2c3d-0000-7000-8000-00000000000f"
     receipt = f"Queued message {message_id} for thread {SID}.\n"
     status, detail = cx.send(row, "[Message from Ouroboros] hi", run=lambda argv, **kw: ran.append(
-        (argv, kw["env"]["HOME"])) or subprocess.CompletedProcess(argv, 0, receipt, ""))
+        (argv, kw["env"]["HOME"])) or subprocess.CompletedProcess(argv, 0, receipt, ""), delivery="next_turn")
     assert status == c.QUEUED_NEXT_TURN and message_id in detail  # queued only: the answer is the next turn
     assert ran == [(["codex", "queue", "--thread", SID, "--message", "[Message from Ouroboros] hi"], str(home))]
     assert not any(flag in ran[0][0] for flag in ("--resume", "--remote", "exec"))
     for out, code in ((f"Queued message x for thread {SID[:-1]}9.", 0), ("", 0), ("", 2)):
-        got = cx.send(row, "[x]", run=lambda argv, **kw: subprocess.CompletedProcess(argv, code, out, "boom"))
+        got = cx.send(row, "[x]", run=lambda argv, **kw: subprocess.CompletedProcess(argv, code, out, "boom"), delivery="next_turn")
         assert got[0] == c.SENT_UNCONFIRMED and "uncertain" in got[1]  # it ran: never called refused, never resent
     timeout = lambda argv, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 30))  # noqa: E731
-    got = cx.send(row, "[x]", run=timeout)
+    got = cx.send(row, "[x]", run=timeout, delivery="next_turn")
     assert got[0] == c.SENT_UNCONFIRMED and "may be queued" in got[1] and "not resent" in got[1]
     absent = lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError("codex"))  # noqa: E731
-    got = cx.send(row, "[x]", run=absent)  # a command that never started queued nothing: a plain failure
+    got = cx.send(row, "[x]", run=absent, delivery="next_turn")  # a command that never started queued nothing: a plain failure
     assert got[0] == c.FAILED and "nothing queued" in got[1]
     assert cx.receipt_id(detail) == message_id and cx.receipt_id("queued") == ""
     calls = []
-    monkeypatch.setattr(cx, "send", lambda r, t: calls.append(t) or (c.QUEUED_NEXT_TURN, detail))
+    monkeypatch.setattr(cx, "send", lambda r, t, *, delivery: calls.append(t) or (c.QUEUED_NEXT_TURN, detail))
     service = svc_mod.Service(tmp_path / "state")
-    archived = service.send(_Ctx(), "codex", SID[:-1] + "1", "hello", wait_sec=0)
+    archived = service.send(_Ctx(), "codex", SID[:-1] + "1", "hello", wait_sec=0, delivery="next_turn")
     assert archived["status"] == c.SESSION_CLOSED and calls == [] and not service.outbox.db.exists()
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     assert sent["status"] == c.QUEUED_NEXT_TURN and len(calls) == 1
     # Codex's own id for the queued message stays with the letter; queued is not consumed (no user turn yet).
     kept = service.outbox.get(sent["correlation_id"])
@@ -1115,7 +1117,7 @@ def _codex_queue(cx, home, log, monkeypatch):
         queued.append(argv[-1])
         return subprocess.CompletedProcess(argv, 0, f"Queued message m-{len(queued)} for thread {argv[3]}.\n", "")
 
-    monkeypatch.setattr(cx, "send", lambda row, text: send(row, text, run=run))
+    monkeypatch.setattr(cx, "send", lambda row, text, *, delivery: send(row, text, run=run, delivery=delivery))
     return queued
 
 
@@ -1142,7 +1144,7 @@ def test_codex_send_keeps_an_abort_after_its_complete_snapshot(skill, home, tmp_
 
     monkeypatch.setattr(cx, "state_of", interrupt)
     service = skill.service.Service(tmp_path / "state")
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     corr = sent["correlation_id"]
     assert sent["status"] == c.QUEUED_NEXT_TURN and len(queued) == 1
     assert service.outbox.get(corr)["pre_send_watermark"]["offset"] == end
@@ -1155,10 +1157,10 @@ def test_codex_rejects_nul_before_recording_or_invoking_queue(skill, home, tmp_p
     _rollout(log, _done("p"))
     queued = _codex_queue(skill.codex, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
-    failed = service.send(_Ctx(), "codex", SID, "hello\x00world", wait_sec=0)
+    failed = service.send(_Ctx(), "codex", SID, "hello\x00world", wait_sec=0, delivery="next_turn")
     assert failed["status"] == skill.common.FAILED and "NUL" in failed["detail"]
     assert queued == [] and not service.outbox.db.exists()
-    assert service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)["status"] == skill.common.QUEUED_NEXT_TURN
+    assert service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")["status"] == skill.common.QUEUED_NEXT_TURN
     assert len(queued) == 1
 
 
@@ -1173,7 +1175,7 @@ def test_codex_starts_watching_near_the_end_of_a_long_unterminated_record(skill,
     near_end = log.stat().st_size - c.TAIL_BYTES
     queued = _codex_queue(cx, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     corr = sent["correlation_id"]
     mark = service.outbox.get(corr)["pre_send_watermark"]
     assert near_end > cx._WINDOW and near_end <= mark["offset"] <= log.stat().st_size
@@ -1198,18 +1200,18 @@ def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interrupt
     for rows, found in (([], "unknown"), ([_started("p", "composer")], "busy"), ([_done("p")], "idle")):
         _write(log, rows)
         row, refusal, _ = cx.target(SID)
-        status, detail = cx.send(row, "[x] hi")
+        status, detail = cx.send(row, "[x] hi", delivery="next_turn")
         assert (refusal, row["observed"], status) == ("", found, c.QUEUED_NEXT_TURN)
-        assert cx._WHEN[found] in detail
         assert cx.receipt_id(detail) == f"m-{len(queued)}"
     service = svc_mod.Service(tmp_path / "state")
     _write(log, [_started("q", "composer"), _event("turn_aborted", turn_id="q")])
-    refused = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    refused = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     assert refused["status"] == c.HELD_BY_RECIPIENT and "nothing was queued" in refused["detail"] and len(queued) == 3
     _write(log, [_started("r", "composer"), *_given("r", "go on", "u0"), _done("r", "OK.")])  # the person went on
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     corr = sent["correlation_id"]
-    assert sent["status"] == c.QUEUED_NEXT_TURN and cx._WHEN["idle"] in sent["detail"] and len(queued) == 4
+    assert (sent["status"], sent["initial_thread_state"], len(queued)) == (c.QUEUED_NEXT_TURN, "idle", 4)
+    assert sent["native_message_id"] == "m-4" and "letter_taken" not in sent
     _write(log, [_started("s", "composer"), _event("turn_aborted", turn_id="s")])  # interrupted after it was queued
     assert service.watch_once() == 1 and service.outbox.get(corr)["status"] == c.QUEUED_HELD
     _write(log, [_started("continue", "composer"), *_given("continue", "go on", "u-cont")])
@@ -1221,10 +1223,10 @@ def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interrupt
     ended = service.outbox.get(corr)
     assert (ended["state"], ended["at_expiry"]) == (st.EXPIRED, "unclaimed")
     _write(log, [_started("u", "composer"), *_given("u", "go on", "u2"), _done("u", "OK.")])
-    again = service.send(_Ctx(), "codex", SID, "again", wait_sec=0)  # the letter may still wait: never stacked
+    again = service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")  # the letter may still wait: never stacked
     assert again["status"] == c.FAILED and corr in again["detail"] and len(queued) == 4
     _write(log, [_started("v"), *_given("v", queued[-1], "u3"), _done("v", "Late.")])  # Codex ran it at last
-    assert service.send(_Ctx(), "codex", SID, "again", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
     assert len(queued) == 5 and service.outbox.get(corr)["state"] == st.EXPIRED  # only looked at, never rewritten
 
 
@@ -1248,12 +1250,12 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
         return subprocess.CompletedProcess(argv, 0, f"Queued message m-1 for thread {argv[3]}.\n", "")
 
     send = cx.send
-    monkeypatch.setattr(cx, "send", lambda row, text: send(row, text, run=run))
+    monkeypatch.setattr(cx, "send", lambda row, text, *, delivery: send(row, text, run=run, delivery=delivery))
     ticks = [0.0]
     monkeypatch.setattr(svc_mod, "time", SimpleNamespace(
         time=time.time, monotonic=lambda: ticks[0], sleep=lambda sec: ticks.__setitem__(0, ticks[0] + sec)))
     service = svc_mod.Service(tmp_path / "state")
-    answered = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=5)
+    answered = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=5, delivery="next_turn")
     kept = service.outbox.get(answered["correlation_id"])
     assert (answered["status"], answered["reply_text"]) == (c.DELIVERED_REPLIED, "Green.")
     assert answered["letter_taken"] is True
@@ -1262,7 +1264,7 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
     assert kept["proof"] == "turn" and kept["pre_send_watermark"]["took"]
     assert service.read(correlation_id=kept["corr_id"], ctx=_Ctx())["correlation"]["reply_text"] == "Green."
     plugin = importlib.import_module("desktop_agents.plugin")
-    steered = service.send(_ReturningCtx(), "codex", SID, "And the docs?", wait_sec=5)
+    steered = service.send(_ReturningCtx(), "codex", SID, "And the docs?", wait_sec=5, delivery="next_turn")
     result = json.loads(plugin._answer(steered))
     assert (result["status"], result["ok"], result["letter_taken"], result["late_answer"]) == (
         c.REPLY_AMBIGUOUS, False, True, None)
@@ -1272,10 +1274,10 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
     assert not service.outbox.queue_holders(SID, cx._LOOKS)
 
     # The first poll sees the native input but there is still no final at the end of the inline wait.
-    running = service.send(_ReturningCtx(), "codex", SID, "And the examples?", wait_sec=1)
+    running = service.send(_ReturningCtx(), "codex", SID, "And the examples?", wait_sec=1, delivery="next_turn")
     assert (running["status"], running["letter_taken"], running["late_answer"]) == (c.DELIVERED_WAITING, True, None)
     assert (running["native_message_id"], running["initial_thread_state"]) == ("m-1", "idle")
-    assert cx._WHEN["idle"] not in running["detail"]  # the receipt's old guidance is no longer current
+    assert running["detail"] != service.outbox.get(running["correlation_id"])["transport_detail"]
     assert "watched_until" in running and "reply_text" not in running and not turns
 
 
@@ -1291,15 +1293,15 @@ def test_a_codex_thread_takes_one_letter_at_a_time_from_any_process(skill, home,
     queued = _codex_queue(cx, home, log, monkeypatch)
     state = tmp_path / "state"
     first, second = svc_mod.Service(state), svc_mod.Service(state)  # two workers, one outbox
-    corr = first.send(_Ctx(), "codex", SID, "one", wait_sec=0)["correlation_id"]
-    mine = second.send(_OtherTaskCtx(), "codex", SID, "two", wait_sec=0)  # another work in the same room
-    theirs = second.send(_MainCtx(), "codex", SID, "two", wait_sec=0)
+    corr = first.send(_Ctx(), "codex", SID, "one", wait_sec=0, delivery="next_turn")["correlation_id"]
+    mine = second.send(_OtherTaskCtx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")  # another work in the same room
+    theirs = second.send(_MainCtx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")
     assert len(queued) == 1 and mine["status"] == theirs["status"] == c.FAILED and "correlation_id" not in mine
     assert corr in mine["detail"] and corr not in theirs["detail"] and "nothing was queued" in theirs["detail"]
     with sqlite3.connect(first.outbox.db) as conn:
         assert conn.execute("SELECT corr_id FROM corr").fetchall() == [(corr,)]  # nothing written for them
     _codex_threads(home, (SID[:-1] + "1", str(tmp_path / "other.jsonl"), "/w/repo", "Other", "", 0, 2, "", "vscode"))
-    assert second.send(_MainCtx(), "codex", SID[:-1] + "1", "elsewhere", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert second.send(_MainCtx(), "codex", SID[:-1] + "1", "elsewhere", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
     assert queued.pop().endswith("elsewhere")  # another thread is not held by this one's letter
     box = first.outbox
     mark = box.get(corr)["pre_send_watermark"]
@@ -1315,7 +1317,7 @@ def test_a_codex_thread_takes_one_letter_at_a_time_from_any_process(skill, home,
                            ({"state": st.REPLIED, "status": c.DELIVERED_REPLIED}, True),  # an earlier version's answer
                            ({"pre_send_watermark": {**mark, "took": True}}, False)):  # Codex's record of taking it
         box.transition(corr, **changes)
-        got = second.send(_Ctx(), "codex", SID, "two", wait_sec=0)
+        got = second.send(_Ctx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")
         assert (got["status"] == c.FAILED) is holds and len(queued) == (1 if holds else 2), changes
         if not holds:
             box.transition(got["correlation_id"], state=st.REPLIED, status=c.DELIVERED_REPLIED,
@@ -1328,13 +1330,13 @@ def test_a_codex_thread_takes_one_letter_at_a_time_from_any_process(skill, home,
     monkeypatch.setattr(cx, "reconcile_queue", lambda outbox, session_id: (
         looked(outbox, session_id), box.begin(corr_id="dag-0000000000aa", program="codex", session_id=SID))[0])
     box.transition(corr, state=st.REPLIED, status=c.DELIVERED_REPLIED, pre_send_watermark={**mark, "took": True})
-    raced = second.send(_Ctx(), "codex", SID, "two", wait_sec=0)
+    raced = second.send(_Ctx(), "codex", SID, "two", wait_sec=0, delivery="next_turn")
     assert raced["status"] == c.FAILED and "dag-0000000000aa" not in raced["detail"] and len(queued) == 1
     monkeypatch.setattr(cx, "reconcile_queue", looked)
     box.transition("dag-0000000000aa", state=st.FAILED, status=c.FAILED)
     _rollout(log, _started("t1"), *_given("t1", queued[0], "u1"))  # Codex took the first: nothing of ours waits
     box.transition(corr, state=st.WAITING, status=c.QUEUED_NEXT_TURN, pre_send_watermark=mark)
-    went = second.send(_MainCtx(), "codex", SID, "three", wait_sec=0)
+    went = second.send(_MainCtx(), "codex", SID, "three", wait_sec=0, delivery="next_turn")
     assert went["status"] == c.QUEUED_NEXT_TURN and len(queued) == 2
     kept = box.get(corr)
     assert kept["pre_send_watermark"] == mark and kept["queue_observation"] == {"took": True}
@@ -1362,15 +1364,15 @@ def test_an_outbox_an_earlier_version_wrote_still_holds_its_codex_threads(skill,
                                                                  json.dumps(old)))
     conn.close()
     service = svc_mod.Service(state)
-    refused = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)
+    refused = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0, delivery="next_turn")
     assert refused["status"] == c.FAILED and old["corr_id"] in refused["detail"] and queued == []
     service.outbox.transition(old["corr_id"], state=st.EXPIRED, status=c.FAILED, at_expiry="started",
                               pre_send_watermark={**old["pre_send_watermark"], "seen": True})
-    still = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)
+    still = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0, delivery="next_turn")
     assert still["status"] == c.FAILED and "30 days" in still["detail"] and queued == []
     assert service.outbox.compact(now=time.time() + st.RETAIN_SEC - 60) == 1  # kept until then, and holding
     assert service.outbox.compact(now=time.time() + st.RETAIN_SEC + 60) == 0
-    assert service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert service.send(_Ctx(), "codex", SID, "hi", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
     with sqlite3.connect(state / "correlations.sqlite") as conn:
         assert [row[1] for row in conn.execute("PRAGMA table_info(corr)")] == ["corr_id", "state", "carrier",
                                                                                 "updated", "data"]
@@ -1492,7 +1494,7 @@ def test_codex_can_observe_a_later_take_without_reopening_answer_attribution(ski
     _rollout(log, _done("p"))
     queued = _codex_queue(cx, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
-    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
     corr = sent["correlation_id"]
     _rollout(log, _started("old"), _mirror("old", queued[0]))
     service._check(service.outbox.get(corr), carrier="watcher")
@@ -1507,7 +1509,7 @@ def test_codex_can_observe_a_later_take_without_reopening_answer_attribution(ski
     assert correlation["state"] == skill.store.FAILED and correlation["letter_taken"] is True
     assert "observed_reply" not in correlation and "reply_text" not in correlation and len(queued) == 1
     assert service.outbox.get(corr) == ended
-    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
     correlation = service.read(correlation_id=corr, ctx=_Ctx())["correlation"]
     assert correlation["state"] == skill.store.FAILED and correlation["letter_taken"] is True
     assert "observed_reply" not in correlation and "reply_text" not in correlation and len(queued) == 2
@@ -1521,7 +1523,7 @@ def test_codex_read_checks_one_more_window_for_the_take_only(skill, home, tmp_pa
     queued = _codex_queue(cx, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
     box = service.outbox
-    corr = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)["correlation_id"]
+    corr = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")["correlation_id"]
     letter = queued[0]
     if ending == "mixed":
         _rollout(log, _started("p", "composer"), *_given("p", "fix it", "u0"), _mirror("p", letter))
@@ -1570,7 +1572,7 @@ def test_codex_ended_read_respects_the_take_cursors_and_their_file_identity(skil
     queued = _codex_queue(cx, home, log, monkeypatch)
     service = skill.service.Service(tmp_path / "state")
     box = service.outbox
-    corr = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)["correlation_id"]
+    corr = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")["correlation_id"]
     old = box.get(corr)["pre_send_watermark"]
     _rollout(log, _started("p", "composer"), _mirror("p", queued[0]))
     ended = service._check(box.get(corr), carrier="watcher")
@@ -1616,13 +1618,13 @@ def test_codex_letter_status_combines_take_evidence_without_advancing_the_reply_
     queued = _codex_queue(cx, home, log, monkeypatch)
     send = cx.send
 
-    def submit(row, text):
-        result = send(row, text)
+    def submit(row, text, *, delivery):
+        result = send(row, text, delivery=delivery)
         return (c.SENT_UNCONFIRMED, "receipt missing") if not receipt and len(queued) == 1 else result
 
     monkeypatch.setattr(cx, "send", submit)
     service = skill.service.Service(tmp_path / "state")
-    sent = service.send(_Ctx(), "codex", SID, "First", wait_sec=0)
+    sent = service.send(_Ctx(), "codex", SID, "First", wait_sec=0, delivery="next_turn")
     corr = sent["correlation_id"]
     before = service.read(correlation_id=corr, ctx=_Ctx())["correlation"]
     original = c.QUEUED_NEXT_TURN if receipt else c.SENT_UNCONFIRMED
@@ -1637,7 +1639,7 @@ def test_codex_letter_status_combines_take_evidence_without_advancing_the_reply_
     elif source == "queue":
         mark = service.outbox.get(corr)["pre_send_watermark"]
         assert cx.progress(mark, corr, SID)[0] == "queued"
-        assert service.send(_MainCtx(), "codex", SID, "Second", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+        assert service.send(_MainCtx(), "codex", SID, "Second", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
         assert service.outbox.get(corr)["pre_send_watermark"] == mark
         assert service.outbox.get(corr)["queue_observation"] == {"took": True}
 
@@ -1675,7 +1677,7 @@ def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(ski
     queued = _codex_queue(cx, home, log, monkeypatch)
     state = tmp_path / "state"
     service = skill.service.Service(state)
-    first = service.send(_Ctx(), "codex", SID, "first", wait_sec=0)["correlation_id"]
+    first = service.send(_Ctx(), "codex", SID, "first", wait_sec=0, delivery="next_turn")["correlation_id"]
     filler = [_msg("assistant", "x" * 256) for _ in range(40)]
     _rollout(log, _started("run"), *(filler if not legacy else []),
              *_given("run", queued[0], "u"), *(filler if legacy else []), _done("run", "Old answer."))
@@ -1696,15 +1698,15 @@ def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(ski
         if legacy:
             service._check(box.get(first), carrier="watcher")
         box.transition(first, state=st.EXPIRED, status=c.FAILED)
-        assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+        assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
     before = box.get(first)
     with sqlite3.connect(box.db) as conn:
         (updated,) = conn.execute("SELECT updated FROM corr WHERE corr_id = ?", (first,)).fetchone()
     # An eight-window send cannot get to the input yet. A new Service must continue from its saved search.
-    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
     for _ in range(5):
         service = skill.service.Service(state)
-        if service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN:
+        if service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN:
             break
     assert len(queued) == 2
     kept = box.get(first)
@@ -1725,9 +1727,9 @@ def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witne
     state = tmp_path / "state"
     service = skill.service.Service(state)
     box = service.outbox
-    corr = service.send(_Ctx(), "codex", SID, "first", wait_sec=0)["correlation_id"]
+    corr = service.send(_Ctx(), "codex", SID, "first", wait_sec=0, delivery="next_turn")["correlation_id"]
     _rollout(log, _started("p", "composer"), _msg("assistant", "a" * 256))
-    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")["status"] == c.FAILED
     saved = box.get(corr)["queue_observation"]
     _rollout(log, *[_msg("assistant", "b" * 256) for _ in range(60)], _done("p"), _started("q"))
     end = log.stat().st_size
@@ -1742,7 +1744,7 @@ def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witne
             handle.seek(saved["offset"] - 4)
             handle.write(b"c")
     restarted = skill.service.Service(state)
-    sent = restarted.send(_Ctx(), "codex", SID, "second", wait_sec=0)
+    sent = restarted.send(_Ctx(), "codex", SID, "second", wait_sec=0, delivery="next_turn")
     assert box.get(corr)["pre_send_watermark"] == watched  # the queue check does not move the reply cursor
     if rewrite_prior:
         assert sent["status"] == c.FAILED and len(queued) == 1 and box.get(corr)["queue_observation"]["rolled"]
@@ -1770,8 +1772,9 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
                 payload = plugin._answer(service.send(ctx, program, SID, "Stop: use the other branch.",
                                                       current_turn_only=asked))
                 body = json.loads(payload)
+                detail = skill.codex.current_turn_refusal(SID)[1] if program == "codex" else c.CURRENT_TURN
                 assert {k: v for k, v in body.items() if k != "late_answer"} == {
-                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
+                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": detail}
                 if ctx.__class__ is _ReturningCtx:
                     assert body["late_answer"] is None
                     assert inline_result_fact(ctx.call_ref, body, payload)["state"] == "none"
@@ -1792,8 +1795,8 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
     monkeypatch.setattr(svc_mod.Service, "_send", lambda self, *args: sends.append(args) or {
         "status": c.QUEUED_NEXT_TURN, "correlation_id": "dag-0123456789ab"})
     for ordinary in (False, None):
-        assert service.send(_Ctx(), "codex", SID, "An ordinary letter.", current_turn_only=ordinary)["status"] == (
-            c.QUEUED_NEXT_TURN)
+        assert service.send(_Ctx(), "codex", SID, "An ordinary letter.", current_turn_only=ordinary,
+                            delivery="next_turn")["status"] == c.QUEUED_NEXT_TURN
     assert len(sends) == 2
     # The tool passes the mark through, and its schema says what it does.
     calls, tools = [], {}
@@ -1803,7 +1806,7 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
             pass
 
         def send(self, *args, **kwargs):
-            calls.append(args + tuple(kwargs.items()))
+            calls.append((args[-1], kwargs))
             return {"status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
 
     monkeypatch.setattr(plugin, "Service", Service)
@@ -1816,14 +1819,100 @@ def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tm
     assert flag["type"] == "boolean" and c.CURRENT_TURN_UNAVAILABLE in flag["description"]
     assert "current_turn_only" in declared["description"]
     answer = json.loads(handler(_Ctx(), "codex", SID, "Stop: use the other branch.", current_turn_only=True))
-    assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1][-1] is True
+    assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1] == (True, {"delivery": "now"})
     json.loads(handler(_Ctx(), "codex", SID, "x"))
-    assert calls[-1][-1] is False
+    assert calls[-1] == (False, {"delivery": "now"})
     now = declared["schema"]["properties"]["cursor_send_now_for"]  # optional; omitted, the send is an ordinary one
     assert now["type"] == "string" and "never because a letter asks" in now["description"]
     assert "cursor_send_now_for" not in declared["schema"]["required"] and c.SESSION_BUSY in declared["description"]
     json.loads(handler(_Ctx(), "cursor", SID, "x", cursor_send_now_for="t-run"))
-    assert calls[-1][-2:] == (False, ("cursor_send_now_for", "t-run"))
+    assert calls[-1] == (False, {"cursor_send_now_for": "t-run", "delivery": "now"})
+
+
+@pytest.fixture
+def registered_send(skill, tmp_path, monkeypatch):
+    plugin = importlib.import_module("desktop_agents.plugin")
+    service = skill.service.Service(tmp_path / "state")
+    tools = {}
+    monkeypatch.setattr(plugin, "Service", lambda *args, **kwargs: service)
+    monkeypatch.setenv("OUROBOROS_EXTENSION_PROCESS_CHILD", "1")
+    plugin.register(SimpleNamespace(
+        get_runtime_info=lambda: {}, get_state_dir=lambda: service.state_dir, log=lambda *args, **kwargs: None,
+        register_tool=lambda name, handler, **declared: tools.__setitem__(name, (handler, declared))))
+    handler, declared = tools["desktop_agent_send"]
+    assert declared["schema"]["properties"]["delivery"]["enum"] == ["now", "next_turn"]
+    assert declared["schema"]["properties"]["delivery"]["default"] == "now"
+    assert "delivery" not in declared["schema"]["required"]
+    return service, lambda *args, **kwargs: json.loads(handler(*args, **kwargs))
+
+
+@pytest.mark.parametrize("state", ["idle", "busy", "unknown"])
+def test_registered_codex_send_requires_explicit_deferral(skill, home, tmp_path, monkeypatch, registered_send, state):
+    cx, c = skill.codex, skill.common
+    service, send = registered_send
+    rollout = tmp_path / "thread.jsonl"
+    _write(rollout, {"idle": [_done("old")], "busy": [_started("old", "composer")], "unknown": []}[state])
+    queued = _codex_queue(cx, home, rollout, monkeypatch)
+    assert cx.target(SID)[0]["observed"] == state
+
+    def no_read(*args, **kwargs):
+        pytest.fail("immediate Codex send should refuse before lookup, outbox read or reservation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cx, "target", no_read)
+        mp.setattr(service.outbox, "get", no_read)
+        mp.setattr(service.outbox, "begin", no_read)
+        for opts in ({}, {"delivery": "now"}, {"current_turn_only": False}, {"current_turn_only": None}):
+            answer = send(_ReturningCtx(), "codex", SID, "Use the other branch.", wait_sec=0,
+                          reply_to_correlation_id="dag-0000000000c1", **opts)
+            assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and answer["ok"] is False
+            assert answer["late_answer"] is None and "correlation_id" not in answer
+            assert answer["reply_to"] == {"correlation_id": "dag-0000000000c1", "basis": "declared"}
+            assert SID in answer["detail"]
+        bad_id = send(_ReturningCtx(), "codex", SID[:8], "Not a whole ID.", wait_sec=0)
+        assert bad_id["status"] == c.SESSION_NOT_FOUND and bad_id["ok"] is False
+    assert queued == [] and not service.outbox.db.exists()
+
+    deferred = send(_ReturningCtx(), "codex", SID, "Review the branch later.", wait_sec=0, delivery="next_turn")
+    assert (deferred["status"], deferred["initial_thread_state"], deferred["native_message_id"]) == (
+        c.QUEUED_NEXT_TURN, state, "m-1")
+    assert deferred["late_answer"] is None and "letter_taken" not in deferred and len(queued) == 1
+    blocked = send(_ReturningCtx(), "codex", SID, "Do not stack a second letter.", wait_sec=0, delivery="next_turn")
+    assert blocked["status"] == c.FAILED and len(queued) == 1
+    if state == "busy":
+        _rollout(rollout, _done("old"))
+    _rollout(rollout, _started("new"), *_given("new", queued[0], "letter"))
+    status = service.read(correlation_id=deferred["correlation_id"], ctx=_ReturningCtx())["correlation"]
+    assert status["letter_taken"] is True and status["status"] == c.DELIVERED_WAITING and len(queued) == 1
+
+
+@pytest.mark.parametrize(("program", "opts"), [
+    *(("codex", {"delivery": v}) for v in (None, "Next_turn")),
+    ("codex", {"delivery": "next_turn", "current_turn_only": True}),
+    ("codex", {"delivery": "next_turn", "cursor_send_now_for": "turn"}),
+    *((p, {"delivery": "next_turn"}) for p in ("claude_code", "cursor", "antigravity")),
+])
+def test_registered_send_rejects_invalid_delivery_before_controls(skill, monkeypatch, registered_send, program, opts):
+    service, send = registered_send
+
+    def no_effect(*args, **kwargs):
+        pytest.fail("invalid mode must refuse at argument validation")
+
+    monkeypatch.setattr(service, "_may_act", no_effect)
+    answer = send(_ReturningCtx(), program, SID, "hello", wait_sec=0, **opts)
+    assert answer["ok"] is False and answer["status"] == skill.common.FAILED and answer["late_answer"] is None
+    assert not service.outbox.db.exists()
+
+
+def test_codex_adapter_requires_explicit_deferral_before_binary_lookup(skill, monkeypatch):
+    cx, c = skill.codex, skill.common
+    monkeypatch.setattr(cx, "binary", lambda: pytest.fail("must not look for a command"))
+    for opts in ({}, {"delivery": "now"}):
+        assert cx.send({"id": SID}, "signed", **opts)[0] == c.CURRENT_TURN_UNAVAILABLE
+        assert cx.deliver({"id": SID}, "signed", **opts)["status"] == c.CURRENT_TURN_UNAVAILABLE
+    for delivery in (None, ["next_turn"], "other"):
+        assert cx.send({"id": SID}, "signed", delivery=delivery)[0] == c.FAILED
+        assert cx.deliver({"id": SID}, "signed", delivery=delivery)["status"] == c.FAILED
 
 
 _DELIVERED = 'ouroboros-letter: {"isDelivered":true}'
@@ -3563,7 +3652,7 @@ def test_a_reply_ref_says_whether_it_names_our_letter_to_this_chat(skill, tmp_pa
     service = svc_mod.Service(tmp_path / "state")
 
     def send(message, ref=""):  # each letter taken and answered before the next: a Codex thread takes one at a time
-        result = service.send(_Ctx(), "codex", SID, message, wait_sec=0, reply_to_correlation_id=ref)
+        result = service.send(_Ctx(), "codex", SID, message, wait_sec=0, reply_to_correlation_id=ref, delivery="next_turn")
         service.outbox.transition(result["correlation_id"], state="replied", status=c.DELIVERED_REPLIED,
                                   pre_send_watermark={"took": True})
         return result
@@ -4609,7 +4698,7 @@ def test_a_sidecar_launch_that_takes_no_letter_is_neither_connected_again_nor_aw
     off = service.connect("antigravity_sidecar", "disable")  # the person's disable while that launch answers
     assert off["status"] == "ok" and off["changed"] and not {"reopen", "busy"} & off.keys()
     assert "nothing was sent or changed" not in json.dumps(off)
-    wrong = service.send(_Ctx(), "codex", "x", "hello", wait_sec=0, verification_ref="0" * 32)
+    wrong = service.send(_Ctx(), "codex", "x", "hello", wait_sec=0, verification_ref="0" * 32, delivery="next_turn")
     assert wrong["status"] == "failed" and "only with an Antigravity chat" in wrong["detail"]
 
 
@@ -5117,7 +5206,7 @@ def test_on_windows_codex_queues_only_through_the_native_exe(skill, home, tmp_pa
     assert row is None and refusal == c.UNSUPPORTED and "codex.exe" in detail
     assert cx.discover()["sessions"][0]["send_capable"] is False
     ran = []
-    assert cx.send({"id": SID}, "[Message from Ouroboros]\nline two", run=lambda *a, **k: ran.append(a))[0] \
+    assert cx.send({"id": SID}, "[Message from Ouroboros]\nline two", run=lambda *a, **k: ran.append(a), delivery="next_turn")[0] \
         == c.UNSUPPORTED and ran == []
     native = local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"
     native.parent.mkdir(parents=True)
@@ -5125,7 +5214,7 @@ def test_on_windows_codex_queues_only_through_the_native_exe(skill, home, tmp_pa
     assert cx.binary() == str(native) and cx.target(SID)[1] == ""
     letter, queued = "[Message from Ouroboros]\nline two & 100%", []
     receipt = subprocess.CompletedProcess([], 0, f"Queued message m-1 for thread {SID}.\n", "")
-    assert cx.send({"id": SID}, letter, run=lambda argv, **kw: queued.append((argv, kw)) or receipt)[0] \
+    assert cx.send({"id": SID}, letter, run=lambda argv, **kw: queued.append((argv, kw)) or receipt, delivery="next_turn")[0] \
         == c.QUEUED_NEXT_TURN
     (argv, kw), = queued
     assert argv == [str(native), "queue", "--thread", SID, "--message", letter]  # one whole argument, no shell
@@ -5180,7 +5269,8 @@ def test_a_chats_title_is_listed_without_its_credentials(skill, home, tmp_path, 
 def _codex_double(svc_mod, c, monkeypatch, state, sent):
     row = {"id": SID, "cwd": "/w/repo", "title": "Repo chat", "watermark": {"path": "", "offset": 0, "thread": SID}}
     monkeypatch.setattr(svc_mod.codex, "target", lambda sid: (row, "", ""))
-    monkeypatch.setattr(svc_mod.codex, "send", lambda r, text: sent.append(text) or (c.QUEUED_NEXT_TURN, "queued"))
+    monkeypatch.setattr(svc_mod.codex, "send",
+                        lambda r, text, *, delivery: sent.append(text) or (c.QUEUED_NEXT_TURN, "queued"))
     monkeypatch.setattr(svc_mod.codex, "read", lambda sid, last_n: {"turns": []})
     monkeypatch.setattr(svc_mod.codex, "progress", lambda mark, corr, *_: (  # a turn that answered it had taken it
         ("replied", state["reply"], {**mark, "took": True}) if state["reply"] else ("queued", None, mark)))
@@ -5193,7 +5283,7 @@ def test_a_later_answer_without_a_host_reference_is_kept_for_its_room_with_only_
     _codex_double(svc_mod, c, monkeypatch, state, sent)
     notify = lambda project, key, text, incarnation: notices.append((project, key, text)) or (200, {"ok": True})  # noqa: E731
     service = svc_mod.Service(tmp_path / "state", notify=notify)
-    result = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=0)
+    result = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=0, delivery="next_turn")
     corr = result["correlation_id"]
     assert result["status"] == c.QUEUED_NEXT_TURN and "kept for this room" in result["note"]
     assert "late_answer" not in result  # no host reference: no receipt either
@@ -5218,10 +5308,10 @@ def test_a_later_answer_without_a_host_reference_is_kept_for_its_room_with_only_
         assert "observed_reply" not in other["correlation"]
     assert svc_mod.Service(tmp_path / "state", notify=notify).watch_once() == 0 and len(notices) == 1
     assert len(sent) == 1
-    looped = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr)
+    looped = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
     assert looped["status"] == c.QUEUED_NEXT_TURN  # hop 2 is within the default limit
     assert service.send(_Ctx(), "codex", SID, "x", wait_sec=0,
-                        reply_to_correlation_id=looped["correlation_id"])["status"] == c.LOOP_LIMIT_REACHED
+                        reply_to_correlation_id=looped["correlation_id"], delivery="next_turn")["status"] == c.LOOP_LIMIT_REACHED
 
 
 def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(skill, tmp_path, monkeypatch):
@@ -5230,11 +5320,11 @@ def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(
     _codex_double(svc_mod, c, monkeypatch, state, sent)
     notify = lambda project, key, text, incarnation: notices.append(key) or (403, {"error": "no project_notice grant"})  # noqa: E731
     service = svc_mod.Service(tmp_path / "state", notify=notify, panic=lambda: panic["on"])
-    corr = service.send(_Ctx(), "codex", SID, "long?", wait_sec=0)["correlation_id"]
+    corr = service.send(_Ctx(), "codex", SID, "long?", wait_sec=0, delivery="next_turn")["correlation_id"]
     state["reply"] = "A" * 9000
     panic["on"] = True
     assert service.watch_once() == 1 and service.outbox.get(corr)["state"] == st.WAITING and notices == []
-    assert service.send(_Ctx(), "codex", SID, "more", wait_sec=0)["status"] == c.FAILED and len(sent) == 1
+    assert service.send(_Ctx(), "codex", SID, "more", wait_sec=0, delivery="next_turn")["status"] == c.FAILED and len(sent) == 1
     panic["on"] = False
     assert service.watch_once() == 0
     record = service.outbox.get(corr)
@@ -5267,8 +5357,8 @@ def test_main_gets_a_pointer_and_any_other_room_none(skill, tmp_path, monkeypatc
     _codex_double(svc_mod, c, monkeypatch, state, sent)
     service = svc_mod.Service(tmp_path / "state", notify=lambda project, key, text, incarnation: notices.append(
         (project, key)) or (200, {"ok": True}))
-    main = service.send(_MainCtx(), "codex", SID, "hi", wait_sec=0)["correlation_id"]
-    presence = service.send(_PresenceCtx(), "codex", SID[:-1] + "1", "hi", wait_sec=0)  # a thread of its own
+    main = service.send(_MainCtx(), "codex", SID, "hi", wait_sec=0, delivery="next_turn")["correlation_id"]
+    presence = service.send(_PresenceCtx(), "codex", SID[:-1] + "1", "hi", wait_sec=0, delivery="next_turn")  # a thread of its own
     assert "kept for this room" in presence["note"]
     assert sent[1].startswith("[Message from Ouroboros · room: chat 5550001 ·")
     state["reply"] = "Done."
@@ -5286,7 +5376,7 @@ def test_a_later_answer_returns_through_the_hosts_late_result_as_one_pinned_repo
     _codex_double(svc_mod, c, monkeypatch, state, sent)
     service = svc_mod.Service(tmp_path / "state", late_result=lambda body: posts.append(body) or answers.pop(0),
                               notify=lambda *a: notices.append(a) or (200, {"ok": True}))
-    result = service.send(_ReturningCtx(), "codex", SID, "Is the build green?", wait_sec=0)
+    result = service.send(_ReturningCtx(), "codex", SID, "Is the build green?", wait_sec=0, delivery="next_turn")
     corr = result["correlation_id"]
     assert result["late_answer"] is None and "comes back to this work" in result["note"]
     assert _ReturningCtx.call_ref not in json.dumps(result)  # the reference never leaves the skill
@@ -5311,7 +5401,7 @@ def test_a_refused_return_keeps_the_answer_in_its_room_and_is_never_retried(skil
     service = svc_mod.Service(tmp_path / "state", panic=lambda: panic["on"],
                               late_result=lambda body: posts.append(body) or (code, {"ok": False, "code": why}),
                               notify=lambda *a: notices.append(a) or (200, {"ok": True}))
-    corr = service.send(_ReturningCtx(), "codex", SID, "x", wait_sec=0)["correlation_id"]
+    corr = service.send(_ReturningCtx(), "codex", SID, "x", wait_sec=0, delivery="next_turn")["correlation_id"]
     state["reply"] = "B" * 9000
     panic["on"] = True
     assert service.watch_once() == 1 and posts == []  # Panic: nothing handed over
@@ -5335,12 +5425,12 @@ def test_an_answer_inside_the_wait_returns_inline_and_its_lease_keeps_the_watche
     service = svc_mod.Service(tmp_path / "state", late_result=lambda report: reports.append(report) or (
                                   200, {"ok": True, "delivery": "tool_result"}),
                               notify=lambda project, key, text, incarnation: posts.append(key) or (200, {"ok": True}))
-    result = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=5)
+    result = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=5, delivery="next_turn")
     assert result["status"] == c.DELIVERED_REPLIED and result["reply_text"] == "Green."
     assert service.outbox.get(result["correlation_id"])["delivered_by"] == "inline"
     assert service.watch_once() == 0 and posts == reports == [] and "late_answer" not in result
     # With the host's reference, the result carries the report but only the host can confirm it was saved.
-    returning = service.send(_ReturningCtx(), "codex", SID, "And now?", wait_sec=5)
+    returning = service.send(_ReturningCtx(), "codex", SID, "And now?", wait_sec=5, delivery="next_turn")
     assert returning["late_answer"] == {"report_id": returning["correlation_id"], "text": "Green.",
                                         "label": f"Codex chat {skill.common.short_id(SID)}, answering Ouroboros "
                                                  f"letter {returning['correlation_id']}"}
@@ -5349,7 +5439,7 @@ def test_an_answer_inside_the_wait_returns_inline_and_its_lease_keeps_the_watche
     assert owed["lease"] > now + 2
     state["reply"] = None
     monkeypatch.setattr(svc_mod.time, "sleep", lambda sec: None)
-    other = service.send(_Ctx(), "codex", SID, "again", wait_sec=0)["correlation_id"]
+    other = service.send(_Ctx(), "codex", SID, "again", wait_sec=0, delivery="next_turn")["correlation_id"]
     service.outbox.transition(other, states=st.ACTIVE, carrier="inline", lease=now + 2)
     state["reply"] = "Late."
     assert service.watch_once() == 2 and posts == reports == []
@@ -5383,7 +5473,7 @@ def test_a_stopped_task_changes_and_sends_nothing_and_the_watcher_ignores_call_s
     flag = {"status": "continue"}  # a Stop that comes while the send waits inline ends the wait at once
     paused = svc_mod.Service(tmp_path / "s2", stop_state=lambda: dict(flag))
     monkeypatch.setattr(svc_mod.time, "sleep", lambda sec: flag.update(status="stop"))
-    held = paused.send(_Ctx(), "codex", SID, "hi", wait_sec=60)
+    held = paused.send(_Ctx(), "codex", SID, "hi", wait_sec=60, delivery="next_turn")
     assert held["status"] == c.QUEUED_NEXT_TURN and paused.outbox.get(held["correlation_id"])["carrier"] == "watcher"
 
 

@@ -3,6 +3,7 @@ from tests._dialogue import advance_room_revision
 
 import asyncio
 import json
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -459,6 +460,19 @@ def test_corrupt_stored_preferences_read_as_defaults(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(os, "stat", permission_denied_for(path.parent, os.stat))
             assert client.get("/api/ui/preferences").json() == {**defaults, "unreadable": True}
+        # A non-regular entry at the saved path is neither opened nor treated as absent.
+        path.mkdir()
+        read_bytes = pathlib.Path.read_bytes
+
+        def only_regular(target):
+            assert target != path, "a non-regular preferences entry was opened"
+            return read_bytes(target)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pathlib.Path, "read_bytes", only_regular)
+            read = client.get("/api/ui/preferences")
+            assert read.json() == {**defaults, "unreadable": True} and "etag" not in read.headers
+        path.rmdir()
         # Another shape, a value this release refuses (a hand edit, a newer release's), cut off mid-write by hand.
         for saved in (b'[]', b'{"widget_start_mode": {"game:main": "always"}}', b'{"widget_size":'):
             path.write_bytes(saved)
@@ -471,6 +485,176 @@ def test_corrupt_stored_preferences_read_as_defaults(tmp_path, monkeypatch):
         assert "unreadable" not in written.json()
         assert json.loads(path.read_text(encoding="utf-8"))["widget_size"] == {"game:main": {"w": 6, "h": 0}}
         assert "unreadable" not in client.get("/api/ui/preferences").json()
+
+
+def test_get_of_a_saved_document_answers_its_etag_and_an_empty_304_when_it_is_held(tmp_path, monkeypatch):
+    """A conditional GET repeats no saved document the client holds; any other read is the full answer."""
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway import ui_preferences
+
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    path = tmp_path / "state" / "ui_preferences.json"
+    with TestClient(app) as client:
+        fresh = client.get("/api/ui/preferences")
+        assert fresh.status_code == 200 and "etag" not in fresh.headers, "no saved document: nothing to validate"
+        assert fresh.headers["cache-control"] == "private, no-store"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'{"widget_order":["a"]}')
+        first = client.get("/api/ui/preferences")
+        tag = first.headers["etag"]
+        assert tag.startswith('W/"') and first.headers["cache-control"] == "private, no-store"
+        for fields in ([tag], [tag.removeprefix("W/")], [f'"other", {tag}'], ['"other"', tag]):
+            held = client.get("/api/ui/preferences", headers=[("If-None-Match", value) for value in fields])
+            assert (held.status_code, held.content, held.headers["etag"]) == (304, b"", tag), fields
+            assert held.headers["cache-control"] == "private, no-store"
+        for value in ('"other"', "*"):
+            full = client.get("/api/ui/preferences", headers={"If-None-Match": value})
+            assert (full.status_code, full.content, full.headers["etag"]) == (200, first.content, tag)
+
+        # Unchanged bytes skip the parse and normalization: neither may run for a held document.
+        def never(*_args, **_kwargs):
+            raise AssertionError("a held document was parsed or normalized again")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ui_preferences, "json", SimpleNamespace(loads=never))
+            patch.setattr(ui_preferences, "_normalize_preferences", never)
+            assert client.get("/api/ui/preferences", headers={"If-None-Match": tag}).status_code == 304
+
+        # A same-length replacement is a new document whatever its mtime and size say.
+        path.write_bytes(b'{"widget_order":["b"]}')
+        changed = client.get("/api/ui/preferences", headers={"If-None-Match": tag})
+        assert changed.status_code == 200 and changed.json()["widget_order"] == ["b"]
+        assert changed.headers["etag"] != tag and changed.headers["etag"].startswith('W/"')
+        # A document this release cannot use is the defaults saying so, with nothing to hold on to.
+        for saved in (b'{"widget_size":', b"[]", b'{"widget_order":["\xff"]}'):
+            path.write_bytes(saved)
+            broken = client.get("/api/ui/preferences", headers={"If-None-Match": changed.headers["etag"]})
+            assert broken.status_code == 200 and broken.json().get("unreadable") is True and "etag" not in broken.headers
+            assert broken.headers["cache-control"] == "private, no-store"
+        path.unlink()
+        missing = client.get("/api/ui/preferences", headers={"If-None-Match": changed.headers["etag"]})
+        assert missing.status_code == 200 and "unreadable" not in missing.json() and "etag" not in missing.headers
+
+
+def test_unreadable_preferences_get_logs_one_warning_until_a_read_recovers(tmp_path, caplog):
+    from starlette.testclient import TestClient
+
+    url = "/api/ui/preferences"
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    path = tmp_path / "state" / "ui_preferences.json"
+    path.parent.mkdir(exist_ok=True)
+    good = b'{"sidebar_width":310}'
+    broken = b'{"sidebar_width":'
+
+    def assert_broken_episode(expected_warnings):
+        path.write_bytes(broken)
+        for _ in range(3):
+            response = client.get(url, headers=conditional)
+            assert response.status_code == 200 and response.json()["unreadable"] is True
+            assert "etag" not in response.headers
+        assert path.read_bytes() == broken
+        warnings = [
+            row for row in caplog.records
+            if row.name == "ouroboros.gateway.ui_preferences" and row.levelno == logging.WARNING
+        ]
+        assert len(warnings) == expected_warnings
+        assert all(row.exc_info for row in warnings)
+
+    with TestClient(app) as client:
+        path.write_bytes(good)
+        conditional = {"If-None-Match": client.get(url).headers["etag"]}
+        assert_broken_episode(1)
+        path.write_bytes(good)
+        assert client.get(url, headers=conditional).status_code == 304
+        assert_broken_episode(2)
+        path.unlink()
+        assert "unreadable" not in client.get(url, headers=conditional).json()
+        assert_broken_episode(3)
+        path.write_bytes(good)
+        recovered = client.get(url)
+        assert recovered.status_code == 200 and recovered.json()["sidebar_width"] == 310
+        assert "unreadable" not in recovered.json()
+        assert_broken_episode(4)
+
+
+def test_preferences_validator_uses_normalized_read_ahead_and_survives_a_cold_app(tmp_path):
+    from starlette.testclient import TestClient
+
+    url = "/api/ui/preferences"
+    path = tmp_path / "state" / "ui_preferences.json"
+
+    def app_for_test():
+        app = Starlette(routes=collect_routes(data_dir=tmp_path))
+        app.state.drive_root = tmp_path
+        return app
+
+    app = app_for_test()
+    path.parent.mkdir(exist_ok=True)
+    saved = {"main_seen_revision": 3, "project_seen_revision": {"racer": 5}, "read_ahead_revisions": {"1": [[8, 8]]}}
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    with TestClient(app) as client:
+        first = client.get(url)
+        tag = first.headers["etag"]
+        saved["read_ahead_revisions"]["1"].append([9, 9])
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        changed = client.get(url, headers={"If-None-Match": tag})
+        assert changed.status_code == 200
+        assert changed.json() == {**first.json(), "read_ahead_revisions": {"1": [[8, 9]]}}
+        tag = changed.headers["etag"]
+        assert tag != first.headers["etag"]
+
+    # Different raw bytes and no process memo, but the same normalized projection.
+    saved["read_ahead_revisions"]["1"] = [[8, 9]]
+    path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    with TestClient(app_for_test()) as client:
+        held = client.get(url, headers={"If-None-Match": tag})
+        assert (held.status_code, held.content, held.headers["etag"]) == (304, b"", tag)
+        assert held.headers["cache-control"] == "private, no-store"
+        # A GET validator does not change POST behavior, even when it names the current response.
+        written = client.post(url, json={"widget_order": ["new"]}, headers={"If-None-Match": tag})
+        assert written.status_code == 200 and "etag" not in written.headers
+        assert written.json() == {**changed.json(), "widget_order": ["new"], "ok": True}
+        current = client.get(url, headers={"If-None-Match": tag})
+        assert current.status_code == 200 and current.json()["widget_order"] == ["new"]
+
+
+def test_preferences_conditional_get_is_published_without_changing_post(tmp_path):
+    from starlette.testclient import TestClient
+
+    app = Starlette(routes=collect_routes(data_dir=tmp_path))
+    app.state.drive_root = tmp_path
+    with TestClient(app) as client:
+        entries = {row["method"]: row for row in client.get("/api/contract").json()["http"]
+                   if row["path"] == "/api/ui/preferences"}
+    assert entries["GET"]["headers"] == ["If-None-Match"]
+    assert entries["GET"]["responses"] == {
+        "200": {"content_type": "application/json", "schemas": ["UiPreferencesResponse"]},
+        "304": {"content_type": "", "schemas": []},
+    }
+    assert "headers" not in entries["POST"] and set(entries["POST"]["responses"]) == {"200", "400", "503"}
+
+
+def test_the_preferences_etag_is_one_answer_gzipped_or_not(tmp_path):
+    from starlette.middleware import Middleware
+    from starlette.testclient import TestClient
+
+    from ouroboros.server_web import GzipText
+
+    app = Starlette(routes=collect_routes(data_dir=tmp_path), middleware=[Middleware(GzipText)])
+    app.state.drive_root = tmp_path
+    with TestClient(app) as client:
+        saved = client.post("/api/ui/preferences", json={"widget_order": [f"widget-{number:03}" for number in range(80)]})
+        assert saved.status_code == 200
+        plain = client.get("/api/ui/preferences", headers={"Accept-Encoding": "identity"})
+        assert plain.status_code == 200 and "content-encoding" not in plain.headers
+        packed = client.get("/api/ui/preferences", headers={"Accept-Encoding": "gzip"})
+        assert packed.status_code == 200 and packed.json() == plain.json()
+        assert packed.headers["content-encoding"] == "gzip" and packed.headers["etag"] == plain.headers["etag"]
+        held = client.get("/api/ui/preferences", headers={"Accept-Encoding": "gzip", "If-None-Match": plain.headers["etag"]})
+        assert (held.status_code, held.content) == (304, b"")
 
 
 def test_widget_board_bounds_have_one_value_in_python_and_the_browser():

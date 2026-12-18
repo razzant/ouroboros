@@ -18,7 +18,7 @@ from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, ACTING_SUBAGENT_TO
 from ouroboros.runtime_mode_policy import mode_allows_protected_write
 from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
-from ouroboros import subagent_worktrees as sw
+from ouroboros import genesis_project, subagent_worktrees as sw
 from tests._store_shared import seed_result
 from tests._workspace_git import capture_manifest_fields, git_repository, publish_capture
 
@@ -1390,15 +1390,15 @@ def test_provision_genesis_project_is_durable_and_isolated(tmp_path):
     _init_repo(repo, {"a.txt": "hi\n"})
     proot = tmp_path / "projects"
     data = tmp_path / "data"
-    h = sw.provision_genesis_project(repo_dir=repo, task_id="g1", projects_root=proot, data_dir=data)
+    h = genesis_project.provision_genesis_project(repo_dir=repo, task_id="g1", projects_root=proot, data_dir=data)
     assert pathlib.Path(h.path).exists() and (pathlib.Path(h.path) / ".git").exists()
     assert h.base_sha  # seed commit exists
     assert sw._is_within(pathlib.Path(h.path), proot)
     # NOT given a copy record (durable, not GC-tracked).
     assert all(e.get("path") != h.path for e in sw._records(data))
     # remove only inside projects root; refuses arbitrary paths.
-    assert sw.remove_genesis_project(str(tmp_path / "elsewhere")) is False
-    assert sw.remove_genesis_project(h.path, projects_root=proot) is True
+    assert genesis_project.remove_genesis_project(str(tmp_path / "elsewhere")) is False
+    assert genesis_project.remove_genesis_project(h.path, projects_root=proot) is True
     assert not pathlib.Path(h.path).exists()
 
 
@@ -1419,7 +1419,7 @@ def test_provision_genesis_rejects_root_overlapping_repo(tmp_path):
     repo = tmp_path / "repo"
     _init_repo(repo, {"a.txt": "hi\n"})
     with pytest.raises(ValueError):
-        sw.provision_genesis_project(repo_dir=repo, task_id="g2", projects_root=repo / "inside", data_dir=tmp_path / "data")
+        genesis_project.provision_genesis_project(repo_dir=repo, task_id="g2", projects_root=repo / "inside", data_dir=tmp_path / "data")
 
 
 def test_resolve_acting_genesis_provisions(tmp_path, monkeypatch):

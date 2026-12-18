@@ -10,9 +10,11 @@ from ouroboros.tools.project_journal import (
 from ouroboros.tools.task_tree import _tree_read
 from ouroboros.utils import append_jsonl
 
+_JOURNAL_CURSOR = r"j2:[0-9]+:[0-9a-f]{64}"
 
-def _snapshot(text: str) -> str:
-    match = re.search(r"snapshot=['\"]?([0-9a-f]{64})", text)
+
+def _snapshot(text: str, form: str = r"[0-9a-f]{64}") -> str:
+    match = re.search(rf"snapshot=['\"]?({form})", text)
     assert match is not None, text
     return match.group(1)
 
@@ -44,7 +46,7 @@ def test_journal_read_pages_205_rows_and_digest_pointer_is_executable(tmp_path, 
     assert "journal-005" in first and "journal-204" in first
     assert "journal-004" not in first
     second = _journal_read(
-        ctx, "other", limit=200, offset=200, snapshot=_snapshot(first),
+        ctx, "other", limit=200, offset=200, snapshot=_snapshot(first, _JOURNAL_CURSOR),
     )
     assert "total=205" in second and "remaining=0" in second
     assert "journal-000" in second and "journal-004" in second
@@ -53,21 +55,9 @@ def test_journal_read_pages_205_rows_and_digest_pointer_is_executable(tmp_path, 
     digest = journal_tail_digest("mine", limit=40)
     assert "journal_read(project_id='mine', limit=40, offset=40, snapshot=" in digest
     pointed = _journal_read(
-        ctx, "", limit=40, offset=40, snapshot=_snapshot(digest),
+        ctx, "", limit=40, offset=40, snapshot=_snapshot(digest, _JOURNAL_CURSOR),
     )
     assert "journal-164" in pointed and "journal-165" not in pointed
-
-
-def test_journal_read_refuses_append_between_pages(tmp_path, monkeypatch):
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    _journal_rows(tmp_path, "mine", 3)
-    ctx = SimpleNamespace(drive_root=tmp_path / "fork", project_id="mine")
-    first = _journal_read(ctx, limit=2)
-    _journal_rows(tmp_path, "mine", 1)
-
-    changed = _journal_read(ctx, limit=2, offset=2, snapshot=_snapshot(first))
-    assert changed.startswith("JOURNAL_READ_SNAPSHOT_CHANGED:")
-    assert "journal-000" not in changed
 
 
 def test_journal_read_preserves_valid_rows_but_marks_malformed_coverage(tmp_path, monkeypatch):
@@ -84,7 +74,7 @@ def test_journal_read_preserves_valid_rows_but_marks_malformed_coverage(tmp_path
     assert "valid_total=3" in first
     assert "unreadable=2" in first
     assert "coverage=partial" in first
-    second = _journal_read(ctx, limit=2, offset=2, snapshot=_snapshot(first))
+    second = _journal_read(ctx, limit=2, offset=2, snapshot=_snapshot(first, _JOURNAL_CURSOR))
     joined = first + second
     assert all(f"journal-{index:03d}" in joined for index in range(3))
     assert "remaining=0" in second and "coverage=partial" in second

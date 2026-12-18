@@ -642,13 +642,10 @@ def _line_member_open(root: pathlib.Path, member: str, live: Any, *, reads: Any 
 
 def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
                 members: Any = None, basis: Optional[List[str]] = None, _check_processes: bool = True) -> str:
-    """An exact disposition releases a child's scratch. Otherwise its parent and every Continue
-    successor must be proven over, including delegated runs and pending starts. Unreadable holds.
-    BASIS receives the authority for release: the physical deciding result, or the closed chain.
-    Acceptance compares the same basis under the child's and the deciding result or tail's locks.
-    Only preliminary process proofs can be reused there. The probe under custody must not take Q.
-    """
-    from ouroboros.review_thread_retention import _continued_roots
+    """An exact disposition releases a child's scratch; otherwise its parent's line must be over (``line_hold``).
+    BASIS receives the authority for release: the physical deciding result, or the closed chain. Acceptance
+    compares the same basis under the child's and the deciding result or tail's locks, reusing only the
+    preliminary process proofs there: the probe under custody must not take Q."""
     from ouroboros.task_results import load_task_result, validate_task_id
     from ouroboros.task_status import effective_task_result
     from ouroboros.tools.join_ledger import (
@@ -675,9 +672,20 @@ def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
             if basis is not None:
                 basis.extend(("disposition", physical))
             return ""
-        successors = _continued_roots(root, parent)
     except Exception:
         return PARENT_UNREADABLE
+    return line_hold(root, parent, live, reads=reads, members=members, basis=basis, check_processes=_check_processes)
+
+
+def line_hold(data_root: Any, parent: str, live: Any, *, reads: Any = None, members: Any = None,
+              basis: Optional[List[str]] = None, check_processes: bool = True) -> str:
+    """Why PARENT's line is not over: the parent and every Continue successor must be proven over, delegated runs and
+    pending starts included; unreadable holds. BASIS receives ``("line", *chain)``; MEMBERS keeps each member's answer
+    for one pass. ``check_processes`` false: the recheck under custody, reusing the earlier process proofs."""
+    from ouroboros.review_thread_retention import _continued_roots
+
+    root = pathlib.Path(data_root)
+    successors = _continued_roots(root, parent)
     if successors is None:
         return PARENT_UNREADABLE
     chain = [parent, *(name for name, _document in successors)]
@@ -687,7 +695,7 @@ def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
         if members is not None and member in members:
             why = members[member]
         else:
-            why = _line_member_open(root, member, live, reads=reads, check_processes=_check_processes)
+            why = _line_member_open(root, member, live, reads=reads, check_processes=check_processes)
             if members is not None:
                 members[member] = why
         if why:

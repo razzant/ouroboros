@@ -195,7 +195,7 @@ from ouroboros.context_renewal import _position_runs, physical_cut_record
 from ouroboros.context_fit import estimate_context_prompt_tokens
 from ouroboros.contracts.live_conversation import LiveOptions
 
-@pytest.mark.parametrize("mode,count", [("nano", 5), ("max", 11), ("low", 11)])
+@pytest.mark.parametrize("mode,count", [("nano", 5), ("max", 26), ("low", 11)])
 def test_smallest_cut_survives_image_batch_discontinuity(tmp_path, record_property, mode, count):
     from tests.test_context_image_floors import images
     from ouroboros.realtime_setup import rows_for_engine

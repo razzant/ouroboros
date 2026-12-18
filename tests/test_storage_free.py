@@ -2207,6 +2207,41 @@ def test_working_copies_of_finished_work_are_freed_and_a_running_ones_stays(tmp_
     assert {row["task_id"] for row in sw.list_worktrees(data_dir=root)} == {"busy"}
 
 
+def test_a_helpers_copy_its_parent_decided_is_eligible_now_in_free_as_in_the_pass(tmp_path, monkeypatch):
+    """Free names when the background may take a copy by the pass's own term: now for a finished helper whose running
+    parent decided its exact result, the retention days for its undecided sibling. The pass then takes exactly the
+    first, and the owner's Free still takes a finished copy whatever its term."""
+    from tests._store_shared import seed_result
+    from tests.test_child_scratch_custody import LEAD, _decide
+
+    root = tmp_path / "data"
+    repo, wtroot = tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    root.mkdir()
+    seed_result(root, LEAD, document(LEAD, "running"))
+    paths, created = {}, {}
+    for task_id in ("decided", "undecided"):
+        handle = sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=wtroot, data_dir=root)
+        paths[task_id], created[task_id] = Path(handle.path), handle.created_at
+        seed_result(root, task_id, {**document(task_id, "completed"), "parent_task_id": LEAD, "root_task_id": LEAD,
+                                    "delegation_role": "subagent", "result": task_id})
+    _decide(root, "integrated", child="decided")
+    _fake_sizer(monkeypatch)
+    probes = {LEAD: True}
+    owner = _owner(probes)
+    pool = owner.items(root, _preview(owner, root, tmp_path)["plan"], "pool", 0, 100, None)["items"]
+    eligible = {item["id"].split(":", 1)[1].rsplit("-", 1)[0]: item["eligible_after"] for item in pool}
+    assert eligible == {name: datetime.fromtimestamp(created[name] + days * 86400, tz=timezone.utc).isoformat()
+                        for name, days in (("decided", 0), ("undecided", 7))}
+
+    assert sw.prune_orphans(data_dir=root, retention_days=7, live=lambda task_id: probes.get(task_id, False))["removed"] == 1
+    assert not paths["decided"].exists() and paths["undecided"].is_dir()
+    view = _run(owner, root, tmp_path, groups=("working_copies",))
+    assert view["state"] == "done" and not paths["undecided"].exists() and sw.list_worktrees(data_dir=root) == []
+
+
 def test_a_delegated_snapshot_is_offered_only_by_the_retirers_own_proof(tmp_path, monkeypatch):
     """The preview offers exactly what ``prune_execution_snapshots`` would remove, by the one proof
     (``subagent_worktrees.snapshot_released``): a snapshot whose task is proven over with custody

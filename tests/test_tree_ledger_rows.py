@@ -30,7 +30,7 @@ def test_unchanged_rows_cost_one_stat_and_an_append_is_seen(tmp_path, monkeypatc
     path.write_text('{"text":"first"}\n', encoding="utf-8")
     parsed, stats = [], []
     real_read, real_stat = ledger.iter_jsonl_objects, type(path).stat
-    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p: parsed.append(p) or real_read(p))
+    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p, **kw: parsed.append(p) or real_read(p, **kw))
     monkeypatch.setattr(type(path), "stat", lambda p, **kw: stats.append(p) or real_stat(p, **kw))
     assert ledger.tree_ledger_rows("root", data_root=tmp_path) == [{"text": "first"}]
     stats.clear()
@@ -58,7 +58,7 @@ def test_the_row_cache_keeps_32_entries_and_several_large_hot_trees(tmp_path, mo
     assert len(ledger._ROWS_CACHE) == 32
     assert ledger.tree_ledger_path("root-0", data_root=tmp_path) not in ledger._ROWS_CACHE
     parsed, real_read = [], ledger.iter_jsonl_objects
-    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p: parsed.append(p) or real_read(p))
+    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p, **kw: parsed.append(p) or real_read(p, **kw))
     hot = {}
     for index, count in enumerate((5000, 5000, 9000)):
         path = ledger.tree_ledger_path(f"large-{index}", data_root=tmp_path)
@@ -78,7 +78,7 @@ def test_the_row_cache_bounds_source_bytes_without_cutting_the_read(tmp_path, mo
 
     monkeypatch.setattr(ledger, "_ROWS_CACHE", OrderedDict())
     parsed, real_read = [], ledger.iter_jsonl_objects
-    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p: parsed.append(p) or real_read(p))
+    monkeypatch.setattr(ledger, "iter_jsonl_objects", lambda p, **kw: parsed.append(p) or real_read(p, **kw))
     line = json.dumps({"text": "x" * 4000}) + "\n"
     for index, count in enumerate((1000, 1000, 1000, 2500)):
         path = ledger.tree_ledger_path(f"root-{index}", data_root=tmp_path)

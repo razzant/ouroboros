@@ -8,7 +8,11 @@ import json
 
 import pytest
 
-from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT, MAX_LIVE_IMAGE_BLOCKS, LIVE_IMAGE_BLOCKS_HIGH_WATER
+from ouroboros.context_budget import (
+    IMAGE_BLOCK_CHAR_EQUIVALENT,
+    MAX_MODE_LIVE_IMAGE_BLOCKS,
+    MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER,
+)
 
 
 def _image_block(tag: str = "x", caption: str = "") -> dict:
@@ -85,7 +89,7 @@ class TestWebAttachmentBlocks:
 
 class TestImageEviction:
     def test_up_to_high_water_appends_without_changing_sent_images(self, subtests):
-        for count in range(6, LIVE_IMAGE_BLOCKS_HIGH_WATER + 1):
+        for count in range(11, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER + 1):
             with subtests.test(count=count):
                 from ouroboros.loop_messages import _append_or_merge_user_content
 
@@ -99,7 +103,7 @@ class TestImageEviction:
         from ouroboros.loop_messages import _append_or_merge_user_content
 
         messages = []
-        for idx in range(LIVE_IMAGE_BLOCKS_HIGH_WATER + 1):
+        for idx in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER + 1):
             _append_or_merge_user_content(
                 messages,
                 [
@@ -116,12 +120,15 @@ class TestImageEviction:
             for block in msg["content"]
             if isinstance(block, dict) and block.get("type") == "image_url"
         ]
-        assert len(live) == MAX_LIVE_IMAGE_BLOCKS
-        assert [block["_caption"] for block in live] == [f"shot-{idx}" for idx in range(6, 11)]
+        evicted_n = MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER + 1 - MAX_MODE_LIVE_IMAGE_BLOCKS
+        assert len(live) == MAX_MODE_LIVE_IMAGE_BLOCKS
+        assert [block["_caption"] for block in live] == [
+            f"shot-{idx}" for idx in range(evicted_n, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER + 1)
+        ]
         rendered = json.dumps(messages, ensure_ascii=False)
-        assert all(f"[image evicted: shot-{idx}]" in rendered for idx in range(6))
+        assert all(f"[image evicted: shot-{idx}]" in rendered for idx in range(evicted_n))
 
-    @pytest.mark.parametrize(("prior", "incoming"), [(5, 6), (9, 3), (0, 11)])
+    @pytest.mark.parametrize(("prior", "incoming"), [(10, 16), (24, 3), (0, 26)])
     def test_incoming_batch_keeps_five_newest_even_when_batch_exceeds_high_water(self, prior, incoming):
         from ouroboros.loop_messages import _append_or_merge_user_content
 
@@ -131,7 +138,7 @@ class TestImageEviction:
             _image_block(str(idx), caption=f"shot-{idx}") for idx in range(prior, prior + incoming)])
         blocks = [block for row in messages for block in row["content"]]
         live = [block["_caption"] for block in blocks if block.get("type") == "image_url"]
-        assert live == [f"shot-{idx}" for idx in range(prior + incoming - MAX_LIVE_IMAGE_BLOCKS, prior + incoming)]
+        assert live == [f"shot-{idx}" for idx in range(prior + incoming - MAX_MODE_LIVE_IMAGE_BLOCKS, prior + incoming)]
         assert sum("[image evicted:" in block.get("text", "") for block in blocks) == prior + incoming - len(live)
 
     def test_eviction_names_its_change_of_sent_history_and_a_fit_names_none(self):
@@ -141,7 +148,7 @@ class TestImageEviction:
         from ouroboros.loop_messages import _append_or_merge_user_content
         from ouroboros.transcript_prefix import SANCTION_ATTR
 
-        for prior, origin in ((LIVE_IMAGE_BLOCKS_HIGH_WATER, "image_eviction"), (1, None)):
+        for prior, origin in ((MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER, "image_eviction"), (1, None)):
             slot = SimpleNamespace()
             messages = [{"role": "user", "content": [_image_block(str(idx))]} for idx in range(prior)]
             _append_or_merge_user_content(messages, [_image_block("new")], slot=slot)
@@ -155,7 +162,7 @@ class TestImageEviction:
         from ouroboros.transcript_prefix import SANCTION_ATTR
 
         live = SimpleNamespace(messages=[{"role": "user", "content": [_image_block(str(idx))]}
-                                         for idx in range(LIVE_IMAGE_BLOCKS_HIGH_WATER)])
+                                         for idx in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)])
         monkeypatch.setattr(vision, "_load_local_image_payload", lambda _ctx, _path, retain_original=False: (
             {"base64": "QUFB", "mime": "image/png", "source_path": "/tmp/shot.png", "source_sha256": "fixture"}, ""))
         staged = SimpleNamespace(messages=live.messages)
@@ -169,7 +176,7 @@ class TestImageEviction:
         block = _image_block("a", caption="screen")
         block["_source_path"] = "/data/uploads/screenshots/x.png"
         messages = [{"role": "user", "content": [block]}]
-        _evict_stale_image_blocks(messages, incoming=LIVE_IMAGE_BLOCKS_HIGH_WATER)
+        _evict_stale_image_blocks(messages, incoming=MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)
         text = messages[0]["content"][0]["text"]
         # Re-view hint points at view_image (local-file, native context, NOT web-gated);
         # VLM tools are also outside _WEB_TOOLS as of v6.45.

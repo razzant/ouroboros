@@ -17,6 +17,15 @@ import threading
 log = logging.getLogger(__name__)
 
 UNCHANGED, CHANGED, BUSY = "unchanged", "changed", "busy"
+
+
+class OwnershipChanged(ValueError):
+    """A prepared durable task-result row changed mid-pass; retry on a fresh read without faulting or acking."""
+
+    def __init__(self, message: str, *, task_id: str = "", state: str = CHANGED) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.state = state
 _SETTLEMENT_READS = threading.local()
 # A hard memory bound on unconsumed preparations per thread (each holds parsed result bodies);
 # a multi-occupant settlement prepares one per occupant, far below it. An evicted one is
@@ -62,7 +71,8 @@ class TaskOwnershipRead:
                 raise ValueError('ownership result busy during this pass') from StoreBusy(
                     'ownership re-check found the store busy', reason='contention')
             if state != UNCHANGED:
-                raise ValueError(f'ownership result {state} during this pass')
+                raise OwnershipChanged(f'ownership result {state} during this pass',
+                                       task_id=str(task_id), state=state)
             return self.rows[task_id]
         if queue._queue_lock._is_owned():
             raise RuntimeError('prepare durable ownership before taking the queue lock')

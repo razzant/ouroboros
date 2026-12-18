@@ -3,7 +3,7 @@
 Split out of ``tests/test_context.py`` by theme. This module owns where the open
 conversation starts (after the legacy frontier), Main's lines for other live rooms
 against a Project task's own room, the owner-selected Low that keeps lane 1 verbatim,
-the workpad/journal that may not be silently sliced, the world profile, the process
+the workpad/journal that may not be silently sliced or lost, the world profile, the process
 logs filtered by task id, and the installed-skills verdict. The old chat tail after a
 consolidation cursor is gone (the memory view's projection: ``tests/test_memory_view_memo.py``).
 """
@@ -11,6 +11,8 @@ consolidation cursor is gone (the memory view's projection: ``tests/test_memory_
 from __future__ import annotations
 
 import json
+
+import pytest
 
 
 def test_the_open_conversation_starts_after_the_legacy_frontier(tmp_path):
@@ -98,6 +100,38 @@ def test_project_workpad_and_journal_not_silently_sliced(tmp_path, monkeypatch):
 
     assert tail in combined          # full workpad, not prefix-sliced to 12_000
     assert ("M" * 600) in combined   # full journal milestone, not sliced to 200
+
+
+@pytest.mark.parametrize("failing", ["journal", "workpad"])
+def test_a_failing_journal_or_workpad_is_named_and_leaves_the_other_in_context(tmp_path, monkeypatch, failing):
+    """The journal and the workpad are read apart: the one that cannot be read is a visible gap naming its failure
+    and reader, the other still rides along, and an unread workpad offers no revision to write against."""
+    import types
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    from ouroboros.context import build_knowledge_sections
+    from ouroboros.project_facts import project_journal_path, project_workpad_path
+    from ouroboros.utils import append_jsonl
+
+    def broken(_project_id):
+        raise RuntimeError("unexpected")
+
+    workpad = project_workpad_path("builder")
+    workpad.parent.mkdir(parents=True)
+    append_jsonl(project_journal_path("builder"), {"ts": "2026-06-14T00:00:00Z", "kind": "note", "text": "milestone kept"})
+    if failing == "journal":
+        monkeypatch.setattr("ouroboros.tools.project_journal.journal_tail_digest", broken)
+        workpad.write_text("next step: the migration seam", encoding="utf-8")
+    else:
+        workpad.write_bytes(b"next step: \xff")  # not UTF-8, so the page cannot be shown as it is
+    env = types.SimpleNamespace(drive_path=lambda rel: tmp_path / rel)
+    context = "\n\n".join(build_knowledge_sections(env, project_id="builder"))
+    error, kept = ("RuntimeError", "next step: the migration seam") if failing == "journal" else (
+        "UnicodeDecodeError", "milestone kept")
+    [gap] = [line for line in context.splitlines() if f"({error})" in line]
+    assert gap.startswith("- ⚠ ") and f"{failing}_read(project_id='builder')" in gap and kept in context
+    if failing == "workpad":  # the section is the gap alone
+        assert context.split("## Project workpad (builder)\n\n", 1)[1] == gap
 
 
 def test_append_journal_milestone_bounds_over_limit_with_pointer(tmp_path, monkeypatch):

@@ -1,5 +1,5 @@
 """Durable, standalone projects for a genesis acting child: not a checkout, not in the private-copy
-records and never pruned by age. ``subagent_worktrees`` still answers to these two names, lazily."""
+records and never pruned by age."""
 
 from __future__ import annotations
 
