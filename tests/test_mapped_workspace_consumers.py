@@ -36,7 +36,7 @@ def mapped(tmp_path, monkeypatch):
     deployment_policy.reset_for_tests()
 
 
-@pytest.mark.parametrize("head_state", ["known", "stale", "plain", "unborn", "unreadable"])
+@pytest.mark.parametrize("head_state", ["known", "stale", "plain", "unborn", "unreadable", "unsettled"])
 def test_inherited_external_workspace_binds_executor_head(mapped, monkeypatch, head_state):
     from ouroboros import work_domain
     from ouroboros.tool_access_reads import capture_parent_workspace
@@ -45,19 +45,26 @@ def test_inherited_external_workspace_binds_executor_head(mapped, monkeypatch, h
 
     folder = mapped.folder
     folder.mkdir()
-    if head_state != "plain":
+    if head_state in {"known", "stale"}:
+        # The executor confirms app as the worktree root even though discovery started at its parent .git.
+        marker = folder.parent / ".git"
+        marker.mkdir()
+        (marker / "config").write_text("[core]\n\tworktree = ../app\n", encoding="utf-8")
+        assert not (folder / ".git").exists()
+    elif head_state != "plain":
         (folder / ".git").write_text("gitdir: /work/main/.git/worktrees/app\n", encoding="utf-8")
     calls, expected_head = [], "1" * 40
+    geometry = ("env", "LC_ALL=C", "git", "rev-parse", "--is-bare-repository", "--show-toplevel")
+    head = ("git", "rev-parse", "--verify", "HEAD^{commit}")
 
     def executor(argv, *, cwd=None, **_options):
         calls.append(tuple(argv))
-        geometry = ["env", "LC_ALL=C", "git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
         assert cwd == str(folder) or argv[0] == "head" and cwd is None
-        if argv == geometry:
+        if tuple(argv) == geometry:
             answer = ((128, b"", b"fatal: not a git repository (or any of the parent directories): .git\n")
                       if head_state == "plain" else (0, b"false\n/work/app\n", b""))
-        elif argv == ["git", "rev-parse", "--verify", "HEAD^{commit}"]:
-            answer = ((0, (expected_head + "\n").encode("ascii"), b"") if head_state in {"stale", "known"}
+        elif tuple(argv) == head:
+            answer = ((0, (expected_head + "\n").encode("ascii"), b"") if head_state in {"stale", "known", "unsettled"}
                       else (128, b"", b"fatal: Needed a single revision\n"))
         elif argv == ["git", "symbolic-ref", "--quiet", "HEAD"]:
             answer = (0, b"refs/heads/new\n", b"") if head_state == "unborn" else (1, b"", b"")
@@ -70,7 +77,8 @@ def test_inherited_external_workspace_binds_executor_head(mapped, monkeypatch, h
         else:
             pytest.fail(f"Unexpected executor command: {argv}")
         result = subprocess.CompletedProcess(argv, *answer)
-        result.backend_settled = result.cli_settled = True
+        result.backend_settled = head_state != "unsettled" or tuple(argv) != head
+        result.cli_settled = True
         return result
 
     host_run = subprocess.run
@@ -93,14 +101,20 @@ def test_inherited_external_workspace_binds_executor_head(mapped, monkeypatch, h
         requested_constraint={"mode": "acting_subagent", "surface": "external_workspace"},
     )
     assert root == str(folder)
-    if head_state in {"stale", "unreadable"}:
+    if head_state in {"stale", "unreadable", "unsettled"}:
         assert result["mode"] == "local_readonly_subagent" and mode == "external"
-        assert ("base_sha is stale" if head_state == "stale" else "HEAD is unavailable") in refusal
+        expected_refusal = {"stale": "base_sha is stale", "unreadable": "HEAD is unavailable",
+                            "unsettled": "external_workspace HEAD: WorkDomainUnsettled"}
+        assert expected_refusal[head_state] in refusal
+        if head_state == "unsettled":
+            assert "exit of its container process group is unconfirmed; custody stays open" in refusal
     else:
         assert refusal == "" and result["mode"] == "acting_subagent" and mode == "external_workspace"
         assert result["write_root"] == str(folder)
         assert result["base_sha"] == {"plain": "", "unborn": "(unborn)", "known": expected_head}[head_state]
-    assert ("git", "rev-parse", "--verify", "HEAD^{commit}") in calls or head_state == "plain"
+    assert calls == [geometry] if head_state == "plain" else calls[:2] == [geometry, head]
+    if head_state in {"known", "stale", "unsettled"}:
+        assert calls == [geometry, head]
 
 
 @pytest.mark.parametrize("state", ["present", "missing", "replaced"])

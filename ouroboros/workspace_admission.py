@@ -35,7 +35,7 @@ import os
 import pathlib
 import stat
 import subprocess
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from ouroboros.platform_layer import bootstrap_process_path
 
@@ -122,6 +122,7 @@ def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched:
     own marker must round-trip through the mappings; an ancestor's is read at the host path its container address names
     (the most specific backend mapping), even when another mapping of that host folder spells it first."""
     from ouroboros import work_domain
+    from ouroboros.confined_files import confined_directory
     from ouroboros.execution_domain import managed_executor_ref
     from ouroboros.workspace_executor_paths import BackendPathNoMatch, map_backend_path_lexical
 
@@ -130,13 +131,15 @@ def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched:
         if parent != backend and str(parent) == unsearched:
             break
         try:
-            marker = (work_domain.mapped_host_path(str(parent / ".git")) if parent == backend else
-                      map_backend_path_lexical(managed_executor_ref(), str(parent / ".git"), posix_names=True))
-        except BackendPathNoMatch:
-            continue
-        try:
-            work_domain.lstat(marker, pinned=True)
-        except FileNotFoundError:
+            marker_address = str(parent / ".git")
+            if parent == backend:
+                work_domain.lstat(work_domain.mapped_host_path(marker_address), pinned=True)
+            else:
+                # Git searched this backend ancestor. Do not choose a new backend from its host spelling.
+                marker = map_backend_path_lexical(managed_executor_ref(), marker_address, posix_names=True)
+                with confined_directory(marker.anchor, marker.parts[1:-1], search_only=True) as held:
+                    os.stat(marker.name, dir_fd=held.handle, follow_symlinks=False)
+        except (BackendPathNoMatch, FileNotFoundError):
             continue
         return True
     if not check_bare:
@@ -154,11 +157,11 @@ def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched:
 
 def _check_managed_git_root(address: str, git_root: str,
                             result: Optional[subprocess.CompletedProcess[str]], failure: str,
-                            *, git_missing: bool) -> None:
+                            *, git_missing: bool) -> bool:
     if git_root:
         if git_root != address:
             raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
-        return
+        return True
     stderr = (result.stderr or "") if result is not None else ""
     if git_missing or stderr.strip().startswith("fatal: not a git repository"):
         from ouroboros.body_candidate import _PROBE_NO_REPO
@@ -167,7 +170,7 @@ def _check_managed_git_root(address: str, git_root: str,
         unsearched = (miss["unsearched"] or "") if miss else ""
         try:
             if not _managed_git_metadata(address, check_bare=git_missing, unsearched=unsearched):
-                return
+                return False
         except OSError as exc:
             raise WorkspaceRootError(f"workspace_root Git metadata could not be examined: {exc}") from exc
     reason = _git_root_probe_failure(result) if result is not None else failure
@@ -193,6 +196,13 @@ def validate_project_workspace(value: Any, *, system_repo_dir: Any, drive_root: 
                                    project_picker=owner_picker)
 
 
+class WorkspaceAdmission(NamedTuple):
+    """Validated folder with the executor's Git classification (None for the service's own folders)."""
+
+    root: pathlib.Path
+    managed_git: bool | None = None
+
+
 def validate_workspace_root(
     value: Any,
     *,
@@ -201,7 +211,21 @@ def validate_workspace_root(
     copy_source_area: Any = None,
     project_picker: bool = False,
 ) -> Optional[pathlib.Path]:
-    """Return an existing ordinary folder or Git worktree root, ``None`` for
+    """Return just the admitted folder (or None); see ``inspect_workspace_root`` for geometry and refusals."""
+    admitted = inspect_workspace_root(value, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                      copy_source_area=copy_source_area, project_picker=project_picker)
+    return admitted.root if admitted else None
+
+
+def inspect_workspace_root(
+    value: Any,
+    *,
+    system_repo_dir: Any,
+    drive_root: Any,
+    copy_source_area: Any = None,
+    project_picker: bool = False,
+) -> WorkspaceAdmission | None:
+    """Admit an existing ordinary folder or Git worktree root, return ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
     existing repository must resolve to its worktree root, not a subdirectory:
     the root Git names or another name of that same directory (#5153). The
@@ -284,14 +308,14 @@ def validate_workspace_root(
                 # whether Git is on PATH without depending on env's diagnostic locale.
                 probe = _run_work_probe(["sh", "-c", "command -v git >/dev/null || printf '%s\\n' git-missing"], root)
                 git_missing = probe.returncode == 0 and probe.stdout == b"git-missing\n"
-            _check_managed_git_root(address, git_root_text, res, failure, git_missing=git_missing)
+            managed_git = _check_managed_git_root(address, git_root_text, res, failure, git_missing=git_missing)
         except work_domain.WorkDomainRefused as exc:
             raise WorkspaceRootError(str(exc)) from exc
         except work_domain.WorkDomainUnsettled:
             raise
         except (OSError, subprocess.SubprocessError) as exc:
             raise WorkspaceRootError(f"workspace_root Git availability could not be checked: {exc}") from exc
-        return root
+        return WorkspaceAdmission(root, managed_git)
     git_root = pathlib.Path(git_root_text).resolve(strict=False) if git_root_text else None
     if git_root is None:
         # A failed probe must not reclassify an existing/broken Git worktree
@@ -299,7 +323,7 @@ def validate_workspace_root(
         if has_git_metadata(root):
             reason = _git_root_probe_failure(res) if res is not None else failure
             raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
-        return root
+        return WorkspaceAdmission(root)
     if not matches_git_root(root, git_root):
         raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
     if str(git_root) != str(root):
@@ -307,7 +331,7 @@ def validate_workspace_root(
                                   admitted=copy_source_area)
     if copy_source_area and folders_overlap(root, drive_root) == "inside":
         _refuse_foreign_git_store(root, system_repo_dir=system_repo_dir, drive_root=drive_root, area=copy_source_area)
-    return root
+    return WorkspaceAdmission(root)
 
 
 def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any, area: Any) -> None:

@@ -627,6 +627,32 @@ def test_without_git_a_marker_above_is_read_where_the_container_sees_it(data, tm
         assert _admit(app, data) == app
 
 
+@pytest.mark.parametrize("marker_on_actual_ancestor", [False, True], ids=["no marker", "marker found"])
+def test_backend_ancestor_is_read_even_if_another_mount_shadows_its_first_spelling(
+        data, tmp_path, deploy, container, marker_on_actual_ancestor):
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    shared, cover, app = (_folder(tmp_path, name) for name in ("shared", "cover", "app"))
+    ancestor = shared / "sub"
+    hidden = ancestor / "app"
+    hidden.mkdir(parents=True)
+    (cover / "app").mkdir()
+    deploy((shared, "/workspace"), (shared, "/src"), (cover, "/workspace/sub"), (app, "/src/sub/app"))
+    # Git searched /src/sub, which is shared/sub. The other mount supplies a different directory only under /workspace.
+    ((ancestor if marker_on_actual_ancestor else cover) / ".git").mkdir()
+    if marker_on_actual_ancestor:
+        with pytest.raises(WorkspaceRootError, match="Git worktree could not be resolved"):
+            _admit(app, data)
+    else:
+        assert _admit(app, data) == app
+    assert container.calls == [(GIT_PROBE, str(app))]
+
+    # Ancestor lookup does not loosen exact selection of the workspace itself.
+    with pytest.raises(WorkspaceRootError, match="shadowed by another mapped work folder"):
+        _admit(hidden, data)
+    assert container.calls == [(GIT_PROBE, str(app))]
+
+
 @pytest.mark.parametrize("names,admitted", [(("HEAD", "objects/"), True), (("HEAD", "objects/", "refs/"), False)],
                          ids=["an ordinary folder", "a bare repository"])
 def test_without_git_only_a_bare_repositorys_whole_layout_refuses(data, tmp_path, deploy, container, names, admitted):

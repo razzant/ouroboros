@@ -767,27 +767,27 @@ def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote
             f"{state}): {assigned}.\n")
 
 
-def git_head_basis(root: pathlib.Path) -> Tuple[str, str]:
-    """A readable commit, positively unborn branch, or unknown; a failed probe is never unborn."""
+def git_head_basis(root: pathlib.Path, *, work_probe=None) -> Tuple[str, str]:
+    """A readable commit, positively unborn branch, or unknown. An explicit executor probe keeps its unsettled exit."""
     from ouroboros.git_observation import git_output_line, git_reflog_empty
 
-    def probe(*args):  # a work repository's Git and files are the work domain's
-        return work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5)
+    def probe(*args):
+        return (work_probe(["git", *args], root) if work_probe is not None else
+                work_domain.run(["git", *args], cwd=str(root), capture_output=True, timeout=5))
 
     try:
         head = probe("rev-parse", "--verify", "HEAD^{commit}")
         if head.returncode == 0 and head.stdout.strip():
             return git_output_line(head.stdout).strip(), "known"
         branch = probe("symbolic-ref", "--quiet", "HEAD")
-        ref = git_output_line(branch.stdout)
-        if branch.returncode or not ref.startswith("refs/heads/"):
-            return "", "unknown"
-        if probe("show-ref", "--verify", "--quiet", ref).returncode == 1:
+        if (not branch.returncode and (ref := git_output_line(branch.stdout)).startswith("refs/heads/") and
+                probe("show-ref", "--verify", "--quiet", ref).returncode == 1):
             history = probe("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
             if history.returncode == 0 and git_reflog_empty(root, git_output_line(history.stdout)):
                 return "", "unborn"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if work_probe is not None and isinstance(exc, work_domain.WorkDomainUnsettled):
+            raise
     return "", "unknown"
 
 
