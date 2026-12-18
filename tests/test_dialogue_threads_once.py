@@ -548,6 +548,26 @@ def test_the_public_log_and_task_event_readers_hand_clients_the_whole_thread(tmp
     assert [served for served, _line in delta] == [row]
 
 
+def _resume_chat_import(root, monkeypatch, delayed, fresh):
+    """Reserve old coordinates, append live rows, then let the import assign ordinals."""
+    def interrupt(*_args):
+        raise SystemExit("interrupted")
+
+    dialogue_test.confirm_first_use(root)
+    di.cutover(root)
+    ds.append(root, "chat", {"chat_id": 1, "direction": "in", "ts": TS, "text": "before the downgrade"})
+    di.export_for_older_body(root)
+    dialogue_test.seed(root, live={"chat": delayed})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(di, "import_segment", interrupt)
+        with pytest.raises(SystemExit, match="interrupted"):
+            di.cutover(root)
+    store.close_connections()
+    for row in fresh:
+        ds.append(root, "chat", row)
+    di.cutover(root)
+
+
 @pytest.mark.parametrize("seals", ["reply", "reply_and_old_finish", "crossing"],
                          ids=["two_open_stamps", "also_sealed_stamp", "crossed_seals"])
 def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrupted_import(
@@ -590,25 +610,12 @@ def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrup
             "state": "delivered", "presence_provenance": receipt["presence_provenance"]})
         return reply
 
-    def interrupt(*_args):
-        raise SystemExit("interrupted")
-
-    dialogue_test.confirm_first_use(tmp_path)
-    di.cutover(tmp_path)
-    ds.append(tmp_path, "chat", {"chat_id": 1, "direction": "in", "ts": TS, "text": "before the downgrade"})
-    di.export_for_older_body(tmp_path)
     imported_word = row(0, 1, "imported word")
     reply = outward(2, "one delivered reply")
     crossed = seals == "crossing"
     latest = finish(3, "finish imported later", seen=2 if crossed else 1, outcome="Done")
     if seals == "reply":
         latest["wake_summary"] = "The latest finish's gist."
-    dialogue_test.seed(tmp_path, live={"chat": [imported_word, reply, latest]})
-    with monkeypatch.context() as stopped:
-        stopped.setattr(di, "import_segment", interrupt)
-        with pytest.raises(SystemExit, match="interrupted"):
-            di.cutover(tmp_path)
-    store.close_connections()
 
     read_word = row(0, 4, "the word the later stamp counts")
     missed_word = row(0, 5, "the word only the old stamp counts")
@@ -621,9 +628,7 @@ def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrup
     live_rows = [read_word, missed_word, other, older]
     if crossed:
         live_rows = [low_seal, *live_rows, open_reply, open_finish]
-    for entry in live_rows:
-        ds.append(tmp_path, "chat", entry)
-    di.cutover(tmp_path)
+    _resume_chat_import(tmp_path, monkeypatch, [imported_word, reply, latest], live_rows)
 
     # Witness that this is a genuine coordinate/ordinal inversion, using the same source the reader uses.
     chain = list(chat_chain.iter_rows(tmp_path))
@@ -695,3 +700,67 @@ def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrup
     assert observed() == live and not chronicle.tail_state()["complete"]
     assert mi.fill_tail(tmp_path, lambda: False)["state"] == "done"
     assert chronicle.tail_state()["complete"] and observed() == live
+
+
+def test_page_and_fallback_stamps_follow_ordinals_after_interrupted_import(tmp_path, monkeypatch):
+    from ouroboros import memory_fallback as mf, memory_inventory as mi, memory_view as mv
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.chronicle import host_stamp, publish_covered_page
+    from tests._memory_inventory_shared import MIND
+
+    def summary(task, kind, second, status):
+        return {"chat_id": 1, "direction": "system", "type": "task_summary", "summary_kind": kind,
+                "task_id": task, "root_task_id": task, "delegation_role": "root",
+                "ts": f"2026-11-04T10:00:{second:02d}+00:00", "status": status,
+                "outcome_final": kind == "terminal_root_projection"}
+
+    tasks = ["stamp-retry", "stamp-facts"]
+    terminal, host = "terminal_root_projection", "host_task_facts"
+    newer = [summary(tasks[0], terminal, 3, "completed"), summary(tasks[1], host, 4, "completed")]
+    older = [summary(tasks[0], terminal, 1, "failed"), summary(tasks[1], host, 2, "failed")]
+    _resume_chat_import(tmp_path, monkeypatch, newer, older)
+    opening, *entries = chat_chain.iter_room_rows(tmp_path, "1")
+    assert opening[2] == 0 and [pos for _address, _row, pos in entries] == [3, 4, 1, 2]
+    ref = chat_chain.format_address
+    expected = {task: ("completed", ref(entry[0])) for task, entry in zip(tasks, entries[:2])}
+
+    def outcomes(stamp):
+        return {item["task_id"]: (item["status"], item.get("source_address")) for item in stamp["tasks"]}
+
+    chronicle = ChronicleStore(tmp_path)
+    assert chronicle.ensure_activated()["kind"] == "activation"
+    assert chronicle.publish([], scan_state={"legacy_frontier": {"status": "exact", "pos": 0}}).ok
+    # A range delivers coordinate order and the task selector delivers ordinal order. A page seals its
+    # rows, so withdraw the first page before asking the second selector for the same rows in this room.
+    selectors = ({"from": ref(entries[0][0]), "to": ref(entries[-1][0])}, {"task_ids": tasks})
+    for selector in selectors:
+        published, _covers, _facts, _stamp, _rows = publish_covered_page(
+            tmp_path, chronicle, MIND, "1", "The later state of both works.", selector)
+        assert published.ok, published
+        page = chronicle.get(published.record["id"])
+        assert outcomes(page["host_stamp"]) == expected, "R5_STAMP_ORDER"
+        assert chronicle.decide(page["id"], False, MIND, "Reopen these rows for the next reader.").ok
+
+    for task, (status, source) in expected.items():
+        chosen = mv._task_status_row(task, [(entry, {}) for entry in entries])
+        assert (chosen[1]["status"], ref(chosen[0])) == (status, source)
+        row, resolved = chat_chain.resolve_row(tmp_path, source)
+        assert resolved["status"] == "ok" and (row["task_id"], row["status"]) == (task, status)
+
+    assert outcomes(host_stamp(tmp_path, tasks, rows=entries)) == expected
+    pairs = ((address, row) for address, row, _pos in entries)
+    assert outcomes(host_stamp(tmp_path, tasks, rows=pairs)) == {
+        task: ("failed", ref(entry[0])) for task, entry in zip(tasks, entries[2:])}
+    segment = mi.oldest_open_segment(tmp_path, chronicle, "1")
+    assert segment is not None
+    measured = []
+
+    def measure(prompt):
+        measured.append(prompt)
+        return len(prompt)
+
+    unit = mf.FallbackUnit("page", "1", "page:1:fixture", segment=segment)
+    draft = mf.build_writer_input(tmp_path, chronicle, unit, budget_tokens=100_000, measure=measure)
+    assert draft is not None and outcomes(draft.stamp) == expected
+    for prompt in (measured[0], draft.prompt):  # provisional budget probe, then prompt of the rows actually kept
+        assert all(f"- task {task}: status completed;" in prompt for task in tasks)

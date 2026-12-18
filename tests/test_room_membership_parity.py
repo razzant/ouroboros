@@ -12,6 +12,8 @@ from __future__ import annotations
 import dataclasses
 import itertools
 
+import pytest
+
 from ouroboros import chat_chain
 from ouroboros import memory_inventory as mi
 from tests import _memory_inventory_shared as shared
@@ -361,3 +363,271 @@ def test_a_binding_naming_its_project_by_a_numeric_string_is_read_alike_by_every
     assert chat_chain.last_room_position(tmp_path, str(room)) == whole[-1][2]
     found = chronicle_task_coverage.task_rows(tmp_path, str(room), ["t-late"])
     assert [(a["row_sha256"], p) for a, _r, p in found] == [(a["row_sha256"], p) for a, _r, p in whole]
+
+
+def _main_span_world(root):
+    """The old Main projection omitted a Telegram reply whose physical id matched a Project, and a schedule card."""
+    from ouroboros import dialogue_store as ds
+
+    rooms = shared.world(root)
+    first = shared.msg("2026-09-03T23:59:00+00:00", "First whole row", direction="out", role="assistant")
+    native = shared.msg("2026-09-03T23:59:01+00:00", "Unchanged Main row", direction="out", role="assistant")
+    other_dm = shared.msg("2026-09-03T23:59:02+00:00", "Already mirrored to Main", direction="out", role="assistant",
+                          chat_id=778, logical_room_chat_id=1)
+    for row in (first, native, other_dm):
+        ds.append(root, "chat", row)
+    _opening, reply, report = _append_stamped_room_rows(root, rooms["alpha"])
+    last = shared.msg("2026-09-04T00:03:00+00:00", "Last whole row", direction="out", role="assistant", task_id="last-word")
+    ds.append(root, "chat", last)
+    addresses = {entry[0]["row_sha256"]: entry for entry in chat_chain.iter_room_rows(root, "1")}
+    return rooms, [addresses[chat_chain.source_row_id(row)] for row in (first, native, other_dm, reply, report, last)]
+
+
+def test_legacy_fold_keeps_the_newly_visible_telegram_reply_in_main(tmp_path):
+    from ouroboros import dialogue_store as ds
+    from ouroboros import memory_reading as reading
+    from ouroboros import memory_view as mv
+
+    rooms, (first, native, other_dm, reply, _report, last) = _main_span_world(tmp_path)
+    spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(rooms["beta"]))
+
+    def main():
+        view = mv.capture_memory_view(tmp_path, {"id": "reader", "chat_id": rooms["beta"]}, spec)
+        return next(room for group in view.conversations for room in group["rooms"] if room["room_id"] == "1")
+
+    def finish(task, mark):
+        ds.append(tmp_path, "chat", {**shared.msg("2026-09-04T00:04:00+00:00", "Done", direction="system"),
+                                    "type": "task_summary", "task_id": task, "status": "completed",
+                                    "summary_kind": "terminal_root_projection", "fold_read": True,
+                                    "wake_summary": task, "read_spans": mark})
+
+    # Both deliveries count as acts, but neither work recorded a read. A bare last reply would count positionally.
+    for entry in (reply, last):
+        finish(entry[1]["task_id"], dict(reading.NOTHING))
+    legacy = {**reading.NOTHING, "room": "1", "spans": [[first[2], last[2]]]}
+    finish("old-fold", legacy)
+    item = main()
+    words = {word["address"]: word for word in item["words"]}
+    ref = chat_chain.format_address(reply[0])
+    assert ref in words, "R5_LEGACY_INTERIOR"
+    assert reply[1]["text"] in words[ref]["line"] and not words[ref]["counted"]
+    assert all(chat_chain.format_address(row[0]) not in words for row in (native, other_dm))
+    assert [fold["task"] for fold in item["folds"]] == ["old-fold"]
+
+    finish("new-fold", {**legacy, "spans_exact": True})
+    confirmed = main()
+    assert ref not in {word["address"] for word in confirmed["words"]}
+    assert [fold["count"] for fold in confirmed["folds"] if fold["task"] == "new-fold"] == [1]
+
+
+def test_a_legacy_act_limit_never_creates_an_observed_endpoint():
+    from ouroboros import memory_reading as reading
+
+    def reply(pos):
+        row = {"chat_id": 1001, "logical_room_chat_id": 1}
+        return {"row_sha256": str(pos)}, row, pos
+
+    rows = [reply(10), reply(13), reply(14), reply(20)]
+    rows.insert(2, ({"row_sha256": "native"}, {"chat_id": 1}, 13))
+    legacy = {**reading.NOTHING, "room": "1", "spans": [[10, 20]]}
+    acts = reading.Acts("1", project_chat_ids={1001})
+    acts.add(14, legacy)
+    assert [acts.considers(row) for row in rows] == [True, False, True, False, False]
+    assert acts.claims(rows) == {0: 0, 2: 0}
+    # The same stored range after its original right endpoint credits that endpoint, and no suspect interior.
+    acts.add(20, legacy)
+    acts.add(21, {**legacy, "spans": [[13, 14]], "spans_exact": True})
+    assert all(acts.considers(row) for row in rows)
+    assert acts.claims(rows) == {0: 0, 1: 2, 2: 0, 3: 2, 4: 1}
+
+    # A resumed work's two legacy sources overlap: both observed inner endpoints survive its new finish.
+    record = {"here": "1", "rooms": {"1": {"spans": [[10, 14]], "read": [[12, 20]]}}}
+    combined = reading.Acts("1", project_chat_ids={1001})
+    combined.add(20, reading.stamp(record))
+    assert [combined.considers(row) for row in (reply(12), reply(13), reply(14))] == [True, False, True]
+
+
+def test_a_resumed_legacy_read_cannot_spread_into_new_main_members(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import memory_coverage as coverage, memory_reading as reading
+    from ouroboros.tool_call_log import _ACTIVE_CALL
+
+    rooms, (first, native, other_dm, reply, report, last) = _main_span_world(tmp_path)
+    rows = [first, native, other_dm, reply, report, last]
+    usage = {reading.RECORD: {"here": "1", "rooms": {"1": {"read": [[first[2], last[2]]],
+                                                           "spans": [[native[2], last[2]]]}}}}
+    ctx = SimpleNamespace(_accumulated_usage=usage)
+    record = reading.record_of(ctx)
+    available = {"room_id": "1", "request": {}}
+
+    def check(known):
+        _covers, kept, left = coverage.bound_delegated(tmp_path, reading.record_of(ctx), "1", available, rows)
+        assert kept == known and left[coverage.UNREAD_LEFT]["count"] == len(rows) - len(known)
+        groups = coverage.sort_rows(tmp_path, reading.record_of(ctx), shared.MIND, [("1", row) for row in rows])
+        assert [row for _room, row in groups[coverage.READ]] == known
+
+    check([first, native, other_dm, last])
+    old = reading.stamp(record)
+    assert "spans_exact" not in old
+    acts = reading.Acts("1", project_chat_ids={rooms["alpha"]})
+    acts.add(last[2] + 1, old)
+    assert not acts.considers(reply) and not acts.considers(report)
+
+    token = _ACTIVE_CALL.set({"tool_call_id": "resumed-read"})
+    try:
+        reading.note_read(ctx, "1", [(*row, row[1]["text"]) for row in (reply, last)])
+    finally:
+        _ACTIVE_CALL.reset(token)
+    record["pending"][0]["contiguous"] = True  # the older body staged this exact pair, unaware of the intervening card
+    ctx._accumulated_usage = json.loads(json.dumps(usage))
+    reading.note_view(ctx, messages=[])
+    assert reading.record_of(ctx)["pending"][0]["contiguous"] is False  # safe if parked again on an older body
+    check([first, native, other_dm, last])  # staged has not been delivered
+    delivered = "\n".join(row[1]["text"] for row in (reply, last))
+    reading.note_view(ctx, messages=[{"role": "tool", "tool_call_id": "resumed-read", "content": delivered}])
+    check([first, native, other_dm, reply, last])
+    mark = reading.finish_stamp(ctx._accumulated_usage)
+    assert "spans_exact" not in mark and reading.inside(mark["exact_spans"], reply[2])
+    acts.add(last[2] + 2, mark)
+    assert acts.considers(reply) and not acts.considers(report)
+    assert acts.claims([reply, report]) == {0: 1}
+
+
+def test_a_legacy_project_read_does_not_follow_a_later_task_binding(tmp_path):
+    from ouroboros import dialogue_store as ds, memory_coverage as coverage
+    from ouroboros.projects_registry import bind_task_to_project
+
+    rooms = shared.world(tmp_path)
+    alpha = rooms["alpha"]
+    first = shared.msg("2026-09-04T00:00:00+00:00", "First", chat_id=alpha)
+    moved = shared.msg("2026-09-04T00:00:01+00:00", "Work from Main", task_id="rebound", direction="out",
+                       role="assistant")
+    native = shared.msg("2026-09-04T00:00:02+00:00", "Native interior", chat_id=alpha)
+    last = shared.msg("2026-09-04T00:00:03+00:00", "Last", chat_id=alpha)
+    for row in (first, moved, native, last):
+        ds.append(tmp_path, "chat", row)
+    before = list(chat_chain.iter_room_rows(tmp_path, str(alpha)))[-3:]
+    assert [row for _address, row, _pos in before] == [first, native, last]
+    raw = {"rooms": {str(alpha): {"drawn": [[before[0][2], before[-1][2]]]}}}
+    bind_task_to_project(tmp_path, "rebound", "alpha", origin={"absent": "post_hoc_unresolved"})
+    after = list(chat_chain.iter_room_rows(tmp_path, str(alpha)))[-4:]
+    assert [row for _address, row, _pos in after] == [first, moved, native, last]
+    _covers, kept, left = coverage.bound_delegated(tmp_path, raw, str(alpha), {"request": {}}, after)
+    assert [row for _address, row, _pos in kept] == [first, native, last]
+    assert left[coverage.UNREAD_LEFT]["count"] == 1
+
+
+@pytest.mark.parametrize("with_opening", [False, True], ids=["absent", "inbound"])
+def test_a_legacy_project_span_does_not_credit_a_later_bound_telegram_collision(tmp_path, with_opening):
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store as ds, memory_coverage as coverage, memory_reading as reading
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.tool_call_log import _ACTIVE_CALL
+    from ouroboros.tools.chronicle import _read_rows
+
+    alpha = shared.world(tmp_path)["alpha"]
+    room = str(alpha)
+    first = shared.msg("2026-09-03T23:59:00+00:00", "Alpha opens", chat_id=alpha)
+    native = shared.msg("2026-09-03T23:59:01+00:00", "Native Alpha interior", chat_id=alpha)
+    last = shared.msg("2026-09-04T00:03:00+00:00", "Alpha closes", chat_id=alpha)
+    for row in (first, native):
+        ds.append(tmp_path, "chat", row)
+    opening, answer, _report = _append_stamped_room_rows(tmp_path, alpha)
+    ds.append(tmp_path, "chat", last)
+    first_ref, last_ref, opening_ref, answer_ref = [chat_chain.format_address(chat_chain.row_address(row))
+                                                  for row in (first, last, opening, answer)]
+    bounds = {"from": first_ref, "to": last_ref}
+
+    def read_range():
+        return list(chat_chain.iter_room_rows(tmp_path, room, from_addr=first_ref, to_addr=last_ref))
+
+    before = read_range()
+    assert [row for _address, row, _pos in before] == [first, native, last]
+    text = _read_rows(tmp_path, room, bounds, 0, 8192)
+    assert all(row["text"] in text for row in (first, native, last))
+    assert opening_ref not in text and answer_ref not in text
+    # An old contiguous read stored one run over these three returned rows, not every ordinal between its ends.
+    spans = [[before[0][2], before[-1][2]]]
+    usage = {reading.RECORD: {"here": room, "rooms": {room: {"read": spans}}}}
+    ctx = SimpleNamespace(_accumulated_usage=usage)
+    record = reading.record_of(ctx)
+    legacy = reading.stamp(record)
+
+    origin = ({"ref": answer["origin_message_ref"], "text": opening["text"]} if with_opening
+              else {"absent": "post_hoc_unresolved"})
+    bind_task_to_project(tmp_path, answer["task_id"], "alpha", origin=origin)
+    after = read_range()
+    assert [row for _address, row, _pos in after] == [first, native, *([opening] if with_opening else []), answer, last]
+    moved = after[2:-1]
+    assert [chat_chain.format_address(entry[0]) for entry in moved] == (
+        [opening_ref, answer_ref] if with_opening else [answer_ref])
+    assert all(spans[0][0] < entry[2] < spans[0][1] for entry in moved)
+    # Acts receives the same text-free row facts as the memory capture reader.
+    projected = [(address, mi.row_meta(row), pos) for address, row, pos in after]
+    acts = reading.Acts(room, project_chat_ids={alpha})
+    acts.add(after[-1][2] + 1, legacy)
+
+    def check(known):
+        _covers, kept, left = coverage.bound_delegated(tmp_path, record, room, {"request": {}}, after)
+        assert kept == known and left.get(coverage.UNREAD_LEFT, {}).get("count", 0) == len(after) - len(known)
+        groups = coverage.sort_rows(tmp_path, record, shared.MIND, [(room, entry) for entry in after])
+        assert [entry for _room, entry in groups[coverage.READ]] == known
+        assert [entry for entry, meta in zip(after, projected) if acts.considers(meta)] == known
+
+    known, claims = before, {0: 0, 1: 0, len(after) - 1: 0}
+    check(known)
+    assert acts.claims(projected) == claims
+    for idx, (address, row, pos) in enumerate(moved, 1):
+        ref = chat_chain.format_address(address)
+        call_id = f"read-alpha-collision-{idx}"
+        token = _ACTIVE_CALL.set({"tool_call_id": call_id})
+        try:
+            text = _read_rows(tmp_path, room, {"from": ref, "to": ref}, 0, 8192, ctx)
+        finally:
+            _ACTIVE_CALL.reset(token)
+        assert ref in text and row["text"] in text
+        check(known)  # staged but not delivered
+        assert acts.claims(projected) == claims
+        reading.note_delivered(ctx, [{"role": "tool", "tool_call_id": call_id, "content": text}])
+        mark = reading.finish_stamp(usage)
+        assert "spans_exact" not in mark and reading.inside(mark["exact_spans"], pos)
+        acts.add(after[-1][2] + 1 + idx, mark)
+        known = [*known[:-1], (address, row, pos), known[-1]]
+        claims[idx + 1] = idx
+        check(known)
+        assert acts.claims(projected) == claims
+
+
+def test_an_older_writer_cannot_enlarge_a_resumed_records_exact_proof(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import memory_coverage as coverage, memory_reading as reading
+    from ouroboros.tool_call_log import _ACTIVE_CALL
+
+    rooms, (first, native, _dm, reply, report, last) = _main_span_world(tmp_path)
+    usage = {}
+    ctx = SimpleNamespace(_accumulated_usage=usage)
+    token = _ACTIVE_CALL.set({"tool_call_id": "fresh-read"})
+    try:
+        reading.note_read(ctx, "1", [(*reply, reply[1]["text"])])
+    finally:
+        _ACTIVE_CALL.reset(token)
+    reading.note_delivered(ctx, [{"role": "tool", "tool_call_id": "fresh-read", "content": reply[1]["text"]}])
+    mark = reading.finish_stamp(usage)
+    assert mark["spans_exact"] is True and mark["reads"] == {"1": [[reply[2], reply[2]]]}
+
+    ctx._accumulated_usage = json.loads(json.dumps(usage))
+    record = reading.record_of(ctx)
+    # Replaying the old writer's shape: it changes `read`, but does not know to remove `spans_exact`.
+    record["rooms"]["1"]["read"] = [[first[2], last[2]]]
+    mark = reading.stamp(record)
+    assert "spans_exact" not in mark and reading.inside(mark["exact_reads"]["1"], reply[2])
+    acts = reading.Acts("1", project_chat_ids={rooms["alpha"]})
+    acts.add(last[2] + 1, mark)
+    assert acts.considers(reply) and acts.considers(native) and not acts.considers(report)
+    _covers, kept, _left = coverage.bound_delegated(tmp_path, record, "1", {"request": {}}, [reply, report])
+    assert kept == [reply]

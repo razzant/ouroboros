@@ -40,7 +40,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Op
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -190,7 +190,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         # before but makes no room owe a page.
         # An act before the room's lowest open position names no open row: it stays out of every index.
         lowest = lowest if entries else None
-        acts, folding, telling, debt = (reading.Acts(room) for _ in range(4))
+        acts, folding, telling, debt = (reading.Acts(room, project_chat_ids=membership.project_chat_ids) for _ in range(4))
         for _address, meta, pos in replies:  # open, or sealed after the first open row
             task = reading.sender_of(meta)
             mark = finished[task][1] if task in finished else stored.get(task)
@@ -221,14 +221,14 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         latest = str(facts.get("latest") or "")
         group["latest"] = max(group["latest"], latest)
         group["running"] = sorted({*group["running"], *running.get(room, ())})
-        newest = max(entries, key=lambda entry: entry[2]) if entries else None
+        newest = max(entries, key=entry_reader_rank, default=None)
         item: Dict[str, Any] = {"room_id": room, "label": label(room, sample), "engaged": engaged, "facts": facts,
                                 "running_tasks": list(running.get(room, ())),
                                 "overheard": overheard,
                                 "first": lowest if lowest is not None else -1,
                                 "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
                                 "newest": chat_chain.format_address(newest[0]) if newest else "",
-                                "last": newest[2] if newest else -1}
+                                "last": max((entry[2] for entry in entries), default=-1)}
         stated = _room_route(room, in_hand[room]) if place and engaged else ""
         if stated:
             item["via"] = stated  # its room line states the route once (``render_group``)

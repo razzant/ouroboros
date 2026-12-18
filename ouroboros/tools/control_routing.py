@@ -942,6 +942,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
     from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
@@ -953,7 +954,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         author, role = _signed_author(ctx, "page")
         if author is None:
             return f" No page: a {role} drafts no project's last page."
-        newest = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
+        newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
             reader=ctx, **chronicle_lead_metadata())

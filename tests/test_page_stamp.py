@@ -1,9 +1,9 @@
 """A memory page's host stamp comes from ``terminal_projection.stamp_facts``.
 
-The original ``host_stamp`` body moved without changing its order or format: per task its
-terminal projection row, then its host facts row (both among the page's already-read
-rows; a repeated row of one task takes the last), then the strict task result (the
-file never moves), else ``not_recorded``; there is no pass over the chat chain.
+Per task the stamp prefers a terminal projection row, then a host facts row among
+the page's already-read rows, then the strict task result (the file never moves),
+else ``not_recorded``. Within a class it takes the greatest stream position, with
+last-input precedence for ties or absent positions. It never scans the chat chain.
 ``host_stamp`` stays the same call with the same ``{tasks, computed_at}`` result.
 The entries keep every original key and gain only optional facts copied from the same
 source: ``outcome_final``, ``outcome_authority``, ``reason_code``, ``objective_status`` and
@@ -184,6 +184,14 @@ def test_the_last_terminal_row_of_a_task_is_its_stamp_either_way(tmp_path):
     swapped = stamp_facts(tmp_path, ["both"], rows=[retried, failed])["both"]
     assert swapped["status"] == "failed" and swapped["outcome_phase"] == "error"
     assert swapped["source_address"] == addr(rows[3])
+
+
+def test_stamp_facts_breaks_position_ties_by_last_input_without_mixing_priorities(tmp_path):
+    retried, failed = terminal_row("both", 1, "completed"), terminal_row("both", 2, "failed")
+    preliminary = {**retried, "summary_kind": "host_task_facts", "ts": ts(3)}
+    rows = [(chat_chain.row_address(row), row, pos) for row, pos in ((retried, 7), (failed, 7), (preliminary, 8))]
+    stamp = stamp_facts(tmp_path, ["both"], rows=rows)["both"]
+    assert (stamp["status"], stamp["source_address"]) == ("failed", addr(failed))
 
 
 def test_stamp_facts_reads_only_the_rows_it_is_given_never_the_chain(tmp_path):

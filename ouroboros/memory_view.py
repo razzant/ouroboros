@@ -57,7 +57,7 @@ from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _mar
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -839,7 +839,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "legacy": [], "under_parts": [], "notes": [], "origins": [], "since": "",
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
-        facts["newest"] = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
+        facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
     counts, facts["sealed_by"] = room_seals(store, room, label)
     facts["facts"].update(counts)
     if spec.room_page:

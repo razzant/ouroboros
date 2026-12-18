@@ -90,17 +90,19 @@ def ordinal_at(root: Any, stream: str, seq: int) -> Optional[Ordinals]:
     return ordinals_of(root, stream, [seq]).get(int(seq))
 
 
+def _unit_source(column: str, index: str, stream_sql: str, value_sql: str) -> str:
+    """A unit is an archive segment below cutover or the live unit; joined segments count in live."""
+    start, span = f"{column}_base", "rows" if column == "ordinal" else "stream_rows"
+    return (f"FROM import_ledger INDEXED BY {index} WHERE stream={stream_sql} AND {start}<={value_sql} AND (state='live' OR "
+            f"(base<(SELECT cutover_seq FROM streams WHERE streams.stream=import_ledger.stream) "
+            f"AND {start}+coalesce({span}, 0)>{value_sql})) ORDER BY {start} DESC LIMIT 1")
+
+
 def _unit_row(conn: sqlite3.Connection, stream: str, column: str, index: str, value: int, *,
               select: str = ds._SELECT) -> Optional[sqlite3.Row]:
-    """The row at absolute ``value`` of ``column`` (``ordinal`` or ``pos``): its unit by base
-    (the ledger's index), then the row by its relative count (``dialogue_ordinal``/``dialogue_pos``).
-    A unit is an archive segment below the cutover coordinate or the live unit; a segment that
-    joined after the cutover counts in the live unit and is no unit itself."""
-    start, span = f"{column}_base", "rows" if column == "ordinal" else "stream_rows"
-    unit = conn.execute(
-        f"SELECT id, {start} AS start FROM import_ledger INDEXED BY {index} WHERE stream=? AND {start}<=? AND (state='live' OR "
-        f"(base<(SELECT cutover_seq FROM streams WHERE streams.stream=import_ledger.stream) AND {start}+coalesce({span}, 0)>?)) "
-        f"ORDER BY {start} DESC LIMIT 1", (stream, value, value)).fetchone()
+    """The row at an absolute count: its unit by base, then its row by the relative count."""
+    unit = conn.execute(f"SELECT id, {column}_base AS start " + _unit_source(column, index, "?", "?"),
+                        (stream, value, value)).fetchone()
     if unit is None:
         return None
     return conn.execute(f"{select} INDEXED BY dialogue_{column} WHERE segment=? AND {column}=?",
@@ -130,6 +132,23 @@ def row_at_position(root: Any, pos: int) -> Optional[Row]:
         if record is None and not _settled(conn, "chat"):
             raise _uncovered(conn, "chat")
     return None if record is None else ds._row(record)
+
+
+def chat_coordinates(root: Any, positions: Iterable[int]) -> Dict[int, int]:
+    """Resolve already-read chat positions to physical coordinates in one indexed read of metadata only."""
+    wanted = sorted(set(positions))
+    if not wanted:
+        return {}
+    unit = _unit_source("pos", "ledger_pos", "'chat'", "wanted.value")
+    with ds.transaction(root, write=False) as conn:
+        raw = conn.execute("SELECT json_group_array(json_array(wanted.value, d.seq)) FROM json_each(?) AS wanted "
+                           "CROSS JOIN import_ledger AS u CROSS JOIN dialogue AS d INDEXED BY dialogue_pos "
+                           f"WHERE u.id=(SELECT id {unit}) AND d.segment=u.id AND d.pos=wanted.value-u.pos_base",
+                           (json.dumps(wanted),)).fetchone()[0]
+    found = dict(json.loads(raw or "[]"))
+    if len(found) != len(wanted):
+        raise StoreError("Dialogue history: a selected chat position has no stored coordinate")
+    return found
 
 
 def last_stream_position(root: Any) -> int:
