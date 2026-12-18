@@ -1156,18 +1156,20 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     (False, ["maintenance:promotion"], None, False, "stopped no work"),
     (False, ["owner_wait_handoff:RuntimeError: boom"], None, False, "stopped no work"),
     (False, ["active:Main conversation"], None, False, "No work was stopped"),
-    # A closed gate: work is held, by this attempt's teardown or by an earlier refused stop a second Update met.
-    (True, ["custody_service:4242"], None, True, "Restart Ouroboros"),
-    (True, ["worker:7"], None, True, "Restart Ouroboros"),
+    # A closed gate: work is held, by this attempt's teardown or by an earlier refused stop a second Update met
+    # (that one stopped nothing itself, so the sentence names the held work and no stop of this attempt).
+    (True, ["custody_service:4242"], None, True, "Work is held"),
+    (True, ["worker:7"], None, True, "Work is held"),
     (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
-     "Restart Ouroboros"),
+     "Work is held"),
     # The one path that returns work after a teardown (the history reader): its outcome decides.
-    (False, ["room history reader stop unconfirmed"], True, False, "has been returned"),
-    (False, ["room history reader stop unconfirmed"], False, True, "Restart Ouroboros"),
+    (False, ["room history reader stop unconfirmed"], True, False, "takes work again"),
+    (False, ["room history reader stop unconfirmed"], False, True, "workers did not start again"),
 ])
 def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):
     """``restart_required`` follows facts, not the blocker's spelling: the writer gate still closed, or a return
-    after teardown that left no pool. A refusal that stopped nothing asks for no restart (razzant/ouroboros#5681)."""
+    after teardown that left no pool. A refusal that stopped nothing asks for no restart (razzant/ouroboros#5681),
+    and each sentence says only what its facts establish: the instruction to restart exactly with the flag."""
     import supervisor.workers as workers
 
     if held:
@@ -1178,6 +1180,23 @@ def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, r
         workers.open_repo_writer_admission()
     assert (body["reason"], body["blockers"], body["restart_required"]) == ("update_writer_fence_blocked", blockers, restart)
     assert says in body["error"], body["error"]
+    assert ("Restart Ouroboros to continue" in body["error"]) is restart, body["error"]
+    assert "repository was not changed" in body["error"]
+
+
+def test_a_fence_refusal_beside_a_stash_note_leaves_the_local_files_to_the_note():
+    """The stash unwind may have left local files in the stash: its note says where they are, so the sentence
+    beside it does not call the repository unchanged (the resolver refusal is the one path that carries a note)."""
+    import supervisor.workers as workers
+
+    workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(["resolver:worker:7"], stash_note="they stay in update stash aaaaaaaaaaaa"))
+    finally:
+        workers.open_repo_writer_admission()
+    assert body["restart_required"] is True and body["stash_note"] == "they stay in update stash aaaaaaaaaaaa"
+    assert "not applied" in body["error"] and "Work is held" in body["error"]
+    assert "repository was not changed" not in body["error"]
 
 
 @pytest.mark.parametrize("reopened, boot_started, start, expected", [
@@ -1204,7 +1223,7 @@ def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
     import ouroboros.maintenance as maintenance
     import supervisor.restart_retention as returns
     import supervisor.workers as workers
-    from ouroboros.runtime_limits import REPO_WRITER_DRAIN_SEC
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
 
     calls = []
     monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
