@@ -191,13 +191,13 @@ def test_a_restored_slot_counts_its_first_send_against_the_observation(tmp_path)
     """A cold continuation keeps its context observation, not the send digests: the first
     send after the restore still compares with what was sent before it."""
     from ouroboros import owner_wait
-    from ouroboros.context_budget import LIVE_IMAGE_BLOCKS_HIGH_WATER
+    from ouroboros.context_budget import MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER
     from ouroboros.loop_messages import _append_or_merge_user_content
     from ouroboros.tools.compact_context import record_context_view
 
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     sent = [{"role": "system", "content": "system"},
-            {"role": "user", "content": [copy.deepcopy(image) for _ in range(LIVE_IMAGE_BLOCKS_HIGH_WATER)]}]
+            {"role": "user", "content": [copy.deepcopy(image) for _ in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)]}]
     previous = SimpleNamespace(task_id="cold-image", drive_root=tmp_path)
     record_context_view(previous, sent, [])
     transcript_prefix.observe_send(previous, sent, tools=[], round_idx=1)
