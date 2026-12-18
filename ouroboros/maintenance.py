@@ -27,8 +27,10 @@ once what each one-time walk did, when it is over (``delegate_result_taken``/``h
 The update door (``gateway/control._stop_repo_writers``) is the one stop that can be taken back. While the
 serving root's writer gate is closed (``bind_hold``) no lane reserves an ordinary look or starts a child, and the
 door asks the lanes to yield before it interrupts any author (``settle``): published children end, a launch in
-flight is waited for, and a lane that cannot be settled declines the request. A refused or interrupted look stays
-owed; ``stop`` remains the terminal, one-way door of Close, Restart, Quit, Panic and Fault.
+flight is waited for, and a lane that cannot be settled declines the request. A pass the door refused or
+interrupted keeps that fact itself (the door may reopen before the lane reads why its child ended): it is journaled
+``yielded``, delivers no receipt and stays owed, the boot's one dialogue call included; ``stop`` remains the
+terminal, one-way door of Close, Restart, Quit, Panic and Fault.
 
 Lanes: trash, WAL checkpoint and child-ref promotion each have one child of their own (``OWN_LANES``);
 a long promotion backlog cannot hold the ordinary jobs, and they cannot hold it. Only manual runs without a lane
@@ -576,7 +578,8 @@ class MaintenanceChild:
         self._process = None
         self._thread: Optional[threading.Thread] = None
         self._look_refusal: Dict[str, str] = {}
-        self._launching = False  # between an admitted launch and its child's publication to this slot
+        self._launching = False  # an admitted launch until its spawn returns: publication, then custody registration
+        self._yield = False  # the update door refused or interrupted this pass (lane lock; ``_release`` consumes it)
         self._held: Callable[[], bool] = lambda: False  # the serving root's update door (``MaintenanceChildren.bind_hold``)
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
@@ -641,27 +644,31 @@ class MaintenanceChild:
             process.kill()  # its own process group: the signal reaches only our child
 
     def _ending(self) -> bool:
-        """This lane's child must not go on: the terminal Stop, or the update door holding launches."""
-        return self._stopped.is_set() or self._held()
+        """This pass's child must not go on: the terminal Stop, or the update door's refusal or interruption of
+        this pass. The door's part is the fact kept with the pass, never the gate read a second time."""
+        return self._stopped.is_set() or self._yield
 
     def _admit_launch(self) -> bool:
         """Decide one launch under the lane lock, so the update door, which closes its gate before it reads the
         slots, either sees this launch in flight or is seen by it. Refused after Stop and while the door holds."""
         with self._lock:
+            self._yield = self._yield or self._held()
             self._launching = not self._ending()
             return self._launching
 
     def _spawn(self, data_root: pathlib.Path, repo_dir: pathlib.Path, **args: Any):
-        """An admitted launch. Its child reaches this slot before any custody I/O (``spawn_supervised``'s
-        ``on_spawn``), where a Stop or a hold that arrived meanwhile ends it at once; the launch is over when the
-        spawn returns or raises."""
+        """An admitted launch of the interpreter itself, so its handle's exit is the helper's. The child reaches
+        this slot before any custody I/O (``spawn_supervised``'s ``on_spawn``), where a Stop or a hold that
+        arrived meanwhile ends it at once; the launch is over when the spawn returns or raises."""
         def publish(process) -> None:
             with self._lock:
                 self._process = process
+                self._yield = self._yield or self._held()
             if self._ending():
                 self._signal(process)
         try:
-            return spawn_maintenance_job(data_root, repo_dir, PURPOSE, on_spawn=publish, **args)
+            return spawn_maintenance_job(
+                data_root, repo_dir, PURPOSE, direct_interpreter=True, on_spawn=publish, **args)
         finally:
             with self._lock:
                 self._launching = False
@@ -669,7 +676,7 @@ class MaintenanceChild:
     def _release(self, retry: bool = False) -> None:
         """The end of a lane pass. A child still alive here lost its reader (a failed record, read or
         registration): it is ended and waited before its handle is dropped. A look the update door refused or
-        interrupted is owed again, its retry window included."""
+        interrupted is owed again, its retry window included, whatever the gate says by now."""
         process = self._process
         if process is not None and process.poll() is None:
             self._signal(process)
@@ -678,17 +685,22 @@ class MaintenanceChild:
                 process.stdout.close()
         with self._lock:
             self._process, self._launching = None, False
-        if self._held():
+            yielded, self._yield = self._yield, False
+        if yielded:
             self.request(retry=retry)
 
     def end_for_update(self) -> None:
-        """Ask this lane's published child, its group and descendants included, to end (the update door)."""
+        """The update door asks this lane's published child, its group and descendants included, to end, and
+        leaves that fact with the pass (``_ending``)."""
         from ouroboros.platform_layer import kill_process_tree
 
-        process = self._process
-        if process is not None and process.poll() is None:
-            with contextlib.suppress(Exception):
-                kill_process_tree(process)
+        with self._lock:
+            process = self._process
+            if process is None or process.poll() is not None:
+                return
+            self._yield = True
+        with contextlib.suppress(Exception):
+            kill_process_tree(process)
 
     def unsettled(self) -> bool:
         """Something of this lane can still run or launch: a published child whose handle reports no exit, or a
@@ -696,6 +708,14 @@ class MaintenanceChild:
         with self._lock:
             process, launching = self._process, self._launching
         return launching or (process is not None and process.poll() is None)
+
+    def bind_hold(self, held: Callable[[], bool]) -> None:
+        """This lane as the whole door (``MaintenanceChildren.bind_hold``)."""
+        self._held = held
+
+    def settle(self, window_sec: float) -> List[str]:
+        """This lane as the whole door (``MaintenanceChildren.settle``)."""
+        return _settle((self,), window_sec)
 
     def _report_refusal(self, root, held, record, previous):
         if held and held != previous and not self._stopped.is_set():
@@ -730,7 +750,7 @@ class MaintenanceChild:
                     if self._admit_launch():
                         process = self._spawn(root, repo, args=("--dialogue-only",))
                         fields = finish_maintenance_job(self, process, root, started, _report_fields, _record, self._ending)
-                    if self._held():  # refused or ended by the update door, not failed: back to the wait above
+                    if self._yield:  # refused or ended by the update door, not failed: wait above, then look again
                         continue
                     if not fields or process.returncode:
                         return  # failed/unknown exit: do not loop on it
@@ -787,10 +807,11 @@ class MaintenanceChild:
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending)
                 if self._stopped.is_set():  # nothing more after Stop or Panic
                     return
-                if lane == "trash":  # a removal owes the ordinary lane a look (retirement of the removed tree's bytecode)
-                    if self.sibling is not None:
-                        self.sibling.request()
-                elif lane in (None, "ordinary"):  # the one-time walks' receipts
+                if lane == "trash" and self.sibling is not None:  # a removal owes the ordinary lane a look (retirement
+                    self.sibling.request()  # of the removed tree's bytecode), also when the door then ended this child
+                if self._yield:  # ended by the update door: no receipt, no second look; ``_release`` owes it again
+                    return
+                if lane in (None, "ordinary"):  # the one-time walks' receipts
                     delegate_result_taken.deliver_receipt(data_root)
                     historical_retirement.deliver_receipt(data_root)
                 if not _look_again(lane, fields):
@@ -802,6 +823,18 @@ class MaintenanceChild:
                        duration_seconds=time.monotonic() - started)
         finally:
             self._release(retry)
+
+
+def _settle(lanes: Any, window_sec: float) -> List[str]:
+    """``MaintenanceChildren.settle`` over LANES: ask every lane first, then one shared window."""
+    for lane in lanes:
+        lane.end_for_update()
+    deadline = time.monotonic() + max(0.0, float(window_sec))
+    while True:
+        unsettled = [lane._lane or "ordinary" for lane in lanes if lane.unsettled()]
+        if not unsettled or time.monotonic() >= deadline:
+            return unsettled
+        time.sleep(0.05)
 
 
 class MaintenanceChildren:
@@ -839,7 +872,7 @@ class MaintenanceChildren:
         fact), no lane reserves an ordinary look or starts a child. Unbound, nothing is ever held: the child
         interpreter, a manual run and a lane built for another root keep their behaviour."""
         for lane in self._lanes:
-            lane._held = held
+            lane.bind_hold(held)
 
     def settle(self, window_sec: float) -> List[str]:
         """The update door's handoff, called with the hold already in force and before any author is interrupted.
@@ -847,14 +880,7 @@ class MaintenanceChildren:
         for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread, a
         report or a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
         here latches: the terminal ``stop`` stays the only one-way door."""
-        for lane in self._lanes:
-            lane.end_for_update()
-        deadline = time.monotonic() + max(0.0, float(window_sec))
-        while True:
-            unsettled = [lane._lane or "ordinary" for lane in self._lanes if lane.unsettled()]
-            if not unsettled or time.monotonic() >= deadline:
-                return unsettled
-            time.sleep(0.05)
+        return _settle(self._lanes, window_sec)
 
     def live_children(self) -> list:
         return [unit for lane in self._lanes for unit in lane.live_children()]

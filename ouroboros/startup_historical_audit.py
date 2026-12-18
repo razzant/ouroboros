@@ -102,8 +102,8 @@ def read_job_report(process, signal):
 
 def finish_maintenance_job(job, process, data_root, started, parse, record, ending=None):
     """Publish custody before rechecking Stop; owners retain report schemas and error policy. ENDING is the
-    owner's wider "this child must not go on" (the maintenance lanes add the update door's hold to Stop); a
-    child it ended without a clean exit is recorded ``yielded``, apart from Stop's ``stopped``."""
+    owner's wider "this child must not go on" (the maintenance lanes add the update door's refusal or interruption
+    of the pass to Stop); a child it ended without a clean exit is recorded ``yielded``, apart from Stop's ``stopped``."""
     ending = ending or job._stopped.is_set
     with job._lock:
         job._process = process

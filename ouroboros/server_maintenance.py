@@ -1198,9 +1198,9 @@ def _tick_maintenance_child() -> None:
     thread reads the job facts and spawns its child only when one is due. No argument: the supervisor's patched
     stand-ins and the cost contract call it bare, and a lane no producer asked for reserves no look."""
     from ouroboros.config import REPO_DIR
-    from ouroboros.maintenance import child
+    from ouroboros.server_boot import maintenance_lanes
 
-    child.tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
+    maintenance_lanes().tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
 
 
 class HostDuty(NamedTuple):

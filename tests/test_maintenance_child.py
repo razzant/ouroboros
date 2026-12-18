@@ -1301,7 +1301,7 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     assert maintenance_jobs.job(data, maintenance_retirement.JOB) == wake
 
 
-# ---- the update door's hold and handoff (server.py binds the writer gate; razzant/ouroboros#5681) ----
+# ---- the update door's hold and handoff (each dispatch binds the writer gate; razzant/ouroboros#5681) ----
 
 def _checkpoint_due(monkeypatch, due=lambda *_a: True):
     monkeypatch.setitem(maintenance.FACT_FIRST, "wal_checkpoint", lambda root: True)
@@ -1437,3 +1437,136 @@ def test_the_boot_only_dialogue_call_waits_out_the_update_hold_without_reading(d
     held[0] = False
     assert done.wait(10) and reads == [1]
     unit._thread.join(10)
+
+
+def _door_ends_the_child(monkeypatch, unit, children, held, *, reopens=True):
+    """A spawn double for a launch the door meets after its publication: the gate closes, the door asks the
+    published child to end and, if REOPENS, declines and reopens before the lane reads on. Launches after the
+    first run undisturbed."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda process: process.kill())  # no signal to a made-up pid
+    spawned = []
+
+    def spawn(root, repo, purpose, **kw):
+        assert kw["direct_interpreter"] is True, "the handle's exit must be the helper's, never a venv redirector's"
+        child = children[len(spawned)]
+        spawned.append(kw["args"])
+        kw["on_spawn"](child)
+        if len(spawned) == 1:
+            held[0] = True
+            unit.end_for_update()
+            held[0] = not reopens
+        return child
+
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    return spawned
+
+
+def _phases(data):
+    rows = (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(row)["phase"] for row in rows]
+
+
+@pytest.mark.parametrize("door", ["reopens", "stays_closed", None])
+def test_a_pass_the_update_door_ended_sends_no_receipt_and_is_owed_again_whatever_the_gate_says_later(
+        data, monkeypatch, door):
+    """The door ends a published child: that pass is over. It is journaled ``yielded`` (not ``unknown``), sends no
+    receipt into the owner's chat during the handoff, and its look is owed again, also when the door has reopened
+    before the lane reads why its child ended. A child nobody asked to end keeps the ordinary tail."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    receipts, held = [], [False]
+    report = json.dumps({"status": "completed", "jobs": {"evidence_index": {"state": "done", "items": 1}}}).encode()
+    monkeypatch.setattr(maintenance, "due", lambda _root, **_select: ["evidence_index"])
+    monkeypatch.setattr(maintenance.delegate_result_taken, "deliver_receipt", lambda _root: receipts.append("taken"))
+    monkeypatch.setattr(maintenance.historical_retirement, "deliver_receipt", lambda _root: receipts.append("history"))
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit.bind_hold(lambda: held[0])
+    if door:
+        _door_ends_the_child(monkeypatch, unit, [_FakeChild(report)], held, reopens=door == "reopens")
+    else:
+        monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_kw: _FakeChild(report))
+    assert unit.tick(data, REPO, owed_only=True)
+    unit._thread.join(10)
+    assert _phases(data) == ["started", "yielded" if door else "completed"]
+    assert receipts == ([] if door else ["taken", "history"])
+    assert unit.owed() is bool(door) and unit._yield is False, "the fact ends with its pass"
+
+
+def test_a_checkpoint_pass_the_door_ended_does_not_look_again_and_a_trash_pass_keeps_its_window_and_sibling(
+        data, monkeypatch):
+    """A checkpoint child can report its job done and still be ended by the door: no second look follows under the
+    hold. A trash child the door ended may already have removed a tree: its sibling is still asked to look, and
+    the retry window of the interrupted look comes back with it."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    looks, held = [], [False]
+    _checkpoint_due(monkeypatch, lambda *_a: looks.append(held[0]) or True)
+    done = json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "done", "items": 1}}}).encode()
+    lanes = maintenance.MaintenanceChildren()
+    lanes.bind_hold(lambda: held[0])
+    _door_ends_the_child(monkeypatch, lanes.checkpoint, [_FakeChild(done)], held, reopens=False)
+    assert lanes.checkpoint.tick(data, REPO)
+    lanes.checkpoint._thread.join(10)
+    assert looks == [False] and lanes.checkpoint.owed(), "one look; the next waits for the release"
+
+    held[0] = False
+    monkeypatch.setattr(maintenance, "due", lambda _root, **_select: ["custody_trash"])
+    _door_ends_the_child(monkeypatch, lanes.trash, [_FakeChild(b"")], held)
+    lanes.trash.request(retry=True)
+    lanes.ordinary._owed = False
+    assert lanes.trash.tick(data, REPO, owed_only=True)
+    lanes.trash._thread.join(10)
+    assert lanes.ordinary.owed() and lanes.trash.owed() and lanes.trash._retry
+
+
+def test_the_boot_only_dialogue_call_survives_a_door_that_ended_its_child_and_reopened(data, monkeypatch):
+    """A providerless boot has one dialogue call and no tick to offer another: when the door ends its child and
+    reopens before the lane reads on, the call looks again, runs the import and still reaches its callback."""
+    import threading
+
+    from ouroboros import dialogue_store
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    held, done = [False], threading.Event()
+    imported = json.dumps({"status": "completed", "jobs": {"dialogue_import": {"state": "done", "items": 1}}}).encode()
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: True)
+    monkeypatch.setattr(maintenance_jobs, "job", lambda *_a, **_kw: {})
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_a: True)
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit.bind_hold(lambda: held[0])
+    ended, ran = _FakeChild(b""), _FakeChild(imported)
+    ran.returncode = 0  # the exit the dialogue loop reads off a child that finished
+    spawned = _door_ends_the_child(monkeypatch, unit, [ended, ran], held)
+    assert unit.tick(data, REPO, after_dialogue=done.set)
+    assert done.wait(10), "the one call was lost with the child the door ended"
+    unit._thread.join(10)
+    assert spawned == [("--dialogue-only",)] * 2 and _phases(data) == ["started", "yielded", "started", "completed"]
+
+
+def test_each_dispatch_of_a_look_binds_the_lanes_to_this_servers_writer_gate(data, monkeypatch):
+    """The supervisor's tick and the providerless boot's dialogue call both hand out lanes that read this server's
+    writer gate, with no call on the boot path: lanes nobody dispatched never hold (the child interpreter, a manual
+    run), and a dispatched lane follows the gate both ways."""
+    import supervisor.workers as workers
+    from ouroboros import server_boot, server_maintenance
+    from tests.test_evidence_packs import REPO
+
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
+    monkeypatch.setattr("ouroboros.config.REPO_DIR", REPO)
+    for dispatch in (server_maintenance._tick_maintenance_child, lambda: server_boot.recover_dialogue(data, REPO)):
+        lanes = maintenance.MaintenanceChildren()
+        monkeypatch.setattr(maintenance, "child", lanes)
+        monkeypatch.setattr(lanes, "tick", lambda *_a, **_kw: False)
+        workers.close_repo_writer_admission("managed_update:smart", "return-id")
+        try:
+            assert not any(lane._held() for lane in lanes._lanes), "unbound lanes never hold"
+            dispatch()
+            assert all(lane._held() for lane in lanes._lanes)
+        finally:
+            workers.open_repo_writer_admission()
+        assert not any(lane._held() for lane in lanes._lanes)

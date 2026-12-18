@@ -373,7 +373,7 @@ def open_repo_writer_admission(expected_reason: str = "") -> bool:
 
 def repo_writer_gate_held() -> bool:
     """This server's own writer gate, the process-local latch alone: no durable read, so the maintenance
-    dispatcher may ask on every tick (``maintenance.child.bind_hold``) and a fence refusal reads what it left."""
+    dispatcher may ask on every tick (``server_boot.maintenance_lanes``) and a fence refusal reads what it left."""
     with _repo_writer_gate_lock:
         return bool(_repo_writer_gate_reason)
 
@@ -434,7 +434,7 @@ def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
 
 def drain_repo_writers(timeout: Optional[float] = None) -> List[str]:
     """Wait for every registered execution after closing writer admission (``REPO_WRITER_DRAIN_SEC``)."""
-    from ouroboros.runtime_limits import REPO_WRITER_DRAIN_SEC
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
     from supervisor.active_activity import get_direct_activity_registry
 
     return get_direct_activity_registry().wait_until_empty(float(REPO_WRITER_DRAIN_SEC if timeout is None else timeout))

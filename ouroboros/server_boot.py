@@ -122,20 +122,21 @@ def reconcile_projects(root: pathlib.Path) -> None:
     reconcile(root)
 
 
-def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
-    """Without a supervisor, start the boot-only look in the same maintenance slot."""
-    from ouroboros.maintenance import child
-
-    child.tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
-
-
-def bind_maintenance_hold() -> None:
-    """The serving root's maintenance lanes start no child while this server's update door is closed: they read
-    the writer gate's process-local fact, so the maintenance module (also the child's own) imports no pool."""
+def maintenance_lanes() -> Any:
+    """The serving root's maintenance lanes, for a dispatch of their looks: they start no child while this server's
+    update door is closed, reading the writer gate's process-local fact. Bound here, at each dispatch and never
+    at boot: the maintenance module (also the child's own) imports no pool, and a module an interrupted merge left
+    unimportable fails that one look, not the start of the server that repairs it."""
     from ouroboros.maintenance import child
     from supervisor.workers import repo_writer_gate_held
 
     child.bind_hold(repo_writer_gate_held)
+    return child
+
+
+def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
+    """Without a supervisor, start the boot-only look in the same maintenance slot."""
+    maintenance_lanes().tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
 
 
 def resume_peer_replies(root: pathlib.Path) -> None:
