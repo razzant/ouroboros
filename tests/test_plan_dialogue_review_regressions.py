@@ -116,7 +116,11 @@ def test_a_native_seats_room_reads_reach_the_record_its_mind_and_its_detail(harn
     _write(ctx, ask='council')
     [seat] = _record(harness)['asks'][0]['participants']
     assert seat['status'] == 'answered' and seat['reply']['prose'] == 'Looks sound to me.'
-    assert seat['capability_delta'] == [] and seat['host_file_read_attestation'] == 'host_observed'
+    # When the entire brief moves to a file it is itself required. Our scripted
+    # answer did not open it. The optional room snapshot remains a separate source.
+    reasons = [delta['reason'] for delta in seat['capability_delta']]
+    assert reasons == (['native_required_source_coverage_incomplete'] if paged else [])
+    assert seat['host_file_read_attestation'] == 'host_observed'
     inline = 0 if paged else 2
     assert seat['room_delivery'] == {'conversation_rows': 2, 'conversation_inline_rows': inline, 'other_rows': 1,
                                     **({'prepared_inline_rows': 2} if paged else {})}

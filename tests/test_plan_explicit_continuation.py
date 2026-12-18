@@ -95,29 +95,32 @@ def _participant(h, task_id="task-1"):
 def test_a_hot_plan_refusal_keeps_the_prompt_page_after_clearing_its_pending_token(plan_session, monkeypatch):
     from ouroboros import delegate_custody, dialogue_store
     from ouroboros.review_session_custody import review_claim_failure
+    from ouroboros.tools import plan_dialogue
 
     h = plan_session
     ctx = h.make_ctx()
     ctx.current_chat_id = 1
     marker = "ROOM_DECISION " * 1_200
     dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": marker})
+    # The engine first advertises a tighter text limit at dispatch, after layout.
+    monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
     monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
     sends = []
 
     def refuse(_self, _thread, request, *, idempotency_key):
         _, seat = _participant(h)
-        assert seat["room_delivery"]["conversation_inline_rows"] == 1
         recorded = delegate_custody.invocation_record(h.drive, idempotency_key)
-        assert recorded["work_order_source_request"]["turn_sources"]["prompt"]
-        assert "ROOM_DECISION" not in request["prompt"]
-        sends.append(idempotency_key)
+        sends.append((seat["room_delivery"], recorded["work_order_source_request"], request["prompt"]))
         raise review_claim_failure("engine_claim_refused", "The claim closed before binding a run", {
             "status": "refused", "cost_kind": "unknown"})
 
     monkeypatch.setattr(FakeGateway, "start_thread_turn", refuse)
     _write(ctx, ask=["s2"])
-    _, seat = _participant(h)
-    assert len(sends) == 1 and not h.engine.runs
+    seat = _settled(h, "failed")
+    assert len(sends) == 1 and not h.engine.runs, seat
+    [(layout, recorded, prompt)] = sends
+    assert layout["conversation_inline_rows"] == 1
+    assert recorded["turn_sources"]["prompt"] and "ROOM_DECISION" not in prompt
     assert seat["status"] == "failed" and seat["failure_code"] == "engine_claim_refused"
     assert seat["prompt_paged"] is True and not seat.get("delegated_run_id")
     assert seat["room_delivery"]["conversation_inline_rows"] == 0
