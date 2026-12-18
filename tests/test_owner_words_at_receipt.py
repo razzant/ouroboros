@@ -83,6 +83,36 @@ def _nanny(tmp_path):
     return ctx
 
 
+@pytest.mark.parametrize("catch_up", [False, True])
+@pytest.mark.parametrize("nested_workspace", [False, True])
+def test_helper_finishing_files_still_gets_the_correction_once(tmp_path, monkeypatch, catch_up, nested_workspace):
+    from ouroboros import owner_relay, owner_words
+
+    row, address = _tree(tmp_path)
+    _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""},
+                                harnesses=[_row(), _row("deaf-route", live_input="none")]))
+    words = {owner_words.FIELD: [{"text": "Original instruction", "source": "origin_message", "ref": "chat 1 / m-0"}]}
+    workspace = {"workspace_root": str(tmp_path / "work")}
+    metadata = {**words, **(workspace if nested_workspace else {})}
+    stored = write_task_result(tmp_path, "finishing", "completed", artifact_status="pending", metadata=metadata,
+                               delegation_role="subagent", parent_task_id="t-root", root_task_id="t-root",
+                               **words, **({} if nested_workspace else workspace))
+    assert owner_words.FIELD not in stored["metadata"] and stored[owner_words.FIELD] == words[owner_words.FIELD]
+    root = _ctx(tmp_path, "t-root")
+    root.task_metadata, root._owner_directives = {"root_task_id": "t-root"}, []
+    owner_relay.retain_owner_message(root, row)
+    for _ in range(2):
+        if catch_up:
+            owner_relay.carry_to_members(root, delivered=True)
+        else:
+            _receive(tmp_path)
+        for member in ("t-nanny", "t-child", "finishing"):
+            [entry] = drain_owner_entries(tmp_path, member, include_acknowledged=True)
+            assert entry["msg_id"] == f"relay:carry:{address}:{member}"
+            assert entry["owner_rows"][0]["text"] == row["text"]
+        assert not _mail(tmp_path, "t-done")
+
+
 def test_carriage_uses_the_rooms_accepted_row_when_another_message_shares_its_id(tmp_path, monkeypatch):
     from ouroboros import owner_relay
     from tests import _dialogue as dialogue_test
