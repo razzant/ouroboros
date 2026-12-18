@@ -87,7 +87,7 @@ def clock(monkeypatch, tmp_path):
     launches: list = []
     receipt = {"admitted": True, "task_id": "wake0001", "reason": ""}
 
-    def handle_wake_direct(chat_id, text, task_metadata, on_finished=None, bind_input=None):
+    def handle_wake_direct(chat_id, text, task_metadata, on_finished=None, bind_input=None, *, admit_if_current=None):
         launch = {"chat_id": chat_id, "text": text, "admitted_text": text, "metadata": task_metadata,
                   "on_finished": on_finished}
         launches.append(launch)
@@ -97,9 +97,14 @@ def clock(monkeypatch, tmp_path):
                 "metadata": dict(task_metadata)}
         if bind_input is not None:  # the real lane binds once the wake has its id, before its row exists
             bind_input(task)
-        task["_execution_owner"] = {"kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
-        running[task["id"]] = {"task": dict(task), "worker_id": 90, "attempt": 1, "lane": LANE_CONVERSATION,
-                               "started_at": time.time(), "last_heartbeat_at": time.time()}
+        def admit():
+            task["_execution_owner"] = {"kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
+            meta = {"task": dict(task), "worker_id": 90, "attempt": 1, "lane": LANE_CONVERSATION,
+                    "started_at": time.time(), "last_heartbeat_at": time.time()}
+            running[task["id"]] = meta
+            return meta
+        if (admit() if admit_if_current is None else admit_if_current(admit)) is None:
+            return {"admitted": False, "task_id": "", "reason": "wake_preparation_changed"}
         launch["task"], launch["prepare"] = task, dict(task.get("_wake_prepare") or {})
         try:
             prepare_wake(task, tmp_path)  # the carrier's first step (worker_chat_lane.prepare_conversation_task)

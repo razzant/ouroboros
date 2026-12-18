@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import consciousness as clock_module
-from ouroboros.consciousness import INTERVAL_STATE_KEY, LAST_WAKE_STATE_KEY, NEXT_WAKE_STATE_KEY, BackgroundConsciousness
+from ouroboros.consciousness import (
+    APPOINTMENT_STATE_KEY, INTERVAL_STATE_KEY, LAST_WAKE_STATE_KEY, NEXT_WAKE_STATE_KEY, BackgroundConsciousness,
+)
 from ouroboros.consciousness_clock import WAKE_TARGET_STATE_KEY
 from tests.test_consciousness import AVAILABLE, CEILING, DEFAULT, FLOOR, T0, _iso, _launched
 from tests.test_consciousness import clock as clock  # the alarm over an in-memory state: the fixture these tests share
@@ -118,8 +120,11 @@ def test_after_a_failed_wake_a_named_time_still_fires_once_then_the_backoff_resu
     assert WAKE_TARGET_STATE_KEY not in clock.store and clock.clock.next_wake_at == target + 60 + DEFAULT * 4
 
 
+@pytest.mark.parametrize("clock_busy", [False, True], ids=["clock-free", "clock-busy"])
 @pytest.mark.parametrize("ahead", [7200, 1200])  # beyond the interval (3300 s) after the wake's end, and nearer
-def test_a_newer_named_time_written_during_a_settlement_survives_and_sets_the_next_wake(clock, monkeypatch, ahead):
+def test_a_newer_named_time_written_during_a_settlement_survives_and_sets_the_next_wake(
+    clock, monkeypatch, ahead, clock_busy,
+):
     """The settlement decides on the state its own write holds: a Main turn's ``at`` landing between the alarm's read
     and that write is kept (stored during this wake, not consumed by it) and is the one that sets the next wake."""
     from supervisor import state
@@ -129,23 +134,42 @@ def test_a_newer_named_time_written_during_a_settlement_survives_and_sets_the_ne
     _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60, at=target)
     newer = _named(target + 60 + ahead, standing=target)
     settle_write = state.update_state
+    held, release, during_write = threading.Event(), threading.Event(), []
+
+    def hold_clock():
+        with clock.clock._lock:
+            held.set()
+            release.wait(10)
 
     def racing(mutator, **kwargs):
-        if getattr(mutator, "__name__", "") == "settle":  # a Main turn's at lands between the read and the write
-            clock.store[WAKE_TARGET_STATE_KEY] = newer
-        return settle_write(mutator, **kwargs)
+        if mutator.__name__ != "settle":
+            return settle_write(mutator, **kwargs)
+        clock.store[WAKE_TARGET_STATE_KEY] = newer  # a Main turn's at lands between the read and the write
+        if not clock_busy:
+            return settle_write(mutator, **kwargs)
+        holder = threading.Thread(target=hold_clock, daemon=True)
+        holder.start()
+        try:
+            assert held.wait(5)
+            persisted = settle_write(mutator, **kwargs)
+            during_write.append((holder.is_alive(), clock.clock.next_wake_at, persisted[NEXT_WAKE_STATE_KEY]))
+            return persisted
+        finally:
+            release.set()
+            holder.join(10)
 
     monkeypatch.setattr(state, "update_state", racing)
     _wake(clock, monkeypatch, "wake0002", start=target, end=target + 60)
+    expected = target + 60 + min(ahead, DEFAULT)
+    if clock_busy:
+        assert during_write == [(True, target + 60 + DEFAULT, expected)]  # the write completed while only memory lagged
     assert clock.store[WAKE_TARGET_STATE_KEY] == newer
-    assert clock.clock.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == target + 60 + min(ahead, DEFAULT)
+    assert clock.clock.next_wake_at == clock.store[NEXT_WAKE_STATE_KEY] == clock.store[APPOINTMENT_STATE_KEY] == expected
 
 
 def test_turning_consciousness_on_comes_first_at_a_time_named_while_it_was_off(clock, monkeypatch):
     """"Stored for when it is enabled": a named time still ahead comes before the appointment the stop left, never
     sooner than MIN after the last wake; one after that appointment leaves it, and its own wake consumes it."""
-    from ouroboros.consciousness import APPOINTMENT_STATE_KEY
-
     start = T0 + FLOOR + 1
     _wake(clock, monkeypatch, "wake0001", start=start, end=start + 60)
     end, kept = start + 60, clock.clock.next_wake_at
@@ -208,7 +232,6 @@ def test_a_restart_keeps_the_named_time_and_the_appointment_that_stood_when_it_w
 def test_a_launched_wake_shows_the_own_clock_of_the_state_it_was_admitted_with(clock, stored):
     """``_launch`` carries the named time and my human's zone as it read them, this wake's appointment and the
     owner's bounds; the carrier's message shows them as the "Own clock" section only while either fact stands."""
-    from ouroboros.consciousness import APPOINTMENT_STATE_KEY
     from ouroboros.consciousness_clock import OWNER_ZONE_STATE_KEY
 
     now = T0 + FLOOR + 1

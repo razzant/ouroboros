@@ -177,12 +177,12 @@ def test_heartbeat_liveness_is_the_beats_own_source_time(tmp_path):
     # A beat spoken before this attempt started belongs to an earlier attempt.
     _handle_task_heartbeat({"task_id": "t", "phase": "running", "ts": _iso(now - 200)}, ctx)
     assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
-    # A beat without a source time is no liveness evidence; one dated ahead is clamped to now.
+    # Neither a missing stamp nor a clock ahead of the supervisor can certify a fresh heartbeat.
     _handle_task_heartbeat({"task_id": "t", "phase": "running"}, ctx)
     assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
     _handle_task_heartbeat({"task_id": "t", "phase": "running", "ts": _iso(now + 3600)}, ctx)
-    assert now <= meta["last_heartbeat_at"] <= time.time()
-    assert len(pushed) == 5, "every beat of a running task still reaches the live view"
+    assert meta["last_heartbeat_at"] == pytest.approx(now - 50, abs=0.01)
+    assert [row["ts"] for row in pushed] == [_iso(now - 50), _iso(now - 80)]
 
 
 def test_a_failed_figure_read_keeps_the_last_figure_and_retries_no_sooner_than_the_bound(tmp_path, monkeypatch):

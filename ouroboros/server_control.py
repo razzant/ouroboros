@@ -575,18 +575,39 @@ exit_after_restart = exit_after_shutdown
 
 def finish_display_and_socket_lines() -> None:
     """An ordinary end of this image's serving, at each door that has one (the lifespan teardown right after its
-    terminal custody, the exit, the direct re-exec): the display projections' last pass (``drain_display_projections``),
-    then the lines the record handoffs still hold (the socket lifecycle lines, the drain's own warnings:
-    ``_finish_record_handoffs``), both inside ONE share of the stop grace taken here once, half of what is left, so
-    what follows the door keeps the larger part (the owned stop after the teardown's call, the output relay's handover
-    after the exit's). An accepted Panic owns the exit and waits for neither; it never raises."""
+    terminal custody, the exit, the direct re-exec): the worker-event telemetry prefix and the in-flight clock pass,
+    then the display projections' last pass and the record handoffs (socket lifecycle lines and drain warnings).
+    They share ONE stop deadline, half of what is left, so the owned stop after teardown and the output relay's
+    handover at exit have their reserve. An accepted Panic owns the exit and waits for none of them."""
     if not _restart_stop_requested:
         try:
             share = _half_of_the_grace_left()
         except Exception:
-            share = None  # no grace known: neither waits
+            share = None  # no grace known: none waits
+        finish_supervisor_telemetry(share)
+        finish_consciousness_tick(share)
         drain_display_projections(share)
         _finish_record_handoffs(share)
+
+
+def finish_consciousness_tick(deadline: float | None) -> bool:
+    """Finish the already offered clock pass within this door's share, without loading a cold clock."""
+    finish = getattr(sys.modules.get("ouroboros.consciousness"), "finish_tick", None)
+    return finish is None or finish(deadline)
+
+
+def finish_supervisor_telemetry(share: float | None = None) -> bool:
+    """Join the process-bus reader only inside the ordinary stop budget; false means it may still write."""
+    if panic_termination_requested():
+        return False
+    from ouroboros.server_event_consumers import finish_telemetry
+
+    if share is None:
+        try:
+            share = _half_of_the_grace_left()
+        except Exception:
+            pass  # no known grace: signal no new work and do not wait
+    return finish_telemetry(share)
 
 
 def drain_display_projections(share: float | None = None) -> bool:

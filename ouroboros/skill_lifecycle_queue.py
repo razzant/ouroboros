@@ -77,6 +77,8 @@ class LifecycleJob:
     finished_at: str = ""
 
     drive_root: pathlib.Path | None = field(default=None, repr=False, compare=False)
+    # Worker-bus ordering only. The job's public provenance and synthetic card stay independent.
+    progress_order: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         age_seconds = _iso_age_seconds(self.started_at or self.queued_at)
@@ -132,6 +134,7 @@ class LifecycleJobOptions:
     presentation: Dict[str, Any] | None = None
     # A worker's supervisor event queue: the settled job reports MCP-relevant changes to the server there.
     event_queue: Any = None
+    progress_order: dict[str, Any] | None = None
 
 
 _lock: Optional[threading.Lock] = None
@@ -273,11 +276,14 @@ def _effective_chat_id(job: LifecycleJob) -> int:
     return int(route if route is not None else 0)
 
 
-def _send_progress(chat_id: int, text: str, **fields: Any) -> None:
+def _send_progress(chat_id: int, text: str, *, progress_order: dict[str, Any] | None = None, **fields: Any) -> None:
     from supervisor.worker_chat_lane import forward_worker_event
     from supervisor.message_bus import send_with_budget
 
-    if not forward_worker_event({"type": "send_message", "chat_id": chat_id, "text": text, **fields}):
+    event = {"type": "send_message", "chat_id": chat_id, "text": text, **fields}
+    if progress_order:
+        event["metadata"] = progress_order
+    if not forward_worker_event(event):
         send_with_budget(chat_id, text, **fields)
 
 
@@ -292,6 +298,7 @@ def _notify_chat_progress(job: LifecycleJob, phase: str) -> None:
         text, notice = phrase(f"skill_{job.kind}_{phase}", f"Skill {job.kind}: `{{target}}` — {phase}"
                               + (" — {message}" if said else ""), details=job.error, target=job.target, **said)
         _send_progress(_effective_chat_id(job), text, is_progress=True, task_id=_chat_task_id(job),
+                         progress_order=job.progress_order,
                          progress_meta={"lifecycle": lifecycle, "notice": notice["notice"]}, role="system",
                          system_type="skill_lifecycle")
     except Exception:
@@ -479,6 +486,7 @@ async def run_lifecycle_job(
         _chat = 0
     job = LifecycleJob(
         drive_root=pathlib.Path(opts.drive_root) if opts.drive_root is not None else None,
+        progress_order=opts.progress_order,
         id=f"skill-job-{uuid.uuid4().hex}",
         kind=str(kind or "operation"),
         target=str(target or "skill"),
@@ -646,10 +654,21 @@ def run_lifecycle_job_blocking(
         )
 
     from ouroboros.model_wait import current_model_wait
+    from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 
-    owner = current_model_wait()  # the job's thread starts in a clean context: carry the task loop's queue
-    if owner is not None and owner.event_queue is not None and (options is None or options.event_queue is None):
-        options = dataclasses.replace(options or LifecycleJobOptions(), event_queue=owner.event_queue)
+    # The job may enter a clean thread. Carry only the task's existing queue and
+    # live lineage, never a Skills-panel or review-presentation identity.
+    if (owner := current_model_wait()) is not None:
+        opts = options or LifecycleJobOptions()
+        order = None
+        if owner.task_id:
+            order = {"order_task_id": owner.task_id, "root_task_id": str(owner.task.get("root_task_id") or owner.task_id)}
+            if parent := owner.task.get("parent_task_id"):
+                order["parent_task_id"] = str(parent)
+            if ancestors := progress_ancestors(owner.task):
+                order[PROGRESS_ANCESTORS_FIELD] = ancestors
+        options = dataclasses.replace(opts, progress_order=order,
+                                      event_queue=opts.event_queue if opts.event_queue is not None else owner.event_queue)
 
     async def _main() -> Any:
         return await run_lifecycle_job(

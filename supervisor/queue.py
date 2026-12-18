@@ -1185,6 +1185,8 @@ def _emit_cancel_task_done(
     *,
     cost_fields: Optional[Dict[str, Any]] = None,
     status: str = "cancelled",
+    published_at: Optional[str] = None,
+    presence_waiter_retired: bool = False,
 ) -> None:
     """Emit a task_done event after a cancel so the UI live card resolves.
     Covers both the agent-tool path (_handle_cancel_task) and the HTTP path.
@@ -1194,18 +1196,22 @@ def _emit_cancel_task_done(
     ``cost_fields`` is the caller's accounting authority — a reconstructed
     ledger projection or a CONFIRMED pre-start zero. An absent projection emits
     an honest nullable unknown; the old default fabricated a final $0 for every
-    cancel (Poltergeist A1.10, owner 10=B)."""
+    cancel (Poltergeist A1.10, owner 10=B). ``published_at`` is supplied by the
+    first publisher when it can date a new result's availability, not a replay.
+    ``presence_waiter_retired`` leaves Host/row release to the Stop that already did it."""
     try:
         from supervisor import workers
-        chat_id = int((task or {}).get("chat_id") or 0) if isinstance(task, dict) else 0
+        row = task if isinstance(task, dict) else {}
+        chat_id = int(row.get("chat_id") or 0)
         workers.get_event_q().put({
                 "type": "task_done",
                 "task_id": str(task_id),
                 # The tree identity survives even though the row already left
                 # PENDING/RUNNING: the fence-release seam resolves the root
                 # from the event when the queue no longer holds the task.
-                "root_task_id": str((task or {}).get("root_task_id") or "") if isinstance(task, dict) else "",
-                "task_type": str((task or {}).get("type") or ""),
+                "root_task_id": str(row.get("root_task_id") or ""),
+                **({"parent_task_id": str(row["parent_task_id"])} if row.get("parent_task_id") else {}),
+                "task_type": str(row.get("type") or ""),
                 "chat_id": chat_id,
                 "status": status,
                 "outcome_axes": terminal_outcome_axes(
@@ -1217,7 +1223,9 @@ def _emit_cancel_task_done(
                     # ABI-3: honest name only — the retired alias is read-only.
                     "accounted_upper_bound_usd": None,
                 }),
-                "metadata": (task or {}).get("metadata") if isinstance((task or {}).get("metadata"), dict) else {},
+                "metadata": row["metadata"] if isinstance(row.get("metadata"), dict) else {},
+                **({"ts": published_at} if published_at is not None else {}),
+                **({"_presence_waiter_retired": True} if presence_waiter_retired else {}),
         })
     except Exception:
         log.debug("Failed to emit task_done for cancelled task %s", task_id, exc_info=True)

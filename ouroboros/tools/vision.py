@@ -671,6 +671,7 @@ def _emit_usage(ctx: ToolContext, usage: Dict[str, Any], model: str) -> None:
         return
     try:
         from ouroboros.event_usage import event_token_counts
+        from ouroboros.utils import utc_now_iso as _now_iso
 
         event = {
             "type": "llm_usage",
@@ -680,6 +681,7 @@ def _emit_usage(ctx: ToolContext, usage: Dict[str, Any], model: str) -> None:
             **({"provider": str(usage["provider"])} if usage.get("provider") else {}),
             "cost": usage.get("cost"),
             "task_id": ctx.task_id,
+            "ts": _now_iso(),  # when this call was accounted: the supervisor dates the task's progress by it
             "task_type": ctx.current_task_type or "task",
         }
         ctx.event_queue.put_nowait(event)

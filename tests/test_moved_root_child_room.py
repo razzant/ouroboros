@@ -184,10 +184,11 @@ def test_a_parent_gone_from_running_gives_its_lineage_from_its_own_record(tmp_pa
                                  "parent_task_id": "parent", "root_task_id": "parent",
                                  "original_task_id": "kid-1", "timeout_retry_from": "kid-1"})
     event = {"project_id": "room-b", "original_task_id": "other", "timeout_retry_from": "other", "root_task_id": "other"}
-    project_id, basis, refusal, lineage = _admitted_child_project(
+    project_id, basis, refusal, lineage, ancestors = _admitted_child_project(
         event, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "kid-2")
     assert refusal is None and project_id == basis["project_id"] == "room-b"
     assert lineage == ["kid-2", "kid-1", "kid-1", "parent", "parent"]
+    assert ancestors == ("kid-2", "parent")  # the old physical attempt is a room alias, not a parent
 
 
 @pytest.mark.parametrize(("record", "named", "refused"), [
@@ -214,7 +215,7 @@ def test_a_parent_gone_from_running_names_its_room_by_its_own_record_alone(tmp_p
     if record is not None:
         seed_result(drive, "gone", {"status": "running", "type": "task", "delegation_role": "subagent",
                                     **facts[record]})
-    project_id, basis, refusal, lineage = _admitted_child_project(
+    project_id, basis, refusal, lineage, _ancestors = _admitted_child_project(
         {"project_id": named, "root_task_id": "elsewhere"}, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "gone")
     assert "elsewhere" not in lineage and lineage[0] == "gone" and (record is not None or lineage == ["gone"])
     if refused:
@@ -247,7 +248,7 @@ def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_do
                                 "parent_task_id": "parent", "root_task_id": "parent",
                                 "project_id": room, "_project_admission": own})
 
-    project_id, basis, refusal, _lineage = _admitted_child_project(
+    project_id, basis, refusal, _lineage, _ancestors = _admitted_child_project(
         {"project_id": room}, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "gone")
     assert refusal is None and project_id == basis["project_id"] == room and not basis.get("legacy_basis")
     fresh = registry.project_admission_view(drive, room, frozen=True)

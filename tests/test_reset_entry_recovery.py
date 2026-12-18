@@ -158,14 +158,17 @@ def test_the_real_cleanup_publishes_the_empty_pool_census_the_reset_handoff_need
     assert store_switch.switch_at_restart(root, None, cleanup, restart_drained=True) == {"status": "reset_requested"}
 
 
-def test_a_missing_worker_census_stays_unknown_on_retry(root):
+@pytest.mark.parametrize("blocker", ["worker_exits_unconfirmed", "telemetry_pass_alive", "consciousness_pass_alive"])
+def test_reset_waits_for_proof_of_a_quiet_store(root, blocker):
     from ouroboros import store_switch
 
     state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     cleanup = {"worker_exits": None, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}
+    if blocker != "worker_exits_unconfirmed":
+        cleanup.update(worker_exits={"unconfirmed": []}, **{blocker: True})
     assert store_switch.switch_at_restart(root, None, cleanup, restart_drained=True) == {"status": "reset_interrupted"}
     assert state_initialization.reset_status(root)["status"] == "interrupted"
-    assert "worker_exits_unconfirmed" in state_initialization.reset_status(root)["error"]
+    assert blocker in state_initialization.reset_status(root)["error"]
 
 
 @pytest.mark.parametrize("status,expected", [("interrupted", False), ("none", True)])

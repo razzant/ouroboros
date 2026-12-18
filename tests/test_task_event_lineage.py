@@ -1,6 +1,6 @@
 """Telemetry is self-contained: lineage and chat ride the frame, stamped by the producer.
 
-With the bus serving its control lane first, a task's ``task_done`` can be
+With control and telemetry served independently, a task's ``task_done`` can be
 handled before that task's earlier ``llm_usage`` and ``log_event`` frames, so
 the supervisor's RUNNING row is gone when they arrive. The pooled worker now
 creates one endpoint per task at task start (``log_addressing.task_event_queue``,
@@ -40,9 +40,10 @@ def _capture():
     return captured, SimpleNamespace(put=captured.append, put_nowait=captured.append)
 
 
-def test_the_pooled_endpoint_stamps_lineage_and_chat_on_the_telemetry_lane_only():
+def test_the_pooled_endpoint_stamps_lineage_and_chat_only_on_usage_and_log_frames(monkeypatch):
     captured, inner = _capture()
-    endpoint = task_event_queue(inner, _task())
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-12-17T00:00:00Z")
+    endpoint = task_event_queue(inner, _task(_attempt=2))
     assert endpoint.task_id == "child-1" and task_lineage(_task()) == LINEAGE
 
     endpoint.put_nowait({"type": "llm_usage", "task_id": "child-1", "usage": {"prompt_tokens": 1}})
@@ -59,19 +60,27 @@ def test_the_pooled_endpoint_stamps_lineage_and_chat_on_the_telemetry_lane_only(
     assert captured[-1]["chat_id"] == 0 and captured[-1]["effective_model_lane"] == "opus"
     assert captured[-1]["root_task_id"] == "root-1"
 
-    # Control events keep their producer shape (they are handled while RUNNING exists).
+    # Terminal and ordinary delivery events keep their producer shape. A beat needs its own time and attempt.
     done = {"type": "task_done", "task_id": "child-1", "status": "completed"}
     assert endpoint.stamp(done) == {"type": "task_done", "task_id": "child-1", "status": "completed"}
     heartbeat = endpoint.stamp({"type": "task_heartbeat", "task_id": "child-1", "phase": "running"})
     assert "_carrier_rss" in heartbeat, "the worker's own size rides every task's beat (memory admission)"
     heartbeat.pop("_carrier_rss")
-    assert heartbeat == {"type": "task_heartbeat", "task_id": "child-1", "phase": "running"}
+    assert heartbeat == {"type": "task_heartbeat", "task_id": "child-1", "phase": "running",
+                         "ts": "2026-12-17T00:00:00Z", "task_attempt": 2}
     send = {"type": "send_message", "task_id": "child-1", "text": "answer"}
     assert "root_task_id" not in endpoint.stamp(send) and "chat_id" not in send
 
     # Another task's frame passes through untouched.
     other = {"type": "llm_usage", "task_id": "other", "usage": {}}
     assert endpoint.stamp(other) == {"type": "llm_usage", "task_id": "other", "usage": {}}
+
+    # For a nested log, the inner task owns the inner attempt even if the envelope names another work.
+    endpoint.put({"type": "log_event", "task_id": "other", "task_attempt": 3,
+                  "data": {"task_id": "child-1", "type": "tool_call_finished"}})
+    assert captured[-1]["task_attempt"] == 3 and captured[-1]["data"]["task_attempt"] == 2
+    endpoint.put({"type": "log_event", "task_id": "child-1", "data": {"task_id": "other", "type": "tool_call_finished"}})
+    assert captured[-1]["data"] == {"task_id": "other", "type": "tool_call_finished"}
 
 
 def test_absent_chat_stamps_nothing_while_the_hidden_partition_is_kept():

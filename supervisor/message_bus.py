@@ -202,7 +202,13 @@ class LocalChatBridge:
             return self._broadcast_fn(payload) is True
         return False
 
-    def get_updates(self, offset: int, timeout: int = 10) -> List[Dict[str, Any]]:
+    def has_pending_inbox(self) -> bool:
+        """Advisory local peek: the supervisor still takes input at the ordinary bridge door."""
+        with self._replay_lock:
+            replay = bool(self._replay)
+        return replay or not self._inbox.empty()
+
+    def get_updates(self, offset: int, timeout: float = 10) -> List[Dict[str, Any]]:
         """Return the waiting message and a bounded snapshot of its queued peers.
 
         Only the first read may block; the fixed qsize snapshot keeps a busy
@@ -1351,12 +1357,19 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
             except (StoreError, ValueError) as exc:
-                if require_write or not is_progress:  # contention stays StoreBusy: its producer retries it
-                    raise (StoreBusy(f"the room of task {task_id} cannot be read now: {exc}", reason="contention")
-                           if isinstance(exc, StoreBusy) else StoreError(
-                               f"the room of task {task_id} cannot be read now ({type(exc).__name__}: {exc})")) from exc
+                busy = isinstance(exc, StoreBusy)
+                if require_write or not is_progress:
+                    if busy:
+                        refused = StoreBusy(f"the room of task {task_id} cannot be read now: {exc}", reason="contention")
+                        refused.before_room_send = True  # no row, retry buffer or transport was touched
+                        raise refused from exc
+                    raise StoreError(
+                        f"the room of task {task_id} cannot be read now ({type(exc).__name__}: {exc})") from exc
                 log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
-                return {"chat_id": 0, "withheld": "task_room_unreadable"}
+                withheld = {"chat_id": 0, "withheld": "task_room_unreadable"}
+                if busy:
+                    withheld["room_busy"] = True
+                return withheld
             except Exception:
                 if is_progress and meta.get("delegated_activity"):
                     return {"chat_id": 0, "withheld": "task_room_unreadable"}

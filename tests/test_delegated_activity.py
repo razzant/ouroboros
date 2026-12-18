@@ -823,7 +823,15 @@ def test_a_busy_binding_retries_in_place_ahead_of_later_words_and_completions(tm
             assert bus.qsize() == 0, "nothing is re-enqueued during the retry"
 
     refusals = _busy_rooms(monkeypatch, 1, during_read)
-    monkeypatch.setattr(loop_load, "CONSUMER", SimpleNamespace(note=lambda kind, *_: handled.append(kind)))
+    consumer = loop_load.ConsumerWindow()
+    note = consumer.note
+
+    def record(kind, *args):
+        handled.append(kind)
+        note(kind, *args)
+
+    monkeypatch.setattr(consumer, "note", record)
+    monkeypatch.setattr(loop_load, "CONSUMER", consumer)
     with acquisition_budget(0.125):  # the room retry must not widen its caller's shorter limit
         assert _drain(bus, delivery) is False and bus.qsize() == 0
     stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
@@ -862,10 +870,11 @@ def test_activity_retry_uses_only_the_remaining_consumer_time(tmp_path, monkeypa
 def test_an_unserved_activity_is_withdrawn_and_counted_once_for_silence(tmp_path, monkeypatch):
     bus = _server_bus(monkeypatch)
     delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
-    _publish(_body(tmp_path), *_steps(1, 2), after=0)
+    with monkeypatch.context() as producer:
+        producer.setattr("ouroboros.utils.utc_now_iso", lambda: "1970-01-01T00:20:34Z")
+        _publish(_body(tmp_path), *_steps(1, 2), after=0)
     assert bus.pending_idle_inputs() == {"child"}
-    stamps = iter([1234])
-    monkeypatch.setattr(events_chat_delivery, "time", SimpleNamespace(monotonic=time.monotonic, time=lambda: next(stamps)))
+    monkeypatch.setattr(events_chat_delivery, "time", SimpleNamespace(monotonic=time.monotonic, time=lambda: 4_321.0))
     refusals = _busy_rooms(monkeypatch, 2)
     assert _drain(bus, delivery) is False and (bus.qsize(), live, refusals) == (0, [], [0])
     assert bus.pending_idle_inputs() == set() and bus.delivered_activity("child", "run-1") == []

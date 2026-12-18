@@ -358,6 +358,7 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
     """
     from ouroboros.owner_wait import OwnerWaitSuperseded
     from supervisor import queue
+    from supervisor.events_worker_reports import note_progress
 
     with _queue_lock:
         if not _resume_claim_held(task_id, meta, worker, token):
@@ -407,8 +408,9 @@ def _resume_attempt(task_id: str, meta: dict, worker: Any, token: str, generatio
             meta.pop("owner_wait_resume_requested", None)
             quiz_id, chat_id = str(resumed.get("quiz_id") or ""), int((meta.get("task") or {}).get("chat_id") or 0)
             control_wake = str(resumed.get("resume_reason") or "").startswith("control:")
-            # A mailbox wake is the start of useful model work, not a new attempt.
-            meta["last_progress_at"] = _pool().time.time()
+            # The local grant just took effect on this stack. Date that transition, not the earlier wake request.
+            clock = _pool().time.time
+            note_progress({"ts": clock()}, meta, clock=clock)
     finally:
         if not granted:
             # The durable grant stands without its put: rewrite ``waiting`` outside Q, best effort.

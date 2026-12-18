@@ -68,7 +68,7 @@ from ouroboros.subagents import (
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
 from ouroboros.project_placement import live_card_origin_meta
-from ouroboros.subagent_messages import subagent_message_meta
+from ouroboros.subagent_messages import stamp_progress_observations, subagent_message_meta
 from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
@@ -943,10 +943,14 @@ class OuroborosAgent:
         return ctx, messages, cap_info
 
     def _bind_task_progress_for_task(self, task: Dict[str, Any]) -> Callable[[str], Any]:
+        from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
+
         task_id = str(task.get("id") or "")
         task_meta = subagent_message_meta(self._current_task_metadata, task_id=task_id, event="progress")
         task_meta.update(live_card_origin_meta(task, self._current_task_metadata))
-        return self._bind_task_progress(task_id, self._current_chat_id, task_meta, task.get("_attempt"),
+        if ancestors := progress_ancestors(task):
+            task_meta[PROGRESS_ANCESTORS_FIELD] = ancestors  # this callback can speak on a reused worker
+        return self._bind_task_progress(task_id, self._current_chat_id, task_meta, source_task_attempt(task),
                                         record_only=schedule_report_run(task))
 
     def _bind_task_progress(
@@ -1414,6 +1418,8 @@ class OuroborosAgent:
                 "task_id": task_id or "",
                 "ts": utc_now_iso(),
             }
+            if type(_task_attempt_override) is int:
+                event["task_attempt"] = _task_attempt_override
             progress_meta: Dict[str, Any] = {}
             progress_meta.update(incident or {})
             if card_row:
@@ -1424,30 +1430,22 @@ class OuroborosAgent:
                 progress_meta.update(self._subagent_progress_meta("progress"))
             else:
                 progress_meta.update(_progress_meta_override or {})
-            if executor_observation is not None:
-                from ouroboros.subagent_messages import executor_observation_meta
-
-                observation = executor_observation_meta(
-                    executor_observation, task_id=event["task_id"],
-                    task_attempt=(
-                        getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
-                        if _task_attempt_override is _PROGRESS_ID_UNSET else _task_attempt_override
-                    ),
+            observation_attempt = _task_attempt_override
+            if observation_attempt is _PROGRESS_ID_UNSET:
+                # A bound callback's explicit None stays unknown even on a reused worker.
+                observation_attempt = (
+                    getattr(getattr(self.tools, "_ctx", None), "task_attempt", None)
+                    if executor_observation is not None else None
                 )
-                if observation:
-                    progress_meta["executor_observation"] = observation
-            if delegated_activity is not None:
-                # The executor's typed words and technical events (``delegate_activity``):
-                # host progress about the delegated run, never this turn's own narration.
-                from ouroboros.subagent_messages import delegated_activity_meta
+            stamp_progress_observations(
+                progress_meta, task_id=event["task_id"], expected_task_attempt=observation_attempt,
+                executor_observation=executor_observation, delegated_activity=delegated_activity,
+                narration=narration, reasoning=reasoning,
+            )
+            from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
 
-                activity = delegated_activity_meta(delegated_activity, task_id=event["task_id"])
-                if activity:
-                    progress_meta["delegated_activity"] = activity
-            # Stamped on EVERY frame, never inferred from the absence of other
-            # metadata: a reader that sees no key is reading an older worker or a
-            # row written before the fact existed, and keeps the legacy reading.
-            progress_meta.update(narration=bool(narration), **({"reasoning": True} if reasoning and narration else {}))
+            if ancestors := progress_meta.pop(PROGRESS_ANCESTORS_FIELD, None):
+                event[PROGRESS_ANCESTORS_FIELD] = ancestors
             event["progress_meta"] = progress_meta
             self._event_queue.put(event)
             return True

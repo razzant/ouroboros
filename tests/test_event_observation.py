@@ -27,7 +27,7 @@ def test_idle_input_kinds_are_declared_by_the_event_registry(kind):
 
 @pytest.mark.parametrize("event", [
     {"type": "task_heartbeat"}, {"type": "send_message", "is_progress": True, "host_narration": True},
-    {"type": "log_event", "data": {"type": "llm_usage", "task_id": "t"}},
+    {"type": "llm_usage"}, {"type": "log_event", "data": {"type": "llm_usage", "task_id": "t"}},
 ])
 def test_liveness_and_telemetry_are_not_pending_idle_inputs(event):
     bus = ObservedEventQueue()
@@ -41,9 +41,9 @@ def test_pending_index_has_the_same_put_get_boundary_and_no_history():
     bus = ObservedEventQueue(maxsize=2)
     first = {"type": "main_llm_call_state", "task_id": "t"}
     bus.put(first)
-    bus.put_nowait({"type": "llm_usage", "task_id": "t"})
+    bus.put_nowait({"type": "cognitive_operation", "task_id": "t"})
     with pytest.raises(queue.Full):
-        bus.put_nowait({"type": "llm_usage", "task_id": "refused"})
+        bus.put_nowait({"type": "cognitive_operation", "task_id": "refused"})
     assert pending_idle_observations(bus) == {"t"}
     # Local caller mutation cannot corrupt the retained count's address.
     first["task_id"] = "changed-after-put"
@@ -53,6 +53,27 @@ def test_pending_index_has_the_same_put_get_boundary_and_no_history():
     with pytest.raises(queue.Empty):
         bus.get_nowait()
     assert pending_idle_observations(bus) == set()
+
+
+def test_pending_idle_snapshot_separates_lifecycle_and_dates_progress_by_its_producer():
+    bus = ObservedEventQueue()
+    progress = {"type": "send_message", "is_progress": True, "task_id": "child", "root_task_id": "root"}
+    bus.put({"type": "task_done", "task_id": "ended", "parent_task_id": "parent", "root_task_id": "root"})
+    for attempt, source in ((1, 4800), ("1", 4960), (1, 5100), (2, 4980), (True, 4990), ("", 4910)):
+        bus.put({**progress, "task_attempt": attempt, "ts": source})
+    bus.put({**progress, "task_attempt": 1, "ts": 4995, "host_narration": True})
+    bus.put({**progress, "task_id": "old", "task_attempt": 1, "ts": 4900})  # exactly at the cutoff
+    bus.put({**progress, "task_id": "undated", "task_attempt": 1})
+    bus.put({"type": "llm_usage", "task_id": "child", "task_attempt": 1, "ts": 5000})
+    snapshot = pending_idle_observations(bus, now=5000, max_age=100)
+    assert snapshot == ({"ended", "parent", "root"}, [
+        {"task_id": "child", "task_attempt": 1, "ts": 4960.0},
+        {"task_id": "child", "task_attempt": 2, "ts": 4980.0},
+        {"task_id": "child", "task_attempt": None, "ts": 4910.0},
+    ])
+    # Lifecycle ownership does not depend on the age of the still-queued progress stubs.
+    assert pending_idle_observations(bus, now=5300, max_age=100) == (snapshot[0], [])
+    assert pending_idle_observations(queue.Queue(), now=5000, max_age=100) is None
 
 
 @pytest.mark.parametrize("endpoint", [None, queue.Queue()])
@@ -106,7 +127,7 @@ def test_the_bus_keeps_exactly_the_seqs_activity_frames_carried_and_takes_back_a
     for after in (0, 2, 4):
         bounded.put(_activity(after, after + 1))
     assert bounded.delivered_activity("child", "run-1") == every, "queued: every frame's claim, past the bound"
-    bounded.restore_front(bounded.drain(3)[1:])  # the consumer's pass served one; its tail went back
+    bounded.restore_front(bounded.drain(3)[1][3])  # the consumer's pass served one; its tail went back
     assert bounded.delivered_activity("child", "run-1") == every, "in flight or returned, still exact"
     bounded.drain(5)  # the next pass: the first batch retired, the returned tail in flight
     assert bounded.delivered_activity("child", "run-1") == every, "one handled, two in flight"
@@ -160,6 +181,22 @@ def test_a_withdrawn_frame_in_flight_spares_the_coverage_a_handled_frame_shares_
     bus.drain(5), bus.drain(5)
     revoke_activity(bus, _activity(9, 12))  # the same receipt once its batch retired
     assert bus.delivered_activity("child", "run-1") == [(1, 4)], "retired coverage no other frame shares is cut"
+
+
+def test_telemetry_cannot_retire_mains_in_flight_activity_claims(monkeypatch):
+    from supervisor import event_observation
+    from supervisor.event_observation import revoke_activity
+
+    monkeypatch.setattr(event_observation, "_ACTIVITY_SPANS", 1)
+    bus, first, second = ObservedEventQueue(), _activity(0, 1), _activity(2, 3)
+    bus.put(first)
+    bus.put(second)
+    assert len(bus.drain_pass_batch(2, None, split_telemetry=True)[0]) == 2
+    bus.put({"type": "llm_usage", "task_id": "child"})
+    assert len(bus.drain_telemetry(2)) == 1
+    assert bus.delivered_activity("child", "run-1") == [(1, 1), (3, 3)]
+    revoke_activity(bus, second)
+    assert bus.delivered_activity("child", "run-1") == [(1, 1)]
 
 
 @pytest.mark.parametrize("winner", ["feed_partial", "feed_whole", "other_recovery", "recovery_before_feed"])

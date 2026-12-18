@@ -61,6 +61,34 @@ def test_every_emitted_note_declares_its_voice_explicitly():
     assert fallback["progress_meta"]["toast_once"] == "lane"
 
 
+@pytest.mark.parametrize(("overrides", "attempt", "lineage", "keeps_observation"), [
+    ({}, None, {"root_task_id": "live-root"}, False),
+    ({"_progress_meta_override": None, "_task_attempt_override": None}, None, {}, True),
+    ({"_progress_meta_override": {"root_task_id": "bound-root"}, "_task_attempt_override": 0},
+     0, {"root_task_id": "bound-root"}, True),
+])
+def test_progress_overrides_distinguish_unset_and_explicit_absence(overrides, attempt, lineage, keeps_observation):
+    agent, events = _agent()
+    agent._subagent_progress_meta = lambda _event: {"root_task_id": "live-root"}
+    agent.tools._ctx.task_attempt = 7
+    observation = {"task_id": "task-1", "task_attempt": "0", "run_id": "run-a",
+                   "attempt_id": "a01", "harness_id": "codex", "phase": "finished", "revision": 1}
+
+    _emit(agent, "A progress note", executor_observation=observation, **overrides,
+          incident={"task_incident": "model_lane_switch", "toast_once": "lane"},
+          card_row="timeline", card_row_id="row-1")
+    event = events.get_nowait()
+    if attempt is None:
+        assert "task_attempt" not in event
+    else:
+        assert type(event["task_attempt"]) is int and event["task_attempt"] == attempt
+    meta = {"task_incident": "model_lane_switch", "toast_once": "lane",
+            "card_row": "timeline", "card_row_id": "row-1", **lineage, "narration": False}
+    if keeps_observation:
+        meta["executor_observation"] = observation
+    assert event["progress_meta"] == meta
+
+
 def test_the_tool_context_abi_stays_a_host_voice():
     """``ctx.emit_progress_fn`` takes a single positional argument, so every tool
     note keeps the default without the ABI having to know the fact exists."""
@@ -83,6 +111,7 @@ def test_task_bound_progress_keeps_identity_after_worker_moves_on(chat_id):
         emit_task("late review result")
         event = events.get_nowait()
         assert (event["task_id"], event["chat_id"]) == ("task-a", chat_id)
+        assert event["task_attempt"] == 2
     # Surviving normal path: the new task's callback addresses the new task.
     emit_b = OuroborosAgent._bind_task_progress_for_task(agent, {"id": "task-b"})
     emit_b("current narration", narration=True)

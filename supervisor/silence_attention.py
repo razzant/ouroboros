@@ -26,6 +26,14 @@ _publishing: set[tuple[str, str]] = set()
 def observe(queue, task_id: str, meta: dict, now: float, threshold: float) -> None:
     """Q caller. A clock can request attention, never finalization."""
     progress = float(meta.get("last_progress_at") or meta["started_at"])
+    if now - progress < threshold:
+        # llm_usage advances this stamp off the queue lock, so the idle pass that
+        # reached here may have decided on an older copy. The fresh stamp this
+        # episode would record is the one the window must measure against: work
+        # that just progressed is not silent, and its own progress answers an
+        # already open episode instead of re-dating it.
+        recovered(queue, task_id, meta, now)
+        return
     attempt = int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1)
     identity = hashlib.sha256(json.dumps([task_id, attempt, meta["started_at"], progress]).encode()).hexdigest()[:24]
     fact = meta.get("silence_attention") or {}
@@ -66,9 +74,14 @@ def _submit(queue, task_id, meta):
 def recovered(queue, task_id: str, meta: dict, now: float) -> None:
     """Only real source progress ends an episode; borrowed activity does not."""
     fact = meta.get("silence_attention") or {}
-    if fact and fact.get("state") != "progress_observed" and float(meta.get("last_progress_at") or 0) > fact["last_progress_at"]:
+    if not fact:
+        return
+    # Both stamps belong to this RUNNING row. Its progress reducer can replace a now-future
+    # watermark with a smaller valid source stamp; beats and subtree reprieves never write it.
+    progress = float(meta.get("last_progress_at") or 0)
+    if fact.get("state") != "progress_observed" and progress > 0 and progress != fact["last_progress_at"]:
         fact.update(state="progress_observed", recovered_at=now)
-    if fact and fact.get("state") == "progress_observed" and meta.get("_silence_published") != fact:
+    if fact.get("state") == "progress_observed" and meta.get("_silence_published") != fact:
         _submit(queue, task_id, meta)
 
 

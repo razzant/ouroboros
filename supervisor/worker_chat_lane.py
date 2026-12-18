@@ -561,7 +561,6 @@ def admit_owner_turn(
                 # The published row still belongs to the conversation lane, not a failed turn.
                 log.warning("Turn %s still awaits a carrier after inline start failed", task["id"], exc_info=True)
             replenish_after_claim()  # the spare the turn took is replaced now, or its own carrier started now (4A)
-        if meta is not None:
             _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"},
                                  phase="preparing" if meta.get("worker_id") is None else "thinking")
         return meta
@@ -642,19 +641,16 @@ def handle_wake_direct(
     task_metadata: Optional[dict],
     on_finished: Optional[Callable[[str, bool], None]] = None,
     bind_input: Optional[Callable[[Dict[str, Any]], None]] = None,
+    *, admit_if_current: Optional[Callable[[Callable[[], dict]], dict | None]] = None,
 ) -> Dict[str, Any]:
-    """Admit a self-initiated Main turn (a consciousness wake-up) to the lane; a typed receipt.
+    """Admit a consciousness wake through the same lane gates as ``handle_chat_direct``.
 
-    The same gates as ``handle_chat_direct`` decide admission, but a refused wake
-    gets ``{"admitted": False, "task_id": "", "reason": <typed>}`` synchronously
-    instead of a chat notice. An admitted wake owns its RUNNING row before this
-    returns (the census lists it, Stop reaches it through pooled custody, the
-    liveness read sees it); its body runs in a carrier and its end reaches the
-    clock as the pooled terminal it is (``consciousness_carriers.finish_pooled_wake``),
-    so ``on_finished`` is kept for callers that still pass it and is not called
-    from here. ``bind_input(task)`` runs once the wake has its id and before it is
-    dispatched — the alarm binds its immutable observation source there; a binder
-    failure leaves the complete text as the wake's only input.
+    Returns ``{"admitted": True, "task_id": id, "reason": ""}`` for a wake that owns its RUNNING row
+    before this returns (even while Preparing; it may already have finished), or ``{"admitted": False,
+    "task_id": "", "reason": <typed>}`` without a chat notice. The carrier reports its end via
+    ``finish_pooled_wake``; legacy ``on_finished`` is unused. ``bind_input`` prepares the seed before
+    admission; on failure the complete text remains its input. Under Q, ``admit_if_current`` may call
+    the supplied memory-only admission once or return None. It must do no I/O and never wait for a lock.
     """
     from supervisor import queue
     from supervisor.conversation_lane import (
@@ -665,7 +661,7 @@ def handle_wake_direct(
     if closed:
         return {"admitted": False, "task_id": "", "reason": closed}
     from supervisor.state import budget_remaining, control_is, load_state
-    from ouroboros.consciousness import panic_blocks_wake
+    from ouroboros.consciousness import PASS_CHANGED, panic_blocks_wake
 
     current = load_state()
     if panic_blocks_wake(_pool().DRIVE_ROOT) or not control_is(current, "bg_consciousness_enabled", True):
@@ -693,18 +689,20 @@ def handle_wake_direct(
             closed = wake_gate_refusal()  # the gate may have closed since the check above: silent and typed
             if closed:
                 return {"admitted": False, "task_id": "", "reason": closed}
-            meta = admit_turn(task, chat_id=int(chat_id), quiet=True, reply_expected=False)
+            meta = admit_turn(task, chat_id=int(chat_id), quiet=True, reply_expected=False, claim=admit_if_current)
+            if meta is None:
+                return {"admitted": False, "task_id": "", "reason": PASS_CHANGED}
     except Exception:
         log.warning("wake %s could not be admitted to the conversation lane", task_id, exc_info=True)
         return {"admitted": False, "task_id": "", "reason": "admission_failed"}
     try:
         dispatch_admitted_turn(meta)  # the barrier outside Q, then the carrier (or the degraded executor)
+        replenish_after_claim()  # a wake gets its own carrier, never the owner's spare (4A)
     except ConversationAdmissionUnconfirmed:
         return {"admitted": False, "task_id": "", "reason": "admission_failed"}
     except Exception:
         log.warning("wake %s admitted; its carrier could not start now (the lane's next pass retries)", task_id,
                     exc_info=True)
-    replenish_after_claim()  # the wake's own carrier starts now; a wake never takes the owner's spare (4A)
     _announce_turn_start({"task": task, "chat_id": int(chat_id), "client_msg_id": "", "kind": "direct_chat"},
                          phase="preparing" if meta.get("worker_id") is None else "thinking")
     return {"admitted": True, "task_id": task_id, "reason": ""}
