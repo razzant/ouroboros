@@ -84,6 +84,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | New sessions: blank selects this computer |
 | OUROBOROS_NETWORK_PASSWORD | "" | Non-loopback HTTP password; unset warns (§8 Docker) |
 | OUROBOROS_SERVER_HOST | 127.0.0.1 | HTTP bind host (`0.0.0.0` Docker/non-loopback) |
+| OUROBOROS_MCP_PUBLIC_BASE | unset | Env-only: this server's public HTTPS origin (`https://host[:port]`, no path) for MCP sign-ins by client ID metadata document; serves `/auth/mcp-client.json` (§4) |
 | OUROBOROS_UI_DIR | "" | UI source (§4, setup/login included): empty builtin, `none`, or trusted dir with `index.html`; restart-required; saved value (blank too) beats env, never exported; merged save never authors absent (`SAVED_CHOICE_SETTINGS`) |
 | OUROBOROS_UPDATE_CHANNEL | `stable` | Feed `stable`/`qa`/`development` (§8) |
 | OUROBOROS_MANAGED_UPDATE_FETCH_TIMEOUT_SEC | 300 | Managed-update fetch ceiling |

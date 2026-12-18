@@ -27,7 +27,7 @@ A client and the core must share one browser origin, served from the root path. 
 | Path prefix | Owner | What it serves |
 |---|---|---|
 | `/api` | core | HTTP API, including extension routes under `/api/extensions/{skill}/…` |
-| `/auth` | core | login/logout operations while the network gate is active; optional public login assets (§3) |
+| `/auth` | core | login/logout operations while the network gate is active; the MCP client document (§14); optional public login assets (§3) |
 | `/onboarding` | core | the selected setup page or builtin wizard; `/onboarding/static/*` always serves builtin assets |
 | `/ws` | core | the WebSocket |
 | `/` and `/static` | the interface | the main page and its assets |
@@ -76,7 +76,7 @@ auth/...            public sign-in assets
 
 `GET /onboarding` serves `onboarding.html`; under the active network gate, `GET /auth/login` serves `auth/index.html`. Each is returned unchanged. If its optional file is absent or cannot be read, that whole page uses the builtin implementation. The rules apply only to `source: "directory"`; builtin, `none` and rejected directory selections keep builtin setup/login.
 
-Setup resources use the selected `/static/` tree. Login resources use `/auth/`, which publishes **only the selected `auth/` directory**, including before sign-in, on loopback and without a password. Relative resources in the login document resolve there. `login` and `logout` are reserved names for the gate's operations. Publish only public build assets in `auth/`, never settings or credentials. Missing custom assets answer 404; they never borrow builtin files. The applied directory remains fixed until restart, just like the main page.
+Setup resources use the selected `/static/` tree. Relative login resources resolve under `/auth/` from the selected `auth/` directory, even before sign-in, on loopback and without a password. The core reserves `login`, `logout` and `mcp-client.json` (§3). Put only public build assets there. Missing assets answer 404 without a builtin fallback. The selected directory stays fixed until restart.
 
 `/onboarding?builtin=1` and `/auth/login?builtin=1&next=<path>` explicitly open the builtin pages without changing settings. The builtin wizard loads its own complete `/onboarding/static/` graph; the login form is self-contained. A builtin setup request keeps builtin sign-in when authentication is needed, so it remains recoverable even if both custom pages have broken JavaScript. The server cannot detect a script that fails after the HTML loads: recovery is an explicit action, not an automatic fallback timer.
 
@@ -109,7 +109,7 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 - a per-request `X-Ouroboros-Password: <password>` header;
 - `Authorization: Bearer <password>` or Basic.
 
-**Refusals.** A refused HTTP request answers `401` with `{"error": "Authentication required."}`. A `GET` that asks for `text/html` gets the builtin login form with 401, or redirects to `/auth/login?next=…` when a selected login page exists. Explicit builtin setup recovery keeps the builtin form. Health, login/logout and GET/HEAD of the selected `/auth/` assets are public; the main `/static/` tree, APIs, setup bootstrap and extension routes retain the gate. The separate widget asset prefix requires a valid finite-file lease instead (§11, Widgets).
+**Refusals.** A refused HTTP request answers `401` with `{"error": "Authentication required."}`. A `GET` asking for `text/html` gets the builtin login form with 401 or redirects to `/auth/login?next=…` if a selected login page exists. Explicit builtin setup recovery keeps the builtin form. Health and the `/auth/` resources below need no session; the main `/static/` tree, APIs, setup bootstrap and extension routes retain the gate. The widget asset prefix requires a finite-file lease (§11).
 
 **Signing in from a browser interface:**
 
@@ -127,7 +127,9 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 
 **The WebSocket.** An unauthenticated `/ws` is refused at the handshake (HTTP 403), and so is a handshake without Fetch Metadata whose `Origin` differs from the scheme and host the core sees (§2). Browsers report both as close code 1006: recognise sign-in problems through an HTTP probe, never close codes. A probe that succeeds while the socket keeps failing proves only that, not why.
 
-**Signing out.** `GET` or `POST /auth/logout` revokes that authentication context's widget file leases, deletes the cookie and answers `303` to `next`. Login/logout answer 404 when the gate is inactive; those names never serve selected files. Other `/auth/` paths serve the optional public bundle even without the gate: missing files answer 404, unsupported methods 405. With no bundle those paths answer 404.
+**Signing out.** `GET` or `POST /auth/logout` revokes that authentication context's widget file leases, deletes the cookie and answers `303` to `next`.
+
+**Public `/auth/` routes.** Login/logout answer 404 when the gate is inactive. `GET`/`HEAD /auth/mcp-client.json` serves the core's MCP client document when `OUROBOROS_MCP_PUBLIC_BASE` names a usable HTTPS origin, even without a selected bundle; otherwise 404. Other paths serve the optional public bundle (404 for missing assets or bundle; 405 for unsupported bundle methods).
 
 ## 4. First contact and setup
 
@@ -1110,7 +1112,8 @@ An OpenRouter row may carry `price` (USD per 1M tokens, as its catalog states it
 - In `GET /api/settings`, MCP flags saved as floating-point `1.0` are shown as `false`, matching the server loader. Otherwise a browser would turn them into integer `1` (on) when it reposts the list. The read leaves saved settings alone; a later save can write the canonical boolean. Integer `1` and string flags keep their existing meaning.
 - `GET /api/mcp/status` lists the configured servers and their last listed tools; it makes no network call. Server rows add `skill` (owning skill, else `""`) and `skill_error` (why its binding is unavailable, else `""`); configuration-error rows omit both. One `MCP_ID_AMBIGUOUS` row can represent several configured entries: optional `configured_count` gives their number. None is loaded.
 - `POST /api/mcp/refresh` lists one server's tools (`{server_id}`) or every server's (`{}`); it is safe to repeat.
-- `POST /api/mcp/sign-in` runs one step of a remote server's sign-in: `{action: "begin", server_id}` returns the provider's `url` and the `redirect_uri` it returns to (an owner's own app adds `client_id`, `client_secret`); `{action: "complete", state, code|error, iss}` (or `returned_url`, the address the browser stopped on) finishes it and lists the server; `{action: "sign_out", server_id}` forgets the tokens, with `revoked` saying what the provider confirmed. A refusal is 200 with `ok: false`, `code: "MCP_AUTH_REQUIRED"` and its `reason`, or `code: "MCP_UNAVAILABLE"` with `reason: "not_sent"` (stopped here before anything changed at the provider, say by a certificate: the same step, a return included, can be sent again once fixed); its `error` is fixed words with the next step, its `detail` the path, host or OpenSSL text, for Details only.
+- `POST /api/mcp/sign-in`: `{action: "begin", server_id}` returns the provider `url` and exact `redirect_uri`. Supply `client_id` and any `client_secret` for your own app. Otherwise the core tries a compatible filed client or pending registration at that issuer, then attempts advertised dynamic registration once for this begin. An eligible client ID metadata document is the fallback when registration is absent or answers 401/403; a pending document does not displace registration on the next begin. The desktop document covers HTTP returns to `127.0.0.1` or `[::1]` on dynamic ports, or `localhost` on 8765 only. The server document is `/auth/mcp-client.json` at `OUROBOROS_MCP_PUBLIC_BASE`. See [Deployment](DEPLOYMENT.md) for callback selection.
+- `{action: "complete", state, code|error, iss}` or `{action: "complete", returned_url}` finishes sign-in and refreshes the tool list. `{action: "sign_out", server_id}` forgets tokens; `revoked` reports provider confirmation. A refusal is 200 with `ok: false`, `code` and `reason`. With `MCP_AUTH_REQUIRED` / `resource_mismatch`, the advertised resource must match the configured server URI or cover it as a canonical same-origin parent path; the core stops before registration or authorization. With `MCP_UNAVAILABLE` / `not_sent`, the same step, including a return, can be tried again after repair; show `error` and keep raw `detail` in Details.
 - `POST /api/mcp/test` connects once to a draft server (`{server}`, with `server_id` to fill masked secrets from that saved server) and saves nothing. A failed test is 200 with `ok: false`.
 - `POST /api/mcp/import/preview` requires `{text, servers}` and turns pasted configuration into draft rows without saving. `servers` is the editor's current draft matching metadata; send `[]` for an empty editor. An invalid request shape answers `400`; syntactically invalid pasted configuration answers `200` with `ok:false`, `error` and no entries. HTTP success alone is not a usable preview.
 

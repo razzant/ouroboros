@@ -170,6 +170,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/mcp/status",
     "POST /api/mcp/refresh",
     "POST /api/mcp/sign-in",
+    "GET /auth/mcp-client.json",
     "POST /api/sign-in",
     "GET /api/sign-in/status",
     "POST /api/mcp/test",
@@ -780,6 +781,11 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",
                                    note="begin answers the provider page; a refused step is 200 with ok false (not_sent: repeat "
                                         "it once fixed)"),
+    "GET /auth/mcp-client.json": Shape("200:json 404:text",
+                                       note="public OAuth client ID metadata document {client_id (this address), client_name, "
+                                            "redirect_uris, grant_types, response_types, token_endpoint_auth_method none, "
+                                            "token_endpoint_auth_methods_supported [none], application_type web}; 404 while "
+                                            "OUROBOROS_MCP_PUBLIC_BASE names no usable origin"),
     "POST /api/sign-in": Shape("200:SignInResponse 400,404:ErrorResponse", "SignInRequest",
                                note="a skill's service sign-in; begin answers the provider page; a refused step "
                                     "is 200 with ok false"),

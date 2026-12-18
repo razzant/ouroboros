@@ -60,6 +60,8 @@ Unchecked-hash bytecode and external caches preserve bundle signatures. macOS `b
 
 `ouroboros/tools/release_sync.py::RELEASE_ASSET_TEMPLATES` owns filenames across proof, README and install pages. Version bumps rewrite only named download refs and `data-release-download` anchors to `/releases/download/v{VERSION}/...` (never `/releases/latest/download/...`, skipping prereleases); development markers (BIBLE P9) rewrite none, take no tag, build or row, and release notes link only proof-accepted assets (APK alone ≠ runtime). Default README, Pages (`main:/docs`) and Homebrew tap sit on stable `main`: `scripts/promote_stable.py` runs after desktop publication (unpromoted releases keep the prior one public), refuses until `ouroboros` carries the tag and links under a greater marker, and atomically fast-forwards `ouroboros-stable` and appends the tag tree + `Casks/ouroboros.rb` to `main` (merging the tag if absent) so Stable and mirrors trace the tag.
 
+`site/public/mcp-client.json` is mirrored in `docs/`: its public HTTPS address is the desktop MCP client ID (§6.5). Check the served bytes when promoting a tag cut before the document; its tree lacks that file.
+
 `scripts/build_android_release.py` binds source archive, Git seed and publisher-signed APK to tag SHA, package/version/certificate and smoke/SBOM/attestation proof. Android is nonblocking: failed, cancelled or skipped builds, partial pairs or failed digest/smoke/SBOM/attestation checks exclude both Android assets while desktop failures stay fatal; compilation certifies no physical root, boot, hardware or runtime behavior.
 
 ### Docker

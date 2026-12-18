@@ -522,18 +522,18 @@ def test_recovered_notification_401_does_not_label_a_later_stream_close(tmp_path
     import anyio
     import httpx
 
-    from ouroboros import config, mcp_oauth
+    from ouroboros import config, mcp_oauth, oauth_engine
 
     pytest.importorskip("mcp")
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     cfg = _http_config("http://127.0.0.1/mcp")
-    mcp_oauth._save(cfg, {"tokens": {"access_token": "synthetic-old"}})
+    mcp_oauth._save(cfg, {"tokens": {"access_token": "synthetic-old"}, "consent_nonce": "synthetic-consent"})
     statuses, refreshes = [], []
     accepted = asyncio.Event()
 
-    async def fresh(_cfg, rejected=None):
+    async def fresh(_grant, rejected=None, **_options):  # the refreshed snapshot of the same consent
         refreshes.append(rejected)
-        return "synthetic-new"
+        return {"tokens": {"access_token": "synthetic-new"}, "consent_nonce": "synthetic-consent"}
 
     async def reply(request):
         assert request.method == "POST"
@@ -562,7 +562,7 @@ def test_recovered_notification_401_does_not_label_a_later_stream_close(tmp_path
         assert [tool.name for tool in listing.tools] == ["synthetic_select"]
         raise anyio.ClosedResourceError("later independent close")
 
-    monkeypatch.setattr(mcp_oauth, "current_token", fresh)
+    monkeypatch.setattr(oauth_engine, "current_grant", fresh)
     monkeypatch.setattr(mcp_client._CredentialOriginGuard, "client", client)
     monkeypatch.setattr(mcp_client.ClientSession, "list_tools", list_then_close)
     tools, text = _listing("http://127.0.0.1/mcp")
