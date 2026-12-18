@@ -483,8 +483,8 @@ def test_a_persons_or_an_imports_wording_of_the_exact_sentence_holds_before_and_
 
 
 def test_status_and_its_refresh_keep_every_line_under_a_title_whose_slot_is_escaped(tmp_path, monkeypatch):
-    """An import's ``{{info_text}}`` passes the memory's placeholder rule, yet ``str.format`` reads no field there:
-    Status and its Refresh say the English title with the budget, the works and the queue; a fitting title keeps them."""
+    """An older dictionary may contain an escaped slot that a new import would reject.
+    Status and Refresh must still show the budget, works and queue under the English title."""
     from ouroboros import i18n_memory as memory
 
     plugin = _load_plugin()
@@ -499,8 +499,11 @@ def test_status_and_its_refresh_keep_every_line_under_a_title_whose_slot_is_esca
     for entry, title in (({"text": escaped}, "📊 **Ouroboros live metrics**\n\n"),
                          ({"forms": {"other": escaped}}, "📊 **Ouroboros live metrics**\n\n"),
                          ({"text": "📊 Метрики\n\n{info_text}\n---"}, "📊 Метрики\n\n")):
-        memory.update_memory(data, "ru", lambda doc: (memory.apply_import(doc, {"entries": {
-            "code:tg.menu.metrics_title": {**entry, "source": english}}}), doc)[1])
+        key = "code:tg.menu.metrics_title"
+        recorded = {**entry, "source": english, "provenance": "imported"}
+        memory.update_memory(data, "ru", lambda doc: {**doc, "entries": {key: recorded}})
+        assert plugin._LOCALIZED_TEXTS["ru"]["metrics_title"] == (
+            entry["text"] if "text" in entry else entry["forms"]["other"])
         for sent in (press("nav:status"), press("cmd_act:update_status")):
             assert sent.panel.startswith(title) and sent.panel.endswith("\n---") and "{info_text}" not in sent.panel
             assert "Spent: `$1.5000`" in sent.panel and "Remaining: `$8.5000`" in sent.panel
