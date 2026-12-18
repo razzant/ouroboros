@@ -18,9 +18,10 @@ from ouroboros.tools import plan_dialogue, review_synthesis
 from ouroboros.tools.plan_packet import PLAN_REPLY_CONTRACT
 from ouroboros.utils import append_jsonl
 from tests import _dialogue
-from tests._review_substrate_shared import user_text
-from tests._plan_harness import CLEAN, _record, _slots, harness  # noqa: F401 — the Plan fixture
+from tests._plan_harness import CLEAN, _record, _slots
+from tests._plan_harness import harness as harness
 from tests._plan_tool_calls import _call, _write
+from tests._review_substrate_shared import user_text
 
 
 def _native_limit(limit=12_000, overhead=315):

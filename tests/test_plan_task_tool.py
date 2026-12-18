@@ -14,9 +14,11 @@ import pytest
 
 from ouroboros import plan_record
 from ouroboros.tools import plan_ask, plan_review as pr
-from ouroboros.tools.registry import ToolContext
-from tests._plan_harness import CLEAN, _Substrate, _record, _slots, harness  # noqa: F401 — shared by Plan tests
+from tests._plan_harness import CLEAN, _record, _slots
+from tests._plan_harness import _Substrate as _Substrate
+from tests._plan_harness import harness as harness
 from tests._plan_tool_calls import _call, _reply, _write
+
 
 def _user_text(content):
     if isinstance(content, list):
