@@ -1887,9 +1887,10 @@ def test_short_remote_poll_shares_transport_budget_with_live_facts_and_leaves_fu
     monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
     monkeypatch.setattr(remote_deadline, "note_run_end", lambda *_a, **_k: ends.append(state))
 
-    def request(method, path, *, timeout_sec=None):
+    def request(method, path, *, timeout_sec=None, headers=None):
         nonlocal now
         assert method == "GET"
+        assert headers == ({"X-Claudexor-Account-Credits": "1"} if path == route else None)
         calls.append((path, timeout_sec))
         if path == route:
             now += 1
