@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
+import sys
 import threading
 import time
 from concurrent.futures import Future, wait
@@ -122,11 +123,27 @@ def reconcile_projects(root: pathlib.Path) -> None:
     reconcile(root)
 
 
-def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
-    """Without a supervisor, start the boot-only look in the same maintenance slot."""
+def maintenance_lanes() -> Any:
+    """The serving root's maintenance lanes, for a dispatch of their looks: they start no child while this server's
+    update door is closed. Bound here, at each dispatch and never at boot, so the maintenance module (also the
+    child's own) imports no pool and the boot path imports nothing for it."""
     from ouroboros.maintenance import child
 
-    child.tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
+    child.bind_hold(_writer_gate_held)
+    return child
+
+
+def _writer_gate_held() -> bool:
+    """This server's writer gate as the lanes read it (``workers.repo_writer_gate_held``), asked at every check and
+    without importing the pool: a pool this process never loaded, or one an interrupted merge left unimportable,
+    never closed its latch, and a look (the providerless boot's dialogue call) does not wait on its import."""
+    held = getattr(sys.modules.get("supervisor.workers"), "repo_writer_gate_held", None)
+    return bool(held and held())
+
+
+def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
+    """Without a supervisor, start the boot-only look in the same maintenance slot."""
+    maintenance_lanes().tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
 
 
 def resume_peer_replies(root: pathlib.Path) -> None:

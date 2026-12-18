@@ -147,3 +147,49 @@ def test_test_group_cleanup_reaps_live_helper(tmp_path):
     finally:
         reap_test_process_group(supervisor)
         supervisor.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the residual sweep's group and ps reads are POSIX")
+@pytest.mark.parametrize("yielded", [True, False])
+def test_a_helper_its_owner_ended_passes_the_sweep_without_a_process_table_read(tmp_path, monkeypatch, yielded):
+    """The update door ends the server's own maintenance child through its owner, which reaps it by its handle;
+    the residual sweep then reads a vanished pid and an absent group and needs no ``ps`` at all. The same row with
+    the child left alive and every ``ps`` read failing is still a blocker: unknown stays alive for what was not
+    settled (razzant/ouroboros#5681)."""
+    from ouroboros import maintenance, platform_layer
+
+    def spawn(data_root, repo_dir, purpose, **kw):
+        return process_custody.spawn_supervised(
+            [sys.executable, "-c", "import time; time.sleep(60)"], drive_root=data_root, purpose=purpose,
+            scope="session", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, on_spawn=kw["on_spawn"])
+
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    lanes = maintenance.MaintenanceChildren()
+    lane = lanes.ordinary
+    assert lane._admit_launch()
+    leader = lane._spawn(tmp_path, tmp_path)
+    run = subprocess.run
+    try:
+        if yielded:
+            lanes.bind_hold(lambda: True)
+            assert lanes.settle(10) == [] and leader.returncode is not None
+
+        def no_ps(cmd, *args, **kwargs):  # the loaded server of the issue: every process-table read fails
+            if cmd and cmd[0] == "ps":
+                raise subprocess.TimeoutExpired(cmd, 5)
+            return run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", no_ps)
+        if yielded:
+            assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+            assert process_custody._read_ledger(tmp_path) == []
+        else:
+            monkeypatch.setattr(process_custody, "kill_process_group_id", lambda _pgid: False)  # a signal that failed
+            monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda *_a, **_kw: None)
+            assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
+                False, [f"custody_service:{leader.pid}"])
+    finally:
+        monkeypatch.setattr(subprocess, "run", run)
+        leader.kill()  # the exact child this test started
+        leader.wait(timeout=10)
+        leader.stdout.close()

@@ -343,7 +343,10 @@ def test_the_idle_rail_spares_a_waiting_task_through_the_executors_tool_lease_an
     dates silence attention one full window after the stamp, never a reap (#1376) —
     the rail is intact, only re-based.
     """
-    now = _time.time()
+    from ouroboros.deadline_utils import utc_now
+
+    # Bound the producer's ISO stamp with the same UTC precision, including when the clock repeats a tick.
+    now = utc_now().timestamp()
     waited = 1800.0
     sim = _supervisor_over_one_stale_task(monkeypatch, tmp_path, now=now, stale_sec=1500.0 + waited)
 
@@ -357,7 +360,8 @@ def test_the_idle_rail_spares_a_waiting_task_through_the_executors_tool_lease_an
 
     finished = _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
     assert finished["phase"] == "finished" and "active_operation_leases" not in sim.meta
-    assert now <= sim.meta["last_progress_at"] <= _time.time()  # the close stamped progress
+    assert sim.meta["last_progress_at"] == _dt.datetime.fromisoformat(finished["ts"]).timestamp()
+    assert now <= sim.meta["last_progress_at"] <= utc_now().timestamp()
     assert _executor_frame(sim, {"type": "tool_call_finished", "duration_sec": waited, "is_error": False}) is None
 
     # The supervisor tick between the finished lease and the next LLM call: spared —
@@ -384,13 +388,14 @@ def test_a_closed_tool_lease_stamps_progress_but_extends_no_hard_rail(tmp_path, 
     from ouroboros.deadline_utils import utc_now
     from supervisor import queue as squeue
 
-    now = _time.time()
+    now = utc_now().timestamp()
     waited = 1800.0
     sim = _supervisor_over_one_stale_task(monkeypatch, tmp_path, now=now, stale_sec=1500.0 + waited)
     _executor_frame(sim, {"type": "tool_call_started", "timeout_sec": None, "args": {"timeout_sec": 1800}})
-    _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
+    finished = _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
     _executor_frame(sim, {"type": "tool_call_finished", "duration_sec": waited, "is_error": False})
-    assert sim.meta["last_progress_at"] >= now
+    assert sim.meta["last_progress_at"] == _dt.datetime.fromisoformat(finished["ts"]).timestamp()
+    assert now <= sim.meta["last_progress_at"] <= utc_now().timestamp()
     if hard_rail == "absolute_ceiling":
         monkeypatch.setattr(squeue, "get_task_abs_ceiling_sec", lambda: 4000.0)  # started 5000s ago
     else:

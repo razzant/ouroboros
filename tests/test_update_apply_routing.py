@@ -1094,13 +1094,18 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
     ({"state": "stopped", "cleanup_dispatched": False}, True),
 ])
 def test_writer_fence_order(monkeypatch, service, blocked):
+    import ouroboros.maintenance as maintenance
     import ouroboros.process_custody as process_custody
     import ouroboros.tools.services as services
+    import supervisor.restart_retention as returns
     import supervisor.workers as workers
 
-    calls = []
+    calls, capture = [], returns.capture_update_returns
     monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    # The server's own maintenance yields after the direct drain and before anything is captured or stopped.
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: calls.append("yield") or [])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *a, **kw: calls.append("capture") or capture(*a, **kw))
     monkeypatch.setattr(
         workers,
         "kill_workers_for_update",
@@ -1124,7 +1129,7 @@ def test_writer_fence_order(monkeypatch, service, blocked):
     )
 
     assert control._quiesce_repo_writers("test") == (["service:test"] if blocked else [])
-    assert calls == ["close", "drain", "kill_workers", "kill_services", "quiesce_custody"]
+    assert calls == ["close", "drain", "yield", "capture", "kill_workers", "kill_services", "quiesce_custody"]
 
 
 def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
@@ -1144,6 +1149,118 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
 
     assert blockers == ["active:direct_chat"]
     assert calls == ["close", "drain", "open"]
+
+
+@pytest.mark.parametrize("held, blockers, returned, restart, says", [
+    # An open gate with no teardown: this attempt stopped nothing, whatever the blocker is called.
+    (False, ["maintenance:promotion"], None, False, "stopped no work"),
+    (False, ["owner_wait_handoff:RuntimeError: boom"], None, False, "stopped no work"),
+    (False, ["active:Main conversation"], None, False, "No work was stopped"),
+    # A closed gate: work is held, by this attempt's teardown or by an earlier refused stop a second Update met
+    # (that one stopped nothing itself, so the sentence names the held work and no stop of this attempt).
+    (True, ["custody_service:4242"], None, True, "Work is held"),
+    (True, ["worker:7"], None, True, "Work is held"),
+    (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
+     "Work is held"),
+    # The one path that returns work after a teardown (the history reader): its outcome decides.
+    (False, ["room history reader stop unconfirmed"], True, False, "released its hold"),
+    (False, ["room history reader stop unconfirmed"], False, True, "workers did not start again"),
+])
+def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):
+    """``restart_required`` follows facts, not the blocker's spelling: the writer gate still closed, or a return
+    after teardown that left no pool. A refusal that stopped nothing asks for no restart (razzant/ouroboros#5681),
+    and each sentence says only what its facts establish: the instruction to restart exactly with the flag."""
+    import supervisor.workers as workers
+
+    if held:
+        workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(blockers, returned=returned))
+    finally:
+        workers.open_repo_writer_admission()
+    assert (body["reason"], body["blockers"], body["restart_required"]) == ("update_writer_fence_blocked", blockers, restart)
+    assert says in body["error"], body["error"]
+    assert ("Restart Ouroboros to continue" in body["error"]) is restart, body["error"]
+    assert "repository was not changed" in body["error"]
+
+
+def test_a_fence_refusal_beside_a_stash_note_leaves_the_local_files_to_the_note():
+    """The stash unwind may have left local files in the stash: its note says where they are, so the sentence
+    beside it does not call the repository unchanged (the resolver refusal is the one path that carries a note)."""
+    import supervisor.workers as workers
+
+    workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(["resolver:worker:7"], stash_note="they stay in update stash aaaaaaaaaaaa"))
+    finally:
+        workers.open_repo_writer_admission()
+    assert body["restart_required"] is True and body["stash_note"] == "they stay in update stash aaaaaaaaaaaa"
+    assert "Nothing was applied" in body["error"] and "Work is held" in body["error"]
+    assert "repository was not changed" not in body["error"]
+
+
+@pytest.mark.parametrize("reopened, boot_started, start, expected", [
+    (True, True, lambda **_kw: True, True),
+    (True, False, lambda **_kw: pytest.fail("boot owns the first start"), True),
+    (False, True, lambda **_kw: pytest.fail("no pool behind a held gate"), False),
+    (True, True, lambda **_kw: False, False),  # the pool stays disabled for another reason
+    (True, True, lambda **_kw: (_ for _ in ()).throw(OSError("no process")), False),  # the owed start failed
+])
+def test_the_abort_recovery_reports_whether_work_can_run_again(monkeypatch, reopened, boot_started, start, expected):
+    """A reopened gate is not a working pool: the recovery answers for both, so the refusal after a returned
+    teardown keeps Restart on screen when the owed pool start failed."""
+    import supervisor.workers as workers
+
+    monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort", lambda _reason="": reopened)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", boot_started)
+    monkeypatch.setattr(workers, "ensure_worker_pool_started", start)
+    assert control._respawn_workers_after_failed_update() is expected
+
+
+def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
+    """A helper of the server that will not end costs this one attempt: the gate reopens with no return captured,
+    no handoff prepared and no worker touched (razzant/ouroboros#5681)."""
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
+
+    calls = []
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: calls.append("open"))
+    monkeypatch.setattr(maintenance.child, "settle", lambda window: calls.append(("yield", window)) or ["promotion"])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *_a, **_kw: calls.append("capture"))
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kwargs: calls.append("kill") or [])
+
+    assert control._quiesce_repo_writers("test") == ["maintenance:promotion"]
+    assert calls == ["close", "drain", ("yield", REPO_WRITER_DRAIN_SEC), "open"]
+
+
+def test_the_door_asks_no_lane_of_a_maintenance_module_this_process_never_loaded(monkeypatch):
+    """A process that never loaded the maintenance module has no lane and no child. The door settles nothing there
+    and imports nothing after its gate is closed, so Restore still works on a tree where that module cannot be
+    imported; a loaded module's lanes are asked (the order test above)."""
+    import sys
+
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+
+    calls = []
+
+    def capture(*_a, **_kw):
+        calls.append("capture")
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: pytest.fail("no lane was ever dispatched"))
+    monkeypatch.setattr(returns, "capture_update_returns", capture)
+    monkeypatch.delitem(sys.modules, "ouroboros.maintenance")
+
+    assert control._quiesce_repo_writers("test") == ["saved_work_handoff:RuntimeError: far enough"]
+    assert calls == ["close", "drain", "capture"] and "ouroboros.maintenance" not in sys.modules
 
 
 def test_durable_assisted_tx_keeps_pending_tasks_behind_the_writer_gate(

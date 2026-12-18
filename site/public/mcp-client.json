@@ -1,0 +1,24 @@
+{
+  "client_id": "https://ouroboros-agent.ai/mcp-client.json",
+  "client_name": "Ouroboros",
+  "client_uri": "https://ouroboros-agent.ai/",
+  "redirect_uris": [
+    "http://127.0.0.1:8765/onboarding/static/provider-return.html",
+    "http://[::1]:8765/onboarding/static/provider-return.html",
+    "http://localhost:8765/onboarding/static/provider-return.html",
+    "http://127.0.0.1/onboarding/static/provider-return.html",
+    "http://[::1]/onboarding/static/provider-return.html"
+  ],
+  "token_endpoint_auth_method": "none",
+  "token_endpoint_auth_methods_supported": [
+    "none"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "application_type": "native"
+}

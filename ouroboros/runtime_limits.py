@@ -66,6 +66,11 @@ SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
 # A returning stop then waits at most this long again, within a grace it began, for the durable host admissions
 # already writing before it takes its list (``queue.settle_durable_admissions``; its later list, the remainder).
 STOP_ADMISSION_DRAIN_SEC = 2.0
+# One window of an update, Replace or Restore door, spent at most twice before any author is interrupted: on
+# the direct turns already running (``workers.drain_repo_writers``), then on the server's own maintenance
+# children it asked to end (``maintenance.child.settle``). Neither wait decides anything by itself: what is
+# still unsettled at its end declines the request with the pool untouched.
+REPO_WRITER_DRAIN_SEC = 30.0
 # A direct Restart's spawned successor (Windows, POSIX exec fallback) starts while its parent still
 # holds the data root: admission waits the same handoff the old port gets (find_free_port), no longer.
 SERVER_ADMISSION_WAIT_SEC = 10.0

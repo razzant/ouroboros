@@ -371,6 +371,13 @@ def open_repo_writer_admission(expected_reason: str = "") -> bool:
     return True
 
 
+def repo_writer_gate_held() -> bool:
+    """This server's own writer gate, the process-local latch alone: no durable read, so the maintenance
+    dispatcher may ask on every tick (``server_boot.maintenance_lanes``) and a fence refusal reads what it left."""
+    with _repo_writer_gate_lock:
+        return bool(_repo_writer_gate_reason)
+
+
 def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> bool:
     """Publish stopped saved work before any writer can use a released update gate."""
     from supervisor.restart_retention import recover_aborted_update
@@ -425,11 +432,12 @@ def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
         return False
 
 
-def drain_repo_writers(timeout: float = 30.0) -> List[str]:
-    """Wait for every registered execution after closing writer admission."""
+def drain_repo_writers(timeout: Optional[float] = None) -> List[str]:
+    """Wait for every registered execution after closing writer admission (``REPO_WRITER_DRAIN_SEC``)."""
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
     from supervisor.active_activity import get_direct_activity_registry
 
-    return get_direct_activity_registry().wait_until_empty(float(timeout))
+    return get_direct_activity_registry().wait_until_empty(float(REPO_WRITER_DRAIN_SEC if timeout is None else timeout))
 
 
 def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False,
