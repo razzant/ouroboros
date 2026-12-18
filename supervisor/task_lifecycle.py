@@ -355,7 +355,9 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                         and presence_execution_witness(task_id, drive_root=reads.root) is not False):
                     return False
                 if not result:
-                    if task_has_live_ownership(task_id, ownership=reads):
+                    from supervisor.queue_publication import saved_queue_blocks_absence
+
+                    if saved_queue_blocks_absence() or task_has_live_ownership(task_id, ownership=reads):
                         return False
                     outcome = SETTLED_NOT_FOUND
         except Exception:
@@ -379,6 +381,7 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
             if summary_owed is None:
                 summary_owed = deliver_cascade_summary(
                     pathlib.Path(q.DRIVE_ROOT), task_id, root_task_row, all_outcomes, intent=root_intent,
+                    **({"require_chatless_handoff": True} if outcome == SETTLED_NOT_FOUND else {}),
                 ) is not False
         except Exception:
             log.warning("Cascade summary delivery failed for %s", task_id, exc_info=True)

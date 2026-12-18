@@ -1533,6 +1533,24 @@ def build_unreviewed_salvage_event(
     return event
 
 
+def record_chatless_handoff(drive_root: Any, task_id: str, *, outcome: str, settled_status: str,
+                            ensure_record_boundary: bool = False) -> bool:
+    """A no-chat handoff is accounted for only once its evidence row is written."""
+    try:
+        from ouroboros.utils import append_jsonl
+
+        return append_jsonl(
+            pathlib.Path(drive_root) / "logs" / "supervisor.jsonl",
+            {"ts": utc_now_iso(), "type": "terminal_delivery_handoff",
+             "task_id": str(task_id or ""), "settled_status": str(settled_status or ""),
+             "outcome": str(outcome or ""), "reason": "no_lineage_chat"},
+            **({"ensure_record_boundary": True} if ensure_record_boundary else {}),
+        ) is True
+    except Exception:
+        log.debug("no-chat handoff record failed for %s", task_id, exc_info=True)
+        return False
+
+
 def deliver_unreviewed_salvage(
     drive_root: Any,
     task: Optional[Dict[str, Any]],
@@ -1568,23 +1586,7 @@ def deliver_unreviewed_salvage(
         completed_result=completed_result,
     )
     if event is None:
-        # GR3-1c: a terminal outcome with NO resolvable lineage chat records a
-        # typed handoff row — the crash-order evidence must show the message
-        # was consciously not owed, never silently dropped. (The cascade
-        # postcondition relies on this: it always calls through here before it
-        # settles the root intent.)
-        try:
-            from ouroboros.utils import append_jsonl
-
-            append_jsonl(
-                pathlib.Path(drive_root) / "logs" / "supervisor.jsonl",
-                {"ts": utc_now_iso(), "type": "terminal_delivery_handoff",
-                 "task_id": str(task_id or ""),
-                 "settled_status": str(settled_status or ""),
-                 "outcome": str(outcome or ""), "reason": "no_lineage_chat"},
-            )
-        except Exception:
-            log.debug("no-chat handoff record failed for %s", task_id, exc_info=True)
+        record_chatless_handoff(drive_root, task_id, outcome=outcome, settled_status=settled_status)
         return False
     # OWED before ENQUEUED: a crash between here and the send replays this row
     # instead of losing the only owner-visible copy of the answer.
