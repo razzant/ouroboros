@@ -1,130 +1,175 @@
-# The desktop window on a real Windows desktop.
-#
-# WHAT A GREEN CHECK HERE SAYS. On a hosted Windows runner, at the display size this
-# job sets and 100 % scale, a real pywebview window asked for more than its screen
-# shows opens outside the screen's working area without the launcher's fit and inside
-# it with the fit (ouroboros/launcher_window_chrome.py `fit_to_work_area`). The job
-# summary prints both measurements. It does NOT say anything about another display
-# scale (a hosted runner cannot change its DPI, so 125 % and 150 % stay unmeasured),
-# and it runs only the fit's resize: a minimum larger than the screen (WinForms
-# itself limits it on a one-screen runner), the move of a form that hangs over an
-# edge and a form Windows opened maximized are covered by the stand-in test alone.
-# A separate job shows the shipped page in a real EdgeChromium window, served by a
-# fixture server with no optional skill installed, and presses Dashboard > Logs
-# "Open recent requests" beside the populated rail and Clear, measuring the band
-# before and after. In the separate Beautiful Context window over an invented
-# local archive it checks the selected project's requests, comparison,
-# token receipt wording and clearing of the comparison on a room switch. Its
-# screenshots and JUnit describe that run, not the installed app or a live provider.
-#
-# WHY ITS OWN WORKFLOW. The test lanes of ci.yml install no desktop packages (the
-# `test` profile of .github/actions/setup-python-env has no `desktop` extra), so the
-# home test's native case skips there on every OS. Installing pywebview into every
-# test job would change what all of them import. Each job here installs the
-# `build` profile, which carries the `desktop` extra, and runs one named case;
-# a skip is a failure here, since a skipped case proves nothing.
-#
-# WHEN. On request and on every `v*` release tag, as the owner chose for cloud tests
-# (2026-10-16, the header of ci.yml): never on a branch push or a pull request. A tag
-# is where a changed pywebview or pythonnet pin is measured again; whoever changes
-# them between tags runs this by hand (`gh workflow run desktop-window.yml --ref
-# <branch>` once the default branch carries the file). Only synthetic local data
-# and test evidence are written, on the runner.
-name: Desktop window (Windows)
-
+# Isolated manual qualification branch only. Never merge this workflow.
+name: Verify the complete release metadata and changed behavior on Ubuntu
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-window-${{ github.sha }}
-  cancel-in-progress: true
-
 jobs:
-  native-window:
-    name: native window fits its screen (Windows, 100 %)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/setup-python-env
-        with:
-          profile: build
-          interpreter: shipped  # the Python the packaged launcher and its window run on
-      # The laptop of razzant/ouroboros#3204. A runner that refuses the size keeps its
-      # own: the case below measures whatever screen it gets and prints it.
-      - name: Set the display to 1366x768
-        shell: pwsh
-        run: |
-          try { Set-DisplayResolution -Width 1366 -Height 768 -Force } catch { Write-Host "display size kept: $_" }
-          Add-Type -AssemblyName System.Windows.Forms
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-          Write-Host "screen $($screen.Bounds.Width)x$($screen.Bounds.Height), working area $($screen.WorkingArea.Width)x$($screen.WorkingArea.Height)"
-      - name: Open a real oversized window without and with the fit
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'  # the case opens real windows: opt-in everywhere else
-        run: |
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly --junitxml=native-window.xml `
-            "tests/test_launcher_window_chrome.py::test_on_windows_a_real_oversized_window_opens_inside_its_screen_only_with_the_fit"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content native-window.xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//property[@name="form_and_working_area_ltrb"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          "### A real window on Windows, left/top/right/bottom`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-
-  native-context-report:
-    name: Beautiful Context offline window (Windows WebView2)
-    runs-on: windows-latest
-    timeout-minutes: 15
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 46
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+          ref: 9b0b3eb81aef34f89d6ff26558fa39bd186374ba
+      - name: Require the exact release revision
+        run: |
+          test "$(git rev-parse HEAD)" = "9b0b3eb81aef34f89d6ff26558fa39bd186374ba"
+          test "$(cat VERSION)" = "7.14.3"
+          git rev-parse HEAD
       - uses: ./.github/actions/setup-python-env
         with:
-          profile: build
           interpreter: shipped
-      - name: Compare two requests and switch rooms in the native viewer
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          OUROBOROS_WINDOWS_DESKTOP_QA: '1'
-          OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR: ${{ runner.temp }}/native-context-report
-        run: |
-          $evidence = $env:OUROBOROS_CONTEXT_REPORT_QA_ARTIFACT_DIR
-          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-          $xml = Join-Path $evidence 'native-context-report.xml'
-          python -m pytest -o addopts="" -o junit_family=xunit1 -q -rs -s -p no:randomly "--junitxml=$xml" `
-            'tests/test_context_report_native_window.py::test_native_beautiful_context_switches_to_single_request_project'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content -Raw -Encoding UTF8 $xml
-          $suite = $report.SelectSingleNode('//testsuite')
-          $measured = $report.SelectSingleNode('//testcase/properties/property[@name="native_context_report"]')
-          if ([int]$suite.tests -ne 1 -or [int]$suite.skipped -ne 0 -or -not $measured) {
-            Write-Host "::error::the native viewer case did not run: tests=$($suite.tests) skipped=$($suite.skipped)"
-            exit 1
-          }
-          foreach ($name in @('logs-entry.png', 'logs-entry-answered.png', 'a-compared.png', 'b-after-switch.png')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $evidence $name) -PathType Leaf)) {
-              Write-Host "::error::missing native screenshot: $name"
-              exit 1
-            }
-          }
-          "### Beautiful Context on Windows WebView2`n`n``````json`n$($measured.value)`n``````" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep native screenshots and JUnit
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          name: native-context-report-windows
-          path: ${{ runner.temp }}/native-context-report/
-          if-no-files-found: error
+          node-version: '22'
+      - name: Check changed browser modules and reconnect behavior
+        run: python -I -S scripts/safe_test.py --timeout 1050 -- node --test --test-timeout=300000 --test-concurrency=2 web/tests/chat_header_census.test.js web/tests/chat_history_loading.test.js web/tests/chat_reading_position.test.js web/tests/host_starting_status.test.js web/tests/i18n.test.js web/tests/projects_nav_order.test.js web/tests/room_work.test.js web/tests/work_status.test.js web/tests/chat_first_entry_close.test.js web/tests/chat_reconnect_history.test.js web/tests/room_retire.test.js web/tests/no_undef.test.js web/tests/agents_settings.test.js web/tests/agents_tab.test.js web/tests/card_model.test.js web/tests/claudexor_status_store.test.js web/tests/consciousness_settings.test.js web/tests/engine_status_facts.test.js web/tests/harness_accounts.test.js web/tests/harness_accounts_restart.test.js web/tests/main_decisions.test.js web/tests/main_unread_counter.test.js web/tests/main_waiting.test.js web/tests/project_history_ack.test.js web/tests/question_mirrors.test.js web/tests/settings_plain_pages.test.js web/tests/settings_rows.test.js web/tests/settings_tools_models.test.js web/tests/state_read_recovery.test.js web/tests/state_snapshot_gate.test.js
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 68
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: 9b0b3eb81aef34f89d6ff26558fa39bd186374ba
+      - name: Require the exact release revision
+        run: |
+          test "$(git rev-parse HEAD)" = "9b0b3eb81aef34f89d6ff26558fa39bd186374ba"
+          test "$(cat VERSION)" = "7.14.3"
+          git rev-parse HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: "false"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Confirm the complete keyless room scenarios
+        shell: bash
+        run: |
+          python -I -S scripts/safe_test.py --timeout 3060 -- env OUROBOROS_E2E_DEEP=mock python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" tests/system_e2e/test_new_chat_after_unitless_length_refusal.py tests/system_e2e/test_system_scenarios_w7.py
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        targets:
+          - tests/test_chronicle_read_path.py tests/test_free_storage_tool.py tests/test_memory_story_reuse.py tests/test_presence_project_activity.py tests/test_state_publication.py tests/test_successor_start_choice.py tests/test_settings_addresses_static.py tests/test_release_metadata_diagnostics.py tests/test_release_proof.py tests/test_chat_logs_ui.py tests/test_promote_stable.py tests/test_delegate_persistent.py tests/test_claudexor_toolchain_smoke.py tests/test_presence_history.py tests/test_git_review_preflight_gate.py tests/test_safety_policy.py tests/test_review_session_rights.py tests/test_review_continuation_unsent.py tests/test_truthful_card_presentation.py tests/test_agent_note_authorship.py tests/test_available_subagents_runtime.py tests/test_claudexor_admission_wait.py tests/test_consciousness_schedule_gateway.py tests/test_context_memory.py tests/test_continue_wake_opening.py tests/test_cost_r1_repair.py tests/test_delegate_collection_attention.py tests/test_delegate_engine_claims.py tests/test_delegated_run_custody.py tests/test_denial_round_cold_pause.py tests/test_denial_walk_kept_records.py tests/test_dialogue_facts.py tests/test_dialogue_threads_once.py tests/test_forced_model_binding.py tests/test_headless_task_api.py tests/test_isolated_copy_corrections.py tests/test_linked_knowledge.py tests/test_mark_anchors.py tests/test_memory_tail_facts.py tests/test_multimodal_chat.py tests/test_orphan_apply_authority.py tests/test_owner_relay.py tests/test_panic_recovery_selection.py tests/test_place_custody_revision.py tests/test_press_is_an_act.py tests/test_processing_tier_choice.py tests/test_quota_rotation_fallback.py tests/test_remote_downgrade.py tests/test_restart_retention.py tests/test_review_claim_cost_projection.py tests/test_review_unbound_start_rejoin.py tests/test_safety_owner_paths.py tests/test_safety_return_sources.py tests/test_schedule_edit_words.py tests/test_scheduled_subagents_auto.py tests/test_settings_env_on_disk.py tests/test_stop_projection_and_context_recovery.py tests/test_storage_free_safety.py tests/test_swarm_receipt.py tests/test_task_result_monotonic.py tests/test_tree_ledger_rows.py tests/test_update_merge_assisted.py tests/test_update_readiness_hold.py tests/test_workspace_preparation.py
+          - tests/test_connector_target_groups.py tests/test_git_ops_managed_update.py tests/test_memory_view_forms.py tests/test_recurring_pass_cost.py tests/test_update_stash_recovery.py tests/test_work_owner_turn.py tests/test_public_site_metadata.py tests/test_development_cycle.py tests/test_docs_sync.py tests/test_query_data_sql_phases.py tests/test_widgets_ui_static.py tests/test_claudexor_ca.py tests/test_imagegen_tool.py tests/test_extension_companion.py tests/test_tool_connections.py tests/test_review_prompt_caching.py tests/test_review_session_continuation.py tests/test_deployment_policy.py tests/test_benchmark_provider_touchpoints.py tests/test_agent_note_continuation.py tests/test_benchmark_available_subagents.py tests/test_claudexor_failure_contract.py tests/test_context_cache_facts.py tests/test_continue_api_opening.py tests/test_copyback_terminal_files.py tests/test_cross_focus_awareness.py tests/test_delegate_continuation.py tests/test_delegate_plan_edges.py tests/test_delegated_start_resume.py tests/test_denial_round_no_recovery.py tests/test_desktop_agents_channel.py tests/test_dialogue_probe.py tests/test_direct_turn_phase_stall.py tests/test_gateway_abi3_removals.py tests/test_host_message_voice.py tests/test_isolated_project_copies.py tests/test_live_caption_revisions.py tests/test_mcp_result_images.py tests/test_memory_view_read_portions.py tests/test_native_fallback_binding_acceptance.py tests/test_owner_continue.py tests/test_owner_words_at_receipt.py tests/test_peer_letters_api.py tests/test_plan_explicit_continuation.py tests/test_priced_response_consumers.py tests/test_project_folder_names.py tests/test_reasoning_binding_observation.py tests/test_remote_session_control.py tests/test_restart_saved_work.py tests/test_review_continuation_author_bounds.py tests/test_safety_focus_bundle.py tests/test_safety_place_evidence.py tests/test_safety_second_check.py tests/test_schedule_followup.py tests/test_server_maintenance_housekeeping.py tests/test_skill_explicit_continuation.py tests/test_storage_free.py tests/test_subagent_worktree_liveness.py tests/test_task_authored_messages.py tests/test_task_settings_snapshot.py tests/test_ui_preferences_api.py tests/test_update_quiz_project_admission.py tests/test_work_domain_flows.py tests/test_workspace_residual.py
+          - tests/test_consciousness_allowance.py tests/test_memory_floor_measurements.py tests/test_memory_view_story.py tests/test_room_history_reader.py tests/test_usage_projection_contention.py tests/test_packaging_sync.py tests/test_evolution_history.py tests/test_update_carriers.py tests/test_domain_manifest.py tests/test_ci_windows_shards.py tests/test_gateway_parity.py tests/test_claudexor_owned_daemon.py tests/test_net_transport_extra_ca.py tests/test_kimi_code_connection.py tests/test_review_reference_collection.py tests/test_safety_host_facts.py tests/test_delegate_sweep_refresh.py tests/test_remote_placement_roles.py tests/test_acceptance_mailbox_authority.py tests/test_agent_restart_intent.py tests/test_cancel_origin.py tests/test_completion_hold_observation.py tests/test_context_cut_selection.py tests/test_continue_main_origin.py tests/test_core_extraction.py tests/test_delegate_accepted_lookup.py tests/test_delegate_continuation_sources.py tests/test_delegate_recovery.py tests/test_delivery_forced_finalization.py tests/test_denial_route_edits.py tests/test_desktop_agents_skill.py tests/test_dialogue_revision_roundtrip.py tests/test_external_work_order_owner_words.py tests/test_gemini_live_boundaries.py tests/test_image_episode_payload.py tests/test_late_input_head_name.py tests/test_live_safety_sources.py tests/test_memory_mark_batch.py tests/test_memory_view_room.py tests/test_native_review_image_history.py tests/test_owner_live_completion.py tests/test_owner_words_carried.py tests/test_phase3_reader_pagination.py tests/test_presence_message_facts.py tests/test_primary_quota_observation.py tests/test_project_journal_reader.py tests/test_reasoning_binding_sends.py tests/test_remote_ssh.py tests/test_retirer_holds.py tests/test_review_continuation_offer.py tests/test_safety_history.py tests/test_safety_request_sources.py tests/test_safety_speech.py tests/test_schedule_occurrence.py tests/test_server_shutdown.py tests/test_state_authority.py tests/test_storage_free_items.py tests/test_swarm_coordination_v639.py tests/test_task_list_selection.py tests/test_terminal_cost_reconciliation.py tests/test_unindexed_copies.py tests/test_update_quiz_reply_interval.py tests/test_work_projection_pause_producers.py
+          - tests/test_extension_generation_adoption.py tests/test_memory_sealing.py tests/test_place_guard.py tests/test_state_census_reads.py tests/test_consciousness_switch_words.py tests/test_smoke.py::test_version_in_readme tests/test_release_sync.py tests/test_update_letter.py tests/test_generated_inventories.py tests/test_platform_ci_events.py tests/test_claudexor_runtime_delivery.py tests/test_claudexor_status_freshness.py tests/test_settings_honesty.py tests/test_two_part_brief.py tests/test_builtin_skill_source.py tests/test_task_ownership_reads.py tests/test_delegate_plan_promotion.py tests/test_pricing.py tests/test_acting_subagents.py tests/test_authored_memory.py tests/test_chat_model_choice.py tests/test_config_extraction.py tests/test_context_image_floors.py tests/test_continue_quiz_origin.py tests/test_cost_cap_dialogue.py tests/test_delegate_capture_retry.py tests/test_delegate_documents.py tests/test_delegate_store_identity.py tests/test_denial_live_repairs_after_a_refusal.py tests/test_denial_walk_deadline.py tests/test_devtools_benchmarks.py tests/test_dialogue_store.py tests/test_fold_turns_and_whole_reply.py tests/test_git_extraction.py tests/test_investigation_custody.py tests/test_late_result_builtin_letters.py tests/test_manual_restart_execution.py tests/test_memory_reading_two_builds.py tests/test_module_handle_extraction.py tests/test_not_delivered_same_route.py tests/test_owner_model_custody.py tests/test_owner_words_identity.py tests/test_place_conversation_work.py tests/test_presence_private_start.py tests/test_primary_route_observation.py tests/test_quiz_delivery_recovery.py tests/test_receptive_commit_review.py tests/test_remote_start_outcome.py tests/test_retry_pause_identity.py tests/test_review_record_reads.py tests/test_safety_hold.py tests/test_safety_return_basis.py tests/test_saved_queue_custody.py tests/test_schedule_report_door.py tests/test_session_input_events.py tests/test_steer_relay.py tests/test_storage_free_manual.py tests/test_swarm_hot_reads.py tests/test_task_reads.py tests/test_tool_effects.py tests/test_update_apply_routing.py tests/test_update_quiz_return_reader.py tests/test_working_checkpoint.py
+    runs-on: ubuntu-latest
+    timeout-minutes: 46
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: 9b0b3eb81aef34f89d6ff26558fa39bd186374ba
+      - name: Require the exact release revision
+        run: |
+          test "$(git rev-parse HEAD)" = "9b0b3eb81aef34f89d6ff26558fa39bd186374ba"
+          test "$(cat VERSION)" = "7.14.3"
+          git rev-parse HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Run the affected test modules and release checks
+        shell: bash
+        run: |
+          python -I -S scripts/safe_test.py --timeout 2300 -- python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=300 -rs  ${{ matrix.targets }}
+  browsers:
+    strategy:
+      fail-fast: false
+      matrix:
+        targets:
+          - tests/test_evolution_browser.py tests/test_shell_interactions_browser.py::test_the_status_word_is_whole_or_absent tests/test_room_work_browser.py::test_main_rows_say_each_census_state_with_its_own_tone_and_controls tests/test_room_work_browser.py::test_open_task_menu_never_outlives_its_census_state tests/test_room_work_branches_browser.py::test_open_sheet_repaints_translated_chrome_without_replacing_focus tests/test_room_work_branches_browser.py::test_failed_census_reads_while_the_socket_stays_open tests/test_projects_nav_browser.py::test_a_working_row_its_open_menu_and_mains_card_say_their_state_again_in_a_new_dictionary tests/test_task_control_menu_scroll_browser.py::test_a_scroll_that_cannot_have_moved_the_trigger_leaves_its_menu_open tests/test_room_work_branches_browser.py::test_translated_chrome_long_names_coarse_pointer tests/test_reconnect_feed_browser.py::test_a_reconnect_whose_history_read_fails_shows_the_failure_and_no_success_row tests/test_room_return_browser.py::test_messages_arriving_while_a_room_is_away_stay_unread_below_its_passage_until_shown tests/test_plan_room_read_browser.py::test_room_read tests/test_settings_plain_pages_browser.py tests/test_card_model_browser.py::test_card_model_error_color_tier_remote_details_and_fallback_height tests/test_main_shared_state_browser.py
+          - tests/test_floating_shell_browser.py::test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width tests/test_room_work_browser.py::test_header_words_never_move_a_neighbour_or_resize_the_bar tests/test_room_work_browser.py::test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish tests/test_room_work_browser.py::test_a_room_out_of_sight_keeps_its_bars_last_answer tests/test_room_work_branches_browser.py::test_host_not_ready_withdraws_every_control_and_says_starting tests/test_projects_nav_browser.py::test_an_open_row_menu_and_its_row_say_a_new_interface_language_in_place tests/test_status_marks_nav_browser.py::test_mains_card_keeps_its_height_when_main_starts_work_at_any_width_count_or_language tests/test_task_control_menu_scroll_browser.py::test_a_scroll_of_the_container_holding_the_trigger_still_dismisses_the_menu tests/test_history_reply_browser.py::test_exact_cross_room_quote_and_return_preserve_drafts_unread_and_history tests/test_room_return_browser.py::test_every_visited_room_returns_at_once_with_selection_answer_draft_and_disclosure_while_its_history_is_held tests/test_chat_history_paging_browser.py::test_history_archive_navigation_arrival_retry_and_sparse_project tests/test_floating_shell_browser.py::test_the_room_bar_takes_presses_across_its_capsule_row tests/test_ui_selection_browser.py tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main tests/test_agents_settings_browser.py
+    runs-on: ubuntu-latest
+    timeout-minutes: 82
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: 9b0b3eb81aef34f89d6ff26558fa39bd186374ba
+      - name: Require the exact release revision
+        run: |
+          test "$(git rev-parse HEAD)" = "9b0b3eb81aef34f89d6ff26558fa39bd186374ba"
+          test "$(cat VERSION)" = "7.14.3"
+          git rev-parse HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
+          install-project: 'false'
+        id: setup_python
+      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
+      - name: Install UI smoke Chromium and WebKit
+        id: install_browsers
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Check the translated release words and room flows
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 3160 -- env OUROBOROS_RUN_UI_SMOKE=1 python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m ui_browser ${{ matrix.targets }}
+  sidebar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 78
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: 9b0b3eb81aef34f89d6ff26558fa39bd186374ba
+      - name: Require the exact release revision
+        run: |
+          test "$(git rev-parse HEAD)" = "9b0b3eb81aef34f89d6ff26558fa39bd186374ba"
+          test "$(cat VERSION)" = "7.14.3"
+          git rev-parse HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
+          install-project: 'false'
+        id: setup_python
+      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
+      - name: Install UI smoke Chromium and WebKit
+        id: install_browsers
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Check sidebar activity on chromium
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 700 -- env OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_UI_BROWSER_ENGINE=chromium python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m ui_browser tests/test_sidebar_activity_browser.py::test_sidebar_activity_census_and_navigation
+      - name: Check sidebar activity on webkit
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 700 -- env OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_UI_BROWSER_ENGINE=webkit python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m ui_browser tests/test_sidebar_activity_browser.py::test_sidebar_activity_census_and_navigation
+      - name: Check the README tool call in the running app
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 1100 -- env OUROBOROS_EXPECT_BROWSER_ENGINES=chromium python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m browser tests/test_batch1_consumers_browser.py::test_batch1_unknown_controls_and_tool_history_reach_the_real_spa
