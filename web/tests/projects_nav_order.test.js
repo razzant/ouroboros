@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { createProjectsNav, listOrder, whenWords } from '../modules/projects_nav.js';
 import { SHELL_ICONS, controlIcon } from '../modules/page_icons.js';
+import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 // The Projects list's order (docs/DESIGN.md "Navigation", owner 2026-11-07): the pins, then the newest message, the
@@ -208,6 +209,58 @@ function listOf(t, { listableCount = 3, reserved = [], readList = null, messages
     const commands = () => list.children.filter((node) => node.className.includes('nav-projects-more'))
         .map((node) => [node.textContent.trim(), node.firstElementChild?.html || ''].filter(Boolean));
     return { nav, header, commands, document, list, feed };
+}
+
+for (const mode of ['Find', 'Show more']) {
+    test(`${mode} refreshes on reconnect without splitting the app-first shared state read`, async (t) => {
+        let stateReads = 0, listReads = 0, registryOrder = 0, stateOrder = 0;
+        const stateSnapshots = createStateSnapshotSequencer((_data, _at, order) => { stateOrder = order; });
+        const { nav, header, list } = listOf(t, { listableCount: 4,
+            nextOrder: () => { registryOrder = stateSnapshots.begin().generation; return registryOrder; },
+            readList: async () => {
+                listReads += 1;
+                return { projects: [{ id: 'outside', name: 'Beyond the feed', chat_id: 31 }], complete: true };
+            } });
+        nav.paint();
+        if (mode === 'Find') {
+            const input = header.querySelector('input');
+            input.value = 'Beyond';
+            input.dispatchEvent({ type: 'input' });
+        } else await list.children.find((node) => node.className.includes('nav-projects-more')).fire('click');
+        const turn = () => new Promise((resolve) => setImmediate(resolve));
+        await turn();
+        assert.equal(listReads, 1, 'the real list is beyond the capped feed');
+
+        const priorFetch = globalThis.fetch;
+        globalThis.fetch = async (path) => {
+            assert.equal(path, '/api/state');
+            stateReads += 1;
+            return { ok: true, status: 200, json: async () => ({ sha: 'on-open' }) };
+        };
+        t.after(() => { globalThis.fetch = priorFetch; });
+        let pageOpen;
+        const context = vm.createContext({ ws: { on(_event, fn) { pageOpen = fn; } }, stateSnapshots, projectsNav: nav,
+            readStateSnapshot, markProjectActivityUnknown() {}, queueMicrotask,
+            pendingBootRead: () => Promise.resolve(), refreshDictionary() {}, loadVersion() {},
+            destroyed: false, leaving: false, document: { hidden: false } });
+        const listener = appSource.match(/^ws\.on\('open',[\s\S]*?(?=^ws\.on\('close')/m);
+        assert.ok(listener);
+        const reader = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8')
+            .match(/async function refreshHeaderControlState\([^]*?\n    \}/);
+        assert.ok(reader, 'the room header reader in chat.js');
+        vm.runInContext(`let activitySocketDisconnected; ${liftApp('refreshProjectsNav')}\n${listener[0]}\n${reader[0]}`, context);
+        let wire;
+        const openEvent = { offerStateRead(initial) { wire = initial(() => true); } };
+        pageOpen(openEvent);
+        const room = context.refreshHeaderControlState(openEvent);  // the room registered after app.js
+        delete openEvent.offerStateRead;  // like WS, end the offer before any deferred work
+        const [answer] = await Promise.all([wire, room]);
+        await turn();
+        assert.equal(answer.state.sha, 'on-open');
+        assert.equal(listReads, 2, 'registry recovery still reads the complete list');
+        assert.equal(stateReads, 1, 'the room and the socket share the first GET');
+        assert.ok(stateOrder < registryOrder, 'the registry keeps its own, later request order');
+    });
 }
 
 test('Project actions publishes and clears its focus for the coarse-pointer row mark', async (t) => {
