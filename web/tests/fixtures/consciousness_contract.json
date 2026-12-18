@@ -771,6 +771,7 @@
           "offset": 0
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "task_attempt": 0,
         "initiator": "consciousness",
         "model_execution": {
@@ -923,6 +924,7 @@
           "offset": 3940
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "task_attempt": 0,
         "initiator": "consciousness",
         "model_execution": {
@@ -1031,8 +1033,8 @@
         "convertible_to_project": false,
         "task_terminal_status": "completed",
         "_is_direct_chat": true,
-        "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
         "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
+        "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
         "named_by_summary": true,
         "rounds": 9,
         "continuation_offer": {
@@ -1078,6 +1080,7 @@
           "offset": 8454
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "task_attempt": 0,
         "initiator": "consciousness",
         "model_execution": {
@@ -1278,6 +1281,7 @@
           "offset": 1862
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "convertible_to_project": false
       },
       {
@@ -1288,8 +1292,8 @@
         "summary_kind": "terminal_root_projection",
         "task_id": "w-summary",
         "ts": "2026-10-24T07:50:00+00:00",
-        "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
         "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
+        "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
         "initiator": "consciousness",
         "wake_silent": true,
         "quiet_effective": true,
@@ -1323,8 +1327,8 @@
             "last_llm_error_kind": null,
             "source": "usable_solve_response"
           },
-          "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
           "suggested_name": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
+          "wake_summary": "Проверил состояние системы и сохранил наблюдения; нового решения от тебя не требуется.",
           "initiator": "consciousness",
           "wake_silent": true,
           "quiet_effective": true,
@@ -1351,6 +1355,7 @@
           "offset": 5923
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "convertible_to_project": false
       },
       {
@@ -1420,6 +1425,7 @@
           "offset": 10318
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "convertible_to_project": false
       }
     ],
@@ -1471,6 +1477,7 @@
           "offset": 0
         },
         "reply_author_label": "System",
+        "reply_author_default": true,
         "status": "running",
         "initiator": "consciousness",
         "tool_evidence": {
@@ -1617,6 +1624,7 @@
             "offset": 0
           },
           "reply_author_label": "System",
+          "reply_author_default": true,
           "task_attempt": 0,
           "initiator": "consciousness",
           "model_execution": {
@@ -1817,6 +1825,7 @@
             "offset": 1862
           },
           "reply_author_label": "System",
+          "reply_author_default": true,
           "convertible_to_project": false
         }
       ],
@@ -1872,6 +1881,7 @@
             "offset": 0
           },
           "reply_author_label": "System",
+          "reply_author_default": true,
           "task_attempt": 0,
           "initiator": "consciousness",
           "model_execution": {
@@ -2072,6 +2082,7 @@
             "offset": 1869
           },
           "reply_author_label": "System",
+          "reply_author_default": true,
           "convertible_to_project": false
         }
       ],
