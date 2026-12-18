@@ -289,7 +289,10 @@ _TAIL_INSERT = ("INSERT OR IGNORE INTO tail_rows SELECT json_extract(value,'$[0]
                 "json_extract(value,'$[5]') FROM json_each(?)")
 # One state of the index: the records a page (an I/O size, not a bound) at a time by sequence, as bytes (a text is
 # as wide as its widest character), every other table in ONE statement: one ``sqlite3_step`` a page or table, not a row.
-_RECORD_PAGE_SQL = ("SELECT CAST(json_group_array(json_array(sequence,id,kind,room,target,body)) AS BLOB), "
+# The header and its raw TEXT travel in the same frame. Non-TEXT keeps SQLite's JSON handling (including BLOB errors).
+_RECORD_PAGE_SQL = ("SELECT CAST(COALESCE(group_concat(CASE WHEN typeof(body)='text' THEN "
+                    "json_array(sequence,id,kind,room,target,length(CAST(body AS BLOB)))||char(10)||body "
+                    "ELSE json_array(sequence,id,kind,room,target,body,-1)||char(10) END,''),'') AS BLOB), "
                     "max(sequence), count(*) FROM (SELECT * FROM records WHERE sequence>? ORDER BY sequence LIMIT ?)")
 _RECORD_PAGE = 2_000
 _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
@@ -340,6 +343,27 @@ def _tail_rows(db, terminal_only: bool) -> List[List[Any]]:
 def _body(stored: Any) -> Dict[str, Any]:
     """A record as a reader takes it: the index gives its stored text, a capture's snapshot its one parsed record."""
     return json.loads(stored) if isinstance(stored, str) else stored
+
+
+def _decode_record_page(page: bytes) -> List[List[Any]]:
+    """Each UTF-8 frame is a JSON header with a final byte count, LF, and that many raw body bytes."""
+    data, offset, headers, bodies = memoryview(page), 0, [], []
+    while offset < len(page):
+        end = page.index(b"\n", offset)
+        size = int(page[page.rindex(b",", offset, end) + 1:end - 1])
+        headers.append(page[offset:end])
+        start = end + 1
+        offset = start + max(0, size)
+        if offset > len(page):
+            raise ValueError("truncated chronicle record page")
+        bodies.append(None if size < 0 else str(data[start:offset], "utf-8", "surrogatepass"))
+    rows = json.loads(b"[" + b",".join(headers) + b"]")  # one small JSON decode per page, even with short records
+    for row, body in zip(rows, bodies):
+        if body is None:  # -1 marks a non-TEXT value already encoded in the header by SQLite
+            row.pop()
+        else:
+            row[-1] = body
+    return rows
 
 
 class _Snapshot:
@@ -490,7 +514,7 @@ def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = Fals
         texts = [db.execute(sql).fetchone()[0] for sql in _SNAPSHOT_SQL]
         held = () if terminal_only is None else (_tail_rows(db, terminal_only),)
     pages.reverse()  # parsed in reading order from the end: linear in the pages
-    records = [row for _held in range(len(pages)) for row in json.loads(pages.pop()[0] or b"[]")]
+    records = [row for _held in range(len(pages)) for row in _decode_record_page(pages.pop()[0])]
     return _Snapshot([records, *(json.loads(texts.pop(0) or "[]") for _held in range(len(texts))), *held], tail)
 
 

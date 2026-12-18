@@ -1,6 +1,7 @@
 """Chronicle reads: lock-free while the index is current, the publisher's locked catch-up otherwise."""
 import contextlib
 import errno
+import io
 import json
 import os
 import pathlib
@@ -424,7 +425,7 @@ class _Buffer(bytes):
     """A page's bytes as the reader is given them, with its marker."""
 
 
-def _pages(monkeypatch, between=None, statement="max(pos)"):
+def _pages(monkeypatch, between=None, statement="max(pos)", *, count_rows=None):
     """The rows of each tail page (or each page of another ``statement``: the records'), as the index connection a
     reader is given answers it; ``between`` runs before every page after the first, inside the reader's open read
     transaction."""
@@ -441,7 +442,7 @@ def _pages(monkeypatch, between=None, statement="max(pos)"):
             if answers and between is not None:
                 between()
             row = self.db.execute(sql, *args).fetchone()
-            answers.append(len(json.loads(row[0])))
+            answers.append(count_rows(row[0]) if count_rows is not None else len(json.loads(row[0])))
             if isinstance(row[0], bytes):  # kept by nothing here but its marker's weak reference
                 buffer = _Buffer(row[0])
                 buffer.marker = _Marker(len(answers.markers))
@@ -503,6 +504,18 @@ def test_a_writer_between_two_pages_waits_for_the_read_and_the_next_capture_hold
 
 # --- the records in pages too: no answer the size of the chronicle, none parsed while the read is open ------------
 
+def _record_page_count(page):
+    # Count frames actually delivered, independently of both SQL count(*) and the production decoder.
+    count = 0
+    with io.BytesIO(page) as frames:
+        while header := frames.readline():
+            assert header.endswith(b"\n")
+            size = max(0, json.loads(header)[-1])
+            assert frames.seek(size, io.SEEK_CUR) <= len(page)
+            count += 1
+    return count
+
+
 def _record_count(store):
     import sqlite3
 
@@ -524,19 +537,83 @@ def test_a_capture_reads_the_records_in_pages_of_bytes_and_parses_them_after_its
     assert chronicle_store._RECORD_PAGE == 2_000 and 2 < count < 2_000
     size = {"standard": 2_000, "the count": count, "one less": count - 1}[page]
     monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", size)
-    answers, parsed, loads = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL), [], json.loads
+    answers = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
+    parsed, decode = [], chronicle_store._decode_record_page
 
-    def parse(text):
-        if isinstance(text, _Buffer):  # a records page: which, in a read still open or not, its earlier ones alive
-            n = text.marker.n
-            parsed.append((n, answers.open, sum(ref() is not None for ref in answers.markers[:n])))
-        return loads(text)
+    def parse(page):
+        n = page.marker.n  # also proves each page was returned as bytes, including an empty final page
+        parsed.append((n, answers.open, sum(ref() is not None for ref in answers.markers[:n])))
+        return decode(page)
 
-    monkeypatch.setattr(chronicle_store, "json", SimpleNamespace(dumps=json.dumps, loads=parse))
+    monkeypatch.setattr(chronicle_store, "_decode_record_page", parse)
     with chronicle_store.capture(tmp_path):
         inside = _readers(store, nested)
     assert inside == outside and answers == [size] * (count // size) + [count % size], answers
     assert parsed == [(n, False, 0) for n in range(count // size + 1)], parsed
+    assert all(ref() is None for ref in answers.markers)
+
+
+@pytest.mark.parametrize("count, pages", [(1_999, [1_999]), (2_000, [2_000, 0]), (2_001, [2_000, 1])])
+def test_record_pages_keep_headers_paired_with_exact_bodies_at_the_real_page_boundary(tmp_path, monkeypatch, count, pages):
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"fixture": True}).ok
+    # Sparse keys and distinct headers and bodies make skipping, repeating or mispairing any row observable.
+    expected = [(2 * n + 1, f"record-{n}", "note" if n % 2 else "gap", f"room-{n % 3}", f"target-{n}",
+                 json.dumps({"text": f"body-{n}"})) for n in range(count)]
+    with store._publishing() as db:
+        db.executemany("INSERT INTO records VALUES (?,?,?,?,?,?)", expected)
+        db.commit()
+
+    answers = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
+    with capture(tmp_path, tail="none"):
+        assert [tuple(row) for row in store._pinned().records] == expected
+    assert answers == pages
+
+
+def test_record_page_carries_a_wide_text_body_without_json_reencoding(tmp_path):
+    store = ChronicleStore(tmp_path)
+    kept = _note(store, 'wide "quote" \\ and \r\n\U0001f600\x00\n' * 512)
+    with store._index() as db:
+        stored = db.execute("SELECT body FROM records WHERE id=?", (kept["id"],)).fetchone()[0].encode()
+        page, last, count = db.execute(chronicle_store._RECORD_PAGE_SQL, (0, chronicle_store._RECORD_PAGE)).fetchone()
+    assert (last, count) == (kept["sequence"], 1)
+    assert isinstance(page, bytes) and stored in page and len(page) < len(stored) + 512
+
+
+def test_record_frames_preserve_unusual_headers_and_leave_malformed_body_text_lazy(tmp_path):
+    store = ChronicleStore(tmp_path)
+    room = 'room[,"\\\r\n\x00\U0001f680'
+    first, bad, last = [_note(store, text, room=room) for text in ('first \\n\x00\U0001f680\r\n', 'bad', 'last')]
+    # TEXT from an older projection need not use today's compact serialization. The unread malformed row also
+    # has a physical LF, a header-like prefix and NUL; capture must leave its failure until an addressed read.
+    pretty = "\r\n" + json.dumps({k: v for k, v in first.items() if k != "sequence"},
+                                ensure_ascii=False, indent=2).replace("\n", "\r\n") + "\r\n"
+    malformed = '\r\n[7,"header-like",0]\n\x00\U0001f680'
+    with store._publishing() as db:
+        db.executemany("UPDATE records SET body=? WHERE id=?", [(pretty, first["id"]), (malformed, bad["id"])])
+        db.commit()
+        expected = db.execute("SELECT sequence,id,kind,room,target,body FROM records ORDER BY sequence").fetchall()
+
+    with measured_sections(), capture(tmp_path, tail="none"):
+        rows = store._pinned().records
+        assert [tuple(row) for row in rows] == expected
+        assert store.get(first["id"]) == first and store.get(last["id"]) == last
+        assert rows[1][5] == malformed and section_spans()["work"]["records_parsed"] == 2
+        with pytest.raises(json.JSONDecodeError):
+            store.get(bad["id"])
+
+
+def test_a_blob_in_the_text_column_still_refuses_capture_before_any_reader(tmp_path):
+    import sqlite3
+
+    store = ChronicleStore(tmp_path)
+    kept = _note(store, "the index had TEXT")
+    with store._publishing() as db:
+        db.execute("UPDATE records SET body=? WHERE id=?", (b"{}", kept["id"]))
+        db.commit()
+    with pytest.raises(sqlite3.OperationalError, match="JSON cannot hold BLOB"):
+        with capture(tmp_path, tail="none"):
+            pytest.fail("the BLOB reached the capture as text")
 
 
 @pytest.mark.parametrize("locks", ["kernel", "name"])
@@ -552,7 +629,7 @@ def test_a_writer_between_two_record_pages_waits_for_the_read(tmp_path, monkeypa
     monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", 2)
     tried = []
     answers = _pages(monkeypatch, lambda: tried.append(ChronicleStore(tmp_path).extend_tail(state, extra, later)),
-                     statement=chronicle_store._RECORD_PAGE_SQL)
+                     statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
     with chronicle_store.capture(tmp_path):
         assert [record["id"] for record in store.room_records("r")] == notes and store._pinned().tail_rows == whole
     assert len(answers) > 2 and tried == [False] * (len(answers) - 1)  # refused before each page after the first
