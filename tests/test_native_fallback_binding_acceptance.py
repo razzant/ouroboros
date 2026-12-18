@@ -1027,12 +1027,25 @@ def test_a_declined_spare_is_no_route_that_keeps_the_tool_catalogue(monkeypatch,
 
 def test_another_account_of_the_declined_model_is_no_route_that_follows_the_spare(main_call, monkeypatch):
     """The spare listed before it is the round's last route: it may wait on its own card and take its last fit."""
-    from ouroboros import loop_model_call
+    from ouroboros import loop_model_call, loop_routes
 
-    left, real = [], loop_model_call._route_follows
-    monkeypatch.setattr(loop_model_call, "_route_follows", lambda rows, *tried, **kw: left.append([row[0] for row in rows]) or real(rows, *tried, **kw))
+    before, left = [], []
+    follows = loop_routes._route_follows
+
+    def at_entry(rows, *tried, **kw):
+        if kw.get("declined_in") is not None:
+            before.append([row[0] for row in rows])
+        return follows(rows, *tried, **kw)
+
+    def on_walk(rows):
+        left.append([row[0] for row in rows])
+        return follows(rows)
+
+    monkeypatch.setattr(loop_routes, "_route_follows", at_entry)
+    monkeypatch.setattr(loop_model_call, "_route_follows", on_walk)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, MODEL], {A: [_DENIED], B: [_says("spare")]})
-    assert run.text == "spare" and run.models == [A, B] and left[0] == [SIBLING, MODEL] and left[-1] == []
+    assert run.text == "spare" and run.models == [A, B]
+    assert before[0] == [SIBLING, MODEL] and left[-1] == []
 
 
 @pytest.mark.parametrize("before", [[], [A]], ids=["first-failure", "mid-walk"])
