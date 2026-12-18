@@ -117,7 +117,7 @@ def test_a_declared_body_reading_is_seated_like_a_first_body_ask_and_spends_none
 
 # ---------------------------------------------------------------- the cached prefix of a participant's packet
 
-# ``build_participant_content`` of a first ask about revision 1, byte for byte.
+# ``participant_layout``'s text for a first ask about revision 1, byte for byte.
 _BEFORE = (
     "## TASK OBJECTIVE\n\nDeliver the thing\n\n## OWNER WORDS\n\nmake it good\n\n## OWN ROOM DIALOGUE\n\nrows\n\n## THE PLAN\n\n"
     "You see this plan for the first time; it follows whole.\n\nRevision 1 (recorded 2026-10-15T01:00:00+00:00; changes "
@@ -137,7 +137,7 @@ def _packet(revision=_REVISION, **over):
                   dialogue_section="## OWN ROOM DIALOGUE\n\nrows\n", revision=revision, delta=None, cross_talk="",
                   own_objections=[], message="First look.", evidence_section="(nothing attached)\n", first_time=True)
     fields.update(over)
-    return plan_packet.build_participant_content(**fields)
+    return plan_packet.participant_layout(**fields)[0]
 
 
 def test_an_ask_about_a_revision_keeps_its_packet_bytes_and_gains_only_the_author_line_in_its_stable_prefix():

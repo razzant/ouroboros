@@ -1,7 +1,8 @@
 """A Plan session seat under a managed deployment runs on the work engine, which never reaches this computer's task
-store: each source it reads by file (a paged turn, the room snapshot, a retained exhibit a read-only seat reads) gets
-a copy in the task's ``plan-sources`` session scratch under the staging root, each distinct file once in one placement
-per ask, or the seat is told why there is none, before anything is sent. A start the executor refused before it ran
+store: each source it reads by file (a paged turn, the room snapshot, a retained exhibit a read-only seat reads, a
+body plan's books) gets a copy in the task's ``plan-sources`` session scratch under the staging root, each distinct
+file once in one placement per admitted ask and only for the session seats it sends, or the seat is told why there is
+none, in words naming no path of this computer, before anything is sent. A start the executor refused before it ran
 is such a gap; a Stop is not. The task's own file stays where every other reader finds it. The work domain is a double
 at its boundary (``managed``, the scratch allocation, ``import_tree``); behind it runs the chain a delegate's managed
 inputs take (``delegate_readonly_inputs._work_delivery``)."""
@@ -15,16 +16,28 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import dialogue_store, execution_domain, work_domain, workspace_executor, workspace_preflight
+from ouroboros import (
+    dialogue_store,
+    execution_domain,
+    plan_record,
+    work_domain,
+    workspace_executor,
+    workspace_preflight,
+)
 from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
 from ouroboros.dialogue_evidence import read_room_source
 from ouroboros.review_execution import ReviewRouteKind, ReviewRouteUnavailable, SessionInvocation
 from ouroboros.review_session_preparation import PLAN_SOURCES_KEY, plan_work_copy, prepare_review_session_request
 from ouroboros.review_substrate import ReviewSlot
 from ouroboros.subagents import delegated_run_shape
-from ouroboros.tools import plan_dialogue, plan_packet
+from ouroboros.tools import plan_ask, plan_dialogue, plan_packet
 from ouroboros.tools.plan_evidence import own_source_retention
 from ouroboros.tools.shell_process import CommandAdmissionClosed
+from tests._plan_harness import _slots
+from tests._plan_harness import harness as _plan_harness
+from tests._plan_tool_calls import _write
+
+harness = _plan_harness  # the Plan fixture, for the asks below
 
 TASK = "t-plan"
 QUESTION = "Ж" * 11_000  # longer than the engine's whole turn text below: the prompt pages
@@ -37,18 +50,42 @@ SNAPSHOT = "".join(json.dumps(row) + "\n" for row in (
 READER = SimpleNamespace(route=ReviewRouteKind.AGENT_SESSION, session_access="readonly")
 WRITER = SimpleNamespace(route=ReviewRouteKind.AGENT_SESSION, session_access="workspace_write")
 API = SimpleNamespace(route=ReviewRouteKind.API_CHAT)
+# What a seat is told when the executor refused its copy: the reason, never the error's own text, which may name a path
+# of this computer (its log keeps it).
+REFUSED = "no copy where the work engine reads: the work engine refused the copy before starting it (WorkDomainRefused)"
 
 
-def test_work_engine_sees_both_serving_books_without_the_service_filesystem(monkeypatch, tmp_path):
-    from ouroboros.tools import plan_ask
-
-    pack = dict(bible_text="Exact constitution", architecture_text="The assembled chapters", design_nav_map="Map")
-    monkeypatch.setattr(plan_packet, "body_governance", lambda *_: pack)
-    packet, native, managed = plan_ask.stable_prompts(body=True, system_root=tmp_path, managed_session=True)
-    for book in (pack["bible_text"], pack["architecture_text"]):
-        assert book in packet and book in managed and book not in native
-    assert "MANDATORY FULL READS" in native and "attached DESIGN" in managed
+def test_a_managed_session_reads_the_asks_own_books_from_their_copies(monkeypatch, tmp_path):
+    """Neon: a managed body plan's session seat carried both books inline (807 KB), so under an unknown window's
+    400 000 ceiling none of the recent conversation fit. It reads the copies of the ask's one capture placed where the
+    work engine runs, as a retrieving seat reads the serving checkout, and DESIGN's map names that copy. While a copy is
+    missing the books stay inline (its transport pages them) and no file of the serving checkout is named for reading.
+    Packet and native seats keep their prompts."""
+    design = "# DESIGN\n\n## Room\n\nplain\n"
+    pack = dict(bible_text="Exact constitution", architecture_text="The assembled chapters", design_text=design,
+                design_nav_map=f"Map of {tmp_path / 'docs' / 'DESIGN.md'}", bible_locator=str(tmp_path / "BIBLE.md"),
+                architecture_locator=str(tmp_path / "docs" / "ARCHITECTURE.md"),
+                architecture_chapter_locators=(str(tmp_path / "docs" / "architecture" / "01-runtime.md"),))
+    monkeypatch.setattr(plan_packet, "body_governance", lambda *_: dict(pack))
+    packet, native, capture = plan_ask.stable_prompts(body=True, system_root=tmp_path, managed_session=True)
     assert (packet, native) == plan_ask.stable_prompts(body=True, system_root=tmp_path)
+    assert "Exact constitution" in packet and "Exact constitution" not in native
+    assert f"`{tmp_path / 'BIBLE.md'}`" in native
+    books = plan_packet.work_engine_books(capture)
+    assert books == {"BIBLE.md": b"Exact constitution", "ARCHITECTURE.md": b"The assembled chapters",
+                     "DESIGN.md": design.encode("utf-8")}
+    placed = {name: f"/staging/scratch/obs-1/w/0123456789abcdef/{name}" for name in books}
+    read = plan_packet.work_engine_prompt(capture, placed)
+    assert "MANDATORY FULL READS" in read
+    assert f"`{placed['BIBLE.md']}`" in read and f"`{placed['ARCHITECTURE.md']}`" in read
+    assert f"Source: {placed['DESIGN.md']}." in read and "- Room — lines 3-5" in read  # the map of the copy it opens
+    assert "Exact constitution" not in read and "The assembled chapters" not in read and str(tmp_path) not in read
+    for missing in ("DESIGN.md", "BIBLE.md"):
+        inline = plan_packet.work_engine_prompt(capture, {name: path for name, path in placed.items()
+                                                          if name != missing})
+        assert "Exact constitution" in inline and "The assembled chapters" in inline and "attached DESIGN" in inline
+        assert "MANDATORY FULL READS" not in inline and "Navigation only." in inline
+        assert str(tmp_path) not in inline and "/staging/" not in inline
 
 
 @pytest.fixture
@@ -166,10 +203,10 @@ def test_a_start_the_executor_refused_is_a_refused_copy_never_a_crash(tmp_path, 
     assert isinstance(cause.__cause__, subprocess.TimeoutExpired)
     data = tmp_path / "data"
     manifest, _exhibit = _manifest(data)
-    copied = plan_dialogue.session_copies(data, TASK, manifest, str(project), [READER, API])
+    copied, books = plan_dialogue.session_copies(data, TASK, manifest, str(project), [READER, API], {"BIBLE.md": b"B"})
     own, row = copied["own_dialogue"], copied["attached"][0]
-    assert "session_file" not in own and "session_file" not in row
-    assert "WorkDomainRefused" in own["session_gap"] and "could not be checked" in row["session_gap"]
+    assert "session_file" not in own and "session_file" not in row and books == {}  # a book unplaced stays inline
+    assert own["session_gap"] == row["session_gap"] == REFUSED
     assert own["file"] == manifest["own_dialogue"]["file"]
     assert f"ask for ranges of `{row['file']}`" in plan_packet.render_evidence(copied, delivery="packet")
     with pytest.raises(ReviewRouteUnavailable) as page:
@@ -200,9 +237,10 @@ def test_a_managed_session_reads_the_room_and_exhibits_from_their_copies(tmp_pat
     data, project = tmp_path / "data", tmp_path / "project"
     project.mkdir()
     manifest, exhibit = _manifest(data)
-    copied = plan_dialogue.session_copies(data, TASK, manifest, str(project), [READER])
+    copied, books = plan_dialogue.session_copies(data, TASK, manifest, str(project), [READER])
     own, row = copied["own_dialogue"], copied["attached"][0]
     snapshot, retained = pathlib.Path(own["session_file"]), pathlib.Path(row["session_file"])
+    assert books == {}  # an ordinary plan places no book
     assert snapshot.read_bytes() == SNAPSHOT.encode("utf-8") and retained.read_bytes() == exhibit
     assert snapshot.parent == retained.parent and snapshot.parent.parent == work.folder  # the ask's one placement
     assert work.imports == [sorted(f"{snapshot.parent.name}/{path.name}" for path in (snapshot, retained))]
@@ -210,8 +248,12 @@ def test_a_managed_session_reads_the_room_and_exhibits_from_their_copies(tmp_pat
                                               pathlib.PurePosixPath(row["ref"]["path"]).name)
     # This computer's address stays what other readers name; the caller's manifest is left as it was.
     assert own["file"] == manifest["own_dialogue"]["file"] and "session_file" not in manifest["own_dialogue"]
-    _conversation, section, _facts = plan_dialogue.RoomReading(own).view(0)
+    _conversation, section, _facts = plan_dialogue.RoomReading(own, managed=True).view(0)
     assert f"a session reads `{snapshot}`;" in section and own["file"] not in section
+    # Before its copy is placed (a preview, the seats an ask was admitted with) a managed session is named none.
+    _conversation, before, _facts = plan_dialogue.RoomReading(manifest["own_dialogue"], managed=True).view(0)
+    assert "a session reads a copy placed where the work engine runs when the ask is sent;" in before
+    assert own["file"] not in before
     assert f"Read `{retained}` if reachable in your session" in plan_packet.render_evidence(copied, delivery="session")
     assert f"ask for ranges of `{row['file']}`" in plan_packet.render_evidence(copied, delivery="packet")
     assert not any(project.iterdir())
@@ -221,32 +263,42 @@ def test_an_ask_copies_each_distinct_file_once_and_only_what_its_seats_read_by_f
     data = tmp_path / "data"
     manifest, _exhibit = _manifest(data)
     twice = {**manifest, "attached": [manifest["attached"][0], {**manifest["attached"][0], "locator": "app/again.txt"}]}
-    copied = plan_dialogue.session_copies(data, TASK, twice, str(tmp_path / "project"), [READER, WRITER, API])
+    copied, _books = plan_dialogue.session_copies(data, TASK, twice, str(tmp_path / "project"), [READER, WRITER, API])
     first, second = copied["attached"]
     assert first["session_file"] == second["session_file"]  # the same retained bytes carry one name: one copy
     assert len(work.imports) == 1 and len(work.imports[0]) == 2  # the room and that exhibit, in one import
-    # A writable seat reads exhibits through its own checking instructions: only the room is copied for it.
+    # A writable seat reads exhibits through its own checking instructions: only the room is copied for it, and a body
+    # plan's books go in the same import, each named where it was placed.
     work.imports.clear()
-    writers = plan_dialogue.session_copies(data, TASK, twice, str(tmp_path / "project"), [WRITER, API])
+    books = {"BIBLE.md": b"Exact constitution", "ARCHITECTURE.md": b"The assembled chapters",
+             "DESIGN.md": b"# DESIGN\n"}
+    writers, placed = plan_dialogue.session_copies(data, TASK, twice, str(tmp_path / "project"), [WRITER, API], books)
     snapshot = pathlib.Path(writers["own_dialogue"]["session_file"])
-    assert writers["attached"] == twice["attached"] and work.imports == [[f"{snapshot.parent.name}/{snapshot.name}"]]
+    assert writers["attached"] == twice["attached"]
+    assert work.imports == [sorted(f"{snapshot.parent.name}/{name}" for name in (snapshot.name, *books))]
+    assert {name: pathlib.Path(path).read_bytes() for name, path in placed.items()} == books
+    assert {pathlib.Path(path).parent for path in placed.values()} == {snapshot.parent}
 
 
 def test_a_source_the_work_engine_cannot_get_is_named_never_offered_as_read(tmp_path, work, monkeypatch):
+    """The seat is told why it has no copy in words naming no path of this computer: neither its own file, which it
+    cannot reach, nor the service path the refusal's text holds."""
     def unpack(destination, members):
-        raise work_domain.WorkDomainRefused("this deployment's execution domain names no staging_root")
+        raise work_domain.WorkDomainRefused(f"{tmp_path / 'staging'} is not mapped into the work domain; "
+                                            "nothing was started")
 
     monkeypatch.setattr(work_domain, "import_tree", unpack)
     data = tmp_path / "data"
     manifest, _exhibit = _manifest(data)
-    copied = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER])
+    copied, _books = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER])
     own, row = copied["own_dialogue"], copied["attached"][0]
     assert "session_file" not in own and "session_file" not in row
-    assert "staging_root" in own["session_gap"] and "staging_root" in row["session_gap"]
-    _conversation, section, _facts = plan_dialogue.RoomReading(own).view(0)
-    assert "a session cannot reach it (" in section and own["file"] not in section
+    assert own["session_gap"] == row["session_gap"] == REFUSED
+    _conversation, section, _facts = plan_dialogue.RoomReading(own, managed=True).view(0)
+    assert f"a session cannot reach it ({REFUSED})" in section and str(tmp_path) not in section
     told = plan_packet.render_evidence(copied, delivery="session")
-    assert "Not in your session (" in told and "staging_root" in told and "if reachable" not in told
+    assert f"Not in your session ({REFUSED}): ask for ranges of it" in told and "if reachable" not in told
+    assert str(tmp_path) not in told
 
 
 def test_a_seat_without_its_room_copy_is_named_no_file_it_cannot_reach(tmp_path, monkeypatch):
@@ -261,17 +313,19 @@ def test_a_seat_without_its_room_copy_is_named_no_file_it_cannot_reach(tmp_path,
     seat = ReviewSlot(slot_id="seat", model="fixture-model", effort="high", role_hint="plan reviewer",
                       route=ReviewRouteKind.AGENT_SESSION, session_target="cursor=fixture-model")
 
-    def delivered(room):
+    def delivered(room, *, managed=False):
         return plan_dialogue.dialogue_slot_inputs(
             [seat], system_prompt="g", user_content="plan", session_task="plan", slot_messages={},
             manifest={**manifest, "own_dialogue": room}, native_mandatory_chars=4, session_root=str(tmp_path),
-            task_id=TASK, output_contract=PLAN_REPLY_CONTRACT)["dialogue_delivery"]["seat"]
+            task_id=TASK, output_contract=PLAN_REPLY_CONTRACT,
+            room=plan_dialogue.RoomReading(room, managed=managed))["dialogue_delivery"]["seat"]
 
     copy = "/staging/scratch/obs-1/w/0123456789abcdef/room.jsonl"
-    gap = "no copy where the work engine reads: WorkDomainRefused: the work engine refused the copy before starting it"
-    assert delivered(own)["file"] == own["file"] and delivered({**own, "session_file": copy})["file"] == copy
-    missing = delivered({**own, "session_gap": gap})
-    assert missing["file"] == "" and missing["session_gap"] == gap
+    assert delivered(own)["file"] == own["file"]  # unmanaged: the session reads the task's own file
+    assert delivered(own, managed=True)["file"] == ""  # managed, before its copy is placed: none yet
+    assert delivered({**own, "session_file": copy}, managed=True)["file"] == copy
+    missing = delivered({**own, "session_gap": REFUSED}, managed=True)
+    assert missing["file"] == "" and missing["session_gap"] == REFUSED
 
 
 def test_a_copy_carries_the_verified_stored_bytes_and_a_changed_source_is_named(tmp_path, work):
@@ -279,10 +333,12 @@ def test_a_copy_carries_the_verified_stored_bytes_and_a_changed_source_is_named(
     manifest, _exhibit = _manifest(data)
     manifest["own_dialogue"] = {**manifest["own_dialogue"], "text": "not the recorded snapshot"}
     pathlib.Path(manifest["attached"][0]["file"]).write_bytes(b"changed after it was retained\n")
-    copied = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER])
+    copied, _books = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER])
     own, row = copied["own_dialogue"], copied["attached"][0]
     assert pathlib.Path(own["session_file"]).read_bytes() == SNAPSHOT.encode("utf-8")  # the store's, not the text
-    assert "session_file" not in row and "verification" in row["session_gap"]
+    assert "session_file" not in row
+    assert row["session_gap"].startswith(
+        "no copy where the work engine reads: its retained source no longer verifies (")
     assert "Not in your session (" in plan_packet.render_evidence(copied, delivery="session")
 
 
@@ -296,7 +352,9 @@ def test_a_task_id_no_drive_folder_may_carry_is_refused_before_anything_is_place
 def test_unmanaged_or_without_a_session_seat_nothing_is_copied(tmp_path, monkeypatch):
     data = tmp_path / "data"
     manifest, _exhibit = _manifest(data)
-    assert plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER]) is manifest
+    copied, books = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), [READER],
+                                                 {"BIBLE.md": b"B"})
+    assert copied is manifest and books == {}
     root, data, facts, request = _page(tmp_path)  # unmanaged: the session reads the task's own file
     source = facts["turn_sources"]["prompt"]
     assert "work_copy" not in source
@@ -304,7 +362,9 @@ def test_unmanaged_or_without_a_session_seat_nothing_is_copied(tmp_path, monkeyp
     monkeypatch.setattr(work_domain, "managed", lambda: True)
     monkeypatch.setattr(work_domain, "import_tree", lambda *args: pytest.fail("no session seat reads these files"))
     for slots in ([API], []):
-        assert plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), slots) is manifest
+        copied, books = plan_dialogue.session_copies(data, TASK, manifest, str(tmp_path / "project"), slots,
+                                                     {"BIBLE.md": b"B"})
+        assert copied is manifest and books == {}
 
 
 def test_a_plan_capture_keeps_the_exact_text_without_decoding_it_back(tmp_path):
@@ -315,3 +375,87 @@ def test_a_plan_capture_keeps_the_exact_text_without_decoding_it_back(tmp_path):
     assert plan["rows"] == len(whole["rows"]) == 1  # the header's count, not a second decoded copy of the room
     unqualified = plan_dialogue.plan_chat_reader(tmp_path, TASK)("1")
     assert unqualified["text"] == whole["text"] and unqualified["rows"] == 1
+
+
+# ---------------------------------------------------------------- copies belong to an admitted ask's session seats
+
+SPENT = {"sess1": {"failure_code": "subscription_window_exhausted", "reset_at": "2030-01-02T00:00:00+00:00"}}
+
+
+def _managed_room(harness, monkeypatch, *, health=None, **ctx_options):
+    """An API seat and a read-only session seat over a room holding one conversation row, the lanes' health as given."""
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.plan_panel_health_snapshot",
+                        lambda _slots: dict(health or {}))
+    harness.state["slots"] = _slots(("api1", "m/a"), ("sess1", "cursor=grok", "session"))
+    ctx = harness.make_ctx(**ctx_options)
+    ctx.current_chat_id = 1
+    dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "ts": "2026-12-17T10:00:00Z",
+                                                  "text": "Keep the agreed outline"})
+    return ctx
+
+
+def _prepared(harness, ctx, **options):
+    return plan_ask.prepare_ask(ctx, record=plan_record.empty_record(), revision=None, ask="council", message="Look.",
+                                attach=[], reviewer_effort="", state_root=harness.drive, task_id="task-1", **options)
+
+
+def test_an_ask_that_sends_no_session_places_no_copy(harness, work, monkeypatch):
+    """R4 (Astra): the room and the exhibits were copied where the work engine reads them before assembly, lane health
+    and the budget, so a refused ask left a work copy no seat would read. A refused ask places none, nor does one whose
+    session seat is spent while its healthy API seat goes alone."""
+    sub = harness.install({})
+    ctx = _managed_room(harness, monkeypatch)
+    with monkeypatch.context() as refused:
+        refused.setattr("ouroboros.tools.review_helpers.review_wave_budget_gate", lambda *_a, **_k: {
+            "binding_axis": "global", "remaining_usd": 0.0, "estimated_wave_usd": 1.0, "global_limit_usd": 5.0,
+            "global_known_usd": 5.0})
+        text, _result = _write(ctx, ask="council")
+    assert "PLAN_ASK_SKIPPED_BUDGET" in text and sub.calls == []
+    assert work.imports == [] and work.owners == []
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.plan_panel_health_snapshot", lambda _slots: dict(SPENT))
+    _write(ctx, ask="council")
+    assert [slot.slot_id for slot in sub.calls[0]["slots"]] == ["api1"]
+    assert work.imports == [] and work.owners == []
+    assert not (harness.drive / "task_drives" / "task-1" / "session_scratch_owners" / PLAN_SOURCES_KEY).exists()
+
+
+def test_an_admitted_ask_places_the_copy_its_session_reads_and_a_preview_places_none(harness, work, monkeypatch):
+    """A preview (``place_copies=False``, the dry run) places nothing and names the session no file. The admitted ask
+    places the room once and fits the session it sends to that copy; the API seat keeps the delivery and the request
+    the ask was admitted with."""
+    ctx = _managed_room(harness, monkeypatch)
+    preview = _prepared(harness, ctx, place_copies=False)
+    assert work.imports == [] and work.owners == []
+    sent = _prepared(harness, ctx)
+    [[member]] = work.imports
+    placed, own = str(work.folder / member), sent.manifest["own_dialogue"]
+    assert own["session_file"] == placed
+    assert hashlib.sha256(pathlib.Path(placed).read_bytes()).hexdigest() == own["sha256"]
+    session, before = sent.delivery["slot_session_tasks"]["sess1"], preview.delivery["slot_session_tasks"]["sess1"]
+    assert f"a session reads `{placed}`;" in session and "Keep the agreed outline" in session
+    assert "a session reads a copy placed where the work engine runs when the ask is sent;" in before
+    assert own["file"] not in session and own["file"] not in before
+    assert sent.delivery["dialogue_delivery"]["sess1"]["file"] == placed
+    assert preview.delivery["dialogue_delivery"]["sess1"]["file"] == ""
+    for key in ("slot_messages", "slot_prompt_chars", "dialogue_delivery"):
+        assert sent.delivery[key]["api1"] == preview.delivery[key]["api1"], key
+    assert sent.delivery["request_policy"] == preview.delivery["request_policy"]
+    assert placed not in json.dumps(sent.delivery["slot_messages"]["api1"])
+
+
+def test_a_body_plans_session_reads_its_books_from_the_room_copys_placement(harness, work, monkeypatch):
+    """Neon, through the ask: the session seat of an admitted body plan reads BIBLE and the composed Architecture from
+    copies placed in the room's one import, never inline or at the serving checkout; its API seat keeps them inline."""
+    ctx = _managed_room(harness, monkeypatch, active_workspace=False)
+    ctx.task_contract["context_requires_self_body_docs"] = True
+    sent = _prepared(harness, ctx)
+    [members] = work.imports
+    placed = {pathlib.PurePosixPath(member).name: str(work.folder / member) for member in members}
+    assert sent.body and {"BIBLE.md", "ARCHITECTURE.md"} < set(placed) and len(placed) == 3  # the books and the room
+    assert pathlib.Path(placed["BIBLE.md"]).read_bytes() == (harness.system / "BIBLE.md").read_bytes()
+    session = sent.delivery["slot_session_tasks"]["sess1"]
+    assert "own body) — MANDATORY FULL READS" in session and "## BIBLE.md (constitution" not in session
+    assert f"`{placed['BIBLE.md']}`" in session and f"`{placed['ARCHITECTURE.md']}`" in session
+    serving = str(sent.system_root / "BIBLE.md")  # what a native seat on this computer reads
+    assert f"`{serving}`" in sent.session_prompt and serving not in session and "Keep the agreed outline" in session
+    assert "## BIBLE.md (constitution" in sent.system_prompt

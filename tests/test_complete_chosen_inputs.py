@@ -30,9 +30,9 @@ def _revision_fields(field: str, tail: str) -> dict:
 
 
 def _participant_content(revision: dict) -> str:
-    return plan_packet.build_participant_content(
+    return plan_packet.participant_layout(
         objective="Parent goal", owner_words="", dialogue_section="", revision=revision, delta=None, cross_talk="",
-        own_objections=[], message="", evidence_section=plan_packet.render_evidence({}), first_time=True)
+        own_objections=[], message="", evidence_section=plan_packet.render_evidence({}), first_time=True)[0]
 
 
 @pytest.mark.parametrize("field", ["goal", "done_when.support", "affected_paths"])

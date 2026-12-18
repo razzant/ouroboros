@@ -1,8 +1,11 @@
 """Bind full room evidence to the existing plan request and source-handle custody."""
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import pathlib
+import subprocess
 from bisect import bisect_right
 from functools import cached_property
 from itertools import accumulate
@@ -12,6 +15,8 @@ from ouroboros.dialogue_evidence import own_room_chat, read_room_source, task_ro
 from ouroboros.owner_words import owner_words_text
 from ouroboros.projects_registry import all_task_bindings, list_reserved_projects, RoomResolver
 from ouroboros.task_results import load_plan_review_state
+
+log = logging.getLogger(__name__)
 
 
 def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None) -> list[dict]:
@@ -106,33 +111,47 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
             "own_dialogue": own, "related_rooms": pointers, **({"owner_words": words} if words else {})}
 
 
-def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_root: str, slots: Any) -> dict:
-    """``manifest`` with what the session seats among ``slots`` read by file under a managed deployment, whose work
-    engine never reaches this computer's task store: the room snapshot, and each retained exhibit when a read-only
-    seat reads it there (a writable one gets them through its checking instructions,
-    ``plan_packet.evidence_delivery``). Their stored bytes, verified against their refs, go once per distinct file
-    in one placement (``review_session_preparation.plan_work_copy``), named by ``session_file``; one that cannot be
-    read or placed carries ``session_gap`` instead, which the seat's reading names. Unmanaged, or with no session
-    seat, it is returned as it is. ``file`` stays this computer's address, which other readers name."""
+def _copy_gap(exc: BaseException, *, reading: bool = False) -> str:
+    """Why a session seat has no copy where the work engine reads, in words that name no path of this computer (an
+    error's own text may hold one; this computer's log keeps it whole)."""
+    from ouroboros import work_domain
+
+    log.warning("A plan source has no copy where the work engine reads: %s: %s", type(exc).__name__, exc)
+    why = ("its retained source no longer verifies" if reading and isinstance(exc, ValueError) else
+           "its retained source could not be read" if reading else
+           "the work engine refused the copy before starting it" if isinstance(exc, work_domain.WorkDomainRefused) else
+           "the work engine did not confirm the copy" if isinstance(exc, work_domain.WorkDomainUnsettled) else
+           "placing the copy timed out" if isinstance(exc, subprocess.TimeoutExpired) else
+           "the copy could not be placed")
+    return f"no copy where the work engine reads: {why} ({type(exc).__name__})"
+
+
+def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_root: str, slots: Any,
+                   books: dict | None = None) -> tuple[dict, dict]:
+    """``(manifest, placed)`` for the session seats among ``slots`` (an admitted ask's, which it sends) under a managed
+    deployment, whose work engine never reaches this computer's task store. ``manifest`` then names what they read by
+    file: the room snapshot, and each retained exhibit when a read-only seat reads it there (a writable one gets them
+    through its checking instructions, ``plan_packet.evidence_delivery``). Their stored bytes, verified against their
+    refs, go once per distinct file in one placement (``review_session_preparation.plan_work_copy``) with a body plan's
+    ``books`` (``plan_packet.work_engine_books``); a copy is named by ``session_file`` and ``placed`` maps each book to
+    its own. A source that cannot be read or placed carries ``session_gap`` instead (a book stays out of ``placed``),
+    which the seat's reading names. Unmanaged, or with no session seat, ``(manifest, {})``. ``file`` stays this
+    computer's address, which other readers name."""
     from ouroboros import work_domain
     from ouroboros.tools.plan_packet import evidence_delivery
     from ouroboros.tools.plan_review_runtime import slot_is_session
 
     sessions = [slot for slot in slots if slot_is_session(slot)]
     if not sessions or not work_domain.managed():
-        return manifest
+        return manifest, {}
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.review_session_preparation import PLAN_WORK_COPY_ERRORS, plan_work_copy
 
     exhibits = any(evidence_delivery(slot) == "session" for slot in sessions)
-
-    def gap(exc: BaseException) -> str:
-        return f"no copy where the work engine reads: {type(exc).__name__}: {exc}"
-
     own, rows = manifest.get("own_dialogue") or {}, list(manifest.get("attached") or [])
     items = {"own": (own, own.get("source_ref"))} if own.get("file") else {}
     items.update({index: (row, row.get("ref")) for index, row in enumerate(rows) if exhibits and row.get("file")})
-    names, members, gaps = {}, {}, {}
+    names, members, gaps = {}, dict(books or {}), {}
     for key, (_item, ref) in items.items():
         if not isinstance(ref, dict):
             continue
@@ -141,12 +160,12 @@ def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_roo
             if names[key] not in members:
                 members[names[key]] = read_actor_source_bytes(root, task_id, ref)
         except PLAN_WORK_COPY_ERRORS as exc:  # a retained source that no longer verifies is one of them too
-            gaps[key] = gap(exc)
+            gaps[key] = _copy_gap(exc, reading=True)
     try:
         placed = plan_work_copy(root, task_id, session_root, members)
     except PLAN_WORK_COPY_ERRORS as exc:
-        placed = {}
-        gaps.update({key: gap(exc) for key in names if key not in gaps})
+        placed, reason = {}, _copy_gap(exc)
+        gaps.update({key: reason for key in names if key not in gaps})
     copied, done = dict(manifest), {}
     for key, (item, _ref) in items.items():
         if key in gaps:
@@ -157,7 +176,7 @@ def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_roo
         copied["own_dialogue"] = done["own"]
     if rows:
         copied["attached"] = [done.get(index, row) for index, row in enumerate(rows)]
-    return copied
+    return copied, {name: placed[name] for name in books or {} if name in placed}
 
 
 def _recorded_masking(root: pathlib.Path, task_id: str, wave: dict, digest: str, coverage: Any) -> dict:
@@ -309,7 +328,7 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
                     missed.append(f"- {name}: unavailable ({ref['unavailable']})")
                 else:
                     received.append(name)
-        pressed = isinstance(index, int) and 0 <= index < len(options)
+        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
         files_only = bool(received or missed) and not quiz.get("comment") and not pressed
         chosen = (f"chose ({index + 1}) {options[index]}{label}" if pressed
                   # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
@@ -322,7 +341,8 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         # Beside a press or written words the answer's files are named by the host, never in owner words.
         note = f"[answer attachments: {', '.join(received)}]" if received and not files_only else ""
         return "\n".join(part for part in (
-            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and isinstance(index, int) else ""),
+            # Their words once: beside a press, or as the own answer itself.
+            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
             note, *missed) if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
@@ -362,10 +382,11 @@ def _gap_summary(own: dict) -> str:
 class RoomReading:
     """One pass over a recorded room snapshot, shared by every seat and every fit of an ask: the conversation as
     its numbered lines, the counts of what stays behind the pointer and the source's identity. It lives in memory
-    for that ask; the snapshot itself stays the only stored copy of the room."""
+    for that ask; the snapshot itself stays the only stored copy of the room. ``managed``: a session reads the copy
+    placed where a managed deployment's work engine runs (``session_copies``), never this computer's file."""
 
-    def __init__(self, own: dict) -> None:
-        self.own, self.numbers, self.lines = own, [], []
+    def __init__(self, own: dict, *, managed: bool = False) -> None:
+        self.own, self.managed, self.numbers, self.lines = own, managed, [], []
         self.others = self.progress = 0
         for number, row in _snapshot_rows(own):
             if _is_conversation(row):
@@ -382,6 +403,20 @@ class RoomReading:
         from ouroboros.tools.scope_required_sources import source_text_identity
 
         return source_text_identity(str(self.own.get("text") or "").encode("utf-8"))
+
+    def located(self, own: dict) -> "RoomReading":
+        """This reading for ``own``, the same snapshot as ``session_copies`` returned it, without a second pass."""
+        other = copy.copy(self)
+        other.own = own
+        return other
+
+    def session_file(self) -> str:
+        """The file a session reads the whole snapshot from: its copy where a managed work engine runs, none without
+        one (its ``session_gap``, or before it is placed), else this computer's file."""
+        own = self.own
+        if own.get("session_file") or own.get("session_gap") or self.managed:
+            return str(own.get("session_file") or "")
+        return str(own.get("file") or "")
 
     def view(self, keep: int | None = None) -> tuple[str, str, dict]:
         """The OWN ROOM DIALOGUE section, the OWN ROOM SNAPSHOT section and their facts.
@@ -420,9 +455,11 @@ class RoomReading:
                f"; all {omitted} conversation rows (nothing fit inline; exact omitted prefix: "
                f"`{locator}::lines=2-{facts['snapshot_lines']}`)" if omitted else "")
         # A managed session reads its copy on the work engine (``session_copies``), or is told why there is none.
+        read = self.session_file()
         session = (f"cannot reach it ({own['session_gap']}), so it asks for lines like a participant without tools"
-                   if own.get("session_gap") else
-                   f"reads `{own.get('session_file') or own.get('file') or '(not persisted for this dry run)'}`")
+                   if own.get("session_gap") else f"reads `{read}`" if read else
+                   "reads a copy placed where the work engine runs when the ask is sent" if self.managed and own.get("file")
+                   else "reads `(not persisted for this dry run)`")
         snapshot_section = (
             "## OWN ROOM SNAPSHOT (this ask)\n\n" + header + "\n\n"
             f"Captured {own.get('captured_at') or 'time unavailable'}. "
@@ -639,8 +676,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                 tasks[sid], coverage[sid] = fit_dialogue_view(session_task + seat, own, ENGINE_POST_BODY_BYTES,
                                                               measure=post_bytes, room=room, at=task_seams)
             # A seat without a copy where it runs is named no file it cannot reach: its gap says why.
-            coverage[sid].update(window=resolved.sizing_source if known else "unknown",
-                                 file=own.get("session_file") or ("" if own.get("session_gap") else own.get("file") or ""),
+            coverage[sid].update(window=resolved.sizing_source if known else "unknown", file=room.session_file(),
                                  **({"session_gap": own["session_gap"]} if own.get("session_gap") else {}))
             if bound:
                 coverage[sid]["input_limit"] = {**bound, "prompt_chars": session_chars(tasks[sid]),

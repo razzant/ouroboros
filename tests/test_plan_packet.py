@@ -63,7 +63,7 @@ def _content(**over):
                   revision=REVISION, delta=None, cross_talk="", own_objections=[], message="First look.", evidence_section="(nothing attached)\n",
                   first_time=True, snapshot_section="## OWN ROOM SNAPSHOT (this ask)\n\nlocator `chat:1@aaa` · captured T1\n")
     fields.update(over)
-    return plan_packet.build_participant_content(**fields)
+    return plan_packet.participant_layout(**fields)[0]
 
 
 def test_the_cache_stable_prefix_is_byte_identical_across_asks_while_the_plan_and_council_change():
@@ -125,7 +125,7 @@ def test_the_layout_names_where_it_put_the_room_even_when_the_objective_and_plan
                   own_objections=[], message="look", evidence_section="(nothing attached)\n", first_time=True,
                   snapshot_section=snapshot)
     text, (start, end) = plan_packet.participant_layout(**fields)
-    assert text == plan_packet.build_participant_content(**fields) and text.count(dialogue) == 3
+    assert text.count(dialogue) == 3
     assert text.index("OBJ:") < start < text.index("## THE PLAN") < text.index("PLAN-END") < end
     assert text.startswith(dialogue + "\n## THE PLAN\n\n", start) and text.startswith(snapshot + "\n## THE COUNCIL SO FAR", end)
 

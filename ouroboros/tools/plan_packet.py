@@ -6,9 +6,10 @@ What one participant receives for one ask, in this order (DESIGN §3):
    council, the Plan Review Checklist section verbatim (the one home of what an
    objection is and what may hold), the reply contract, and — for a body plan — the
    constitutional pack (BIBLE.md and ARCHITECTURE.md inline for a packet seat,
-   mandatory full reads for a retrieving seat) plus the DESIGN navigation map. A
+   mandatory full reads for a retrieving seat, of their copies for a session on a managed
+   work engine: ``work_engine_prompt``) plus the DESIGN navigation map. A
    non-body plan carries no Ouroboros governance and no navigation maps (owner 4.3=A);
-2. the PARTICIPANT part (``build_participant_content``, the user content): the task
+2. the PARTICIPANT part (``participant_layout``, the user content): the task
    objective with its author (``owner_words.objective_author_line``), the owner's
    verbatim words, then the own room's conversation the delivery layer fits per seat —
    the cache-stable prefix (``plan_user_stable_len``) — then the plan:
@@ -98,8 +99,10 @@ _PLAN_MARKER = "## THE PLAN"
 
 def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], str]) -> dict:
     """A body plan's pack sources from ONE capture, for packet and retrieving seats alike: BIBLE, the
-    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map.
-    A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or entrypoint-only pack."""
+    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map with the
+    text it indexes (``design_text``: a managed work engine's copy, ``work_engine_books``; ``build_stable_prompt``
+    takes the rest). A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or
+    entrypoint-only pack."""
     from ouroboros.context_layout import design_navigation
     from ouroboros.reference_books import compose_book, load_reference_book
 
@@ -109,13 +112,13 @@ def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], s
     except (OSError, ValueError, KeyError) as exc:
         raise PlanPacketError(f"a body plan's pack requires ARCHITECTURE.md; its book could not be assembled ({exc})"
                               ) from exc
+    design = read_text(root, "docs/DESIGN.md") or None
     return {"bible_text": read_text(root, "BIBLE.md") or None, "architecture_text": compose_book(book) or None,
             "bible_locator": str(root / "BIBLE.md"), "architecture_locator": str(root / "docs" / "ARCHITECTURE.md"),
             # The reader's own path form: native separators, so a Windows seat is handed a path it can open.
             "architecture_chapter_locators": tuple(str(root.joinpath(*chapter.source_path.split("/")))
                                                    for chapter in book.chapters),
-            "design_nav_map": design_navigation(read_text(root, "docs/DESIGN.md") or None,
-                                                source=str(root / "docs/DESIGN.md"))}
+            "design_nav_map": design_navigation(design, source=str(root / "docs/DESIGN.md")), "design_text": design}
 
 
 def build_stable_prompt(
@@ -176,6 +179,35 @@ def build_stable_prompt(
     return "\n".join(parts)
 
 
+# A managed work engine never reads the serving checkout: a body plan's session seat there reads these copies of the
+# ask's own capture, placed with its other sources (``plan_dialogue.session_copies``).
+WORK_ENGINE_BOOKS = {"bible_text": "BIBLE.md", "architecture_text": "ARCHITECTURE.md", "design_text": "DESIGN.md"}
+
+
+def work_engine_books(capture: Mapping[str, Any]) -> dict:
+    """The capture's BIBLE, composed Architecture and DESIGN text, by the name of the file the work engine reads."""
+    return {name: str(capture[key]).encode("utf-8") for key, name in WORK_ENGINE_BOOKS.items() if capture.get(key)}
+
+
+def work_engine_prompt(capture: Mapping[str, Any], placed: Mapping[str, str]) -> str:
+    """A managed session seat's stable part from the ask's one capture (``plan_ask.stable_prompts``): a retrieving
+    seat's, naming the copies ``placed`` maps (``work_engine_books``'s names to where the engine reads them), whose
+    DESIGN map indexes its copy. While any book is unplaced (a preview, a failed copy), the books stay inline, which its
+    transport pages, and DESIGN is navigation only: no file of the serving checkout is named for reading."""
+    from ouroboros.context_layout import design_navigation
+
+    design, books = capture.get("design_text"), work_engine_books(capture)
+    fields = {key: value for key, value in capture.items() if key != "design_text"}
+    if books and all(placed.get(name) for name in books):
+        return build_stable_prompt(
+            **{**fields, "bible_locator": placed.get("BIBLE.md"), "architecture_locator": placed.get("ARCHITECTURE.md"),
+               "architecture_chapter_locators": (),
+               "design_nav_map": design_navigation(design, source=placed.get("DESIGN.md") or "docs/DESIGN.md")},
+            body=True, governance_by_retrieval=True)
+    navigation = design_navigation(design, source="docs/DESIGN.md", disclosure="Navigation only.")
+    return build_stable_prompt(**{**fields, "design_nav_map": navigation}, body=True, managed_session=True)
+
+
 def _cell(value: Any) -> str:
     return str(value or "").replace("|", "\\|").replace("\n", " ")
 
@@ -219,9 +251,10 @@ def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") ->
             if exact is None else "They hold CR, which read_file shows as LF: read their exact view with read_file("
             f"root='artifact_store', path='{exact.get('path')}'), one JSON string literal per line (view line N is "
             "retained line N); the decoded literals, joined, are the retained bytes.",
-            # A managed session reads its copy on the work engine (``plan_dialogue.session_copies``).
-            "session": f"Not in your session ({item['session_gap']}): ask for ranges of `{item.get('file')}` in the "
-                       "next ask (offsets relative to these retained bytes)." if item.get("session_gap") else
+            # A managed session reads its copy on the work engine (``plan_dialogue.session_copies``); without one it is
+            # named no file of this computer.
+            "session": f"Not in your session ({item['session_gap']}): ask for ranges of it in the next ask (offsets "
+                       "relative to these retained bytes)." if item.get("session_gap") else
                        f"Read `{item.get('session_file') or item.get('file')}` if reachable in your session; otherwise "
                        "report the gap.",
             "checking": "Use the retained attachment address in your checking instructions, not the original locator.",
@@ -405,11 +438,6 @@ def render_own_objections(objections: Sequence[Mapping[str, Any]], *, reading: b
                  if item.get("legacy") else f"raised in ask {item.get('raised_in')} about {ask_subject(item.get('revision'))}")
         lines.append(f"- {item.get('id')} ({where}){flag}: {item.get('text')}")
     return "\n".join(lines) + "\n"
-
-
-def build_participant_content(**fields: Any) -> str:
-    """One participant's user content for one ask: ``participant_layout``'s text."""
-    return participant_layout(**fields)[0]
 
 
 def participant_layout(

@@ -7,7 +7,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import subprocess
 import types
+
+import pytest
 
 from tests._store_shared import result_exists
 
@@ -101,8 +104,6 @@ def test_run_plan_review_script_writes_a_revision_and_asks_the_council(monkeypat
 
 
 def test_run_plan_review_script_dry_run_assembles_and_dispatches_nothing(monkeypatch, tmp_path):
-    import pytest
-
     from ouroboros.tools import plan_ask
 
     script, workspace, plan_path, done_when_path, evidence_file = _fixture(tmp_path, monkeypatch)
@@ -188,9 +189,64 @@ def test_run_plan_review_script_keeps_managed_copies_a_run_still_holds(monkeypat
     assert (owner / "scratch.json").is_file() and note.is_file()
 
 
-def test_run_plan_review_script_refuses_a_task_id_no_folder_may_carry(tmp_path):
-    import pytest
+@pytest.mark.parametrize("failure_kind", ["timeout", "executor_refusal", "admission_closed", "interrupt", "unexpected"])
+def test_run_plan_review_script_reports_cleanup_failure_without_losing_the_answer(
+    monkeypatch, tmp_path, capsys, failure_kind,
+):
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
 
+    refused = RuntimeError("the executor network could not be checked; nothing was started")
+    refused.process_not_started = True
+    failure = {
+        "timeout": subprocess.TimeoutExpired(["fixture-cleanup"], 1),
+        "executor_refusal": refused,
+        "admission_closed": CommandAdmissionClosed("Stop closed admission"),
+        "interrupt": KeyboardInterrupt(),
+        "unexpected": RuntimeError("unexpected release defect"),
+    }[failure_kind]
+    script = _load_script_module(pathlib.Path(__file__).resolve().parents[1])
+    drive, output_path, plan_path = tmp_path / "drive", tmp_path / "out.txt", tmp_path / "plan.md"
+    plan_path.write_text("Plan for the fixture.", encoding="utf-8")
+    owner, _ = _recorded_copies(drive)
+    original = (owner / "scratch.json").read_bytes()
+    calls = _release_doubles(monkeypatch, "")
+
+    def fail_release(root, entry):
+        assert root == drive
+        calls.append(("release", entry))
+        raise failure
+
+    monkeypatch.setattr(script, "_load_settings_into_env", lambda: None)
+    monkeypatch.setattr("ouroboros.tools.plan_ask.plan_review_slots", _slots)
+    monkeypatch.setattr("ouroboros.tools.plan_review._handle_plan_task", lambda *_a, **_k: "Settled council answer.")
+    monkeypatch.setattr("ouroboros.plan_record.load_plan_record", lambda *_: {"asks": [], "goal": "Recorded goal"})
+    monkeypatch.setattr("ouroboros.task_results.write_task_result", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.work_domain.managed", lambda: True)
+    monkeypatch.setattr("ouroboros.force_remove.force_rmtree", lambda _path: None)
+    monkeypatch.setattr("ouroboros.session_scratch.release_trash_entry", fail_release)
+    monkeypatch.setattr("sys.argv", ["run_plan_review.py", "--plan", str(plan_path), "--drive-root", str(drive),
+                                    "--output", str(output_path)])
+
+    if failure_kind in {"timeout", "executor_refusal"}:
+        assert script.main() == 0
+        output = capsys.readouterr().out
+        assert output_path.read_text(encoding="utf-8") == output
+        assert '"goal": "Recorded goal"' in output and "Settled council answer." in output
+        copies = json.loads(output.split("MANAGED SESSION COPIES\n", 1)[1].split("\n", 1)[1])
+        assert copies == {"record": str(calls[-1][1]), "held": f"{type(failure).__name__}: {failure}"}
+    else:
+        with pytest.raises(type(failure)) as raised:
+            script.main()
+        assert raised.value is failure
+        assert capsys.readouterr().out == "" and not output_path.exists()
+
+    [drain, release] = calls  # both paths leave the handed-off record; neither removes nor retries it
+    assert drain == ("drain", "plan-review-cli", 0) and release[0] == "release"
+    assert not (owner / "scratch.json").exists()
+    assert (release[1] / "session_scratch_owners" / "plan-sources" / "scratch.json").read_bytes() == original
+
+
+def test_run_plan_review_script_refuses_a_task_id_no_folder_may_carry(tmp_path):
     script = _load_script_module(pathlib.Path(__file__).resolve().parents[1])
     with pytest.raises(SystemExit, match="--task-id"):
         script._context(types.SimpleNamespace(task_id="../elsewhere", drive_root=str(tmp_path / "drive"),
@@ -209,8 +265,6 @@ def test_run_plan_review_script_has_no_personal_key_fallback():
 def test_run_plan_review_script_has_only_the_new_form_flags(monkeypatch, capsys):
     import pathlib
     import sys
-
-    import pytest
 
     repo = pathlib.Path(__file__).resolve().parents[1]
     script = _load_script_module(repo)

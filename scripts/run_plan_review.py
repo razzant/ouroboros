@@ -28,6 +28,7 @@ import contextlib
 import json
 import os
 import pathlib
+import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -109,6 +110,7 @@ def _release_managed_copies(drive_root: pathlib.Path, task_id: str) -> dict:
     from ouroboros.review_operation import drain_local_review_attempts
     from ouroboros.review_session_preparation import PLAN_SOURCES_KEY
     from ouroboros.session_scratch import _run_hold, has_record, release_trash_entry
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
     from ouroboros.workspace_preflight import OPEN_SCRATCH_DIR, SESSION_SCRATCH_DIRNAME, _retire_record
 
     owner = drive_root / "task_drives" / task_id / SESSION_SCRATCH_DIRNAME / PLAN_SOURCES_KEY
@@ -134,7 +136,11 @@ def _release_managed_copies(drive_root: pathlib.Path, task_id: str) -> dict:
         if stays:
             return {"record": str(entry), "held": [r["class"] for r in retained]}
         _remove_entry(entry)
-    except (OSError, ValueError) as exc:
+    except CommandAdmissionClosed:
+        raise  # Stop is a control signal, even though it also carries process_not_started.
+    except (OSError, ValueError, subprocess.TimeoutExpired, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and getattr(exc, "process_not_started", False) is not True:
+            raise
         return {"record": str(entries[0] if entries else owner), "held": f"{type(exc).__name__}: {exc}"}
     return {"released": str(owner)}
 

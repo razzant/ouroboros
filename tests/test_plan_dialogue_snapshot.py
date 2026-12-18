@@ -92,6 +92,20 @@ def test_inline_view_is_the_numbered_conversation(harness):
     assert gap_snapshot == ""
 
 
+def test_an_answer_carries_its_words_once_and_only_an_offered_index_is_a_press():
+    """Words beside a press follow it; with no press (no index, one past the offered options, a JSON true) they are
+    the own answer itself, quoted once, never a second time after it."""
+    from ouroboros.tools.plan_dialogue import _quiz_text
+
+    def answer(index):
+        return _quiz_text({"type": "quiz_answer", "quiz": {"quiz_id": "q5", "options": ["five", "six"],
+                                                           "answered_index": index, "comment": "Seven, please."}})
+
+    assert answer(1) == '[answer q5] chose (2) six — "Seven, please."'
+    for no_press in (None, 2, True):
+        assert answer(no_press) == '[answer q5] own answer: "Seven, please."', no_press
+
+
 def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
     """A published question keeps a button's detail on the option itself; the accepted answer keeps the labels with
     ``option_details`` beside them. The council read the first as raw records and the second by its label alone, without

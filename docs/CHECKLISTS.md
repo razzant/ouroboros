@@ -963,8 +963,8 @@ answered about when you answered before; everything said in the council since yo
 peers attributed by seat and model; your own open objections; the mind's message; and attached
 evidence (bounded, every absence named). A body intention — its declared `affected_paths` reach
 Ouroboros's own body, or the task declares body work with a recognized design source — carries
-BIBLE.md and ARCHITECTURE.md in full (inline for an api reviewer; mandatory full reads with its own
-tools for a retrieving reviewer). Any other plan carries no Ouroboros governance and no navigation
+BIBLE.md and ARCHITECTURE.md in full (mandatory full reads by tool, including staged copies on a
+managed engine; inline for packet seats or if staging fails). Any other plan carries no Ouroboros governance and no navigation
 maps: judge it in its own domain. Judge only the evidence actually present; nothing missing is ever
 silent.
 
