@@ -290,7 +290,7 @@ def _bound(root: Any, address: Any) -> Optional[int]:
 
 
 def position_boundary(root: Any, position: int) -> int:
-    """A persisted stream ordinal as a byte boundary; the end when at/past EOF."""
+    """The coordinate of one position (EOF if absent); for a range use ``dialogue_positions.position_window``."""
     if position <= 0:
         return 0
     if not ds.stream_end(root, "chat"):
@@ -850,16 +850,20 @@ def last_room_position(root: Any, room_id: Any) -> int:
     return found
 
 
-def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int) -> set:
+def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:
     """The ``row_sha256`` of ``entries`` (``(address, row, ...)``) of which the room holds a copy at or past coordinate
     ``lower`` (``room_holds``): the identities a room read from ``lower`` returns. Every copy of an identity is filed
     under its row's key (``row_slot``), whatever time the address shows: one read finds the keys' coordinates in the
-    range (``_slot_seqs``), and only those rows' bodies are read."""
+    range (``_slot_seqs``), and only those rows' bodies are read. For a positional frontier, ``lower`` is the
+    coordinate envelope's lower bound and the stored positions still decide eligibility."""
     upper, wanted = ds.stream_end(root, "chat"), {}
     for address, row, *_rest in entries:
         wanted.setdefault(row_slot(row), set()).add(address["row_sha256"])
     with ds.transaction(root, write=False) as conn:
         seqs = _slot_seqs(conn, wanted, lower, upper)
+    if start_pos is not None and seqs:
+        seqs = {seq for seq, counts in dp.ordinals_of(root, "chat", seqs).items()
+                if counts.pos is not None and counts.pos >= start_pos}
     rows = ds.rows_at(root, "chat", seqs) if seqs else {}
     copies = [entry for _seq, entry in sorted(rows.items())
               if source_row_id(entry.row) in wanted.get(row_slot(entry.row), ())]

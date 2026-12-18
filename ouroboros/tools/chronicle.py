@@ -677,8 +677,8 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
     total = len(first_words)
-    note_read(ctx, room, [(*kept[i], texts[i]) for i in range(bool(offset), shown)], contiguous=not (
-        task_id or bounds.get("period")), window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
+    note_read(ctx, room, [(*kept[i], texts[i]) for i in range(bool(offset), shown)],
+              window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
     if shown or not kept:
         return text
     address = kept[0][0]  # one row larger than a page: its words by character window
@@ -692,7 +692,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     end = min(begin + room_left, total)
     cont = f"{resume}{end}{suffix}" if end < total else after
     piece = f"{first_header} (chars {begin}–{end} of {total}) {first_words[begin:end]}"
-    note_read(ctx, room, [], contiguous=False, window=(kept[0], begin, end, total, piece, first_fingerprint))
+    note_read(ctx, room, [], window=(kept[0], begin, end, total, piece, first_fingerprint))
     return f"{head}\n{cont}\n{piece}"
 
 
@@ -882,12 +882,12 @@ def _groups(root: Path, store: ChronicleStore) -> List[Dict[str, Any]]:
     from ouroboros import memory_view as mv, memory_view_conversations as conversations
     from ouroboros.projects_registry import list_projects
 
-    spec = mv.ViewSpec("integrator", room_id=None)
-    with capture(root):  # one state of the chronicle for every room's facts
-        gaps, quiet, sealed = {}, {}, {}
-        rows, lineage = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed), row_lineage(root)
-        return conversations.capture(store, root, spec, mv.room_labeler(root), rows, mv._notes_by_room(store), lineage,
-                                     quiet=quiet, sealed=sealed, gaps=gaps, projects=list_projects(root))
+    with capture(root, view_plan=memory_inventory.tail_read_plan()):
+        notes, projects = mv._notes_by_room(store), list_projects(root)
+        collected = dict(gaps={}, quiet={}, sealed={}, ordered_seals=set())
+        rows = memory_inventory.open_rows_by_room(root, sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects), **collected)
+        return conversations.capture(store, root, mv.ViewSpec("integrator"), mv.room_labeler(root), rows, notes,
+                                     row_lineage(root), projects=projects, **collected)
 
 
 def _read_owed(root: Path, store: ChronicleStore, start: int, limit: int) -> str:
@@ -916,7 +916,7 @@ def _read_story(root: Path, store: ChronicleStore, start: int, limit: int) -> st
     from ouroboros import memory_view as mv
     from ouroboros.memory_floor import story_measure
 
-    with capture(root, tail="terminal"):  # the story and every listed record's revision: one state, one index read
+    with capture(root, tail="terminal", view_plan=memory_inventory.tail_read_plan()):
         story, status, refusals = mv.capture_story(store, root, mv.room_labeler(root))
         entries = [entry for entry in story if entry.get('kind') != 'legacy' and not entry.get('told_by')]
         found = [record for entry in entries if (record := store.get(str(entry["id"]))) is not None]

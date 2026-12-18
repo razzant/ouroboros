@@ -121,9 +121,13 @@ def test_root_heartbeats_read_no_store_and_the_flush_reads_only_a_changed_root(d
     reads = _Reads(monkeypatch)
 
     def beat(task_id):
-        meter = reads.beat(_handle_task_heartbeat, {"task_id": task_id, "phase": "running",
-                                                    "ts": _iso(time.time())}, ctx)
+        # Date each beat inside the running minute. Rounding the current tick to ISO can put it in the future.
+        before = len(pushed)
+        stamp = _iso(started + before + 1)
+        meter = reads.beat(_handle_task_heartbeat, {"task_id": task_id, "phase": "running", "ts": stamp}, ctx)
         assert meter == {}, f"the heartbeat opened a store transaction beside the bindings revision: {meter}"
+        assert len(pushed) == before + 1
+        assert (pushed[-1]["task_id"], pushed[-1]["ts"]) == (task_id, stamp)
         return pushed[-1]
 
     # First sight: no figure yet (absent, never zero) and still no read on the drain.
