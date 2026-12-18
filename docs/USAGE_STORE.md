@@ -202,16 +202,19 @@ then sequence order for the same money reduction. The open-set indexes
 - Remote stops: both partitions of the same index, without the cost filter or
   upgrade work. Open Claudexor attempts still resolve their manifests after a
   connection is removed.
-Finality/display consumers opt into `usage_breakdown(include_custody=True)`;
-amount-only admission, wave fit and pacing never read custody. The coverage owner
-`delegate_custody_usage` observes addressed custody before money, then joins each
-run's receipt once in the SAME money read as the amounts. Own/tree/sibling scopes
-and split execution/ledger roots retain their identities. Custody roots share one
-display wait allowance; the subsequent money read has its own allowance. Contention
-reports unavailable at debug level. Pending/live/uncollected or unreadable custody
-keeps `cost_custody` open; settled without a receipt means unknown, not open.
-Cleanup holds affect neither. Counts stay ledger-derived; later starts are not atomically fenced. Exact partial cash is confirmed, estimated
-partial cash is estimated; both carry an unpriced remainder and no total bound.
+Display/finality opt into `usage_breakdown(include_custody=True)`; amount-only
+admission, wave fit and pacing skip custody. `delegate_custody_usage` reads
+addressed custody, then joins each receipt once in the money read. Own/tree/sibling
+scopes and split execution/ledger roots stay distinct. Custody roots share one
+display wait; money has its own; contention is unavailable (debug). Pending/live,
+uncollected or unreadable custody stays open. Closed runs without a price receipt
+and exact claim refusals/turn seals (`closed_unpriced_invocation_ids`) leave an
+unknown amount, not pending accounting. Task/tree and skill-wave reads select
+closures by address ([PERSISTENCE](PERSISTENCE.md)) without loading request bodies,
+adding attempts or scheduling collection. Proven empty-slot closure adds no gap.
+Cleanup holds change neither axis. Counts are ledger-derived; this join does not
+fence later starts. Partial cash keeps its confirmed/estimated basis and unpriced
+remainder, with no bound.
 
 Custody changes owe task/root `cost_revision` in the existing `delegated_runs`
 set. No debt means no monetary read/write/emit. Refresh checks ownership at the

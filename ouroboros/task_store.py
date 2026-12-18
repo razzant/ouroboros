@@ -57,8 +57,8 @@ def exists(root: Any, task_id: str) -> bool:
         return txn.row(str(task_id), "task_id") is not None
 
 
-def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
-    """``(root_task_id, root_has_swarm_receipt)`` of one task without decoding a body.
+def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optional[int]]]:
+    """Root id, receipt presence and optional revision in one snapshot, without decoding a body in Python.
 
     The root is the task's typed column, else the body's ``metadata.root_task_id``,
     else the task itself; ``None`` for an absent task. A publication hook asks this
@@ -71,9 +71,14 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool]]:
         if record is None:
             return None
         root_id = str(record["root_id"])
-        receipt = txn.conn.execute("SELECT json_type(body, '$.swarm_receipt') AS kind FROM task_bodies WHERE task_id = ?",
-                                   (root_id,)).fetchone()
-    return root_id, bool(receipt is not None and receipt["kind"] not in (None, "null"))
+        receipt = txn.conn.execute(
+            "SELECT json_type(body, '$.swarm_receipt') AS kind, "
+            "CASE WHEN json_type(body, '$.swarm_receipt.revision')='integer' "
+            "THEN json_extract(body, '$.swarm_receipt.revision') END AS revision "
+            "FROM task_bodies WHERE task_id = ?", (root_id,)).fetchone()
+    if receipt is None or receipt["kind"] in (None, "null"):
+        return root_id, False, None
+    return root_id, True, receipt["revision"]
 
 
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
@@ -590,7 +595,8 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
 # builds a page from display views and from full documents and requires the same page.
 DISPLAY_DROPPED: Tuple[str, ...] = (
     "trace_refs", "review_evidence", "artifacts", "result", "trace_summary", "governing_owner_words",
-    "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
+    "governing_schedule_text", "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
+    "_update_quiz_post_answer",
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
@@ -598,7 +604,8 @@ DISPLAY_DROPPED: Tuple[str, ...] = (
     *(f"metadata.{key}" for key in (
         "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
         "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
-        "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer")),
+        "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer",
+        "governing_schedule_text")),
 )
 DISPLAY_KEPT: Dict[str, Tuple[str, ...]] = {
     "artifact_bundle": ("status",), "task_contract": ("deadline_at", "capability_ceiling"),

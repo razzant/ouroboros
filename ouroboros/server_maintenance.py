@@ -590,31 +590,30 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
     that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
     from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
+    from ouroboros.delegate_custody_reconcile import prepare_periodic_pause_claim_guard
+    from ouroboros.owned_shutdown import stop_begun
+    from ouroboros.server_control import panic_termination_requested
 
-    # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
-    # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
-    # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
-    # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
-    # ended task's start; it reads every other owner's accepted start, a paused owner's included.
-    running = lambda: not _stop_requested(stop_event)  # noqa: E731
+    # Restart grace and Panic make this sweep attach-only before the stop events. Only the sweep replays ended
+    # owners' starts; it observes live/paused owners. Recovery-only daemons wait for the next sweep (§9).
+    running = lambda: not (stop_begun() or panic_termination_requested() or _stop_requested(stop_event))  # noqa: E731
     outcomes = reconcile_orphaned_runs(
         DATA_DIR, running_task_ids=running_task_ids,
-        gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
-                                 else ensure_owned_gateway(admission_wait_sec=0)),
+        gateway_factory=lambda: ensure_owned_gateway(admission_wait_sec=0) if running() else read_owned_gateway(),
         owner_wait_custody=_delegate_wait_custody,
         replay_pending=running, observe_pending=running, attach_remote=running,
+        pause_claim_guard=lambda task, tree, fence, member: prepare_periodic_pause_claim_guard(
+            DATA_DIR, task, tree, fence, member, admitted=running),
     )
     if outcomes:
         log.info("Delegated-run reconciliation handled %d custody outcome(s): %s", len(outcomes), outcomes)
-        # A run settled here may belong to a task whose stored terminal result
-        # carries an unreconciled disclosure that would lie forever (nanny-leaf
-        # S1). Audit-only refresh; never cancels.
+        # Refresh stale terminal disclosures (nanny-leaf S1); never cancel here.
         from ouroboros.delegate_terminal import refresh_terminal_reconciliation
 
         for tid in {str(o.get("task_id") or "") for o in outcomes
                     if o.get("task_id") and (o.get("settled") or str(
                         o.get("action") or "") in (
-                            "absent", "cancelled", "invocation_retired"))}:
+                            "absent", "cancelled", "invocation_retired", "invocation_closed"))}:
             try:
                 refresh_terminal_reconciliation(DATA_DIR, tid)
             except Exception:
@@ -867,7 +866,7 @@ def _prune_worktrees() -> None:
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=_stop_requested)
         holds = maintenance_jobs.Holds()
         for path, reason in sorted(reasons.items()):
             holds.note(reason, path)

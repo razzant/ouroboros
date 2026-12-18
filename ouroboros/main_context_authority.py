@@ -415,6 +415,8 @@ def late_answer_notes_message(task: Mapping[str, Any], *, drive_root: Any) -> Op
     from ouroboros.terminal_time import terminal_time_fact
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    if metadata.get("schedule_id"):  # no local answer opening in a scheduled occurrence, including a legacy row
+        return None
     asker = str((late_answer_ref(metadata.get("late_answer")) or {}).get("task_id") or "")
     if not asker or asker in {str(task.get("id") or ""), _materialized_predecessor(task)}:
         return None

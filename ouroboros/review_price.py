@@ -216,14 +216,16 @@ def skill_review_progress(drive_root: Any, skill_name: str, wave_id: str, *, fin
                 "FROM attempts WHERE review_skill=? AND review_wave_id=? "
                 "AND (state='settled' OR (? AND state IN ('reserved','dispatched','unresolved')))",
                 (skill_name, wave_id, final)).fetchone()
-            if not row["finished"]:
-                return {}
             amounts = {key: row[key] for key in ("rounds", "total_tokens", "total_usd")}
             if snapshot is not None:
                 joined = cost_coverage(snapshot, txn, drive_root, review_wave=(skill_name, wave_id))
                 coverage = with_cost_coverage({"cost_final": True}, joined, task_id=task_id)
                 if not coverage["cost_final"] or set(session_runs).difference(joined["runs"]):
                     amounts = dict.fromkeys(amounts)
+                if coverage["cost_custody"].get("closed_unpriced_invocation_ids") and not row["finished"]:
+                    return amounts  # a diagnostic gap is not an empty read eligible for a stored total
+            if not row["finished"]:
+                return {}
             if amounts["total_usd"] is None and row["priced_usd"] is not None:
                 amounts["priced_usd"] = row["priced_usd"]
             return amounts
@@ -237,8 +239,12 @@ def skill_result_usage(drive_root: Any, skill_name: str, result: dict, *, custod
     from ouroboros.review_ledger import open_additional_seats
 
     aggregate = result.get("aggregate") or (result.get("verdict") or {}).get("aggregate")
-    if aggregate == "NOT_DISPATCHED" or result.get("dispatch_refusal"):
-        rows, panel = result.get("rows") or [], result.get("panel") or {}
+    rows = result.get("rows") or []
+    operations = [op for seat in rows for op in [seat, *(seat.get("prior_operations") or [])]]
+    claim_gap = any(((op.get("failure_details") or {}).get("claim_resolution") or {}).get("cost_kind") == "unknown"
+                    for op in operations)
+    if not claim_gap and (aggregate == "NOT_DISPATCHED" or result.get("dispatch_refusal")):
+        panel = result.get("panel") or {}
         roster = [*(panel.get("assigned") or []), *(panel.get("additional") or [])]
         if result.get("dispatch_refusal") or (roster and len(roster) == len(rows)
                 and set(roster) == {row.get("seat_id") for row in rows}
@@ -252,17 +258,21 @@ def skill_result_usage(drive_root: Any, skill_name: str, result: dict, *, custod
         return {}
     task = result.get("task_id") or (result.get("review_reference") or {}).get("task_id") or ""
     session_runs = set()
-    for seat in result.get("rows") or []:
-        for operation in [seat, *(seat.get("prior_operations") or [])]:
-            usage = (operation.get("outcome") or {}).get("usage_ref") or operation.get("usage_ref") or {}
-            if run := usage.get("delegated_run_id") or operation.get("run_id"):
-                session_runs.add(run)
+    for operation in operations:
+        usage = (operation.get("outcome") or {}).get("usage_ref") or operation.get("usage_ref") or {}
+        if run := usage.get("delegated_run_id") or operation.get("run_id"):
+            session_runs.add(run)
     settled = result.get("state") == "settled"
     usage = skill_review_progress(drive_root, skill_name, wave, final=settled,
                                   task_id=task, custody_root=custody_root, session_runs=session_runs)
     # A reader on another drive may have no attempts. review_result carries the
     # purchase's retained bill in wave_cost, separate from the price of this read.
     bill = result.get("wave_cost") or {}
+    if claim_gap:  # the saved seat's gap also travels to a reader without the payer's custody store
+        subtotal = usage.get("priced_usd", usage.get("total_usd"))
+        if not usage and wave and wave == result.get("record_id") and (bill.get("usd") or bill.get("unknown") is True):
+            subtotal = bill.get("usd")
+        return {**usage, "total_usd": None, **({"priced_usd": subtotal} if subtotal is not None else {})}
     if result.get("state") == "pending" or open_additional_seats(result):
         subtotal = usage.get("priced_usd", usage.get("total_usd"))
         if subtotal is None and not usage and wave and wave == result.get("record_id"):

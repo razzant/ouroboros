@@ -818,6 +818,11 @@ test('a cause is said in the wait card\'s words where it has them, as its code w
     assert.equal(causeWords('api_key_billing'), 'Provider declined billing');
     // No card waits for a server engine this computer may not send to yet: that cause has words of its own.
     assert.equal(causeWords('remote_scope_unconfirmed'), 'Sending to the server engine is not confirmed here');
+    // The refusal is said as a model's own decision: not a raw code, not a wait, not an outage of the provider.
+    const denial = causeWords('codex_content_policy_denied');
+    assert.ok(denial && !denial.includes('_') && !/quota|waiting|unavailable|outage|server/i.test(denial));
+    assert.match(denial, /declined/i);
+    assert.match(denial, /policy/i);
     assert.equal(causeWords('provider_transient'), 'provider_transient', 'a code this page has no words for is shown as it is');
     assert.equal(causeWords('configured fallback'), '', 'the amber line already says "fallback from Settings"');
     assert.equal(causeWords('switch_model'), '', 'the card already says "Ouroboros switched to it"');

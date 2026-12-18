@@ -1,9 +1,8 @@
 """Compact public projections for ``GET /api/tasks`` list rows and queue snapshots.
 
 Full task envelopes live behind ``GET /api/tasks/{id}`` (``ouroboros tasks show``).
-The listing and ``?queue_only=1`` surfaces drop megabyte evidence, prompt/contract
-duplication, and raw pause custody so list reads stay small across Desktop, mobile,
-Telegram Mini App, and CLI consumers.
+List rows summarize swarm receipts and omit trace carriers before the public deep
+copy, then compact other evidence and custody. Queue-only reads skip task results.
 """
 from __future__ import annotations
 
@@ -11,11 +10,13 @@ from typing import Any, Dict
 
 from ouroboros.work_stop_view import refusal_view, stop_view
 
+# Neither carrier feeds a surviving public normalization (loop cost stays inside loop_outcome).
+_TRACE_DETAIL_FIELDS = frozenset({"trace_refs", "loop_outcome"})
+
 # Megabyte evidence/custody fields omitted from GET /api/tasks list rows (kept on GET /api/tasks/{id}).
 # ``result``, ``artifacts`` metadata, and ``swarm_receipt`` summary stay on list rows (pinned by headless/swarm API tests).
 LIST_ROW_DROPPED_FIELDS = frozenset({
-    "loop_outcome",
-    "trace_refs",
+    *_TRACE_DETAIL_FIELDS,
     "verification_ledger",
     "review_evidence",
     "subagent_envelope",
@@ -23,8 +24,10 @@ LIST_ROW_DROPPED_FIELDS = frozenset({
     "mutation_evidence",
     "plan_record",
     "held_owner_messages",
+    "_update_quiz_post_answer",
     "work_order_room_words",
     "governing_owner_words",
+    "governing_schedule_text",
     "park_task",
     "context",
     "continuation_narrative",
@@ -49,6 +52,7 @@ _BULK_METADATA_KEYS = frozenset({
     "task_contract",
     "main_routing_manifest",
     "governing_owner_words",
+    "governing_schedule_text",
     "work_order_room_words",
     "routing_contract",
     "project_routing_manifest",
@@ -105,8 +109,50 @@ def _compact_metadata(meta: Any) -> Dict[str, Any]:
     return out
 
 
-def compact_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact ``GET /api/tasks`` list projection (detail endpoint keeps the full document)."""
+def _swarm_receipt_summary(receipt: Dict[str, Any], task_id: Any) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {"summary_only": True}
+    if isinstance(task_id, str) and task_id:
+        summary["detail_task_id"] = task_id
+    if (state := receipt.get("state")) in ("closed", "provisional"):
+        summary["state"] = state
+    if type(revision := receipt.get("revision")) is int and revision >= 0:
+        summary["revision"] = revision
+    if isinstance(coverage := receipt.get("coverage"), dict):
+        measured: Dict[str, Any] = {}
+        if (tree := coverage.get("tree")) in ("complete", "unknown"):
+            measured["tree"] = tree
+        if type(actors := coverage.get("actors_observed")) is int and actors >= 0:
+            measured["actors_observed"] = actors
+        if measured:
+            summary["coverage"] = measured
+    if isinstance(refused := receipt.get("refused_starts"), list):
+        summary["refused_starts_count"] = len(refused)
+    return summary
+
+
+def _prepare_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    receipt, comparison = row.get("swarm_receipt"), row.get("swarm_comparison")
+    out = dict(row)
+    for key in _TRACE_DETAIL_FIELDS:
+        out.pop(key, None)
+    out.pop("swarm_comparison_omitted", None)  # this marker belongs to the projection
+    if isinstance(receipt, dict):
+        out["swarm_receipt"] = _swarm_receipt_summary(receipt, row.get("task_id"))
+    elif receipt is not None:
+        out.pop("swarm_receipt")  # a malformed value is no receipt
+    if comparison is not None:
+        out.pop("swarm_comparison")
+        out["swarm_comparison_omitted"] = True  # the row's task_id opens the full text in detail
+    return out
+
+
+def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Dict[str, Any]:
+    """Compact a task row; on HTTP reads use the shared public adapter before the remaining cuts."""
+    row = _prepare_list_row(row)
+    if project_public:
+        from ouroboros.outcomes import public_task_result
+
+        row = public_task_result(row)
     out: Dict[str, Any] = {}
     for key, value in row.items():
         if key in LIST_ROW_DROPPED_FIELDS:

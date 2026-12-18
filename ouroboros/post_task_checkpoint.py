@@ -1,4 +1,4 @@
-"""Durable root post-task phase and final-cost checkpoint helpers.
+"""Root post-task and cost checkpoints, replica overlays and child-final owner-word copies.
 
 After the answer is delivered, the root's post-task synthesis is the same
 task's remaining upkeep. An owner Pause reaching it at a paid boundary ends
@@ -35,9 +35,10 @@ from ouroboros.task_results import (
     load_task_result,
     merge_review_projection,
     resolve_task_lineage,
+    task_result_ended,
     write_task_result,
 )
-from ouroboros.utils import append_jsonl, utc_now_iso
+from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -366,6 +367,69 @@ def _keep_canonical_retry(canonical: dict, replica: dict, overlay: dict, own: bo
         overlay["model_execution"] = {**execution, "standard_retry": True}
 
 
+def _plain_word_copy(left: Any, right: Any, depth: int = 32) -> bool:
+    """Prove identical store JSON without encoding long texts on each retained-replica read.
+
+    Compare only plain values, in order. Fall back to the store encoder for other
+    representations (including floats and non-text keys) or deeper nesting.
+    """
+    kind = type(left)
+    if kind is not type(right) or not depth:
+        return False
+    if kind is str or kind is int or kind is bool or left is None:
+        return left == right
+    if kind is list:
+        return len(left) == len(right) and all(_plain_word_copy(a, b, depth - 1) for a, b in zip(left, right))
+    if kind is dict:
+        return len(left) == len(right) and all(
+            type(k) is str and type(other) is str and k == other and _plain_word_copy(a, b, depth - 1)
+            for (k, a), (other, b) in zip(left.items(), right.items())
+        )
+    return False
+
+
+def project_terminal_owner_word_copies(current: dict, selected: dict) -> None:
+    """Shape a new child final or a late overlay on a stored child final, after attempt selection.
+
+    The first ending uses the writer's merged document, including any replacement of live metadata.
+    A recorded final's nested values survive missing or redundant updates, so an old final is not
+    compacted and a compacted final does not get its duplicate back. Top-level lists stay whole.
+    """
+    metadata = selected.get("metadata")
+    if not isinstance(metadata, dict):
+        return
+    settled = task_result_ended(current)
+    task = current if settled else selected
+    if resolve_task_lineage(task.get("task_id"), metadata=task.get("metadata"),
+                            delegation_role=task.get("delegation_role"))["delegation_role"] != "subagent":
+        return
+
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+
+    held = current.get("metadata")
+    held = held if isinstance(held, dict) else {}
+    reduced = dict(metadata)
+    for key in (FIELD, ROOM_FIELD):
+        if key not in metadata and (not settled or key not in held):
+            continue
+        full = selected.get(key, current.get(key))
+        nested = metadata.get(key, held.get(key))
+        if settled and key in held and nested is held[key]:
+            reduced[key] = nested  # a carried legacy value; serialization cannot change this choice
+            continue
+        # Use the store's order-preserving JSON; Python equality also equates numbers and booleans.
+        duplicate = (isinstance(full, list) and bool(full) and isinstance(nested, list)
+                     and len(full) == len(nested) and (full is nested or _plain_word_copy(full, nested)
+                                                      or machine_json(full) == machine_json(nested)))
+        if settled and key in held and duplicate:
+            reduced[key] = held[key]
+        elif duplicate:
+            reduced.pop(key, None)
+        else:
+            reduced[key] = nested
+    selected["metadata"] = reduced
+
+
 def project_replica_task_result_fields(
     canonical_fields: Dict[str, Any],
     replica_fields: Dict[str, Any],
@@ -570,6 +634,9 @@ def project_replica_task_result_fields(
         replica_updated_at is None or canonical_updated_at > replica_updated_at
     ):
         overlay["updated_at"] = canonical_fields["updated_at"]
+    if task_result_ended(canonical_fields):
+        # The same overlay serves copy-back and effective reads while the old replica can still be opened.
+        project_terminal_owner_word_copies(canonical_fields, overlay)
     return overlay
 
 

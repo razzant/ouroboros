@@ -12,7 +12,6 @@ from ouroboros.config import runtime_setting
 from ouroboros.model_wait import monotonic_now
 
 from dataclasses import asdict, replace
-from functools import partial
 import copy
 import logging
 import pathlib
@@ -335,7 +334,7 @@ class ReviewCoordinator:
         )
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
-            bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+            bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
             reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
@@ -408,7 +407,10 @@ class ReviewCoordinator:
             # delegated start, recovery and settlement rows.
             if bind_pending_invocation is not None:
                 # The caller's callback belongs to this wave, not to the shared ToolContext.
-                checkpoint = partial(bind_pending_invocation, slot.slot_id, operation_id)
+                def checkpoint(token: str) -> None:
+                    # The physical worker holds the exact prepared start. Carry the page with the
+                    # token into the same checkpoint, without a second, fallible custody read.
+                    bind_pending_invocation(slot.slot_id, operation_id, token, retry_state.pop("paged_invocation", None) == token)
             with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
                 return self._run_slot(
                     request,
@@ -746,6 +748,7 @@ class ReviewCoordinator:
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
             return actor
         except Exception as exc:
+            from ouroboros.review_session_usage import claim_failure_details
             # Preserve the complete safe cause before any presentation bound.
             # A measurement after a long engine sentence must remain recoverable.
             error_msg = sanitize_tool_result_for_log(str(exc))
@@ -767,7 +770,8 @@ class ReviewCoordinator:
                 failure_code=failure_code,
                 reset_at=str(getattr(exc, "reset_at", "") or ""),
                 reported_cause=str(getattr(exc, "reported_cause", "") or ""),
-                failure_details=redact_projection(getattr(exc, "failure_details", {}) or {}).value,
+                failure_details={**redact_projection(getattr(exc, "failure_details", {}) or {}).value,
+                                 **claim_failure_details(failure_custody)},
                 http_status=http_status if isinstance(http_status, int) and http_status else None,
                 usage=failure_custody,
                 prompt_ref=prompt_ref,
@@ -897,7 +901,7 @@ def run_review_request(
     drive_root: pathlib.Path | None = None,
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
-    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
     reserved_operations: Dict[str, str] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool

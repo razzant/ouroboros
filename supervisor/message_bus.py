@@ -12,6 +12,7 @@ import queue
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
+from uuid import uuid4
 
 from ouroboros.artifacts import store_chat_media_bytes
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
@@ -182,6 +183,7 @@ class LocalChatBridge:
         self._replay: List[Dict[str, Any]] = []
         self._replay_lock = threading.Lock()
         self._update_counter = 0
+        self._bridge_generation = uuid4().hex
         self._broadcast_fn = None  # set by server.py for WebSocket streaming
         # A2A response subscriptions: {subscription_id: (chat_id, callback)}
         self._response_subs: Dict[str, tuple] = {}
@@ -257,6 +259,7 @@ class LocalChatBridge:
             "sender_label", "sender_session_id", "client_message_id", "transport",
             "image_base64", "image_mime", "image_caption", "suppress_chat_log",
             "task_constraint", "task_metadata", "accepted_reply", "accepted_source_ref", "accepted_source_row", "received_at",
+            "_authenticated_inject",
         ):
             value = msg.get(key)
             if value not in (None, "", 0):
@@ -265,6 +268,7 @@ class LocalChatBridge:
         self._update_counter = max(offset, self._update_counter + 1)
         return {
             "update_id": self._update_counter,
+            "bridge_generation": self._bridge_generation,
             "message": message,
         }
 
@@ -311,8 +315,7 @@ class LocalChatBridge:
 
     def subscribe_response(self, chat_id: int, callback) -> str:
         """Subscribe to responses for a chat_id."""
-        import uuid as _uuid
-        sub_id = _uuid.uuid4().hex
+        sub_id = uuid4().hex
         with self._response_subs_lock:
             self._response_subs[sub_id] = (chat_id, callback)
         return sub_id
@@ -366,6 +369,7 @@ class LocalChatBridge:
         accepted_source_ref: Optional[Dict[str, Any]] = None,
         accepted_source_row: Optional[Dict[str, Any]] = None,
         received_at: str = "",
+        _authenticated_inject: bool = False,
     ) -> None:
         """The ONE ingress every transport enqueues through, so it stamps the host receipt time
         ``received_at`` for all of them: an earlier host stamp of this message (its accepted row's
@@ -423,6 +427,7 @@ class LocalChatBridge:
             "accepted_source_ref": dict(accepted_source_ref or {}),
             "accepted_source_row": dict(accepted_source_row or {}),
             "received_at": received_at,
+            **({"_authenticated_inject": True} if _authenticated_inject is True else {}),
         })
 
     def send_message(

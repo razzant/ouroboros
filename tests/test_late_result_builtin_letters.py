@@ -660,7 +660,7 @@ def test_a_closed_or_unreadable_room_sends_nothing_and_keeps_no_letter_for_a_lat
         patch.setattr(projects_registry, "project_binding_for_task", unreadable)
         assert service._origin(ctx)["unavailable"] and service._source_state(legacy) == "held"
         assert service._source_state(project) == "held"
-        refused = service.send(ctx, **LETTER, wait_sec=0)
+        refused = service.send(ctx, **LETTER, wait_sec=0, delivery="next_turn")
         assert refused["status"] == "failed" and "nothing was sent" in refused["detail"]
         assert service._grant(held_request, service.secret)["ok"] is False
         assert service.outbox.get(held["corr_id"]) == held  # unreadability neither grants nor drops it
@@ -673,7 +673,7 @@ def test_a_closed_or_unreadable_room_sends_nothing_and_keeps_no_letter_for_a_lat
     projects_registry.update_project(tmp_path, "alpha", closed=CLOSED)
     closed = service._origin(ctx)
     assert closed["return_to"] == {} and closed["unavailable"] == "source room is not open"
-    sent = service.send(ctx, **LETTER, wait_sec=0)
+    sent = service.send(ctx, **LETTER, wait_sec=0, delivery="next_turn")
     assert sent["status"] == "failed" and "nothing was sent" in sent["detail"] and "correlation_id" not in sent
     assert service._source_state(project) == "gone" and service._source_state(legacy) == "gone"
     assert service._same_room(ctx, project) is False and service._same_room(ctx, legacy) is False

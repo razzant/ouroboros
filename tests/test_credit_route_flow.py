@@ -6,6 +6,7 @@ The production client owns fallback, wait, approval, and scope decisions.
 
 import json
 import os
+import queue
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -42,7 +43,9 @@ from tests._native_model_testing import (
     REF,
     ROUTE,
     ROUTE_B,
+    THIRD,
     Gateway,
+    _DENIAL,
     _loop_tools,
     _reply,
     _run_denial_loop,
@@ -89,6 +92,7 @@ class CreditWire:
         self.enabled = True
         self.credits_usable = True
         self.subscription_available = False
+        self.primary_problem = None  # optional sent refusal from the engine
         self.create_keys = []
         self.posts = []
         self.admissions = {}
@@ -162,17 +166,22 @@ class CreditWire:
         paid = (primary and not self.subscription_available and self.enabled and self.credits_usable
                 and approval.get("client") in self.credit_reads and approval.get("revisions") == [REVISION])
         answered = not primary or self.subscription_available or paid
-        route = ROUTE if primary else {**ROUTE_B, "model": model}
-        if answered:
+        account = payload["account"].get("profileId")
+        route = {**(ROUTE_B if account == "account-b" or not primary else ROUTE), "model": model}
+        declined = primary and self.primary_problem is not None
+        if declined:
+            reply = result(outcome="failed", route=route, problem=deepcopy(self.primary_problem))
+            reply["message"] = None
+        elif answered:
             text = "Primary answered" if primary else "Configured spare answered"
             reply = _reply(route, {"role": "assistant", "content": text})
         else:
             problem = {"code": "subscription_window_exhausted", "message": "Included usage is exhausted",
                        "context": {"resetsAt": "2099-01-01T00:00:00Z", "generationStarted": False}}
-            reply = result(outcome="failed", problem=problem)
+            reply = result(outcome="failed", route=route, problem=problem)
             reply.update(message=None, usage=dict.fromkeys(reply["usage"]))
         self.gateway.results.append(reply)
-        self.gateway.dispatch.append("response_received" if answered else "not_started")
+        self.gateway.dispatch.append("response_received" if answered or declined else "not_started")
         if paid:
             self.admissions[f"op-{len(self.posts) - 1}"] = {"client": approval["client"], "harnessId": "codex",
                                                            "profileId": "account-a", "payerId": PAYER}
@@ -426,6 +435,213 @@ def test_model_loop_orders_primary_credits_before_configured_fallback(main_call,
         assert [model for model, _, _ in wire.posts] == [ROUTE["model"], "spare-model"]
         assert all("creditApproval" not in body for _, body, _ in wire.posts)
         assert [row["state"] for row in attempt_rows_in_start_order(ctx.drive_root)] == ["released", "settled"]
+
+
+@pytest.mark.parametrize("path", ["primary", "fallback-after-quota", "fallback-after-sent-denial"])
+def test_frozen_credit_veto_ends_the_round_without_another_dispatch(main_call, monkeypatch, path):
+    """Use the real payer ledger and production create serialization. A late charge consumes the producer allowance
+    after approval is frozen. The live strict claim leaves no included-only repair or route walk after that veto.
+    A sent denial before it stays in the terminal's history without replacing the reason shown to the owner."""
+    from ouroboros import loop_model_call, loop_round_limits
+    from ouroboros.credit_admission_evidence import HOST_REFUSAL
+    from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, call_llm_with_retry
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from ouroboros.transport_custody import single_physical_send
+
+    ctx, gateway, owner, events, _, _ = main_call
+    root = ctx.drive_root
+    prior_posts = int(path != "primary")
+    sent_denial = path == "fallback-after-sent-denial"
+    wire = _wire(monkeypatch, root, gateway, max_posts=prior_posts)
+    tools = _main_tools(monkeypatch, ctx, owner)
+    payer = replace(money.current_usage_scope(), root_cost_ceiling_usd=1.0)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({
+        "main": "account-b" if prior_posts else "account-a", "fallback": ["account-a", "account-b"]}))
+    if sent_denial:
+        wire.primary_problem = _DENIAL
+        # The denied model cannot be asked again this round, on any account.
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{SPARE},{THIRD}")
+        ctx.messages[:] = [row for row in ctx.messages if row["role"] not in {"assistant", "tool"}]
+    elif prior_posts:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{SPARE}")
+    spend = money.reserve_attempt(money.AttemptRequest(model="priced-fixture", provider="openai", reservation_usd=1.0,
+                                                       allow_live_fetch=False))
+    money.mark_dispatched(spend)
+    persist, frozen, claims = llm_claudexor.update_call_manifest_metadata, [], []
+
+    def late_settle(*args, **kwargs):
+        saved = persist(*args, **kwargs)
+        if kwargs["metadata"].get("creditApproval"):
+            frozen.append(gateway.uploads[-1][1])
+            assert len(wire.create_keys) == prior_posts
+            money.settle_attempt(spend, cost_usd=1.0, cost_final=True)
+        return saved
+
+    def no_reclaim(*_args, **_kwargs):
+        pytest.fail("A withheld request cannot start context compression or another model call")
+
+    monkeypatch.setattr(llm_claudexor, "update_call_manifest_metadata", late_settle)
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_pass", no_reclaim)
+    monkeypatch.setattr(loop_round_limits, "_run_emergency_address_pass", no_reclaim)
+    with money.usage_scope(payer), single_physical_send(lambda r: claims.append(r.attempt_id)):
+        text, usage, trace = _run_denial_loop(ctx, tools, events)
+        # Even a late forced refresh trying a different route in this round uses this send boundary.
+        refusal = usage["_last_llm_failure"]
+        assert call_llm_with_retry(ctx.llm, ctx.messages, THIRD if sent_denial else SPARE, [], ctx.active_effort, ctx.max_retries,
+                                   ctx.drive_logs, ctx.task_id, refusal["round"], events, usage,
+                                   model_role="fallback:1") == (None, None)
+
+    [withheld] = frozen
+    keys = [key for _payload, key in gateway.uploads]
+    assert len(keys) == prior_posts + 1 and keys[-1] == withheld
+    assert list(gateway.accepted_operations) == wire.create_keys == keys[:prior_posts]
+    assert claims == keys and not gateway.cancels
+    if prior_posts:
+        assert "creditApproval" not in wire.posts[0][1]
+    rows = {row["attempt_id"]: row for row in attempt_rows_in_start_order(root)}
+    assert rows[withheld]["state"] == "released" and rows[withheld]["physical_failure"][HOST_REFUSAL] == withheld
+    assert not rows[withheld].get("credit_admissions")
+    failure = usage["_last_llm_failure"]
+    assert failure["physical_attempt_id"] == withheld and failure["failure_code"] == HOST_DISPATCH_WITHHELD
+    assert not usage["_last_llm_retry_same_request"] and not usage.get("resource_refusal")
+    assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    if sent_denial:
+        assert [payload["model"] for payload, _ in gateway.uploads] == [ROUTE["model"], "spare-model"]
+        assert rows[keys[0]]["state"] == "settled"
+        assert [row["failure_code"] for row in usage["llm_call_refs"]] == [CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD]
+        notice = usage["terminal_provider_notice"]
+        event = prepare_terminal_send_event(
+            root, {"id": ctx.task_id, "chat_id": 1}, text, usage,
+            {"chat_id": 1, "text": text, "format": "markdown"}, presence=False, custody_audit={},
+        )
+        assert (event["role"], event["text"]) == ("system", notice)
+        assert event.get("progress_meta", {}).get("notice", {}).get("code") not in {
+            "model_content_policy_denial", "provider_server_error"}
+        assert usage["terminal_provider_cause"] == "request_not_sent"
+        headline, _, earlier = event["text"].partition("This round's failed asks:")
+        assert "host withheld the account-credit request before sending it" in headline
+        assert "Codex content-policy denial" in earlier and ROUTE["model"] in earlier
+
+
+def test_forced_credit_veto_retains_live_directive_without_refresh(tmp_path, monkeypatch):
+    from ouroboros import loop_forced_finalization
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    directive = "Include the second calibration result too."
+    incoming = queue.Queue()
+    loop, registry, ctx, _ = _forced_test_context(tmp_path, usage={"execution_id": "credit-veto"}, incoming=incoming)
+    prepare = loop_forced_finalization._forced_physical_context
+    preparations, asks = [], []
+
+    def observed_prepare(context, messages):
+        preparations.append(len(messages))
+        return prepare(context, messages)
+
+    def withhold(_llm, _messages, model, *_args, **_kwargs):
+        asks.append(model)
+        if len(asks) != 1:
+            return None, None  # the existing wire fence would reject any second pass
+        failure = {"round_id": "credit-veto:round:2", "round": 2, "model": model,
+                   "physical_attempt_id": "local-refused-attempt", "provider_not_dispatched": True,
+                   "attempt_custody_state": "released", "failure_code": HOST_DISPATCH_WITHHELD}
+        ctx.accumulated_usage.update(_last_llm_error_kind=HOST_DISPATCH_WITHHELD, _last_llm_failure=failure,
+                                     llm_call_refs=[failure])
+        incoming.put(directive)
+        return None, None
+
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", observed_prepare)
+    monkeypatch.setattr(loop, "call_llm_with_retry", withhold)
+    _, usage, trace = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="Partial result",
+                                               reason_code="round_limit")
+
+    assert len(preparations) == len(asks) == 1
+    assert len(registry._ctx._owner_directives) == 1 and directive in str(ctx.messages)
+    assert "FORCED_OWNER_REFRESH" not in str(ctx.messages)
+    assert usage["_last_llm_failure"]["physical_attempt_id"] == "local-refused-attempt"
+    assert "host withheld the account-credit request before sending it" in usage["terminal_host_notice"]
+    assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+
+
+def test_fallback_credit_veto_restores_prior_unknown_attempt(main_call, monkeypatch):
+    from ouroboros import loop, loop_llm_call, loop_transport
+    from ouroboros.credit_admission_evidence import HOST_REFUSAL
+    from ouroboros.store import StoreBusy
+    from tests._native_model_testing import _BAD, _LOST
+
+    ctx, gateway, owner, events, _, _ = main_call
+    root = ctx.drive_root
+    wire = _wire(monkeypatch, root, gateway, max_posts=2)
+    tools = _main_tools(monkeypatch, ctx, owner)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{THIRD}")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b", "fallback": ["account-a", "account-b"]}))
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a, **_kw: False)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
+                        lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: True)
+    complete, reconcile = wire.complete, loop._reconcile_transport_wait
+    transition = money._transition
+    cleared, frozen, release_refusals = [], [], []
+
+    def primary_reply(*args, **kwargs):
+        reply, dispatch = (_LOST, _BAD)[len(wire.posts) - 1]
+        route = gateway.results[-1]["route"]
+        gateway.results[-1] = {**deepcopy(reply), "route": route}
+        gateway.dispatch[-1] = dispatch
+        return complete(*args, **kwargs)
+
+    def observed_reconcile(episode, tool_ctx, **kwargs):
+        result = reconcile(episode, tool_ctx, **kwargs)
+        if episode is not None and episode.continuation_granted and kwargs["error_kind"] == "bad_request":
+            assert result is None and not tool_ctx._accumulated_usage.get("_pending_transport_outcome")
+            cleared.append(episode.outcome_custody["physical_attempt_id"])
+        return result
+
+    spend = money.reserve_attempt(money.AttemptRequest(model="priced-fixture", provider="openai", reservation_usd=1.0,
+                                                       allow_live_fetch=False))
+    money.mark_dispatched(spend)
+    persist = llm_claudexor.update_call_manifest_metadata
+
+    def settle_on_frozen_fallback(*args, **kwargs):
+        saved = persist(*args, **kwargs)
+        if kwargs["metadata"].get("creditApproval"):
+            payload, key = gateway.uploads[-1]
+            assert payload["account"]["profileId"] == "account-a" and len(wire.posts) == 2
+            frozen.append(key)
+            money.settle_attempt(spend, cost_usd=1.0, cost_final=True)
+        return saved
+
+    def refuse_fallback_release(reservation, state, **kwargs):
+        # Without a recorded release of this vetoed attempt, included-only reprepare is unavailable.
+        if state == "released" and reservation.attempt_id in frozen:
+            release_refusals.append(reservation.attempt_id)
+            raise StoreBusy("Synthetic contention writing the fallback release", reason="contention")
+        return transition(reservation, state, **kwargs)
+
+    monkeypatch.setattr(wire, "complete", primary_reply)
+    monkeypatch.setattr(loop, "_reconcile_transport_wait", observed_reconcile)
+    monkeypatch.setattr(llm_claudexor, "update_call_manifest_metadata", settle_on_frozen_fallback)
+    monkeypatch.setattr(money, "_transition", refuse_fallback_release)
+    with money.usage_scope(replace(money.current_usage_scope(), root_cost_ceiling_usd=1.0)):
+        _, usage, trace = _run_denial_loop(ctx, tools, events)
+
+    lost, bad, veto = [key for _, key in gateway.uploads]
+    assert cleared == [lost] and frozen == release_refusals == [veto]
+    assert wire.create_keys == list(gateway.accepted_operations) == [lost, bad]
+    lost_row, bad_row, veto_row = usage["llm_call_refs"]
+    assert [(row["physical_attempt_id"], row["failure_code"]) for row in (lost_row, bad_row, veto_row)] == [
+        (lost, "provider_outcome_unknown"), (bad, "bad_request"), (veto, loop_llm_call.HOST_DISPATCH_WITHHELD)]
+    assert len({row["round_id"] for row in (lost_row, bad_row, veto_row)}) == 1
+    assert veto_row["provider_not_dispatched"] is True and not veto_row["operation_id"]
+    pending = usage["_pending_transport_outcome"]
+    assert (pending["outcome"], pending["physical_attempt_id"], pending["operation_id"]) == ("unknown", lost, "op-0")
+    assert pending["attempt_end_known"] is False
+    assert pending == usage["transport_recovery"]["previous_attempt"]
+    rows = {row["attempt_id"]: row for row in attempt_rows_in_start_order(root)}
+    assert rows[lost]["state"] == rows[veto]["state"] == "unresolved"
+    assert rows[veto]["physical_failure"][HOST_REFUSAL] == veto and not gateway.cancels
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown"
+    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
 
 
 def test_model_loop_does_not_repeat_or_fallback_after_lost_credit_create(main_call, monkeypatch):

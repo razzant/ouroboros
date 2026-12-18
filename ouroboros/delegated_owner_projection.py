@@ -31,6 +31,7 @@ CARD_FACTS = "answered_card_facts"  # what an answer's own snapshot gives beyond
 AUTHORED_SOURCE = "authored_source"
 REPLY_FACTS = (REPLY_ADDRESS, "reply_beside", CARD_FACTS, AUTHORED_SOURCE)  # what a row keeps beside a Reply; presentation only
 _CARD_TEXT = "answered_card_text"  # a card's text before its answer's facts (``with_card_facts``); presentation only
+_ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # candidate suffix of a door note, not attachment evidence
 _PLAIN = {"origin_message", "initial_user", "owner_mailbox", "direct_incoming", "room_message", "marked_message"}
 _SHAPED = ("answer_input", "card", "input_source", "quiz_id", "placeholder_text")  # bytes a pointer never stands for
 _SAME_WORDS = "(Host: this message's authored words, printed above under this same stamp in this input.)"
@@ -48,8 +49,6 @@ def _door_cuts(text):
     """``text`` whole, then each beginning of it that a door's note of staged files would follow
     (``server_owner_routing.mailbox_attachment_note``, a direct turn's own): candidates for a check against the hash its
     source recorded (``copy_fields``), never a cut by themselves, since my human may write the same marker."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     note, text = "\n\n" + _ATTACHMENTS[0], str(text or "")
     yield text
     while note in text:
@@ -68,8 +67,6 @@ def _heads(text, words=None):
 
 def _closes_with_note(text):
     """Whether ``text`` ends as a door's note does (its closing marker, then the host's image lines at most)."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     _before, note, after = str(text or "").rpartition(_ATTACHMENTS[1])
     return bool(note) and not any(line.strip() and not line.startswith("[") for line in after.split("\n"))
 
@@ -85,8 +82,6 @@ def _words(text, words=None, recorded=()):
 def _noted_after(text, head, recorded=()):
     """Whether ``text`` is ``head``, another printing's whole words, then a door's note closing it: the boundary is that
     printing's length, a fact of the same recorded event; the note's form only narrows what may share."""
-    from ouroboros.safety_evidence import _ATTACHMENTS
-
     text = str(text or "")
     return (bool(head.strip()) and text.startswith(head) and (head in recorded or not _closes_with_note(head))
             and text[len(head):].startswith("\n\n" + _ATTACHMENTS[0]) and _closes_with_note(text))

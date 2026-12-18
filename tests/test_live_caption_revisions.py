@@ -264,7 +264,14 @@ def test_later_input_transcription_retains_its_provenance_without_new_authority(
     host, redirections = host_world.host, []
     if participant:
         meeting_call(host)
-    monkeypatch.setattr(loop, '_record_owner_directive', lambda _ctx, **words: redirections.append(words))
+    record_owner_directive = loop._record_owner_directive
+
+    def observed_record(ctx, **words):
+        """Note each call, then let the real recorder keep the owner row: the host's corpus is the product's."""
+        redirections.append(words)
+        record_owner_directive(ctx, **words)
+
+    monkeypatch.setattr(loop, '_record_owner_directive', observed_record)
 
     async def run():
         await host.caption('owner', 'Original words.', 'input', heard=participant, speaker_label='Participant One')
@@ -284,6 +291,13 @@ def test_later_input_transcription_retains_its_provenance_without_new_authority(
             assert source_words(later.row) is None and row_author(later.row)['kind'] == 'host'
             assert host.messages[-2]['content'] == 'Original words.'
             assert 'not a new owner message' in host.messages[-1]['content']
+            # The first words stay the one directive; the later recognition is noted on it, not recorded anew.
+            directive, = host.ctx._owner_directives
+            assert directive['source'] == 'live_call' and directive['content'] == 'Original words.'
+            revision = directive['recognition_revision']
+            assert (revision['source'], revision['msg_id'], revision['content']) == (
+                'call_transcript_revision', 'input', 'Revised recognition.')
+            assert revision['author'] == 'later recognition of the same live_call item, not a new owner message'
 
     asyncio.run(run())
 

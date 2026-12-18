@@ -207,6 +207,10 @@ _DIAGNOSTIC_INCIDENTS = {
 
 
 def _provider_incident(cause: str) -> tuple[str, str]:
+    if cause == "codex_content_policy_denied":  # a model declined the request: no outage, no provider failure
+        from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DISPLAY
+
+        return "model_content_policy_denial", CODEX_CONTENT_POLICY_DISPLAY
     if cause in _STREAM_403_CAUSES:
         from ouroboros.llm_stream import STREAM_403_WORDS
         return _STREAM_403_CAUSES[cause], STREAM_403_WORDS[cause]
@@ -230,6 +234,9 @@ def terminal_incident_view(cause: str, notice: str) -> tuple[str, dict]:
 
         row = required_book_row(notice, cause)
         return row["text"], {"notice": row["notice"]}
+    if notice and cause == "codex_content_policy_denied":  # a model's refusal in plain words; the round's record behind Details
+        code, words = _provider_incident(cause)
+        return words, fields(code, details=notice.removeprefix("⚠️ "))
     if not notice or cause not in _SERVER_CAUSES:
         return "", {}
     phrase, _, details = notice.partition("\n")

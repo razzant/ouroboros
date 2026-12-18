@@ -18,6 +18,7 @@ from ouroboros.owner_relay import words_unseen_in
 from ouroboros.owner_words import (FIELD, OWNER_SOURCES, REPLY_TARGET, _deduped, carried_owner_corpus,
                                    governing_words_for_schedule, render_owner_words)
 from ouroboros.tools.registry import ToolContext
+from tests._schedule_inputs import _owner_root
 
 LONG = ("Sasha's estimate is fine, but before you start: keep the old export path working for the finance team, "
         "write the migration as a reversible step, and only then switch the default. ") * 3 + "Do NOT ship on Friday."
@@ -90,15 +91,6 @@ def test_a_place_reply_carries_its_known_words_and_their_author_as_context_not_a
     _initialize_owner_directives(seeded, [{"role": "user", "content": "drafted"}])
     assert "not my human's words" in render_owner_words(governing_words_for_schedule(seeded)[FIELD], audience="child")
     assert not owner_words_contain(seeded, words), "a reply target is context, never the owner's order"
-
-
-def _owner_root(tmp_path, metadata=None):
-    ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data", task_id="root-1",
-                      task_metadata={"root_task_id": "root-1", "delegation_role": "root", **(metadata or {})},
-                      task_contract={"objective": "x", "delegation_role": "root"})
-    (tmp_path / "repo").mkdir(exist_ok=True)
-    (tmp_path / "data").mkdir(exist_ok=True)
-    return ctx
 
 
 @pytest.mark.parametrize("trigger", [{"run_at": "2030-01-01T00:00:00+00:00"}, {"cron": "0 9 * * 1"}])

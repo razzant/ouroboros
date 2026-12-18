@@ -28,6 +28,8 @@ from ouroboros.owner_mailbox import write_owner_message
 from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
 from ouroboros.task_results import write_task_result
+# ClaimEngine uses this fixture's real gateway captured before fake_route replaces it.
+from tests._delegated_transport_shared import _rows as _custody_rows
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import fake_route as _fake_route
 from tests.test_receptive_commit_review import TASK, _join, _notices, _parent, _produce, _read_mail, until
@@ -255,6 +257,315 @@ def test_a_settled_change_recovers_an_advisers_lost_ack_without_reposting(lost_r
     assert custody.invocation_record(a.data, token)["run_id"] == engine.runs[token][1]
     assert probes == [token, token] and len(engine.posts) == 1
     assert [row.review_record_id for row in load_state(a.data).attempts if row.paid] == [before["record_id"]]
+
+
+@pytest.fixture
+def claimed_review(session_wave, monkeypatch, tmp_path):
+    """Use the real claim HTTP adapter with the existing review fixture's catalog and answer."""
+    from ouroboros import claudexor_daemon
+    from tests.test_delegate_engine_claims import ClaimEngine
+
+    engine = ClaimEngine(tmp_path)
+    engine.create_result = "not_received"
+    engine.settle_result = (503, {})  # the original sender cannot retrieve the answer before leaving
+
+    class ClaimReviewGateway(FakeGateway):
+        store_identity = engine.store
+
+        def __init__(self):
+            super().__init__()
+            self.transport = engine.gateway()
+
+        def _request(self, *args, **kwargs):
+            return self.transport._request(*args, **kwargs)
+
+        def operations(self):
+            return self.transport.operations()
+
+        def start_run(self, request, *, idempotency_key=""):
+            return self.transport.start_run(request, idempotency_key=idempotency_key)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+        def close(self):
+            self.transport.close()
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", ClaimReviewGateway)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: ClaimReviewGateway())
+    return session_wave, engine
+
+
+def _settled_adviser(a, monkeypatch):
+    from ouroboros.tools import review_change
+
+    monkeypatch.setattr(review_change, "get_runtime_mode", lambda: "cyber_pro")
+    ask = {"root": "system_repo", "subject": "index", "goal": "Raise the value.", "scope": "change.py only",
+           "reviewers": ["first", "second"], "reason": "Hear a second view outside the vote."}
+    a.reviewer.release()
+    a.release.set()
+    with _parent(a):
+        first = _payload(review_change._handle_review_change(a.ctx, **ask))
+    until(lambda: not review_custody._ACTIVE)
+    ref = first["review_reference"]
+    before, adviser = _seat(a, ref)
+    token = _session_row(a)["pending_invocation_id"]
+    assert (before["state"], before["verdict"]["aggregate"], adviser["additional"], adviser["operation_state"]) == (
+        "settled", "PASS", True, "in_flight"), before
+    return ref, before, adviser, token
+
+
+@pytest.mark.parametrize("session_wave", ["adviser"], indirect=True)
+@pytest.mark.parametrize("case", ["author", "read-only", "short-roster", "damaged", "sender-dead", "sender-local",
+                                  "sender-unknown", "sender-lease-held"])
+def test_settled_change_only_its_addressed_author_can_resolve_the_original_adviser(claimed_review, monkeypatch, case):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from ouroboros import delegate_engine_claims as claims, review_state
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, CLAIM_RETURNED, CLAIM_SENDER
+
+    a, engine = claimed_review
+    return_lost = case in {"sender-dead", "sender-local", "sender-unknown"}
+    with monkeypatch.context() as patch:
+        if return_lost:
+            patch.setattr(claims, "_record_return", lambda *_args: None)
+        ref, before, adviser, token = _settled_adviser(a, monkeypatch)
+    start = custody.invocation_record(a.data, token)
+    assert start["state"] == "pending" and start[CLAIM]
+    if return_lost:
+        assert CLAIM_RETURNED not in start
+    else:
+        assert start[CLAIM_RETURNED] is True
+    if return_lost:
+        [issued] = _custody_rows(a.data, custody.ENGINE_CLAIM, token, task_id=TASK)
+        sender = issued[CLAIM_SENDER]
+        actual_state = review_operation.controller_state
+        measured = {"sender-dead": "dead", "sender-local": "local", "sender-unknown": "unknown"}[case]
+        if case == "sender-local":
+            assert sender == review_operation.controller_identity()
+        monkeypatch.setattr(review_operation, "controller_state", lambda identity, **kw: (
+            measured if identity == sender else actual_state(identity, **kw)))
+    if case == "short-roster":
+        def lose_counted_row(state):
+            attempt = state.attempts[-1]
+            attempt.triad_raw_results = [row for row in attempt.triad_raw_results if row["slot_id"] == "second"]
+        review_state.update_state(a.data, lose_counted_row)
+        assert [row["slot_id"] for row in load_state(a.data).attempts[-1].triad_raw_results] == ["second"]
+    elif case == "damaged":
+        (Path(start["request"]["scope"]["root"]) / "change.py").unlink()
+    probes = len(engine.settle_requests)
+    engine.settle_result = None
+    with (claims._send_lease(a.data, token) if case == "sender-lease-held" else nullcontext("")) as held:
+        assert not held
+        collector, again = _reissue(a, ref, **({"read": True} if case == "read-only" else {}))
+        _join(collector)
+    receipt = _payload(again["result"])
+    record, seat = _seat(a, ref)
+    assert record["rows"][0] == before["rows"][0] and record["verdict"]["quorum"] == before["verdict"]["quorum"]
+    assert receipt["aggregate"] == "PASS" and receipt["record_id"] == before["record_id"]
+    assert seat["operation_id"] == adviser["operation_id"]
+    assert [key for key, *_ in engine.creates] == [token] and not engine.cancels
+    assert [row.review_record_id for row in load_state(a.data).attempts if row.paid] == [before["record_id"]]
+    if case in {"author", "sender-dead"}:
+        assert engine.settle_requests[probes:] == [(token, None)] and engine.pending[token]["sealed"]
+        assert custody.invocation_record(a.data, token)["state"] == "failed_definite"
+        code = (start.get(CLAIM_FAILURE) or {}).get("code") or "engine_claim_refused"
+        assert (seat["status"], seat["operation_state"], seat["failure_code"]) == ("error", "settled", code)
+        claim = seat["failure_details"]["claim_resolution"]
+        assert (claim["status"], claim["cost_kind"]) == ("refused", "unknown")
+        assert receipt["cost"] == {"usd": 0.0, "unknown": False} and receipt["wave_cost"]["unknown"] is True
+    else:
+        assert engine.settle_requests[probes:] == [(token, True)] and not engine.pending[token]["sealed"]
+        assert custody.invocation_record(a.data, token)["state"] == "pending" and seat["operation_state"] == "in_flight"
+        if case == "damaged":
+            assert "recorded checkout is unavailable" in receipt["collection_gap"]
+
+
+@pytest.mark.parametrize("session_wave", ["adviser"], indirect=True)
+def test_addressed_adviser_recollects_a_closed_empty_claim_after_a_panel_save_gap(claimed_review, monkeypatch):
+    import httpx
+
+    from ouroboros import review_ledger
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+
+    a, engine = claimed_review
+
+    def lose_issue_reply(_key):
+        raise httpx.ReadTimeout("the issue reply was lost before any create")
+
+    engine.after_issue = lose_issue_reply
+    ref, before, adviser, token = _settled_adviser(a, monkeypatch)
+    start = custody.invocation_record(a.data, token)
+    assert start["state"] == "pending" and start[CLAIM] is None and start[CLAIM_RETURNED] is True
+    assert engine.claim_requests == ["/v2/start-claims/runs"] and not engine.creates and not engine.settle_requests
+    skipped = []
+
+    def lose_panel_save(_root, record_id, outcomes, **_kwargs):
+        assert record_id == before["record_id"]
+        skipped.extend(outcomes)
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_ledger, "settle_from_collected", lose_panel_save)
+        collector, _ = _reissue(a, ref)
+        _join(collector)
+    [lost] = skipped
+    assert (lost["operation_id"], lost["operation_state"], lost["failure_code"]) == (
+        adviser["operation_id"], "not_dispatched", "engine_claim_not_issued")
+    closed = custody.invocation_record(a.data, token)
+    assert closed["state"] == "failed_definite" and not closed["run_id"]
+    assert _seat(a, ref)[1] == adviser, "the invocation closed before the adviser result was saved"
+
+    gateway_count = len(FakeGateway.instances)
+    collector, again = _reissue(a, ref)
+    _join(collector)
+    receipt = _payload(again["result"])
+    record, seat = _seat(a, ref)
+    assert (receipt["aggregate"], receipt["record_id"], seat["operation_id"],
+            seat["operation_state"], seat["failure_code"]) == (
+        "PASS", before["record_id"], adviser["operation_id"], "not_dispatched", "engine_claim_not_issued")
+    assert record["rows"][0] == before["rows"][0] and record["verdict"]["quorum"] == before["verdict"]["quorum"]
+    assert receipt["cost"] == {"usd": 0.0, "unknown": False}
+    assert custody.invocation_record(a.data, token) == closed and len(FakeGateway.instances) == gateway_count
+    assert engine.claim_requests == ["/v2/start-claims/runs"] and not engine.creates and not engine.settle_requests
+    assert not engine.lookups and not engine.cancels and not engine.pending[token]["sealed"]
+
+
+@pytest.mark.parametrize("session_wave", ["adviser"], indirect=True)
+@pytest.mark.parametrize("fault", ["read-before-merge", "write-after-merge"])
+@pytest.mark.parametrize("read", [False, True], ids=["author", "read-only"])
+def test_addressed_adviser_returns_its_answer_even_when_the_settled_ledger_cannot_save(claimed_review, monkeypatch, fault, read):
+    from ouroboros import review_frames, review_ledger, review_waiting
+
+    a, engine = claimed_review
+    engine.create_result = "lost"  # accepted already, but the original sender never got the handle
+    ref, before, adviser, token = _settled_adviser(a, monkeypatch)
+    original = engine.pending[token]
+    run_id = engine.commands[original["job"]]["run"]
+    engine.settle_result = None
+    detail = FakeGateway.detail
+    answer = json.loads(detail["primaryOutput"]["text"])
+    answer.update(change_clean=False, change=[{"item": "code_quality", "verdict": "FAIL",
+                                              "severity": "critical", "reason": SESSION_ANSWER}])
+    monkeypatch.setattr(FakeGateway, "detail", {**detail, "primaryOutput": {"text": json.dumps(answer)}})
+    ledger = ledger_root(a.ctx)
+    path = review_ledger.record_path(ledger, before["record_id"])
+    saved_bytes = path.read_bytes()
+    attempt = load_state(a.data).attempts[-1]
+    read_json, write = review_ledger._read_json, review_ledger.write_text_atomic
+    faults, released = [], []
+    probes = len(engine.settle_requests)
+
+    def read_record(target, **kwargs):
+        if target == path and not faults and any(run_id in gw.run_gets for gw in FakeGateway.instances):
+            faults.append(fault)
+            raise PermissionError("injected adviser ledger read failure")
+        return read_json(target, **kwargs)
+
+    def write_record(target, text, *args, **kwargs):
+        if target == path:
+            assert SESSION_ANSWER in text, "the locked merge had the actual adviser answer"
+            faults.append(fault)
+            raise OSError("injected adviser ledger write failure")
+        return write(target, text, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if fault == "read-before-merge":
+            patch.setattr(review_ledger, "_read_json", read_record)
+        else:
+            patch.setattr(review_ledger, "write_text_atomic", write_record)
+        patch.setattr(review_frames, "release_recorded_frames", lambda *_: released.append(True))
+        patch.setattr(review_waiting, "publish_delivery", lambda *_a, **_kw: pytest.fail("preview must not certify delivery"))
+        collector, result = _reissue(a, ref, read=read)
+        _join(collector)
+
+    assert faults == [fault] and not released and a.ctx._left_review_wait is None
+    preview = _payload(result["result"])
+    assert preview["durable"] is False and any(s.startswith("review_ledger_unwritten:") for s in preview["degraded_reasons"])
+    assert preview["review_reference"] == ref and preview["review_wave_id"] == before["review_wave_id"]
+    assert (preview["state"], preview["aggregate"], preview["quorum"]) == ("settled", "PASS", before["verdict"]["quorum"])
+    seat = next(row for row in preview["rows"] if row["seat_id"] == "second")
+    assert (seat["operation_id"], seat["status"]) == (adviser["operation_id"], "responded")
+    assert seat["outcome"]["source_ref"]["call_id"] == f"{adviser['operation_id']}_response"
+    assert seat["answers"]["change"]["verdict"] == "FAIL"
+    assert SESSION_ANSWER in json.dumps(preview["findings"]["additional_findings"])
+    assert preview["cost"] == {"usd": 0.0, "unknown": False}
+    assert preview["wave_cost"] == {"usd": before["cost"]["usd"], "unknown": True}
+    assert preview["continuable_seats"] == [] and "same reference again at $0" in preview["collection_gap"]
+    assert path.read_bytes() == saved_bytes and load_state(a.data).attempts[-1].triad_raw_results == attempt.triad_raw_results
+    assert custody.invocation_record(a.data, token)["run_id"] == run_id
+    if read:
+        assert engine.settle_requests[probes:] == [(token, True)] and not original["sealed"]
+
+    collector, result = _reissue(a, ref, read=read)
+    _join(collector)
+    retry = _payload(result["result"])
+    saved, late_seat = _seat(a, ref)
+    assert retry.get("durable") is not False and not retry.get("collection_gap")
+    assert (retry["state"], retry["aggregate"]) == ("settled", "PASS")
+    assert retry["review_reference"] == ref and retry["cost"] == preview["cost"] and retry["wave_cost"] == preview["wave_cost"]
+    assert saved["rows"][0] == before["rows"][0] and saved["verdict"]["quorum"] == before["verdict"]["quorum"]
+    assert late_seat["operation_id"] == adviser["operation_id"] and late_seat["answers"] == seat["answers"]
+    assert SESSION_ANSWER.encode() in review_ledger.read_source(ledger, TASK, review_ledger.seat_text_source(late_seat))
+    assert [key for key, *_ in engine.creates] == [token] and len(engine.commands) == 1 and not engine.cancels
+    assert [row.review_record_id for row in load_state(a.data).attempts if row.paid] == [before["record_id"]]
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["open-claim", "accepted"])
+def test_addressed_change_only_observes_a_claim_whose_original_checkout_is_damaged(claimed_review, accepted):
+    from pathlib import Path
+
+    from ouroboros.delegate_invocation import CLAIM_RETURNED
+    from ouroboros.review_ledger import seat_open
+
+    a, engine = claimed_review
+    if accepted:
+        engine.create_result = "lost"
+    reference = _leave(a)
+    a.reviewer.release()
+    a.release.set()
+    until(lambda: _notices(a, "change"))
+    until(lambda: not review_custody._ACTIVE and not [op for op in review_operation._LIVE.values() if op.task_id == TASK])
+    _read_mail(a)
+    sender_row = _session_row(a)
+    token = sender_row["pending_invocation_id"]
+    start = custody.invocation_record(a.data, token)
+    before, seat = _seat(a, reference)
+    assert start[CLAIM_RETURNED] is True and start["state"] == "pending"
+    assert start["operation_id"] == sender_row["operation_id"] == seat["operation_id"]
+    # The wait left an open ledger row; the original POST and sender return prove handoff, not its display state.
+    assert before["state"] == "pending" and seat_open(seat)
+    assert engine.creates == [(token, engine.store, start["request"])]
+    original = engine.pending[token]
+    assert not original["sealed"] and bool(original["job"]) is accepted
+    missing = Path(start["request"]["scope"]["root"]) / "change.py"
+    assert str(missing.parent) == before["subject"]["checkout"] and missing.parent != a.repo
+    missing.unlink()
+    probes = len(engine.settle_requests)
+    engine.settle_result = None
+
+    collector, reply = _reissue(a, reference)
+    _join(collector)
+    receipt = _payload(reply["result"])
+    record, final = _seat(a, reference)
+    saved = custody.invocation_record(a.data, token)
+    assert receipt["record_id"] == before["record_id"] and final["operation_id"] == seat["operation_id"]
+    assert engine.settle_requests[probes:] == [(token, True)] and not engine.pending[token]["sealed"]
+    assert [key for key, *_ in engine.creates] == [token] and not engine.cancels and not missing.exists()
+    if accepted:
+        run_id = engine.commands[original["job"]]["run"]
+        assert (saved["state"], saved["run_id"]) == ("started", run_id)
+        assert {run for gateway in FakeGateway.instances for run in gateway.run_gets} == {run_id}
+        assert (record["state"], record["verdict"]["aggregate"], final["status"]) == ("settled", "PASS", "responded")
+        assert len(engine.commands) == 1
+    else:
+        assert saved == start and record["state"] == "pending" and seat_open(final)
+        assert not engine.commands and not any(gateway.run_gets for gateway in FakeGateway.instances)
+        assert "review_subject_unavailable" in receipt["collection_gap"]
 
 
 @pytest.mark.parametrize("surface", ["change", "commit"])
@@ -708,15 +1019,359 @@ def test_a_cold_continuation_lookup_says_only_the_gap_of_a_start_proven_its_own(
 
     monkeypatch.setattr(custody, "invocation_record", lambda *_a: start)
     monkeypatch.setattr(review_session_custody, "review_recovery_facts", verify)
-    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a: (None, SimpleNamespace(close=lambda: closed.append(1))))
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: (None, SimpleNamespace(close=lambda: closed.append(1))))
     monkeypatch.setattr(delegate_accepted, "recover", lambda *_a: (None, {"reason": "not_found", "lookup": "by key"}))
     request = SimpleNamespace(task_id="task-1", surface="multi_model_review", session_root=str(tmp_path), reconciliation_identity={})
     row = {"operation_id": "op-1", "operation_state": "in_flight",
            "pending_invocation_id": "inv-1", "usage": {"review_source_delivery": {"prompt_cache_ttl": "1h"}}}
-    bound, actor = review_session_custody.lookup_recorded_review_start(
+    bound, actor = review_session_custody.lookup_recorded_continuation_start(
         tmp_path, request, SimpleNamespace(slot_id="t1", model="m"), row, "inv-1")
     assert not bound and (actor.operation_state, actor.operation_id) == ("custody_lost", "op-1")
     assert (actor.usage["custody_state"], actor.usage["pending_invocation_id"]) == (START_UNBOUND, "inv-1")
     assert actor.usage["review_source_delivery"] == (
         {"prompt_cache_ttl": "1h", "service_gap": "scratch_unavailable"} if owned else {"prompt_cache_ttl": "1h"})
     assert closed == ([1] if owned else []) and "/private/seat" not in json.dumps(actor.usage)
+
+
+@pytest.mark.parametrize("case", ["sender_exited", "sender_returned", "sender_alive", "sender_unknown", "paused", "read_only",
+                                  "unattended", "accepted_while_paused", "empty_slot", "no_producer_receipt", "legacy_engine",
+                                  "damaged_reader_miss", "damaged_reader_accepts"])
+def test_recorded_review_collection_resolves_only_the_admitted_exact_claim(tmp_path, forbid_effects, monkeypatch, case):
+    """The real frozen-seat collector reads a saved START, not a fresh review. Mock only the engine and PID evidence.
+
+    An alive panel controller (except in the unattended case) can outlive the distinct sender of the exact START.
+    A lookup-only error forbids another create, not the author's resolution of that claim.
+    """
+    from dataclasses import asdict
+
+    from ouroboros import claudexor_daemon, delegate_invocation as inv, execution_domain, owner_pause
+    from ouroboros.gateways import claudexor_start_claims as wire
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY, observe_recorded_review_start
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools.review_change_custody import collect_recorded_commit_actor
+    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
+
+    token, operation = "original-invocation", "original-review-operation"
+    ctx = _ctx(tmp_path)
+    request = ReviewRequest(task_id=COLLECT_TASK, surface=SURFACE, goal="Read the original subject",
+                            session_root=str(tmp_path), retry_key="original-wave")
+    slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=COLLECT_TASK)
+    binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+    persist_call(tmp_path, task_id=COLLECT_TASK, call_id=f"{operation}_prompt", call_type="review_prompt",
+                 payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+    sender, panel = {"pid": 10101, "session": "sender"}, {"pid": 10102, "session": "panel"}
+    sender_state = {"sender_alive": "alive", "sender_returned": "alive", "sender_unknown": "unknown"}.get(case, "dead")
+    panel_state = "dead" if case == "unattended" else "alive"
+    monkeypatch.setattr(review_operation, "controller_state", lambda identity: (
+        sender_state if identity == sender else panel_state if identity == panel else "unknown"))
+    row = {"slot_id": slot.slot_id, "operation_id": operation, "pending_invocation_id": token,
+           "model": slot.model, "route": slot.route.value, "operation_state": "in_flight",
+           "usage": {"review_controller": panel}, "late_result_pending": True, "recovery_binding": binding}
+    ctx._review_frozen_rows = {SURFACE: {slot.slot_id: row}}
+    ctx._review_read_only = case == "read_only"
+    write_task_result(tmp_path, COLLECT_TASK, "running", root_task_id=COLLECT_TASK, task_attempt=1)
+
+    engine = ClaimEngine(tmp_path)
+    engine.support = case != "legacy_engine"
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    if not engine.support:
+        monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, engine.gateway()))
+    body = {"prompt": "The exact paid question", "primaryHarness": "some-route", "harnesses": ["some-route"],
+            "scope": {"kind": "project", "root": str(tmp_path)}, "authPreference": "subscription", "mode": "ask", "access": "readonly"}
+    assert custody.record_start_requested(tmp_path, task_id=COLLECT_TASK, root_task_id=COLLECT_TASK,
+        invocation_id=token, idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=SURFACE,
+        request=body, route="some-route", daemon_store_id=engine.store, source=f"review_substrate:{SURFACE}",
+        **({inv.MODE: True, inv.CLAIM_SENDER: sender} if engine.support else {}))
+    if engine.support and case != "empty_slot":
+        with engine.gateway() as gateway:
+            claim = wire.issue(gateway, wire.RUN, None, body, token)
+        claim.pop("state")
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": token, "task_id": COLLECT_TASK, inv.CLAIM: claim})
+    if case == "sender_returned":
+        [requested] = _custody_rows(tmp_path, custody.START_REQUESTED, token, task_id=COLLECT_TASK, operation_id=operation)
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM_RETURNED, {"invocation_id": token, "task_id": COLLECT_TASK,
+            "request_event_id": requested["event_id"],
+            inv.CLAIM: claim, inv.CLAIM_RETURNED: True, inv.CLAIM_SENDER: sender})
+    if case not in {"no_producer_receipt", "unattended"}:
+        actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", operation_id=operation,
+            operation_state="in_flight", late_result_pending=True, error="Create reply unavailable",
+            failure_code=REVIEW_START_LOOKUP_ONLY, recovery_binding=binding)
+        persist_call(tmp_path, task_id=COLLECT_TASK, call_id=f"{operation}_error", call_type="review_error",
+                     payload={"producer_outcome": asdict(actor), "usage": {"pending_invocation_id": token}},
+                     manifest={"review_operation_binding": binding, "producer_complete": True})
+    if case in {"paused", "accepted_while_paused"}:
+        owner_pause.install_fence(tmp_path, COLLECT_TASK, request_id="claim-recovery-paused")
+    if case in {"accepted_while_paused", "damaged_reader_accepts"}:
+        job = engine.pending[token]["job"] = engine.accept(token, body, state="running")
+
+    def collect():
+        if case.startswith("damaged_reader_"):
+            return asdict(observe_recorded_review_start(tmp_path, request, slot, row, usage_ctx=ctx,
+                                                       subject_error="the frozen checkout is unavailable"))
+        if case == "unattended":
+            return review_operation.collect_recorded_review_actor(tmp_path, task_id=COLLECT_TASK, surface=SURFACE,
+                row=row, retry_key=request.retry_key, unattended=True)
+        return collect_recorded_commit_actor(ctx, SURFACE, slot.slot_id, request.retry_key)
+
+    observed = collect()
+    saved = custody.invocation_record(tmp_path, token)
+    assert observed["operation_id"] == operation
+    assert not engine.creates and not engine.cancels
+    if case in {"sender_exited", "sender_returned", "empty_slot", "no_producer_receipt"}:
+        assert saved["state"] == "failed_definite" and not saved["run_id"]
+        if case == "empty_slot":
+            assert not engine.settle_requests and observed["operation_state"] == "not_dispatched"
+            assert observed["failure_code"] == "engine_claim_not_issued"
+        else:
+            assert engine.settle_requests == [(token, None)] and engine.pending[token]["sealed"]
+            assert observed["operation_state"] == "settled" and observed["failure_code"] == "engine_claim_refused"
+            assert observed["usage"]["claim_resolution"]["cost_kind"] == "unknown"
+    elif case in {"accepted_while_paused", "damaged_reader_accepts"}:
+        assert engine.settle_requests == [(token, True)] and not engine.pending[token]["sealed"]
+        assert (saved["state"], saved["run_id"]) == ("started", engine.commands[job]["run"])
+        assert observed["operation_state"] == "in_flight" and observed["usage"]["delegated_run_id"] == saved["run_id"]
+    elif case == "damaged_reader_miss":
+        assert engine.settle_requests == [(token, True)] and not engine.lookups and not engine.pending[token]["sealed"]
+        assert saved["state"] == "pending" and observed["operation_state"] == "in_flight"
+        assert observed["failure_code"] == "review_subject_unavailable" and observed["usage"]["engine_claim"] == "unknown"
+    elif case == "legacy_engine":
+        assert not engine.claim_requests and [lookup[1] for lookup in engine.lookups] == [token]
+        assert saved["state"] == "pending" and observed["failure_code"] == REVIEW_START_LOOKUP_ONLY
+    else:
+        assert engine.settle_requests == [(token, True)] and not engine.pending[token]["sealed"]
+        assert saved["state"] == "pending" and observed["operation_state"] == "in_flight"
+
+
+@pytest.mark.parametrize("reset_at,ending", [
+    pytest.param("2026-12-14T22:30:00Z", "closed", id="dated-closed"),
+    pytest.param("2026-12-14T22:30:00Z", "refused", id="dated-reconciled"),
+    pytest.param("", "closed", id="undated-closed"),
+    pytest.param("", "unknown", id="claim-still-unavailable"),
+    pytest.param("", "accepted", id="claim-accepted-unretained"),
+    pytest.param("", "plan-refused", id="closed-plan-keeps-prompt-page"),
+    pytest.param("", "plan-unknown", id="pending-plan-keeps-transport-status"),
+])
+def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path, monkeypatch, reset_at, ending):
+    """A real HTTP 429 supplies the reset; cold collection of an unresolved claim can still report its status
+    when the sender's settlement failed with a status-less exception and no producer outcome was retained."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    import httpx
+
+    from ouroboros import claudexor_daemon, delegate_engine_claims as claims, delegate_invocation as inv, owner_pause
+    from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.review_execution import ReviewRouteKind, ReviewRouteUnavailable
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+    from ouroboros.review_session_custody import lookup_recorded_continuation_start, recover_review_start
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+    from ouroboros.tools.review_change_custody import collect_recorded_commit_actor, repair_held_attempts
+    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests.test_review_operation_collection import SURFACE, TASK as COLLECT_TASK, _ctx
+
+    close_during_send = ending in {"closed", "plan-refused"}
+    surface = "plan_review" if ending.startswith("plan-") else SURFACE
+    token, operation, code = "quota-invocation", "quota-review-operation", "subscription_window_exhausted"
+    ctx, engine = _ctx(tmp_path), ClaimEngine(tmp_path)
+    request = ReviewRequest(task_id=COLLECT_TASK, surface=surface, goal="Read the original subject",
+                            session_root=str(tmp_path), retry_key="quota-wave")
+    slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id=COLLECT_TASK)
+    binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+    persist_call(tmp_path, task_id=COLLECT_TASK, call_id=f"{operation}_prompt", call_type="review_prompt",
+                 payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+    row = {"slot_id": slot.slot_id, "model": slot.model, "route": slot.route.value, "operation_id": operation,
+           "pending_invocation_id": token, "operation_state": "in_flight", "late_result_pending": True,
+           "recovery_binding": binding}
+    ctx._review_frozen_rows = {SURFACE: {slot.slot_id: row}}
+    write_task_result(tmp_path, COLLECT_TASK, "running", root_task_id=COLLECT_TASK, task_attempt=1)
+    attempt = CommitAttemptRecord("2026-12-14T10:00:00Z", "candidate", "reviewing", task_id=COLLECT_TASK, attempt=1,
+                                  paid=True, scope_raw_result={"raw_results": [row]})
+    update_state(tmp_path, lambda state: state.record_attempt(attempt))
+
+    body = {"prompt": "Review this candidate", "primaryHarness": "some-route", "harnesses": ["some-route"],
+            "scope": {"kind": "project", "root": str(tmp_path)}, "authPreference": "subscription", "mode": "ask", "access": "readonly"}
+    delivery = {}
+    if ending == "plan-refused":
+        from ouroboros.review_execution import SessionInvocation
+        from ouroboros.review_session_preparation import prepare_review_session_request
+
+        invocation = SessionInvocation(task_id=COLLECT_TASK, surface=surface, slot_id=slot.slot_id, timeout_sec=90,
+                                       instructions="Read the plan.", source_delivery=delivery)
+        route = SimpleNamespace(route_id="some-route", model="reviewer", effort="high", profile_id="")
+        body = prepare_review_session_request(invocation, route, prompt="ROOM ROW " * 1_000, root=str(tmp_path),
+            thread_id="", schema_asked=False, source_root=tmp_path, input_limit={"prompt_budget": 4_000})
+        assert delivery["turn_sources"]["prompt"] and "ROOM ROW" not in body["prompt"]
+    engine.before_create_reply = lambda *_: httpx.Response(429, json={
+        "code": code, "message": "Window spent", **({"context": {"resetsAt": reset_at}} if reset_at else {})})
+    if not close_during_send:
+        engine.settle_result = (503, {})  # the original sender records the failure, but gets no closure yet
+    source = SimpleNamespace(task_id=COLLECT_TASK, root_task_id=COLLECT_TASK, drive_root=tmp_path)
+    with engine.gateway() as gateway:
+        assert custody.record_start_requested(tmp_path, task_id=COLLECT_TASK, root_task_id=COLLECT_TASK,
+            invocation_id=token, idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=surface,
+            request=body, route="some-route", daemon_store_id=engine.store, source=f"review_substrate:{surface}",
+            work_order_source_request=delivery,
+            **claims.opt_in(gateway))
+        with pytest.raises(ClaudexorUnavailable) as failure:
+            owner_pause.run_operation(source, claims.armed(tmp_path, token, COLLECT_TASK,
+                lambda: gateway.start_run(body, idempotency_key=token), first=True, required=True))
+    if close_during_send:
+        assert isinstance(failure.value, ClaudexorSubscriptionWindowExhausted)
+        assert (failure.value.code, failure.value.status_code, failure.value.reset_at) == (code, 429, reset_at)
+    else:
+        assert failure.value.code == "engine_claim_unsettled"
+        assert not failure.value.status_code
+    saved = custody.invocation_record(tmp_path, token)
+    assert saved["state"] == ("failed_definite" if close_during_send else "pending")
+    assert saved[inv.CLAIM_FAILURE] == {"code": code, "status_code": 429, **({"reset_at": reset_at} if reset_at else {})}
+
+    custody._CUSTODY.clear()  # recover from durable request, failure and claim, not the live exception or run cache
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    if ending == "plan-unknown":
+        from ouroboros.plan_record import empty_record, participant_patch
+        from ouroboros.tools.plan_review import render_record
+        from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+        seat = {**row, "seat_id": slot.slot_id, "status": "pending"}
+        pending = collect_plan_participant(tmp_path, COLLECT_TASK, {"retry_key": request.retry_key}, seat, usage_ctx=ctx)
+        facts = plan_participant_observation(pending)
+        update = participant_patch(seat, facts)
+        assert set(update) == {"error"} and update["error"].startswith("Recorded transport status 429. ")
+        assert not participant_patch({**seat, **update}, facts)
+        assert not participant_patch({**seat, "operation_id": "a later operation"}, facts)
+        assert not participant_patch({**seat, "status": "answered"}, facts)
+        ask = {"ask_id": "a1", "revision": None, "participants": [{**seat, **update}]}
+        assert "dispatch not confirmed (Recorded transport status 429." in render_record({**empty_record(), "asks": [ask]}, {})
+        assert engine.creates == [(token, engine.store, body)]
+        return
+    if ending == "plan-refused":
+        from ouroboros.plan_record import participant_patch
+        from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+
+        actor, disposition = review_operation._observe_delegated_review(tmp_path, request, slot, row, operation)
+        assert (disposition, actor.operation_state, actor.failure_code) == (review_operation.COLLECTED, "settled", code)
+        assert not actor.usage.get("delegated_run_id")
+        assert actor.usage["review_source_delivery"]["turn_sources"] == delivery["turn_sources"]
+        projected = _plan_row_from_actor(asdict(actor), slot)
+        seat = {"status": "pending", "room_delivery": {"conversation_rows": 1, "conversation_inline_rows": 1}}
+        assert participant_patch(seat, {"status": "failed", "prompt_paged": projected["prompt_paged"]})["room_delivery"] == {
+            "conversation_rows": 1, "conversation_inline_rows": 0, "prepared_inline_rows": 1}
+        assert engine.creates == [(token, engine.store, body)] and engine.settle_requests == [(token, None)]
+        return
+    if ending in {"accepted", "unknown"}:
+        if ending == "accepted":
+            engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "original-job"}})
+        for _ in range(2):
+            actor = collect_recorded_commit_actor(ctx, SURFACE, slot.slot_id, request.retry_key)
+            assert actor["error"].startswith("Recorded transport status 429. "), actor
+            assert actor["error"].count("Recorded transport status") == 1
+            assert (actor["operation_state"], actor["usage"]["engine_claim"]) == (
+                ("custody_lost", "accepted") if ending == "accepted" else ("in_flight", "unknown"))
+        assert custody.invocation_record(tmp_path, token)["state"] == "pending"
+        assert engine.creates == [(token, engine.store, body)] and not engine.cancels
+        return
+    engine.settle_result = None
+    actor = collect_recorded_commit_actor(ctx, SURFACE, slot.slot_id, request.retry_key)
+    assert (actor["operation_state"], actor["failure_code"], actor.get("reset_at", "")) == ("settled", code, reset_at)
+    assert not actor["error"].startswith("Recorded transport status")
+    assert actor["failure_details"]["claim_resolution"]["cost_kind"] == "unknown"
+    observed_settles = list(engine.settle_requests)
+    assert observed_settles == [(token, None)] * (1 if close_during_send else 2)
+
+    bound, lookup = lookup_recorded_continuation_start(tmp_path, request, slot, row, token)
+    assert not bound and (lookup.operation_state, lookup.failure_code, lookup.reset_at) == ("settled", code, reset_at)
+    with pytest.raises(ReviewRouteUnavailable) as recovered:
+        recover_review_start(custody, tmp_path, token, COLLECT_TASK, SURFACE, slot_id=slot.slot_id, operation_id=operation)
+    assert (recovered.value.code, recovered.value.reset_at, recovered.value.engine_claim) == (code, reset_at, "refused")
+
+    repair_held_attempts(tmp_path, load_state(tmp_path))  # the checkout's maintenance repair, with no producer outcome
+    repaired = load_state(tmp_path).attempts[-1].scope_raw_result["raw_results"][0]
+    assert (repaired["operation_state"], repaired["failure_code"], repaired.get("reset_at", "")) == ("settled", code, reset_at)
+    saved = custody.invocation_record(tmp_path, token)
+    assert saved["state"] == "failed_definite" and saved[inv.RECEIPT]["status"] == "refused"
+    assert engine.settle_requests == observed_settles and engine.creates == [(token, engine.store, body)]
+    assert not engine.commands and not engine.cancels
+
+
+def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_settles(tmp_path, monkeypatch):
+    """A lost create left a Plan seat awaiting dispatch beside its recorded transport status. A later read of the same
+    operation's claim binds the run while it still runs (``pending_claim_observation``): the seat takes the binding,
+    drops the start's diagnostic and stays pending. It never replaces another operation, a settled or unknown outcome
+    or another run, and the run's own settlement still lands. A sibling's later callback that replays custody's earlier
+    in-flight copy of the seat neither unbinds the run nor restores the start's diagnostic."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from ouroboros import plan_record
+    from ouroboros.plan_record import awaits_dispatch, empty_record, participant_patch
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_records import ReviewActorRecord, ReviewSlot
+    from ouroboros.review_session_usage import bound_run_pending
+    from ouroboros.tools.plan_ask import reply_facts_from_row, settle_released_reply
+    from ouroboros.tools.plan_review import render_record
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
+
+    operation = "bound-review-operation"
+    slot = ReviewSlot(slot_id="seat", model="some-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    stale = "Recorded transport status 429. The engine has not decided this start yet."
+    seat = {"seat_id": slot.slot_id, "model": slot.model, "route": slot.route.value, "status": "pending",
+            "operation_id": operation, "pending_invocation_id": "bound-invocation", "operation_state": "in_flight",
+            "late_result_pending": True, "error": stale}
+    ask = {"ask_id": "a1", "revision": None, "retry_key": "bound-wave"}
+
+    def shown(participant):
+        return render_record({**empty_record(), "asks": [{**ask, "participants": [participant]}]}, {})
+
+    def still_running(_root, *, row, **_kw):  # the claim's settlement bound the run; its outcome is not available yet
+        return asdict(bound_run_pending(review_custody._frozen_actor(row, slot), "run-1", {}, lookup_only=True))
+
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", still_running)
+    assert awaits_dispatch(seat) and f"dispatch not confirmed ({stale})" in shown(seat)
+    facts = plan_participant_observation(collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None))
+    assert participant_patch(seat, facts) == {"delegated_run_id": "run-1", "error": ""}
+    bound = {**seat, **participant_patch(seat, facts)}
+    assert bound["status"] == "pending" and not awaits_dispatch(bound)
+    assert "dispatch not confirmed" not in shown(bound) and "Recorded transport status" not in shown(bound)
+    assert not participant_patch(bound, facts)  # a repeat writes nothing
+    assert collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None) is None  # nothing new to deliver
+    for other in ({"operation_id": "a later operation"}, {"status": "answered"}, {"unresolved": True},
+                  {"settlement_deferred": True}, {"delegated_run_id": "run-0"}):
+        assert not participant_patch({**seat, **other}, facts), other
+
+    # Recorded: the seat's own callback left it in flight, the free read bound its run, then a sibling settles.
+    sibling = ReviewSlot(slot_id="sibling", model="other-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    sibling_seat = {"seat_id": sibling.slot_id, "model": sibling.model, "route": sibling.route.value, "status": "pending",
+                    "operation_id": "sibling-operation"}
+    plan_record.append_ask(tmp_path, "task-1", {**ask, "participants": [seat, sibling_seat]})
+    plan_record.update_participant(tmp_path, "task-1", ask_id="a1", seat_id=slot.slot_id, facts=facts, retry_key="bound-wave")
+    in_flight = ReviewActorRecord(slot.slot_id, slot.model, "error", error=stale, operation_id=operation,
+                                  operation_state="in_flight", late_result_pending=True)
+    failed = ReviewActorRecord(sibling.slot_id, sibling.model, "error", error="run ended failed",
+                               operation_id="sibling-operation", failure_code="run_failed")
+    settle_released_reply(
+        SimpleNamespace(drive_root=tmp_path, task_id="task-1"), task_id="task-1", actor=failed,
+        request=SimpleNamespace(surface="plan_review", retry_key="bound-wave", reconciliation_identity={"plan_ask_id": "a1"}),
+        settled_wave={slot.slot_id: review_custody.RELEASED_UNRESOLVED, sibling.slot_id: "error"},
+        settled_actors={slot.slot_id: {"actor": in_flight, "slot": slot}, sibling.slot_id: {"actor": failed, "slot": sibling}})
+    recorded = {p["seat_id"]: p for p in plan_record.load_plan_record(tmp_path, "task-1")["asks"][0]["participants"]}
+    assert recorded[sibling.slot_id]["status"] == "failed"
+    assert {k: recorded[slot.slot_id].get(k) for k in ("status", "delegated_run_id", "error")} == {
+        "status": "pending", "delegated_run_id": "run-1", "error": ""}
+
+    reply = '{"prose": "The rollback path is missing.", "objections": [], "withdrawn": []}'
+    answer = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=reply, operation_id=operation,
+                               usage={"delegated_run_id": "run-1"})
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda _root, **_kw: asdict(answer))
+    settled = participant_patch(bound, reply_facts_from_row(
+        collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)))
+    assert (settled["status"], settled["reply"]["prose"], settled["delegated_run_id"]) == (
+        "answered", "The rollback path is missing.", "run-1")
+    assert not settled["error"]

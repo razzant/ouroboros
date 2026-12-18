@@ -323,9 +323,9 @@ def _ask_key(ask: Any) -> str:
     return str(ask.get("id") or f"{ask.get('sent')}|{ask.get('revision')}|{ask.get('at')}")
 
 
-def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None) -> None:
-    """Write under ``_held``. An engine read may update its own facts; only settlement of the same saved ask may
-    install its policy, and only its own press may change the pending choice. A terminal or stop remains durable."""
+def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None, admitted=None) -> bool:
+    """Under ``_held``, keep terminal/stop facts; reads update engine facts, only settling the same ask sets policy,
+    only its press changes pending choice. Optional ``admitted()`` can decline at the final read-to-write boundary."""
     from ouroboros.utils import atomic_write_json
 
     path = _path(str(record["invocation_id"]), root)
@@ -336,10 +336,9 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
     row = {key: value for key, value in record.items() if not str(key).startswith("_")}
     if keys is not None:
         row = {**{k: v for k, v in on_disk.items() if k not in keys}, **{k: row[k] for k in keys if k in row}}
-        if on_disk.get("state") == "terminal":
-            row.update({key: on_disk[key] for key in ("ended", "end_cause") if key in on_disk})
     if on_disk.get("state") == "terminal":
-        row["state"] = "terminal"
+        terminal_keys = ("state",) if keys is None else ("ended", "end_cause", "state")
+        row.update({key: on_disk[key] for key in terminal_keys if key in on_disk})
     row.update({key: on_disk[key] for key in _MONOTONIC_FACTS if on_disk.get(key) and not row.get(key)})
     held = _ask_key(on_disk.get("asked"))
     if held and held == record.get("_settled"):
@@ -353,6 +352,8 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
         row.update({key: on_disk[key] for key in _SNAPSHOT_KEYS if key in on_disk})
     row.pop("_intents_unknown", None)
     live, marker = row.get("state") != "terminal", _marker(root, path.stem)
+    if admitted is not None and not admitted():
+        return False
     (marker.parent if live else path.parent).mkdir(parents=True, exist_ok=True)
     if live:
         marker.touch()
@@ -361,6 +362,7 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
     atomic_write_json(path, row)
     if not live:
         marker.unlink(missing_ok=True)
+    return True
 
 
 @contextmanager
@@ -1147,13 +1149,12 @@ def accepted_job(exc: Any, store: str = "") -> Tuple[str, str, str]:
     return job, str(context.get("state") or body.get("state") or ""), relation
 
 
-def start_proven_unrun(exc: BaseException, *, recovering: bool = False) -> bool:
-    """Only the fresh gateway's local no-send or canonical non-admission receipt can retire a start.
-
-    An answer naming a job is never that proof. Recovery cannot close an earlier unknown with this call's refusal.
-    """
-    return not recovering and (getattr(exc, "unsent", False) is True
-                               or getattr(exc, "definite_refusal", False) is True) and not accepted_job(exc)[0]
+def start_proven_unrun(exc: BaseException, *, recovering: bool = False, staged: bool = True) -> bool:
+    """Only a fresh staging gateway's local no-send or canonical non-admission receipt, or a start claim's own proof
+    (``delegate_engine_claims``, on any engine, a recovery's too), can retire a start; an answer naming a job never can."""
+    claim = getattr(exc, "engine_claim", "")
+    return (claim == "refused" if claim else staged and not recovering and (
+        getattr(exc, "unsent", False) is True or getattr(exc, "definite_refusal", False) is True)) and not accepted_job(exc)[0]
 
 
 def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str = "", engine_ref: Any = None, at: Any = None) -> bool:

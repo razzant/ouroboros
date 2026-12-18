@@ -261,7 +261,7 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
     assert not extra, f"gateway.router mounts routes missing from HTTP_ENDPOINTS: {sorted(extra)}"
 
     settings_meta_fields = {
-        "custom_secret_keys", "setup_contract", "available_subagents", "policy_state", "restart_state",
+        "custom_secret_keys", "setup_contract", "available_subagents", "policy_state", "restart_state", "unreadable",
         "connections", "main_connection_choice", "known_spend_gaps", "partly_counted_spend", "effects", "tokens",
     }
     assert settings_meta_fields <= set(SettingsMeta.__annotations__)

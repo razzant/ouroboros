@@ -194,7 +194,7 @@ HOST_ROW_CLASSES = {
     "promotion_notice": ("runtime_state", 4),  # deployment refusal, stale claim, failure (including a moved branch), success
     "reminder": ("signed_words", 1),
     "remote_downgrade": ("runtime_state", 1),  # before the next body: remote choices it does not read, and what was asked to stop
-    "restart_notice": ("runtime_state", 8),  # includes the saved-for-Restart input acknowledgement
+    "restart_notice": ("runtime_state", 9),  # includes the saved-for-Restart and queued Apply acknowledgements
     "rollback_notice": ("runtime_state", 1),
     "retired_settings_notice": ("runtime_state", 2),
     "review_pool_migration_notice": ("runtime_state", 1),
@@ -217,11 +217,11 @@ HOST_ROW_CLASSES = {
     "supervisor_failure": ("no_mind", 1),
     "task_admission_notice": ("not_started", 1),  # the one-shot Swarm admission's two sites are gone
     "task_error": ("no_mind", 2),  # + the carrier's exception terminal frame (worker_chat_lane.conversation_exception_terminal)
-    "task_not_started": ("not_started", 6),  # also the two worker_chat_lane Restart-intake refusals and the carrier's typed terminal frame
+    "task_not_started": ("not_started", 7),  # includes an Apply queue refusal and the carrier's typed terminal frame
     "task_pause_notice": ("card_row", 1),
     "task_reaper_notice": ("card_row", 2),  # wedged hold and stop; the two idle-retry notices are gone
     "task_scheduled": ("card_row", 1),
-    "task_start_unconfirmed": ("not_started", 3),  # + a turn kept for Restart and a /review, each saved or not unknown
+    "task_start_unconfirmed": ("not_started", 4),  # includes an unconfirmed Apply save or return
     "taken_walk_notice": ("runtime_state", 1),  # what the engine was told of earlier delegated results, once
     "terminal_incident": ("no_mind", 2),
     "ui_hold": ("runtime_state", 1),

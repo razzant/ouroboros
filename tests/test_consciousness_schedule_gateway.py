@@ -18,6 +18,7 @@ from tests.test_consciousness_schedule_controls import (
     _Queue, _bind, _events, _once_row, _ready, _rows, _skill, _skill_row, _write,
 )
 from tests._shared import write_queue_document
+from tests._schedule_inputs import _gateway
 
 
 # --- a lifecycle action governs dispatch, not a run already admitted ---------------
@@ -139,25 +140,6 @@ def test_a_malformed_or_impossible_action_is_typed_and_writes_nothing(
 
 
 # --- the owner's buttons and the agent's tool are the same seam --------------------
-
-
-def _gateway(tmp_path):
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.schedules import (
-        api_schedules_action, api_schedules_delete, api_schedules_list, api_schedules_upsert,
-    )
-
-    app = Starlette(routes=[
-        Route("/api/schedules", endpoint=api_schedules_list, methods=["GET"]),
-        Route("/api/schedules", endpoint=api_schedules_upsert, methods=["POST"]),
-        Route("/api/schedules/{schedule_id}/action", endpoint=api_schedules_action, methods=["POST"]),
-        Route("/api/schedules/{schedule_id}", endpoint=api_schedules_delete, methods=["DELETE"]),
-    ])
-    app.state.drive_root = tmp_path
-    return TestClient(app)
 
 
 @pytest.mark.parametrize("line,notice,expected", [

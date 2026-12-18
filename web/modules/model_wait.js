@@ -1,6 +1,6 @@
 // Task-local model access recovery. The host owns waits, revisions and the
 // application of an action; this view only preserves and presents those facts.
-import { APP_SETTINGS_ORIGIN, fetchJson, fetchTaskDetailStrict, jsonPost } from './api_client.js';
+import { APP_SETTINGS_ORIGIN, apiClient, fetchJson, fetchTaskDetailStrict, jsonPost } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
 import { resourceSettingsRow } from './account_resources.js';
 import { startLogin } from './harness_accounts.js';
@@ -723,7 +723,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         if (view.editor || view.loading) return;
         view.loading = true;
         try {
-            settingsPromise ||= read('/api/settings', { cache: 'no-store', signal: readAbort.signal }).catch((error) => {
+            settingsPromise ||= apiClient.settings(readAbort.signal, read).catch((error) => {
                 settingsPromise = null; throw error;
             });
             const settings = await settingsPromise;
@@ -731,6 +731,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             if (destroyed || !view.node.isConnected || view.row.state !== 'waiting') return;
             const id = view.editorId;
             onDomWrite(() => {
+                view.error = '';
                 view.sharedFallbackLocal = settings.USE_LOCAL_FALLBACK === true || settings.USE_LOCAL_FALLBACK === 'true';
                 view.editor = createModelRolesEditor({ hostId: id, store, doc: getDoc, catalogFetch: read, readApiCatalog: read, showContext: false,
                     supportsScopes: () => settings._meta?.setup_contract?.scopedModelCatalogs === true,

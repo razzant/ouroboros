@@ -207,26 +207,50 @@ def test_review_chain_observation_is_per_run_not_final_chain_sum(tmp_path, monke
     assert len(rows) == 2  # repeated extraction/collection never re-emits a native run
 
 
-@pytest.mark.parametrize("final_failed", [False, True])
-def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, fake_route, final_failed):
+@pytest.mark.parametrize(("final_failed", "price", "subtotal", "final", "partial", "estimated"), [
+    (False, "exact", 3.0, True, False, False),
+    (True, "exact", 3.0, True, False, False),
+    (True, "unknown", 1.0, False, True, False),
+    (True, "credit-unknown", 1.0, False, True, False),
+    (True, "partial", 3.0, False, True, False),
+    (True, "estimated", 3.0, False, False, True),
+])
+def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, fake_route, final_failed,
+                                                       price, subtotal, final, partial, estimated):
     """The successor an older host recorded for a stopped seat, rejoined by the seat's slot executor with its
     retained pending token: each run of that chain reaches events once, with its own split."""
     from ouroboros import delegate_custody_usage as dcu
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
+    from ouroboros.review_records import reported_review_cost
     from ouroboros.usage_accounting import UsageScope, usage_scope
     from tests.test_review_session_continuation import _engine, accept_legacy_successor, record_legacy_successor
     from tests._review_session_route_shared import FakeGateway
     monkeypatch.setattr(dcu, "_EMITTED_SESSION_USAGE", {})
     posts = _engine(monkeypatch, stops=2 if final_failed else 1)
     get_run = FakeGateway.get_run
+    unknown_prices = {"unknown", "credit-unknown"}
+    admission = {"client": "ouroboros-" + "a" * 32, "harnessId": "codex", "profileId": "account-a", "payerId": "payer-a"}
     splits = {"run-1": SPLIT, "run-2": {**SPLIT, "cache_write_tokens": None}}
     def detail(self, run_id, **kwargs):
         result = get_run(self, run_id, **kwargs)
         result["summary"].update(inputTokenUsage=splits[run_id], inputTokens=4,
                                   outputTokens=142, cachedInputTokens=20484)
-        if final_failed and run_id == "run-2":
-            result["primaryOutput"]["text"] = "SUCCESSOR PARTIAL REVIEW NOTES"
+        if run_id == "run-2":
+            if final_failed:
+                result["primaryOutput"]["text"] = "SUCCESSOR PARTIAL REVIEW NOTES"
+            if price == "unknown":
+                result["summary"].pop("spendUsd")
+                result["attemptExecution"] = [{"processingCostBasis": {"kind": "cash"}}]
+            elif price == "credit-unknown":
+                # The engine selected a credit payer but has not got a bill; accumulator zero is not measured cash.
+                result["summary"].update(spendUsd=0)
+                result["attemptExecution"] = [{"creditAdmissions": [admission],
+                                               "usageCost": {"cashUsd": 0, "cashKnowledge": "unknown"}}]
+            elif price == "partial":
+                result["attemptExecution"] = [{"usageCost": {"cashUsd": 2.0, "cashKnowledge": "exact"}}, {}]
+            elif price == "estimated":
+                result["summary"]["spendEstimated"] = True
         return result
     monkeypatch.setattr(FakeGateway, "get_run", detail)
 
@@ -250,26 +274,37 @@ def test_actual_review_continuations_emit_each_run_once(tmp_path, monkeypatch, f
         if final_failed:
             with pytest.raises(ClaudexorUnavailable) as failure:
                 executor.execute()
+            facts = executor.failure_custody()
             assert failure.value.review_partial_output == "SUCCESSOR PARTIAL REVIEW NOTES"
             chain = failure.value.delegated_usage
-            receipt = executor.failure_custody()
-            assert receipt["delegated_run_id"] == receipt["claudexor"]["run_id"] == "run-2"
-            assert receipt["cost"] == 3 and receipt["cost_final"] is True
         else:
             result = executor.execute()
-            chain = result.usage
+            chain = facts = result.usage
             assert result.message["delegated_run_id"] == "run-2" and result.message["session_transcript"] == "[]"
+    assert facts["delegated_run_id"] == "run-2"  # the stopped predecessor is not the current execution
+    assert (facts["cost_disclosed_usd"], facts["cost_final"], facts["cost_partial"], facts["cost_estimated"]) == (
+        subtotal, final, partial, estimated)
+    assert facts["claudexor"]["run_id"] == "run-2"
+    assert bool(facts.get("credit_selection_observed")) is (price == "credit-unknown")
+    assert reported_review_cost(facts) == (subtotal if final else None)
     assert [(request, key) for request, key in posts if "continueFrom" in request] == [({"continueFrom": "run-1"}, token)]
     assert FakeGateway.lookup_requests == [({"continueFrom": "run-1"}, token)]
     assert [row["claudexor"]["run_id"] for row in usage] == ["run-1", "run-2"]
     assert [row["input_token_usage"] for row in usage] == list(splits.values())
+    successor_cash = None if price in unknown_prices else 2.0
+    assert [row["cost_disclosed_usd"] for row in usage] == [1.0, successor_cash]
     for row in usage:
         persist_review(tmp_path, row)
     assert len([row for row in events(tmp_path) if row["type"] == "llm_usage"]) == 2
-    assert len([row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]) == 2
+    booked = {row["run_id"]: row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"}
+    assert booked.keys() == {"run-1", "run-2"}
+    assert (booked["run-1"]["cost_usd"], booked["run-1"]["cost_final"]) == (1.0, True)
+    assert (booked["run-2"]["cost_usd"], booked["run-2"]["cost_final"]) == (successor_cash, price == "exact")
+    if price == "credit-unknown":
+        assert booked["run-2"]["attempt_execution"][0]["creditAdmissions"] == [admission]
     assert (chain["prompt_tokens"], chain["cached_tokens"], chain["completion_tokens"]) == (8, 40968, 284)
     assert "input_token_usage" not in chain and "usage_scope" not in chain["claudexor"]
     assert chain["claudexor"]["run_id"] == "run-2"
-    assert chain["cost"] == chain["cost_disclosed_usd"] == 3
-    assert chain["cost_final"] is True and chain["cost_partial"] is False
-    assert [row["cost"] for row in usage] == [1, 2]
+    assert chain["cost_disclosed_usd"] == subtotal
+    assert chain["cost"] == (subtotal if final else None)
+    assert [row["cost"] for row in usage] == [1, 2 if price == "exact" else None]

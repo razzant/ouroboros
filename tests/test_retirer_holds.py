@@ -259,19 +259,31 @@ def test_copy_retirement_releases_a_finished_copy_and_holds_a_live_one(tmp_path,
     root.mkdir()
     store_import.ensure_current_store(root)
     paths = {}
-    for task in ("done", "live"):
+    for task in ("done", "live", "nested", "stuck"):
         paths[task] = trees.provision_worktree(repo_dir=repo, task_id=task, worktree_root=wtroot, data_dir=root).path
         seed_result(root, task, document(task, "completed"))
-    reasons: Dict[str, str] = {}
-    report = trees.prune_orphans(worktree_root=wtroot, data_dir=root, retention_days=0, live=_probe("live"), reasons=reasons)
-    holds = maintenance_jobs.Holds()
-    for path, reason in sorted(reasons.items()):
-        holds.note(reason, path)
-    assert report["removed"] == 1 and not pathlib.Path(paths["done"]).exists() and pathlib.Path(paths["live"]).is_dir()
+    _init_repo(pathlib.Path(paths["nested"]) / "vendored")  # work no capture can take
+    remove = trees._force_rmtree
+    monkeypatch.setattr(trees, "_force_rmtree", lambda path: None if str(path) == paths["stuck"] else remove(path))
+
+    def swept():
+        reasons: Dict[str, str] = {}
+        report = trees.prune_orphans(worktree_root=wtroot, data_dir=root, retention_days=0, live=_probe("live"), reasons=reasons)
+        holds = maintenance_jobs.Holds()
+        for path, reason in sorted(reasons.items()):
+            holds.note(reason, path)
+        return report["removed"], holds
+
+    released, holds = swept()
+    assert released == 1 and not pathlib.Path(paths["done"]).exists() and pathlib.Path(paths["live"]).is_dir()
     # The copies' proof is one predicate (terminal row, negative probe, no lineage process): its hold is that predicate's name.
-    assert [(row["class"], row["count"], row["example"]) for row in holds.rows()] == [("not_proven_over", 1, str(paths["live"]))]
-    first = record_pass(root, "copy_retirement", maintenance_jobs.pass_report(report["removed"], holds))
-    assert first["released"] == 1 and first["holds"][0]["class"] == "not_proven_over"
+    # A copy kept for its work is named too, and a removal that failed stays named while this process does not try again.
+    named = [("capture_unproven", 1, str(paths["nested"])), ("not_proven_over", 1, str(paths["live"])), ("other", 1, str(paths["stuck"]))]
+    assert [(row["class"], row["count"], row["example"]) for row in holds.rows()] == named
+    first = record_pass(root, "copy_retirement", maintenance_jobs.pass_report(released, holds))
+    assert first["released"] == 1 and [row["class"] for row in first["holds"]] == [row[0] for row in named]
+    released, holds = swept()
+    assert (released, [(row["class"], row["count"], row["example"]) for row in holds.rows()]) == (0, named)
     assert record_pass(root, "copy_retirement", maintenance_jobs.pass_report(0, holds)) is None
 
 

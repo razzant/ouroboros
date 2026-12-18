@@ -1726,6 +1726,75 @@ def test_incomplete_cut_inherits_only_prior_names_it_could_not_choose(tmp_path, 
     assert dr.restart_queue_source(tmp_path)["queue_ids"] == ["fresh", "not-yet-seen"]
 
 
+@pytest.mark.parametrize("compatible", [False, True], ids=["older-reader", "compatible-final-reader"])
+@pytest.mark.parametrize("source_kind", ["unspent", "applied-after-cut", "applied-coalesced-after-cut"])
+def test_replacement_does_not_inherit_quiz_approval_from_an_unread_queue(tmp_path, monkeypatch, compatible, source_kind):
+    import os
+
+    from ouroboros import delegate_recovery as dr, delegate_restart_records as records
+    from supervisor import queue_snapshot as qs, restart_retention as retention, update_quiz_turn as quiz
+    from supervisor.events_budget import budget_hold_fact
+    from tests._worker_recovery_helpers import _queued
+
+    q, _, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setenv(dr._RECEIVER_ENV, "")
+    monkeypatch.delenv(dr.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    monkeypatch.setattr(dr, "_PROCESS_GENERATION", "original")
+    workers.PENDING.extend([_queued("ordinary"), _queued("withdrawn", metadata={quiz.WINDOW: 17})])
+
+    def next_boot(generation):
+        assert dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+        monkeypatch.setattr(dr, "_PROCESS_GENERATION", generation)
+        dr.receive_restart_return(tmp_path)
+        workers.PENDING.clear()
+        qs._RESTORED.clear()
+        qs._RESTORE_FAILED.clear()
+        q.init(tmp_path, restore_owed=True)
+
+    retention.prepare_restart_returns(tmp_path, {}, workers.PENDING, transaction_id="first", quiz_reader=True)
+    assert q.publish_queue_snapshot(reason="pre_restart_exit") is True
+    original_queue = q.QUEUE_SNAPSHOT_PATH.read_bytes()
+    next_boot("waiting")
+    if source_kind == "applied-coalesced-after-cut":
+        # This receipt names neither row on its own, but its next reader inherits both.
+        retention.prepare_restart_returns(tmp_path, {}, q.name_queue_returns(workers.PENDING),
+                                          transaction_id="coalesced", quiz_reader=True)
+        assert dr.active_restart_transaction(tmp_path)[records.QUIZ_RETURN_NAMES] == []
+        next_boot("coalesced-receiver")
+    original = dr.restart_queue_source(tmp_path)
+    assert original["queue_ids"] == ["ordinary", "withdrawn"]
+    with monkeypatch.context() as unread:
+        _unreadable(unread, q.QUEUE_SNAPSHOT_PATH)
+        assert q.restore_pending_from_snapshot(waiting=lambda *_: False) is None
+        cut = q.name_queue_returns(workers.PENDING, update_return_id="second")
+        assert cut.incomplete and not cut
+    if applied_after_cut := source_kind != "unspent":
+        assert q.restore_pending_from_snapshot() == 2
+        applied = dr._read_restart_transaction(tmp_path, original["transaction_id"])
+        assert applied["returns_restored_at"] and dr._received_here(applied)
+        assert records.matches(qs.saved_return_basis(tmp_path), applied)
+        assert records.quiz_return_names(applied) == {"withdrawn"}
+    retention.prepare_restart_returns(tmp_path, {}, cut, transaction_id="second", quiz_reader=False)
+    second = dr.active_restart_transaction(tmp_path)
+    assert second["carried_from"] == records.identity(original)
+    assert second["queue_return_seen"] == ["withdrawn"]  # visible to a legacy reader, before the next boot
+    assert dr.restart_queue_source(tmp_path) == ({} if applied_after_cut else original)
+    if compatible:
+        retention.name_late_returns(tmp_path, "second", quiz_reader=True)
+    else:
+        # Rewriting the prepared receipt must not erase the exclusion even when the original is now spent.
+        assert restart_returns.record_named_returns(tmp_path, "second", extension_only=True)
+        assert dr.active_restart_transaction(tmp_path)["queue_return_seen"] == ["withdrawn"]
+    if not applied_after_cut:
+        assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == original_queue
+    next_boot("receiver")
+    expected = {"ordinary", "withdrawn"} if compatible else {"ordinary"}
+    assert set(dr.restart_queue_source(tmp_path)["queue_ids"]) == expected
+    assert q.restore_pending_from_snapshot() == 2
+    holds = {row["id"]: bool(budget_hold_fact(row)) for row in workers.PENDING}
+    assert holds == {"ordinary": False, "withdrawn": not compatible}
+
+
 def test_return_and_owner_hold_share_one_pointer_and_record(tmp_path, monkeypatch):
     import os
 
@@ -1877,16 +1946,17 @@ def test_planned_restart_does_not_spare_a_reserved_run_after_receipt_publication
         _managed_update_pending_kwargs=lambda: {}, uuid=uuid, log=logging.getLogger("fixture"))
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, PENDING=[],
                           kill_workers=lambda **kw: calls.append(kw), update_state=lambda *_a: None)
-    monkeypatch.setattr(queue, "name_queue_returns", lambda *_a: [])
+    monkeypatch.setattr(queue, "name_queue_returns", lambda *_a, update_return_id: [])
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **_kw: True)
     monkeypatch.setattr(owner_wait, "prepare_owner_wait_handoffs", lambda *_a: set())
     monkeypatch.setattr(dr, "prepare_planned_restart_handoffs", lambda *_a, **_kw: {"reserved-leaf"})
 
     def cannot_publish(*_a, **_kw):
+        calls.append("publish")
         raise OSError("fixture receipt write failed")
 
     monkeypatch.setattr(restart_retention, "prepare_restart_returns", cannot_publish)
     monkeypatch.setattr(restart_retention, "name_late_returns", lambda _root, name: calls.append(name))
     server_restart._finish_supervisor_restart(server, ctx)
-    assert calls[0]["preserve_running_task_ids"] == set() and calls[1:] == [""]
+    assert calls[0] == "publish" and calls[1]["preserve_running_task_ids"] == set() and calls[2:] == [""]
     assert server._planned_delegate_restart_transaction_id == ""

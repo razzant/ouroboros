@@ -11,6 +11,7 @@ from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros import dialogue_store
 from ouroboros.tools.control_relay import _tell_task
 from tests.test_owner_relay import source, context
+from tests._owner_relay_shared import continuation_metadata
 
 
 def test_two_notes_keep_their_own_words_and_distinct_relay_ids(tmp_path, monkeypatch):
@@ -70,7 +71,8 @@ def test_continue_carries_only_rows_the_predecessor_held(tmp_path):
     retain_owner_message(ctx, row)
     sources = owner_sources(tmp_path, load_task_result(tmp_path, "teller"), "teller")
     successor = context(tmp_path)
-    successor.task_metadata = {"continuation": {"owner_sources": sources}}
+    successor.task_id = "successor"  # a Continue successor is a new task: its rows arrive only by inheritance
+    successor.task_metadata = continuation_metadata("teller", sources)
     assert list(held_owner_messages(successor)) == [handle]
     assert quote_rows(successor, [handle])[0][0]["text"] == row["text"]
 
@@ -109,7 +111,8 @@ def test_continue_retains_an_unanswered_return_address(tmp_path):
     inject_relay(ctx, {"relay": relay, "owner_rows": [row], "text": "context"}, [])
     sources = owner_sources(tmp_path, load_task_result(tmp_path, "teller"), "teller")
     successor = context(tmp_path)
-    successor.task_metadata = {"continuation": {"owner_sources": sources}}
+    successor.task_id = "successor"  # a Continue successor is a new task: the relay arrives only by inheritance
+    successor.task_metadata = continuation_metadata("teller", sources)
     held_owner_messages(successor)
     assert successor._open_relays["return"] == relay
 

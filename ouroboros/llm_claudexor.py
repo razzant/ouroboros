@@ -308,8 +308,8 @@ def diagnostic_vendor_type(error: object) -> str:
 CODEX_CONTENT_POLICY_VENDOR_CODE = "cyber_policy"  # engine-owned typed vendor code
 CODEX_CONTENT_POLICY_CODES = ("provider_failed", "provider_content_refused")
 CODEX_CONTENT_POLICY_DENIED = "codex_content_policy_denied"
-CODEX_CONTENT_POLICY_WORDS = "a Codex content-policy denial (the request was received and declined, so it is not sent again)"
-CODEX_CONTENT_POLICY_DISPLAY = "Codex content-policy denial of this request (received and settled; not sent again)."
+CODEX_CONTENT_POLICY_WORDS = "a Codex content-policy denial (the request was received and declined)"
+CODEX_CONTENT_POLICY_DISPLAY = "A model declined this request under the Codex content policy."
 
 
 def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, capture: Any) -> bool:
@@ -326,7 +326,7 @@ def _proved_codex_content_policy_denial(problem: Any, result: Any, detail: Any, 
 
 
 def codex_content_policy_denial(error: object) -> bool:
-    """A settled typed Codex denial ends the request without retry, alternate or account penalty."""
+    """A settled typed Codex denial ends this model's request (no retry, no account penalty); the work walk goes on."""
     return isinstance(error, ClaudexorModelError) and error.content_policy_denial is True
 
 

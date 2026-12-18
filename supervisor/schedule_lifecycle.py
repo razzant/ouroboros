@@ -18,7 +18,8 @@ from ouroboros.schedule_contract import (
     SHARED_SOURCE, SOURCE_INSTALL, SOURCE_RECIPIENT, _citation_source_matches, _source_aliases, addressed_reply_descriptions,
     assignment_destination, assignment_excerpt, assignment_history_addresses, assignment_history_refs, assignment_snapshot_key,
     assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, scoped_excerpt_refs,
-    uncited_sources, without_schedule_facts, words_came_with_text,
+    uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
+    PLACE_CAPTURE_SHA, PLACE_CARRIER_FIELDS, task_followup_row,
 )
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
@@ -42,7 +43,7 @@ log = logging.getLogger(__name__)
 UNCHANGED_STATUSES: frozenset[str] = frozenset({"consumed_not_rearmed"})
 OWNER_ASSIGN_ACTION = "make_owner"
 _ASSIGNMENT_FIELDS = ("writer_kind", "writer_origin", "assignment_writer_recorded", "prior_owner_corpus", CORPUS_TEXT,
-                      NOTE_DESTINATION)
+                      NOTE_DESTINATION, PLACE_CAPTURE_SHA)
 def assignment_revision(record: dict) -> str:
     """The exact definition offered for taking over, not scheduler progress or a receipt."""
     from ouroboros.consciousness_authority import schedule_author
@@ -385,11 +386,12 @@ def _copy_schedule_witness(original, other):
     """Stamp a new schedule input from this work's witness, never from a stored assignment."""
     if not other.get(SOURCE_INSTALL) or original.get(SOURCE_INSTALL) not in (None, "", other[SOURCE_INSTALL]):
         return original
-    keys = ("row_sha256", "chat_id", "client_message_id", "ts", *PLACE_FACTS)
+    keys = ("row_sha256", "chat_id", "client_message_id", "ts", "source_task_id", "quiz_id", *PLACE_FACTS)
     if any(original.get(key) and other.get(key) and str(original[key]) != str(other[key]) for key in keys):
         return original
-    return {**original, **{key: other[key] for key in (*keys, ADDRESSED_REPLY, SOURCE_INSTALL, "attachments", "reply_to")
-                          if other.get(key) and not original.get(key)}}
+    facts = (*keys, ADDRESSED_REPLY, SOURCE_INSTALL, "attachments", "reply_to")
+    return with_schedule_answer({**original, **{key: other[key] for key in facts
+                                               if other.get(key) and not original.get(key)}}, other)
 
 
 def _shared_source_index(basis, prior, history, destination, earlier, previous_objective, uncited):
@@ -497,11 +499,12 @@ def _replace_assignment_words(current, incoming, carried, basis, *, declare=Fals
         if (index := next((i for i, same in identities.items() if same is True), None)) is None:
             retain(row, audience, condition=same_text and None not in identities.values()
                    and row.get("source") in OWNER_WORD_SOURCES | {SCHEDULE_TEXT})
-        elif index >= earlier and all(row.get(key) == prior[index].get(key) for key in (ADDRESSED_REPLY, SOURCE_INSTALL)):
+        elif index >= earlier and all(row.get(key) == prior[index].get(key) for key in (ADDRESSED_REPLY, SOURCE_INSTALL, SOURCE_RECIPIENT)):
             # Complete the citation from its own stored companion, not from the current editor's copy.
             snapshots[assignment_snapshot_key(prior[index])] -= 1
             prior[index].update({key: copy.deepcopy(row[key]) for key in ("attachments", "reply_to")
                                  if row.get(key) and not prior[index].get(key)})
+            prior[index] = with_schedule_answer(prior[index], row)
             snapshots[assignment_snapshot_key(prior[index])] += 1
     uncited = min(uncited, len(prior))
     if basis and assignment_destination(incoming) != audience:
@@ -722,7 +725,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
         from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
 
         incoming = {key: value for key, value in dict(record).items()
-                    if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash")}
+                    if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA)}
         schedule_id = str(incoming.get("id") or "").strip() or uuid.uuid4().hex[:8]
         incoming["id"] = schedule_id
         existing = next((item for item in tasks if str(item.get("id") or "") == schedule_id), None)
@@ -763,7 +766,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             # the words a run carried into the row are the row's, never a caller's copy.
             _stamp_text_authors(existing, incoming, text_supplier)
             kept = ((existing or {}).get("task") or {}).get("metadata") or {}
-            keys = ("owner_corpus",)
+            keys = ("owner_corpus", *(PLACE_CARRIER_FIELDS if task_followup_row(existing) else ()))
             if existing and relation_kind(existing) == "related" and letter_origin(existing.get("writer_origin")) is not None:
                 keys += ("root_cost_ceiling_usd",)  # a form may replace the template, not the letter's producer cap
             if existing is not None and "writer_origin" not in existing:

@@ -1075,6 +1075,66 @@ def test_home_page_references_only_shipped_captures_and_a_hashed_social_card():
             assert [meta.get("content") for meta in metas if meta.get("name") == "twitter:image"] == [expected], page
 
 
+def _image_links(page, src):
+    """Find the anchor wrapping each use of the poster, not a nearby text link."""
+    links = []
+
+    class Collector(HTMLParser):
+        href = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.href = dict(attrs).get("href")
+            elif tag == "img" and dict(attrs).get("src") == src:
+                links.append(self.href)
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.href = None
+
+    Collector().feed(page)
+    return links
+
+
+def test_showreel_links_assets_and_initial_player_state():
+    """The README opens the player. Until a press the MP4s are links, not media sources."""
+    from PIL import Image
+
+    media = "https://raw.githubusercontent.com/razzant/ouroboros/c1d2e5189bdd707dee528afd91e865dfd1841871"
+    original, web = f"{media}/Ouroboros-1080p.mp4", f"{media}/Ouroboros-720p.mp4"
+    for root in (SITE, DOCS):
+        page = (root / "index.html").read_text(encoding="utf-8")
+        links = _tags(page, "a")
+        assert any(link.get("href") == "#film" and "data-film-play" in link for link in links)
+        assert any(section.get("id") == "film" for section in _tags(page, "section"))
+        assert [a["href"] for a in links if "data-film-cover" in a] == [web]
+        assert original in {a.get("href") for a in links}
+        assert _image_links(page, "/media/showreel.jpg") == [web]
+        video, = [v for v in _tags(page, "video") if "data-film" in v]
+        assert "hidden" in video and video.get("tabindex") == "0"
+        assert not {"src", "autoplay", "muted", "loop"} & video.keys()
+        assert {"controls", "playsinline"} <= video.keys() and video["preload"] == "none"
+        assert not any(s.get("src", "").endswith(".mp4") for s in _tags(page, "source"))
+        track, = [t for t in _tags(page, "track") if t.get("src") == "/media/showreel.en.vtt"]
+        assert track["kind"] == "captions" and track["srclang"] == "en" and "default" in track
+        status, = [s for s in _tags(page, "span") if "data-film-status" in s]
+        assert status["role"] == "status" and "hidden" not in status and "aria-hidden" not in status
+    source, built = SITE / "public/media", DOCS / "media"
+    for folder in (source, built):
+        assert {p.name for p in folder.iterdir()} == {"showreel.jpg", "showreel.en.vtt"}
+    for path in source.iterdir():
+        assert path.read_bytes() == (built / path.name).read_bytes(), path
+    with Image.open(DOCS / "media/showreel.jpg") as poster:
+        assert poster.size == (1280, 720)
+    cues = (DOCS / "media/showreel.en.vtt").read_text(encoding="utf-8")
+    assert cues.startswith("WEBVTT") and cues.count(" --> ") == 2
+    # the README's picture is a real link into the same player and the same poster file
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    intro = readme.split("## Download Ouroboros")[0]
+    assert _image_links(intro, "docs/media/showreel.jpg") == [f"{ORIGIN}/#film"]
+    assert original in {a.get("href") for a in _tags(intro, "a")}
+
+
 def test_readme_and_benchmark_page_keep_claim_values_in_sync():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     page = (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8")

@@ -1083,6 +1083,7 @@ def _build_task(
     # good attachments stage, rejected ones ride along as disclosed manifest
     # rows — mirrors the gateway task API default. A FULLY-rejected set stays
     # atomic: the turn would run with none of its declared material.
+    presence_context["staged_attachments"] = {}
     if manifest:
         from ouroboros.artifacts import (
             attachment_manifest_all_rejected, attachment_manifest_projection, remove_staged_attachments,
@@ -1103,6 +1104,9 @@ def _build_task(
         # and materialize the exact inputs.
         authority = attachment_manifest_projection(drive_root, task_id, manifest)
         task.update(authority)
+        from ouroboros.presence_message_facts import staged_attachment_facts
+
+        presence_context["staged_attachments"] = staged_attachment_facts(authority)
         task["attachments"] = authority["attachment_manifest"]
         task["attachment_images"] = [
             dict(item) for item in manifest

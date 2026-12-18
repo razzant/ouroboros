@@ -31,6 +31,8 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(config.SETTINGS_PATH))
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
     state.init(data)  # the global limit resolves to the product default: no saved TOTAL_BUDGET, none in the env
+    # Each test admits work to its own queue. Restoring references cannot undo appends to a shared list.
+    queue.init_queue_refs([], {}, {"value": 0})
     queue.init(data)
     for module in (git_ops, workers):
         monkeypatch.setattr(module, "DRIVE_ROOT", data)

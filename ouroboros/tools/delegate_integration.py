@@ -222,6 +222,10 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
                            "custody under run_id (a run, or a command the engine accepted), so nothing is posted "
                            f"again. {said}", retry_of=retry_token, run_id=run, **facts)
     if record["state"] == "failed_definite":
+        from ouroboros.delegate_engine_claims import closed_result
+
+        if (closed := closed_result(record)) is not None:
+            return None, _fail("delegate_start", closed["reason"], closed["detail"], retry_of=retry_token, **closed["facts"])
         return None, _fail("delegate_start", "invocation_definitely_refused",
                            "That invocation is recorded as definitively refused (failed_definite); "
                            "its id is retired. Start a new run with a plain "
@@ -250,37 +254,34 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
 def _accepted_retry(drive: Any, retry_token: str, record: Dict[str, Any], lineage: Any = None) -> Optional[ToolResult]:
     """An explicit retry first reads what its recorded start already holds in the engine (#3138).
 
-    It runs once ownership and the stored body are proven (``_validated_invocation``) and before any
-    present-target, snapshot or route-health requirement: those govern a new POST, not work the engine
-    already accepted. A found command or retained turn run is bound once (``delegate_accepted.recover``,
-    converging with any other writer of this invocation) and answered as the started run, nothing re-sent
-    and nothing inferred about current access, target or model health. A read that forbids any replay
-    (``NO_REPLAY``) is refused typed, the start kept pending and unknown; every other answer is ``None``,
-    leaving the replay path and its unchanged send rule.
+    The validated request's accepted command binds once before any new-send checks. A claimed start
+    never replays, and a read gap keeps its last proven acceptance. For legacy starts, ``NO_REPLAY``
+    holds the original pending request; only ``None`` reaches the existing replay checks.
     """
     from ouroboros.delegate_accepted import NO_REPLAY, recover
+    from ouroboros.delegate_engine_claims import opted_in, retry_refusal, settle_saved
     from ouroboros.execution_domain import start_engine
+    from contextlib import suppress
 
+    claimed, gateway = opted_in(record), None
     try:
         _engine, gateway = start_engine(drive, retry_token)  # the engine this invocation recorded
-    except Exception:  # unreachable or refused: the replay path below reaches for it again and answers typed
-        log.debug("Accepted-start read of %s found no engine", retry_token, exc_info=True)
-        return None
-    try:
-        held, read = recover(drive, gateway, {**record, "invocation_id": retry_token})
-    except Exception:  # a read that failed outright is no answer: the replay path keeps its send rule
-        log.warning("Accepted-start read of %s failed", retry_token, exc_info=True)
-        return None
+        held, read = (settle_saved if claimed else recover)(drive, gateway, {**record, "invocation_id": retry_token})
+    except Exception:  # an unanswered recovery does not grant claimed keys the legacy replay path
+        log.debug("Accepted-start recovery for %s failed", retry_token, exc_info=True)
+        if not claimed:
+            return None
+        held, read = None, None
     finally:
-        gateway.close()
-    if held is None:
-        return None if read["reason"] not in NO_REPLAY else _fail(
-            "delegate_start", read["reason"],
-            "The engine answered for this start, but no run could be bound to it now, so nothing was re-sent: "
-            "its outcome stays unknown and the invocation pending. This is no evidence that it started nothing.",
-            retry_of=retry_token, pending_invocation_id=retry_token, lookup=read, **service_gap_fact(record))
-    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage,
-                            {**recorded_beside(record), **sent_fact(record.get("request"), recorded=record)})
+        with suppress(Exception):
+            if gateway is not None:
+                gateway.close()
+    beside = recorded_beside(record)
+    if held is not None:
+        return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage,
+                                {**beside, **sent_fact(record.get("request"), recorded=record)})
+    return (_fail("delegate_start", **retry_refusal(read, record, retry_token, beside, claimed=claimed))
+            if claimed or read["reason"] in NO_REPLAY else None)
 
 
 def accepted_refused_start(drive: Any, gateway: Any, invocation_id: str, error: BaseException,
@@ -962,7 +963,7 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
             return finish(block, gateway)
         except Exception as exc:
             return {"status": "failed", "capture_kind": "engine_directory", "authority_target_root": entry.target_root,
-                    "retry": failure_retry(exc),
+                    "retry": failure_retry(exc, first_directory_entry=None if entry.patch_captured else entry),
                     "note": f"Directory capture unavailable: {type(exc).__name__}: {exc}. The engine result is retained; no new run was started."}
         finally:
             if owned_gateway is not None:

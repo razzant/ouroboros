@@ -98,6 +98,37 @@ def _rows(harness, task_id="task-1"):
 
 # ---------------------------------------------------------------- D6: the organ collects through the shared collector
 
+@pytest.mark.parametrize("status", [413, 503])
+def test_cold_read_keeps_an_unbound_producers_transport_failure_without_resending(harness, status):
+    """The original error is on the producer, not the pending seat. An HTTP response could be
+    from lookup, so it explains the failure without proving that no request reached the engine."""
+    from ouroboros import delegate_custody as custody
+
+    harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    token = "inv-s1"
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1"}, row_extra={"s1": {"pending_invocation_id": token}}))
+    _write(harness.make_ctx(), ask="council")
+    request, slot, operation = barrier.sent["s1"]
+    binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+    custody.emit(harness.drive, custody.START_REQUESTED, {
+        "invocation_id": token, "operation_id": operation, "task_id": request.task_id, "root_task_id": request.task_id,
+        "surface": "plan_review", "slot_id": slot.slot_id, "request": {"prompt": "review", "harnesses": ["codex"]}})
+    actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", error="request body too large",
+        operation_id=operation, operation_state="in_flight", late_result_pending=True, http_status=status,
+        failure_code="invalid_request", recovery_binding=binding, usage={"pending_invocation_id": token})
+    persist_call(harness.drive, task_id=request.task_id, call_id=f"{operation}_error", call_type="plan_review_error",
+        payload={"producer_outcome": asdict(actor), "usage": actor.usage, "error": actor.error},
+        manifest={"producer_complete": True, "review_operation_binding": binding})
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    text, _result = _call(cold)
+    seat = _rows(harness)["s1"]
+    assert f"transport status {status}" in text and f"transport status {status}" in seat["error"], (text, seat)
+    assert f"HTTP {status}" not in seat["error"]  # even a locally synthesised 503 is possible
+    assert seat["status"] == "pending" and seat["unresolved"] and seat["operation_state"] == "custody_lost"
+    assert barrier.calls == [["s1"]]
+
+
 def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api_seat_unknown(harness):
     """03 D6 (probe P3 inverted): after a process loss a paid delegated seat whose answer
     exists in the engine reaches the author attach-only; a dead API seat is unresolved —
@@ -107,7 +138,7 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     observed = []
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
-                prompt_ref=None, raise_source_busy=False):
+                prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False):
         assert prompt_ref and raise_source_busy  # the Plan collector must propagate source-read contention
         observed.append((operation_id, controller_known))
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", operation_id=operation_id,
@@ -195,7 +226,7 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
     finished = {"text": ""}
 
     def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
-                prompt_ref=None, raise_source_busy=False):
+                prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False):
         assert prompt_ref
         if not finished["text"]:
             return _frozen_actor(row, slot), review_operation.DEFERRED  # still running

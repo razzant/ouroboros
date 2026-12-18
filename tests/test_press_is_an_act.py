@@ -92,6 +92,8 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
     ctx = SimpleNamespace(task_id="asker")
     letter, messages = _drain_answer(tmp_path, block, ctx)
     [row] = [item for item in ctx._owner_directives if item.get("quiz_id") == "q7"]
+    accepted_at = block["answered_at"]
+    assert row["answer_accepted_at"] == accepted_at
     # Unchanged: counted, owed a reply, delivered to the asker at its next step as a typed row of my human's.
     assert owner_input_revision(ctx) == 1 and owner_reply_owed(ctx)
     assert messages[-1]["content"] == letter and messages[-1]["_host_context_kind"] == "owner_words"
@@ -103,7 +105,8 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
     else:
         assert (row["source"], row["content"]) == ("owner_press", "1. Publish it")
         assert row["source"] in ow.OWNER_SOURCES and row["source"] not in ow.OWNER_WORD_SOURCES
-        assert (" · owner · owner_press of task asker · msg quiz_answer:asker:q7]\n(host record: my human pressed "
+        assert (f" · owner · owner_press of task asker · answer accepted {accepted_at} · msg quiz_answer:asker:q7]\n"
+                "(host record: my human pressed "
                 "«1. Publish it» and wrote no words; the label is the text of task asker)\n") in rendered
         assert not ow.owner_words_contain(ctx, "Publish it")  # the label is never cited or attested as their words
         basis, error = ow.cited_owner_basis(ctx, "Publish it")
@@ -154,7 +157,8 @@ def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
 
 
 def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
-    from ouroboros.owner_continue import _card_lines, work_order_text
+    from ouroboros.answer_facts import continued_card_lines as _card_lines
+    from ouroboros.owner_continue import work_order_text
 
     with_card = _card_lines({"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
                              "quiz_id": "q7", "card": PRESS})

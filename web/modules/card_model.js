@@ -64,11 +64,13 @@ const BASIS_WORDS = Object.freeze({
 const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
-// a server engine this computer may not send to yet, so that condition has its own words here; any other code is shown
-// as the server gave it.
+// a server engine this computer may not send to yet, nor for a model that declined the request under its content
+// policy (no wait cures that), so those two conditions have their own words here; any other code is shown as the
+// server gave it.
 const CAUSE_WAIT_REASONS = Object.freeze({ subscription_window_exhausted: 'quota', quota_exhausted: 'quota',
     auth_error: 'auth', auth_required: 'auth', connection_unavailable: 'connection_unavailable' });
-const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here' });
+const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here',
+    codex_content_policy_denied: 'An earlier model declined the request under the Codex content policy' });
 // The two causes the fact's own words already say: a fallback with no failure code, and the mind's own switch.
 const CAUSES_SAID = new Set(['configured fallback', 'switch_model']);
 // A refused act by the server's `reason_code`. The last three are 503s: the decision is saved and only its delivery

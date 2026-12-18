@@ -26,9 +26,8 @@ log = logging.getLogger(__name__)
 
 
 def _loop():
-    """Resolve the shared route hooks through their existing loop bindings."""
+    """The shared loop module, imported lazily: it imports these route hooks itself."""
     from ouroboros import loop
-
     return loop
 
 
@@ -59,6 +58,356 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
             seen.add(binding)
             candidates.append((model, row_role, use_local, is_primary))
     return candidates
+
+
+def route_identity(model: str, use_local: bool = False) -> tuple | None:
+    """A subscription route without its account: its source and model. A local lane or a direct API copy has none, so
+    no record can exclude those."""
+    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
+
+    try:
+        source, native = parse_claudexor_model(model) if parse_model_route(model, use_local=use_local).kind == "claudexor" else ("", "")
+    except ValueError:
+        source, native = "", ""
+    return ("claudexor", source, native) if source else None
+
+
+OWNER_CHOICES_KEY = "_owner_model_choices"  # {route: the latest time the owner chose that model}
+UNSENT_DECLINE_KEY = "_unsent_decline"  # the send a route's own earlier denial kept from leaving: no physical fact
+
+
+def _choice_key(chosen) -> str:
+    return "|".join(chosen) if isinstance(chosen, tuple) else str(chosen)
+
+
+def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None) -> None:
+    """The owner chose ``model`` (a wait card's Switch, a pick on the work's Model sheet). Its denials recorded before
+    that choice no longer hold its sends back; one recorded after it does. ``ts`` is the choice's own durable record
+    (the Model sheet's decision), else the moment of the choice; plain values, so a park or Pause writes them."""
+    from ouroboros.utils import utc_now_iso
+
+    ts = ts or utc_now_iso()
+    choices = usage.setdefault(OWNER_CHOICES_KEY, {})
+    key = _choice_key(model_identity(model, use_local))
+    if str(choices.get(key) or "") < ts:
+        choices[key] = ts
+
+
+def model_identity(model: str, use_local: bool = False):
+    """``(source, model)`` of a subscription route; a local lane or a direct API copy is its own model string, its
+    connection included."""
+    return route_identity(model, use_local) or str(model)
+
+
+def round_scan(usage: dict, round_idx) -> tuple:
+    """``(met, denials)``: whether this round met a typed Codex denial in any of its rows, overruled or not, and each declined
+    model's latest denial row. Read back once from the end of the appended history (``llm_call_refs``); an earlier round's rows
+    or another execution's record end the read before their outcomes are looked at, so a run of answered calls is never walked."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+
+    execution, denials, met = usage.get("execution_id"), {}, False
+    for row in reversed(usage.get("llm_call_refs") or ()):
+        recorded = str(row.get("round_id") or "").partition(":round:") if isinstance(row, dict) else ("", "", "")
+        if recorded[2] and execution and (recorded[0] != execution or recorded[2] != f"{round_idx}"):  # not this round
+            if recorded[0] != execution or (recorded[2].isdigit() and f"{round_idx}".isdigit() and int(recorded[2]) < int(round_idx)):
+                break
+            continue
+        if isinstance(row, dict) and row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
+            met = True
+            denials.setdefault(model_identity(str(row.get("model") or ""), bool(row.get("use_local"))), row)
+    return met, denials
+
+
+def round_unknown_attempt(usage: dict, round_idx) -> dict:
+    """The latest attempt of ``round_idx`` whose outcome stays unknown (dispatched, no reply), else ``{}``: outstanding evidence
+    of a round that will not recover it. Read from the round's own rows, never the pending custody record, and the read ends at
+    the round's earlier rows. A row is settled when its attempt end is known or its binding answered later (a refusal is no answer)."""
+    round_id, execution = f"{usage.get('execution_id')}:round:{round_idx}", usage.get("execution_id")
+    answered = set()
+    for row in reversed(usage.get("llm_call_refs") or ()):
+        recorded = str(row.get("round_id") or "").partition(":round:") if isinstance(row, dict) else ("", "", "")
+        if recorded[2] and execution and (recorded[0] != execution or recorded[2] != f"{round_idx}"):  # as ``round_scan``
+            if recorded[0] != execution or (recorded[2].isdigit() and str(round_idx).isdigit() and int(recorded[2]) < int(round_idx)):
+                break  # an earlier round of this execution, or an older execution's record: never read
+            continue
+        if not isinstance(row, dict) or row.get("round_id") != round_id:
+            continue
+        asked = (model_identity(str(row.get("model") or "")), str(row.get("requested_profile") or ""))
+        if row.get("failure_code"):
+            if row.get("failure_code") == "provider_outcome_unknown" and asked not in answered and row.get("attempt_end_known") is not True:
+                return row
+        else:
+            answered.add(asked)
+    return {}
+
+
+def unknown_after_denial(usage: dict, round_idx=None) -> dict:
+    """The round's attempt whose outcome stays unknown, when that same round met a typed Codex denial (owner, 15.12):
+    whichever came first, the round neither walks on from it (``walk_fenced``), nor opens a card, nor recovers it. A round
+    without a typed denial answers ``{}`` from its own rows; ``round_idx`` unset is the latest round this execution recorded."""
+    if round_idx is None:  # the round in hand: its latest row names it, so an earlier round's failure is never picked up
+        round_idx = next((split[2] for row in reversed(usage.get("llm_call_refs") or ()) if isinstance(row, dict)
+                          and (split := str(row.get("round_id") or "").partition(":round:"))[2]
+                          and split[0] == usage.get("execution_id")), "")
+    return round_unknown_attempt(usage, round_idx) if declined_in_round(usage, round_idx) else {}
+
+
+def _overruled(usage: dict, chosen, row: dict) -> bool:
+    return str((usage.get(OWNER_CHOICES_KEY) or {}).get(_choice_key(chosen)) or "") > str(row.get("ts") or "")
+
+
+def live_declines(usage: dict, round_idx) -> dict:
+    """``{model: its latest denial row}`` of the typed Codex denials of this round's request that still hold: no send of
+    the round asks these models again, on any account."""
+    return {identity: row for identity, row in round_scan(usage, round_idx)[1].items() if not _overruled(usage, identity, row)}
+
+
+def _round_of(round_idx, round_id):
+    return round_idx if round_idx is not None else str(round_id).partition(":round:")[2]  # a kept record's own round
+
+
+def _binding(model: str, use_local: bool = False, role: str = "", waiter: Any = None):
+    """The model identity a send on ``role`` prepared for ``model`` asks, the key of the round's denial rows (``_declined``)."""
+    from ouroboros.model_slots import route_binding
+
+    bound = route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None)
+    return model_identity(bound[0], bool(bound[1]))
+
+
+def route_declined(usage: dict, model: str, use_local: bool = False, role: str = "", waiter: Any = None, *,
+                   round_idx=None, round_id="") -> dict:
+    """The round's typed Codex denial row a send prepared for ``model`` would ask again, on any account (owner, 15.12:
+    no rotation), else ``{}``. Read from the round's own rows, so every walk, free redial and forced final of the
+    round sees it; a later round is a new request, and the owner's own later choice of that model asks it anew."""
+    return _declined(usage, model, use_local, role, waiter, _round_of(round_idx, round_id))
+
+
+def _declined(usage: dict, model: str, use_local: bool, role: str, waiter: Any, round_idx) -> dict:
+    """The round's typed denial row that a send prepared for ``model`` would ask again, else ``{}``. A round that met no
+    typed denial answers before any binding or account is resolved, as the base release did."""
+    if not round_scan(usage, round_idx)[0]:
+        return {}
+    return live_declines(usage, round_idx).get(_binding(model, use_local, role, waiter), {})
+
+
+def send_hold(usage: dict, model: str, use_local: bool = False, role: str = "", waiter: Any = None, *,
+              round_idx=None) -> str:
+    """Why a send prepared for ``model`` may not go this round, ``''`` when it may: that model declined this round's
+    request (``route_declined``)."""
+    return ("that model declined this request under the Codex content policy"
+            if route_declined(usage, model, use_local, role, waiter, round_idx=round_idx) else "")
+
+
+def denial_terminal(tool_ctx: Any) -> bool:
+    """A typed Codex denial ends the work of a place (``presence_caller_binding``, its helpers included) then and
+    there; the owner's own work walks on to the configured routes."""
+    from ouroboros.dialogue_provenance import presence_caller_binding
+
+    return presence_caller_binding(tool_ctx) is not None
+
+
+def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
+    """Stop the walk on a deadline, a host veto, an unresolved rejoin, or a typed denial with an unknown outcome
+    elsewhere in the round (no recovery wait). A typed denial alone ends a place's work."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
+    from ouroboros.loop_transport import new_generation_after_unknown
+
+    kind = str(usage.get("_last_llm_error_kind") or "")
+    if kind in ("deadline_exhausted", HOST_DISPATCH_WITHHELD) or unknown_after_denial(usage):
+        return True
+    if kind == CODEX_CONTENT_POLICY_DENIED:
+        return denial_terminal(tool_ctx)
+    if kind == "provider_outcome_unknown":
+        return not new_generation_after_unknown(tool_ctx, usage)
+    return False
+
+
+def refusal_intro(failure: dict) -> str:
+    """A terminal's first sentence when the round's own refusal is all it has to name: a model's policy denial in
+    plain words, else the provider's silence."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY
+
+    if failure.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
+        return f"⚠️ {CODEX_CONTENT_POLICY_DISPLAY}"
+    return "⚠️ The model provider returned no usable response."
+
+
+def owner_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> None:
+    """``lead_fact.apply_wait_card_switch``, and a Switch is the owner's own choice of its model: one that declined
+    before it is asked again (Retry and an earlier card's choice are not new choices and stay held back)."""
+    from ouroboros.lead_fact import apply_wait_card_switch, wait_card_switched
+
+    if wait_card_switched(waiter, role, held):
+        entry = waiter.overrides[role]
+        note_owner_choice(usage, str(entry.get("model") or ""), bool(entry.get("use_local")))
+    apply_wait_card_switch(ctx, role, waiter, held)
+
+
+def sendable_routes(usage: dict, rows: Any, waiter: Any, round_idx) -> list:
+    """The configured routes ``(model, role, use_local, is_primary)`` whose send may still go this round: not a model that
+    declined this round's request."""
+    if not round_scan(usage, round_idx)[0]:
+        return list(rows)
+    declined = live_declines(usage, round_idx)
+    return [row for row in rows if _binding(row[0], row[2], row[1], waiter) not in declined]
+
+
+def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = (), declined_in: Any = None) -> bool:
+    """Whether a route among ``candidates`` would still be dialed: not ``tried`` and, read from ``declined_in`` (a call
+    context with its usage and round), not a model that declined this round's request."""
+    from ouroboros.model_slots import route_binding
+    from ouroboros.model_wait import current_model_wait
+
+    waiter = current_model_wait()
+    if declined_in is not None:
+        candidates = sendable_routes(getattr(declined_in, "accumulated_usage", None) or {}, candidates, waiter,
+                                       getattr(declined_in, "round_idx", None))
+    bindings = [list(route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
+                for model, role, use_local, _primary in candidates]
+    return any(binding not in tried for binding in bindings)
+
+
+def _fallback_route_follows(ctx: Any, *, refused: bool = False, role: Optional[str] = None) -> bool:
+    """Would the configured walk still dial a route? A selected primary wait keeps live resources on that wait;
+    ``refused`` asks about a completed request refusal instead (catalogue policy). ``role`` names a forced send."""
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
+
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    if (getattr(tool_ctx, "exact_model_route", False) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
+            or isinstance((getattr(ctx, "accumulated_usage", None) or {}).get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
+        return False
+    role = role if role is not None else (getattr(getattr(ctx, "context_fit_plan", None), "model_role", "")
+                                         or getattr(ctx, "model_role", "") or "")
+    return _route_follows(fallback_candidates(tool_ctx, getattr(ctx, "active_model", ""),
+                          bool(getattr(ctx, "active_use_local", False)), str(role), current_model_wait()), declined_in=ctx)
+
+
+def held_refusal(usage: dict, held: list, waiter: Any, round_idx) -> tuple:
+    """Of the walk's kept resource refusals ``[(refusal, its call or None, its refused binding or None), ...]`` in walk
+    order: the first whose model has not declined this round and whose route Settings did not replace since (a round that met
+    no typed denial keeps every refusal, as the base release did), the first such
+    the owner may wait on, and that one's call. A refusal of a model that declined on another account is no wait (no
+    rotation); another model's eligible wait is kept; a refusal of a replaced route is forgotten."""
+    from ouroboros.model_wait import deferred_owner_wait_allowed
+
+    met, declined = declined_in_round(usage, round_idx), live_declines(usage, round_idx)
+    left = [pair for pair in held if model_identity(str(pair[0].fact.get("model") or "")) not in declined
+            and not (met and slot_replaced(pair, waiter))]
+    waitable = next((pair for pair in left if deferred_owner_wait_allowed(waiter, pair[0].fact)), (None, None))
+    return (left[0][0] if left else None), *waitable[:2]  # a kept pair carries its refused binding as a third item
+
+
+def slot_replaced(pair, waiter: Any) -> bool:
+    """Whether the refused binding a kept refusal stored by value is no longer its role's configured slot: Settings
+    replaced that route after the refusal. The owner's own Switch for the role and a refusal with no stored binding stay."""
+    from ouroboros.route_choice import _fallback_watch_state
+
+    role = str(pair[0].fact.get("role") or "")
+    if len(pair) < 3 or not role.partition(":")[2].isdigit() or role in (getattr(waiter, "overrides", None) or {}):
+        return False  # no stored binding, an unindexed role, or the owner's own Switch for the role
+    slots = _fallback_watch_state()  # each configured fallback's binding now, in chain order
+    return int(role.partition(":")[2]) >= len(slots) or list(pair[2]) != list(slots[int(role.partition(":")[2])][0])
+
+
+def ask_kept(deferred, held: list, waiter: Any, usage: dict, round_idx):
+    """``ask_owner`` for a kept refusal, then its slot again: replaced meanwhile in a round that met a typed denial, the
+    refusal is forgotten as on any passive edit; a round without a denial keeps it."""
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
+
+    resumed = deferred.ask_owner(waiter)
+    if any(pair[0] is deferred and declined_in_round(usage, round_idx) and slot_replaced(pair, waiter) for pair in held):
+        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=deferred.role, cause=getattr(deferred, "_retained", (None, None))[1])
+    return resumed
+
+
+def declined_in_round(usage: dict, round_idx) -> bool:
+    """Whether this round met a typed Codex denial: its paid recap (``round_idx`` of this execution, else no recap
+    check) asks no route, whether or not the owner chose a model since, and none of its automatic recovery runs."""
+    return round_idx is not None and round_scan(usage, round_idx)[0]
+
+
+def send_refused(usage: dict, model: str, use_local: bool, role: str, owner: Any, round_idx, late: Any) -> bool:
+    """The round's host veto, a model's own denial, then the live window (``late``). Clear old refusal rows only for a
+    fresh attempt, never when a same-round forced refresh would send over the veto."""
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
+
+    if (usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
+            and (usage.get("_last_llm_failure") or {}).get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"):
+        return True
+    if declined_send(usage, model, use_local, role, owner, round_idx):
+        return True
+    for stale in ("_last_llm_failure", "_acting_route_failure", UNSENT_DECLINE_KEY):  # the base release's two and the unsent marker
+        usage.pop(stale, None)
+    return bool(late())
+
+
+def skipped_denial(usage: dict, failure: dict) -> dict:
+    """The failure a walk entered on, when its round's last send was skipped for a typed denial: the skipped send's marker
+    names that refusal's own dated row (``refusal_id``), whatever spelling it was sent under, and the next send clears the
+    marker. So the walk keeps that row's identity first, and never an older attempt's time."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+
+    marker = usage.get(UNSENT_DECLINE_KEY) or {}
+    if marker.get("failure_code") != CODEX_CONTENT_POLICY_DENIED:
+        return failure
+    return {**{key: value for key, value in failure.items() if key != "ts"}, "failure_code": CODEX_CONTENT_POLICY_DENIED,
+            "refusal_id": marker.get("refusal_id")}
+
+
+def no_dispatch_end(usage: dict) -> None:
+    """A round ends without a dispatch (a typed skip, an ordinary skip, a wait with no route left to dial): the status
+    every such end shares. A Pause keeps the round's rows, not these two, and no later send supplies them."""
+    from ouroboros.outcomes import RESULT_INFRA_FAILED
+
+    usage.setdefault("execution_status", RESULT_INFRA_FAILED)
+    usage.setdefault("reason_code", "provider_unavailable")
+
+
+def denial_round_end(usage: dict, round_idx, episode: Any, *, drive_logs: Any, task_id: str, model: str,
+                      held: bool = False) -> None:
+    """A round that met a typed Codex denial and got no answer ends here (owner, 15.12): it starts, restores or
+    resumes no automatic transport wait, probe or redial. A wait the round opened before the denial closes with its
+    durable ``ended`` row. An attempt of the round whose outcome stays unknown is outstanding evidence again, so the
+    run ends on ``provider_outcome_unknown_no_resend``; otherwise on the round's refusals. ``held``: a refusal the round
+    kept owns the terminal, so the round's status is left to it; the lost attempt stays outstanding all the same."""
+    unknown = round_unknown_attempt(usage, round_idx)
+    if unknown and not usage.get("_pending_transport_outcome"):
+        keys = ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "provider_error_type", "operation_id",
+                "model", "model_role", "observed_route", "request_ref")  # the failure row's own names (loop_llm_call)
+        usage["_pending_transport_outcome"] = {**{key: unknown[key] for key in keys if key in unknown}, "outcome": "unknown"}
+    if unknown:  # the round's unknown attempt owns the end: no kept refusal keeps its terminal status
+        from ouroboros.loop_model_call import RESOURCE_REFUSAL_KEY
+        usage.pop(RESOURCE_REFUSAL_KEY, None)
+    if episode is not None:
+        from ouroboros.loop_transport import end_episode_budget
+
+        end_episode_budget(episode, drive_logs, task_id, model, detail="denial_round")
+    if not held:
+        no_dispatch_end(usage)
+
+
+def _unsent(usage: dict, route, model: str, use_local: bool, round_idx, row: dict) -> None:
+    """A send the round's own rows kept from leaving is its own typed result, apart from the physical attempts: the
+    last attempt's failure, its unknown outcome included, stays what it was, and the refusal is named by its own row."""
+    usage[UNSENT_DECLINE_KEY] = {"failure_code": row["failure_code"], "route": route, "model": model,
+                                 "use_local": use_local, "round": round_idx, "provider_not_dispatched": True,
+                                 "refusal_id": row.get("llm_call_id")}
+    no_dispatch_end(usage)
+
+
+def declined_send(usage: dict, model: str, use_local: bool, role: str, waiter: Any, round_idx) -> bool:
+    """The one check before each attempt of a round, whoever prepared it (the redial after a wait, the walk, a kept
+    refusal's retry, a forced final): a model that declined this round's request is not asked again. True ends that
+    send unsent."""
+    denial = _declined(usage, model, use_local, role, waiter, round_idx)
+    if not denial:
+        return False
+    _unsent(usage, list(_binding(model, use_local, role, waiter)), model, use_local, round_idx, denial)
+    usage.update(_last_llm_error_kind="codex_content_policy_denied", _last_llm_error="not sent: the model declined this request")
+    return True
 
 
 def working_messages_on_model_switch(messages: List[Dict[str, Any]], old_model: str, model: str, *,
@@ -184,8 +533,11 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort,
             **({"model_role": role, "model_route": {}} if role else {"model_role": switched} if switched else {}))
     if request_id := getattr(ctx, "_owner_model_request_id", None):
+        note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, model, use_local,
+                          ts=getattr(ctx, "_owner_model_decided_at", None))
         ctx._owner_model_applied_id, ctx._owner_model_request_id = request_id, None
         ctx._owner_model_primary_changed = False
+        ctx._owner_model_decided_at = None
     return model, use_local, effort, context_fit_plan, active_context_mode
 
 
@@ -1181,12 +1533,13 @@ def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     """Whether this call's send may go without its tool catalogue (``tools_optional``): only when no other configured
     route could take the round once this route refuses the request (owner, 04.12: what works today keeps working;
     a model that takes no tools converses instead of failing every message). It is the round's own walk admission
-    for a refused request (``loop_model_call._fallback_route_follows`` with ``refused``, as
+    for a refused request (``_fallback_route_follows`` with ``refused``, as
     ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
     (``walk_rest``, set where the walk prepares it); a forced rail's one call (its acting ``role``,
     ``task_pacing.wrapup_model_options``) reads the round's routes alike. Never kept: each physical attempt and the fit
     or lookahead that prices it read it here, from the route on ``ctx`` and the routes then left for the round."""
-    from ouroboros.loop_model_call import _fallback_route_follows, _route_follows, output_recovery
+    from ouroboros import loop_output_exhaustion as output_recovery
+    from ouroboros.loop_model_call import _fallback_route_follows  # retain the loop's shared dispatch test seam
 
     rest = getattr(ctx, "walk_rest", None)  # a walk's candidate: the walk's rows after it, tried bindings no route
     tried = (ctx.accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ()) if rest and getattr(

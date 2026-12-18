@@ -605,8 +605,8 @@ function agentPageHtml(row, state, index, live) {
     const form = subagentFormParts(row, state, index);
     const status = rowStatus(row, state);
     const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
-    const recheck = saved?.rechecks_flags === true
-        || (saved?.route.kind === ROUTE_KIND_API_MODEL && saved.delivery === 'packet' && saved.enabled !== false);
+    // Dedicated Second check lives in Permissions › Second check; only an already-marked legacy row stays clearable here.
+    const recheck = saved?.rechecks_flags === true;
     const use = (field, title, meta, checked) => {
         const id = `actor-${escapeHtml(row._uiKey || row.subagent_id)}`;
         const box = toggleHtml(field, title, checked, live, field === 'rechecks_flags' ? row.subagent_id : '', `${id}-meta ${id}-${field}-help`);
@@ -1046,7 +1046,7 @@ export function createAvailableSubagentsEditor({
                 // A copy IS the same engine, so it is born a judged draft: its card names the twin
                 // until one engine field changes. The owner made the copy, so it carries no
                 // factory or migration origin.
-                const { minted_from: _origin, ...source } = withoutLegacyPin(row, canonicalRow(row));
+                const { minted_from: _origin, rechecks_flags: _recheck, ...source } = withoutLegacyPin(row, canonicalRow(row));
                 const copy = { ...source, ...mintRowKeys(), _uiAttempted: true };
                 if (page) { seed = copy; page.ctx.openSettings('agents/new'); return; }  // an unsaved agent's own page
                 state.setting.items.splice(state.setting.items.indexOf(row) + 1, 0, copy);

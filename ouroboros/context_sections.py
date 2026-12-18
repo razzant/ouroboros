@@ -70,6 +70,7 @@ def build_knowledge_sections(
 ) -> List[str]:
     from ouroboros import held_notes
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
+    from ouroboros.project_facts import project_workpad_path
 
     pid = str(project_id or "").strip()
     global_address = resolve_knowledge_address(env.drive_path("memory").parent, OVERVIEW_TOPIC, "global")
@@ -85,32 +86,34 @@ def build_knowledge_sections(
     sections.extend(knowledge_navigation_sections(global_address.canonical_root, pid, overview=overview,
                                                   warn_large=warn_large, global_capture=global_capture, held_rows=held_rows))
     if pid:
-        # Bounded per-project journal tail + workpad (multi-project, v6.32.0):
-        # the project's durable progress memory rides along with its knowledge.
+        # The project's durable progress memory rides along with its knowledge: a bounded journal tail and the
+        # whole workpad, read apart, so either one that fails is named here and never takes the other with it.
         try:
-            from ouroboros.project_facts import project_workpad_path
             from ouroboros.tools.project_journal import journal_tail_digest
 
             journal = journal_tail_digest(pid)
-            if journal:
-                sections.append(
-                    report_text(f"## Project journal ({pid}) — recent milestones\n\n{journal}\n\n"
-                                "(journal_read shows the full history; journal_write appends.)", "project_journal")
-                )
+        except Exception as exc:
+            log.debug("project journal context injection failed", exc_info=True)
+            journal = (f"- ⚠ project journal unavailable ({type(exc).__name__}); "
+                       f"inspect with journal_read(project_id='{pid}')")
+        if journal:
+            sections.append(report_text(f"## Project journal ({pid}) — recent milestones\n\n{journal}\n\n"
+                            "(journal_read shows the full history; journal_write appends.)", "project_journal"))
+        try:
             page = project_workpad_path(pid)
             raw = page.read_bytes() if page.is_file() else b""  # one capture: the page shown and its revision
-            workpad = raw.decode("utf-8")
-            if workpad.strip():
-                # Cognitive artifact: never silently prefix-slice (BIBLE P1 — that
-                # is partial amnesia). The project's own working memory rides in
-                # full; an oversized workpad is a workpad-discipline signal to
-                # consolidate, not a reason to amputate context.
-                if len(workpad) > _LARGE_CONTEXT_SECTION_CHARS:
-                    log.warning("context: project workpad (%s) is large (%d chars)", pid, len(workpad))
-                sections.append(report_text(f"## Project workpad ({pid})\n\n{workpad}"
-                                + revision_line("workpad", workpad, hashlib.sha256(raw).hexdigest()), "project_workpad"))
-        except Exception:
-            log.debug("project journal/workpad context injection failed", exc_info=True)
+            workpad, revision = raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+        except Exception as exc:  # an unread page is no empty one: it is named, with no revision to write against
+            log.debug("project workpad context injection failed", exc_info=True)
+            workpad, revision = (f"- ⚠ project workpad unavailable ({type(exc).__name__}); "
+                                 f"inspect with workpad_read(project_id='{pid}')"), ""
+        if workpad.strip():
+            # Cognitive artifact: never silently prefix-slice (BIBLE P1 — that is partial amnesia). The project's own
+            # working memory rides in full; an oversized workpad is a signal to consolidate, not to amputate context.
+            if len(workpad) > _LARGE_CONTEXT_SECTION_CHARS:
+                log.warning("context: project workpad (%s) is large (%d chars)", pid, len(workpad))
+            sections.append(report_text(f"## Project workpad ({pid})\n\n{workpad}" + (
+                revision and revision_line("workpad", workpad, revision)), "project_workpad"))
     return sections
 
 

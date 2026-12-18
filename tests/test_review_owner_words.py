@@ -240,13 +240,13 @@ def _plan_ctx(harness, kind="root", task_id="task-1"):
 
 
 def _participant_content(manifest):
-    """One participant's first-ask content (``plan_packet.build_participant_content``) as
-    ``plan_ask.participant_content`` assembles it from the ask's manifest."""
+    """One participant's first-ask content and its room seams (``plan_packet.participant_layout``) as
+    ``plan_ask.participant_content`` assembles them from the ask's manifest."""
     from ouroboros.tools import plan_packet
     from ouroboros.tools.plan_dialogue import render_dialogue
 
     conversation, snapshot = render_dialogue(manifest)
-    return plan_packet.build_participant_content(
+    return plan_packet.participant_layout(
         objective="Deliver the thing", owner_words=str(manifest.get("owner_words") or ""),
         dialogue_section=conversation, revision=_REVISION, delta=None, cross_talk="",
         own_objections=[], message="First look.", evidence_section=plan_packet.render_evidence(manifest),
@@ -271,15 +271,15 @@ def test_the_plan_delivery_puts_the_words_after_the_objective_and_never_trims_th
                             "work's assignment divides and scopes it within them; it never overrides what they ask or forbid, "
                             "and they are not new tasks for this work.\n")
     assert ow.owner_words_text(ctx, audience="reviewer") == words  # one frame for every reviewer of the work
-    packet = _participant_content(manifest)
+    packet, seams = _participant_content(manifest)
     order = ["## TASK OBJECTIVE", words, "## OWN ROOM DIALOGUE", "## THE PLAN"]
     assert [packet.index(part) for part in order] == sorted(packet.index(part) for part in order)
     assert packet.index(words) + len(words) <= plan_user_stable_len(packet)  # the cache-stable prefix
-    bare = _participant_content({k: v for k, v in manifest.items() if k != "owner_words"})
+    bare, _seams = _participant_content({k: v for k, v in manifest.items() if k != "owner_words"})
     assert OWNER not in bare and "## My human's words" not in bare
     assert bare == packet.replace(f"{words}\n\n", "", 1)  # absent words leave no section
     # The tightest fit trims the conversation to nothing and leaves the words whole.
-    fitted, facts = fit_dialogue_view(packet, manifest["own_dialogue"], 1)
+    fitted, facts = fit_dialogue_view(packet, manifest["own_dialogue"], 1, at=seams)
     assert facts["conversation_rows"] == 3 and facts["conversation_inline_rows"] == 0 and "ROW_ONE" not in fitted
     assert "ROW_ONE" in packet and words in fitted and fitted.index(words) < fitted.index("## THE PLAN")
 

@@ -218,6 +218,19 @@ def recorded_stream_403(failure: dict) -> bool:
         failure.get("status_code") == 403 and failure.get("reported_stream_timeout") is True)
 
 
+def recorded_denial(usage: dict, failure: dict, model: str, round_idx) -> dict:
+    """An unsent skip carries only its refusal's code and words; the explanation of the refusal it answers names
+    that refusal's own dated row from the round's records."""
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+
+    if failure.get("failure_code") != CODEX_CONTENT_POLICY_DENIED or failure.get("ts"):
+        return failure
+    named = failure.get("refusal_id")  # the skipped send names its refusal's own row, whatever spelling it was sent under
+    return next((row for row in reversed(usage.get("llm_call_refs") or ()) if isinstance(row, dict)
+                 and row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED and row.get("round") == round_idx
+                 and (row.get("llm_call_id") == named if named else row.get("model") == model)), failure)
+
+
 def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed_model: str,
                      failure: dict, waiter, usage: dict | None = None, round_idx: int | None = None,
                      answered: bool = True, own_call: dict | None = None) -> str:
@@ -262,6 +275,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                 conn_text = f"; connection {conn_disp}"
         return f"{name} (role {route_role}{account_text}{conn_text}) via {provider}"
 
+    failure = recorded_denial(usage or {}, failure, failed_model, round_idx)
     usage = usage or {}
     call = accepted_call(usage, round_idx) if answered else {}
     reported = event_token_counts(call) if isinstance(call.get(REPORTED_TOKENS_KEY), dict) else {}
@@ -431,7 +445,7 @@ def _round_content_stop(usage: dict, round_idx: int) -> bool:
     if any(row.get("round") == round_idx for row in usage.get(ROUND_REFUSALS_KEY, ())):
         return True
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
-    return any(row.get("round_id") == this_round and (row.get("failure_code") == "content_filter"
+    return any(row.get("round_id") == this_round and (row.get("failure_code") in {"content_filter", "codex_content_policy_denied"}
                                                        or stream_403_display_kind(row) in {"content_filter", "unattributed_403"})
                for row in _round_rows(usage, round_idx))
 
@@ -607,17 +621,26 @@ def round_failure_words(usage: dict, round_idx) -> str:
                 "server_timeout" if row.get("reported_stream_timeout") else row.get("failure_code")):
             routes, route = kinds.setdefault(code, {}), _ask_route(row)
             routes[route] = routes.get(route, 0) + 1
-    return "" if not ({"content_filter", "stream_content_policy_stop"} & kinds.keys()) else " This round's failed asks: " + "; ".join(
+    return "" if not ({"content_filter", "stream_content_policy_stop", "codex_content_policy_denied"} & kinds.keys()) else " This round's failed asks: " + "; ".join(
         f"{_failure_words(code)} on " + ", ".join(f"{route} {_times(count)}" for route, count in routes.items())
         for code, routes in kinds.items()) + "."
 
 
 def round_display_failure(usage: dict, round_idx) -> dict:
-    """The exact round's last potentially sent failure (display only). A later summary answer or skipped route
-    cannot displace it. If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    """The exact round's failure for both terminal text and cause. A final host credit veto owns the display,
+    subject to unresolved custody; ordinary skips and summary answers leave the last potentially sent failure.
+    If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import _unsent_call, deciding_failure
 
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
+    if usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
+        from ouroboros.loop_routes import round_unknown_attempt
+
+        veto = usage.get("_last_llm_failure") or {}
+        if (veto.get("failure_code") == HOST_DISPATCH_WITHHELD
+                and (round_idx is None or veto.get("round_id") == this_round)):
+            return round_unknown_attempt(usage, veto.get("round") if round_idx is None else round_idx) or veto
     deciding = deciding_failure(usage)
     if round_idx is None or not usage.get("llm_call_refs"):
         return deciding if round_idx is None or deciding.get("round_id") == this_round else {}
@@ -660,7 +683,7 @@ def terminal_display_cause(usage: dict, round_idx) -> str:
                  "diagnostic:request_timeout": "server_timeout"}
                 .get(cause, server) if server == "server_error" else server)
     code = str(failure.get("failure_code") or "")
-    return cause or (code if code == "content_filter" or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")
+    return cause or (code if code in {"content_filter", "codex_content_policy_denied"} or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")
 
 
 def unasked_refusal_row(usage: dict, model: str, use_local: bool) -> str:

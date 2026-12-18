@@ -1,7 +1,7 @@
 """Credit consent at delegated and reviewer session sends, over an offline control API."""
 
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -23,6 +23,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.cancel_intents import request_cancel
 from ouroboros.delegate_interactions import _delegate_answer
 from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+from ouroboros.gateways import claudexor_start_claims as claim_wire
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, DaemonEndpoint
 from ouroboros.observability import persist_call
 from ouroboros.owner_pause import install_fence, launch_lock, release_fence, review_episode
@@ -39,6 +40,8 @@ from ouroboros.task_results import write_task_result
 from tests._delegated_transport_shared import _delegating_ctx, _transport_snapshot
 from tests._review_session_route_shared import _agent_request, _agent_slot, _terminal_detail
 from tests.fixtures_usage_store import _settle, data_root  # noqa: F401
+from tests.test_delegate_engine_claims import BASE as CLAIM_BASE
+from tests.test_delegate_engine_claims import ClaimEngine
 
 CODEX = "codex"
 MODEL = "weak-model"
@@ -187,6 +190,33 @@ def engine(data_root, monkeypatch):  # noqa: F811
         monkeypatch.setattr(delegate_registration_policy, "_CREATED_REPORTED", {})
         fake.gateway = gateway
         yield fake
+
+
+class CreditClaimEngine(ClaimEngine):
+    def __init__(self, root):
+        super().__init__(root)
+        self.accounts, self.credit_reads = [dict(ACCOUNT)], []
+        self.report_consumed = False
+
+    def __call__(self, request):
+        path = request.url.path
+        if path == "/v2/operations":
+            return httpx.Response(200, json={"operations": [*CREDIT_OPERATIONS, *(
+                {"method": method, "path": route} for method, route in claim_wire.ROUTES)]})
+        if path == CREDIT:
+            self.credit_reads.append(request.url.params["client"])
+            return httpx.Response(200, json={"client": self.credit_reads[-1], "accounts": self.accounts})
+        if path == "/v2/agent-capabilities":
+            return httpx.Response(200, json={"harnesses": [
+                {"id": CODEX, "enabled": True, "status": "ok", "accessProfilesSupported": ["readonly"]}]})
+        response = super().__call__(request)
+        if self.report_consumed and path == CLAIM_BASE + "/runs":
+            # Model an accepted run already recorded on this claim when issue returns.
+            key = request.headers["Idempotency-Key"]
+            row = self.pending[key]
+            row["job"] = self.accept(key, row["body"], state="succeeded")
+            return httpx.Response(200, json={**response.json(), "state": "consumed"})
+        return response
 
 
 def _approval(revision="revision-a"):
@@ -540,6 +570,359 @@ def _review_wave(engine, *, during_stamp=None, after_stamp=None):
             after_stamp()
 
     return ReviewPaidStamp(stamp, fail_closed=True), lambda: paid_review_pool(ctx, "t-root", tool)[0]
+
+
+@pytest.mark.parametrize("change", ["admitted", "late-budget", "withdrawn"])
+def test_fresh_review_claim_prices_only_creating_handoff(engine, monkeypatch, change):
+    from ouroboros import execution_domain
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+
+    claimed = CreditClaimEngine(engine.root)
+    review = SimpleNamespace(root=engine.root, repo=engine.root)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, claimed.gateway()))
+    stamp, waves = _review_wave(review)
+    state = {}
+    invocation = replace(_review_invocation(threaded=False), retry_state=state, dispatch_stamp=stamp)
+
+    def after_issue(key):
+        assert custody.invocation_record(engine.root, key)["request"]["creditApproval"] == _approval()
+        assert not claimed.creates and not stamp.fired and waves() == 0
+        if change == "late-budget":
+            monkeypatch.setenv("TOTAL_BUDGET", "1")
+        elif change == "withdrawn":
+            claimed.accounts.clear()
+
+    def accept(key, body):
+        assert stamp.fired and waves() == 1
+        assert body["creditApproval"] == _approval()
+        job = claimed.pending[key]["job"] = claimed.accept(key, body, state="succeeded")
+        return httpx.Response(200, json={**claimed._handle(job), "storeId": claimed.store})
+
+    claimed.after_issue, claimed.before_create_reply = after_issue, accept
+    with _scope(engine, invocation.task_id):
+        if change == "late-budget":
+            _settle(engine.root, cost=2, cost_final=True, task_id="earlier", root_task_id="t-root")
+        if change == "admitted":
+            result = _review(review, invocation)
+            assert result["custody_durable"] and result["spend"] == 0.25
+            assert len(claimed.creates) == 1 and waves() == 1
+        else:
+            with pytest.raises(ReviewRouteUnavailable) as refused:
+                _review(review, invocation)
+            assert refused.value.code == "credit_dispatch_not_admitted"
+            assert not claimed.creates and not stamp.fired and waves() == 0
+            start = custody.invocation_record(engine.root, state["pending_invocation_id"])
+            assert start["state"] == "pending" and start[CLAIM_RETURNED] is True and start[CLAIM]
+    assert not claimed.lookups and not claimed.settle_requests
+
+
+@pytest.mark.parametrize("change", ["still-fits", "stop", "pause-resume", "window-shorter", "window-ended",
+                                   "window-at-final-admission", "stop-at-final-admission",
+                                   "budget-at-final-admission", "clear-at-final-admission"])
+def test_fresh_review_claim_rechecks_controls_after_paid_stamp(engine, monkeypatch, change):
+    from ouroboros import execution_domain, queue_observation
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+    from ouroboros.owner_pause import episode_armed
+
+    claimed = CreditClaimEngine(engine.root)
+    review = SimpleNamespace(root=engine.root, repo=engine.root)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, claimed.gateway()))
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    contended = change.endswith("-at-final-admission")
+    admitted = change in {"still-fits", "clear-at-final-admission"}
+    clock, stamps, waits = [100.0], [], []
+
+    def release_after_contention(_seconds):
+        assert contended and not waits and not claimed.creates
+        assert not episode_armed(episode) and stamp.fired
+        waits.append(True)
+        final_lock.close()
+        if change == "window-at-final-admission":
+            clock[0] += 2.0  # Only this case makes the frozen 29 s cap exceed the remaining window.
+        elif change == "stop-at-final-admission":
+            request_cancel(engine.root, invocation.task_id, reason="owner stop", source="owner", requested_by="owner")
+        elif change == "budget-at-final-admission":
+            ua.record_subscription_session("settled-during-launch", drive_root=engine.root, route="claudexor:codex",
+                                           task_id="t-root", root_task_id="t-root", spend_usd=2.0)
+
+    def after_stamp():
+        [token] = claimed.pending
+        start = custody.invocation_record(engine.root, token)
+        assert start[CLAIM] and start["request"]["maxSeconds"] == 29 and waves() == 1
+        with launch_lock(engine.root, "t-root", wait=False):
+            assert not episode_armed(episode) and not claimed.creates
+        stamps.append((token, start[CLAIM]))
+        if change == "stop":
+            request_cancel(engine.root, invocation.task_id)
+        elif change == "pause-resume":
+            install_fence(engine.root, "t-root", request_id="pause-during-claim-stamp")
+            release_fence(engine.root, "t-root", reason="test-resume", _wake=False)
+        elif contended:
+            final_lock.enter_context(launch_lock(engine.root, "t-root", wait=False))
+        else:
+            clock[0] += {"still-fits": 0.25, "window-shorter": 2.0, "window-ended": 30.0}[change]
+
+    stamp, waves = _review_wave(review, after_stamp=after_stamp)
+    retry_state = {}
+    invocation = replace(_review_invocation(threaded=False), retry_state=retry_state, dispatch_stamp=stamp)
+
+    def accept(key, body):
+        assert episode_armed(episode) and stamp.fired and [token for token, _ in stamps] == [key]
+        assert body["creditApproval"] == _approval() and body["maxSeconds"] == 29
+        job = claimed.pending[key]["job"] = claimed.accept(key, body, state="succeeded")
+        return httpx.Response(200, json={**claimed._handle(job), "storeId": claimed.store})
+
+    claimed.before_create_reply = accept
+    if contended:
+        monkeypatch.setattr(queue_observation, "_sleep", release_after_contention)
+    with (ExitStack() as final_lock, _scope(engine, invocation.task_id), review_episode("t-root") as episode,
+          review_first_start_window(30.0, 100.0, lambda: clock[0])):
+        if admitted:
+            result = _review(review, invocation)
+        else:
+            with pytest.raises(ReviewRouteUnavailable) as refused:
+                _review(review, invocation)
+
+    [(token, stamped_claim)] = stamps
+    start = custody.invocation_record(engine.root, token)
+    assert stamp.fired and waves() == 1  # the actual durable stamp remains; it never proves a create
+    assert not claimed.lookups and not claimed.settle_requests
+    assert bool(waits) == contended
+    if contended and change != "window-at-final-admission":
+        assert clock[0] == 100.0
+    if admitted:
+        assert result["custody_durable"] and result["answer_read_invocation_id"] == token
+        assert start["state"] == "started" and len(claimed.creates) == len(claimed.commands) == 1
+        assert not retry_state
+    else:
+        assert refused.value.code == {
+            "stop": "stopped", "stop-at-final-admission": "stopped", "pause-resume": REVIEW_START_LOOKUP_ONLY,
+            "budget-at-final-admission": "credit_dispatch_not_admitted",
+        }.get(change, "deadline_exhausted")
+        if change == "pause-resume":
+            assert str(refused.value.__cause__) == "owner_pause_before_review_launch"
+        assert not episode_armed(episode) and not claimed.creates and not claimed.commands
+        assert claimed.claim_requests == [CLAIM_BASE + "/runs"]
+        assert start["state"] == "pending" and start[CLAIM_RETURNED] is True and start[CLAIM] == stamped_claim
+        assert not start["run_id"]
+        assert retry_state["pending_invocation_id"] == token and refused.value.engine_claim == "unknown"
+        assert _worker_exception_operation_state(refused.value, retry_state) == "in_flight"
+
+
+@contextmanager
+def _hold_review_clock_in_sibling(monkeypatch, owner):
+    """A second seat reads the same clock owner and holds its real lock across admission."""
+    from contextvars import copy_context
+    from threading import Event, Thread
+
+    from ouroboros import model_wait
+
+    sibling = copy_context()
+    ready, release, watchdog = Event(), Event(), Event()
+    reads = []
+    paused_seconds = owner.paused_seconds
+
+    def read(*args, **kwargs):
+        # A pre-sleep control read may legitimately need this lock off the launch locks.
+        # The old blocking admission also reaches here; let it finish so the test fails on behavior.
+        if ready.is_set():
+            release.set()
+        return paused_seconds(*args, **kwargs)
+
+    def hold():
+        with owner.lock:
+            reads.append((sibling.run(model_wait.current_model_wait),
+                          sibling.run(model_wait.monotonic_now, "scope_slot_2")))
+            ready.set()
+            if not release.wait(10):
+                watchdog.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "paused_seconds", read)
+        reader = Thread(target=hold, daemon=True)
+        reader.start()
+        try:
+            assert ready.wait(10) and reads == [(owner, 100.0)]
+            if owner.lock.acquire(blocking=False):
+                owner.lock.release()
+                pytest.fail("the sibling did not hold the review clock at the creating gate")
+            yield
+        finally:
+            release.set()
+            reader.join(10)
+            assert not reader.is_alive() and not watchdog.is_set()
+
+
+@pytest.mark.parametrize(("contention", "change"), [
+    pytest.param("clock", "clear", id="clock-clear"),
+    pytest.param("clock", "stop", id="clock-stop"),
+    pytest.param("clock", "expired", id="clock-expired"),
+    pytest.param("stop-read", "clear", id="stop-read-clear"),
+    pytest.param("stop-read", "stop", id="stop-read-stop"),
+    pytest.param("stop-read", "expired", id="stop-read-expired"),
+    pytest.param("operation-stop-read", "clear", id="operation-stop-read-clear"),
+    pytest.param("retry-alias-read", "clear", id="retry-alias-read-clear"),
+    pytest.param("retry-alias-read", "stop", id="retry-alias-read-stop"),
+])
+def test_fresh_review_claim_retries_contention_at_creating_egress(engine, monkeypatch, contention, change):
+    from ouroboros import cancel_intents, execution_domain, model_wait, owner_pause, queue_observation, task_results
+    from ouroboros.delegate_invocation import CLAIM, CLAIM_RETURNED
+    from ouroboros.store import StoreBusy
+    from tests.test_delegate_engine_claims import _accept_one_claim
+
+    claimed = CreditClaimEngine(engine.root)
+    review = SimpleNamespace(root=engine.root, repo=engine.root)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, claimed.gateway()))
+    # Only the time input is synthetic. The review callback still reads TaskModelWait's per-seat clock.
+    clock = [100.0]
+    monkeypatch.setattr(model_wait, "time", SimpleNamespace(monotonic=lambda: clock[0], time=model_wait.time.time))
+    stamps, arms, waits, busy_reads = [], [], [], []
+    reads_in_final_probe = None
+
+    def after_stamp():
+        [token] = claimed.pending
+        start = custody.invocation_record(engine.root, token)
+        assert start[CLAIM] and start["request"]["maxSeconds"] == 29 and waves() == 1
+        stamps.append((token, start[CLAIM]))
+
+    stamp, waves = _review_wave(review, after_stamp=after_stamp)
+    retry_state = {}
+    invocation = replace(_review_invocation(threaded=False), retry_state=retry_state, dispatch_stamp=stamp)
+    admit, arm, cancel_pending = owner_pause.admitted_again, owner_pause.arm_review_episode, cancel_intents.cancel_pending
+
+    def final_gate(*, create=False, before_admission=None, before_arm=None, **kwargs):
+        def account_then_hold():
+            before_admission()
+            if not waits:
+                assert model_wait.current_model_wait() is owner
+                sibling.enter_context(_hold_review_clock_in_sibling(monkeypatch, owner))
+
+        def read_final_stop():
+            nonlocal reads_in_final_probe
+            reads_in_final_probe = 0
+            try:
+                before_arm()
+            finally:
+                reads_in_final_probe = None
+
+        if create:
+            assert before_admission is not None and before_arm is not None
+            assert stamp.fired and not claimed.creates and not owner_pause.episode_armed(episode)
+            if contention == "clock":
+                return admit(create=True, before_admission=account_then_hold, before_arm=before_arm, **kwargs)
+            return admit(create=True, before_admission=before_admission, before_arm=read_final_stop, **kwargs)
+        return admit(create=False, before_admission=before_admission, before_arm=before_arm, **kwargs)
+
+    def strict_stop(root, task_id, **kwargs):
+        nonlocal reads_in_final_probe
+        if reads_in_final_probe is not None and task_id == invocation.task_id and kwargs.get("strict") is True:
+            reads_in_final_probe += 1
+            # The second read is operation_stop_state's fallback after review_stop_cause reads clear.
+            if not busy_reads and reads_in_final_probe == (2 if contention == "operation-stop-read" else 1):
+                busy_reads.append(reads_in_final_probe)
+                raise StoreBusy("test: final strict Stop read contended", reason="contention")
+        return cancel_pending(root, task_id, **kwargs)
+
+    load_task_result = task_results.load_task_result
+
+    def strict_alias_load(root, task_id, *, strict=False, **kwargs):
+        nonlocal reads_in_final_probe
+        if reads_in_final_probe is not None and task_id == invocation.task_id and strict:
+            reads_in_final_probe += 1
+            # The first load is cancel_pending; the real alias validator wraps the second.
+            if reads_in_final_probe == 2 and not busy_reads:
+                busy_reads.append(reads_in_final_probe)
+                raise StoreBusy("test: final strict retry-alias load contended", reason="contention")
+        return load_task_result(root, task_id, strict=strict, **kwargs)
+
+    def after_contention(_seconds):
+        assert not waits and len(stamps) == 1
+        assert not arms and not claimed.creates
+        # Both real admission locks must already be free before anything can wait or change a decision.
+        with custody.actor_decision_lock(engine.root, invocation.task_id, wait=False), launch_lock(
+                engine.root, "t-root", wait=False):
+            waits.append(True)
+        sibling.close()
+        if change == "stop":
+            request_cancel(engine.root, invocation.task_id, reason="owner stop", source="owner", requested_by="owner")
+        elif change == "expired":
+            clock[0] += 2.0 if contention == "clock" else 30.0
+
+    def arm_episode(source):
+        armed = owner_pause.episode_armed(episode)
+        arm(source)
+        if not armed and owner_pause.episode_armed(episode):
+            arms.append(True)
+
+    def accept(key, body):
+        assert arms == waits == [True] and body["creditApproval"] == _approval() and body["maxSeconds"] == 29
+        return _accept_one_claim(claimed, key, body)
+
+    monkeypatch.setattr(owner_pause, "admitted_again", final_gate)
+    monkeypatch.setattr(owner_pause, "arm_review_episode", arm_episode)
+    monkeypatch.setattr(queue_observation, "_sleep", after_contention)
+    if contention == "retry-alias-read":
+        monkeypatch.setattr(task_results, "load_task_result", strict_alias_load)
+    elif contention != "clock":
+        monkeypatch.setattr(cancel_intents, "cancel_pending", strict_stop)
+    claimed.before_create_reply = accept
+    with (_scope(engine, invocation.task_id), review_episode("t-root") as episode,
+          model_wait.task_model_wait_scope(task={"id": invocation.task_id, "root_task_id": "t-root"},
+                                           drive_root=engine.root, event_queue=None, worker_slot_held=False) as owner,
+          ExitStack() as sibling,
+          review_first_start_window(30.0, clock[0], lambda: model_wait.monotonic_now(invocation.slot_id))):
+        if change == "clear":
+            result = _review(review, invocation)
+        else:
+            with pytest.raises(ReviewRouteUnavailable) as refused:
+                _review(review, invocation)
+
+    [(token, stamped_claim)] = stamps
+    start = custody.invocation_record(engine.root, token)
+    assert waits == [True] and stamp.fired and waves() == 1
+    assert busy_reads == {"clock": [], "stop-read": [1], "operation-stop-read": [2], "retry-alias-read": [2]}[contention]
+    assert not claimed.lookups and not claimed.settle_requests
+    if change == "clear":
+        assert claimed.claim_requests == [CLAIM_BASE + "/runs", claim_wire.create_path(stamped_claim)]
+        assert result["custody_durable"] and result["answer_read_invocation_id"] == token and not retry_state
+        assert start["state"] == "started" and len(claimed.creates) == len(claimed.commands) == len(arms) == 1
+    else:
+        assert claimed.claim_requests == [CLAIM_BASE + "/runs"]
+        assert refused.value.code == ("stopped" if change == "stop" else "deadline_exhausted")
+        assert not arms and not owner_pause.episode_armed(episode) and not claimed.creates and not claimed.commands
+        assert start["state"] == "pending" and start[CLAIM_RETURNED] is True and start[CLAIM] == stamped_claim
+        assert not start["run_id"] and retry_state["pending_invocation_id"] == token
+        assert refused.value.engine_claim == "unknown"
+
+
+def test_claimed_credit_review_observes_consumed_claim_after_grant_withdrawal(engine, monkeypatch):
+    from ouroboros import execution_domain
+    from ouroboros.delegate_invocation import CLAIM
+    from ouroboros.review_session_custody import fresh_credit_start_matches
+
+    claimed = CreditClaimEngine(engine.root)
+    claimed.report_consumed = True
+    review = SimpleNamespace(root=engine.root, repo=engine.root)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, claimed.gateway()))
+    stamp, waves = _review_wave(review)
+    invocation = replace(_review_invocation(threaded=False), dispatch_stamp=stamp)
+    claimed.after_issue = lambda _key: claimed.accounts.clear()
+
+    def settling(_observe):
+        [token] = claimed.pending
+        start = custody.invocation_record(engine.root, token)
+        binding = {field: start[field] for field in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")}
+        assert start[CLAIM] and not fresh_credit_start_matches(start, binding)
+        assert not stamp.fired and not claimed.creates
+
+    claimed.before_settle_reply = settling
+    with _scope(engine, invocation.task_id):
+        result = _review(review, invocation)
+
+    [token] = claimed.pending
+    assert result["custody_durable"] and result["answer_read_invocation_id"] == token and result["spend"] == 0.25
+    assert claimed.settle_requests == [(token, None)] and not claimed.creates and not claimed.lookups
+    assert not stamp.fired and waves() == 0 and len(claimed.commands) == 1
 
 
 @pytest.mark.parametrize("threaded", [False, True], ids=["run", "thread-turn"])

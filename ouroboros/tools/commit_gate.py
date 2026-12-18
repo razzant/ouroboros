@@ -1020,6 +1020,9 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
         bind_panel(ctx, panel)
 
 
+_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Test options are per call: "
+                  "on author continuation, omitting skip_tests keeps normal pre- and post-commit tests in scope. See "
+                  "tests_exhibit.author_request for original choices. test_reason_at points into the review record. ")
 COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "
                       "commit tool and omit author_disposition. The reviewer continues on its frozen subject in the "
                       "same paid gate if the reviewed bytes are staged, otherwise read-only.")
@@ -1067,11 +1070,10 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
         continuable = True
     except ValueError:
         continuable = False
-    choice = ("Inspect it, then revise and review again, stop, or explicitly continue with the same commit tool "
-              "passing review_reference and author_disposition {disposition: accepted|rejected|partial|deferred, "
-              "rationale: ..., subagent_check optional}; continuation re-checks the current bytes, buys no reviewer "
-              "and is no reviewer PASS. subagent_check is author evidence that a helper checked this candidate; "
-              "it is not a seat and does not create PASS. ")
+    choice = ("Inspect it, then revise and review again, stop, or explicitly continue with the same commit tool using "
+              "review_reference and author_disposition {disposition: accepted|rejected|partial|deferred, rationale: ..., "
+              "subagent_check optional}. Continuation re-checks current bytes and buys no reviewer. A helper check "
+              "(subagent_check) is author evidence, not a seat. Neither creates PASS. ")
     if row is None:
         choice = "The attempt row is unreadable, so no continuation reference exists; retry or stop. "
     elif pending:  # the re-issue may first send an unsent start or pay a Light reading: no $0 promise for the call
@@ -1097,6 +1099,8 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                     + "\n" + json.dumps({"review_reference": reference}, default=str))}
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
+    if continuable:
+        choice += _AUTHOR_CHOICE
     choice += COMMIT_SEAT_CHOICE + " " if offers.get("continuable_seats") else ""
     continued = row and any(str(seat.get("operation_id") or "").startswith(PREFIX) for seat in row.triad_raw_results)
     waiting = (": review is still pending. " if continued else ": reviewers are still running. ") if pending else ". "
@@ -1122,7 +1126,7 @@ def _recorded_review(ctx: ToolContext, record_id: Any) -> Dict[str, Any]:
         seats = seat_verdicts(record)
     except Exception:
         log.debug("seat verdicts unavailable for review record %s", record_id, exc_info=True)
-    return {**({"seat_verdicts": seats} if seats else {}), **exhibit_handback(record, ctx)}
+    return {**exhibit_handback(record, ctx), **({"seat_verdicts": seats} if seats else {})}
 
 
 def watch_left_commit_review(ctx: ToolContext) -> bool:
@@ -1278,33 +1282,31 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
     from ouroboros.tools.git_plumbing import unstaged_drift_note
 
-    payload = {**result, **exhibit_handback(record), "review_reference": {
-        **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
+    shown = {SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])} if (durable := result.get("durable") is not False) else {}
+    payload = {**result, **exhibit_handback(record), "review_reference": {**reference_for(record, attempt), **shown},
         **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
     pending = payload.get("state") != "settled" or open_additional_seats(record)
     sent = ("the continuation choice concerns only the original wave over its recorded subject"
             if payload.get("continuation") else "no new reviewer was sent")
     try:  # what a continuation with paths omitted selects: only those staged entries are its to note
-        scope = reviewed_subject(ctx, attempt)
-        note = "" if "error" in scope else unstaged_drift_note(ctx.repo_dir, [*scope["paths"], *scope["returned"]])
+        scope = reviewed_subject(ctx, attempt) if durable else {}
+        note = unstaged_drift_note(ctx.repo_dir, [*scope["paths"], *scope["returned"]]) if scope and "error" not in scope else ""
     except Exception:
         note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
             + (f"{gap} " if gap else "Review outcomes are pending on the same wave; keep this review_reference. " if pending else "")
-            + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-    return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
+            + (_AUTHOR_CHOICE + _landing_advice(note) if durable else "") + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    return publish_delivery(ctx, text, record, rendered_rows=payload["rows"]) if durable else text
 
 
 def _landing_advice(note: str) -> str:
     """How a read-back's candidate lands; a drift note is an observation, not a staging decision."""
-    scope = "with paths omitted it selects the files this review covered, and other files only when named in paths"
-    if not note:
-        return f"To land the current candidate, continue with this review_reference and an author_disposition; {scope}."
-    return (f"{note} To land the current candidate, continue with this review_reference and an author_disposition; "
-            f"{scope}. If the continuation refuses to replace a staged entry, set the newer edit aside to keep the "
-            "staged version, or repeat with stage_working_files=true to take the working file.")
+    advice = ("To land the current candidate, continue with this review_reference and an author_disposition. Omit paths for reviewed paths plus subject.returned_staging "
+              "(paths whose staging this wave overrode), excluding paths now clean against HEAD. For others list the full task-attributed selection in paths.")
+    return (f"{note} {advice} If staging refuses a replacement, set the newer edit aside to keep the staged "
+            "version or repeat with stage_working_files=true for the working file.") if note else advice
 
 
 def unavailable_commit_source(ctx, exc, *, possibly_sent=False):

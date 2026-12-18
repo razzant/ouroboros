@@ -18,7 +18,7 @@ import { bindLanguageSettings, languageBlockHtml } from './settings_language.js'
 import { registerSettingsPage } from './settings_pages.js';
 import { applyPolicyToRows } from './settings_policy.js';
 import { rowById, rowsOf } from './settings_rows.js';
-import { mountRulesPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
+import { mountRulesPage, mountSecondCheckPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
 import { bindSecretRows, secretRowHtml } from './settings_secrets.js';
 import { bindWindowsHosting, windowsHostingCardHtml } from './settings_win_hosting.js';
 import { getSpeech } from './speech_providers.js';
@@ -137,8 +137,7 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, drawn
-    // wherever the second check can run and shown with each read's words in place (paintSecondCheckMore).
+    // The state in one phrase; the blind second-check explanation waits behind its More (paintSecondCheckMore).
     second.meta = settings ? facts.secondCheck : '';
     second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.
@@ -602,6 +601,7 @@ function mountAbout(container) {
 }
 
 registerSettingsPage('permissions', { title: 'Permissions and checks', mount: mountPermissions });
+registerSettingsPage('permissions/second-check', { title: 'Second check', mount: mountSecondCheckPage });
 registerSettingsPage('rules', { title: 'Your rules', mount: mountRulesPage });
 registerSettingsPage('appearance', { title: 'Appearance', mount: mountAppearance });
 registerSettingsPage('notifications', { title: 'Notifications', mount: mountNotifications });

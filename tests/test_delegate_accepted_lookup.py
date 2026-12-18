@@ -868,6 +868,46 @@ def test_process_local_money_waits_wherever_its_invocation_could_still_be_bound(
         assert _rows(tmp_path, c.LEDGER_RECORDED) == [] and c._CUSTODY["run-x"] is entry and not entry.settled
 
 
+@pytest.mark.parametrize("fault", ["foreign_store", "custody_reread"])
+def test_retry_keeps_its_recorded_claim_acceptance_when_later_proof_is_unavailable(tmp_path, monkeypatch, fault):
+    from ouroboros import delegate_engine_claims as claims, execution_domain
+    from ouroboros.delegate_invocation import RECEIPT
+    from ouroboros.delegate_resume import UNREADABLE
+    from tests.test_delegate_engine_claims import ClaimEngine, _tool
+
+    registry, engine = _tool(tmp_path, monkeypatch)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    token = _start(registry)["pending_invocation_id"]
+    initial = c.invocation_record(tmp_path, token)
+    engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "job-original"}})
+    _sweep(tmp_path, engine, live={initial["task_id"]})
+    recorded = c.invocation_record(tmp_path, token)
+    assert recorded[RECEIPT]["accepted_as"]["id"] == "job-original" and recorded["state"] == "pending"
+    settles = list(engine.settle_requests)
+    other = None
+    if fault == "foreign_store":
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        other = ClaimEngine(foreign, store="store-other")
+        monkeypatch.setattr(execution_domain, "start_engine", lambda *_a, **_kw: ({}, other.gateway()))
+        reason = "engine_claim_store_mismatch"
+    else:
+        def failed_reread(*_a, **_kw):
+            raise OSError("the claim reread failed after validation")
+
+        monkeypatch.setattr(claims, "_read", failed_reread)
+        reason = UNREADABLE
+
+    answer = _start(registry, retry_of=token)
+    assert (answer["reason"], answer["pending_invocation_id"]) == (reason, token)
+    assert answer["claim_resolution"] == claims.resolution(recorded[RECEIPT])
+    assert answer["lookup"]["claim_resolution"] == answer["claim_resolution"]
+    assert c.invocation_record(tmp_path, token) == recorded
+    assert not _held(tmp_path, token) and len(engine.creates) == 1 and engine.settle_requests == settles
+    if other is not None:
+        assert not other.creates and not other.settle_requests and not other.lookups
+
+
 @pytest.mark.parametrize("consumer", ["retry", "sweep"])
 @pytest.mark.parametrize("fault", ["decision_lock", "started_publication"])
 def test_a_recovery_that_cannot_publish_binds_nothing_and_sends_nothing(tmp_path, monkeypatch, consumer, fault):
@@ -1358,25 +1398,37 @@ def _review_seat(tmp_path, *, operation_id="", generation_end_at="", restore=Non
         **({"review_subject_restore": restore} if restore else {}))
 
 
-def _review_lookup(monkeypatch, gateway_class, *, supported=True):
+def _review_lookup(monkeypatch, gateway_class, *, supported=True, serving_store="store-a"):
     reads = []
 
     def lookup_run(self, request, *, idempotency_key):
         reads.append((idempotency_key, request))
         return {"status": "found", "storeId": "store-a",
                 "handle": {"jobId": "job-seat", "runId": "run-1", "state": "succeeded"}}
+    # Lookup's reply identifies the accepting store; the gateway's handshake independently identifies the serving one.
+    monkeypatch.setattr(gateway_class, "store_identity", serving_store, raising=False)
     monkeypatch.setattr(gateway_class, "operations", lambda self: LOOKUPS if supported else [], raising=False)
     monkeypatch.setattr(gateway_class, "lookup_run", lookup_run, raising=False)
     return reads
 
 
-def test_a_review_seat_rejoins_its_accepted_start_with_no_second_post(tmp_path, monkeypatch, fake_route):
+@pytest.mark.parametrize("serving_store", ["store-a", "store-b"])
+def test_a_review_seat_rejoins_its_accepted_start_with_no_second_post(tmp_path, monkeypatch, fake_route, serving_store):
+    from ouroboros.review_execution import ReviewPollUnavailable
     from tests._review_session_route_shared import _run_session_directly, _terminal_detail
 
     _review_seat(tmp_path)
-    reads = _review_lookup(monkeypatch, fake_route)
+    reads = _review_lookup(monkeypatch, fake_route, serving_store=serving_store)
     fake_route.detail = _terminal_detail('{"findings": []}', conformance="passed")
     state = {"pending_invocation_id": "inv-seat"}
+    if serving_store != "store-a":
+        with pytest.raises(ReviewPollUnavailable) as unavailable:
+            _run_session_directly(tmp_path, retry_state=state)
+        assert unavailable.value.delegated_run_id == "run-1"
+        assert [key for key, _ in reads] == ["inv-seat"] and state["pending_invocation_id"] == "inv-seat"
+        assert not any(gateway.run_gets or gateway.start_requests or gateway.cancels for gateway in fake_route.instances)
+        assert not _rows(tmp_path, c.SETTLED, run_id="run-1")
+        return
     facts = _run_session_directly(tmp_path, retry_state=state)
     assert facts["run_id"] == "run-1" and facts["idempotent_recovery"] is True and '"findings"' in facts["text"]
     assert [key for key, _ in reads] == ["inv-seat"]

@@ -139,7 +139,7 @@ def test_mirror_noops_without_project_or_root(monkeypatch):
 
 def _capture_journal(monkeypatch, tmp_path):
     captured = []
-    monkeypatch.setattr(pj, "append_jsonl", lambda path, row: captured.append(row))
+    monkeypatch.setattr(pj, "append_jsonl", lambda path, row, **_options: captured.append(row) or True)
     monkeypatch.setattr(pj, "project_journal_path", lambda pid: tmp_path / "journal.jsonl")
     monkeypatch.setattr("ouroboros.projects_registry.touch_project", lambda *a, **k: None)
     return captured

@@ -555,7 +555,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
     from ouroboros.skill_review_runner import read_review_job
     from ouroboros.tools.review_collection import continued_review_author
     from ouroboros.tools.review_skill import reviewer_access_refusal
-    from ouroboros.tools.review_change import _result_with_stopped_offers
+    from ouroboros.tools.review_change import _result_with_stopped_offers, review_result
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
     name = binding.skill_name
@@ -591,6 +591,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
             or subject.get("skill") != name or not digest or subject.get("tree_sha") != digest):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             f"The reference does not identify a readable review of {name!r} at this hash. Check its record_id and content_hash.")))
+    saved = record
     if rejoin and own_record and record.get("state") == "pending":
         import os
         import time
@@ -609,7 +610,8 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
                     result = record_read(ctx, record, wave_ref)
                 else:
                     result = collect_wave(ctx, root, attempt, record, read_only=True, reissue=f"skill_review({name!r})")
-                record = load_record(ledger_root(ctx), record_id) or record
+                if result.get("durable") is not False:
+                    record = load_record(ledger_root(ctx), record_id) or record
             else:
                 # A seat in a different live process has no local future. Its owner publishes the answer.
                 selection = saved_selection(ctx, record_id)
@@ -627,7 +629,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
     elif not rejoin and (own_record or issued_reuse) and (record.get("state") == "pending" or open_additional_seats(record)):
         from ouroboros.store import StoreError
         from ouroboros.tools.review_collection import (
-            _recorded_producers, _with_run_answers, attached_collection, record_read, resolve_reference,
+            _recorded_producers, _with_run_answers, attached_collection, record_read, resolve_reference, unwritten_collection,
         )
         from ouroboros.review_session_usage import with_open_gaps
 
@@ -638,26 +640,31 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
             if attempt is not None:
                 # Both the author and its recorded Continue can attach to the saved attempt without waiting for a
                 # live seat. A separately issued reuse receipt grants a record read only.
-                record, gap = _recorded_producers(ledger_root(ctx), record)
-                collected = attached_collection(ctx, root, attempt, record)
-                record = load_record(ledger_root(ctx), record_id) or record
-                read = _result_with_stopped_offers(ctx, record, reused=True)  # the reload alone drops a seat's start gap
-                read["rows"] = with_open_gaps(read["rows"], collected.get("rows") or [])
-                record, result = _with_run_answers(ctx, attempt, record, {
-                    **read, **{key: collected[key] for key in ("collection_gap", "attempt_row") if key in collected}})
-                if gap and (record.get("state") == "pending" or open_additional_seats(record)):
-                    result["collection_gap"] = "; ".join(filter(None, (
-                        result.get("collection_gap"), gap + "; a later read of the same reference retries at $0")))
+                record, gap, durable = _recorded_producers(ledger_root(ctx), record)
+                result = (attached_collection(ctx, root, attempt, record) if durable else
+                          {**review_result(record, reused=True), **unwritten_collection(gap)})
+                if result.get("durable") is not False:
+                    record = load_record(ledger_root(ctx), record_id) or record
+                    read = _result_with_stopped_offers(ctx, record, reused=True)  # reload alone drops a seat's start gap
+                    read["rows"] = with_open_gaps(read["rows"], result.get("rows") or [])
+                    record, result = _with_run_answers(ctx, attempt, record, {
+                        **read, **{key: result[key] for key in ("collection_gap", "attempt_row") if key in result}})
+                    if gap and (record.get("state") == "pending" or open_additional_seats(record)):
+                        result["collection_gap"] = "; ".join(filter(None, (
+                            result.get("collection_gap"), gap + "; a later read of the same reference retries at $0")))
             else:  # no attempt row of its own: the record alone is read (no second resolve, no wait)
                 result = record_read(ctx, record, {"record_id": record_id})
-                record = load_record(ledger_root(ctx), record_id) or record
+                if result.get("durable") is not False:
+                    record = load_record(ledger_root(ctx), record_id) or record
         except (ValueError, LookupError, OSError, StoreError) as exc:  # a busy review-state lock is an OSError
             return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
                 f"The recorded review's original operations could not be collected now: {exc}. Nothing was sent; "
                 "read it again with review_reference=" + json.dumps(ref, ensure_ascii=False))))
     else:  # a stopped seat is offered, checked on its roster, only to the task that can continue it
         result = _result_with_stopped_offers(ctx, record, reused=True)
-    progress = skill_result_usage(skill_review_usage_root(ctx, binding.state_drive_root), name, result, custody_root=ledger_root(ctx))
+    durable = result.get("durable") is not False
+    bill_source = result if durable else review_result(saved, reused=True)
+    progress = skill_result_usage(skill_review_usage_root(ctx, binding.state_drive_root), name, bill_source, custody_root=ledger_root(ctx))
     usd = progress.get("total_usd")
     result.update(total_tokens=progress.get("total_tokens"), wave_cost={"usd": progress.get("priced_usd") if usd is None else usd, "unknown": usd is None},
                   skill_review_reference={"record_id": record_id, "content_hash": digest,
@@ -672,7 +679,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
             + json.dumps(result, ensure_ascii=False, indent=2, default=str))
     if code:
         text = publish_skill_review_refusal(ctx, code, text)
-    return publish_delivery(ctx, text, record, rendered_rows=result.get("rows") or [])
+    return publish_delivery(ctx, text, record, rendered_rows=result.get("rows") or []) if durable else text
 
 
 def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome: SkillReviewOutcome) -> None:

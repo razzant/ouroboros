@@ -455,6 +455,62 @@ def test_an_episode_redial_is_one_attempt_after_the_burst(tmp_path, loop_env, sl
     assert [row["phase"] for row in _read_network_wait_events(tmp_path)] == ["entered", "waiting", "waiting", "recovered"]
 
 
+def test_a_binding_move_after_a_granted_continuation_ends_the_old_episode_with_no_restored_custody(setup, monkeypatch, loop_env):
+    """A loses its reply, the probe grants continuation, the upload fails before dispatch and Settings moves the pin; the new
+    primary and the spare both answer HTTP 400. As before the denial work: the old episode ends on its moved route, and
+    no restored custody turns the new refusal into an unknown outcome or a second wait (a round without a typed denial)."""
+    from datetime import datetime, timezone
+    from ouroboros import config, llm_claudexor
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.utils import atomic_write_json
+
+    root, gateway, llm = setup
+    settings = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+
+    def save(pin):
+        atomic_write_json(settings, {"OUROBOROS_MODEL": MODEL, "USE_LOCAL_MAIN": False,
+                                    MODEL_ACCOUNTS_KEY: {"main": pin}, "OUROBOROS_MODEL_FALLBACKS": "claudexor::codex=spare-model"})
+
+    save("account-a")
+    old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
+    released = result(outcome="failed", problem={"code": "transport_not_delivered", "message": "Upload was not delivered.",
+                                                "context": {"generationStarted": False}})
+    bad = {"code": "invalid_request", "message": "Synthetic bad request.", "retryable": False,
+           "context": {"httpStatus": 400, "vendorCode": "invalid_value"}}
+    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in (old, released)]
+    gateway.results += [result(outcome="failed", problem=bad)] * 2
+    gateway.dispatch = ["unknown", "not_started", "response_received", "response_received"]
+    _bounded_creates(monkeypatch, gateway, 4)
+    monkeypatch.setattr(llm_claudexor, "model_catalog", lambda source, account, **_kw: {
+        **ROUTE, "observedAt": datetime.now(timezone.utc).isoformat(), "provenance": "provider_http",
+        "models": [{"id": "spare-model" if account is None else ROUTE["model"]}]})  # the spare has no pinned account
+
+    def wait(sec, wake):
+        loop_env.append(sec)
+        assert len(loop_env) <= 2, "the old outage kept waiting after Settings moved"
+        if len(gateway.creates) == 2:
+            save("account-b")
+        return wake()
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", wait)
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_args, **_kwargs: (plan, "max"))  # the real chain keeps the plan
+    tools = ToolRegistry(repo_dir=root, drive_root=root)  # follow Main; no task pin that can hide the Settings change
+    logs = root / "logs"
+    kwargs = _loop_kwargs(logs, tools, [], llm=llm) | {"drive_root": root, "task_id": "task-one"}
+    text, usage, _trace = run_llm_loop(**kwargs)
+
+    assert [payload["model"] for payload, _key in gateway.uploads] == [MODEL.split("=")[-1]] * 3 + ["spare-model"]
+    assert [payload["account"].get("profileId") for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b", None]
+    assert "bad request" not in text.lower() and not usage.get("_pending_transport_outcome") and not usage.get(RESTORED_UNKNOWN_ROUND_KEY)
+    events = _read_network_wait_events(logs)
+    assert [r["phase"] for r in events if r["phase"] == "entered"] == ["entered"], events
+    assert [r["detail"] for r in events if r["phase"] == "ended"] == ["continuation_route_moved"], events
+    assert len(loop_env) == 2 and loop_env[0] == 4.0  # the old episode's backoff, then the released receipt's own repeat pause
+    rows = [r for r in ledger_rows(root) if r["provider"] == "claudexor"]
+    assert [r["state"] for r in rows] == ["unresolved", "released", "settled", "settled"]
+
+
 def test_a_host_connect_failure_keeps_configured_routes_before_any_repeat(tmp_path, monkeypatch, loop_env, slept):
     chain, chain_calls = _counting_chain(answer_on=1)
     monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", chain)

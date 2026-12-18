@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import math
 import time
@@ -769,6 +770,33 @@ def _drop_replays(ctx: Any, superseded: set) -> None:
             _NO_RESEND.pop(key, None)
 
 
+def _continuation_source_request(source: dict, body: dict, *, stages_workspace: bool) -> dict:
+    """Keep unchanged sources, but measure the successor's own prepared request, never a remote POST in advance."""
+    from ouroboros.review_session_preparation import _turn_chars
+
+    facts = copy.deepcopy(source.get("work_order_source_request") or {})
+    facts.pop("original_prompt_sha256", None)
+    (facts.get("turn_sources") or {}).pop("prompt", None)
+    remote_measurement = facts.get("first_send_basis") in ("remote_http_body", "remote_body_unobserved")
+    if remote_measurement:
+        facts["first_send_basis"] = "remote_body_unobserved"
+    remote = stages_workspace or remote_measurement
+    if remote:
+        facts.pop("first_send_chars", None)
+        facts.pop("first_send_bytes", None)
+    else:
+        # Same prepared JSON as a local first start, not the gateway's wire encoding or provider usage.
+        serialized = json.dumps(body, ensure_ascii=False)
+        facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+    if isinstance(limit := facts.get("input_limit"), dict):
+        limit.pop("prompt_chars", None)
+        limit.pop("fits", None)
+        if not remote and type(budget := limit.get("prompt_budget")) is int and budget >= 0:
+            chars = _turn_chars(body)
+            limit.update(prompt_chars=chars, fits=chars <= budget)
+    return facts
+
+
 def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[str, Any],
                      record: Dict[str, Any], closes: Optional[datetime], ctx: Any = None) -> Optional[bool]:
     """Write the successor's START_REQUESTED from the RECORDED body (first wins per token): True when written, False
@@ -848,18 +876,20 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
         if left is not None:
             now = bounded_seconds(left, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
             body["maxSeconds"] = min(int(body.get("maxSeconds") or now), now)
-        facts = copy.deepcopy(source.get("work_order_source_request") or {})
-        facts.pop("original_prompt_sha256", None)
-        (facts.get("turn_sources") or {}).pop("prompt", None)
+        facts = _continuation_source_request(source, body, stages_workspace=getattr(gateway, "stages_workspace", False))
         # The successor continues its stopped run (or that run's thread) where that run was admitted: the start is for that
         # store, and its first send or exact replay goes nowhere else (``replay_store_unproven``). A predecessor bound to
         # no store (an older engine or receipt) leaves "" and the earlier replay rule; never the cached handshake.
+        from ouroboros.delegate_engine_claims import opt_in  # its create goes only through a start claim (#5147)
+
         written = custody_module.record_start_requested(
             custody, gateway=gateway if uses_registration else None, registration_resolution=registration_resolution,
             run_id="", task_id=task_id, idempotency_key=token, invocation_id=token,
             daemon_store_id=predecessor_store, registration_workspace=workspace,
+            handshake_store_id=str(getattr(gateway, "store_identity", "") or ""),
             operation_id=decision["operation_id"], max_seconds=int(body.get("maxSeconds") or 0), request=body,
             handoff=HANDOFF_UNSENT,  # this newly selected START has left nowhere yet (``delegate_invocation``)
+            **opt_in(gateway),
             continuation_of="" if decision.get("thread_id") else str(decision.get("continues_run") or ""),
             surface=decision["surface"], slot_id=slot_id, route=str(source.get("route") or ""),
             project_id=project_id, project_owned=owned, work_order_source_request=facts,

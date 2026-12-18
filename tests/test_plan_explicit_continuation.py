@@ -26,6 +26,8 @@ from ouroboros.review_ledger import load_record
 from ouroboros.task_store import read_document
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
+# Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
+from tests.test_delegate_engine_claims import ClaimEngine
 from tests.test_plan_task_tool import CLEAN, _call, _write
 from tests.test_plan_task_tool import harness as _harness
 from tests._owner_keep_answer import outside_store
@@ -90,6 +92,53 @@ def _participant(h, task_id="task-1"):
     return ask, ask["participants"][0]
 
 
+def test_a_hot_plan_refusal_keeps_the_prompt_page_after_clearing_its_pending_token(plan_session, monkeypatch):
+    from ouroboros import delegate_custody, delegate_pending, dialogue_store
+    from ouroboros.review_session_custody import review_claim_failure
+    from ouroboros.tools import plan_ask, plan_dialogue
+
+    h = plan_session
+    ctx = h.make_ctx()
+    ctx.current_chat_id = 1
+    marker = "ROOM_DECISION " * 1_200
+    dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": marker})
+    # The engine first advertises a tighter text limit at dispatch, after layout.
+    monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
+    sends = []
+    checkpoint = plan_ask.checkpoint_participant
+
+    def unexpected_body(*_args):
+        pytest.fail("the Plan checkpoint read the full saved POST body")
+
+    def checkpoint_without_body(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(delegate_pending, "request_body", unexpected_body)
+            return checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(plan_ask, "checkpoint_participant", checkpoint_without_body)
+
+    def refuse(_self, _thread, request, *, idempotency_key):
+        _, seat = _participant(h)
+        recorded = delegate_custody.invocation_record(h.drive, idempotency_key)
+        sends.append((seat["room_delivery"], recorded["work_order_source_request"], request["prompt"]))
+        raise review_claim_failure("engine_claim_refused", "The claim closed before binding a run", {
+            "status": "refused", "cost_kind": "unknown"})
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", refuse)
+    _write(ctx, ask=["s2"])
+    seat = _settled(h, "failed")
+    assert len(sends) == 1 and not h.engine.runs, seat
+    [(layout, recorded, prompt)] = sends
+    assert layout["conversation_inline_rows"] == 0 and layout["prepared_inline_rows"] == 1  # already at POST
+    assert recorded["turn_sources"]["prompt"] and "ROOM_DECISION" not in prompt
+    assert seat["status"] == "failed" and seat["failure_code"] == "engine_claim_refused"
+    assert seat["prompt_paged"] is True and not seat.get("delegated_run_id")
+    assert seat["room_delivery"]["conversation_inline_rows"] == 0
+    assert seat["room_delivery"]["prepared_inline_rows"] == 1
+    assert "0 of 1 conversation rows inline" in _call(ctx)[0]
+
+
 def _eventually(read, ok, what):
     """The released-reply hook settles and publishes on its own thread."""
     deadline = time.monotonic() + 60
@@ -149,6 +198,13 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     ctx = h.make_ctx()
     _write(ctx)  # the real plan_task record, without a paid ask yet
     if not busy_checkpoint:  # a legacy neighbor is only needed for the first case
+        from ouroboros import dialogue_store
+        from ouroboros.tools import plan_dialogue
+
+        ctx.current_chat_id = 1
+        dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": "ROOM_DECISION " * 1_200})
+        monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
+        monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
         h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
 
     class WorkerLost(BaseException):
@@ -161,6 +217,8 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         ask, seat = _participant(h)
         if not busy_checkpoint:
             assert not ask["participants"][1].get("pending_invocation_id")
+            assert seat["room_delivery"]["conversation_inline_rows"] == 0
+            assert seat["room_delivery"]["prepared_inline_rows"] == 1
         assert seat.get("pending_invocation_id") == idempotency_key
         observed.update(seat)
         return start(self, *args, idempotency_key=idempotency_key, **kwargs)
@@ -243,16 +301,32 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
                                    facts={"status": "pending", "operation_id": "", "pending_invocation_id": ""})
     assert (_participant(h)[1]["operation_id"], _participant(h)[1]["pending_invocation_id"]) == (seat["operation_id"], token)
 
-    # Seed the pre-checkpoint shape only for s3: a retained prompt/operation is not an invocation address.
+    # Simulate two old writers: s2 kept the token but not the pre-POST layout correction; s3 never bound a token.
     def legacy_neighbor(row):
         record = json.loads(json.dumps(row["plan_record"]))
         saved_ask = next(a for a in record["asks"] if a["ask_id"] == ask["ask_id"])
+        first = saved_ask["participants"][0]
+        first.pop("prompt_paged")
+        first["room_delivery"]["conversation_inline_rows"] = first["room_delivery"].pop("prepared_inline_rows")
+        first.update(http_status=413, transport_status="http_error", settlement_deferred=True)
         legacy = next(p for p in saved_ask["participants"] if p["seat_id"] == "s3")
         legacy.pop("checkpoint_required")
         legacy["operation_id"] = "unbound-old-operation"
         return {**row, "plan_record": record}
 
     task_store.patch_document(h.drive, "task-1", legacy_neighbor)
+    from ouroboros import review_operation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_operation, "controller_state", lambda _identity: "dead")
+        pending_reads = _observe(patch, {"runId": "run-1", "summary": {"state": "running"}})
+        text, result = _call(h.make_ctx())
+    _, pending = _participant(h)
+    assert result.status == "ok" and "0 of 1 conversation rows inline" in text
+    assert pending["status"] == "pending" and pending["settlement_deferred"] is True
+    assert pending["room_delivery"]["prepared_inline_rows"] == 1
+    assert (pending["http_status"], pending["transport_status"]) == (413, "http_error")
+    assert pending_reads == [("handshake",), ("get_run", "run-1"), ("close",)]
     reads = _observe(monkeypatch, _terminal_detail(CLEAN))
     text, result = _call(h.make_ctx())
     assert result.status == "ok", text
@@ -409,6 +483,313 @@ def test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_
     assert row["request_model"] == "requested-opus"
     assert (row["resolved_model"], row["reported_model"]) == ("billing-target", "reply-opus")
     assert "old-label" not in {row["request_model"], row["model"], row["resolved_model"], row["reported_model"]}
+
+
+@pytest.mark.parametrize(("control", "accepted", "read_fault"), [
+    pytest.param("open", False, "", id="open"),
+    pytest.param("pause", False, "", id="pause"),
+    pytest.param("stop", False, "", id="stop"),
+    pytest.param("open", True, "", id="open-accepted"),
+    pytest.param("open", True, "credit-withdrawn", id="open-accepted-credit-withdrawn"),
+    pytest.param("open", True, "claim-read-busy", id="ended-accepted-claim-read-busy"),
+    pytest.param("open", True, "request-busy", id="ended-accepted-request-busy"),
+    pytest.param("open", True, "request-damaged", id="ended-accepted-request-damaged"),
+    pytest.param("open", True, "decision-lock-busy", id="ended-accepted-decision-lock-busy"),
+    pytest.param("open", True, "binding-read-busy", id="ended-accepted-binding-read-busy"),
+    pytest.param("open", True, "started-write-busy", id="ended-accepted-started-write-busy"),
+    pytest.param("open", True, "checkpoint-busy", id="open-accepted-checkpoint-busy"),
+    pytest.param("open", True, "another-store", id="open-accepted-another-store"),
+])
+def test_an_addressed_plan_read_can_resolve_its_returned_original_start(
+        plan_session, monkeypatch, control, accepted, read_fault):
+    from dataclasses import asdict
+
+    from ouroboros import cancel_intents, claudexor_daemon, delegate_custody as custody, delegate_engine_claims as claims
+    from ouroboros import owner_pause, review_operation, review_substrate, usage_store
+    from ouroboros.delegate_custody_usage import session_attempt_id
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, CLAIM_RETURNED, INVOCATIONS
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.observability import persist_call, read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+    from tests.test_credit_session_flow import CreditClaimEngine
+
+    h = plan_session
+    task_id, operation, token = "task-1", "first-plan-op", "first-plan-request"
+    sender, collector = {"pid": 10101, "session": "sender"}, {"pid": 10102, "session": "collector"}
+    who = sender
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: who)
+    monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")
+    credit_withdrawn = read_fault == "credit-withdrawn"
+    engine = CreditClaimEngine(h.drive) if credit_withdrawn else ClaimEngine(h.drive)
+    engine.create_result, engine.settle_result = ("lost" if accepted else "not_received"), (503, {})
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine.gateway())
+    write_task_result(h.drive, task_id, "running", root_task_id=task_id, task_attempt=1)
+    dispatches = []
+
+    def lose_two_replies(request, *, slots, drive_root, llm, usage_ctx, bind_pending_invocation, reserved_operations):
+        [slot] = slots
+        # Only API seats reserve their id at ask admission. A session gets it at the invocation checkpoint.
+        assert reserved_operations == {}
+        dispatches.append(slot.slot_id)
+        request.reconciliation_identity = review_reconciliation_identity(request, slots, root_task_id=task_id)
+        binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+        bind_pending_invocation(slot.slot_id, operation, token)
+        persist_call(h.drive, task_id=task_id, call_id=f"{operation}_prompt", call_type="plan_review_prompt",
+                     payload={"request": asdict(request), "slot": asdict(slot)}, manifest={"review_operation_binding": binding})
+        body = {"prompt": "Weigh the original plan.", "access": "readonly", "mode": "ask", "primaryHarness": "some-route"}
+        if credit_withdrawn:
+            body.update(primaryHarness="codex", harnesses=["codex"], authPreference="subscription",
+                        creditApproval={"client": "ouroboros-" + "a" * 32, "revisions": [engine.accounts[0]["revision"]]})
+        with engine.gateway() as gateway:
+            assert custody.record_start_requested(h.drive, task_id=task_id, root_task_id=task_id, invocation_id=token,
+                idempotency_key=token, operation_id=operation, slot_id=slot.slot_id, surface=request.surface,
+                request={**body, "_thread_id": "thread-1"}, route=body["primaryHarness"], handshake_store_id=engine.store,
+                source=f"review_substrate:{request.surface}", review_slot_id=slot.slot_id,
+                review_wave_id=operation, **claims.opt_in(gateway))
+            send = claims.armed(h.drive, token, task_id,
+                lambda: gateway.start_thread_turn("thread-1", body, idempotency_key=token), first=True, required=True)
+            with pytest.raises(ClaudexorUnavailable) as lost:
+                owner_pause.run_operation(usage_ctx, send)
+            assert lost.value.code == "engine_claim_unsettled"
+        return SimpleNamespace(actors=[])
+
+    monkeypatch.setattr(review_substrate, "run_review_request", lose_two_replies)
+    text, result = _call(h.make_ctx(), ask=["s2"])
+    assert result.status == "ok", text
+    ask, seat = _participant(h)
+    saved = custody.invocation_record(h.drive, token)
+    prompt = read_call_payload(h.drive, task_id=task_id, call_id=f"{operation}_prompt")
+    assert saved["state"] == "pending" and saved[CLAIM_RETURNED] is True
+    assert seat["status"] == "pending" and seat["operation_id"] == operation
+    [(sent_token, sent_store, sent_body)] = engine.creates
+    assert (sent_token, sent_store) == (token, engine.store)
+    assert saved["request"] == {**sent_body, "_thread_id": "thread-1"}
+    first_settle = [(token, None)]  # the original sender looked for its lost create reply and got 503
+    assert engine.settle_requests == first_settle
+    who, engine.settle_result = collector, None  # the sender returned but its process still lives
+    if accepted:
+        [job] = engine.commands.values()
+        job.update(text=CLEAN)
+    if credit_withdrawn:
+        admission = {key: engine.accounts[0][key] for key in ("harnessId", "profileId", "payerId")}
+        admission["client"] = sent_body["creditApproval"]["client"]
+        paid_attempts = [{"attemptId": "a01", "creditAdmissions": [admission],
+                          "usageCost": {"cashKnowledge": "exact", "cashUsd": 0.25}}]
+        describe = engine._detail
+
+        def paid_detail(job):
+            detail = describe(job)
+            return {**detail, "summary": {**detail["summary"], "spendUsd": 0.0}, "attemptExecution": paid_attempts}
+
+        monkeypatch.setattr(engine, "_detail", paid_detail)
+        engine.accounts.clear()
+    record = plan_record.load_plan_record(h.drive, task_id)
+    for reader, wants_decision, unattended in [(None, False, False), (h.make_ctx(task_id="another-task"), True, False),
+                                             (h.make_ctx(), True, True)]:
+        plan_ask.collect_pending(reader, record, state_root=h.drive, task_id=task_id,
+                                 decide_claim=wants_decision, unattended=unattended)
+        # Even an attempted foreign decision defers to the live recorded controller, before reaching the engine.
+        assert engine.settle_requests == first_settle and not engine.pending[token]["sealed"]
+        assert custody.invocation_record(h.drive, token) == saved and _participant(h)[1] == seat
+    if control == "pause":
+        owner_pause.install_fence(h.drive, task_id, request_id="pause-plan")
+    elif control == "stop":
+        cancel_intents.request_cancel(h.drive, task_id, reason="test Stop")
+
+    before_usage = usage_store.read_usage_records(h.drive)
+    after_end = read_fault in {"claim-read-busy", "request-busy", "request-damaged", "decision-lock-busy",
+                               "binding-read-busy", "started-write-busy"}
+    background_reads = [(token, True)]
+    if after_end:
+        from ouroboros import delegate_custody_current, maintenance, observability, plan_collection_job, store
+        from ouroboros.evidence_packs import EvidenceUnavailable
+        from tests.test_late_review_marks import _end, _plan_marks
+
+        _end(h)
+        monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "dead")
+
+        def wake():
+            with store.open_store(h.drive, write=False) as txn:
+                return txn.get_row(plan_collection_job.CHANGED, task_id)
+
+        def busy(root, key, *, positive_only=False):
+            assert (root, key, positive_only) == (h.drive, token, False)
+            raise store.StoreBusy("saved claim temporarily busy", reason="contention")
+
+        queued = wake()
+        assert queued is not None
+        previous_memo = custody._CUSTODY.get(job["run"])
+        read_blob, read_start = observability.read_blob_ref, custody.invocation_record
+        lock, reduce_event = custody.actor_decision_lock, delegate_custody_current._reduce
+        with store.open_store(h.drive, write=False) as txn:
+            request_sha = txn.get_row(INVOCATIONS, token)["request"]["request_ref"]["sha256"]
+        failures = []
+
+        def own_request(root, ref, **kwargs):
+            if ref.get("sha256") == request_sha and engine.settle_requests != first_settle:
+                failures.append(read_fault)
+                raise EvidenceUnavailable("original request is unreadable", reason=read_fault.removeprefix("request-"))
+            return read_blob(root, ref, **kwargs)
+
+        def actor_lock(root, actor, **kwargs):
+            if actor == task_id and engine.settle_requests != first_settle:
+                failures.append(read_fault)
+                raise custody.ActorDecisionLockUnavailable({"reason": "contention"}, 20.0)
+            return lock(root, actor, **kwargs)
+
+        def read_binding(root, invocation, **kwargs):
+            if invocation == token and engine.settle_requests != first_settle:
+                failures.append(read_fault)
+                raise store.StoreBusy("binding read is busy", reason="contention")
+            return read_start(root, invocation, **kwargs)
+
+        def write_started(txn, event, *args, **kwargs):
+            result = reduce_event(txn, event, *args, **kwargs)
+            if event["type"] == custody.STARTED and event.get("invocation_id") == token:
+                assert engine.settle_requests != first_settle
+                failures.append(read_fault)
+                raise store.StoreBusy("STARTED transaction rolls back", reason="contention")
+            return result
+
+        with monkeypatch.context() as fault:
+            target, method, substitute = {
+                "claim-read-busy": (claims, "_read", busy),
+                "request-busy": (observability, "read_blob_ref", own_request),
+                "request-damaged": (observability, "read_blob_ref", own_request),
+                "decision-lock-busy": (custody, "actor_decision_lock", actor_lock),
+                "binding-read-busy": (custody, "invocation_record", read_binding),
+                "started-write-busy": (delegate_custody_current, "_reduce", write_started),
+            }[read_fault]
+            fault.setattr(target, method, substitute)
+            assert maintenance.run_job(h.drive, plan_collection_job.JOB) == {
+                "state": "done" if read_fault == "request-damaged" else "pending", "items": 0}
+        if read_fault != "claim-read-busy":
+            assert failures == [read_fault]
+            assert engine.settle_requests == first_settle + background_reads
+        else:
+            assert engine.settle_requests == first_settle
+        assert _participant(h)[1] == seat and not _plan_marks(h.drive)
+        assert custody.invocation_record(h.drive, token) == saved
+        assert delegate_custody_current.run(h.drive, job["run"]) is None
+        assert custody._CUSTODY.get(job["run"]) is previous_memo
+        if read_fault == "request-damaged":
+            assert wake() is None and maintenance.run_job(h.drive, plan_collection_job.JOB) is None
+            assert usage_store.read_usage_records(h.drive) == before_usage
+            assert len(engine.creates) == 1 and not engine.pending[token]["sealed"]
+            return
+        # No author call, new input or republished wake: retry still finds the original response.
+        assert wake() == queued
+        assert maintenance.run_job(h.drive, plan_collection_job.JOB) == {"state": "done", "items": 1}
+        assert wake() is None and len(_plan_marks(h.drive)) == 1
+        if read_fault != "claim-read-busy":
+            background_reads.append((token, True))
+    elif read_fault == "checkpoint-busy":
+        from ouroboros import observability, store
+        from ouroboros.evidence_packs import EvidenceUnavailable
+
+        def busy(root, *, task_id, call_id):
+            if call_id == f"{operation}_review_session_answer":
+                raise EvidenceUnavailable("checkpoint lookup temporarily busy", reason="busy")
+            return read_call_payload(root, task_id=task_id, call_id=call_id)
+
+        unavailable = []
+        with monkeypatch.context() as fault:
+            fault.setattr(observability, "read_call_payload", busy)
+            plan_ask.collect_pending(h.make_ctx(), record, state_root=h.drive, task_id=task_id,
+                                     decide_claim=True, on_unavailable=unavailable.append)
+        assert len(unavailable) == 1 and isinstance(unavailable[0], store.StoreBusy)
+        assert unavailable[0].reason == "contention" and _participant(h)[1] == seat
+        assert custody.invocation_record(h.drive, token)["run_id"] == job["run"]
+    elif read_fault == "another-store":
+        from ouroboros.delegate_custody_current import run as current_run
+
+        other_home = h.drive / "other-store"
+        other_home.mkdir()
+        other = ClaimEngine(other_home, store="store-b")
+        foreign = other.commands[other.accept("unrelated", {}, state="succeeded", spend=9.0)]
+        foreign["text"] = json.dumps({**json.loads(CLEAN), "prose": "A different plan in another store."})
+        assert foreign["run"] == job["run"]
+        foreign_clients = []
+
+        def reconnect(**_kw):
+            # A answers the settlement; all attachments until recovery discover B instead.
+            if engine.settle_requests == first_settle:
+                return engine.gateway()
+            client = other.gateway()
+            foreign_clients.append(client)
+            return client
+
+        with monkeypatch.context() as moved:
+            moved.setattr(claudexor_daemon, "read_owned_gateway", reconnect)
+            for _ in range(2):  # both the just-bound and the already-bound entry points
+                opened = len(foreign_clients)
+                text, pending = _call(h.make_ctx())
+                assert pending.status == "ok", text
+                row = _participant(h)[1]
+                assert (row["operation_id"], row["status"]) == (operation, "pending")
+                assert current_run(h.drive, job["run"]).daemon_store_id == engine.store
+                assert len(foreign_clients) > opened
+        assert other.paths == [("POST", "/v2/handshake")] * len(foreign_clients)
+        assert all(client._client.is_closed for client in foreign_clients)
+        assert not other.claim_requests and not other.creates
+        assert usage_store.read_usage_records(h.drive) == before_usage
+    if not after_end:
+        text, result = _call(h.make_ctx())
+        assert result.status == "ok", text
+    final_ask, final = _participant(h)
+    assert (final_ask["ask_id"], final_ask["record_id"], final["seat_id"], final["operation_id"]) == (
+        ask["ask_id"], ask["record_id"], seat["seat_id"], operation)
+    assert len(plan_record.load_plan_record(h.drive, task_id)["asks"]) == 1 and dispatches == ["s2"]
+    assert len(engine.creates) == 1 and not engine.cancels and not engine.lookups
+    final_reads = background_reads if after_end else [(token, None if control == "open" else True)]
+    assert engine.settle_requests == first_settle + final_reads
+    assert read_call_payload(h.drive, task_id=task_id, call_id=f"{operation}_prompt") == prompt
+    final_start = custody.invocation_record(h.drive, token)
+    assert final_start["request"] == saved["request"]
+    if accepted:
+        assert (final_start["state"], final_start["run_id"], final["status"]) == ("started", job["run"], "answered")
+        assert final["reply"]["prose"] == json.loads(CLEAN)["prose"]
+        assert (final["cost"], final["cost_kind"]) == (0.25, "measured")
+        ledger = load_record(h.drive, ask["record_id"])
+        [ledger_seat] = ledger["rows"]
+        assert (ledger_seat["status"], ledger_seat["operation_id"]) == ("responded", operation)
+        assert final["prompt_ref"] == prompt[2]  # #5455: the collected reply carries the validated original prompt
+        assert plan_record.read_reply_source(h.drive, task_id, ask["ask_id"], seat["seat_id"], role="response",
+            part="", sha256=final["reply_ref"]["ref"]["sha256"]) == CLEAN.encode()
+        # Book the original bill during the first attachment, before any second collection can repair it.
+        first_usage = usage_store.read_usage_records(h.drive)
+        [charge] = [item for item in first_usage if item.get("run_id") == job["run"]]
+        assert (charge["attempt_id"], charge["cost_usd"], charge["cost_final"]) == (session_attempt_id(job["run"]), 0.25, True)
+        assert (charge["task_id"], charge["root_task_id"]) == (task_id, task_id)
+        assert (charge["review_wave_id"], charge["review_slot_id"]) == (operation, seat["seat_id"])
+        assert [item for item in first_usage if item is not charge] == before_usage
+        if credit_withdrawn:
+            assert charge["attempt_execution"] == paid_attempts
+        receipts = list(engine.settle_requests)
+        if after_end:
+            assert maintenance.run_job(h.drive, plan_collection_job.JOB) is None
+        else:
+            _, reread = _call(h.make_ctx())
+            assert reread.status == "ok"
+        assert _participant(h)[1] == final
+        assert load_record(h.drive, ask["record_id"]) == ledger
+        assert engine.settle_requests == receipts and len(engine.commands) == len(engine.creates) == 1
+        assert usage_store.read_usage_records(h.drive) == first_usage
+        if credit_withdrawn:
+            assert not engine.credit_reads  # revocation only matters for a new purchase
+    elif control == "open":
+        assert final_start["state"] == "failed_definite"
+        assert (final["status"], final["operation_state"], final["failure_code"]) == (
+            "failed", "settled", (saved.get(CLAIM_FAILURE) or {}).get("code", "engine_claim_refused"))
+        assert final["cost"] is None and final["failure_details"]["claim_resolution"]["status"] == "refused"
+        assert engine.pending[token]["sealed"] and not engine.commands
+    else:
+        assert final_start == saved and final["status"] == "pending"
+        assert not engine.pending[token]["sealed"] and not engine.commands
+    if not accepted:
+        assert usage_store.read_usage_records(h.drive) == before_usage
 
 
 @pytest.mark.parametrize("state", ["dead", "alive", "unknown"])

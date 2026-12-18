@@ -7,12 +7,16 @@ import datetime
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from zoneinfo import ZoneInfo
 
 
 _SCHEDULE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 SCOPED_EXCERPT_REFS = "schedule_excerpt_refs"  # host-only identities in a frozen admission or same-room Continue
 SCHEDULE_PLACE = "schedule_place"  # beside them: the recipient that admission was made for; a moved Continue keeps it
+CARRIED_PLACE_CAPTURE_SHA = "carried_place_capture_sha256"  # host promotion only, a sibling of presence
+LIVE_PLACE_CAPTURE_PREFIX = "live:"  # the existing unprefixed proof is scheduled history
+LOCAL_QUIZ_FIELDS = frozenset({"late_answer", "_update_quiz_opening_seq", "_update_quiz_post_answer", "_update_quiz_mirrors"})
 RESERVED_TEMPLATE_FIELDS = frozenset({
     "lead",  # the room's primary is captured by the host when the occurrence is admitted
     "processing",  # and so is its processing tier, beside it
@@ -33,7 +37,7 @@ RESERVED_TEMPLATE_FIELDS = frozenset({
     # The owner door's stamp (``run_origin.owner_ingress``) is minted by owner
     # routing for one accepted turn; a machine-fired template never carries it,
     # nor ``start_task``'s recorded absence of one.
-    "origin_message_ref", "origin_message_snapshot",
+    "origin_message_ref", "origin_message_text", "origin_message_snapshot",
     "origin_suppressed", "origin_message_absent",
     "admission_author", "declared_author",
     "billing_group", "continuation", "followup_relation", "followup_origin",
@@ -44,17 +48,127 @@ RESERVED_TEMPLATE_FIELDS = frozenset({
     # The words a tree carries (``owner_words.FIELD``/``SCHEDULE_FIELD``) and a control press
     # (``ui_control``) are minted for a helper or a pressed run, never by a template.
     "governing_owner_words", "governing_owner_words_absent", "governing_schedule_text", "ui_control", SCOPED_EXCERPT_REFS,
-    SCHEDULE_PLACE,
+    SCHEDULE_PLACE, CARRIED_PLACE_CAPTURE_SHA,
     # A linked Ouroboros's letter and its agent author (``peer_letters.CARRIED``) are stamped by the letter
     # door alone. A schedule that letter's work wrote keeps them in its host writer's origin
     # (``stamp_schedule_writer``), which the fired task takes them from; a template never carries them.
     "peer_letter", "letter_author",
-})
+}) | LOCAL_QUIZ_FIELDS
 # Host facts a template legitimately holds, which only the schedule writers set
 # (``schedule_lifecycle``, ``tools.followup``): who supplied each text field and the
 # words of the run that scheduled or edited it. The owner's Schedules door ignores a
 # caller's copy (a GET's included) and names it in its answer, rather than refusing.
 HOST_ATTESTED_TEMPLATE_FIELDS = frozenset({"objective_author", "context_author", "owner_corpus"})
+
+# A Presence carrier (``dialogue_provenance``: a speaker's metadata and the binding work acts for). Only the host's
+# follow-up writer copies one by value onto a Place follow-up it writes (``tools.followup``). The Schedules door sets a
+# caller's copy aside and keeps a stored host follow-up's own; a fired run drops it from every other row, old ones too.
+PLACE_CARRIER_FIELDS = ("presence", "presence_binding_authority", "presence_binding_relation")
+# The scheduler freezes this proof in the occurrence. The digest binds the captured event and its notes,
+# not the assignment or current thread tail. Older promotions copied all of `presence`, never its sibling proof.
+PLACE_CAPTURE_SHA = "place_capture_sha256"
+# A negative provenance fact rides inside the Place carrier when a new root inherits the route but not the occurrence.
+UNVERIFIED_PLACE_CAPTURE = "unverified_scheduled_capture"
+
+
+def place_capture_sha(presence):
+    if not isinstance(presence, dict) or not presence:
+        return ""
+    capture = {key: presence[key] for key in ("binding_id", "event", "observed_text", "staged_attachments",
+                                              "place_id", "place", "circle", "transport_skill") if key in presence}
+    return hashlib.sha256(json.dumps(capture, sort_keys=True).encode("ascii")).hexdigest()
+
+
+def scheduled_run(metadata):
+    """This run descends from a schedule, even if a rebind carries only its historical event proof."""
+    if not isinstance(metadata, Mapping):
+        return False
+    presence = metadata.get("presence")
+    return bool(metadata.get("schedule_id") or metadata.get("schedule_occurrence") or "schedule_writer_kind" in metadata
+                or (CARRIED_PLACE_CAPTURE_SHA in metadata and not carried_live_capture(metadata))
+                or (isinstance(presence, Mapping) and PLACE_CAPTURE_SHA in presence))
+
+
+def carried_live_capture(metadata):
+    """The kind of a carried proof; readers still verify its digest before using the capture."""
+    proof = metadata.get(CARRIED_PLACE_CAPTURE_SHA)
+    return isinstance(proof, str) and proof.startswith(LIVE_PLACE_CAPTURE_PREFIX)
+
+
+def original_place_capture(metadata):
+    """The native producer's event identity, only after excluding schedule, API and rebind carriers."""
+    identity = metadata.get("presence_event_identity")
+    return isinstance(identity, str) and bool(identity)
+
+
+def api_place_claim(metadata):
+    """The Tasks door never attested a Place event, even in versions accepting arbitrary presence metadata."""
+    author, surface = metadata.get("objective_author"), metadata.get("client_surface")
+    if isinstance(author, Mapping) and author.get("kind") == "task_api":
+        return True
+    # The old Tasks door overwrote client_surface with just a caller-chosen channel. A promotion could
+    # keep it or (for mine=True) omit it when replacing objective_author. Its absence is not a witness.
+    return isinstance(surface, Mapping) and surface.keys() == {"channel"} and isinstance(surface["channel"], str)
+
+
+def retained_place_capture_source(metadata):
+    """A carrier whose evidence must come from a frozen witness, never from a supplied event identity."""
+    return CARRIED_PLACE_CAPTURE_SHA in metadata or scheduled_run(metadata) or api_place_claim(metadata)
+
+
+def witnessed_place_capture_sha(metadata):
+    """Check the frozen proof, or the exact digest handed on by a prior verified rebind. Never re-attest the bytes."""
+    presence = metadata.get("presence")
+    if not isinstance(presence, dict) or presence.get(UNVERIFIED_PLACE_CAPTURE) is True or api_place_claim(metadata):
+        return ""
+    occurrence = metadata.get("schedule_occurrence")
+    if metadata.get("schedule_id") or "schedule_occurrence" in metadata:
+        # A scheduled run must prove its own frozen occurrence; a legacy template could supply metadata.
+        sha = occurrence.get(PLACE_CAPTURE_SHA) if isinstance(occurrence, Mapping) else None
+    elif carried_live_capture(metadata):
+        if scheduled_run(metadata):
+            return ""  # a scheduled run cannot borrow a native Place rebind's proof
+        sha = metadata[CARRIED_PLACE_CAPTURE_SHA].removeprefix(LIVE_PLACE_CAPTURE_PREFIX)
+    else:
+        sha = metadata.get(CARRIED_PLACE_CAPTURE_SHA)
+    return sha if sha and sha == place_capture_sha(presence) else ""
+
+
+def inherited_place_capture_sha(metadata):
+    """A genuine captured event or a proved scheduled copy can be handed to a new follow-up; no retroactive proof."""
+    if not isinstance(metadata, Mapping):
+        return ""
+    presence = metadata.get("presence")
+    if not isinstance(presence, dict) or presence.get(UNVERIFIED_PLACE_CAPTURE) is True:
+        return ""
+    if retained_place_capture_source(metadata):
+        return witnessed_place_capture_sha(metadata)
+    return place_capture_sha(presence) if original_place_capture(metadata) else ""
+
+
+def task_followup_row(record):
+    """Whether the host's follow-up writer wrote ``record``: its source, and an origin kept outside the template.
+    The Schedules door writes every other row (``source`` ``owner``); a template supplies neither."""
+    if not isinstance(record, dict) or record.get("source") != "task_followup":
+        return False
+    origin = record.get("followup_origin")
+    lineage = (record.get("task") or {}).get("metadata") or {}
+    return bool((isinstance(origin, dict) and origin.get("task_id"))
+                or (isinstance(lineage, dict) and lineage.get("origin_task_id")))
+
+
+def without_place_carrier(record, metadata):
+    """A template's metadata without its Presence carrier, unless the host wrote ``record`` as a task's follow-up."""
+    if task_followup_row(record):
+        return metadata
+    return {key: value for key, value in metadata.items() if key not in PLACE_CARRIER_FIELDS}
+
+
+def local_quiz_opening_metadata(metadata):
+    """An occurrence can carry answers in its corpus, but never owns a local quiz-answer opening."""
+    if metadata.get("schedule_id") and LOCAL_QUIZ_FIELDS.intersection(metadata):  # already-admitted legacy rows
+        return {key: value for key, value in metadata.items() if key not in LOCAL_QUIZ_FIELDS}
+    return metadata
 
 
 # Schedule-only facts: installation that read the original, and recipient of its exact addressed Reply.
@@ -192,10 +306,21 @@ def assignment_value_key(value):
     return value
 
 
+def with_schedule_answer(row, twin):
+    """An identified companion of the same quiz can fill its clock and limits without changing audience."""
+    from ouroboros.answer_facts import AFTER_ANSWER, accepted_answer_stamp, with_answer_limits
+
+    if all(row.get(key) and row[key] == twin.get(key) for key in ("source_task_id", "quiz_id")):
+        return with_answer_limits({**accepted_answer_stamp(twin, retained=True), **row}, twin.get(AFTER_ANSWER))
+    return row
+
+
 def assignment_excerpt(basis, source_index):
     """Keep the cited request and its identity active, with the whole source in scoped history."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION
+
     keys = ("source", "basis", "cited", "carried", "msg_id", "ts", "chat_id", "client_message_id",
-            *PLACE_FACTS, "row_sha256", "source_task_id", "quiz_id", ADDRESSED_REPLY, SOURCE_INSTALL, SOURCE_RECIPIENT)
+            *PLACE_FACTS, "row_sha256", "source_task_id", "quiz_id", ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, ADDRESSED_REPLY, SOURCE_INSTALL, SOURCE_RECIPIENT)
     return {**{key: basis[key] for key in keys if key in basis}, "content": basis["cited"], SHARED_SOURCE: source_index}
 
 
@@ -237,12 +362,14 @@ def prior_source_text(row, address, current=None, *, condition=False):
     """A retained earlier source as a run in its own audience reads it: the whole message under ``address``, what it
     cited and the request cited from it now (``current``), its files and Reply as host context, never as current
     authority. ``""`` when it holds nothing to show. Files are named, never given (``answer_files``)."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, accepted_answer_stamp, answer_limits_text
     from ouroboros.chat_uploads import answer_files
     from ouroboros.chronicle_quotes import quote_in, separate_quote_spans
 
     text = row["content"] if isinstance(row.get("content"), str) else ""
     files, reply = answer_files(row.get("attachments")), row.get("reply_to")
-    if not (text.strip() or files or reply):  # a message of files alone still names them
+    limits = answer_limits_text(row)
+    if not (text.strip() or files or reply or limits):  # a message of files alone still names them
         return ""
     press, place = row.get("source") == "owner_press", row.get("source") == "place_owner"
     said = ("recorded owner choice (the option label is not their words)" if press else
@@ -256,7 +383,8 @@ def prior_source_text(row, address, current=None, *, condition=False):
         note = ("Keep its applicable conditions in their original scope, unless superseded. "
                 + ("The earlier choice is not an assignment or permission for the current text." if press else
                    "Its request is kept for context; its earlier consent does not authorize the current text."))
-    body = f"Earlier {said}; source: {address}. {note}\n{text}"
+    at = accepted_answer_stamp(row, retained=True).get(ANSWER_ACCEPTED_AT)
+    body = f"Earlier {said}; source: {address}. {note}" + (f" Accepted {at}." if at else "") + f"\n{text}"
     cited = row.get("cited")
     if not press and isinstance(cited, str) and cited.strip() and quote_in(cited, text):
         body += "\nPreviously cited passage:\n" + cited
@@ -268,7 +396,7 @@ def prior_source_text(row, address, current=None, *, condition=False):
         target = {**reply, **({"attachments": answer_files(reply["attachments"])} if reply.get("attachments") else {})}
         body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words]\n"
                  + json.dumps(target, ensure_ascii=False))
-    return body
+    return body + ("\n" + limits if limits else "")
 
 
 def earlier_source_items(record, corpus, addresses, destination, install, *, schedule_id):

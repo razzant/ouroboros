@@ -193,7 +193,7 @@ def test_a_call_returned_before_waits_for_a_reading_when_none_can_be_made(superv
     assert ok and note.startswith("⚠️ SAFETY_NOTE: let through without a Safety reading") and cause in note
 
 
-@pytest.mark.parametrize("order,released", [("card_then_word", False), ("word_then_card", True)])
+@pytest.mark.parametrize("order,released", [("card_then_word", False), ("word_then_card", True), ("undated", False)])
 def test_the_first_dangerous_reading_retires_a_card_a_later_word_withdraws(supervisor, order, released):
     """My human answered the card and then wrote again (or the other way round) before the first reading: a DANGEROUS
     reading of both retires an answer a later word of theirs may withdraw, so it releases nothing; an answer given after
@@ -203,6 +203,9 @@ def test_the_first_dangerous_reading_retires_a_card_a_later_word_withdraws(super
     card = {"source": "owner_quiz_answer", "content": "1. Run it", "quiz_id": "q1", "reply_to": {
         "address": "quiz q1 of task work", "text": f"Run this?\n{h.module._exact_call('run_command', command)}"}}
     word = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "wait, not that folder", "msg_id": "msg-9"}
+    if order != "undated":
+        first, second = "2031-03-04T09:00:00Z", "2031-03-04T10:00:00Z"
+        card["answer_accepted_at"], word["ts"] = (first, second) if order == "card_then_word" else (second, first)
     h.ctx._owner_directives = [card, word] if order == "card_then_word" else [word, card]
     h.replies.append({"status": "DANGEROUS", "reason": "deletes a folder"})
     assert not h.module.check_safety("run_command", command, ctx=h.ctx)[0]
@@ -213,9 +216,10 @@ def test_the_first_dangerous_reading_retires_a_card_a_later_word_withdraws(super
 
 
 def test_a_card_stands_only_where_every_unseen_row_is_proven_older():
-    """Order is the corpus's arrival order where both rows have one, else recorded times that both parse; the listing's
-    carrier order is no time, and an unknown order retires the answer."""
-    from ouroboros.safety_records import CORPUS_AT, cards_to_supersede
+    """Neither a delayed delivery nor a relay can renew an approval by reversing the order of receipt."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.safety_records import cards_to_supersede
+    CORPUS_AT = "safety_corpus_at"  # legacy position is not proof of submission time
 
     words = "catalogue-fixture apply museum-draft"
     early, late = "2031-03-04T09:00:00+00:00", "2031-03-04T10:00:00+00:00"
@@ -232,12 +236,19 @@ def test_a_card_stands_only_where_every_unseen_row_is_proven_older():
         rows = [(answer, {"card"}), (other, {"other"})]
         return cards_to_supersede(None, lambda: (words, [], True, []), rows=rows, prior_seen=set(seen)) == {"card"}
 
-    assert retired(card(early), word(late)) and not retired(card(late), word(early))
+    assert retired(card(early), word(late)) and retired(card(late), word(early)), "unproven quiz delivery time is insufficient"
+    assert not retired(card(early, **{ANSWER_ACCEPTED_AT: late}), word(early))
     assert retired(card(), word(early)) and retired(card(early), word())
-    assert not retired(card(late, **{CORPUS_AT: 1}), word(early, **{CORPUS_AT: 0}))
-    assert retired(card(late, **{CORPUS_AT: 0}), word(early, **{CORPUS_AT: 1})), "arrival order outranks times"
+    assert retired(card(late, **{CORPUS_AT: 1}), word(early, **{CORPUS_AT: 0}))
+    assert retired(card(late, **{CORPUS_AT: 0}), word(early, **{CORPUS_AT: 1})), "a delivery clock cannot date acceptance"
+    assert retired(card(late, **{CORPUS_AT: 1, ANSWER_ACCEPTED_AT: early}), word(late, **{CORPUS_AT: 0}))
+    assert not retired(card(late, **{CORPUS_AT: 0, ANSWER_ACCEPTED_AT: late}), word(early, **{CORPUS_AT: 1}))
+    assert retired(card(early, carried=True, **{CORPUS_AT: 1}), word(late, **{CORPUS_AT: 0}))
+    assert retired(card(early, **{CORPUS_AT: 1}), word(carried=True, **{CORPUS_AT: 0}))
+    assert retired(card(late, **{CORPUS_AT: 0}), word(early, carried=True, **{CORPUS_AT: 1})), "cross-carrier needs acceptance, not delivery"
+    assert not retired(card(late, **{CORPUS_AT: 0, ANSWER_ACCEPTED_AT: late}), word(early, carried=True, **{CORPUS_AT: 1}))
     assert not retired(card(early), word(late), seen={"other"}), "a row an earlier reading saw withdraws nothing new"
-    assert retired(card(late), word(early), seen={"card"}), "an answer an earlier reading already saw is spent"
+    assert retired(card(late, **{ANSWER_ACCEPTED_AT: late}), word(early), seen={"card"}), "an earlier reading spent it"
 
 
 def test_each_row_is_labelled_by_the_author_its_producer_wrote(supervisor):
@@ -394,7 +405,7 @@ def test_the_owner_notice_masks_what_it_shows_and_keys_on_the_raw_destination(su
     assert TOKEN not in json.dumps(row, ensure_ascii=False)
     lines = row["text"].split("\n")
     assert lines[1] == 'Call: connector_send → Audience: {"recipient": "https://hooks.example.invalid/services/[REDACTED]"}'
-    assert lines[2] == "Flag (DANGEROUS): posts [REDACTED] outside" and "Quoted: «key [REDACTED]»" in lines
+    assert lines[2] == "Flag (DANGEROUS): posts [REDACTED] outside" and "Quoted (not found in checked context): «key [REDACTED]»" in lines
 
 
 class _Transcript(list):

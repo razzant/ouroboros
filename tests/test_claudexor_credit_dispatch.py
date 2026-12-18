@@ -887,12 +887,57 @@ def test_raw_fallback_waits_for_actual_reference_route_refusal(main_call, grants
         gateway.dispatch = ["response_received", "response_received"]
         expected = [("account-a", None), ("account-b", second)]
     _bounded_creates(monkeypatch, gateway, len(expected))
-    answer, _, _ = _run_denial_loop(ctx, tools, events)
+    answer, usage, _ = _run_denial_loop(ctx, tools, events)
     assert answer == ("Included on A." if case == "primary-included" else "Fallback on B.")
+    if case != "primary-included":
+        assert any(row.get("provider_code") == "credit_dispatch_not_admitted" and row.get("failure_code") == "provider_error"
+                   for row in usage["llm_call_refs"])
     by_key = {key: payload for payload, key in gateway.uploads}
     assert [(by_key[key]["account"]["profileId"], options.get("credit_approval"))
             for key, options in zip(gateway.creates, gateway.capture_requests)] == expected
     assert len(frozen) == (0 if case == "held-primary" else 1) and not (set(frozen) & set(gateway.creates))
+
+
+@pytest.mark.parametrize("replacement_granted", [False, True], ids=["no-grant", "separate-grant"])
+def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(main_call, grants, monkeypatch, replacement_granted):
+    """K4's existing passive Settings race may still address the old model on the new login. Its physical approval must
+    be freshly read for the new login and payer. No change to the upstream route replay behavior or its strict xfail."""
+    from ouroboros import route_choice
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _FILTERED, _QUOTA, _edit_settings, _says, _scripted_round
+
+    ctx, gateway, _, _, _, _ = main_call
+    gateway.operation_catalog = OPERATIONS
+    old = {**ACCOUNT, "profileId": "account-b", "payerId": "old-payer", "revision": "old-revision",
+           "eligible": False, "reason": "balance_unavailable"}
+    new = {**ACCOUNT, "profileId": "account-e", "payerId": "new-payer", "revision": "new-revision"}
+    grants[0]["accounts"] = [old]
+    edited, poll = [], route_choice.wait_watch_change
+
+    def change_during_card(*args, **kwargs):
+        passive = poll(*args, **kwargs)
+        if not edited:  # exact K4 interleaving: after the passive watch, before the quota card's own read
+            (_, original), = [(payload, key) for payload, key in gateway.uploads if payload["model"] == B]
+            assert _manifest(ctx.drive_root, original)["creditApproval"]["revisions"] == ["old-revision"]
+            edited.append(original)
+            _edit_settings(monkeypatch)
+            if replacement_granted:
+                grants[0]["accounts"].append(new)
+        return passive
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", change_during_card)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_FILTERED]})
+    assert run.cards == 1 and edited and run.text == "Spare answered"
+    by_key = {key: payload for payload, key in gateway.uploads}
+    retries = [(key, options) for key, options in zip(gateway.creates, gateway.capture_requests)
+               if by_key[key]["model"] == B]
+    [(old_key, old_options), (new_key, new_options)] = retries
+    assert [old_key] == edited and old_key != new_key
+    assert [by_key[key]["account"] for key in (old_key, new_key)] == [
+        {"mode": "pin", "profileId": profile} for profile in ("account-b", "account-e")]
+    expected = {"client": CLIENT, "revisions": ["new-revision"]} if replacement_granted else None
+    assert old_options["credit_approval"] == {"client": CLIENT, "revisions": ["old-revision"]}
+    assert new_options.get("credit_approval") == _manifest(ctx.drive_root, new_key).get("creditApproval") == expected
 
 
 @pytest.mark.parametrize("pending", [True, False], ids=["cancel-a-live-operation", "keep-a-terminal-receipt"])

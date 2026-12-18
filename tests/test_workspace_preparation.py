@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import store
+from ouroboros import genesis_project, store
 from ouroboros import subagent_worktrees as trees
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.task_results import STATUS_REQUESTED, STATUS_SCHEDULED, load_task_result, write_task_result
@@ -434,7 +434,7 @@ def test_disposal_removes_only_the_exact_recorded_copy(env):
     own = {**recorded, "created_at": successor.created_at, "branch": successor.branch}
     assert prep._dispose_resource("exact1", own) == "removed"
     assert not pathlib.Path(successor.path).exists() and trees.list_worktrees() == []
-    genesis = trees.provision_genesis_project(repo_dir=env.system, task_id="gen1")
+    genesis = genesis_project.provision_genesis_project(repo_dir=env.system, task_id="gen1")
     project = pathlib.Path(genesis.path)
     (project / "work.txt").write_bytes(b"child work\n")
     git(project, "add", "work.txt")

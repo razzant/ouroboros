@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
 
     env = os.environ.copy()
-    fixed_actor = fixed_model_actor_snapshot(args.model, target=env)
+    fixed_actor = fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)
     env.update(
         {
             "OUROBOROS_REPO_DIR": str(repo_dir),

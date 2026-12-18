@@ -372,10 +372,44 @@ def test_no_row_where_no_message_of_my_human_opened_the_run(tmp_path, case):
     elif case == "scheduled_with_origin":
         ctx.task_metadata["schedule_id"] = "sched-1"
     elif case == "admission":
-        ctx._admission_author = {"kind": "agent", "label": "peer"}
+        from ouroboros.dialogue_provenance import admission_note, recorded_author
+
+        ctx._admission_author = admission_note({"admission_author": {
+            "author": recorded_author("peer"), "row_address": "row:1@2026-12-16T10:00:00+00:00#abcdef012345"}})
     else:
         ctx.task_metadata["objective_author"] = {"kind": case}
     assert not _citations(_opening(ctx))
+
+
+def test_a_programs_note_opens_the_run_as_its_declared_author_and_seeds_no_owner_row(tmp_path):
+    """The admission's own record (``dialogue_provenance.admission_note``): the machine's opening words reach Safety
+    under the declared author, and the owner corpus a Continue reads stays empty of them."""
+    from ouroboros import safety
+    from ouroboros.context import build_user_content
+    from ouroboros.loop_messages import _initialize_owner_directives, _record_owner_directive
+    from ouroboros.safety_evidence import program_opening_source
+
+    ctx = _door(tmp_path)
+    ctx._admission_author = {"author": {"kind": "agent", "label": "Build agent", "basis": "self_declared"},
+                             "row_address": "row:1@2026-12-16T10:00:00+00:00#abcdef012345", "origin": {}}
+    content = build_user_content({"text": ANSWER, "admission_author": ctx._admission_author})
+    _initialize_owner_directives(ctx, [{"role": "user", "content": content}])
+
+    assert getattr(ctx, "_owner_directives", None) in (None, []), "a program's words never enter the owner corpus"
+    [row] = program_opening_source(ctx)
+    assert row["msg_id"].endswith("#abcdef012345") and row["content"].endswith(ANSWER)
+    _record_owner_directive(ctx, source="owner_mailbox", content="Keep the note private.", origin={"mail_kind": "owner_text"})
+    evidence = {}
+    safety._build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, ctx=ctx, evidence=evidence)
+    [owner, program] = evidence["capture"][1]["occasion"]["sources"]
+    assert owner["content"] == "Keep the note private." and owner["author"].startswith("the owner:")
+    assert program["author"] == 'agent "Build agent" (declared, not verified)'
+    assert program["content"].endswith(ANSWER) and "host framing" in program["content_view"]
+    # A run without the retained words names the row; nothing is rebuilt from its address.
+    ctx._program_opening = None
+    [named] = program_opening_source(ctx)
+    assert "content" not in named and named["content_status"] and named["program_author"] == row["program_author"]
+    assert program_opening_source(SimpleNamespace()) == []
 
 
 def test_a_run_opened_by_a_passage_reply_sees_its_full_source_and_selection_and_a_fold_keeps_both(
@@ -434,9 +468,9 @@ def test_a_reply_to_all_of_a_row_and_one_to_its_passage_share_its_one_source_row
 
 def test_direct_replies_to_a_b_a_bring_each_row_once_and_name_a_again_by_a_reference(tmp_path):
     """Direct input replying to A, B, then A again: each row rides once, before the words that cite it; the second
-    Reply to A is named by a short reference bound to A's row, whose words stand above. All are my human's, so they
-    stand through folds; the Safety check reads the same evidence without them, though without a corpus it would
-    read them as input."""
+    Reply to A is named by a short reference bound to A's row. Safety reads the owner's three replies and their
+    targets from the work's sources, never from the transcript. Only a caller without a work context supplies
+    quoted input directly."""
     from ouroboros.loop_round_limits import _append_direct_input
     from ouroboros.safety_evidence import checked_call_evidence
 
@@ -453,9 +487,14 @@ def test_direct_replies_to_a_b_a_bring_each_row_once_and_name_a_again_by_a_refer
                                       "in the Reply source row above] " + json.dumps(NOTE[:159] + "…", ensure_ascii=False))
     assert messages[4][REPLY_SOURCE_SHA_KEY] == messages[0][HOST_TEXT_SHA_KEY] and owner_context_rows(messages) == {0, 2, 4}
     without = [row for row in messages if row.get(HOST_CONTEXT_KIND_KEY) != REPLY_CITATION_KIND]
-    assert checked_call_evidence(ctx, messages, None, tool_name="send_message") == checked_call_evidence(
-        ctx, without, None, tool_name="send_message")
-    assert messages[0] in checked_call_evidence(SimpleNamespace(), messages, None)[0]  # what the corpus keeps it from
+    evidence = checked_call_evidence(ctx, messages, None, tool_name="send_message")
+    assert evidence == checked_call_evidence(ctx, without, None, tool_name="send_message")
+    assert [(row["content"], row["reply_to"]["address"]) for row in evidence[0]] == [
+        (f"Words {n}.", ref["address"]) for n, ref in enumerate((a, b, a))]
+    assert evidence[0][0]["reply_to"]["text"] == NOTE
+    assert checked_call_evidence(SimpleNamespace(), messages, None)[0] == []
+    [quoted] = checked_call_evidence(None, [messages[0]], None)[0]
+    assert quoted == {"role": "user", "content": messages[0]["content"]}
 
 
 def _server(tmp_path, task):

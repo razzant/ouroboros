@@ -21,6 +21,7 @@ import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initDashboard } from '../modules/dashboard.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
+import { writeModelKeys } from '../modules/model_role_values.js';
 import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
@@ -456,13 +457,15 @@ test('the Extensions row keeps no count of a case that is gone, also before its 
 });
 
 test('a row whose fact is not read keeps what it shows: only Extensions drops a count that is gone', async (t) => {
-    const { content } = world(t);
+    const { env, content } = world(t);
     // One account read through the real store; then the home's settings read is held while the next status read fails.
-    let ok = true, finish;
+    let ok = true;
     const payload = { daemon: { state: 'running' }, harnesses: [], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
         profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'fixture', enabled: true }, status: { verification: 'passed' }, identity: {} }] } };
     const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok, status: ok ? 200 : 503, json: async () => payload }) });
-    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings: () => new Promise((resolve) => { finish = resolve; }) } });
+    const gate = deferred();
+    env.routes.set('/api/settings', () => gate.promise);
+    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings } });
     t.after(() => { home.dispose(); store.dispose(); });
     await store.refresh();
     const answer = () => content.querySelector('[data-settings-open="accounts"]').querySelector('[data-settings-answer]').textContent;
@@ -471,9 +474,104 @@ test('a row whose fact is not read keeps what it shows: only Extensions drops a 
     ok = false;
     await store.refresh();
     assert.equal(answer(), '1 account', 'the read failed and settings are not read yet: the row keeps its last words');
-    finish({ _meta: { connections: [] } });
+    gate.resolve(reply({ _meta: { connections: [] } }));
     await pending;
     assert.equal(answer(), '0 API keys', 'and says the new fact once one is read');
+});
+
+test('Home drops stale Restart on read failure, keeps Main, and ignores failures overtaken by a successful read', async (t) => {
+    const { env, content } = world(t);
+    const { home, answer } = listHome(t, content);
+    const doc = (model) => ({ ...ANSWERS['/api/settings'], OUROBOROS_MODEL: model, OUROBOROS_SAFETY_OWNER_RULES: ' be kind ',
+        _meta: { restart_state: { restart_required: true, restart_keys: [], restart_source_unknown_keys: ['OUROBOROS_SERVER_HOST'], local_model: { pending_keys: [] } },
+            policy_state: { access: { configured: 'cyber_pro', current_process: 'pro', restart_required: true } } } });
+    const restart = () => content.querySelectorAll('[data-needs="restart"]').length;
+    let answerWith = () => reply({ error: 'starting' }, 503);
+    env.routes.set('/api/settings', () => answerWith());
+    await home.refresh(['settings']);
+    await settle();
+    for (const to of ['models', 'agents', 'rules', 'permissions']) assert.equal(answer(to), 'Not checked', to);
+    assert.equal(restart(), 0);
+    answerWith = () => reply(doc('openrouter::z-ai/glm-5.3'));
+    await home.refresh(['settings']);
+    await settle();
+    assert.deepEqual([answer('models'), answer('rules'), answer('permissions'), restart()],
+        ['glm-5.3', 'Written', 'Pro now, Cyber Pro after restart', 1]);
+    answerWith = () => reply({ error: 'starting' }, 503);
+    await home.refresh(['settings']);
+    await settle();
+    assert.deepEqual([answer('models'), answer('rules'), answer('permissions'), restart()],
+        ['glm-5.3', 'Not checked', 'Not checked', 0]);
+    await home.refresh([]);
+    assert.equal(restart(), 0, 'an unrelated repaint must not restore the stale action');
+    const gate = deferred();
+    answerWith = () => gate.promise;
+    const older = home.refresh(['settings']);
+    await settle();
+    answerWith = () => reply(doc('openrouter::qwen/qwen3.8'));
+    await readSettings({ join: false });  // the Models page's own fresh read meanwhile
+    gate.resolve(reply({ error: 'starting' }, 503));
+    await older;
+    await settle();
+    assert.deepEqual([answer('models'), answer('rules'), answer('permissions')], ['qwen3.8', 'Written', 'Pro now, Cyber Pro after restart']);
+
+    // Home joined the reconnect, but Accounts started its own newer read. The joined result supplies no new facts.
+    const reconnect = deferred(), accounts = deferred();
+    let calls = 0;
+    answerWith = () => [reconnect, accounts][calls++].promise;
+    const a = readSettings({ acceptedOnly: true });
+    const joined = home.refresh(['settings']);
+    const b = readSettings().catch(() => null);
+    reconnect.resolve(reply(doc('openrouter::unaccepted')));
+    assert.equal(await a, null);
+    await joined;
+    assert.deepEqual([answer('models'), answer('permissions'), restart()], ['qwen3.8', 'Pro now, Cyber Pro after restart', 1]);
+    accounts.resolve(reply({ error: 'offline' }, 503));
+    await b;
+    await settle();
+    assert.deepEqual([answer('models'), answer('permissions'), restart()], ['qwen3.8', 'Not checked', 0]);
+    assert.equal(calls, 2, 'Home joined A and learned about B without requesting C');
+
+    answerWith = () => reply(doc('openrouter::qwen/qwen3.8'));
+    await home.refresh(['settings']);
+    answerWith = () => Promise.reject(new DOMException('cancelled', 'AbortError'));
+    await home.refresh(['settings']);
+    assert.deepEqual([answer('models'), answer('permissions'), restart()], ['qwen3.8', 'Pro now, Cyber Pro after restart', 1]);
+});
+
+test('Home withdraws Main’s old name and source only when the displayed choice needs a new read', async (t) => {
+    const { env, content } = world(t);
+    const { home, answer } = listHome(t, content);
+    const key = 'OUROBOROS_MODEL', slot = 'models/role/main';
+    const before = { ...ANSWERS['/api/settings'], _meta: { tokens: { [key]: 'before' } } };
+    const after = { ...before, [key]: 'openrouter::qwen/qwen3.8', _meta: { tokens: { [key]: 'after' } } };
+    let pending = deferred(), next = () => reply(before);
+    env.routes.set('/api/settings', () => next());
+    env.routes.set('/api/owner/safety-model', () => reply({ ok: true, status: 'saved', receipt: 'unavailable' }));
+    const glyph = () => content.querySelector('[data-settings-open="models"]').querySelector('[data-settings-glyph]').dataset.glyph;
+    await home.refresh(['settings']);
+    const provider = glyph();
+    assert.ok(provider.includes('M16.778'), 'the old choice carries an OpenRouter mark');
+
+    next = () => pending.promise;
+    const warm = home.refresh(['settings']);
+    assert.deepEqual([answer('models'), glyph()], ['glm-5.3', provider], 'a passive warm read keeps Main as shown');
+    pending.resolve(reply(before));
+    await warm;
+
+    pending = deferred();
+    const outcome = await writeModelKeys(slot, { [key]: after[key] }, before);
+    assert.equal(outcome.needsRead, true);
+    assert.equal(answer('models'), 'Reading…');
+    const neutral = glyph();
+    assert.notEqual(neutral, provider);
+
+    pending.resolve(reply({ ...after, _meta: { unreadable: true } }));
+    await settle();
+    assert.deepEqual([answer('models'), glyph()], ['Could not be read', neutral]);
+    next = () => reply(after);
+    await home.refresh(['settings']);
+    assert.deepEqual([answer('models'), glyph()], ['qwen3.8', provider]);
 });
 
 test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {

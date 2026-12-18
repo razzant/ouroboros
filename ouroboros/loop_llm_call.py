@@ -35,6 +35,7 @@ from ouroboros.llm_claudexor import (
 from ouroboros.llm_substitution import (
     request_parameter_refusal, same_route_refusal, stamp_parameter_refusal, stamp_substitutions,
 )
+from ouroboros.loop_routes import declined_in_round, send_refused
 from ouroboros.model_slots import send_binding_options
 from ouroboros.model_wait import (
     RoundQuotaAttempt, OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
@@ -77,6 +78,7 @@ from ouroboros.utils import (
 )
 
 log = logging.getLogger(__name__)
+HOST_DISPATCH_WITHHELD = "host_dispatch_withheld"
 # What a Main request asks without a planned raise (``MainFitMeasurement.raised_reply_tokens``): the reserve.
 MAIN_LOOP_MAX_TOKENS = MAIN_REPLY_RESERVE_TOKENS
 
@@ -642,7 +644,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
     if getattr(exc, "code", "") == "credit_dispatch_not_admitted":
-        kind = "host_dispatch_withheld" if getattr(exc, "credit_withheld_before_create", False) else "provider_error"
+        kind = HOST_DISPATCH_WITHHELD if getattr(exc, "credit_withheld_before_create", False) else "provider_error"
         return LlmErrorClassification(kind, False, status_code, exc.code)
     if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
         return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
@@ -800,15 +802,15 @@ def _record_llm_call_error(
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
     timed_out = bool(not tier_conflict and ctx.configured_api_child and custody_fields.get("explicit_timeout") and custody_fields.get("model_output_received"))
-    will_retry = classification.retry_same_request or timed_out or ctx.plain_request_follows  # a typed timeout after output, HTTP-shaped or not (#1886)
+    will_retry = classification.kind != HOST_DISPATCH_WITHHELD and (
+        classification.retry_same_request or timed_out or ctx.plain_request_follows)
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
             **public_custody, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
             "model_role": str(getattr(error, "model_role", "") or ""),
             "route": dict(getattr(error, "route", {}) or {}), "outcome": "unknown",
             "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
-            **({"processing_refusal_conflict": True} if tier_conflict else {}),
-            **{flag: True for flag in ("retain_partial_reply", "same_operation_recoverable", "new_generation_forbidden")
+            **{flag: True for flag in ("processing_refusal_conflict", "retain_partial_reply", "same_operation_recoverable", "new_generation_forbidden")
                if getattr(error, flag, False)},
         }
     elif (isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
@@ -986,7 +988,7 @@ def _empty_response_wall_spent(is_provider_glitch: bool, permanent_body_error: b
 
 
 def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhausted: bool, *,
-                            compare_output_limit: bool = False) -> Tuple[str, bool]:
+                            compare_output_limit: bool = False, recap_round: Any = None) -> Tuple[str, bool]:
     """The provider-unavailable rail's no-call decision → (typed source, wall_spent).
     Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes one more forced
     call a second full retry window; the deadline_local rail keeps its grace call, so ``deadline_exhausted``
@@ -1004,7 +1006,8 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     if (same_route_refusal(accumulated_usage, compare_output_limit=compare_output_limit)
             or acting.get("stream_403_display_kind") == "content_filter"
             or (acting.get("failure_code") == "content_filter" and 403 in (acting.get("status_code"), acting.get("provider_body_status_code")))
-            or str(accumulated_usage.get("_last_llm_error_kind") or "") in (CODEX_CONTENT_POLICY_DENIED, "host_dispatch_withheld")):
+            or accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
+            or declined_in_round(accumulated_usage, recap_round)):
         return "same_route_refusal_no_resend", False  # a salvage call is another send of the refused request
     if TIMEOUT_REPEAT_KEY in accumulated_usage: return "timeout_repeat_spent_no_resend", True  # its repeat answered nothing
     if not deadline_exhausted and bool(accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY)):
@@ -1368,11 +1371,9 @@ def call_llm_with_retry(
         quota, request_ref = None, {}
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") if letter else None) or send_options["model_account_override"]
-        for stale in ("_last_llm_failure", "_acting_route_failure"): accumulated_usage.pop(stale, None)  # a pre-send refusal cannot borrow the previous attempt
-        if _deadline_not_dispatched(
-            deadline_ts, accumulated_usage, drive_logs,
-            task_id=task_id, model=model, round_idx=round_idx, round_id=round_id, reserve_sec=transport_reserve_sec,
-        ):
+        if send_refused(accumulated_usage, model, use_local, model_role, owner, round_idx, lambda: _deadline_not_dispatched(
+                deadline_ts, accumulated_usage, drive_logs, task_id=task_id, model=model, round_idx=round_idx,
+                round_id=round_id, reserve_sec=transport_reserve_sec)):
             return None, None
         llm_call_id = new_call_id("llm")
         call_identity = (task_id, activity_attempt, llm_call_id, execution_id, round_id, attempt + 1)
@@ -1565,7 +1566,7 @@ def call_llm_with_retry(
             exchange = getattr(e, "tool_exchange_settle", None)
             if letter:
                 capture = _own_capture(physical_attempt_capture_from_exception(e), prior)
-                if letter.settle(capture) and not local_consideration:  # provably unsent: the plain request goes
+                if letter.settle(capture) and not (local_consideration or getattr(e, "credit_withheld_before_create", False)):
                     attempts.close(e, accumulated_usage)
                     _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=capture)
                     raise PhysicalAttemptPreconditionFailed("optional letter send was not started",

@@ -112,6 +112,94 @@ def test_successful_read_binds_store_and_same_store_restart_can_close(tmp_path):
     observer._drop_observer_gateway()
 
 
+@pytest.mark.parametrize("kind", ["work", "remote"])
+def test_bound_body_observation_reopens_a_stale_descriptor(tmp_path, monkeypatch, kind):
+    """An addressed body read reattaches A after loss and B, without reading B's colliding run."""
+    import httpx
+
+    from ouroboros import execution_domain, remote_engines
+
+    descriptor, token = tmp_path / "engine.json", tmp_path / "token"
+    token.write_text("synthetic", encoding="utf-8")
+    calls = []
+    port_a, port_b, port_a2 = 47201, 47202, 47203
+    stores = {port_a: "store-a", port_b: "store-b", port_a2: "store-a"}
+    details = {port_a: {"summary": {"runId": "run-one", "state": "running", "effectiveAccess": "readonly"},
+                        "lastSeq": 1, "pendingInteractions": []},
+               port_b: terminal("run-one", "foreign answer"),
+               port_a2: terminal("run-one", "own answer")}
+
+    def publish(port):
+        descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": port, "tokenPath": str(token)}),
+                              encoding="utf-8")
+
+    def respond(request):
+        port, path = request.url.port, request.url.path
+        calls.append((port, request.method, path))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": cx.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": cx.CLAUDEXOR_MIN_VERSION}, "storeId": stores[port]})
+        assert request.method == "GET", f"unexpected engine effect: {request.method} {path}"
+        if path == "/v2/runs/run-one":
+            return httpx.Response(200, json=details[port])
+        if port == port_b and path == "/v2/runs/run-two":
+            return httpx.Response(200, json=terminal("run-two", "neighbor's answer"))
+        return httpx.Response(404, json={"code": "not_found"})
+
+    client = httpx.Client
+    monkeypatch.setattr(cx.httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(respond)))
+    if kind == "work":
+        ref = {"kind": "work", "descriptor": str(descriptor), "store": "store-a"}
+        monkeypatch.setattr(execution_domain, "current", lambda: SimpleNamespace(engine_descriptor=str(descriptor)))
+    else:
+        ref = {"kind": "remote", "connection": "synthetic", "ssh_host": "synthetic-host", "engine_home": "/engine",
+               "principal": "synthetic-principal", "store": "store-a"}
+
+        def attached(_name, *, new_work, timeout_sec, attach):
+            assert not new_work  # simulate the published SSH route; never start a tunnel or daemon here
+            gateway = cx.ClaudexorGateway(cx._endpoint_from_descriptor(descriptor))
+            try:
+                gateway.handshake(timeout_sec=timeout_sec)
+            except BaseException:
+                gateway.close()
+                raise
+            gateway.engine_ref = {**ref, "store": gateway.store_identity}
+            return gateway
+
+        monkeypatch.setattr(remote_engines, "engine_connection", lambda *_a, **_kw: ref)
+        monkeypatch.setattr(remote_engines, "gateway", attached)
+    run_a = started(tmp_path, daemon_store_id="store-a", engine_ref=ref, window_started_at="")
+    run_b = started(tmp_path, rid="run-two", daemon_store_id="store-b", engine_ref={**ref, "store": "store-b"},
+                    window_started_at="")
+    observer = runtime(tmp_path, lambda: pytest.fail("a bound run cannot fall back to the owned engine"))
+    try:
+        publish(port_a)
+        observer._observe(run_a)
+        assert observer.observation(run_a.run_id)["run_state"] == "running"
+        old = observer._work.held(run_a)
+        descriptor.unlink()
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(run_a)
+        assert not observer.observation(run_a.run_id)["answered"]
+        publish(port_b)
+        observer._observe(run_b)
+        neighbor = observer._work.held(run_b)
+        with pytest.raises(ClaudexorUnavailable):
+            observer._observe(run_a)
+        assert not current.run(tmp_path, run_a.run_id).terminal_source
+        assert observer._work.held(run_b) is neighbor and not neighbor._client.is_closed
+        assert current.run(tmp_path, run_b.run_id).terminal_state == "succeeded"
+        publish(port_a2)
+        observer._observe(run_a)
+        own = current.run(tmp_path, run_a.run_id)
+        assert body._read_source(tmp_path, own, own.terminal_source)["primaryOutput"]["text"] == "own answer"
+        assert old._client.is_closed and observer._work.held(run_a).store_identity == "store-a"
+        assert [call for call in calls if call[2] == "/v2/runs/run-one"] == [
+            (port_a, "GET", "/v2/runs/run-one"), (port_a2, "GET", "/v2/runs/run-one")]
+    finally:
+        observer._drop_observer_gateway()
+
+
 @pytest.mark.parametrize("newer_fault", [False, True])
 def test_successful_read_resolves_only_its_own_absence_gap(tmp_path, newer_fault):
     entry = started(tmp_path)

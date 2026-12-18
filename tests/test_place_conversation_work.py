@@ -689,6 +689,7 @@ def test_each_real_producer_of_a_root_carrier_reads_its_conversation_and_a_turn_
     """Whose loop opens intake is decided on what the producers actually write, not on a field's name."""
     from ouroboros.conversation_lease import root_conversation_key
     from ouroboros.dialogue_provenance import presence_root_carrier
+    from ouroboros.schedule_contract import CARRIED_PLACE_CAPTURE_SHA, LIVE_PLACE_CAPTURE_PREFIX, place_capture_sha
 
     world = host()
     event = event_of(world, "the-turn")
@@ -700,9 +701,10 @@ def test_each_real_producer_of_a_root_carrier_reads_its_conversation_and_a_turn_
     promoted = promote(world, event=event_of(world, "the-promoter"))  # the real promotion
     assert "presence_event_identity" not in promoted["metadata"]
     assert root_conversation_key(promoted) == event.conversation_key
-    # A follow-up or scheduled root gets its carrier from this same one function: the speaker carrier alone.
+    # A new root gets the speaker carrier and its capture witness, not the original turn's identity.
     carried = presence_root_carrier(turn["metadata"])
-    assert set(carried) == {"presence"}
+    assert set(carried) == {"presence", CARRIED_PLACE_CAPTURE_SHA}
+    assert carried[CARRIED_PLACE_CAPTURE_SHA] == LIVE_PLACE_CAPTURE_PREFIX + place_capture_sha(carried["presence"])
     assert root_conversation_key({"id": "s", "delegation_role": "root", "metadata": carried}) == event.conversation_key
     # The same inline turn resumed under its own id keeps its event identity, whatever else its row says.
     resumed = {"id": turn["id"], "delegation_role": "root", "root_task_id": turn["id"], "metadata": dict(turn["metadata"])}

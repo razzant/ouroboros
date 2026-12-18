@@ -74,6 +74,20 @@ def retain_selected_binding(read, /, *args) -> bool:
             return True
 
 
+def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
+    """D5 after confirmed slot death and a zero-call proof; older boot reads the pending attempt."""
+    from ouroboros.model_wait import stamp_execution_handoff
+    from ouroboros.work_stop import continuation_refusal
+    from supervisor.task_admission import SEED_RETURN
+
+    row = {**task, "_attempt": seed["from_attempt"] + 1, SEED_RETURN: {**seed, "cause": "restart"}}
+    if task.get("admitted_dispatch") == "possible" and not continuation_refusal(task).get("dispatch_unknown"):
+        # This new attempt has not been put. The earlier actual dispatch remains in its stored result.
+        row["admitted_dispatch"] = "none"
+    stamp_execution_handoff(row, meta)
+    return row
+
+
 def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
                        proof: dict | None = None, persist_result: bool = True) -> dict:
     """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
@@ -252,8 +266,35 @@ def prepare_forwarding_owner_restart(root: Any) -> dict:
         return restart.prepare_owner_restart(root, carried=unrestored_returns(root, look=look), look=look)
 
 
+def _bind_quiz_returns(look, row, own, visible):
+    """Project restrictions into fields older boots already use, without rewriting the prior ACK."""
+    from supervisor.update_quiz_turn import QUIZ_READER
+
+    seen = (set(row.get("queue_return_seen", ())) - set(row.pop(records.QUIZ_UNSEEN_EXCLUDED, ()))) | visible
+    if row.get(QUIZ_READER) is False:
+        for key in ("task_ids", "return_ids", "queue_ids"):
+            if key in row:
+                row[key] = [name for name in row[key] if name not in own]
+        if "pending_handoffs" in row:
+            row["pending_handoffs"] = [locator for locator, _, name in records._pending_names(row) if name not in own]
+        if row.get("carried_from"):
+            # Inspect the same coalesced selection a successor would inherit. The source may
+            # have been spent by this preparer after the cut. Do not lend its ACK here.
+            coalesced = "queue_return_seen" in row
+            if coalesced:
+                row["queue_return_seen"] = sorted(seen)
+            older = look.forwarded(row, has_ack=coalesced, as_link=False)
+            if excluded := records.quiz_return_names(older) - seen:
+                row[records.QUIZ_UNSEEN_EXCLUDED] = sorted(excluded)
+                seen |= excluded
+    if "queue_return_seen" in row or seen:
+        row["queue_return_seen"] = sorted(seen)
+    row[records.QUIZ_RETURN_NAMES] = sorted(own & records.return_task_names(row))
+
+
 def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool, cut=None,
-                         other_visible=(), revoked_at_selection=None, **names: set[str]) -> bool:
+                         other_visible=(), revoked_at_selection=None, quiz_reader: bool | None = None, quiz_ids=(),
+                         **names: set[str]) -> bool:
     from ouroboros import delegate_recovery as restart
     from supervisor.queue_snapshot import saved_return_basis
 
@@ -276,6 +317,11 @@ def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool
             "generation": restart._PROCESS_GENERATION, "prepared_at": utc_now_iso(), "expected_exit_code": 42}
         if not same:
             row.update(unrestored_returns(root, look=look))
+        from supervisor.update_quiz_turn import QUIZ_READER
+
+        own = records.quiz_return_names(row) | set(quiz_ids)
+        if quiz_reader is not None:
+            row[QUIZ_READER] = quiz_reader
         if active and getattr(cut, "incomplete", False) and not records.receiver_revoked():
             # The queue can land (and its receipt be spent) between the actual list cut and this write.
             # Recover only the exact decision this process already applied, never an unrelated historical ACK.
@@ -285,9 +331,9 @@ def record_named_returns(root: Any, transaction_id: str, *, extension_only: bool
                     row["carried_from"] = records.identity(source)
             if row.get("carried_from"):
                 row.setdefault("queue_return_seen", [])
-        if "queue_return_seen" in row and hasattr(cut, "visible"):
-            row["queue_return_seen"] = sorted((set(row["queue_return_seen"]) | cut.visible | set(other_visible)) - {""})
+        visible = (cut.visible | set(other_visible)) - {""} if "queue_return_seen" in row and hasattr(cut, "visible") else set()
         row.update({key: sorted(set(row.get(key) or []) | values) for key, values in names.items()})
+        _bind_quiz_returns(look, row, own, visible)
         if same:
             records.write(root, row)
         else:
@@ -331,4 +377,7 @@ def consume_return_transaction(root: Any, row: dict) -> None:
                 current["applied_task_ids"] = records.named_tasks(row)
                 current.update({key: row.get(key, []) for key in ("return_ids", "queue_ids", "pending_handoffs")
                                 if key in current or key in row})
+                if records.QUIZ_RETURN_NAMES in row:
+                    # The applied selection can include names carried through its own predecessor.
+                    current[records.QUIZ_RETURN_NAMES] = row[records.QUIZ_RETURN_NAMES]
                 records.write(root, current)

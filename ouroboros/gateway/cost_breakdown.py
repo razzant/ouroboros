@@ -322,7 +322,7 @@ def _task_cost_breakdown_view(drive_root: pathlib.Path, result: Dict[str, Any]) 
     # reading would have published as `own 0 / children 0 / cost_final true`.
     priced_rows = sum(int(value or 0) for key, value in counts.items() if key != "metadata_only")
     sessions = int(breakdown.get("subscription_sessions") or 0)
-    if priced_rows <= 0 and sessions <= 0:
+    if priced_rows <= 0 and sessions <= 0 and not (breakdown.get("cost_custody") or {}).get("closed_unpriced_invocation_ids"):
         return None
     own_bucket = (breakdown.get("by_task") or {}).get(task_id)
     # No rows attributed to the root itself is a MEASURED zero (all spend was

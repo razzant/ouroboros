@@ -611,16 +611,14 @@ def test_leaving_costs_by_one_columns_back_ends_its_pending_read_and_opening_it_
     page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts/codex"]').wait_for()
 
 
-# What Costs asks for, by the address and the way its page's fetch is called (`window.__reads` is filled where each is
-# made: a read starts inside the handler that shows the page, so nothing is left to wait for before counting it). The
-# totals, the 24 hours and the quota are Costs' alone; the limits and the allowance are told from the neighbours' by
-# the signal only Costs gives them.
+# Record actual fetches, including ones still in flight. For the shared Settings and Consciousness endpoints, identify
+# the Costs caller at dispatch: a signal alone does not identify the page, since the Settings list also bounds its read.
 _READ = {
     "totals": "(url) => url.pathname === '/api/cost-breakdown' && url.search === ''",
     "period": "(url) => url.pathname === '/api/cost-breakdown' && url.search === '?period=24h'",
     "quota": "(url) => url.pathname === '/api/claudexor/status' && url.search === '?view=quota'",
-    "limits": "(url, read) => url.pathname === '/api/settings' && read.method === 'GET' && read.signal !== null",
-    "allowance": "(url, read) => url.pathname === '/api/consciousness' && read.signal !== null",
+    "limits": "(url, read) => url.pathname === '/api/settings' && url.search === '' && read.method === 'GET' && read.costs",
+    "allowance": "(url, read) => url.pathname === '/api/consciousness' && url.search === '' && read.method === 'GET' && read.costs",
 }
 
 
@@ -628,7 +626,10 @@ def _record_reads(page):
     page.evaluate("""() => { const real = window.fetch; window.__reads = [];
         window.fetch = function (input, init) {
             const url = String((input && input.url) || input);
-            window.__reads.push({ url, method: (init && init.method) || 'GET', signal: (init && init.signal) || null });
+            const method = init?.method || input?.method || 'GET';
+            const shared = ['/api/settings', '/api/consciousness'].includes(new URL(url, location.href).pathname);
+            const costs = shared && method === 'GET' && (new Error().stack || '').includes('/modules/costs.js');
+            window.__reads.push({ url, method, signal: init?.signal || input?.signal || null, costs });
             return real.apply(this, arguments); }; }""")
 
 

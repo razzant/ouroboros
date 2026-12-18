@@ -311,7 +311,7 @@ def test_every_os_runs_whole_file_shards_of_both_passes_and_its_checks_once(tmp_
         assert "--default-suite-shard" not in collect["run"] and "ci_retry" not in collect["run"]
         assert "--collect-only -q --default-suite-manifest" in collect["run"]
         assert "continue-on-error" not in run and "continue-on-error" not in collect
-        assert run["timeout-minutes"] == 90
+        assert run["timeout-minutes"] == (120 if label == "parallel" else 90)
     # What each pass and its retry round hand pytest: the expression and flags the step spelled before
     # `--lane-pass` (tests/test_preflight_runner.py compares them with the gate's own passes).
     _assert_the_runner_expands_each_pass(monkeypatch, tmp_path, steps)
@@ -440,6 +440,8 @@ def test_each_journal_mode_is_proven_by_its_own_lane():
     names: all three on a release, Ubuntu under `scope=tests`) probe PERSIST."""
     jobs = _jobs()
     persist = jobs["journal-persist"]
+    limits = {step.get("id"): step.get("timeout-minutes") for step in persist["steps"]}
+    assert (limits["tests_parallel"], limits["tests_serial"], persist["timeout-minutes"]) == (90, 30, 135)
     assert persist["needs"] == "shard-plan"
     assert persist["strategy"]["matrix"]["os"] == "${{ fromJSON(needs.shard-plan.outputs.persist) }}"
     for name in ("journal-persist", "quick-test"):

@@ -78,7 +78,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; previews (CLIENT_CONTRACT §9) |
+| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
 | POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
@@ -109,7 +109,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/engine-connections/{name}/check` | |
 | POST | `/api/engine-connections/{name}/disconnect` | |
 | GET | `/api/engine-connections/{name}/catalog` | |
-| POST | `/api/engine-connections/{name}/test-session` | |
+| POST | `/api/engine-connections/{name}/test-session` | One explicit subscription probe with the ordinary start-claim guard on compatible engines (§6.3) |
 | POST | `/api/engine-connections/{name}/preflight` | Reads destination, user, signed build; no install |
 | POST | `/api/engine-connections/{name}/install` | Owner presses for shown digest; Claudexor installs without sudo or start |
 | POST | `/api/remote-sessions/{invocation}/permission` | |
@@ -150,7 +150,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/circles/{circle_id}` | |
 | POST | `/api/owner/capability-ack` | |
 | GET | `/api/ui/contributions` | live controls, speech providers, offers |
-| GET | `/api/ui/preferences` | |
+| GET | `/api/ui/preferences` | conditional 304; matching saved bytes skip parsing (CLIENT_CONTRACT §9); one warning traceback per unreadable episode, every GET still reads |
 | POST | `/api/ui/preferences` | |
 | POST | `/api/ui/holds` | |
 | GET | `/api/ui/i18n` | language, translation memory; never generates |
@@ -199,7 +199,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
 | POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
+| POST | `/api/decisions` | Decisions retain their input separately from execution (§5); card presses distinguish choices, values and newly entered text ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |

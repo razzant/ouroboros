@@ -535,13 +535,14 @@ def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any],
     receipt: Dict[str, Any] = {}
     if directory:
         from ouroboros.delegate_folder_results import before_discard
+        from ouroboros.execution_domain import run_store_refusal
 
         published, waiting = before_discard(drive, entry)  # its results as task files, before the discard
         shown = {**shown, **({"published": published} if published else {})}
         if waiting:  # no retry asks again: the owner's Let them go frees it for the reconcile sweep
             return {**shown, "note": waiting}
         unconfirmed = "Investigation evidence retained; the engine copy's discard is unconfirmed."
-        if gateway is None:
+        if gateway is None or run_store_refusal(gateway, entry):
             return {**shown, "retry": "transient", "note": unconfirmed}
         from ouroboros.delegate_directory import _discard
 
@@ -662,7 +663,7 @@ def _locked_apply(
                 try:
                     prepared = temporary.enter_context(prepare_file_outputs(
                         file_changes, target, baseline_sha=baseline_sha, file_baseline=file_baseline,
-                        source_preimages=source_preimages))
+                        source_preimages=source_preimages, baseline_entries=baseline_entries))
                 except Exception as exc:
                     return {**result, "drift_error": f"file results could not be prepared: {type(exc).__name__}: {exc}"}
             try:

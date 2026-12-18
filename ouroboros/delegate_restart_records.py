@@ -27,6 +27,8 @@ RECEIVER_ENV = "OUROBOROS_RESTART_RECEIVER_GENERATION"
 TRANSFER_ENV = "OUROBOROS_PLANNED_RESTART_TRANSACTION_ID"
 LAUNCHER_ACK = "launcher_waitpid"
 LAUNCHER_OFFER_PREFIX = "launcher-return-"
+QUIZ_RETURN_NAMES = "quiz_reader_task_ids"
+QUIZ_UNSEEN_EXCLUDED = "quiz_reader_unseen_excluded"
 
 
 def receiver_revoked() -> bool:
@@ -81,7 +83,8 @@ def read(root: Any, transaction_id: str, *, strict: bool = False) -> dict:
             if strict:
                 if not isinstance(data.get("status", ""), str):
                     raise ValueError("status is not a string")
-                for key in ("task_ids", "applied_task_ids", "return_ids", "queue_ids", "queue_return_seen"):
+                for key in ("task_ids", "applied_task_ids", "return_ids", "queue_ids", "queue_return_seen",
+                            QUIZ_RETURN_NAMES, QUIZ_UNSEEN_EXCLUDED):
                     _names(data, key)
                 tuple(_pending_names(data))
             return data
@@ -217,7 +220,10 @@ class RestartLook:
         handoffs = set(_names(row, "pending_handoffs"))
         handoffs.update(pending_name(source["transaction_id"], name) for name in older["task_ids"] if name not in seen)
         handoffs.update(locator for locator, _previous, task_id in _pending_names(source) if task_id not in seen)
-        return {**row, **selected, "pending_handoffs": sorted(handoffs)}
+        selection = {**row, **selected, "pending_handoffs": sorted(handoffs)}
+        selection[QUIZ_RETURN_NAMES] = sorted((quiz_return_names(row) | quiz_return_names(source))
+                                             & return_task_names(selection))
+        return selection
 
     @cached_property
     def active(self) -> dict:
@@ -259,6 +265,20 @@ class RestartLook:
 def named_tasks(row: dict) -> list:
     """Applied names stay on the receipt, outside the pre-binding reader's grant field."""
     return row.get("applied_task_ids", row.get("task_ids", []))
+
+
+def return_task_names(row: dict) -> set[str]:
+    return set(named_tasks(row)) | set(_names(row, "return_ids")) | set(_names(row, "queue_ids")) | {
+        name for _, _, name in _pending_names(row)}
+
+
+def quiz_return_names(row: dict) -> set[str]:
+    """Names which need this reader, including an older positive receipt without individual attribution."""
+    from supervisor.update_quiz_turn import QUIZ_READER
+
+    if QUIZ_RETURN_NAMES in row:
+        return set(_names(row, QUIZ_RETURN_NAMES)) & return_task_names(row)
+    return return_task_names(row) if row.get(QUIZ_READER) is True else set()
 
 
 def pending_name(transaction_id: str, task_id: str) -> str:

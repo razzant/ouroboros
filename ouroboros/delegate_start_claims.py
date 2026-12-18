@@ -181,6 +181,36 @@ def admit_credited_start(ctx, request, requested, frozen):
         raise _start_phase(exc, ctx)
 
 
+def admit_fresh_credit_claim(ctx, key, request, requested, frozen, *, claimed):
+    """Gate only a fresh create. The engine rechecks the original grant; lookup needs no new approval."""
+    if not claimed:
+        admit_credited_start(ctx, request, requested, frozen)
+        return
+    from functools import partial
+
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.cancel_intents import immediate_stop
+    from ouroboros.claudexor_credit_dispatch import require_paid_dispatch
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.owner_pause import _member_coordinates, current_tool_operation, require_tool_dispatch
+
+    def before_arm():
+        if not current_tool_operation(ctx, "delegate_start"):
+            require_tool_dispatch(ctx)  # Direct callers have no registry invocation for operation_start to check.
+        drive, _tree, task = _member_coordinates(ctx)
+        if drive and owner_restart_in_progress(drive):
+            raise StartHeld("owner_restart")
+        if drive and task and immediate_stop(drive, task) is not None:
+            raise StartHeld("cancelled")
+        if dispatch_fenced(task):
+            raise StartHeld("budget_pausing_no_send")
+        _current_start_cap(ctx, requested, frozen=frozen)
+
+    before_create(key, check_payment=partial(require_paid_dispatch, request, ctx=ctx), before_arm=before_arm)
+
+
 def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: Any = None) -> Tuple[str, str, Dict[str, Any]]:
     """A refused replay reports the pending invocation and the preparation its request record kept as failed
     (``service_gap`` of RECORDED); it cannot disprove the first POST, so it keeps no word that nothing was sent
@@ -203,6 +233,7 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: A
 
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
+    after_initial_refusal: str = "",
     serving_store_id: Any = "", gateway: Any = None, registration_resolution=None, first_start: bool = False,
     **request_row: Any,
 ) -> Tuple[bool, Dict[str, Any]]:
@@ -218,8 +249,8 @@ def claimed_start_request(
     predecessor can interleave with its hand-over (``delegate_continuation``).
     A start bound to a managed work engine whose request names a path that
     engine does not see is refused before its row (``execution_domain``).
-    An initial assignment claim fences the automatic bootstrap or a model-issued first
-    scheduled Persistent start; a stale competing claim never writes START_REQUESTED.
+    The actor lock fences the initial assignment and its explicit successor after a recorded
+    claim refusal; a stale competing claim never writes START_REQUESTED.
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
     that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
@@ -251,7 +282,7 @@ def claimed_start_request(
             if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution,
                                                                 first_start)):
                 return False, refusal
-            return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id)
+            return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:
         # Refused before any START row or POST; not a budget limit.
         return False, {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
@@ -262,7 +293,7 @@ def claimed_start_request(
 
 
 def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
-             request_row: Dict[str, Any], serving_store_id: Any = "") -> Tuple[bool, Dict[str, Any]]:
+             request_row: Dict[str, Any], serving_store_id: Any = "", after_initial_refusal: str = "") -> Tuple[bool, Dict[str, Any]]:
     task_id = str(request_row.get("task_id") or "").strip()
     try:
         with custody.actor_decision_lock(drive, task_id):
@@ -310,12 +341,11 @@ def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
                 return False, {"reason": "invocation_store_unproven", "detail": (
                     f"Nothing was re-sent: {unproven}. The recorded start stays pending and its outcome "
                     "unknown; this refusal is no evidence that its first POST started no run.")}
-            if initial_bootstrap:
-                from ouroboros.delegate_bootstrap_identity import claim_initial_invocation
+            if initial_bootstrap or after_initial_refusal:
+                from ouroboros.delegate_bootstrap_identity import record_initial_start
 
-                refusal = claim_initial_invocation(drive, task_id, request_row)
-                if refusal:
-                    return False, refusal
+                return record_initial_start(drive, task_id, request_row, after_refusal=after_initial_refusal,
+                                            assignment=bootstrap if isinstance(bootstrap, dict) else None)
             return custody.record_start_requested(drive, **request_row), {}
     except (OSError, TimeoutError, ValueError) as exc:
         return False, {

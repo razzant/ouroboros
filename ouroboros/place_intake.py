@@ -383,7 +383,8 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
                               sender_origin={"place_id": place_id, "conversation_key": event.conversation_key},
                               place_arrival={"source_event_id": event.source_event_id,
                                              "message": dict(event.message), "wake": bool(wake),
-                                             "account_id": event.account_id, "conversation_id": event.conversation_id,
+                                             "provider": event.provider, "account_id": event.account_id,
+                                             "conversation_id": event.conversation_id, "thread_id": event.thread_id,
                                              **({"confirmed_words": confirmed_words} if confirmed_words else {})},
                               admit=inside_lock):
             return True

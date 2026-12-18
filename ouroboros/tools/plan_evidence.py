@@ -506,7 +506,12 @@ def own_source_retention(root: pathlib.Path, task_id: str) -> Callable[[bytes], 
     return retain
 
 
-_VIEW_LINE_ENDS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}  # read_file breaks rows there
+def json_record(value: Any) -> str:
+    """Keep a JSONL selector stable for readers that split on Unicode line endings as well as LF."""
+    line = json.dumps(value, ensure_ascii=False, default=str)
+    for char in ("\u0085", "\u2028", "\u2029"):
+        line = line.replace(char, f"\\u{ord(char):04x}")
+    return line
 
 
 def exact_text_view(raw: bytes) -> bytes:
@@ -515,10 +520,7 @@ def exact_text_view(raw: bytes) -> bytes:
     N and ``"".join(json.loads(line) for line in view.split("\\n") if line).encode("utf-8")`` gives the bytes back."""
     rows = []
     for segment in re.findall(r"[^\n]*\n|[^\n]+\Z", raw.decode("utf-8")):
-        row = json.dumps(segment, ensure_ascii=False)
-        for char, escape in _VIEW_LINE_ENDS.items():
-            row = row.replace(char, escape)
-        rows.append(row + "\n")
+        rows.append(json_record(segment) + "\n")
     return "".join(rows).encode("utf-8")
 
 

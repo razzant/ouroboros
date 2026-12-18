@@ -1042,8 +1042,9 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     for task_id in parked:
         running.pop(task_id, None)
     door = "panic" if panic_recorded(drive_root) else "update_aborted"
-    returning = [] if door == "panic" else [task_id for task_id in selected
-        if batch["rows"][task_id]["returning"]]
+    from supervisor.update_quiz_turn import requires_quiz_reader
+    returning = [] if door == "panic" else [tid for tid, meta in selected.items()
+        if batch["rows"][tid]["returning"] or requires_quiz_reader(meta["task"])]
     recovered = {task["id"]: task for task in recover_saved_running(
         selected.values(), drive_root, transaction={"return_ids": returning}, cause="update_aborted", stop_door=door)}
     for task_id, meta in selected.items():
@@ -1083,15 +1084,15 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     return True
 
 
-def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive_root: Any) -> List[str]:
-    """``kill_workers`` at an application stop: RUNNING rows whose attempt saved work (or that the returning
-    door named before their first save, D5) and that no Stop claims stay RUNNING, marked ``RETAINED_FOR_BOOT``,
-    in the final snapshot; the next boot returns or holds them."""
+def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive_root: Any, *,
+                         pending=None, dead_workers=()) -> List[str]:
+    """Keep saved work in RUNNING; an incompatible D5 seed needs the older reader's pending lane instead."""
+    from supervisor.restart_returns import queued_stopped_seed, retain_selected_binding
     from supervisor.task_admission import SEED_RETURN, seed_returnable
-    from supervisor.restart_returns import retain_selected_binding
-
-    kept, lineage, seeds, preserved = [], {}, {}, set(preserve or ())
-    named = set(_txn().active_restart_transaction(drive_root).get("return_ids") or [])  # the door's own returns
+    from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
+    kept, lineage, seeds, queue_seeds, preserved = [], {}, {}, {}, set(preserve or ())
+    door = _txn().active_restart_transaction(drive_root)
+    named = set(door.get("return_ids") or [])  # D5: decide on the dead attempt now; a later missing file proves nothing.
     for task_id, meta in dict(running or {}).items():
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
@@ -1101,22 +1102,28 @@ def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive
                 or _cancel_intent_active(root, task_id)):
             continue
         if not working_saved(root, task_id, attempt, task=task):
-            # D5: decided now, the attempt dead, never later from a file's absence (a lost source is no seed).
-            if task_id not in named or not seed_returnable(root, task, attempt):
+            held_seed = (door.get(QUIZ_READER) is False and _txn()._preparing_here(door)
+                         and pending is not None and (meta.get("worker_id"), task_id) in dead_workers
+                         and requires_quiz_reader(task) and not any(row.get("id") == task_id for row in pending))
+            if not (task_id in named or held_seed) or not seed_returnable(root, task, attempt):
                 continue
             seeds[str(task_id)] = {"source_task_id": str(task_id), "from_attempt": attempt}
+            if held_seed:
+                queue_seeds[str(task_id)] = queued_stopped_seed(task, meta, seeds[str(task_id)])
         kept.append(str(task_id))
         lineage[str(task_id)] = {str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or "")}
-    # Invariant 19: a saved child of a RUNNING parent that is not itself kept is
-    # interrupted with that parent (the ordinary path), never kept alone.
-    # A separately preserved question/review handoff survives this stop too;
-    # its saved children must not be classified as orphans before it is queued.
-    interrupted = {str(task_id) for task_id in dict(running or {})} - preserved
+    # Invariant 19: interrupt orphans, but keep children of a separately preserved question/review handoff.
+    interrupted = {str(task_id) for task_id in running} - preserved
     while True:
         orphaned = [task_id for task_id in kept
                     if (lineage[task_id] - {"", task_id}) & (interrupted - set(kept))]
         if not orphaned:
             for task_id in kept:
+                if task_id in queue_seeds:
+                    # This generation can dispatch on abort; a successor needs its own name or Resume.
+                    pending.append(queue_seeds[task_id])
+                    running.pop(task_id)
+                    continue
                 running[task_id][RETAINED_FOR_BOOT] = True
                 if task_id in seeds:
                     running[task_id]["task"][SEED_RETURN] = seeds[task_id]
@@ -1146,18 +1153,11 @@ def continues_saved_step(task: Dict[str, Any], drive_root: Any) -> bool:
 def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: List[Dict[str, Any]], *,
                             transaction_id: str, direct: Iterable[Dict[str, Any]] = (),
                             owner_wait_ids: Iterable[str] = (), delegate_ids: Iterable[str] = (),
-                            extension_only: bool = False) -> set:
-    """A returning door names what it returns: before it stops anything, and once its workers are down for what
-    arrived meanwhile (``name_late_returns``).
+                            extension_only: bool = False, quiz_reader: bool | None = None) -> set:
+    """Name eligible saved work, exact handoffs and runnable queue rows into this door's receipt.
 
-    Running rows (and direct turns) with a working checkpoint and no saved
-    pause, the owner-wait handoffs already prepared, and the formerly runnable
-    never-started queue, including unstarted successors with a validated saved
-    source and dispatch authority (``continues_saved_step``). Added to the door's restart transaction, never replacing
-    a name (planned handoffs and ``name_late_returns`` share it); the launcher's exit acknowledgement makes it fresh.
-    That record is read strictly: only a confirmed absence starts it anew, and one it cannot read raises before any
-    write, never rebuilding the door's restriction and carried source from nothing (#5136).
-    """
+    Both selections add names; only a proved exit lends them to boot. An unreadable receipt is never rewritten
+    as a new one (#5136). A deferred quiz opening needs the receiver's interval reader, even when already active."""
     from ouroboros.delegate_recovery import planned_handoff_name
     from ouroboros.delegate_restart_records import RestartLook, pending_name, receiver_revoked
     from ouroboros.owner_wait import restore_owner_wait_allowed
@@ -1165,18 +1165,30 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
     from ouroboros.working_checkpoint import live_park
     from supervisor.events_budget import budget_hold_fact
     from supervisor.task_admission import ADMISSION_RECEIPT_HOLD, seed_returnable
+    from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
 
     returns, kept = set(), {RETAIN_SAVED, RETAIN_UNUSED_GRANT, RETAIN_SLEEP, RETAIN_OWNER_PAUSE}
     revoked_at_selection = receiver_revoked()
-    owner_wait_ids = set(owner_wait_ids)
     active = [(str(task_id), meta["task"], int(meta.get("attempt") or meta["task"].get("_attempt") or 1))
               for task_id, meta in dict(running or {}).items()
               if isinstance(meta, dict) and isinstance(meta.get("task"), dict) and meta["task"]]
     active += [(str(record.get("id") or ""), record, int(record.get("_attempt") or 1))
                for record in direct or () if isinstance(record, dict)]
-    for task_id, task, attempt in active:  # running rows and direct turns: one rule
+    look = RestartLook(drive_root)
+    reader = quiz_reader
+    try:
+        door = look.decision()
+    except (OSError, ValueError):
+        door, reader = {}, False  # no quiz compatibility from an unread receipt; the final writer rechecks
+    same = door.get("transaction_id") == transaction_id
+    if reader is None and same:
+        reader = door.get(QUIZ_READER)
+    quiz_ids = {tid for tid, task, _ in active if requires_quiz_reader(task)}
+    blocked = quiz_ids if reader is False else set()
+    owner_wait_ids = set(owner_wait_ids) - blocked
+    for task_id, task, attempt in active:
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
-        if not task_id or task_id in owner_wait_ids or presence_turn(task, drive_root):
+        if not task_id or task_id in blocked or task_id in owner_wait_ids or presence_turn(task, drive_root):
             continue
         try:
             # A native wait not prepared above stays held. An earlier checkpoint is not another way to name it.
@@ -1189,12 +1201,7 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
                 and pause_retention(root, task_id, attempt) not in kept):
             returns.add(task_id)
     queue_ids, pending_handoffs = set(), set()
-    look = RestartLook(drive_root)
-    try:
-        door = look.decision()
-    except (OSError, ValueError):
-        door = {}  # the strict final writer rechecks; no unread proof grants a wait here
-    manual = door.get("transaction_id") == transaction_id and door.get("door") == "owner_restart"
+    manual = same and door.get("door") == "owner_restart"
     for task in pending or ():
         # A row still held for its receipt is not yet accepted: its presence names nothing, and unnamed it is held
         # after the Restart like other undecided work; once its receipt lands the hold has ended.
@@ -1206,6 +1213,10 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         if not task_id or _cancel_intent_active(root, task_id):
             continue
+        if requires_quiz_reader(task):
+            quiz_ids.add(task_id)
+            if reader is False:  # unnamed at the receiver; this body can still run it on abort
+                continue
         try:
             if (isinstance(wait := task.get("_owner_wait_resume"), dict) and wait.get("restart_transaction_id")
                     and not (manual and wait.get("reason") == "sleep")
@@ -1221,22 +1232,18 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
                 queue_ids.add(task_id)
         except Exception:
             log.warning("Saved queued work of %s could not authorize a Restart return", task_id, exc_info=True)
-    recorded = record_named_returns(drive_root, transaction_id, extension_only=extension_only,
+    recorded = record_named_returns(drive_root, transaction_id, extension_only=extension_only, quiz_reader=quiz_reader,
                                     revoked_at_selection=revoked_at_selection,
-                                    cut=pending, other_visible={task_id for task_id, *_ in active},
-                                    task_ids=returns | owner_wait_ids | set(delegate_ids),
+                                    cut=pending, other_visible={task_id for task_id, *_ in active}, quiz_ids=quiz_ids,
+                                    task_ids=returns | owner_wait_ids | (set(delegate_ids) - blocked),
                                     return_ids=returns, queue_ids=queue_ids,
                                     **({"pending_handoffs": pending_handoffs} if pending_handoffs else {}))
     return returns if recorded else set()
 
 
-def name_late_returns(drive_root: Any, transaction_id: str) -> set:
-    """Once a returning stop's workers are down, name into its own still active transaction, by the same rules, work
-    the door left undecided: what arrived meanwhile (a helper started, #3192) or saved since. The managed update and the
-    planned restart call it; the owner's Restart does not (running work it did not name is cancelled, queued work is
-    held for the owner). Never an id already decided. A failure can come after the transaction row was written: what
-    it holds then is what the next boot reads. Like the door's own list (``queue.name_queue_returns``), it leaves out
-    the durable admissions still writing, after what remains of that list's one wait for them."""
+def name_late_returns(drive_root: Any, transaction_id: str, *, quiz_reader: bool | None = None) -> set:
+    """Extend the still-prepared receipt after workers are down, using the remainder of the door's one wait."""
+    from ouroboros.delegate_restart_records import receiver_revoked
     from supervisor import workers
     from supervisor.queue import QueueReturnCut, close_durable_admissions, settle_durable_admissions
 
@@ -1244,10 +1251,15 @@ def name_late_returns(drive_root: Any, transaction_id: str) -> set:
         tx = _txn().active_restart_transaction(drive_root)
         if (tx.get("transaction_id"), tx.get("status")) != (transaction_id, "prepared") or not transaction_id:
             return set()
+        # Publish reader proof BEFORE taking the cut. A durable receipt released after the cut can now extend it;
+        # one released before the proof was published is already visible to the cut. Neither path enqueues again.
+        if quiz_reader is not None and (receiver_revoked() or not record_named_returns(
+                drive_root, transaction_id, extension_only=True, revoked_at_selection=False, quiz_reader=quiz_reader)):
+            return set()
         decided = {str(tid) for key in ("task_ids", "return_ids", "queue_ids") for tid in tx.get(key) or []}
         settle_durable_admissions(late=True)
         with workers._queue_lock:  # memory only: the rows as the stop left them
-            close_durable_admissions()
+            close_durable_admissions(update_return_id=transaction_id)
             late = {tid: meta for tid, meta in workers.RUNNING.items() if str(tid) not in decided}
             queued = QueueReturnCut((task for task in workers.PENDING if str((task or {}).get("id") or "") not in decided),
                                     visible=workers.PENDING)

@@ -68,6 +68,7 @@ class ChatReplyReference(TypedDict, total=False):
     chat_id: int
     role: Literal["user", "assistant", "system"]
     quote_role: Literal["user"]  # ink of the owner's recorded card answer on its System row
+    quiz_id: str  # with task_id identifies the exact referenced question or answer at acceptance
     author_label: str
     kind: str
     program_source: Literal["agent_note", "late_result", "place_machine"]  # recorded source kind, not permission

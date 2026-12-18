@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { isLivePage } from '../modules/live_pages.js';
 import { isDoorId } from '../modules/settings_pages.js';
@@ -419,6 +420,58 @@ test('an unknown outcome says "Not confirmed yet", reads again before anything e
     server.values.OUROBOROS_CONSCIOUSNESS_DAILY_USD = 14;  // the timed-out save did land
     await readSettings();
     assert.equal(view.line(ALLOWANCE), 'Saved', 'a later read that shows the value says it saved, without a receipt');
+});
+
+test('Images for models settles once from the full reconnect read that overtakes its recovery GET', async (t) => {
+    const key = 'OUROBOROS_IMAGE_INPUT_MODE', row = rowById(key);
+    const { routes, server, view, window } = await start(t, [row], { values: { [key]: 'auto' } });
+    const saved = [];
+    window.addEventListener('ouro:settings-updated', ({ detail }) => saved.push(detail));
+    const route = routes.get('/api/settings'), recovery = deferred();
+    routes.set('/api/settings', (url, init = {}) => {
+        if (init.method) return route(url, init);
+        routes.set('/api/settings', route);
+        server.log.push('GET');
+        return recovery.promise;
+    });
+    server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await view.type(row, 'caption');
+    const older = server.document();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET']);
+    server.save(server.posts[0]);  // the original request reaches disk while its readback waits
+    await readSettings();
+    assert.deepEqual(saved, [], 'the row is still busy while the older readback is out');
+    recovery.resolve(response(older));
+    await settle();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET']);
+    assert.deepEqual([view.field(row).value, view.line(row), view.undo()], ['caption', 'Saved', null]);
+    assert.deepEqual(saved.map(({ row, keys }) => [row, keys]), [[key, [key]]]);
+});
+
+test('defaults from an unreadable document cannot confirm a lost Safety clear or replace the accepted read', async (t) => {
+    const { routes, server, view } = await start(t, [CHECKER]);
+    const key = CHECKER.id, accepted = settingsSnapshot(), posts = [];
+    const endpoint = routes.get('/api/settings');
+    const defaults = server.document();
+    defaults[key] = '';
+    defaults._meta.unreadable = true;
+    routes.set('/api/settings', () => response(defaults));
+    routes.set('/api/owner/safety-model', (_url, init) => {
+        posts.push(JSON.parse(init.body).settings);
+        return response({ saved: null, error: 'reply lost' }, 502);
+    });
+
+    await view.type(CHECKER, '');
+    assert.equal(view.line(CHECKER), 'Not confirmed yet');
+    assert.equal(view.field(CHECKER).value, '', 'the unsaved clear stays in the editor');
+    assert.equal(settingsSnapshot(), accepted, 'the defaults never become the accepted document');
+    await assert.rejects(readSettings(), { unreadable: true });
+
+    server.values[key] = '';  // The original request did land, as the now-readable file proves.
+    routes.set('/api/settings', endpoint);
+    await readSettings();
+    assert.equal(view.line(CHECKER), 'Saved');
+    assert.deepEqual(posts, [{ [key]: '' }], 'recovery only reads');
 });
 
 test('an unknown outcome of a list or a map is judged field by field: an entry that did not land is never called saved', async (t) => {
@@ -874,4 +927,31 @@ test('a first read that fails says so and keeps the rows inert until a read star
     gates[3].resolve(500);
     await later;
     assert.deepEqual([...said(), field.checked], ['T_SWITCH meta', false, true]);
+});
+
+test('a shared cold Settings read whose body stalls expires and permits one new read', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const server = fakeServer(env.routes, { T_SWITCH: true }), answer = env.routes.get('/api/settings');
+    const held = deferred();
+    let requests = 0, signal;
+    env.routes.set('/api/settings', (url, init) => {
+        if (++requests > 1) return answer(url, init);
+        signal = init.signal;
+        return { ok: true, status: 200, json: () => held.promise }; // headers arrived; body ignores abort
+    });
+    const failures = [];
+    const joined = Array.from({ length: 2 }, () => readSettings({ join: true }).catch(error => failures.push(error.reason)));
+    await settle();
+    assert.deepEqual([requests, settingsReadMessage()], [1, 'Reading…']);
+    t.mock.timers.tick(STATE_READ_LIFETIME_MS);
+    await settle();
+    assert.deepEqual([failures, signal.aborted, settingsReadMessage()], [['expired', 'expired'], true, 'Could not be read']);
+    await Promise.all(joined);
+    await readSettings({ join: true });
+    held.resolve({ T_SWITCH: false });
+    await settle();
+    assert.deepEqual([requests, settingsSnapshot().T_SWITCH, settingsReadMessage()], [2, true, '']);
+    assert.deepEqual(server.posts, []);
 });

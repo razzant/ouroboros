@@ -21,7 +21,6 @@ import pytest
 
 from ouroboros import work_domain
 from ouroboros.review_ledger import PART_CHANGE, PART_COUPLING, seat_parts
-from ouroboros.tools.release_sync import is_development_marker
 from ouroboros.tools import review_file_pack as file_pack
 from ouroboros.tools.review_admission import build_two_part_brief
 from ouroboros.tools.review_prompt_text import format_prompt_code_block
@@ -299,10 +298,16 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # With the Windows peer documentation on d4f7a60267 the three measured limits are 254, 261 and 564 respectively.
 # #5294 shortens chapter 05 after #5288: at the same 100k window the whole design section also fits at 255;
 # 256 falls back to the nine principles. Check both sides, including the source under the heading.
-
-# The title of ARCHITECTURE.md includes the development suffix. Its eight characters now put
-# one extra fixture line just outside the packet on development, but inside it on a release.
-_DEVELOPMENT = is_development_marker((pathlib.Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8"))
+# Re-measured 15 Dec 2026 on the development title: #5147 shortens the inlined checklist and §6.3 opening
+# (381 characters saved in the 150/255 packet). The last whole design, whole source and readable diff each gain
+# four fixture lines over 083a37bf: 260 → 264, 266 → 270 and 562 → 566, respectively.
+# With #5483's shorter chapter 10 (151 fewer characters), the same edges are 266, 272 and 568.
+# On #5540's base (#5528 shortens invariant 32 by 60 characters), 262/263 was the design edge for both titles;
+# 565 fit only on release and 566 was refused on both. With #5147's shorter checklist and §6.3 opening,
+# both titles gave the same edges: whole design through 267, whole file through 273, and diff through 569.
+# Re-measured 18 Dec 2026 with both the release and development titles. The module directory opening
+# in #5676 takes 41 fewer characters in the packet. With the former opening (5c9aa9d282), 570 was
+# refused and 274 gave the diff. Now 570 fits and 274 carries the whole file. The design edge stays at 267.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
@@ -320,34 +325,44 @@ MEASURED_DELIVERY = [
     # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
     # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
     # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
+    # The edge moves with the inlined text (the 06-1 preamble lost 3 characters; the docs/ARCHITECTURE.md title
+    # loses "-alpha.0", 8 more, at the release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
+    # were measured on both titles, as were 582/583, 279/280 and the history windows below; the re-measures of
+    # 8 and 9 Dec 2026 are on the development title only.
     (150, 261, 100_000, "diff"),
-    # #5528 shortened invariant 32 by 60 characters. Restoring only chapter 10 restores the 261/262 edge.
-    # Both the development and release titles now give the whole section at 262 and the principles at 263.
-    (150, 262, 100_000, "diff"),
-    (150, 263, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
-                                     # This pair moves with the inlined text (the 06-1 preamble lost 3
-                                     # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
-                                     # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
-                                     # were measured on both the development and the release title, as were 582/583,
-                                     # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
-                                     # on the development title only.
+    (150, 262, 100_000, "diff"),     # the former principles-only case now holds the whole section
+    (150, 263, 100_000, "diff"),
+    (150, 264, 100_000, "diff"),
+    (150, 266, 100_000, "diff"),
+    (150, 267, 100_000, "diff"),     # the last size with the whole design section
+    (150, 268, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 564, 100_000, "diff"),     # the last size on development: every reviewer's rules, the whole diff,
+    (150, 564, 100_000, "diff"),     # the former edge: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
                                      # 573 at af0af6411f; 572 on storage step 2)
-    (150, 565, 100_000, "refused" if _DEVELOPMENT else "diff"),
-    (150, 566, 100_000, "refused"),  # refused even with the shorter release title
+    (150, 565, 100_000, "diff"),
+    (150, 566, 100_000, "diff"),
+    (150, 568, 100_000, "diff"),
+    (150, 569, 100_000, "diff"),
+    (150, 570, 100_000, "diff"),     # the last reviewed size: rules and diff; the protocol is named as left out
+    (150, 571, 100_000, "refused"),  # one line more: even the irreducible packet does not fit
+    (150, 572, 100_000, "refused"),
     (261, 0, 100_000, "full"),
     (262, 0, 100_000, "full"),
-    (268, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+    (268, 0, 100_000, "full"),       # former whole-source edge (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
                                      # a7eaf8d6a1: 245; af0af6411f: 270; storage step 2: 269; a3f1f86e0f: 262;
                                      # 263 gave the diff on that tree)
-    (269, 0, 100_000, "diff"),
+    (269, 0, 100_000, "full"),
+    (270, 0, 100_000, "full"),
+    (272, 0, 100_000, "full"),
+    (273, 0, 100_000, "full"),
+    (274, 0, 100_000, "full"),       # the last measured size with the whole source
+    (275, 0, 100_000, "diff"),       # one line more: the staged diff still fits
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -362,13 +377,23 @@ SELECTED = {
     (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 264): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 266): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 267): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 268): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 564): _RULES,
     (150, 565): _RULES,
+    (150, 566): _RULES,
+    (150, 568): _RULES,
+    (150, 569): _RULES,
+    (150, 570): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (150, 565): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (150, 565): _PROTOCOL,
+            (150, 566): _PROTOCOL, (150, 568): _PROTOCOL, (150, 569): _PROTOCOL, (150, 570): _PROTOCOL,
+            (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -514,7 +539,7 @@ TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbat
     ('ouroboros/owner_hurry.py', 'owner_hurry.py — task-local `kind=hurry` latch, one line for running work, never a chat message (§5)'),
     ('ouroboros/outcome_receipt_store.py', 'outcome_receipt_store.py — verification-receipt store; zero-run writes `incomplete`/`unknown` only (zero-run "complete" is unverifiable self-report)'),
     ('ouroboros/cost_projection.py', 'cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00) (§6 Budget tracking)'),
-    ('ouroboros/delegate_start_claims.py', 'delegate_start_claims.py — serializes custody recheck/`START_REQUESTED` outside waits (retries never hold root/store locks)'),
+    ('ouroboros/delegate_start_claims.py', 'delegate_start_claims.py — serializes custody recheck/`START_REQUESTED`, releasing root/store locks before waits (§6.3)'),
     ('ouroboros/workspace_admission.py', 'workspace_admission.py — disjoint roots, Project binding, never system-repo fallback (§6 Owner routing verbs; CLI / Headless Boundary)'),
     ('ouroboros/review_slot_cancel.py', 'review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")'),
     ('web/modules/settings_language.js', 'i18n.js, settings_language.js — chrome-only translation overlay; chat prose, logs, code and owner names never walked (§3 Settings)'),

@@ -28,7 +28,7 @@ from ouroboros.delegate_directory import is_in_place_run
 from ouroboros.delegate_named_evidence import saved_named_evidence
 from ouroboros.delegate_containment import granted_shape as _shape, hold_to_grant
 from ouroboros.delegate_feed import Feed, announce_working, journal_listed, journal_refused
-from ouroboros.execution_domain import EngineClients, run_gateway
+from ouroboros.execution_domain import EngineClients, run_gateway, run_store_refusal
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 
 log = logging.getLogger(__name__)
@@ -518,6 +518,8 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     entry = read_run(root, run_id)
     if entry is None or (entry.review_owned and not allow_review):
         return {"status": "unavailable", "reason": "collection_owner_mismatch"}
+    if getattr(entry, "_pending_stop_binding", False):
+        return {"status": "pending", "reason": "custody_publication_unconfirmed"}
     if detail is not None:
         observe_run(root, entry, detail)
     entry = read_run(root, run_id)
@@ -566,21 +568,23 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 owned_gateway = gateway = run_gateway(entry, gateway_factory)
             except Exception:
                 pass  # Retained output, local capture and money do not require transport.
+        # Terminal result reads use only the recorded store; retained detail still settles its own money.
+        output_gateway = gateway if gateway is not None and not run_store_refusal(gateway, entry) else None
         if earlier_only and gateway is None:
             try:  # only an earlier answer's read is owed: with no transport to take it, it stays owed
                 earlier_gateway = (run_gateway(entry, earlier_reader)
                                    if earlier_reader is not None and not attached else None)
             except Exception:
                 pass
-            retry_output = earlier_gateway is not None
+            retry_output = earlier_gateway is not None and not run_store_refusal(earlier_gateway, entry)
         retry_capture = recapture or legacy_cap(entry) or (entry.collection_attempt.get("generation") != generation
             and (entry.named_evidence.get("retry") == "transient" or entry.capture_job.get("retry") == "transient"))
-        if (background and retry_final and gateway is not None and entry.collection_attempt.get("inputs")
+        if (background and retry_final and output_gateway is not None and entry.collection_attempt.get("inputs")
                 and entry.collection_attempt.get("generation") != generation):  # an attempt made, not just a pinned folder
             # One new body may refresh owed output. Money alone never needs engine I/O.
             from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
             try:
-                observe_run(root, entry, gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
+                observe_run(root, entry, output_gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
                 _collection_failure(entry, "observation", exc, failures)
             entry = read_run(root, run_id)
@@ -592,12 +596,12 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 record_attempt(root, entry, generation=generation, retry=failure_retry(exc),
                                errors=[f"terminal_source:{type(exc).__name__}"])
             return {"status": "pending", "reason": "terminal_source_unavailable"}
-        if retry_output and gateway is not None and _content_withheld(detail):
+        if retry_output and output_gateway is not None and _content_withheld(detail):
             # A terminal-control Stop read-back withheld /result and prose; upgrade through an
             # ordinary read when the link permits it, without ever faking an empty ordinary result.
             from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
             try:
-                upgraded = observe_run(root, entry, gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
+                upgraded = observe_run(root, entry, output_gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
                 _collection_failure(entry, "observation", exc, failures)
             else:
@@ -615,13 +619,13 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             if not (stopped is not None and stopped()):
                 observed = detail
                 try:
-                    detail = complete_terminal_facts(gateway, run_id, observed)
+                    detail = complete_terminal_facts(output_gateway, run_id, observed)
                 except OSError as exc:
                     _collection_failure(entry, "remote_facts", exc, failures)
                 if folder := fact_folder(entry, observed, detail):
                     fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": folder}
             try:
-                retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
+                retention = _retain_output(root, entry, detail, output_gateway if gateway is not None else earlier_gateway,
                                            staging_task_id, output_authority, retained=retained if earlier_only else None,
                                            staging_allowed=staging_allowed, fact_snapshot=fact_snapshot)
             except Exception as exc:
@@ -972,6 +976,11 @@ class BodyRuntime:
         from ouroboros.gateways.claudexor_metadata import endpoint_generation
 
         work = next((entry for entry in entries if getattr(entry, "engine_ref", None)), None)
+        with self.lock:
+            gateway = self._work.held(work) if work is not None else self._observing
+        endpoint = getattr(gateway, "_endpoint", None)
+        if getattr(endpoint, "descriptor_path", "") and endpoint_generation(endpoint) is None:
+            self._drop_observer_gateway(gateway)  # an old generation, not a healthy client serving another store
         if work is not None:
             try:
                 return self._work.get(work)
@@ -980,11 +989,6 @@ class BodyRuntime:
                 if _peer_observation_lost(work, exc):
                     self._record_peer_observation_lost(work, exc)
                 raise
-        with self.lock:
-            gateway = self._observing
-        endpoint = getattr(gateway, "_endpoint", None)
-        if endpoint is not None and endpoint.descriptor_path and endpoint_generation(endpoint) is None:
-            self._drop_observer_gateway(gateway)
         with self.lock:
             if self._observing is not None:
                 return self._observing
@@ -1057,6 +1061,12 @@ class BodyRuntime:
 
     _WATCH, _PRIME = "*watch", "*prime"  # the compact passes, keyed beside the per-run reads
 
+    def _observation_refusal(self, entry, gateway):
+        if refusal := run_store_refusal(gateway, entry):
+            self._remember(entry, None, error=refusal)
+            return refusal  # keep the shared gateway and the run's last valid attention token
+        return None
+
     def _observe(self, entry):
         """One run's full detail: the addressed read a wake, a fallback beat or a problem row earns.
         The capability question (does this engine serve the compact wait?) is asked beside it, in
@@ -1065,6 +1075,8 @@ class BodyRuntime:
         from ouroboros.gateways import claudexor_observation as observation
         from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
         gateway = self._observer_gateway([entry])
+        if refusal := self._observation_refusal(entry, gateway):
+            raise refusal
         try:
             supported = observation.wait_many_supported(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
         except ClaudexorUnavailable:
@@ -1146,6 +1158,9 @@ class BodyRuntime:
         from ouroboros.gateways import claudexor_observation as observation
         from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
         gateway = self._observer_gateway(entries)
+        entries = [entry for entry in entries if not self._observation_refusal(entry, gateway)]
+        if not entries:
+            return
         with self.lock:
             targets = [(entry.run_id, self.seen.get(entry.run_id)) for entry in entries]
         try:
@@ -1281,6 +1296,8 @@ class BodyRuntime:
     def _owing(self, stamp, entry, woken=None) -> _Held:
         from ouroboros.delegate_resume import ACTIVE, recovered_writers_changed
 
+        if getattr(entry, "_pending_stop_binding", False):  # remote Stop owns the temporary row until STARTED
+            return _Held(stamp, entry, False, False, self.runtime_id)
         if getattr(entry, "resume_start_state", None) in ACTIVE:
             # This row just changed (possibly in a worker), or the body restarted: its tree and each successor holding
             # it, read with the rest of its listing (``woken``) or at once.

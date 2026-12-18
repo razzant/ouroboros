@@ -178,8 +178,8 @@ def _assert_collection(root, accepted, token, case, attempts, seat):
     entry = delegate_custody_current.run(root, rid)
     assert entry.invocation_id == token and entry.terminal_source and not entry.output_consumed
     assert entry.settled and entry.ledger_recorded and entry.review_owned
-    row = _session_money(root, rid)
-    assert row["run_id"] == rid and row["attempt_execution"] == attempts
+    [row] = [item for item in usage_store.read_usage_records(root) if item.get("run_id") == rid]
+    assert row["attempt_id"] == session_attempt_id(rid) and row["attempt_execution"] == attempts
     assert row["task_id"] == entry.task_id and row["review_slot_id"] == seat and row["root_task_id"] == entry.root_task_id
     expected = {"exact": (.37, True, False), "partial": (.37, False, True), "unpriced": (None, False, True)}
     assert (row["cost_usd"], row["cost_final"], row.get("cost_partial", False)) == expected[case]
@@ -219,7 +219,9 @@ def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, 
     assert participant["review_thread_receipt"]["run_id"] == rid
     assert load_record(h.drive, ask["record_id"])["state"] == "settled"
     recorded = _assert_collection(h.drive, accepted, token, case, attempts, "s2")
-    plan_read(h.make_ctx())
+    assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
+    _, reread = plan_read(h.make_ctx())
+    assert reread.status == "ok" and _participant(h)[1] == participant
     assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
     assert _assert_collection(h.drive, accepted, token, case, attempts, "s2") == recorded
 
@@ -567,9 +569,10 @@ def test_ended_plan_credit_lookup_retries_only_addressed_owed_operation(plan_ses
     final = _participant(h)[1]
     assert (final["status"], final["operation_id"], final["review_thread_id"]) == ("answered", seat["operation_id"], thread)
     assert len(_plan_marks(h.drive)) == 1 and load_record(h.drive, ask["record_id"])["state"] == "settled"
-    _assert_collection(h.drive, accepted, token, "exact", attempts, "s2")
+    recorded = _assert_collection(h.drive, accepted, token, "exact", attempts, "s2")
     clock[0] += job.CREDIT_RECHECK_SEC
-    assert maintenance.run_job(h.drive, job.JOB) is None and lookups[before:] == calls * 2
+    assert maintenance.run_job(h.drive, job.JOB) is None and lookups[before:] == calls * 2 and len(calls) == 1
+    assert _assert_collection(h.drive, accepted, token, "exact", attempts, "s2") == recorded
 
 
 def _reserve_credit_change_wave(root, actor, *, repo_key="/repo", owner_session="original-server"):
@@ -806,7 +809,7 @@ def test_dead_review_owner_closes_only_their_exact_prepaid_credit_checkpoint(tmp
     ("reader", "busy"), ("stamp", "dropped"), ("reader", "written"), ("stamp", "written"),
 ])
 def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(credit_engine, monkeypatch, failure_site, close):
-    from ouroboros import review_execution, store
+    from ouroboros import review_execution, review_session_custody, store
     from ouroboros.review_custody import (
         _ReviewAttemptHistory, _review_exception_projection, _worker_exception_operation_state, retryable_review_exception,
     )
@@ -829,7 +832,7 @@ def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(cre
         raise failure_type("review pre-send fault")
 
     if failure_site == "reader":
-        monkeypatch.setattr(review_execution, "prepare_live_review_reader", fail)
+        monkeypatch.setattr(review_session_custody, "prepare_live_review_reader", fail)
     emit, closures = delegate_custody.emit, []
 
     def close_start(root, kind, payload, **kwargs):

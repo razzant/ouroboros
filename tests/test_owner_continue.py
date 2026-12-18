@@ -93,6 +93,62 @@ def test_the_successor_seeds_its_owner_corpus_with_the_owners_words_only(tmp_pat
         "the host-composed work order never becomes an owner directive"
 
 
+@pytest.mark.parametrize("interval", [None, [], ["Keep the draft private."]], ids=["unobserved", "checked-empty", "withdrawn"])
+def test_continue_after_interruption_keeps_the_waiting_answers_recorded_interval(tmp_path, monkeypatch, interval):
+    from types import SimpleNamespace
+
+    from ouroboros.answer_facts import AFTER_ANSWER, ANSWER_INTERVAL
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.safety import _exact_call
+    from ouroboros.safety_records import owner_card
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import update_quiz_turn
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    _running_predecessor(tmp_path, "pred-1")
+    tool, args = "github_write", {"method": "comment", "repo": "fixture/board", "number": 1, "body": "Draft"}
+    raw = _exact_call(tool, args)
+    origin = {"chat_id": 7, "client_message_id": "quiz_late_answer:asker:q1"}
+    block = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+             "question": raw, "options": ["Send the draft"], "answered_index": 0}
+    metadata = {"origin_message_ref": origin, update_quiz_turn.WINDOW: 12, "late_answer": {
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": block}}}
+    write_task_result(tmp_path, "pred-1", "running", task_attempt=1, metadata=metadata,
+                      origin_message_ref=origin, origin_message_text="1. Send the draft")
+    if interval is not None:
+        observed = [{"chat_id": 7, "ts": "2026-12-16T08:01:00Z", "row_sha256": "a" * 64, "text": text}
+                    for text in interval]
+        monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *_: observed)
+        ctx = SimpleNamespace(task_id="pred-1", task_attempt=1, drive_root=tmp_path, task_metadata=dict(metadata))
+        update_quiz_turn.append_post_answer_context(ctx, [])
+    # The worker dies before review evidence or its model's transcript is captured. Only CURRENT survives.
+    write_task_result(tmp_path, "pred-1", "cancelled", cancel_origin={"source": "snapshot_restore"}, result="Interrupted")
+    stored = load_task_result(tmp_path, "pred-1")
+    assert not stored.get("review_evidence") and AFTER_ANSWER not in stored["metadata"]["late_answer"]
+    assert (ANSWER_INTERVAL in stored) == (interval is not None)
+    monkeypatch.setattr(update_quiz_turn, "post_answer_context", lambda *_: pytest.fail("Continue may not read the source room"))
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    if interval is None:
+        assert admitted == {"ok": False, "error": "owner_source_missing", "gaps": ["post_answer_owner_context_unavailable"]}
+        assert not workers.PENDING
+        return
+
+    assert admitted["ok"], admitted
+    row = next(task for task in workers.PENDING if task["id"] == admitted["successor_task_id"])
+    ctx = SimpleNamespace(task_metadata=row["metadata"], _owner_directives=[], drive_root=tmp_path)
+    _initialize_owner_directives(ctx, [{"role": "user", "content": row["text"]}])
+    [pressed] = ctx._owner_directives
+    assert pressed["source"] == "owner_press" and pressed["content"] == "1. Send the draft"
+    subject = lambda: (raw, [], True, [])
+    match, stale = owner_card(ctx, subject, with_stale=True)
+    assert stale == bool(interval) and (match is None) == bool(interval)
+    assert raw in row["text"]
+    if interval:
+        assert row["text"].count(interval[0]) == 1
+        assert row["metadata"]["owner_corpus"][0][AFTER_ANSWER][0]["content"] == interval[0]
+
+
 def test_the_opening_names_the_predecessors_tree_and_its_reader_without_counters_or_an_owner_door(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

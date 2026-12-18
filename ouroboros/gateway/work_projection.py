@@ -16,7 +16,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime
 from functools import cached_property
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.delegate_custody_current import open_work_custody, tree_unbound_starts
@@ -93,11 +93,9 @@ class _Observations:
         self.gaps: List[Dict[str, Any]] = []
         self.model_gaps: set[str] = set()
         self.read_failed = False
-        # Failed record reads are not absent records (#3428). ``_work_of`` also collects the episodes
-        # depending on them: ``_project`` flags a live work but defers a tail-only one.
+        # Failed reads are not absence (#3428); dependent tail-only works defer.
         self.unreadable: set[str] = set()
-        self.unverified: set[str] = set()
-        # A claimed later Continue episode whose record a read failed to open (``_latest_episode``).
+        self.unverified: dict[str, str] = {}  # provisional work address -> gap address
         self.episode_unread = False
 
     def drive_key(self, drive_root: Any = None) -> str:
@@ -341,53 +339,129 @@ def _episode_identity_source(task_id: str, raw: Mapping[str, Mapping[str, Any]],
     return facts
 
 
+def _admitted_binding(task_id: str, row: dict) -> dict:
+    from ouroboros.owner_continue import VERB, binding_sha
+
+    receipt = row.get("continuation_admission")
+    binding = receipt.get("binding") if isinstance(receipt, dict) else None
+    return binding if (isinstance(binding, dict) and binding.get("verb") == VERB and binding.get("successor_task_id") == task_id
+                       and isinstance(binding.get("predecessor_task_id"), str) and binding["predecessor_task_id"]
+                       and receipt.get("binding_sha256") == binding_sha(binding)) else {}
+
+
+def _named_episodes(roots: Iterable[str], raw: Mapping[str, Mapping[str, Any]], obs: _Observations,
+                    *, adjacency: Optional[Tuple[set[str], set[str]]] = None) -> Tuple[set[str], List[str]]:
+    """Check anchors before neighbors and retain the named frontier at the bound.
+
+    For conversion, collect candidate ancestors for the separate strict check. With unplaced
+    custody, use only recorded edges (including forward claims); these can expose gaps,
+    never place a new member or offer another control.
+    """
+    from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS, continued_by_binding
+
+    pending = sorted(set(roots) - {""})
+    named = set(pending)
+    for index, task_id in enumerate(pending):
+        if index == WORK_CHAIN_MAX_HOPS:
+            break
+        source = _episode_identity_source(task_id, raw, obs) if adjacency is None else obs.result(task_id) or {}
+        binding = _admitted_binding(task_id, source) if adjacency is not None else _continuation(source)
+        previous, successor = binding.get("predecessor_task_id"), None
+        if adjacency is not None:
+            before, after = adjacency
+            if previous:
+                before.add(task_id)
+                after.add(previous)
+            if (claim := continued_by_binding(source)).get("predecessor_task_id") == task_id:
+                successor = claim["successor_task_id"]
+                before.add(successor)
+                after.add(task_id)
+        for neighbor in (previous or source.get("original_task_id"), successor):
+            if isinstance(neighbor, str) and neighbor and neighbor not in named:
+                named.add(neighbor)
+                pending.append(neighbor)
+    return named, pending[WORK_CHAIN_MAX_HOPS:]
+
+
 def _work_of(root_id: str, raw: Mapping[str, Mapping[str, Any]], obs: _Observations,
-             memo: Dict[str, Tuple[str, str]]) -> Tuple[str, str]:
-    """(work_id, work name) of one episode root: its own stamp, else its recorded predecessor edges (a Continue's
-    predecessor, a timeout retry's original)."""
-    if root_id in memo:
-        return memo[root_id]
-    chain: List[str] = []
-    current, work_id, name = root_id, "", ""
-    while current and current not in chain:
-        chain.append(current)
-        if current in memo:
-            work_id, name = memo[current]
-            break
+             memo: Dict[str, Tuple[Tuple[str, str], str]],
+             *, census_roots: AbstractSet[str] = frozenset()) -> Tuple[str, str]:
+    """Resolve a work's address/name and keep the failed read on the memoized path, even for a proven address."""
+    from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS, continued_by_binding
+
+    chain, current = {}, root_id
+    while current not in memo and current not in chain and len(chain) < WORK_CHAIN_MAX_HOPS:
         source = _episode_identity_source(current, raw, obs)
-        continuation = _continuation(source)
-        if continuation.get("work_id"):
-            work_id = str(continuation["work_id"])
-            name = work_shown_name(obs.result(work_id)) or str(continuation.get("work_name") or "")
-            break
-        predecessor = str(continuation.get("predecessor_task_id") or source.get("original_task_id") or "")
-        if not predecessor:
-            work_id, name = current, _first_name(source)
-            if current in obs.unreadable:
-                # A record that could have carried this episode's continuation edge could not be read: standing
-                # this episode in for the work is an UNVERIFIED address. A live episode keeps its row (the
-                # census vouches for it) and says its gap; a tail-only group is deferred -- never drawn as a
-                # confirmed separate object because a read the record can contradict failed (#3428).
-                obs.unverified.add(current)
-            break
-        # Census facts can vouch for the predecessor's existence, not for its identity (read on the next hop).
-        if not (raw.get(predecessor) or obs.result(predecessor)):
-            # The edge names a record that cannot be read: the last known episode stands for the work.
-            obs.gaps.append({"reason": "episode_record_unavailable", "task_id": predecessor})
-            work_id, name = current, _first_name(source)
-            if predecessor in obs.unreadable:
-                # Not merely absent: the read FAILED. The standing address is then unverified exactly as when
-                # the episode's own record could not open -- the mark propagates along the chain edge, it does
-                # not stop at the one branch (#3428).
-                obs.unverified.add(current)
-            break
-        current = predecessor
-    else:
-        work_id = work_id or root_id
-        obs.gaps.append({"reason": "episode_chain_cycle", "task_id": root_id})
-    for task_id in chain:
-        memo[task_id] = (work_id or root_id, name)
-    return memo[root_id]
+        hint = _continuation(source)
+        stamped = str(hint.get("work_id") or "")
+        target = stamped or str(hint.get("predecessor_task_id") or source.get("original_task_id") or "")
+        name, failed_origin = "", ""
+        if stamped:
+            origin = obs.result(stamped) or {}
+            name = work_shown_name(origin) or str(hint.get("work_name") or "")
+            if stamped not in obs.unreadable and not any(
+                    _continuation(row) or row.get("original_task_id") for row in (origin, raw.get(stamped) or {})):
+                memo[current] = (stamped, name), ""  # ordinary stamped path already has its origin observation
+                break
+            stored = obs.result(current) or {}
+            binding = _admitted_binding(current, stored)
+            parent = binding.get("predecessor_task_id")
+            if stamped in obs.unreadable:
+                if parent == stamped and _continuation(stored).get("work_id") == stamped:
+                    memo[current] = (stamped, name), stamped  # the receipt itself addresses the unread origin
+                    break
+                # An immediate receipt does not authenticate the work_id it inherited from its predecessor.
+                target, failed_origin, stamped = parent or stamped, stamped, ""
+            elif parent and parent != stamped and continued_by_binding(obs.result(parent) or {}) == binding:
+                # The readable intermediary can itself depend on an unreadable origin. Follow the proven edge;
+                # retain the inherited stamp only for the fully readable path.
+                target = parent
+        if target and target != current and (raw.get(target) or obs.result(target)
+                                             or (target in obs.unreadable and target in census_roots)):
+            chain[current] = (source, target, stamped, name, failed_origin)
+            current = target
+            continue
+        gap = target if target in obs.unreadable else current if current in obs.unreadable else failed_origin
+        if target and not hint.get("work_id"):
+            obs.gaps.append({"reason": "episode_record_unavailable", "task_id": target})
+        if gap:
+            obs.unverified[current] = gap if hint.get("work_id") else current
+        memo[current] = (current, _first_name(source)), gap
+        break
+    cycle = current not in memo and current in chain
+    if current not in memo:
+        reason = "episode_chain_cycle" if cycle else "episode_chain_depth_exceeded"
+        obs.gaps.append({"reason": reason, "task_id": current})
+    address, gap = memo.get(current, ((current, ""), current))
+    for task_id, (source, target, stamped, name, failed_origin) in reversed(chain.items()):
+        # In reverse, require both ends of the edge when readable. A legacy admission can
+        # keep a census-backed predecessor at its own provisional address across a failed read.
+        if uncertain := gap or failed_origin:
+            binding = _admitted_binding(task_id, obs.result(task_id) or {})
+            linked = binding.get("predecessor_task_id") == target and (
+                continued_by_binding(obs.result(target) or {}) == binding
+                or (not (stamped or failed_origin) and address[0] == target
+                    and target in census_roots and target in obs.unreadable))
+            if not linked:
+                address = task_id, _first_name(source)
+                obs.unverified[task_id] = gap = uncertain
+            elif target not in memo:
+                # A matched edge can place the known targets together at the bounded frontier, provisionally.
+                # A later observation must not group the frontier's own custody under a second address.
+                memo[target] = address, gap
+                obs.unverified[target] = gap
+        elif stamped:
+            address = stamped, name
+        memo[task_id] = address, gap
+    if cycle and (resolved := memo[current])[0][0] != current:
+        # The matched edges closing the cycle borrowed its entry's provisional address.
+        # Once the entry's address is known, move that whole segment before grouping controls.
+        for task_id in reversed(chain):
+            if memo[task_id][0][0] != current:
+                break  # an unverified edge already started a separate group
+            memo[task_id] = resolved
+        obs.unverified.pop(current, None)
+    return memo[root_id][0]
 
 
 def _latest_episode(task_id: str, obs: _Observations) -> Tuple[str, bool]:
@@ -668,9 +742,9 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
 def _work_convertible(
     drive_root: Any, work_id: str, current_id: str, entry: Dict[str, Any], work: Dict[str, Any],
     room_row: Dict[str, Any], current_row: Optional[Dict[str, Any]], facts: Any,
-    raw: Dict[str, Mapping[str, Any]], bindings: Mapping[str, Any], obs: _Observations, unread: set[str],
+    raw: Dict[str, Mapping[str, Any]], bindings: Mapping[str, Any], obs: _Observations,
 ) -> Optional[bool]:
-    """Resolve convertibility; episode read failures join ``unread``, other proof failures return None or raise."""
+    """Resolve convertibility independently of work confirmation. Unavailable proof returns None or raises."""
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.project_placement import convertible_to_project, is_main_room_record
 
@@ -683,22 +757,15 @@ def _work_convertible(
             or work.get("project_id") or work.get("place_turn")):
         return False
     family_ids = [work_id, current_id, *entry["roots"]]
-    first_src = None
+    first_src = obs.result(work_id) if work_id != current_id else None
+    if work_id in obs.unreadable:  # A failed first record leaves no conversion proof to look for in the family.
+        return None
     if work_id != current_id:
         from supervisor.continuation_admission import verified_work_episodes
 
-        seen_walk: set[str] = set()
-        walk_cur = current_id
-        while walk_cur and walk_cur not in seen_walk:
-            seen_walk.add(walk_cur)
-            family_ids.append(walk_cur)
-            wsrc = _episode_identity_source(walk_cur, raw, obs)
-            wcont = _continuation(wsrc)
-            walk_cur = str(wcont.get("predecessor_task_id") or wsrc.get("original_task_id") or "")
-        first_src = obs.result(work_id)
-        unread.update(obs.unreadable.intersection(family_ids))
-        if unread:
-            return False
+        family_ids.extend(_named_episodes((current_id,), raw, obs)[0])
+        if not obs.unreadable.isdisjoint(family_ids):
+            return None
         family_ids.extend(verified_work_episodes(drive_root, current_id, strict=True,
                                                  observed_origin=work_id, recover_tapped=obs.recover_tapped))
     family_ids_unique = tuple(dict.fromkeys(tid for tid in family_ids if tid))
@@ -736,10 +803,13 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
     from supervisor.continuation_admission import ContinueRefusal
 
     rows: Dict[str, Dict[str, Any]] = {}
+    census_roots: set[str] = set()
     for row in owners:
         task_id = str(row.get("activity_id") or "")
         if task_id and task_id not in rows:
             rows[task_id] = dict(row)
+            if _episode_row(row, raw.get(task_id) or {}, task_id):
+                census_roots.add(task_id)
     try:
         for row in _inflight_upkeep(obs.primary_key, set(rows)):
             facts = obs.result(row["activity_id"]) or {}
@@ -753,17 +823,21 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         obs.gaps.append({"reason": "answer_upkeep_unavailable"})
     held, unbound, unavailable = custody if custody is not None else _work_custody(drive_root, obs)
     complete = complete and not unavailable
-    memo: Dict[str, Tuple[str, str]] = {}
+    memo: Dict[str, Tuple[Tuple[str, str], str]] = {}
     groups: Dict[str, Dict[str, Any]] = {}
 
     def group(work_id: str) -> Dict[str, Any]:
         return groups.setdefault(work_id, {"rows": [], "roots": set(), "runs": [], "name": ""})
 
+    # Give the bounded identity memo a stable visit order, without reordering the census members on the wire.
+    roots_by_member = {task_id: _root_of(row, raw.get(task_id) or {}) for task_id, row in rows.items()}
+    for root_id in sorted(set(roots_by_member.values())):
+        _work_of(root_id, raw, obs, memo, census_roots=census_roots)
     member_work = {}
     for task_id, row in rows.items():
         facts = raw.get(task_id) or {}
-        root_id = _root_of(row, facts)
-        work_id, name = _work_of(root_id, raw, obs, memo)
+        root_id = roots_by_member[task_id]
+        work_id, name = memo[root_id][0]
         member_work[task_id] = work_id
         entry = group(work_id)
         entry["rows"].append((row, facts, root_id))
@@ -772,9 +846,11 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
     obs.prime_model_handoffs((root_id, _model_payer(facts)) for entry in groups.values()
                              for row, facts, root_id in entry["rows"]
                              if row.get("phase") in {"budget_paused", "budget_pausing"})
+    for root_id in sorted(held):
+        _work_of(root_id, raw, obs, memo, census_roots=census_roots)
     member_runs, ordinary_run_roots = {}, set()
     for root_id, runs in held.items():
-        work_id, name = _work_of(root_id, raw, obs, memo)
+        work_id, name = memo[root_id][0]
         entry = group(work_id)
         for run in runs:
             typed = _typed_run(run, obs, raw)
@@ -792,24 +868,24 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         entry["name"] = entry["name"] or name
     if member_runs:
         obs.member_run_activity = observe_member_runs(drive_root, member_runs)
-    for tree, starts in (unbound.items() if groups else ()):
-        # A listed work says the accepted starts of every tree it groups, an earlier episode's too. The start lists
-        # no work and adds no Stop target: its tree stands beside ``roots``, never in them. A tree whose record did
-        # not open may belong to any listed work: that unknown is a named gap (``_work_of`` marks it unverified).
-        if any(lookup_only for _, lookup_only in starts):
-            entry = groups.get(tree) or groups.get(_work_of(tree, raw, obs, memo)[0])  # a work's own id needs no read
-            if entry is not None:
-                entry.setdefault("start_trees", set()).add(tree)
-            elif tree in obs.unreadable:
+    lost_starts = {}
+    for tree, starts in (sorted(unbound.items()) if groups else ()):
+        if accepted := {invocation for invocation, lookup_only in starts if lookup_only}:
+            # A work's own id needs no read; a root already placed keeps that placement.
+            address = (tree if tree in groups and tree not in memo
+                       else _work_of(tree, raw, obs, memo, census_roots=census_roots)[0])
+            if address in groups:
+                groups[address].setdefault("accepted_starts", set()).update(accepted)  # Never a Stop target.
+            elif address in obs.unverified:
+                lost_starts[tree] = accepted
                 obs.gaps.append({"reason": "episode_record_unavailable", "task_id": tree})
     works: List[Dict[str, Any]] = []
-    moved: Dict[str, List[Dict[str, Any]]] = {}  # owner actions the measurement placed in a room not their work's
-    unconfirmed: List[str] = []  # tasks whose action address the measurement could not prove
+    moved, unconfirmed = {}, []  # owner actions placed elsewhere or not proved
     # The census rows' own names: what a sleep waits for is said by them, never by an id or a new read.
     names = {task_id: _first_name(facts) for task_id, facts in raw.items()}
-    # The work a queued root stands behind is named as that work reads in this list, else by its episode's census row
-    # (never a helper's), under its logical root and its attempt row alike.
+    # Use the shown work name (else the episode's) for both the logical root and its attempt in queue reasons.
     shown = {}
+    unplaced = {root for address in obs.unverified for root in groups.get(address, {}).get("roots", ())}
     for entry in groups.values():
         episodes = [(row, facts) for row, facts, root in entry["rows"] if _episode_row(row, facts, root)]
         work_name = entry["name"] or next(filter(None, (_first_name(facts, row) for row, facts in episodes)), "")
@@ -827,15 +903,11 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                 drive = facts.get("budget_drive_root") or drive_root
                 if fence_closed(obs.fence(root_id, drive)):
                     paused_roots.setdefault(root_id, {})[obs.drive_key(drive)] = drive
-        pending: set[str] = set()  # a start two trees of this work carry is said once
-        for tree in sorted(entry["roots"] | entry.get("start_trees", set())):
-            # A work listed for another reason shows its trees' accepted starts (no run answers them, so its Stop
-            # cannot reach them); a tree with nothing else is not listed for them.
-            starts = unbound.get(tree, ())
-            if any(lookup_only for _, lookup_only in starts):
-                entry["unbound_start"] = True
-            pending.update(invocation for invocation, lookup_only in starts if lookup_only or tree in paused_roots)
-            for payer, drive in paused_roots.get(tree, {}).items():
+        accepted = entry.get("accepted_starts", ())
+        pending = set(accepted)
+        for tree, payers in sorted(paused_roots.items()):
+            pending.update(invocation for invocation, _ in unbound.get(tree, ()))
+            for payer, drive in payers.items():
                 if payer == obs.primary_key:
                     continue
                 other, gap = unbound_run_tails(drive, tree)
@@ -847,11 +919,10 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         entry["runs"].extend(_typed_unbound(invocation) for invocation in sorted(pending))
         current_row = current_state = None
         current_root = ""
-        unproven = False
         if live_roots:
             row, facts, member, current_root = max(live_roots, key=lambda item: float(item[0].get("started_at") or 0.0))
             episode = {"task_id": row["activity_id"], "state": member}
-            outcome = ""
+            unproven, outcome = False, ""
             if row.get("phase") == "finalizing":
                 # A split-drive root's census row stays its canonical hot row (running) until copy-back: its
                 # settled word is the effective result's, as its card reads it; neither known says none.
@@ -866,41 +937,43 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             room_row, current_row, current_state = row, row, member
         else:
             # The word names the latest episode its Continue claims prove; what is left keeps its custody owners' doors.
-            episode_id, unproven = _latest_episode(sorted(entry["roots"])[-1] if entry["roots"] else work_id, obs)
+            episode_id, unproven = _latest_episode(max(entry["roots"], default=work_id), obs)
             stored = obs.result(episode_id) or {}
             episode = {"task_id": episode_id}
             outcome = "" if unproven else ws.shown_outcome(stored)
             # A tail-only work (open runs, review or upkeep, no member row) lives where its binding puts it.
             room_row = next((item[0] for item in entry["rows"]), None) or _bound_room(stored, episode_id, bindings)
             facts = raw.get(episode_id) or stored
-        if not members and not entry["runs"]:
-            continue
+        # The census vouches for a live episode, which keeps its own Stop. Without one, a
+        # provisional address could invent a separate work: defer it until a successful read.
+        # The roster still names the tree and its tails (#3428).
         if current_row is None and work_id in obs.unverified:
-            # A tail-only group is standing in for its own unreadable record: name, room and work-level controls
-            # would rest on the very read that failed. The unverified address is not drawn as a confirmed
-            # object (#3428): the deferral is said beside the addressed gap the failed read left, the roster
-            # still names the tree and its tails, and a successful read brings the row back. A live episode
-            # keeps its row -- there the census itself vouches for the episode, and the owner keeps Stop.
-            if not any(gap.get("task_id") == work_id and gap.get("reason") == "episode_record_unavailable"
-                       for gap in obs.gaps):
-                obs.gaps.append({"reason": "episode_record_unavailable", "task_id": work_id})
-            complete = False
+            for key in dict.fromkeys((work_id, obs.unverified[work_id])):
+                gap = {"reason": "episode_record_unavailable", "task_id": key}
+                if gap not in obs.gaps:
+                    obs.gaps.append(gap)
             continue
         name = entry["name"] or _first_name(facts)
         if verdicts is not None:  # the work keeps its home; where each of its owner actions stands is the measurement's
             for member in members:
                 ws.settle_actions(member, str(room_row.get("chat_id") or 0), verdicts, moved, unconfirmed)
         current_id = str(episode["task_id"])
-        # The live episode's own record is read once, before its row is built: a read that failed is that row's
-        # gap and an incomplete projection, whatever asked for it (the identity walk or the controls below).
-        durable = obs.result(current_id) if current_row is not None else None
-        unread = (entry["roots"] | {current_id, work_id}) & (obs.unverified | obs.unreadable)
-        # The root owns a queue/direct row or an open run: the cascade Stop already reaches each
-        # (queue_transitions.task_subtree_is_live). No unbound start adds a Stop target.
-        # Every other root is the earlier attempt; a retry attempt's own original stands for the same episode. An
-        # answered later episode that holds nothing itself is no Stop target: its older custody owners keep theirs.
+        durable = obs.result(current_id)  # Already memoized for a tail-only episode.
+        episode_ids = entry["roots"] | {current_id}
+        anchors = episode_ids | {work_id}
+        unread = (episode_ids & obs.unreadable) | {obs.unverified[ep] for ep in anchors & obs.unverified.keys()}
+        if (missing := unplaced - episode_ids) or lost_starts:
+            missing.update(tree for tree, starts in lost_starts.items() if starts.difference(accepted))
+            before, after = set(), set()
+            named, frontier = _named_episodes(anchors, raw, obs, adjacency=(before, after))
+            # An unreadable address with both its neighbors accounted for cannot hide another root.
+            blocked = (named & obs.unreadable) - ((before | {work_id}) & after)
+            unread.update(missing & named)
+            if not unread and missing:
+                unread.update((blocked if unproven else blocked - {work_id}) or frontier)
+        # Only live rows or runs supply Stop targets. A retry's original belongs to the current
+        # episode. An answered successor with no custody adds no target; the earlier roots keep theirs.
         earlier = sorted(root for root in entry["roots"] if root not in {current_id, current_root})
-        # Stop ends the whole work: a retry's logical original carries its tree too (never an earlier attempt).
         logical = [current_root] if current_root and current_root != current_id else []
         ended = [] if current_state is not None or current_id not in entry["roots"] else [current_id]
         presence_turn = bool((raw.get(current_id) or {}).get("_presence_turn"))
@@ -913,7 +986,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         from ouroboros.owner_model import eligibility
 
         raw_row = raw.get(current_id) or {}
-        if (durable and current_state["activity"] in {"working", "queued", "waiting"}
+        if (current_state is not None and durable and current_state["activity"] in {"working", "queued", "waiting"}
                 and raw_row.get("queue_custodied", True) is not False
                 and not (current_row.get("kind") == "presence" and not current_row.get("executor"))
                 and not is_live_call({"execution_owner": {"executor": current_row.get("executor")}})
@@ -953,7 +1026,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             home["place_turn"] = True
         try:
             convertible = not (unread or unproven) and _work_convertible(
-                drive_root, work_id, current_id, entry, home, room_row, current_row, facts, raw, bindings, obs, unread)
+                drive_root, work_id, current_id, entry, home, room_row, current_row, facts, raw, bindings, obs)
         except ContinueRefusal as exc:
             convertible = None if exc.revision_covered is None else False
             # A readable pending publication is not a gap, but its disk certificate is not in the reuse key.
@@ -970,7 +1043,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                                focus=(facts or {}).get("focus"), runs=entry["runs"], outcome=outcome,
                                gaps=[{"reason": "episode_record_unavailable", "task_id": root} for root in sorted(unread)])
         work.update(home, since=_since(room_row), controls=controls, convertible_to_project=bool(convertible))
-        if entry.get("unbound_start"):
+        if accepted:
             work["unbound_start"] = True  # the Stop confirmation reads this (task_control_menu.js UNBOUND_STOP_BODY)
         if current_row is not None and current_row.get("lead"):
             work["lead"] = current_row["lead"]

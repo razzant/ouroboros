@@ -120,8 +120,8 @@ def test_architecture_docs_describe_bundle_bootstrap_not_per_launch_core_sync():
 def test_readme_version_history_stays_within_minor_row_limit():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
 
-    warnings = check_history_limit(readme)
-    assert not [w for w in warnings if "minor rows" in w]
+    # Check all three P9 limits on the real table, independently of historical installer fixtures.
+    assert check_history_limit(readme) == []
 
 
 def test_readme_version_history_rows_render_as_three_cells():

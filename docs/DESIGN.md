@@ -1320,7 +1320,7 @@ holding the owner's `notify_owner` grant speaks the same way in its own name: a
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
 reading or a flag marked as an act the owner would stop, a `safety_notice` System row
 signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's reason and
-quote, the work and the owner's brakes, and claims no delivery. An external program's note
+quote with its host-verified source, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
 never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the
@@ -2907,7 +2907,7 @@ published fact carries one.
 uncontrolled) and reads `fallback from Settings claude-opus-5.5 since 02:14`; what it left (`left gpt-6-astra`) and
 any non-Standard tier follow outside it, parted by gaps, wrapping, never clipped. Its popover says when it left
 and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
-`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, else the
+`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, a refusal in words, else the
 server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
 paid calls until it answers — omitted when the control sets `can_wait: false`, e.g. Presence turns that cannot park on
 a wait card) and **Keep** (the fallback becomes the work's own choice). Amber ends when the server's fact says so,

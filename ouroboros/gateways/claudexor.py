@@ -43,6 +43,7 @@ from ouroboros.gateways import claudexor_metadata as metadata
 from ouroboros.gateways.claudexor_metadata import (  # noqa: F401 -- operation-catalog predicates, re-exported
     account_catalog_supported, account_resource_capabilities, model_failure_evidence_supported,
     operation_query_supported,
+    RUN_MESSAGE_OPERATION, run_message_supported,
 )
 from ouroboros.gateways.claudexor_identity import submitted_model_argument, validated_catalog_match
 from ouroboros.gateways.claudexor_maintenance import ClaudexorMaintenanceGateway
@@ -133,6 +134,7 @@ class ClaudexorUnavailable(RuntimeError):
     reported_cause = ""
     retry_after = ""  # The received HTTP Retry-After header, never a local backoff.
     observation_answered = False  # The engine itself answered the read (a typed 503): the transport is intact.
+    store_refusal_route: Optional[str] = None  # Host-proved route where only the store failed to match.
 
     def __init__(self, code: str, message: str, *, status_code: int = 0,
                  required_actions: tuple[str, ...] = (), observation_timeout: bool = False,
@@ -390,23 +392,6 @@ def _is_loopback(host: str) -> bool:
 LIVE_MESSAGE_OUTCOMES = frozenset({
     "delivered", "accepted", "rejected", "not_active", "unsupported", "delivery_unknown",
 })
-# The catalog spelling of the live-message route (Express-style template, the
-# same shape as ``/v2/runs/:id/control`` and the interaction-answer row).
-RUN_MESSAGE_OPERATION = ("POST", "/v2/runs/:id/messages")
-
-
-def run_message_supported(operations: list[dict]) -> bool:
-    """Does this engine's own route catalog list ``POST /v2/runs/:id/messages``?
-
-    Presence is negotiated structurally, like every other route here: an engine
-    older than the live-message release answers a route 404, which the verb must
-    never reach (a 404 is otherwise the daemon's "no such run").
-    """
-    method, path = RUN_MESSAGE_OPERATION
-    return any(
-        operation.get("method") == method and operation.get("path") == path
-        for operation in operations if isinstance(operation, dict)
-    )
 
 
 class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, ClaudexorObservationGateway,
@@ -463,7 +448,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     def _request(self, method: str, path: str, *, json_body: Any = None,
                  headers: Optional[Dict[str, str]] = None,
                  timeout_sec: Optional[float] = None,
-                 content_body: Optional[bytes] = None, raw_bytes: bool = False) -> Any:
+                 content_body: Optional[bytes] = None, raw_bytes: bool = False,
+                 expect_status: Any = None) -> Any:
         # ``timeout_sec`` replaces the client's read default for THIS call only, for a
         # caller that is bounding ITSELF — today every `delegate_wait` poll, each asking
         # for what its window has left, floored at ``SHORT_POLL_TIMEOUT_SEC`` and never
@@ -498,6 +484,10 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             ) from exc
         if response.status_code >= 400:
             raise self._problem(response, method)
+        if expect_status is not None and response.status_code not in (  # a contract naming its statuses (#5147)
+                expect_status if isinstance(expect_status, tuple) else (expect_status,)):
+            raise ClaudexorUnavailable("unexpected_status", f"Claudexor answered {method} with HTTP "
+                                       f"{response.status_code}, not {expect_status}", status_code=response.status_code)
         if raw_bytes:
             return response.content
         if not response.content:
@@ -552,6 +542,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                 or ClaudexorUnavailable(code, message, status_code=response.status_code,
                                         required_actions=required_actions))
         error.problem = body if isinstance(body, dict) else {"code": code, "message": message}
+        error.required_actions = required_actions  # a dated quota refusal carries the same ControlProblem actions
         note_problem_provenance(response, body, error)
         error.retry_after = response.headers.get("Retry-After", "")
         if method == "GET" and response.status_code == 503 and code in DAEMON_BUSY_CODES:
@@ -942,6 +933,10 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             return start_review_thread_turn(self, request["_thread_id"], request,
                                             idempotency_key=str(idempotency_key))
         wire_key, sent_body = str(idempotency_key or "") or uuid.uuid4().hex, dict(request)
+        from ouroboros.gateways.claudexor_start_claims import RUN, routed
+
+        if (claimed := routed(wire_key)) is not None:  # this start creates only through its saved claim (#5147)
+            return claimed(self, RUN, None, sent_body)
         before_gen, before_store = pre_admission_continuation_snapshot(self, sent_body)
         try:
             body = self._request(

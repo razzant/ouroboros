@@ -527,7 +527,7 @@ def usage_breakdown(
     Amount-only admission and pacing never read custody."""
     root = _drive_root(drive_root)
     from ouroboros._usage_rows import breakdown_read
-    from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, with_cost_coverage
+    from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, project_cost_breakdown
     custody = (cost_snapshot(root, task_id=task_id, root_task_id=root_task_id,
                              custody_root=custody_root, allow_stale=allow_stale)
                if include_custody and (task_id or root_task_id) else None)
@@ -536,12 +536,7 @@ def usage_breakdown(
         marker, joined = txn.marker(), (cost_coverage(custody, txn, root) if custody is not None else None)
     result = render(usage_store.integrity_degraded(root))
     result["_ledger_high_water_seq"] = marker
-    if joined is not None:
-        result = with_cost_coverage(result, joined)
-        for field, owner_key in (("by_task", "task_id"), ("by_root", "root_task_id")):
-            result[field] = {owner: with_cost_coverage(bucket, joined, **{owner_key: owner})
-                             for owner, bucket in result[field].items()}
-    return result
+    return project_cost_breakdown(result, joined) if joined is not None else result
 
 
 def usage_writer_snapshot(
