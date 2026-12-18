@@ -624,8 +624,8 @@ def test_one_custody_read_serves_every_delegated_line(tmp_path, monkeypatch):
 
     _settle(tmp_path)
     calls, replays = [], []
-    real, real_replay = current.health_runs, custody.replay
-    monkeypatch.setattr(current, "health_runs", lambda *a, **k: calls.append(1) or real(*a, **k))
+    real, real_replay = current._health_rows, custody.replay
+    monkeypatch.setattr(current, "_health_rows", lambda *a, **k: calls.append(1) or real(*a, **k))
     monkeypatch.setattr(custody, "replay", lambda *a, **k: replays.append(1) or real_replay(*a, **k))
     assert "OWN DELEGATED RUN ENDED" in _health(tmp_path)
     assert calls == [1]
