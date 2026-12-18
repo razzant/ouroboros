@@ -519,6 +519,16 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     await customBox.querySelector('[data-editor-save]').fire('click');
     await settle();
     assert.match(customBox.querySelector('[data-editor-result]').textContent, /Changed elsewhere/);
+    // Lost response reconciles against the re-read: when the saved read matches the submitted payload, settles Saved.
+    reads.push({ OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/lost-ok', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-C' } } });
+    readIdx = reads.length - 1;
+    cModel.value = 'openai/lost-ok';
+    await cModel.fire('input', { target: cModel });
+    saveBehavior = () => Promise.reject(new TypeError('network dropped'));
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · applies from the next task/);
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {

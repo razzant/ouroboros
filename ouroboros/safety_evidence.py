@@ -1086,8 +1086,9 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
             hits.append((key, {}))
     occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
     retained = bool(occasion.get("retained_host_sources"))
-    owner_hit, other_hit, quoted_hit = None, None, None
-    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer"}
+    owner_hit, unconfirmed_hit, other_hit, quoted_hit = None, None, None, None
+    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer", "carried owner input"}
+    _unconfirmed_kinds = {"unrecorded-kind mail row", "owner card form", "owner card input"}
     for row in occasion.get("sources") or ():
         if not isinstance(row, Mapping):
             continue
@@ -1099,25 +1100,20 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
             _plain(_bundle_path(bundle, given.get("message_text"))) if "message_text" in given else "",
         ) if b]
         kind_label, _ = _owner_source_kind(row)
-        # Bare test fixtures without an explicit ``author`` still count as owner words only when their source is a
-        # genuine word source and not an unrecorded-kind/card-form/carried/closure row.
         has_author = bool(str(row.get("author") or "").strip())
         verified_owner_kind = (kind_label in _owner_word_kinds) if has_author else (
             row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
-            and kind_label not in {"unrecorded-kind mail row", "owner card form", "carried owner input"})
+            and kind_label not in _unconfirmed_kinds)
         is_owner = ((retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
                     and verified_owner_kind and not closure_notice(row))
         if any(match(b) for b in bodies):
             if is_owner and owner_hit is None:
                 owner_hit = str(row.get("msg_id") or "")
+            elif not is_owner and kind_label in _unconfirmed_kinds and unconfirmed_hit is None:
+                unconfirmed_hit = kind_label
             elif not is_owner and other_hit is None:
-                fallback_name = kind_label if kind_label in {
-                    "unrecorded-kind mail row", "owner card form", "carried owner input",
-                    "owner press", "owner card input",
-                } else str(row.get("author") or row.get("source") or "another source")
-                other_hit = str(row.get("author") or "") if (
-                    has_author and kind_label not in {"unrecorded-kind mail row", "owner card form", "carried owner input"}
-                ) else fallback_name
+                other_hit = "owner press" if kind_label == "owner press" else str(
+                    row.get("author") or row.get("source") or "another source")
         if quoted_hit is None:
             for r_author, r_text in _nested_place_replies(row, bundle, given):
                 if match(r_text):
@@ -1127,6 +1123,8 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
             other_hit = "wake exchange"
     if owner_hit is not None:
         hits.append(("owner", {"address": owner_hit} if owner_hit else {}))
+    if unconfirmed_hit is not None:
+        hits.append(("unconfirmed", {"author": unconfirmed_hit}))
     if quoted_hit is not None:
         hits.append(("quoted_context", {"author": quoted_hit}))
     if other_hit is not None:
@@ -1146,13 +1144,16 @@ def quote_source_label(source: Any) -> str:
         return names[kind]
     if kind == "owner":
         return f"from your words ({source['address']})" if source.get("address") else "from your words"
+    if kind == "unconfirmed":
+        return f"from {source.get('author') or 'source'} (authorship unconfirmed)"
     if kind == "quoted_context":
         return f"from {source.get('author') or 'quoted context'} (quoted context)"
     if kind == "other":
         return f"from {source.get('author') or 'another source'}; not owner words"
     if kind == "multiple":
         short = {"call": "call", "owner": "your words", "owner_rules": "your rules", "place_notes": "place notes",
-                 "organization_rules": "organization rules", "quoted_context": "quoted context", "other": "other context"}
+                 "organization_rules": "organization rules", "unconfirmed": "unconfirmed source",
+                 "quoted_context": "quoted context", "other": "other context"}
         return "found in " + ", ".join(short.get(k, k) for k in (source.get("sources") or ()))
     return ""
 

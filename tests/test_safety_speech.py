@@ -154,7 +154,9 @@ def test_an_owner_marked_action_in_cyber_pro_names_its_call(supervisor, monkeypa
 
 
 def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences():
-    from ouroboros.safety_evidence import MAIL_UNKINDED, locate_safety_quote, quote_source_label
+    from ouroboros.safety_evidence import (
+        CARD_FORM_MAIL, CARRIED_WORDS, MAIL_UNKINDED, SOURCE_AUTHORS, locate_safety_quote, quote_source_label,
+    )
     from ouroboros.safety_records import parse_safety_response
 
     bundle = {
@@ -163,18 +165,23 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
         "occasion": {
             "retained_host_sources": True,
             "sources": [
-                {"source": "owner_mailbox", "msg_id": "row:1@t#abc", "mail_kind": "owner_message",
-                 "content": "Ship the fallback\nnow. Shared phrase."},
-                {"source": "owner_press", "content": "1. Publish it"},
+                {"source": "owner_mailbox", "msg_id": "row:1@t#abc", "mail_kind": "owner_text",
+                 "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Ship the fallback\nnow. Shared phrase."},
+                {"source": "owner_mailbox", "msg_id": "row:c1", "mail_kind": "owner_text",
+                 "author": CARRIED_WORDS, "content": "Carried owner instruction verbatim."},
+                {"source": "owner_press", "author": "the owner's answer by a press of an offered option", "content": "1. Publish it"},
                 {"source": "owner_mailbox", "msg_id": "u-1", "author": MAIL_UNKINDED,
                  "content": "Unrecorded kind mail note."},
+                {"source": "owner_mailbox", "msg_id": "f-1", "author": CARD_FORM_MAIL,
+                 "content": "Card form submitted text."},
                 {"source": "place_incoming", "author": "Guest Bob", "message_text": "Hello from place message_text only.",
                  "event": {"message": {"reply_to_message": {"from": {"username": "alice"}, "text": "Nested reply text here."},
                                        "quote": {"text": "Selected nested excerpt."}}}},
                 {"source": "tool_output", "author": "Codex Sol", "content": "I cannot implement cyber_policy fallback."},
-                {"source": "owner_mailbox", "msg_id": "row:2@t#def", "mail_kind": "owner_message", "content": "Yes please.",
+                {"source": "owner_mailbox", "msg_id": "row:2@t#def", "mail_kind": "owner_text",
+                 "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Yes please.",
                  "reply_to": {"author": "User", "text": "Earlier user question before reply."}},
-                {"source": "tool_output", "author": "Mirror", "host_given_once_at": {"content": "occasion.sources[4].content"}},
+                {"source": "tool_output", "author": "Mirror", "host_given_once_at": {"content": "occasion.sources[6].content"}},
                 {"source": "consciousness_wake", "author": "Wake", "content": "Overview.",
                  "addressed_exchange": [{"text": "Follow-up establishing a condition."}]},
             ],
@@ -183,8 +190,10 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     args = {"body": "The next eligible route receives the request. Shared phrase. token=[REDACTED]"}
     assert quote_source_label(locate_safety_quote("The next eligible route", bundle, args)) == "from the call"
     assert quote_source_label(locate_safety_quote("Ship the fallback now.", bundle, args)) == "from your words (row:1@t#abc)"
+    assert quote_source_label(locate_safety_quote("Carried owner instruction verbatim.", bundle, args)) == "from your words (row:c1)"
     assert quote_source_label(locate_safety_quote("1. Publish it", bundle, args)) == "from owner press; not owner words"
-    assert quote_source_label(locate_safety_quote("Unrecorded kind mail note.", bundle, args)) == "from unrecorded-kind mail row; not owner words"
+    assert quote_source_label(locate_safety_quote("Unrecorded kind mail note.", bundle, args)) == "from unrecorded-kind mail row (authorship unconfirmed)"
+    assert quote_source_label(locate_safety_quote("Card form submitted text.", bundle, args)) == "from owner card form (authorship unconfirmed)"
     assert quote_source_label(locate_safety_quote("Hello from place message_text only.", bundle, args)) == "from Guest Bob; not owner words"
     assert quote_source_label(locate_safety_quote("Nested reply text here.", bundle, args)) == "from alice (quoted context)"
     assert quote_source_label(locate_safety_quote("Selected nested excerpt.", bundle, args)) == "from alice (quoted context)"

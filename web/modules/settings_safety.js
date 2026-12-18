@@ -395,13 +395,14 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         try {
             settings = await ctx.readSettings();
         } catch {
-            if (gone || seq !== readSeq) return;
+            if (gone || seq !== readSeq) return null;
             if (!baseline) say({ text: 'Could not be read', tone: 'danger' });
-            return;
+            return null;
         }
-        if (gone || seq !== readSeq || !settings) return;
+        if (gone || seq !== readSeq || !settings) return null;
         if (!baseline) say(null);
         adopt(settings);
+        return settings;
     }
     const buildIfUnchanged = () => {
         const sourceDoc = dirty && draftBaseline ? draftBaseline : baseline;
@@ -444,7 +445,20 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                 say({ text: `Changed elsewhere. ${msg}`, tone: 'danger' });
             } else if (!err?.status && !body.error && !saved) {
                 say({ text: 'Outcome unknown — checking saved settings…', tone: 'warn' });
-                void read();
+                const latest = await read();
+                if (gone) return;
+                const matched = Boolean(latest) && [
+                    SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY,
+                ].every((k) => String(latest[k] ?? '').trim() === String(payload[k] ?? '').trim());
+                if (matched) {
+                    dirty = false;
+                    adopt(latest);
+                    say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
+                        ? 'Saved · applies from the next task'
+                        : 'Saved · Second check is off from the next task', tone: 'ok' });
+                } else {
+                    say({ text: 'Outcome unknown — saved settings differ; review and retry if needed.', tone: 'warn' });
+                }
             } else {
                 say({ text: `Not saved. ${msg}`, tone: 'danger' });
             }
