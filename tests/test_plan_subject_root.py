@@ -440,6 +440,10 @@ def test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_i
         turns.append(idempotency_key)
         return {"runId": "run-1", "turnId": "turn-1"}
 
+    def get_thread(self, thread_id):
+        assert thread_id == "thread-1"
+        return {"id": thread_id, "turns": [{"id": "turn-1", "runId": "run-1"}]}
+
     def lose_before_barrier(*, slots, run_slot, **_kw):
         # Drive the real writer inline and stop after STARTED, before a reply or an in-process join exists.
         run_slot(slots[0], "old-root-operation", {}, None, None)
@@ -476,6 +480,7 @@ def test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_i
 
     monkeypatch.setattr(observability, "read_call_payload", observe_prompt)
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", FakeGateway)
+    monkeypatch.setattr(FakeGateway, "get_thread", get_thread, raising=False)
     FakeGateway.detail = _terminal_detail(CLEAN)
     text, result = _call(ctx)
     assert result.status == "ok", text
@@ -485,6 +490,7 @@ def test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_i
     [settled] = _asks(env, ctx.task_id)
     [answered] = settled["participants"]
     assert answered["status"] == "answered" and answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    assert (answered["review_thread_id"], answered["review_turn_id"]) == ("thread-1", "turn-1")
     assert (settled["ask_id"], settled["record_id"]) == (sent["ask_id"], sent["record_id"])
     assert answered["delivery_ref"] == seat["delivery_ref"] and settled["attached"] == sent["attached"]
     delivered = read_source(env.data, ctx.task_id, seat["delivery_ref"]).decode("utf-8")
