@@ -1201,7 +1201,7 @@ def _save_light(server, page, model: str) -> None:
 
 def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direct_server_with_data):  # noqa: F811
     """Tab one types a new Main model with Main's tier shown as Default; tab two's real write sets Fast. Tab one's Save
-    says why it is not saved and writes nothing, instead of carrying Fast to the new model unasked. Typed again, its
+    sends one guarded request. The server refuses it without applying Fast to the new model. Typed again, its
     Save succeeds although tab two's unrelated write (Light) lands between tab one's read and its held POST."""
     from playwright.sync_api import expect, sync_playwright
     from tests.settings_browser_helpers import press_editor_save
@@ -1219,9 +1219,15 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         _save_main_tier(server, other, "fast")
         assert json.loads(json.loads(path.read_text())[tier])["main"] == "fast"
         before = path.read_bytes()
-        line = press_editor_save(first)
+        with first.expect_response(checker) as refused:
+            line = press_editor_save(first)
+        assert refused.value.status == 409
+        reply = refused.value.json()
+        assert reply["code"] == "settings_changed_elsewhere" and reply["saved"] is False
         assert line.startswith("Not saved. Main's processing is Fast now, set on another device."), line
-        assert not writes and path.read_bytes() == before, "nothing of the refused save is sent or stored"
+        assert len(writes) == 1 and path.read_bytes() == before, "no retry on the new tier and no change on disk"
+        assert writes[0]["settings"] == {model: "claudexor::codex=gpt-next"}
+        assert set(writes[0]["if_unchanged"]) == MAIN_BINDING
 
         # The refused draft and its old tier stay together until the owner discards it.
         field = form.locator("[data-model-role-model]")
@@ -1229,7 +1235,7 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         form.locator("[data-editor-discard]").click()
         expect(field).to_have_value("gpt-test")
         expect(form.locator("[data-model-role-processing]")).to_have_value("fast")
-        assert not writes and path.read_bytes() == before
+        assert len(writes) == 1 and path.read_bytes() == before
         _type_model(form, "gpt-next")
         held = []
         first.route(checker, lambda route: held.append(route))
@@ -1245,7 +1251,7 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         assert stored[model] == "claudexor::codex=gpt-next" and json.loads(stored[tier])["main"] == "fast"
         # Light keeps its own source (this fixture seeds ``openai-compatible``): the other tab typed only its model.
         assert stored["OUROBOROS_MODEL_LIGHT"] == "openai-compatible::gpt-test", "the unrelated write stands too"
-        assert set(writes[-1]["if_unchanged"]) == MAIN_BINDING, writes[-1]
+        assert len(writes) == 2 and set(writes[-1]["if_unchanged"]) == MAIN_BINDING
 
 
 def test_settings_pinned_ultrafast_conflict_rereads_the_catalog_without_resubmitting(direct_server_with_data):  # noqa: F811
