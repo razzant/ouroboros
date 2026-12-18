@@ -566,8 +566,10 @@ function mountRole(container, { path, ctx }, slot, index) {
                 };
                 return writeModelKeys(path, body, fresh, { ...guards, ask: ctx.ask, replyFirst: true, onObserved, observer });
             };
+            // A settings read can reconcile a sibling edit, but only the catalog can verify the pinned account.
+            const pinnedUltrafast = planned?.ultrafast && entry.account;
             outcome = await send(planned, fresh);
-            if (slot !== 'fallback' && outcome.refusedBeforeWrite) {
+            if (slot !== 'fallback' && !pinnedUltrafast && outcome.refusedBeforeWrite) {
                 fresh = await compare();
                 if (!fresh) return;
                 planned = prepare(fresh);
@@ -577,7 +579,7 @@ function mountRole(container, { path, ctx }, slot, index) {
                 const proof = outcome.observedRead || (outcome.wrote ? null : fresh);
                 applied(outcome, proof || fresh, proof);
             }
-            if (planned?.ultrafast && entry.account && outcome.state === 'changed_elsewhere' && !observer.disposed) {
+            if (pinnedUltrafast && outcome.state === 'changed_elsewhere' && !observer.disposed) {
                 editor.invalidateAccountCatalog(entry);
                 void refreshModelCatalog();  // refreshes the general evidence and tells the role to reread its scope
             }
