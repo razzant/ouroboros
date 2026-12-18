@@ -221,12 +221,15 @@ def imported_projection_debt(root, buckets, *, degraded=False):
 
 
 def _contended(exc) -> bool:
-    """Store contention, possibly wrapped: a busy reader proves neither change nor absence."""
+    """Store contention or a mid-pass ownership change, possibly wrapped: neither is a fault or proof of absence."""
     from ouroboros.store import StoreBusy
+    from supervisor.task_ownership import OwnershipChanged
 
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
+        if isinstance(exc, OwnershipChanged):
+            return True
         if isinstance(exc, StoreBusy) and getattr(exc, "reason", "") == "contention":
             return True
         exc = exc.__cause__ or exc.__context__
