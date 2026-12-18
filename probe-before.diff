@@ -1,0 +1,440 @@
+diff --git a/docs/architecture/05-supervisor-loop.md b/docs/architecture/05-supervisor-loop.md
+index e23c5cd93b8bd26550c3cc2d8303e3406fd2b848..37894ab9e36a9588e97013c4db13ec4bd19e94f2 100644
+--- a/docs/architecture/05-supervisor-loop.md
++++ b/docs/architecture/05-supervisor-loop.md
+@@ -52,7 +52,7 @@ Intent precedes custody; intent and outcome stay separate (§10.14–15):
+ 2. **Scope.** Stop needs explicit intent; reaping grants none. Single can widen to cascade, never narrow. Replay keeps custody and intent pending.
+ 3. **Claim.** `task_lifecycle.cancel_task_custody` claims exclusively (§10.14); `cancel_task` only wakes it. Obsolete closures withdraw uncancelled. Lane turns stop like workers. Inline `finalize_now` ends next round without a model call (`inline_carrier.stop_direct_chat_turn`); `arm_inline_stop` names the host, not the human. Pre-start pins its probe's `control_origin`; synthesis records `post_task_stop_reason`. Live turns release claims without publishing `cancelled`.
+ 4. **Kill/read.** Prove exit and file readiness, including a retry's recorded drive. Adopted terminal wins (§10); copy-back debt holds settlement, not stopping bound ordinary runs. Import preserves owed answers.
+-5. **Reconcile.** Audit runs; capture files (failed/unrunnable → `failed`, not `missing`); reconstruct cost or keep it unknown. Exact claims own settlement and `parent_decision`. `cancel_origin` preserves the cause; `cancel_origin_copy` links a retry to its logical Stop without a second schedule control. `supervisor_cancel` dates observation, not death; HTTP proves transport only.
++5. **Reconcile.** Audit runs; capture files (failed/unrunnable → `failed`, not `missing`); reconstruct cost or keep it unknown. Settlement stamps `parent_decision`. `cancel_origin` keeps the covering Stop (restore fences name cause); `supervisor_cancel` dates observation, not death. HTTP proves transport only.
+ 6. **Owe, then publish.** Recheck claim; owe before terminal row, settlement and `task_done` (pending deadlines under lock). Completion withdraws salvage. The subtree settles after owing `cascade:<root_tid>:<request_id>` once or accounting for Wrap up's final. A matching send survives outbox eviction; Presence recovers only a proven local Project final. Debt holds Done; `terminal_projection` binds answer/chat and discloses gaps.
+ 7. **Watchdog.** `sweep_cancel_intents` replays off-drain. A verified retry's handoff survives Stop widening. Prove files ready after adoption; unreadable or mismatched is not an absent end. `CascadeObservation` and claim releases name the press; newer controls govern. Cooperative waits need the same carrier; controller gaps stay unknown. Only a negative receipt proves refusal. Failures alarm; diagnostics never settle Stop.
+ 
+@@ -78,7 +78,7 @@ Q freezes deadline/run limits: `reaping`→`task_reaper`. Queued expiry skips di
+ 
+ `worker_pool_lifecycle.pool_slot_counts` separates acting from idle/booting/sleeping slots (cold sleepers hold none §6; cap §7). `pool_admission.py` admits project starts in `admission_room_bytes` (`host_memory.py`: macOS `available_bytes`, from kernel `warn` (`level >= 2`; not `normal` or unreadable) `file_bounded_upper_bytes`, Linux cgroup `MemAvailable`, Windows `psutil`; `admission_available_bytes` beside `available_bytes`, kept by `process_overload.py`) with floor 1 when none acts or boots (cap, readiness), holding every start, floor included, on confirmed critical pressure while work runs. macOS retains `loaded_size` and resident growth across handoffs. Charge unsized growth; floor only until the first load. A start is priced `T` plus the peak its view job measured of itself, and an acting process not yet sized loaded owes both (`view_job_size`, published to operators apart as `view_job_bytes`, never in the mind's text; §6). The conversation spare starts first; project workers have no spare and grow only for chosen rows no idle worker took (`booting` slots charge capacity, unresolved reservations stay charged; `worker_boot` stays per process). Surplus retires only after local-work quiescence and confirmed death, no idle timer (idle memory beats burst startup), keeping services; unknown defers; with no healthy slot pooled ingress closes (`/review` too); lifecycle: `worker_pool_lifecycle.py` and PERSISTENCE.md (`request_worker_quiescence`, `retire_quiescent_worker`, `reap_idle_worker`; `worker_checkout_drift` diagnostic notices deduplicate per `(relation, expected_sha, observed_sha)` episode per supervisor generation with `server_head_sha` and Git reason in Details while logging every `worker_sha_verify` row and never auto-mutating `state.json`; `disable_exhausted_worker_pool` fails unstarted rows with a Restart hint while sparing chat, control, boot and update recovery; unchanged skills reuse catalogs/digests §13).
+ 
+-`worker_health` reserves `confirmed_dead_worker` under Q. Saved terminals (including `task_exception`) win; registered answers are adopted without replay. Unreadable or incomplete publication waits as `TerminalFileRecoveryPending`; an exact pause re-parks (§6). A request-only pause awaiting its archive frees the slot; PENDING keeps the request, death time, exit, run stops and acceptance owner through park or refusal (PERSISTENCE §2). A proven-lost checkpoint yields `worker_crash_budget_pausing` at observed death unless a stronger decision wins. Before writing a crash outcome or retry, health yields a dead physical retry to its covering Stop watchdog.
++`worker_health.recover_confirmed_dead_worker` reserves `confirmed_dead_worker` under Q. Saved terminals (`task_exception` included) win; registered answers are adopted without replay, incomplete or unreadable publication waits as `TerminalFileRecoveryPending`, and an exact pause re-parks (§6). If a request-only pause must wait for its archive, the reaper releases the worker. The PENDING row keeps the pause request, time of death, exit, run stops and acceptance owner. Readers see a wait, then the recorded park or refusal (PERSISTENCE §2). If the checkpoint is proven lost, `crash_terminal` records `worker_crash_budget_pausing` at the observed death unless a stronger decision intervened.
+ 
+ Only confirmed absence of a terminal and a registered answer enters crash policy (`_recover_crashed_task_without_terminal`, keeping cost and review). An unsafe replay or exhausted retries settles as `infra_failed` (`worker_crash_owner_wait`, `worker_crash_budget_pausing`, `worker_crash_retry_exhausted`); it, a crash's retry row, the reaper's wedge hold and hard timeout, the carrier's first rows and early terminals, an adopted answer, a shutdown's settle and a cancel's or drop's queue fields keep, for a direct owner turn whose worker never recorded its room, only its admitting owner row's ref (`task_carrier.admitted_opening`, which the wake's interrupted-turn lines read), never its words or the `origin_message_ref`, direct-turn flag or room that Continue and listings read; an unanswered archive read is not proof of loss. Otherwise stopped Evolution cancels (`evolution_stopped_no_retry`); within `QUEUE_MAX_RETRIES` the retry uses newer working state, never a spent grant. Signal death ends the attempt’s running delegated work without handoff. A busy schedule sidecar defers the prepared retry outside Q; the reaper rechecks controls before assignment. Startup recovers `pending_drives`, nonterminal/synthesis obligations and saved answers before orphan healing.
+ 
+diff --git a/supervisor/cancel_publication.py b/supervisor/cancel_publication.py
+index 0c77c7919c360d6b7c126bd50c104905ceaa4bc5..bcd0871586c2ab9a71d80378353d9ee7110a7c66 100644
+--- a/supervisor/cancel_publication.py
++++ b/supervisor/cancel_publication.py
+@@ -349,9 +349,7 @@ def _cascade_result_guard(q, task_id, intent, *, covering_retry_stop=None):
+     def origin(txn, _before, after):
+         covering = (cancel_intents.claimed_cascade(q.DRIVE_ROOT, txn, task_id, intent) if intent.get("cascade_latch")
+                     else cancel_intents.covering_retry_stop(q.DRIVE_ROOT, txn, task_id, covering_retry_stop))
+-        return {**after, **_intent_outcome_fields({**intent, "cascade_origin": covering}),
+-                # The physical result reports the cause; the logical root still owns the schedule Stop.
+-                "cancel_origin_copy": {"task_id": covering["task_id"], "request_id": covering["request_id"]}}
++        return {**after, **_intent_outcome_fields({**intent, "cascade_origin": covering})}
+ 
+     return {"_publication": commit, "_last_word": origin}
+ 
+diff --git a/supervisor/followup_policy.py b/supervisor/followup_policy.py
+index 6aa37eaaf012c56d136f818f149048fe9058842b..5eb2d4852251d0a7004b787663376089649126fa 100644
+--- a/supervisor/followup_policy.py
++++ b/supervisor/followup_policy.py
+@@ -176,8 +176,7 @@ def policy_view(root, data, record, *, read_result=None):
+         origin = origin_of(record)
+         origin_ids = set(origin.values()) - {""}
+         reader = SimpleNamespace(load=read)
+-        retry_leaves = {tid: _validated_single_cancel_target(root, tid, txn=reader) for tid in origin_ids}
+-        control_ids = origin_ids | set(retry_leaves.values())
++        control_ids = origin_ids | {_validated_single_cancel_target(root, tid, txn=reader) for tid in origin_ids}
+         intents = active_intents(root, strict=True) if control_ids else {}
+         for tid in sorted(control_ids):
+             row = read(tid)
+@@ -191,15 +190,6 @@ def policy_view(root, data, record, *, read_result=None):
+             if not stop:
+                 old = intent or row.get("cancel_origin") or {}
+                 if old.get("source") in STOP_SOURCES and old.get("request_id"):
+-                    copied = row.get("cancel_origin_copy")
+-                    # A guarded terminal publication can report another result's cause. Its
+-                    # already projected logical Stop, not this physical copy, owns Restore.
+-                    if (not intent and row.get("status") == "cancelled" and old.get("scope") == "cascade"
+-                            and isinstance(copied, dict)):
+-                        owner = copied.get("task_id")
+-                        if (isinstance(owner, str) and owner != tid and retry_leaves.get(owner) == tid
+-                                and copied.get("request_id") == old["request_id"]):
+-                            continue
+                     stop = {"control_id": old["request_id"]}
+             if stop:
+                 controls["stop:" + tid] = stop["control_id"]
+diff --git a/supervisor/task_lifecycle.py b/supervisor/task_lifecycle.py
+index b17954af428a880064cde27692f02dde5f3b3894..57af0ea2a408f032624088a6bc2d33e79452f134 100644
+--- a/supervisor/task_lifecycle.py
++++ b/supervisor/task_lifecycle.py
+@@ -971,8 +971,9 @@ def _settle_intent(
+ ) -> None:
+     """Settle (remove) the durable intent with its terminal outcome (fail-soft).
+ 
+-    Only this custody's exact request and generation fence the write. Cascade
+-    coverage alone does not let a member settle another claim.
++    ``intent`` is the row this custody CLAIMED: its generation fences the write,
++    so a custody attempt that was taken over cannot delete an intent the new
++    owner is still working.
+ 
+     CASCADE OWNERSHIP (GR3-1, superseding the GR2-1e live-descendants gate): a
+     ``scope=cascade`` intent is the WHOLE TREE's watchdog replay trigger AND
+@@ -985,14 +986,13 @@ def _settle_intent(
+     cannot settle it either — and this caller's fenced claim is released in
+     the same write, keeping the intent watchdog-replayable.
+     """
+-    if not intent or not intent.get("request_id") or type(intent.get("generation")) is not int:
+-        return
+     try:
+         from ouroboros.cancel_intents import settle_intent
+ 
+         settle_intent(
+             q.DRIVE_ROOT, task_id, outcome=outcome, detail=detail,
+-            expected_generation=intent["generation"], request_id=intent["request_id"],
++            expected_generation=(intent or {}).get("generation"),
++            request_id=str((intent or {}).get("request_id") or ""),
+         )
+     except Exception:
+         log.debug("cancel-intent settle failed for %s", task_id, exc_info=True)
+@@ -1000,17 +1000,21 @@ def _settle_intent(
+ 
+ def _release_intent_claim(
+     q: Any, task_id: str, *, error: str,
++    expected_generation: Optional[int] = None, request_id: str = "",
+     intent: Optional[Dict[str, Any]] = None, waiting_for: str = "",
+ ) -> None:
+-    """Return this exact claim to ``requested`` so the watchdog retries (fail-soft)."""
+-    if not intent or not intent.get("request_id") or type(intent.get("generation")) is not int:
+-        return
++    """Return a claimed intent to ``requested`` so the watchdog retries (fail-soft)."""
++    if intent is not None:
++        expected_generation = intent.get("generation")
++        request_id = str(intent.get("request_id") or "")
++        if not request_id:
++            return  # cascade coverage without an exact claim cannot release one
+     try:
+         from ouroboros.cancel_intents import release_claim
+ 
+         release_claim(
+             q.DRIVE_ROOT, task_id, error=error,
+-            expected_generation=intent["generation"], request_id=intent["request_id"],
++            expected_generation=expected_generation, request_id=request_id,
+             waiting_for=waiting_for, observed_intent=intent,
+         )
+     except Exception:
+diff --git a/supervisor/worker_health.py b/supervisor/worker_health.py
+index 463ff9138428608e8947e4b557827ad8fc5a8d44..17d050847b9df301575fc76628924cbefda22926 100644
+--- a/supervisor/worker_health.py
++++ b/supervisor/worker_health.py
+@@ -644,38 +644,6 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
+     return reason_code
+ 
+ 
+-def _retry_tree_owns_stop(root: pathlib.Path, task_id: str, task: dict) -> bool:
+-    """The same admitted pair as guarded cancel publication, observed off Q."""
+-    from ouroboros.cancel_retry_lineage import CancelIntentLineageIndeterminate, retry_root_shape
+-
+-    lineage = retry_root_shape(task_id, task)
+-    if not lineage["is_retry_root_attempt"]:
+-        return False
+-    from ouroboros.cancel_intents import (
+-        INTENT_CLAIMED, INTENT_REQUESTED, SCOPE_CASCADE, CancelIntentProjectionCorrupt,
+-        _covering_cascade, active_intents, conditional_park_close,
+-    )
+-    from ouroboros.store import StoreBusy, open_store
+-
+-    try:
+-        intents = active_intents(root, strict=True, include_close=True)
+-    except CancelIntentProjectionCorrupt:
+-        return False  # no proven owner to yield to; the watchdog discloses the damage
+-    logical_id = lineage["root_task_id"]
+-    stop = intents.get(logical_id) or {}
+-    request_id = stop.get("request_id")
+-    if (task_id in intents or stop.get("task_id") != logical_id or not request_id or conditional_park_close(stop)
+-            or stop.get("scope") != SCOPE_CASCADE or stop.get("state") not in (INTENT_REQUESTED, INTENT_CLAIMED)):
+-        return False
+-    try:
+-        with open_store(root, write=False, wait_sec=0) as txn:
+-            return _covering_cascade(root, txn, task_id, intents, request_id)["task_id"] == logical_id
+-    except StoreBusy:
+-        return True  # a matching open request, with the pair temporarily unreadable
+-    except CancelIntentLineageIndeterminate as exc:
+-        return isinstance(exc.__cause__, StoreBusy)  # a broken or superseded pair never holds a crash
+-
+-
+ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
+     """The previous crash outcome/retry policy, running on the existing reaper."""
+     from supervisor.worker_owner_wait import has_owner_wait_checkpoint
+@@ -735,16 +703,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
+     # Reconstruct cost/rounds from the usage ledger once, only for a rollup or interruption written below (the
+     # worker died pre-finalize, so the event would otherwise carry zeros): a prepared retry's passes write neither.
+     r_cost_fields = functools.cache(lambda: _pool().reconstruct_task_cost(task_id, fields=True))
+-    retry_stop = _retry_tree_owns_stop(root, task_id, task)
+     with _queue_lock:
+         if not _dead_job_is_current(job):
+             return
+-        if retry_stop:
+-            # A busy cancel write can leave this dead slot in RUNNING. Hand it back to the ordinary
+-            # Stop watchdog, which alone reclaims and settles it; health may recheck on its next tick.
+-            w.reaping = False
+-            job["skip_respawn"] = True
+-            return
+ 
+     terminal_event = None
+     if attempt > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
+diff --git a/tests/test_cancel_custody.py b/tests/test_cancel_custody.py
+index 992c5a951571c84f479355603bf007f278b12518..a927fb2e62a91397e4641e9b1c20fca83325ac1b 100644
+--- a/tests/test_cancel_custody.py
++++ b/tests/test_cancel_custody.py
+@@ -61,36 +61,6 @@ def test_custody_settles_an_intent_for_a_missing_task(qenv):
+     assert "cost_accounting_status" in stored
+     assert ci.active_intent(qenv.drive, "ghost1") is None
+ 
+-
+-@pytest.mark.parametrize("runner_terminal", [False, True], ids=["already-settled", "presence-terminal"])
+-def test_cascade_without_exact_claim_preserves_a_concurrent_single_stop(qenv, monkeypatch, runner_terminal):
+-    from ouroboros import presence_runner
+-
+-    drive, root, child = qenv.drive, "covering-root", "covered-member"
+-    write_task_result(drive, root, STATUS_RUNNING)
+-    write_task_result(drive, child, STATUS_RUNNING if runner_terminal else STATUS_COMPLETED,
+-                      parent_task_id=root, root_task_id=root, delegation_role="subagent",
+-                      **({"execution_owner": {"kind": "presence"}} if runner_terminal else {}))
+-    cascade = ci.request_cancel(drive, root, scope=ci.SCOPE_CASCADE)
+-    claim_intent, other_claim = qenv.tl._claim_intent, {}
+-
+-    def after_claim_read(queue, task_id):
+-        claim = claim_intent(queue, task_id)
+-        if task_id == child:
+-            assert not claim
+-            ci.request_cancel(drive, child, scope=ci.SCOPE_SINGLE, allow_settled_target=True)
+-            other_claim.update(ci.claim_intent(drive, child, owner="concurrent-custody"))
+-            if runner_terminal:
+-                write_task_result(drive, child, STATUS_COMPLETED, result="Natural completion")
+-        return claim
+-
+-    monkeypatch.setattr(qenv.tl, "_claim_intent", after_claim_read)
+-    monkeypatch.setattr(presence_runner, "presence_execution_witness", lambda *_a, **_kw: True)
+-    assert qenv.tl.cancel_task_custody(child, deliver=False, cascade_claim=cascade) == qenv.tl.CANCEL_ALREADY_SETTLED
+-    assert other_claim["state"] == ci.INTENT_CLAIMED
+-    assert ci.active_intent(drive, child, strict=True) == other_claim
+-
+-
+ def test_watchdog_sweep_feeds_open_and_stale_claimed_intents(qenv, monkeypatch):
+     fed: list[str] = []
+     monkeypatch.setattr(qenv.q, "cancel_task_custody",
+@@ -1247,122 +1217,6 @@ def test_running_retry_keeps_agent_stop_provenance_after_logical_widening(qenv,
+     assert frame["cancel_origin"] == stored["cancel_origin"] and frame["cancel_observation"] == observation
+ 
+ 
+-@pytest.mark.parametrize("case", ["covered", "prior-completion", "released-stop"])
+-def test_busy_running_retry_stop_yields_crash_recovery_to_the_watchdog(qenv, monkeypatch, case):
+-    import time
+-
+-    from ouroboros import store, task_results
+-    from ouroboros.gateway.tasks import _record_stop
+-    from ouroboros.tools.join_ledger import _cancel_task
+-    from supervisor import terminal_delivery, worker_health
+-
+-    drive, logical, physical = qenv.drive, "busy-stop-root", "busy-stop-retry"
+-    requester = "busy-stop-requester"
+-    _write_root_retry_pair(drive, logical, physical, new_status=STATUS_RUNNING)
+-    write_task_result(drive, logical, "interrupted", chat_id=77)
+-    write_task_result(drive, physical, STATUS_RUNNING, chat_id=77)
+-    write_task_result(drive, requester, STATUS_RUNNING, title="Inspect pending work")
+-    task = {**_root_retry_task(logical), "id": physical, "chat_id": 77, "_attempt": 2,
+-            "original_task_id": logical, "timeout_retry_from": logical}
+-    meta = {"task": task, "worker_id": 7, "attempt": 2}
+-    kills, jobs = [], []
+-    proc = types.SimpleNamespace(pid=None, exitcode=None, is_alive=lambda: proc.exitcode is None,
+-                                 join=lambda **_: None)
+-
+-    def terminate():
+-        kills.append(physical)
+-        proc.exitcode = -15
+-
+-    proc.terminate = terminate
+-    worker = types.SimpleNamespace(wid=7, busy_task_id=physical, proc=proc, reaping=False)
+-    qenv.q.RUNNING[physical] = meta
+-    qenv.workers.WORKERS[7] = worker
+-    stub_worker_retirement(qenv.q, qenv.workers, monkeypatch)
+-    monkeypatch.setattr(qenv.workers, "RUNNING", qenv.q.RUNNING)
+-    monkeypatch.setattr(qenv.workers, "DRIVE_ROOT", drive)
+-    monkeypatch.setattr(qenv.workers, "QUEUE_MAX_RETRIES", 1)
+-    monkeypatch.setattr(qenv.workers, "send_with_budget", lambda *_, **__: None)
+-    monkeypatch.setattr(qenv.q, "_reap_queue", types.SimpleNamespace(put=jobs.append))
+-    bus = _CaptureQueue()
+-    monkeypatch.setattr(qenv.workers, "get_event_q", lambda *, create=True: bus)
+-
+-    caller = types.SimpleNamespace(task_id=requester, drive_root=drive, pending_events=[], event_queue=_CaptureQueue(),
+-                                   task_metadata={"root_task_id": requester, "delegation_role": "root"})
+-    assert _cancel_task(caller, logical).startswith("Cancel requested:")
+-    single = ci.active_intent(drive, physical, strict=True)
+-    request = _record_stop(logical, cascade=True, stop_action_id="widen-busy-retry")
+-    key = request["request_id"]
+-    assert key == single["request_id"] and set(ci.active_intents(drive, strict=True)) == {logical}
+-
+-    blocked = []
+-
+-    def refuse_publication(_write, *_args, **_kwargs):
+-        assert worker.reaping and not proc.is_alive()
+-        blocked.append(physical)
+-        raise store.StoreBusy("guarded cancel publication contended", reason="contention")
+-
+-    def contend(root, tid, status, **fields):
+-        if tid == physical and status == STATUS_CANCELLED:
+-            assert fields["_last_word"] and fields["_publication"]  # the logical Stop's admitted-pair guard
+-            fields["_publication"] = refuse_publication
+-        return write_task_result(root, tid, status, **fields)
+-
+-    def sweep():
+-        return qenv.tl.sweep_cancel_intents(now=time.time() + 60)
+-
+-    with monkeypatch.context() as refusal:
+-        refusal.setattr(task_results, "write_task_result", contend)
+-        assert sweep() == {logical: qenv.tl.CANCEL_FAILED}
+-    assert blocked and kills == [physical] and not worker.reaping
+-    assert qenv.q.RUNNING[physical] is meta
+-    assert load_task_result(drive, physical, strict=True)["status"] == STATUS_RUNNING
+-    assert ci.active_intent(drive, logical, strict=True)["request_id"] == key
+-
+-    if case == "prior-completion":
+-        # The worker's genuine answer becomes visible to CURRENT after the busy write.
+-        write_task_result(drive, physical, STATUS_COMPLETED, result="The worker had already answered.", wake_silent=True)
+-        saved = load_task_result(drive, physical, strict=True)
+-    elif case == "released-stop":
+-        # Only a stale wake and a real claim for a different task remain. Neither owns this death.
+-        open_stop = ci.active_intent(drive, logical, strict=True)
+-        ci.withdraw_intent(drive, logical, withdrawable=lambda _row: True,
+-                           request_id=key, expected_generation=open_stop["generation"])
+-        assert ci.active_intent(drive, logical, strict=True) is None
+-        ci.request_cancel(drive, requester, scope=ci.SCOPE_CASCADE)
+-        assert ci.claim_intent(drive, requester, owner="other-custody")["state"] == ci.INTENT_CLAIMED
+-        assert qenv.tl.drive_cancel_intent_scope(physical) == qenv.tl.CANCEL_NOT_FOUND
+-
+-    with qenv.q._queue_lock:
+-        worker_health._ensure_workers_healthy_locked(qenv.q)
+-    job, = jobs
+-    assert job["kind"] == "confirmed_dead_worker" and job["attempt"] == 2 and job["meta"] is meta
+-    worker_health.recover_confirmed_dead_worker(job)
+-
+-    stored = load_task_result(drive, physical, strict=True)
+-    done = [event for event in bus.events if event["type"] == "task_done" and event["task_id"] == physical]
+-    if case == "prior-completion":
+-        assert stored == saved and [event["status"] for event in done] == [STATUS_COMPLETED]
+-        return
+-    if case == "released-stop":
+-        assert stored["status"] == "failed" and stored["reason_code"] == "worker_crash_retry_exhausted"
+-        assert [event["status"] for event in done] == ["failed"] and not stored.get("cancel_origin")
+-        assert set(ci.active_intents(drive, strict=True)) == {requester}
+-        return
+-
+-    # Control on 7bd02f5b: reaper writes FAILED here and the later Stop keeps that terminal.
+-    assert stored["status"] == STATUS_RUNNING, stored.get("reason_code")
+-    assert qenv.q.RUNNING[physical] is meta and not worker.reaping and not done
+-    assert sweep() == {logical: qenv.tl.CANCEL_CANCELLED}
+-    settled = load_task_result(drive, physical, strict=True)
+-    assert settled["status"] == STATUS_CANCELLED and settled["cancel_origin"]["request_id"] == key
+-    assert settled["cancel_origin"]["request_origin"] == single["observation"]["request_origin"]
+-    assert settled["cancel_observation"] == request["observation"] and "parent_decision" not in settled
+-    assert not qenv.q.RUNNING and kills == [physical] and not sweep()
+-    owed, = terminal_delivery.pending_deliveries(drive, strict=True)
+-    sent, = (event for event in bus.events if event["type"] == "send_message")
+-    assert owed["delivery_id"] == sent["delivery_id"] == f"cascade:{logical}:{key}"
+-
+-
+ def test_a_stored_retry_leaf_takes_a_late_stop_on_its_predecessor(qenv):
+     from ouroboros.task_status import load_effective_task_result
+ 
+diff --git a/tests/test_g1_followup_policy.py b/tests/test_g1_followup_policy.py
+index 68c6f17207ec527f1ef49ed19c387d86d24c1814..afc88511d34b50dfe6bc116ea9cf0063e36355e2 100644
+--- a/tests/test_g1_followup_policy.py
++++ b/tests/test_g1_followup_policy.py
+@@ -307,85 +307,3 @@ def test_stop_action_retry_and_later_action_across_release(world, monkeypatch, d
+         cancel('one-action')  # Delayed older replay must not replace the later control.
+         assert active_intent(root, ORIGIN)['followup_stop'] == later['followup_stop']
+         assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+-
+-
+-@pytest.mark.parametrize('later_press', [False, True], ids=['restored', 'later_press'])
+-def test_restored_followup_stays_released_after_retry_cancel_publication(world, monkeypatch, later_press):
+-    from ouroboros.gateway.tasks import _record_stop
+-    from supervisor import task_lifecycle, terminal_delivery, workers
+-    from tests._cancel_intents_shared import _CaptureQueue, _write_root_retry_pair, stub_worker_retirement
+-
+-    _, root, pending = world
+-    sid = register(world)['id']
+-    physical = 'running-retry'
+-    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+-    write_task_result(root, ORIGIN, 'interrupted', chat_id=77)
+-    write_task_result(root, physical, 'running', chat_id=77)
+-    task = {'id': physical, 'type': 'task', 'chat_id': 77, 'depth': 0, 'root_task_id': ORIGIN,
+-            'parent_task_id': '', 'delegation_role': 'root', 'original_task_id': ORIGIN,
+-            'timeout_retry_from': ORIGIN, '_attempt': 2}
+-    state = {'alive': True}
+-    proc = SimpleNamespace(pid=None, is_alive=lambda: state['alive'],
+-                           terminate=lambda: state.update(alive=False), join=lambda **_: None)
+-    stub_worker_retirement(queue, workers, monkeypatch)
+-    monkeypatch.setattr(workers, 'WORKERS', {7: SimpleNamespace(wid=7, busy_task_id=physical, proc=proc, reaping=False)})
+-    monkeypatch.setattr(task_lifecycle, 'CANCELLED_ROOT_FENCES', {})
+-    monkeypatch.setattr(task_lifecycle, '_ACTIVE_CASCADE_FENCES', {})
+-    bus = _CaptureQueue()
+-    monkeypatch.setattr(workers, 'get_event_q', lambda *, create=True: bus)
+-    queue.RUNNING[physical] = {'task': task, 'worker_id': 7, 'attempt': 2}
+-
+-    single = request_cancel(root, ORIGIN, source='agent_tool', stop_action_id='single')
+-    widened = _record_stop(ORIGIN, cascade=True, stop_action_id='widen')
+-    assert (single['task_id'], widened['task_id'], widened['request_id']) == (physical, ORIGIN, single['request_id'])
+-    queue.check_scheduled_tasks()
+-    held = row(root, sid)['followup_hold']
+-    key = 'stop:' + ORIGIN
+-    assert held['controls'] == {key: widened['followup_stop']['control_id']}
+-    assert restore(root, sid, held['hold_id'])['status'] == 'hold_released'
+-    assert not pending and load_task_result(root, physical)['status'] == 'running'
+-    assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+-
+-    if later_press:
+-        later = _record_stop(physical, cascade=False, stop_action_id='later')
+-        assert later['request_id'] == widened['request_id']
+-        assert later['followup_stop']['control_id'] != widened['followup_stop']['control_id']
+-
+-    assert task_lifecycle.cancel_task_by_id(ORIGIN)
+-    stored = load_task_result(root, physical, strict=True)
+-    assert (stored['status'], stored['cancel_origin']['source'], stored['cancel_origin']['request_id']) == (
+-        'cancelled', 'agent_tool', single['request_id'])
+-    assert not stored.get('parent_decision') and not active_intent(root, ORIGIN, strict=True)
+-    owed, = terminal_delivery.pending_deliveries(root, strict=True)
+-    assert owed['delivery_id'] == f"cascade:{ORIGIN}:{single['request_id']}"
+-    view = observed_store(root, schedules.load_schedule_store(root))['tasks'][0]
+-    if later_press:
+-        assert view['followup_hold']['controls'] == {key: later['followup_stop']['control_id']}
+-        queue.check_scheduled_tasks()
+-        assert not pending
+-        assert restore(root, sid, row(root, sid)['followup_hold']['hold_id'])['status'] == 'hold_released'
+-    else:
+-        assert not view.get('followup_hold')
+-
+-    queue.check_scheduled_tasks()
+-    [fired] = pending
+-    assert fired['metadata']['schedule_id'] == sid
+-    assert fired['metadata']['billing_group'] == BINDING and fired['deadline_at'] == DEADLINE
+-    assert not row(root, sid).get('followup_hold')
+-
+-
+-@pytest.mark.parametrize('copy_proof', [{}, {'task_id': ORIGIN, 'request_id': 'an-older-stop'}],
+-                         ids=['legacy', 'other_request'])
+-def test_independent_retry_cancel_origin_still_holds_followup(world, copy_proof):
+-    from tests._cancel_intents_shared import _write_root_retry_pair
+-
+-    _, root, pending = world
+-    sid = register(world)['id']
+-    physical = 'cancelled-retry'
+-    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+-    write_task_result(root, physical, 'cancelled',
+-                      cancel_origin={'source': 'agent_tool', 'scope': 'cascade', 'request_id': 'legacy-stop'},
+-                      **({'cancel_origin_copy': copy_proof} if copy_proof else {}))
+-    queue.check_scheduled_tasks()
+-    assert not pending
+-    assert row(root, sid)['followup_hold']['controls'] == {'stop:' + physical: 'legacy-stop'}

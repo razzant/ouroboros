@@ -1,0 +1,874 @@
+name: Boot and session scratch BC44
+'on':
+  push:
+    branches: ['qa/boot-scratch-b502782f-ce5a2846']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'razzant/ouroboros' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 'ce5a2846b0ceced3a242a6f95edc26b04521259a' # sole public parent of the integrated product
+      HISTORICAL_BASE: 'bee017b61fdad560ba0fa71c8b6e7c82f0ba528a' # exact #5685 integration base
+      QUEUE_5612: 'cb15d7778c30943f9c8bf251a42aece4cfd0c4a6' # second parent of #5685
+      TIP: 'b502782f79ce91404fbb15f429777d6307e548a3'
+      TREE: '7572f4f522d841004be74cf8bfe02e84c47b7e74' # exact integrated product tree, excluding all QA-only files
+      BC43: '58a25e4b0d0f93d9719c296d2826aea3fda505d4' # second parent of the QA wrapper
+      BC43_TREE: 'ba4583b4622e92bfc0c06b4089ce848d1f04205a'
+      BC43_QUEUE_TEST_BLOB: 'ee4b404468f9c4468554fa3bd2d063435cdff550'
+      BC42: '25aa5444ad0b936e9ed1893b8bde40e50c760c56' # sole parent of BC43
+      BC42_TREE: 'e01f593068396d1cd0773b120c19759ee9e66842'
+      PRODUCT_PYPROJECT_BLOB: 'c3ed27de4da1969a18af4bf5b03ca3d3e0a87e40'
+      PRODUCT_UV_LOCK_BLOB: '7bca8e3684cc5cd233e31868c893bfafb486b194'
+      PRODUCT_RUNTIME_LOCK_BLOB: '1dec852b1c3af2f8b3cc4c756cf90de7523242b8'
+      BC41: 'e832b63d5c1d952142f1f1ca13b3cdf0805babde' # sole parent of BC42
+      BC41_TREE: '11b3cc3f7d878a2c91bc14227604688a10a6b74e'
+      BC41_QUEUE_TEST_BLOB: 'd0a6d065566b9677e13e0100f635daeb9441384d'
+      CONTROL_BASE: 'fb1e47eb378f7e15051cfc6141ce41fa86899799'
+      BC40_TREE: '8dbc5427920a766406b6a118d97081a1d40d6a23'
+      LATEST_TREE: 'ded73d5b5002917715d287b4da2c57b32df74ecc'
+      BEFORE_TREE: '528ac96d537f0c7796ff98354de98c591911b71a'
+      EARLIER_TREE: '0afc81303c29abc30ab0cef5d3a42bb2cfe1f0db'
+      NODE1: 'tests/test_cancel_custody.py::test_running_retry_keeps_agent_stop_provenance_after_logical_widening'
+      NODE2: 'tests/test_cancel_custody.py::test_busy_running_retry_stop_yields_crash_recovery_to_the_watchdog[covered]'
+      NODE3: 'tests/test_g1_followup_policy.py::test_restored_followup_stays_released_after_retry_cancel_publication[restored]'
+      NODE4: 'tests/test_cancel_custody.py::test_cascade_without_exact_claim_preserves_a_concurrent_single_stop[already-settled]'
+      NODE5: 'tests/test_cancel_custody.py::test_cascade_without_exact_claim_preserves_a_concurrent_single_stop[presence-terminal]'
+      WRAP: 'tests/test_g1_followup_policy.py::test_restore_before_retry_wrap_up_publication'
+      SAVED: 'tests/test_g1_followup_policy.py::test_saved_retry_copy_preserves_logical_legacy_stop_and_independent_leaf_control'
+      BC41_MISS_NODE: 'tests/test_cancel_queue_integration.py::test_watchdog_settles_never_started_cascade_only_after_owing_summary[legacy]'
+      BC41_MISS_KIND: 'AssertionError'
+      BC41_MISS_SOURCE: 'assert qenv\.tl\.sweep_cancel_intents\(now=time\(\) \+ 60\) == \{task_id: qenv\.q\.CANCEL_CANCELLED\}'
+      BC41_MISS_DIAG: '^E\s+.*\{[''"]unstarted-cascade[''"]:\s*[''"]failed[''"]\}'
+      BC41_SINGLE_NODE: 'tests/test_cancel_queue_integration.py::test_watchdog_retries_single_stop_after_busy_followup_transfer[legacy]'
+      BC41_SINGLE_KIND: 'AssertionError'
+      BC41_SINGLE_SOURCE: 'assert retry\[.state.\] == ci\.INTENT_REQUESTED and .claim_pid. not in retry'
+      BC41_SINGLE_DIAG: '^E\s+(?:AssertionError:\s*)?assert\s+\(?\s*[''"]claimed[''"]\s*==\s*[''"]requested[''"](?=\s|[),]|$)'
+      BC42_BOOT: 'tests/test_cancel_queue_integration.py::test_http_cascade_before_saved_queue_restore'
+      BC42_HANDOFF: 'tests/test_cancel_queue_integration.py::test_cascade_waits_for_chatless_handoff'
+      # Exact pytest suffixes, including brackets for parameters; empty denotes a plain test.
+      BC42_BOOT_NEGATIVE: '[before-restore]'
+      BC42_HANDOFF_NEGATIVE: '[false]'
+      BC42_BOOT_POSITIVE: '["[before-restore]", "[during-restore]", "[restore-write-failed]", "[return-unconfirmed]"]'
+      BC42_HANDOFF_POSITIVE: '["[false]", "[raises]"]'
+      BC43_CASCADE: 'tests/test_cancel_queue_integration.py::test_restore_crosses_missing_cascade_stop'
+      BC43_SINGLE: 'tests/test_cancel_queue_integration.py::test_single_stop_before_saved_queue_restore'
+      BC43_CASCADE_NEGATIVE: ''
+      BC43_SINGLE_NEGATIVE: ''
+      BC43_CASCADE_POSITIVE: '[""]'
+      BC43_SINGLE_POSITIVE: '[""]'
+      BC44_CASCADE: 'tests/test_cancel_queue_integration.py::test_restore_competing_cascade_claim'
+      BC44_SINGLE: 'tests/test_cancel_queue_integration.py::test_restore_crosses_missing_single_stop'
+      RECEIPT_SHA256: 'bf680170bb3635b8e2542dab91dd462d36c6033352369d5129ac0bb44c33407f'
+    steps:
+      - name: Start evidence capture
+        id: evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks"
+          printf 'qa=%s\nbase=%s\nhistorical_base=%s\nqueue_5612=%s\ntip=%s\nbc43=%s\nbc42=%s\nbc41=%s\nproduct_tree=%s\n' \
+            "$GITHUB_SHA" "$BASE" "$HISTORICAL_BASE" "$QUEUE_5612" "$TIP" "$BC43" "$BC42" "$BC41" "$TREE" \
+            > "$RUNNER_TEMP/checks/composition.log"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the run to the actual joint product tree
+        id: compose
+        run: |
+          out="$RUNNER_TEMP/checks/composition.log"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          for oid in "$BASE" "$HISTORICAL_BASE" "$QUEUE_5612" "$TIP" "$BC43" "$BC42" "$BC41" "$CONTROL_BASE"; do
+            test "$(git rev-parse --verify "$oid^{commit}")" = "$oid"
+          done
+          git merge-base --is-ancestor "$HISTORICAL_BASE" "$BASE"
+          git merge-base --is-ancestor "$QUEUE_5612" "$HISTORICAL_BASE"
+          git merge-base --is-ancestor "$CONTROL_BASE" "$HISTORICAL_BASE"
+          test "$(git rev-parse "$HISTORICAL_BASE^2")" = "$QUEUE_5612"
+          test "$(git show -s --format=%P "$BC41")" = "$HISTORICAL_BASE"
+          test "$(git rev-parse "$BC41^{tree}")" = "$BC41_TREE"
+          test "$(git show -s --format=%P "$BC42")" = "$BC41"
+          test "$(git rev-parse "$BC42^{tree}")" = "$BC42_TREE"
+          test "$(git show -s --format=%P "$BC43")" = "$BC42"
+          test "$(git rev-parse "$BC43^{tree}")" = "$BC43_TREE"
+          test "$(git show -s --format=%P "$TIP")" = "$BASE"
+          test "$(git rev-parse "$TIP^{tree}")" = "$TREE"
+          test "$(git show -s --format=%P "$GITHUB_SHA")" = "$TIP $BC43"
+          git diff --check "$BASE" "$TREE"
+          # Pin raw Git blobs and modes. All runs use the same dependency-only venv
+          # from the product tree; no editable install. Older trees retain their own
+          # files. The product may bump the root package version and pypdf from
+          # 7.4.0 to 7.4.1; none of these negative controls reads a PDF.
+          check_dependency_blob() {
+            local ref=$1 file=$2 blob=$3 entry
+            entry=$(git ls-tree --full-tree "$ref" -- "$file")
+            printf 'dependency %s %s expected=%s observed=%s\n' "$ref" "$file" "$blob" "$entry" | tee -a "$out"
+            test "$entry" = "$(printf '100644 blob %s\t%s' "$blob" "$file")"
+          }
+          check_dependency_blob "$CONTROL_BASE" pyproject.toml 8830666cc76cdf6dd0e963cb250e5d633b1b974f
+          check_dependency_blob "$CONTROL_BASE" uv.lock d2cd410a649dde74553cb8272d5d2dcb904e1bf9
+          check_dependency_blob "$CONTROL_BASE" requirements-runtime.lock 4505c44ec1a3da412909c59149481a46bcc3f681
+          for ref in "$HISTORICAL_BASE" "$BC41" "$BC42" "$BC43"; do
+            check_dependency_blob "$ref" pyproject.toml 194d3d58a809481cf846b9b9e6df5350817a697a
+            check_dependency_blob "$ref" uv.lock 70bbc80dc67a0f139ae22331dec240c9ee0f61c4
+            check_dependency_blob "$ref" requirements-runtime.lock 4505c44ec1a3da412909c59149481a46bcc3f681
+          done
+          check_dependency_blob "$TREE" pyproject.toml "$PRODUCT_PYPROJECT_BLOB"
+          check_dependency_blob "$TREE" uv.lock "$PRODUCT_UV_LOCK_BLOB"
+          check_dependency_blob "$TREE" requirements-runtime.lock "$PRODUCT_RUNTIME_LOCK_BLOB"
+          git switch --detach "$TIP"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git write-tree)" = "$TREE"
+          test -z "$(git status --porcelain)"
+          git show -s --format='%H %P %T' "$GITHUB_SHA" HEAD "$BASE" "$BC43" | tee -a "$out"
+          git diff --binary --full-index --no-renames "$BASE" "$TREE" | sha256sum | tee -a "$out"
+      - uses: ./.github/actions/setup-python-env
+        id: python_setup
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        id: node_setup
+        with:
+          node-version: '22'
+      - name: Verify the locked test interpreter
+        id: qa_python
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' }}
+        run: |
+          py="$PWD/.venv/bin/python"
+          "$py" -c 'import pathlib, sqlite3, sys, pytest; assert pathlib.Path(sys.prefix).samefile(".venv"); print(sys.executable, sys.version.split()[0], sqlite3.sqlite_version, pytest.__version__)' \
+            2>&1 | tee "$RUNNER_TEMP/checks/interpreter.log"
+          printf 'QA_PYTHON=%s\n' "$py" >> "$GITHUB_ENV"
+      - name: Reconstruct BC40 from the public historical base, without #5612
+        id: bc40_tree
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          mkdir -p "$scratch" "$RUNNER_TEMP/checks/control-trees"
+          (
+            git show "$GITHUB_SHA:probe-40.diff" > "$scratch/probe-40.diff"
+            test -s "$scratch/probe-40.diff"
+            sha256sum "$scratch/probe-40.diff"
+            git worktree add --detach "$scratch/bc40" "$CONTROL_BASE"
+            cd "$scratch/bc40"
+            git apply --index "$scratch/probe-40.diff"
+            actual=$(git write-tree)
+            printf 'bc40 reconstructed=%s expected=%s\n' "$actual" "$BC40_TREE"
+            test "$actual" = "$BC40_TREE"
+            snapshot=$(git -c user.name=Verification -c user.email=verification@example.invalid \
+              commit-tree "$actual" -p "$CONTROL_BASE" -m 'Reconstructed BC40 control')
+            git switch --detach "$snapshot"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$BC40_TREE"
+            test "$(git write-tree)" = "$BC40_TREE"
+            test -z "$(git status --porcelain)"
+          ) 2>&1 | tee "$RUNNER_TEMP/checks/control-trees/bc40.log"
+      - name: Reconstruct the three older controls and pin historical test editions
+        id: negative_trees
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.bc40_tree.outcome == 'success' && steps.qa_python.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          logs="$RUNNER_TEMP/checks/control-trees"
+          mkdir -p "$scratch/ad7-tests" "$scratch/bc40-tests"
+          bc40=$(git -C "$scratch/bc40" rev-parse HEAD)
+          for patch in probe-latest.diff probe-before.diff probe-earlier.diff; do
+            git show "$GITHUB_SHA:$patch" > "$scratch/$patch"
+            test -s "$scratch/$patch"
+            sha256sum "$scratch/$patch"
+          done | tee "$logs/reverse-patches.log"
+          files=("${NODE1%%::*}" "${NODE3%%::*}")
+          for file in "${files[@]}"; do
+            git show "$bc40:$file" > "$scratch/bc40-tests/${file##*/}"
+          done
+          rebuild() (
+            label=$1 start=$2 patch=$3 expected=$4
+            git worktree add --detach "$scratch/$label" "$start"
+            cd "$scratch/$label"
+            git apply --index "$scratch/$patch"
+            rebuilt=$(git write-tree)
+            printf '%s reconstructed=%s expected=%s\n' "$label" "$rebuilt" "$expected"
+            test "$rebuilt" = "$expected"
+            git diff --exit-code --no-ext-diff --no-textconv "$rebuilt" "$CONTROL_BASE" -- pyproject.toml uv.lock requirements-runtime.lock
+            snapshot=$(git -c user.name=Verification -c user.email=verification@example.invalid \
+              commit-tree "$rebuilt" -m "Reconstructed BC41 control: $label")
+            git switch --detach "$snapshot"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$expected"
+            test "$(git write-tree)" = "$expected"
+            test -z "$(git status --porcelain)"
+          )
+          rebuild latest "$bc40" probe-latest.diff "$LATEST_TREE" 2>&1 | tee "$logs/latest.log"
+          ad7=$(git -C "$scratch/latest" rev-parse HEAD)
+          for file in "${files[@]}"; do
+            git show "$ad7:$file" > "$scratch/ad7-tests/${file##*/}"
+            printf '%s ad7=%s bc40=%s\n' "$file" "$(git rev-parse "$ad7:$file")" "$(git rev-parse "$bc40:$file")"
+          done | tee -a "$logs/latest.log"
+          rebuild before "$ad7" probe-before.diff "$BEFORE_TREE" 2>&1 | tee "$logs/before.log"
+          before=$(git -C "$scratch/before" rev-parse HEAD)
+          rebuild earlier "$before" probe-earlier.diff "$EARLIER_TREE" 2>&1 | tee "$logs/earlier.log"
+          for file in "${files[@]}"; do
+            cp "$scratch/bc40-tests/${file##*/}" "$scratch/latest/$file"
+            cmp "$scratch/bc40-tests/${file##*/}" "$scratch/latest/$file"
+          done
+          want=$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          test "$(git -C "$scratch/latest" diff --name-only)" = "$want"
+          git -C "$scratch/latest" diff --check
+          for label in before earlier; do
+            (
+              cd "$scratch/$label"
+              "$QA_PYTHON" - "$scratch/ad7-tests" "$label" <<'PY'
+          import ast, os, sys
+          from pathlib import Path
+
+          fixtures, label = Path(sys.argv[1]), sys.argv[2]
+          for key in (('NODE1',) if label == 'earlier' else ('NODE2', 'NODE3', 'NODE4')):
+              file, node = os.environ[key].split('::')
+              dest = Path(file)
+              name = node.split('[')[0]
+              source = (fixtures / dest.name).read_text(encoding='utf-8')
+              old = dest.read_text(encoding='utf-8')
+              assert not any(isinstance(item, ast.FunctionDef) and item.name == name
+                             for item in ast.parse(old).body), node
+              fn, = (item for item in ast.parse(source).body
+                     if isinstance(item, ast.FunctionDef) and item.name == name)
+              start = min([fn.lineno] + [item.lineno for item in fn.decorator_list])
+              block = ''.join(source.splitlines(keepends=True)[start-1:fn.end_lineno]).rstrip()
+              if key == 'NODE1':
+                  old += '\n\nfrom tests._cancel_intents_shared import stub_worker_retirement\n'
+              dest.write_text(old.rstrip() + '\n\n\n' + block + '\n', encoding='utf-8')
+          PY
+              if [[ "$label" == earlier ]]; then
+                want="${NODE1%%::*}"
+              fi
+              test "$(git diff --name-only)" = "$want"
+              git diff --check
+              git diff --stat
+            ) 2>&1 | tee -a "$logs/$label.log"
+          done
+      - name: Overlay only the two BC41 witnesses on a separate BC40 control
+        id: bc41_overlay
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.bc40_tree.outcome == 'success' && steps.qa_python.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          (
+            for prefix in BC41_MISS BC41_SINGLE; do
+              for suffix in NODE KIND SOURCE DIAG; do
+                key="${prefix}_${suffix}"
+                value="${!key}"
+                if [[ -z "$value" || "$value" == __*__ ]]; then
+                  printf 'unknown: fill %s before running the BC40 controls\n' "$key" >&2
+                  exit 2
+                fi
+              done
+            done
+            test "$BC41_MISS_NODE" != "$BC41_SINGLE_NODE"
+            git diff --exit-code --no-ext-diff --no-textconv "$BC40_TREE" "$CONTROL_BASE" -- pyproject.toml uv.lock requirements-runtime.lock
+            git worktree add --detach "$scratch/bc40-witness" "$(git -C "$scratch/bc40" rev-parse HEAD)"
+            cd "$scratch/bc40-witness"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$BC40_TREE"
+            test "$(git write-tree)" = "$BC40_TREE"
+            test -z "$(git status --porcelain)"
+            witness=tests/test_cancel_queue_integration.py
+            test "$(git rev-parse "$BC41:$witness")" = "$BC41_QUEUE_TEST_BLOB"
+            git show "$BC41:$witness" > "$scratch/bc41-witness-source.py"
+            test "$(git hash-object --no-filters "$scratch/bc41-witness-source.py")" = "$BC41_QUEUE_TEST_BLOB"
+            printf 'bc41 witness source=%s blob=%s\n' "$BC41" "$BC41_QUEUE_TEST_BLOB"
+            "$QA_PYTHON" - "$scratch/bc41-witness-source.py" "$witness" <<'PY'
+          import ast, os, re, sys
+          from pathlib import Path
+
+          def functions(text):
+              return {item.name: item for item in ast.parse(text).body if isinstance(item, ast.FunctionDef)}
+
+          source, dest = Path(sys.argv[1]), Path(sys.argv[2])
+          src = source.read_text(encoding='utf-8')
+          old = dest.read_text(encoding='utf-8')
+          original, older = functions(src), functions(old)
+          names = ['_stop_as_saved_before_followup_controls']
+          assert '_restart_snapshot' in older, 'missing BC40 fixture helper'
+          for prefix in ('BC41_MISS', 'BC41_SINGLE'):
+              node = os.environ[prefix + '_NODE']
+              path, _, name = node.partition('::')
+              name = name.split('[', 1)[0]
+              assert path == dest.as_posix(), node
+              assert re.fullmatch(r'test_\w+', name), node
+              for ending in ('_SOURCE', '_DIAG'):
+                  re.compile(os.environ[prefix + ending])
+              names.append(name)
+          assert len(set(names)) == 3 and not set(names).intersection(older), names
+          for name in names:
+              fn = original[name]
+              start = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+              block = ''.join(src.splitlines(keepends=True)[start-1:fn.end_lineno]).rstrip()
+              old = old.rstrip() + '\n\n\n' + block + '\n'
+          dest.write_text(old, encoding='utf-8')
+          overlaid = functions(dest.read_text(encoding='utf-8'))
+          for name in names:
+              assert ast.dump(overlaid[name], include_attributes=False) == ast.dump(original[name], include_attributes=False), name
+              print(f'same function and decorators: {name}')
+          PY
+            test "$(git diff --name-only)" = "$witness"
+            git diff --check
+            git diff --stat
+          ) 2>&1 | tee "$RUNNER_TEMP/checks/control-trees/bc41-overlay.log"
+      - name: Replace only the queue integration test on the exact BC41 commit
+        id: bc42_overlay
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          logs="$RUNNER_TEMP/checks/control-trees"
+          mkdir -p "$scratch" "$logs"
+          (
+            witness="${BC42_BOOT%%::*}"
+            test "$witness" = tests/test_cancel_queue_integration.py
+            test "$witness" = "${BC42_HANDOFF%%::*}"
+            git diff --exit-code --no-ext-diff --no-textconv "$BC41" "$BC42" -- pyproject.toml uv.lock requirements-runtime.lock
+            git worktree add --detach "$scratch/bc41-witness" "$BC41"
+            cd "$scratch/bc41-witness"
+            test "$(git rev-parse HEAD)" = "$BC41"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$BC41_TREE"
+            test "$(git write-tree)" = "$BC41_TREE"
+            test -z "$(git status --porcelain)"
+            test "$(git rev-parse "HEAD:$witness")" = "$BC41_QUEUE_TEST_BLOB"
+            git show "$BC42:$witness" > "$witness"
+            final_blob=$(git rev-parse "$BC42:$witness")
+            test "$(git hash-object --no-filters "$witness")" = "$final_blob"
+            test "$(git diff --name-only)" = "$witness"
+            git diff --check
+            printf 'bc41=%s tree=%s\nfile=%s old_blob=%s final_blob=%s\n' \
+              "$BC41" "$BC41_TREE" "$witness" "$BC41_QUEUE_TEST_BLOB" "$final_blob"
+          ) 2>&1 | tee "$logs/bc42-overlay.log"
+      - name: Replace only the queue integration test on the exact BC42 commit
+        id: bc43_overlay
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          logs="$RUNNER_TEMP/checks/control-trees"
+          mkdir -p "$scratch" "$logs"
+          (
+            witness="${BC43_CASCADE%%::*}"
+            test "$witness" = tests/test_cancel_queue_integration.py
+            test "$witness" = "${BC43_SINGLE%%::*}"
+            git diff --exit-code --no-ext-diff --no-textconv "$BC42" "$BC43" -- pyproject.toml uv.lock requirements-runtime.lock
+            git worktree add --detach "$scratch/bc42-witness" "$BC42"
+            cd "$scratch/bc42-witness"
+            test "$(git rev-parse HEAD)" = "$BC42"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$BC42_TREE"
+            test "$(git write-tree)" = "$BC42_TREE"
+            test -z "$(git status --porcelain)"
+            old_blob=$(git rev-parse "HEAD:$witness")
+            git show "$BC43:$witness" > "$witness"
+            final_blob=$BC43_QUEUE_TEST_BLOB
+            test "$(git rev-parse "$BC43:$witness")" = "$final_blob"
+            test "$(git hash-object --no-filters "$witness")" = "$final_blob"
+            test "$(git diff --name-only)" = "$witness"
+            git diff --check
+            printf 'bc42=%s tree=%s\nfile=%s old_blob=%s final_blob=%s\n' \
+              "$BC42" "$BC42_TREE" "$witness" "$old_blob" "$final_blob"
+          ) 2>&1 | tee "$logs/bc43-overlay.log"
+      - name: Replace only the queue integration test on the exact BC43 commit
+        id: bc44_overlay
+        timeout-minutes: 5
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          scratch="$RUNNER_TEMP/bc42"
+          logs="$RUNNER_TEMP/checks/control-trees"
+          mkdir -p "$scratch" "$logs"
+          (
+            witness="${BC44_CASCADE%%::*}"
+            test "$witness" = tests/test_cancel_queue_integration.py
+            test "$witness" = "${BC44_SINGLE%%::*}"
+            git worktree add --detach "$scratch/bc43-witness" "$BC43"
+            cd "$scratch/bc43-witness"
+            test "$(git rev-parse HEAD)" = "$BC43"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$BC43_TREE"
+            test "$(git write-tree)" = "$BC43_TREE"
+            test -z "$(git status --porcelain)"
+            old_blob=$(git rev-parse "HEAD:$witness")
+            test "$old_blob" = "$BC43_QUEUE_TEST_BLOB"
+            git show "$TREE:$witness" > "$witness"
+            final_blob=$(git rev-parse "$TREE:$witness")
+            test "$(git hash-object --no-filters "$witness")" = "$final_blob"
+            test "$(git diff --name-only)" = "$witness"
+            git diff --check
+            printf 'bc43=%s tree=%s\nfile=%s old_blob=%s final_blob=%s\n' \
+              "$BC43" "$BC43_TREE" "$witness" "$old_blob" "$final_blob"
+          ) 2>&1 | tee "$logs/bc44-overlay.log"
+      - name: Require exact negative-control failures at the consumer assertions
+        id: control_tests
+        timeout-minutes: 14
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        env:
+          OLD_READY: ${{ steps.negative_trees.outcome }}
+          NEW_READY: ${{ steps.bc41_overlay.outcome }}
+          BC42_READY: ${{ steps.bc42_overlay.outcome }}
+          BC43_READY: ${{ steps.bc43_overlay.outcome }}
+          BC44_READY: ${{ steps.bc44_overlay.outcome }}
+        run: |
+          run_control() (
+            name=$1 tree=$2 expected=$3 node=$4
+            out="$RUNNER_TEMP/checks/$name"
+            mkdir -p "$out" || exit 1
+            printf 'unknown: no qualifying evidence\n' > "$out/validation.log" || exit 1
+            cd "$RUNNER_TEMP/bc42/$tree" || exit 1
+            test "$(git rev-parse 'HEAD^{tree}')" = "$expected" || exit 1
+            test "$(git write-tree)" = "$expected" || exit 1
+            case "$tree" in
+              bc41-witness) control_ref=$BC41; witness_ref=$BC42 ;;
+              bc42-witness) control_ref=$BC42; witness_ref=$BC43 ;;
+              bc43-witness) control_ref=$BC43; witness_ref=$TREE ;;
+            esac
+            if [[ -n "${control_ref:-}" ]]; then
+              test "$(git rev-parse HEAD)" = "$control_ref" || exit 1
+              witness="${node%%::*}"
+              test "$(git diff --name-only)" = "$witness" || exit 1
+              test "$(git hash-object --no-filters "$witness")" = "$(git rev-parse "$witness_ref:$witness")" || exit 1
+            fi
+            printf 'product_tree=%s\nnode=%s\n' "$expected" "$node" | tee "$out/subject.log" || exit 1
+            set +e
+            "$QA_PYTHON" -m pytest -o addopts='' --timeout=90 -vv --tb=short --color=no \
+              --ci-evidence-dir "$out" "$node" 2>&1 | tee "$out/pytest.log"
+            codes=("${PIPESTATUS[@]}")
+            set -e
+            printf 'pytest=%s\ntee=%s\n' "${codes[0]}" "${codes[1]}" | tee "$out/exit.log" || exit 1
+            "$QA_PYTHON" - "$out" "$name" "$node" "${codes[0]}" "${codes[1]}" <<'PY' 2>&1 | tee "$out/validation.log"
+          import json, os, re, sys
+          from pathlib import Path
+
+          out, name, node = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          rc, tee = sys.argv[4:6]
+          claim = ('AssertionError', r'assert ci.active_intent\(drive, child, strict=True\) == other_claim',
+                   r'^E\s+assert None == .*')
+          crash = ('AssertionError', r'assert stored\[.status.\] == STATUS_RUNNING, stored.get\(.reason_code.\)',
+                   r'^E\s+AssertionError: worker_crash_retry_exhausted\s*$')
+          restore = r'assert not (?:view|observed_store\(root, schedules.load_schedule_store\(root\)\)\[.tasks.\]\[0\])\.get\(.followup_hold.\)'
+          try:
+              extra = {'bc40-missing-cascade-root': 'BC41_MISS', 'bc40-busy-single-transfer': 'BC41_SINGLE'}
+              stop_reasons = {
+                  'bc41-before-saved-queue-restore': 'saved Stop retired before restore',
+                  'bc41-before-chatless-handoff': 'Stop retired without handoff',
+                  'bc42-restore-crosses-missing-cascade-stop': 'restored row lost Stop',
+                  'bc42-single-stop-before-saved-queue-restore': 'single Stop retired before restore',
+                  'bc43-restore-competing-cascade-claim': 'competing claimant lost Stop',
+              }
+              if name in stop_reasons:
+                  kind, source = 'AssertionError', None
+                  diagnosis = r'^E\s+AssertionError:\s+' + re.escape(stop_reasons[name]) + r'\s*$'
+              elif name in extra:
+                  prefix = extra[name]
+                  kind, source, diagnosis = (os.environ[prefix + suffix] for suffix in ('_KIND', '_SOURCE', '_DIAG'))
+              else:
+                  kind, source, diagnosis = {
+                      'settled': claim, 'presence': claim,
+                      'provenance': ('KeyError', r'assert stored\[.cancel_origin.\] ==', r"^E\s+KeyError: 'cancel_origin'\s*$"),
+                      'health': crash, 'restored-envelope': crash, 'cascade-latch': crash,
+                      'restore': ('AssertionError', restore, r'''^E\s+.*['"]stop:running-retry['"].*$'''),
+                      'interleaved-health': ('AssertionError', r'assert not jobs and not worker\.reaping\b',
+                                             r'^E\s+(?:AssertionError:\s*)?assert \(?not \[\{'),
+                      'legacy-before-scan': ('AssertionError', r'assert view.get\(.followup_hold., \{\}\).get\(.controls.\) == \{key: single\[.request_id.\]\}',
+                                             r'^E\s+assert None == \{'),
+                      'wrap-completed': ('AssertionError', restore, r'''^E\s+.*['"]stop:a-retry['"].*$'''),
+                      'wrap-failed': ('AssertionError', restore, r'''^E\s+.*['"]stop:z-retry['"].*$'''),
+                      'saved-legacy': ('AssertionError', r'assert hold\[.controls.\] == \{.stop:. \+ ORIGIN: .old-request.,',
+                                       r'''^E\s+assert \{['"]stop:a-retry-before-logical-key['"]: [^{}]*\} == '''),
+                  }[name]
+              assert tee == '0', f'log capture exited {tee}'
+              facts = json.loads((out / 'results.json').read_text(encoding='utf-8'))
+              assert facts['selected_nodeids'] == [node] and facts['tests_collected'] == 1, 'wrong collection'
+              assert not facts.get('collection_failures'), 'collection failure'
+              rows = [row for row in facts['reports'] if not row['is_subtest']]
+              assert all(row['nodeid'] == node and not row.get('wasxfail') for row in rows), rows
+              phases = [(row['phase'], row['outcome']) for row in rows]
+              if rc == '0' and phases == [('setup', 'passed'), ('call', 'passed'), ('teardown', 'passed')]:
+                  print(f'control_did_not_reproduce: {node}')
+                  sys.exit(1)
+              assert rc == '1' and phases == [('setup', 'passed'), ('call', 'failed'), ('teardown', 'passed')], (rc, phases)
+              assert rows[1]['error_type'] == kind, rows[1]
+              log = (out / 'pytest.log').read_text(encoding='utf-8').splitlines()
+              for i, line in enumerate(log):
+                  if source is None:
+                      if not re.match(diagnosis, line):
+                          continue
+                      (out / 'matched-failure.log').write_text(line + '\n', encoding='utf-8')
+                      print(f'expected_failure_confirmed: {node}')
+                      break
+                  if not re.match(r'^(?!E\s)\s+', line) or not re.search(source, line):
+                      continue
+                  block = []
+                  for following in log[i+1:]:
+                      if not re.match(r'^E\s+', following):
+                          break
+                      block.append(following)
+                  if not any(re.match(diagnosis, entry) for entry in block):
+                      continue
+                  if name == 'saved-legacy' and not any(re.search(r'''['"]stop:root-1['"]: ['"]old-request['"]''', entry) for entry in block):
+                      continue
+                  (out / 'matched-failure.log').write_text('\n'.join([line, *block]) + '\n', encoding='utf-8')
+                  print(f'expected_failure_confirmed: {node}')
+                  break
+              else:
+                  raise AssertionError(f'expected {kind} at {source} with {diagnosis}')
+          except (AssertionError, OSError, ValueError, KeyError, TypeError, re.error) as exc:
+              print(f'unknown: {node}: {exc}')
+              sys.exit(1)
+          PY
+          )
+          rc=0
+          if [[ "$OLD_READY" == success ]]; then
+            run_control provenance earlier "$EARLIER_TREE" "$NODE1" || rc=1
+            run_control health before "$BEFORE_TREE" "$NODE2" || rc=1
+            run_control restore before "$BEFORE_TREE" "$NODE3" || rc=1
+            run_control settled before "$BEFORE_TREE" "$NODE4" || rc=1
+            run_control presence before "$BEFORE_TREE" "$NODE5" || rc=1
+            for case in restored-envelope cascade-latch interleaved-health; do
+              run_control "$case" latest "$LATEST_TREE" "${NODE2%\[*}[$case]" || rc=1
+            done
+            run_control legacy-before-scan latest "$LATEST_TREE" "${NODE3%\[*}[legacy_before_first_scan]" || rc=1
+            run_control wrap-completed latest "$LATEST_TREE" "$WRAP[completed]" || rc=1
+            run_control wrap-failed latest "$LATEST_TREE" "$WRAP[failed]" || rc=1
+            run_control saved-legacy latest "$LATEST_TREE" "$SAVED" || rc=1
+          else
+            printf 'unknown: historical control preparation %s\n' "$OLD_READY"
+            rc=1
+          fi
+          if [[ "$NEW_READY" == success ]]; then
+            run_control bc40-missing-cascade-root bc40-witness "$BC40_TREE" "$BC41_MISS_NODE" || rc=1
+            run_control bc40-busy-single-transfer bc40-witness "$BC40_TREE" "$BC41_SINGLE_NODE" || rc=1
+          else
+            printf 'unknown: BC40 test overlay preparation %s\n' "$NEW_READY"
+            rc=1
+          fi
+          if [[ "$BC42_READY" == success ]]; then
+            run_control bc41-before-saved-queue-restore bc41-witness "$BC41_TREE" "$BC42_BOOT$BC42_BOOT_NEGATIVE" || rc=1
+            run_control bc41-before-chatless-handoff bc41-witness "$BC41_TREE" "$BC42_HANDOFF$BC42_HANDOFF_NEGATIVE" || rc=1
+          else
+            printf 'unknown: BC41 test overlay preparation %s\n' "$BC42_READY"
+            rc=1
+          fi
+          if [[ "$BC43_READY" == success ]]; then
+            run_control bc42-restore-crosses-missing-cascade-stop bc42-witness "$BC42_TREE" "$BC43_CASCADE$BC43_CASCADE_NEGATIVE" || rc=1
+            run_control bc42-single-stop-before-saved-queue-restore bc42-witness "$BC42_TREE" "$BC43_SINGLE$BC43_SINGLE_NEGATIVE" || rc=1
+          else
+            printf 'unknown: BC42 test overlay preparation %s\n' "$BC43_READY"
+            rc=1
+          fi
+          if [[ "$BC44_READY" == success ]]; then
+            run_control bc43-restore-competing-cascade-claim bc43-witness "$BC43_TREE" "$BC44_CASCADE" || rc=1
+          else
+            printf 'unknown: BC43 test overlay preparation %s\n' "$BC44_READY"
+            rc=1
+          fi
+          exit "$rc"
+      - name: Check the actual joint Stop, scratch, worker recovery, Presence and schedule paths
+        id: joint_tests
+        timeout-minutes: 28
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          out="$RUNNER_TEMP/checks/joint"
+          mkdir -p "$out"
+          modules=(
+            tests/test_cancel_custody.py tests/test_presence_owner_stop.py tests/test_gate_round4_fixes.py
+            tests/test_scratch_teardown_answer.py tests/test_session_scratch_identity_hold.py
+            tests/test_task_done_durable_vs_transport.py tests/test_cancel_task_done_validation.py
+            tests/test_cancel_observations.py tests/test_cancel_origin.py tests/test_continue_requester.py tests/test_swarm_receipt.py
+            tests/test_start_refusal_fate.py tests/test_delegated_start_resume.py tests/test_worker_crash_retry.py
+            tests/test_g1_followup_policy.py tests/test_schedule_occurrence_restart.py
+            tests/test_cancel_protocol_inventory_s6.py tests/test_owner_stop_terminal_command.py
+            tests/test_cancel_queue_integration.py tests/test_conversation_lane_presence.py
+            tests/test_owner_stop_s3.py tests/test_cascade_chatless_residual_s6.py
+            tests/test_cancel_terminal_file_recovery.py
+            tests/test_cancel_cascade_and_disclosure.py
+            tests/test_cancel_terminal_delivery.py
+            tests/test_startup_terminal_files.py
+            tests/test_quiz_delivery_recovery.py
+            tests/test_obligations.py
+            tests/test_copyback_terminal_files.py
+            tests/test_custody_keyed_readers.py
+            tests/test_startup_current_state.py
+            tests/test_main_legacy_addresses_and_retry.py
+            tests/test_two_part_brief.py
+            tests/test_workspace_residual.py tests/test_workspace_preparation.py
+            tests/test_domain_manifest.py
+            tests/test_architecture_facts.py
+            tests/test_generated_inventories.py
+            tests/test_docs_sync.py
+          )
+          focused=(
+            tests/test_budget_pause_safety.py::test_observed_stop_in_a_sibling_wins_over_the_batch_authority_park
+            tests/test_prestart_storage_wait.py::test_a_finalization_selected_before_the_body_keeps_its_typed_cause
+            tests/test_project_hold_dispatch.py::test_a_restore_that_cannot_read_cancel_intent_keeps_a_possible_earlier_run_named_first
+            tests/test_recovery_registered_answer.py::test_dead_worker_recovery_finalizes_a_registered_answer_without_a_requeue
+            tests/test_presence_lane_rows.py::test_a_pooled_author_that_leaves_its_census_before_its_terminal_keeps_the_stop_for_the_next_pass
+          )
+          for node in "$BC41_MISS_NODE" "$BC41_SINGLE_NODE"; do
+            if [[ ! "$node" =~ ^tests/([^/]+/)*test_[^/]+\.py::test_ ]]; then
+              printf 'unknown: fill exact BC41 witness ID: %s\n' "$node" | tee "$out/selection.log"
+              exit 2
+            fi
+            if ! printf '%s\n' "${modules[@]}" | grep -Fxq -- "${node%%::*}"; then
+              focused+=("$node")
+            fi
+          done
+          actual_changed=$(git diff --name-only --no-renames --diff-filter=AMT "$BASE" "$TREE" -- ':(glob)tests/**/test_*.py')
+          # Include this product's changed test modules, without re-collecting
+          # focused nodes or the files covered by the dedicated size/cost steps.
+          additional_modules=()
+          while IFS= read -r file; do
+            case "$file" in
+              ''|tests/test_smoke.py|tests/test_repo_health_smoke.py|tests/test_reference_book_budgets.py|tests/test_cost_contract.py) continue ;;
+            esac
+            if ! printf '%s\n' "${modules[@]}" | grep -Fxq -- "$file"; then
+              additional_modules+=("$file")
+            fi
+          done <<< "$actual_changed"
+          historical_changed=''
+          if git cat-file -e "$BC40_TREE^{tree}" && git cat-file -e "$EARLIER_TREE^{tree}"; then
+            historical_changed=$(git diff --name-only --diff-filter=AMR "$EARLIER_TREE" "$BC40_TREE" -- ':(glob)tests/**/test_*.py')
+          fi
+          {
+            printf 'base=%s\nproduct_tree=%s\nqueue_5612=%s\n' "$BASE" "$TREE" "$QUEUE_5612"
+            printf 'modules\n%s\n' "${modules[*]}"
+            printf 'adjacent and separately selected witness functions\n'
+            printf '%s\n' "${focused[@]}"
+            printf 'BC41 witness IDs\n%s\n%s\n' "$BC41_MISS_NODE" "$BC41_SINGLE_NODE"
+            printf 'BC42 witness families and exact positive suffixes\n%s %s\n%s %s\n' \
+              "$BC42_BOOT" "$BC42_BOOT_POSITIVE" "$BC42_HANDOFF" "$BC42_HANDOFF_POSITIVE"
+            printf 'BC43 witness families and exact positive suffixes\n%s %s\n%s %s\n' \
+              "$BC43_CASCADE" "$BC43_CASCADE_POSITIVE" "$BC43_SINGLE" "$BC43_SINGLE_POSITIVE"
+            printf 'BC44 plain witnesses\n%s\n%s\n' "$BC44_CASCADE" "$BC44_SINGLE"
+            printf 'pytest files changed relative to the actual public base\n%s\n' "$actual_changed"
+            printf 'additional changed modules in the joint selection\n%s\n' "${additional_modules[*]}"
+            printf 'historical qualification delta: first control to BC40 (control on separate old product)\n'
+            if [[ -n "$historical_changed" ]]; then
+              printf '%s\n' "$historical_changed"
+            else
+              printf 'unavailable: historical trees not reconstructed\n'
+            fi
+          } | tee "$out/selection.log"
+          while IFS= read -r file; do
+            case "$file" in
+              ''|tests/test_smoke.py|tests/test_repo_health_smoke.py|tests/test_reference_book_budgets.py|tests/test_cost_contract.py) continue ;;
+            esac
+            if ! printf '%s\n' "${modules[@]}" | grep -Fxq -- "$file"; then
+              printf 'unknown: historical witness file outside the selected modules: %s\n' "$file" | tee -a "$out/selection.log"
+              exit 1
+            fi
+          done <<< "$historical_changed"
+          # Keep mandatory focused witnesses in the verifier even if the full
+          # module now enters the pytest selection through the current diff.
+          selectors=("${modules[@]}" "${additional_modules[@]}")
+          for node in "${focused[@]}"; do
+            if ! printf '%s\n' "${selectors[@]}" | grep -Fxq -- "${node%%::*}"; then
+              selectors+=("$node")
+            fi
+          done
+          set +e
+          "$QA_PYTHON" -m pytest --timeout=180 -ra --tb=short --ci-evidence-dir "$out" \
+            "${selectors[@]}" 2>&1 | tee "$out/pytest.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          printf 'pytest=%s\ntee=%s\n' "${codes[0]}" "${codes[1]}" | tee "$out/exit.log"
+          "$QA_PYTHON" - "$out/results.json" "${focused[@]}" <<'PY' 2>&1 | tee "$out/validation.log"
+          import json, os, sys
+          from pathlib import Path
+
+          n1, n2, n3, n4, n5 = (os.environ[f'NODE{i}'] for i in range(1, 6))
+          custody, followup = n2.split('[')[0], n3.split('[')[0]
+          schedule = n3.split('::')[0]
+          nodes = [n1, n2, n3, n4, n5,
+                   *(f'{custody}[{case}]' for case in ('prior-completion', 'released-stop', 'restored-envelope',
+                                                       'cascade-latch', 'interleaved-health', 'released-after-handoff',
+                                                       'nonreciprocal-pair')),
+                   *(f'{followup}[{case}]' for case in ('later_press', 'legacy_before_first_scan')),
+                   *(f'{schedule}::test_independent_retry_cancel_origin_still_holds_followup[{case}]'
+                     for case in ('legacy', 'other_request')),
+                   *(os.environ['WRAP'] + f'[{case}]' for case in ('completed', 'failed', 'failed_later_stop',
+                                                                  'completed_later_stop')),
+                   os.environ['SAVED'], f'{schedule}::test_retry_copy_without_reciprocal_pair_defers_instead_of_releasing',
+                   os.environ['BC41_MISS_NODE'], os.environ['BC41_SINGLE_NODE'],
+                   *(os.environ[key].removesuffix('[legacy]') + '[explicit]' for key in ('BC41_MISS_NODE', 'BC41_SINGLE_NODE')),
+                   'tests/test_cancel_queue_integration.py::test_cascade_root_published_after_miss_is_not_retired_as_absent',
+                   'tests/test_cancel_queue_integration.py::test_cascade_not_found_from_presence_miss_is_not_root_absence',
+                   'tests/test_cancel_custody.py::test_cancel_on_miss_cannot_date_a_cancellation_that_got_to_the_store_first']
+          families = {
+              'tests/test_presence_owner_stop.py::test_wrap_up_recovery_respects_presence_final_address':
+                  ('[undeclared]', '[tool-delivered]', '[project-after-read-gap]'),
+              'tests/test_cancel_custody.py::test_cancel_on_miss_keeps_guard_and_publication_clock_separate':
+                  ('[fresh-child]', '[guarded-root-retry]'),
+              'tests/test_cancel_custody.py::test_conversation_stop_scan_under_q_distinguishes_absence_from_unreadable': ('',),
+              os.environ['BC44_CASCADE']: ('',),
+              os.environ['BC44_SINGLE']: ('',),
+          }
+          consumers = [
+              'tests/test_conversation_lane_presence.py::test_a_stop_projection_change_during_first_presence_handoff',
+              'tests/test_conversation_lane_presence.py::test_stop_of_a_workerless_presence_is_durable_before_answering_the_host',
+              'tests/test_conversation_lane_presence.py::test_wrap_up_settles_after_a_failed_boot_presence_retry_withdraws_the_row',
+              'tests/test_two_part_brief.py::test_a_tool_less_packet_delivers_at_least_its_measured_delivery',
+              'tests/test_workspace_residual.py::test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass',
+              'tests/test_workspace_residual.py::test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_still_moves_on',
+          ]
+          try:
+              facts = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+              selected = facts['selected_nodeids']
+              reports = facts['reports']
+              assert not facts.get('collection_failures'), 'collection failure'
+              for prefix in ('BC42_BOOT', 'BC42_HANDOFF', 'BC43_CASCADE', 'BC43_SINGLE'):
+                  suffixes = json.loads(os.environ[prefix + '_POSITIVE'])
+                  assert suffixes and isinstance(suffixes, list) and len(set(suffixes)) == len(suffixes), prefix
+                  assert all(s == '' or (s.startswith('[') and s.endswith(']')) for s in suffixes), prefix
+                  assert '' not in suffixes or suffixes == [''], prefix
+                  assert os.environ[prefix + '_NEGATIVE'] in suffixes, prefix
+                  families[os.environ[prefix]] = suffixes
+          except (AssertionError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+              sys.exit(f'unknown: joint results: {exc}')
+          missing = []
+          for selector in [*sys.argv[2:], *consumers]:
+              matches = [node for node in selected if node == selector or node.startswith(selector + '[')]
+              if not matches:
+                  missing.append(selector)
+              nodes.extend(matches)
+          bad = 0
+          for family, suffixes in families.items():
+              expected = {family + suffix for suffix in suffixes}
+              observed = {node for node in selected if node == family or node.startswith(family + '[')}
+              if observed != expected:
+                  print(f'unconfirmed family: {family}: missing={sorted(expected - observed)} extra={sorted(observed - expected)}')
+                  bad += 1
+              nodes.extend(sorted(expected))
+          for node in dict.fromkeys(missing + nodes):
+              rows = [r for r in reports if r['nodeid'] == node and not r['is_subtest']]
+              phases = [(r['phase'], r['outcome']) for r in rows]
+              if selected.count(node) != 1 or any(r.get('wasxfail') for r in rows) or phases != [
+                  ('setup', 'passed'), ('call', 'passed'), ('teardown', 'passed')
+              ]:
+                  print(f'unconfirmed: {node}: collected={selected.count(node)} phases={phases}')
+                  bad += 1
+              else:
+                  print(f'passed_call: {node}')
+          sys.exit(bool(bad))
+          PY
+          test "${codes[0]}" = 0 && test "${codes[1]}" = 0
+      - name: Check size and book growth against the actual public base
+        id: size
+        timeout-minutes: 4
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/size"
+          mkdir -p "$out"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block \
+            "$QA_PYTHON" -m pytest -v -o addopts='' -p no:cacheprovider -m size_ratchet --tb=short \
+            --ci-evidence-dir "$out" tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py \
+            2>&1 | tee "$out/pytest.log"
+      - name: Cost contract (k=30)
+        id: cost
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/cost"
+          mkdir -p "$out"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          "$QA_PYTHON" -m pytest -q -o addopts='' -m 'scale and not integration' tests/test_cost_contract.py \
+            --ci-evidence-dir "$out" 2>&1 | tee "$out/pytest.log"
+      - name: Read the v4 Stop receipt before and after reload, with scroll evidence
+        id: receipt
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' }}
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/boot-chromium
+          OUROBOROS_TEST_EVIDENCE_ROOT: ${{ runner.temp }}/checks/receipt-screens
+        run: |
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          witness=tests/test_boot_receipt_browser.py
+          test ! -e "$witness"
+          mkdir -p "$OUROBOROS_TEST_EVIDENCE_ROOT" "$RUNNER_TEMP/checks/receipts"
+          git show "$GITHUB_SHA:probe-receipt.py" > "$RUNNER_TEMP/probe-receipt.py"
+          printf '%s  %s\n' "$RECEIPT_SHA256" "$RUNNER_TEMP/probe-receipt.py" | sha256sum -c -
+          timeout 420 "$QA_PYTHON" -m playwright install --with-deps chromium webkit \
+            2>&1 | tee "$RUNNER_TEMP/checks/receipts/browser-install.log"
+          cp "$RUNNER_TEMP/probe-receipt.py" "$witness"
+          "$QA_PYTHON" -m pytest -o addopts='' --timeout=160 -ra --tb=short -m ui_browser \
+            --ci-evidence-dir "$RUNNER_TEMP/checks/receipts" "$witness" \
+            2>&1 | tee "$RUNNER_TEMP/checks/receipts/pytest.log"
+          "$QA_PYTHON" - "$OUROBOROS_TEST_EVIDENCE_ROOT" "$RUNNER_TEMP/checks/receipts/results.json" <<'PY' 2>&1 | tee "$RUNNER_TEMP/checks/receipts/validation.log"
+          import itertools, json, sys
+          from pathlib import Path
+
+          facts = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+          nodes = facts['selected_nodeids']
+          assert len(set(nodes)) == len(nodes) == facts['tests_collected'] == 8, nodes
+          for node in nodes:
+              rows = [r for r in facts['reports'] if r['nodeid'] == node and not r['is_subtest'] and not r.get('wasxfail')]
+              assert [(r['phase'], r['outcome']) for r in rows] == [(p, 'passed') for p in ('setup', 'call', 'teardown')], rows
+          expected = set(itertools.product(('chromium', 'webkit'), ('light', 'dark'), ('desktop-110', 'phone')))
+          records = list(Path(sys.argv[1]).glob('boot-receipt/*/*/*/*/checkpoints.json'))
+          assert len(records) == 8 and {r.parts[-4:-1] for r in records} == expected, records
+          images = [f'{phase}-{kind}-{part}.png' for phase in ('live', 'reloaded')
+                    for kind, parts in (('whole', ('head', 'tail')), ('long', ('head', 'tail')), ('silent', ('head',)))
+                    for part in parts]
+          for rec in records:
+              data = json.loads(rec.read_text(encoding='utf-8'))
+              assert not data['failures'] and [v['image'] for v in data['views']] == images, rec
+              assert all((rec.parent / image).is_file() for image in ('before-arrival.png', *images)), rec
+          PY
+      - name: Check the queued executor at the actual cascade boundary
+        id: executor
+        if: ${{ !cancelled() && steps.qa_python.outcome == 'success' && steps.receipt.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/boot-chromium
+          OUROBOROS_TEST_EVIDENCE_ROOT: ${{ runner.temp }}/checks/executor-screens
+        run: |
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          mkdir -p "$RUNNER_TEMP/checks/executor" "$OUROBOROS_TEST_EVIDENCE_ROOT"
+          "$QA_PYTHON" -m pytest -o addopts='' --timeout=160 -ra --tb=short -m ui_browser \
+            --ci-evidence-dir "$RUNNER_TEMP/checks/executor" \
+            tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail \
+            2>&1 | tee "$RUNNER_TEMP/checks/executor/pytest.log"
+      - name: Record every step outcome (failed and skipped included)
+        id: outcomes
+        if: ${{ always() }}
+        env:
+          STEP_OUTCOMES: ${{ toJSON(steps) }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks"
+          printf '%s\n' "$STEP_OUTCOMES" > "$RUNNER_TEMP/checks/step-outcomes.json"
+      - name: Preserve checks and available screenshots, including on failure
+        id: upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boot-scratch-bc44-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/checks/composition.log
+            ${{ runner.temp }}/checks/interpreter.log
+            ${{ runner.temp }}/checks/step-outcomes.json
+            ${{ runner.temp }}/checks/*/*.log
+            ${{ runner.temp }}/checks/*/results.json
+            ${{ runner.temp }}/checks/bc41-before-*/events.jsonl
+            ${{ runner.temp }}/checks/bc42-*/events.jsonl
+            ${{ runner.temp }}/checks/bc43-*/events.jsonl
+            ${{ runner.temp }}/checks/receipt-screens/boot-receipt/**/checkpoints.json
+            ${{ runner.temp }}/checks/receipt-screens/boot-receipt/**/*.png
+            ${{ runner.temp }}/checks/executor-screens/**/*.png
+          if-no-files-found: error
+          retention-days: 7
