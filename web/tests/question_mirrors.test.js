@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
+import { vouchedBy } from '../modules/question_presentation.js';
 import { NodeStub, fixture, frameBubble, layOut, laidOutFeed, turn } from './chat_decision_fixture.js';
 
 // The rows the producer emits (ouroboros/project_dialogue.py::project_question_pointer): complete
@@ -815,43 +816,61 @@ test('an earlier exact press check keeps the newer census proof and lifecycle', 
     } finally { fx.restore(); }
 });
 
-for (const intervening of ['named census', 'census gap', 'gap after omission', 'omission between gaps']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
+for (const intervening of ['named census', 'census gap', 'gap after omission', 'omission between gaps',
+    'full coverage returns', 'partial coverage returns', 'ordinary first omission']) test(`omission while an obsolete detail is pending: ${intervening}`, async () => {
     const reads = [];
     const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
     const sync = (rows, complete = true) => fx.decision.syncCurrentQuestions(rows, complete, Date.now(), nextRevisionOrder());
     const open = DETAIL(QUESTION(ROW.quiz_id, 'open'));
     try {
-        const gapFirst = intervening === 'omission between gaps';
-        fx.add(WAITING);
-        sync([], !gapFirst);
-        if (gapFirst) fx.add(WAITING);  // The detail is requested after the first gap has withdrawn proof.
+        const coverageReturns = intervening.endsWith('coverage returns');
+        const gapFirst = coverageReturns || intervening === 'omission between gaps';
+        const firstOmission = intervening === 'ordinary first omission';
+        const coverage = intervening === 'partial coverage returns'
+            ? vouchedBy({ current_questions_complete: false, current_questions_gaps: [{ task_id: ROW.task_id, quiz_id: 'another' }] })
+            : true;
+        if (firstOmission) fx.decision.appendQuestionPointer(WAITING, { stale: true });
+        else {
+            fx.add(WAITING);
+            sync([], !gapFirst);
+            if (gapFirst) fx.decision.appendActivityQuestion(WAITING, Date.now(), nextRevisionOrder());
+        }
         await turn();
         assert.equal(reads.length, 1, 'one exact detail is in flight');
+        if (gapFirst || firstOmission) assert.ok(options(fx.cards()[0]).every(button => button.disabled));
         if (intervening === 'named census') sync([WAITING]);
-        else if (!gapFirst) sync([], false);
-        sync([]);
-        sync([]);
-        const followUp = !gapFirst && intervening !== 'gap after omission';
-        if (!followUp) sync([], false);
+        else if (coverageReturns || (!gapFirst && !firstOmission)) sync([], false);
+        sync([], coverage);
+        sync([], coverage);
+        const lastIsGap = ['gap after omission', 'omission between gaps'].includes(intervening);
+        const followUp = !lastIsGap && !firstOmission;
+        if (lastIsGap) sync([], false);
         await turn();
         assert.equal(reads.length, 1, 'repeated omissions share the in-flight read');
         reads[0](open);
         await turn();
         const [card] = fx.cards();
-        if (intervening !== 'named census') {
+        if (firstOmission) {
+            // Known limitation without a prior gap: the initial detail can still re-enable a stale copy.
+            assert.equal(card.dataset.state, 'open', 'characterize the separate first-omission case');
+            assert.ok(!options(card)[0].disabled);
+        } else if (intervening !== 'named census') {
             assert.equal(card.dataset.state, 'unknown');
-            assert.ok(options(card)[0].disabled, 'the stale detail did not restore controls');
+            assert.ok(card.querySelector('.chat-quiz-comment').disabled && options(card).every(button => button.disabled),
+                'the stale detail did not restore controls');
             options(card)[0].click();
         }
         assert.equal(fx.calls.length, 0);
         assert.equal(reads.length, followUp ? 2 : 1, 'only an omission still vouched for gets a fresh detail at settlement');
         if (!followUp) return;
-        sync([]);
+        sync([], coverage);
         await turn();
         assert.equal(reads.length, 2, 'the fresh read serves subsequent omissions too');
         reads[1](open);
         await turn();
         assert.equal(fx.calls.length, 0, 'revalidation alone sends nothing');
+        assert.equal(fx.cards()[0].dataset.state, 'open');
+        assert.equal(reads.length, 2);
         options(fx.cards()[0])[0].click();
         await turn();
         assert.deepEqual(fx.calls.map(({ url, init }) => [url, init.method, JSON.parse(init.body).decision_id]),

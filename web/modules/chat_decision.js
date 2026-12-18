@@ -694,17 +694,17 @@ export function createChatDecision({
             }
             for (const view of [...mirrors.values()]) {
                 if (named.has(view.key) || beforeSource(source, view.source) || view.settling) continue;
+                const previousGap = previousIndex && !beforeSource(previousIndex.source, view.source)
+                    && !previousIndex.named.has(view.key) && !previousIndex.vouched(view.row.task_id, view.row.quiz_id);
                 if (vouched(view.row.task_id, view.row.quiz_id)) {
                     // Only a replaced record leaves on omission; other copies wait for their exact read.
                     if (view.row.quiz_state === 'superseded') retire(view);
-                    else if (view.proof || !view.revalidationPending) {
-                        // A repeated omission cannot outrun the exact read already checking it.
+                    else if (view.proof || !view.revalidationPending || (previousGap && !settledQuizState(view.row.quiz_state))) {
+                        // The first covered omission supersedes a gap; repeated omissions share its exact read.
                         view.source = source; view.proof = null; checking.delete(view.card);
                         if (!view.revalidationPending) revalidateMirror(view);
                     }
-                } else if (!view.revalidationPending || view.proof || !previousIndex
-                    || beforeSource(previousIndex.source, view.source) || previousIndex.named.has(view.key)
-                    || previousIndex.vouched(view.row.task_id, view.row.quiz_id)) {
+                } else if (!view.revalidationPending || view.proof || !previousGap) {
                     // Repeated gaps share the first withdrawal while its exact read is pending.
                     withholdMirror(view, source);
                 }
