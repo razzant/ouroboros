@@ -15,7 +15,7 @@ from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_byte
 from ouroboros.outcomes import collect_trace_refs
 from ouroboros.store_import import ensure_current_store
 from ouroboros.task_results import load_task_result, write_task_result
-from tests._store_shared import read_result, result_signature
+from tests._store_shared import read_result, release_store_handles, result_signature
 
 
 def _child(tmp_path, task_id="copyback"):
@@ -573,6 +573,7 @@ def test_owner_word_copies_do_not_return_while_the_terminal_replica_is_still_rea
     check(load_effective_task_result(parent, tid, materialize_artifacts=False), room_copy=distinct)
     headless.copy_child_task_result(parent, task)
     check(read_result(parent, tid), room_copy=distinct)
+    release_store_handles(child)  # Windows cannot move a directory with an open SQLite handle.
     child.rename(tmp_path / "retained-away-from-original-location")
     check(load_effective_task_result(parent, tid, materialize_artifacts=False), room_copy=distinct)
 
