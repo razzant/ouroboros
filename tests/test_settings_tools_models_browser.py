@@ -1532,27 +1532,37 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
             const edge = token('--scroll-fade-edge'), limit = token('--scroll-fade-limit');
             const depth = limit ? Math.min(edge, (page.offsetHeight - inset) * limit) : edge;
             const portTop = bounds.top + page.clientTop, portBottom = portTop + page.clientHeight;
-            return {portTop, portBottom, depth, below,
+            const maskBottom = bounds.top + page.offsetHeight - depth, padding = px(style.scrollPaddingBottom);
+            const fadingBottom = Math.min(portBottom, maskBottom) - padding;
+            return {portTop, portBottom, depth, below, maskBottom, fadingBottom,
                 top: Math.max(portTop, above ? bounds.top + inset + depth : portTop) + px(style.scrollPaddingTop),
-                bottom: Math.min(portBottom, below ? bounds.top + page.offsetHeight - depth : portBottom)
-                    - px(style.scrollPaddingBottom),
-                maskBottom: bounds.top + page.offsetHeight - depth};
+                bottom: below ? fadingBottom : portBottom - padding};
         };
         const observe = () => {
-            const {top, bottom, maskBottom, below} = edges();
+            const {top, bottom, maskBottom, fadingBottom, below} = edges();
             const rect = row.getBoundingClientRect(), status = row.querySelector('[data-model-save-state]');
             return {scrollTop: page.scrollTop, below, rowClear: rect.top >= top - 1 && rect.bottom <= bottom + 1,
                 bottomFade: page.hasAttribute('data-scroll-below'), rowPastMask: rect.bottom - maskBottom,
+                rowPastFadingBottom: rect.bottom - fadingBottom,
                 statusPastMask: status ? status.getBoundingClientRect().bottom - maskBottom : null,
                 status: status?.textContent};
         };
         const probe = window.__modelsReturn = {edges, observe};
-        // At capture, Settings has restored the list position; the Models reveal listener has yet to run.
+        // Back restores scroll, then focus. The scroller can already reveal keyboard focus before Models' shown event.
+        const focus = (event) => {
+            if (probe.opened && event.target === node && !page.hidden) {
+                probe.atFocus = {scrollTop: page.scrollTop, focusVisible: node.matches(':focus-visible')};
+            }
+        };
         const capture = (event) => {
-            if (event.detail?.place !== 'settings' || event.detail.path !== 'models' || page.hidden) return;
-            probe.restored = observe();
+            if (event.detail?.place !== 'settings') return;
+            if (event.detail.path === `models/role/${entry}`) probe.opened = true;
+            if (!probe.opened || event.detail.path !== 'models' || page.hidden) return;
+            probe.restored = {...observe(), atFocus: probe.atFocus};
+            page.removeEventListener('focusin', focus, true);
             window.removeEventListener('ouro:settings-page-shown', capture, true);
         };
+        page.addEventListener('focusin', focus, true);
         window.addEventListener('ouro:settings-page-shown', capture, true);
         const rect = row.getBoundingClientRect(), {portTop, portBottom, depth, maskBottom} = edges();
         // Main must be clear at a nonzero offset; Consciousness straddles the beginning of the lower mask.
@@ -1600,9 +1610,11 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
     expect(opener).to_be_focused()
     restored = page.evaluate("window.__modelsReturn.restored")
     assert restored and restored["status"] == "Not saved yet", restored
-    assert abs(restored["scrollTop"] - before["scrollTop"]) <= 1, (before, restored)
+    if not at_edge:
+        assert abs(restored["scrollTop"] - before["scrollTop"]) <= 1, (before, restored)
     assert models.evaluate(FITS) == {"page": 0, "doc": 0, "out": []}
-    geometry = note.evaluate("""node => {
+    geometry = note.evaluate("""async node => {
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
         const box = node.getBoundingClientRect(), actions = node.parentElement;
         const row = actions.parentElement, rowBox = row.getBoundingClientRect(), rowStyle = getComputedStyle(row);
         const sign = actions.querySelector('.ui-door-sign').getBoundingClientRect();
@@ -1628,8 +1640,11 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
     }""")
     assert all(geometry[key] for key in ("fits", "below", "end", "rowClear")), geometry
     if at_edge:
-        assert restored["below"] and restored["statusPastMask"] > 1, restored
-        assert geometry["scrollTop"] > restored["scrollTop"] + 1, (restored, geometry)
+        # Project the returned row and status back to the actual press position. Count both reveals together.
+        shift = geometry["scrollTop"] - before["scrollTop"]
+        needed = shift + geometry["rowPastFadingBottom"]
+        assert geometry["statusPastMask"] + shift > 1, (before, restored, geometry)
+        assert 1 < shift <= needed + 1, (before, restored, geometry)
     elif entry == "main":
         assert restored["rowClear"], restored
         assert abs(geometry["scrollTop"] - before["scrollTop"]) <= 1, (before, geometry)
@@ -1672,8 +1687,18 @@ def test_a_new_fallback_without_a_head_is_said_beside_add(both_engines_ui, width
     expect(add).to_be_enabled()
     expect(said).to_be_hidden()
     count = heads.count()
-    position = "button => [button.offsetLeft, button.offsetTop]"
-    before = add.evaluate(position)
+    # The arrival transform can change offsetParent. Use the same content origin in both frames, including after scroll.
+    geometry = """button => {
+        const origin = button.closest('.settings-page-body').getBoundingClientRect();
+        const add = button.getBoundingClientRect(), head = button.closest('.settings-card-head');
+        const band = head.getBoundingClientRect(), title = head.querySelector('.settings-card-title').getBoundingClientRect();
+        const label = head.querySelector('[data-add-status]'), status = label.getBoundingClientRect();
+        return {position: [add.left - origin.left, add.top - origin.top],
+            fitsStatus: status.width > 0 && status.height > 0 && label.scrollWidth <= label.clientWidth + 1
+                && status.left >= band.left - 1 && status.right <= band.right + 1
+                && status.top >= Math.max(title.bottom, add.bottom) - 1 && status.bottom <= band.bottom + 1};
+    }"""
+    before = add.evaluate(geometry)
     add.click()
     editor = settings_page(page, f"models/role/fallback/{count + 1}")
     _type_model(editor, "model-with-a-long-name")
@@ -1683,7 +1708,9 @@ def test_a_new_fallback_without_a_head_is_said_beside_add(both_engines_ui, width
     expect(said).to_be_visible()
     expect(heads).to_have_count(count)
     expect(add).to_be_enabled()
-    assert add.evaluate(position) == before
+    after = add.evaluate(geometry)
+    assert all(abs(a - b) <= 1 for a, b in zip(after["position"], before["position"])), (before, after)
+    assert after["fitsStatus"], after
     assert models.evaluate(FITS) == {"page": 0, "doc": 0, "out": []}
     # The same place opens as it was left; once clean it has nothing to say.
     add.click()
