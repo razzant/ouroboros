@@ -333,7 +333,8 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
         assert entry["auth"] == ("asset_lease" if entry["path"] in {'/api/widget-assets/{token}/{path:path}',
                                                                   '/api/widget-resources/{token}/{path:path}'} else
                                  "public" if entry["path"] in {"/api/health", "/auth/login", "/auth/logout",
-                                                               "/api/widget-bridge.js"} else "gate")
+                                                               "/api/widget-bridge.js", "/auth/mcp-client.json"}
+                                 else "gate")
         for body in [entry.get("request"), *entry.get("responses", {}).values()]:
             for name in (body or {}).get("schemas", []):
                 assert name in document["schemas"], (token, name)

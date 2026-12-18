@@ -259,6 +259,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/mcp/status` | read-only listing |
 | POST | `/api/mcp/refresh` | list and publish |
 | POST | `/api/mcp/sign-in` | sign-in steps |
+| GET | `/auth/mcp-client.json` | public MCP client document at `OUROBOROS_MCP_PUBLIC_BASE` (§7), else 404 |
 | POST | `/api/sign-in` | skill sign-in steps (§13) |
 | GET | `/api/sign-in/status` | read-only status (§13) |
 | POST | `/api/mcp/test` | draft probe, unpublished |
