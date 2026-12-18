@@ -1,5 +1,5 @@
 # Isolated manual qualification branch only. Never merge this workflow.
-name: Verify the final release repairs on Windows and Ubuntu
+name: Verify the replica move with the Windows test environment
 on:
   workflow_dispatch:
 permissions:
@@ -29,95 +29,7 @@ jobs:
       - name: Run the affected test modules and release checks
         shell: bash
         run: |
-          python -I -S scripts/safe_test.py --timeout 2300 -- python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=300 -rs  tests/test_copyback_terminal_files.py tests/test_store_connections.py
-  readers:
-    runs-on: ubuntu-latest
-    timeout-minutes: 82
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: dda5dceafad57a3ce83249ef321d204662dcb7ff
-      - name: Require the exact release revision
-        run: |
-          test "$(git rev-parse HEAD)" = "dda5dceafad57a3ce83249ef321d204662dcb7ff"
-          test "$(cat VERSION)" = "7.14.3"
-          git rev-parse HEAD
-      - uses: ./.github/actions/setup-python-env
-        with:
-          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
-          install-project: 'false'
-        id: setup_python
-      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
-      - name: Install UI smoke Chromium and WebKit
-        id: install_browsers
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
-        timeout-minutes: 20
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Check the translated release words and room flows
-        shell: bash
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
-        run: |
-          xvfb-run -a python -I -S scripts/safe_test.py --timeout 3160 -- env OUROBOROS_RUN_UI_SMOKE=1 python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m ui_browser tests/test_evolution_browser.py tests/test_floating_shell_browser.py::test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width tests/test_plan_room_read_browser.py::test_room_read tests/test_floating_shell_browser.py::test_the_room_bar_takes_presses_across_its_capsule_row
-      - name: Check the README tool call in the running app
-        if: ${{ !cancelled() }}
-        shell: bash
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
-        run: |
-          xvfb-run -a python -I -S scripts/safe_test.py --timeout 1100 -- env OUROBOROS_EXPECT_BROWSER_ENGINES=chromium python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" -m browser tests/test_batch1_consumers_browser.py::test_batch1_unknown_controls_and_tool_history_reach_the_real_spa
-  checks:
-    runs-on: ubuntu-latest
-    timeout-minutes: 46
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: dda5dceafad57a3ce83249ef321d204662dcb7ff
-      - name: Require the exact release revision
-        run: |
-          test "$(git rev-parse HEAD)" = "dda5dceafad57a3ce83249ef321d204662dcb7ff"
-          test "$(cat VERSION)" = "7.14.3"
-          git rev-parse HEAD
-      - uses: ./.github/actions/setup-python-env
-        with:
-          interpreter: shipped
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - name: Run the affected test modules and release checks
-        shell: bash
-        run: |
-          python -I -S scripts/safe_test.py --timeout 2300 -- python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=300 -rs  tests/test_available_subagents_runtime.py tests/test_benchmark_available_subagents.py tests/test_builtin_skill_source.py tests/test_chat_logs_ui.py tests/test_chat_model_choice.py tests/test_ci_windows_shards.py tests/test_config_extraction.py tests/test_consciousness_switch_words.py tests/test_copyback_terminal_files.py tests/test_delegate_continuation.py tests/test_delegate_continuation_sources.py tests/test_delegated_run_custody.py tests/test_development_cycle.py tests/test_devtools_benchmarks.py tests/test_direct_turn_phase_stall.py tests/test_free_storage_tool.py tests/test_memory_view_read_portions.py tests/test_packaging_sync.py tests/test_panic_recovery_selection.py tests/test_priced_response_consumers.py tests/test_processing_tier_choice.py tests/test_promote_stable.py tests/test_public_site_metadata.py tests/test_query_data_sql_phases.py tests/test_reasoning_binding_sends.py tests/test_release_proof.py tests/test_release_sync.py tests/test_review_continuation_author_bounds.py tests/test_review_continuation_offer.py tests/test_state_publication.py tests/test_store_connections.py tests/test_successor_start_choice.py tests/test_task_settings_snapshot.py tests/test_widgets_ui_static.py tests/test_work_owner_turn.py tests/test_work_projection_pause_producers.py
-  history:
-    runs-on: ubuntu-latest
-    timeout-minutes: 68
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: dda5dceafad57a3ce83249ef321d204662dcb7ff
-      - name: Require the exact release revision
-        run: |
-          test "$(git rev-parse HEAD)" = "dda5dceafad57a3ce83249ef321d204662dcb7ff"
-          test "$(cat VERSION)" = "7.14.3"
-          git rev-parse HEAD
-      - uses: ./.github/actions/setup-python-env
-        with:
-          interpreter: shipped
-          install-project: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - name: Confirm the complete keyless room scenarios
-        shell: bash
-        run: |
-          python -I -S scripts/safe_test.py --timeout 3060 -- env OUROBOROS_E2E_DEEP=mock python -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=900 -rs -o addopts="" tests/system_e2e/test_new_chat_after_unitless_length_refusal.py tests/system_e2e/test_system_scenarios_w7.py
+          # Follow up job 154923684092. A bare child python resolved to the base interpreter without pytest.
+          runner="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
+          "$runner" -c "import sys,pytest,sqlite3; print(sys.executable, sys.version, pytest.__version__, sqlite3.sqlite_version)"
+          "$runner" -I -S scripts/safe_test.py --timeout 2300 -- "$runner" -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=300 -rs  tests/test_copyback_terminal_files.py tests/test_store_connections.py
