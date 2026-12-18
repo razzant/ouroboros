@@ -957,6 +957,7 @@ def test_a_spawn_that_fails_after_a_clean_pass_names_no_earlier_child(data, monk
     written = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
     assert [(row["phase"], row["lane"], row.get("pid"), row["exception_class"]) for row in written] == [
         ("failed", "checkpoint", None, "OSError")], written
+    assert not unit.unsettled(), "a launch whose spawn raised is no longer in flight: an update door must not wait for it"
 
 
 def _child_main(monkeypatch, *argv):
@@ -1061,10 +1062,10 @@ def test_a_failed_dialogue_child_does_not_hide_the_next_ordinary_look_refusal(tm
     def busy_ordinary(*_args, **_kwargs):
         raise store.StoreBusy("held", **refusal)
 
-    def spawn(_root, _repo, _purpose, *, args):
+    def spawn(_root, _repo, _purpose, *, args, **_kw):
         assert args == ("--dialogue-only",)
         raw = b'{"status":"failed","jobs":{"dialogue_import":{"state":"failed","items":0}}}'
-        return SimpleNamespace(pid=123, returncode=1, stdout=io.BytesIO(raw), wait=lambda: 1)
+        return SimpleNamespace(pid=123, returncode=1, stdout=io.BytesIO(raw), wait=lambda: 1, poll=lambda: 1)
 
     monkeypatch.setattr(dialogue_store, "present", lambda _root: True)
     monkeypatch.setattr(maintenance_jobs, "job", read_job)
@@ -1298,3 +1299,141 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     assert wake["arrival"] != before["arrival"]
     maintenance.run_job(data, "custody_trash")
     assert maintenance_jobs.job(data, maintenance_retirement.JOB) == wake
+
+
+# ---- the update door's hold and handoff (server.py binds the writer gate; razzant/ouroboros#5681) ----
+
+def _checkpoint_due(monkeypatch, due=lambda *_a: True):
+    monkeypatch.setitem(maintenance.FACT_FIRST, "wal_checkpoint", lambda root: True)
+    monkeypatch.setitem(maintenance.JOBS, "wal_checkpoint", (due, maintenance.JOBS["wal_checkpoint"][1]))
+
+
+def test_the_update_hold_reserves_no_look_keeps_it_owed_and_the_release_dispatches_it_once(data, monkeypatch):
+    """While the update door holds launches a lane reserves no ordinary look and the look stays owed, so the first
+    tick after the release dispatches it, once. The terminal Stop stays one-way under an open door."""
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    spawns, held = [], [True]
+    report = json.dumps({"status": "completed", "jobs": {"wal_checkpoint": {"state": "pending", "items": 1}}}).encode()
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job",
+                        lambda root, repo, purpose, **kw: spawns.append(kw["args"]) or _FakeChild(report))
+    unit = maintenance.MaintenanceChild("checkpoint")
+    unit._held = lambda: held[0]
+    assert not unit.tick(data, REPO, owed_only=True) and unit.owed() and unit._thread is None and spawns == []
+    held[0] = False
+    assert unit.tick(data, REPO, owed_only=True)
+    unit._thread.join(10)
+    assert spawns == [("--lane", "checkpoint")] and not unit.owed()
+    assert not unit.tick(data, REPO, owed_only=True), "nothing is owed after the one dispatched look"
+    unit.request()
+    unit.stop()
+    assert not unit.tick(data, REPO) and spawns == [("--lane", "checkpoint")], "Stop is not a hold: nothing reopens it"
+
+
+def test_a_lane_reading_job_facts_when_the_door_closes_starts_no_child_and_is_not_waited_for(data, monkeypatch):
+    """The door closes its gate first and reads the slots afterwards: a lane already in its look meets the closed
+    gate before it can spawn, so the handoff does not wait for that thread, and the refused look is owed again."""
+    import threading
+
+    from tests.test_evidence_packs import REPO
+
+    looking, release, held, spawns = threading.Event(), threading.Event(), [False], []
+
+    def due(*_a):
+        looking.set()
+        assert release.wait(10)
+        return True
+
+    _checkpoint_due(monkeypatch, due)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *_a, **_kw: spawns.append(1))
+    unit = maintenance.MaintenanceChildren()
+    unit.bind_hold(lambda: held[0])
+    assert unit.checkpoint.tick(data, REPO) and looking.wait(10)
+    held[0] = True
+    assert unit.settle(0) == [] and unit.checkpoint._thread.is_alive(), "a lane thread in its look is not waited for"
+    release.set()
+    unit.checkpoint._thread.join(10)
+    assert spawns == [] and unit.checkpoint.owed()
+
+
+def test_a_launch_admitted_before_the_door_closed_is_named_until_it_publishes_then_ends_its_own_child(data, monkeypatch):
+    """A launch that passed its check before the closure is in flight: the handoff names its lane, and the child it
+    publishes meanwhile is ended by its own lane in the publication hook and recorded as yielded, not unknown."""
+    import threading
+
+    from tests.test_evidence_packs import REPO, _FakeChild
+
+    (data / "logs").mkdir(exist_ok=True)
+    spawning, publish, held, child = threading.Event(), threading.Event(), [False], _FakeChild(b"")
+
+    def spawn(root, repo, purpose, **kw):
+        spawning.set()
+        assert publish.wait(10)
+        kw["on_spawn"](child)  # what spawn_supervised does right after Popen, before any custody I/O
+        return child
+
+    _checkpoint_due(monkeypatch)
+    monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
+    unit = maintenance.MaintenanceChildren()
+    unit.bind_hold(lambda: held[0])
+    assert unit.checkpoint.tick(data, REPO) and spawning.wait(10)
+    held[0] = True
+    assert unit.settle(0) == ["checkpoint"], "a launch in flight is named although no child is published yet"
+    publish.set()
+    unit.checkpoint._thread.join(10)
+    assert child.killed.is_set() and unit.settle(0) == [] and unit.checkpoint.owed()
+    rows = [json.loads(line) for line in (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(row["phase"], row["exit_code"]) for row in rows] == [("yielded", -9)], rows
+
+
+def test_the_handoff_asks_every_lane_before_waiting_and_names_the_child_that_does_not_end(monkeypatch):
+    """Every published child is asked to end before the first wait, one window serves all lanes, and a child whose
+    handle reports no exit leaves its lane named. Lane threads are not part of the question."""
+    from ouroboros import platform_layer
+
+    class Child:
+        def __init__(self, ends):
+            self.ends, self.asked = ends, False
+
+        def poll(self):
+            return -9 if self.asked and self.ends else None
+
+    asked, looks = [], []
+
+    def ask(process):  # a double: no signal may reach a made-up pid
+        asked.append(process)
+        process.asked = True
+
+    monkeypatch.setattr(platform_layer, "kill_process_tree", ask)
+    unit = maintenance.MaintenanceChildren()
+    quick, stubborn = Child(True), Child(False)
+    unit.ordinary._process, unit.promotion._process = quick, stubborn
+    unsettled = maintenance.MaintenanceChild.unsettled
+    monkeypatch.setattr(maintenance.MaintenanceChild, "unsettled", lambda lane: looks.append(len(asked)) or unsettled(lane))
+    assert unit.settle(0.2) == ["promotion"]
+    assert asked == [quick, stubborn] and set(looks) == {2}, "both children were asked before the first look at either"
+    stubborn.ends = True
+    assert unit.settle(0) == [] and asked == [quick, stubborn], "a child that ended is not asked again"
+
+
+def test_the_boot_only_dialogue_call_waits_out_the_update_hold_without_reading(data, monkeypatch):
+    """A providerless boot has no supervisor tick to re-offer a look: its one dialogue call is reserved even while the
+    update door holds, waits in its own loop without touching a store, and runs after the release."""
+    import threading
+
+    from ouroboros import dialogue_store
+    from tests.test_evidence_packs import REPO
+
+    held, reads, done = [True], [], threading.Event()
+    monkeypatch.setattr(dialogue_store, "present", lambda _root: reads.append(1) or True)
+    monkeypatch.setattr(maintenance_jobs, "job", lambda *_a, **_kw: {})
+    monkeypatch.setattr(maintenance, "_dialogue_due", lambda *_a: False)
+    unit = maintenance.MaintenanceChild("ordinary")
+    unit._held = lambda: held[0]
+    assert unit.tick(data, REPO, after_dialogue=done.set)
+    assert not done.wait(0.4) and reads == []
+    held[0] = False
+    assert done.wait(10) and reads == [1]
+    unit._thread.join(10)

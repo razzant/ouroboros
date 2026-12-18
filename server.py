@@ -1173,6 +1173,7 @@ async def lifespan(app):
 
     finalizer_started(body_stop)
     set_assisted_admission_generation(serving=True, body_stop=body_stop)
+    server_boot.bind_maintenance_hold()  # before the first maintenance look, on every door (providerless included)
     store_switch.when_ready(lifespan_drive_root, _dialogue, _after_extensions)  # never on this thread: it starts the coordinator next
 
     # --- the boot coordinator's steps, in the order the lifespan ran them before it served ---

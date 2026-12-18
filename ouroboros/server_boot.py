@@ -129,6 +129,15 @@ def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
     child.tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
 
 
+def bind_maintenance_hold() -> None:
+    """The serving root's maintenance lanes start no child while this server's update door is closed: they read
+    the writer gate's process-local fact, so the maintenance module (also the child's own) imports no pool."""
+    from ouroboros.maintenance import child
+    from supervisor.workers import repo_writer_gate_held
+
+    child.bind_hold(repo_writer_gate_held)
+
+
 def resume_peer_replies(root: pathlib.Path) -> None:
     """Once boot recovery reconciled their producers (``server_maintenance._run_startup_task_recovery``, on either
     boot path): the replies a restart left owed to linked Ouroboroses, from their addressed records only

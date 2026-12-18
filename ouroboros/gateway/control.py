@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict
 
 from starlette.requests import Request
@@ -666,7 +667,7 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 
 
 def _stop_repo_writers(reason: str) -> list[str]:
-    """Close new writers, drain in-process turns, then prove the pool stopped."""
+    """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
     from supervisor.workers import (
         close_repo_writer_admission,
@@ -675,15 +676,18 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission,
     )
 
-    import uuid
-
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
     close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = drain_repo_writers()
+    blocked = [f"active:{label}" for label in drain_repo_writers()]
+    if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
+        from ouroboros.maintenance import child as maintenance
+        from ouroboros.runtime_limits import REPO_WRITER_DRAIN_SEC
+
+        blocked = [f"maintenance:{lane}" for lane in maintenance.settle(REPO_WRITER_DRAIN_SEC)]
     if blocked:
         open_repo_writer_admission()
-        return [f"active:{label}" for label in blocked]
+        return blocked
     from supervisor import workers as worker_state
     from supervisor import restart_retention as returns
 
@@ -901,8 +905,6 @@ def _stash_local_work_fenced(
 
     The writer fence is already closed. The pre-stash marker binds this archive
     and this stash attempt so a crash can return the work without guessing."""
-    import uuid as _uuid
-
     from ouroboros.git_observation import git_directory_scan_warning
     from supervisor.git_ops import git_capture
     from supervisor.git_ops_rescue import checked_update_rescue, ignored_transition_refusal
@@ -914,7 +916,7 @@ def _stash_local_work_fenced(
     )
     from supervisor.update_recovery import stash_recovery_details
 
-    attempt_id = _uuid.uuid4().hex[:12]
+    attempt_id = uuid.uuid4().hex[:12]
     tx = {
         "phase": "stashing_local_work",
         "pre_update_sha": base_sha,
@@ -1110,9 +1112,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         owner_chat_id = int(st.get("owner_chat_id") or 0)
     except (TypeError, ValueError):
         owner_chat_id = 0
-    import uuid as _uuid
-
-    task_id = "update_assisted_merge_" + _uuid.uuid4().hex[:8]
+    task_id = "update_assisted_merge_" + uuid.uuid4().hex[:8]
     prior_attempt_ref = existing_failed_update_ref(target_sha, not_at=base_sha)
     tx.update({
         "phase": "materializing_assisted",
@@ -1361,8 +1361,6 @@ def _apply_replace_recovery_fenced(
     expected_base_sha: str,
     expected_target_sha: str,
 ) -> JSONResponse:
-    import uuid
-
     from ouroboros.store_switch import HistoryHandoff, switch_or_reset
     from supervisor.git_ops import (
         BRANCH_DEV,

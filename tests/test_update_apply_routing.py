@@ -1094,13 +1094,18 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
     ({"state": "stopped", "cleanup_dispatched": False}, True),
 ])
 def test_writer_fence_order(monkeypatch, service, blocked):
+    import ouroboros.maintenance as maintenance
     import ouroboros.process_custody as process_custody
     import ouroboros.tools.services as services
+    import supervisor.restart_retention as returns
     import supervisor.workers as workers
 
-    calls = []
+    calls, capture = [], returns.capture_update_returns
     monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    # The server's own maintenance yields after the direct drain and before anything is captured or stopped.
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: calls.append("yield") or [])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *a, **kw: calls.append("capture") or capture(*a, **kw))
     monkeypatch.setattr(
         workers,
         "kill_workers_for_update",
@@ -1124,7 +1129,7 @@ def test_writer_fence_order(monkeypatch, service, blocked):
     )
 
     assert control._quiesce_repo_writers("test") == (["service:test"] if blocked else [])
-    assert calls == ["close", "drain", "kill_workers", "kill_services", "quiesce_custody"]
+    assert calls == ["close", "drain", "yield", "capture", "kill_workers", "kill_services", "quiesce_custody"]
 
 
 def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
@@ -1144,6 +1149,26 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
 
     assert blockers == ["active:direct_chat"]
     assert calls == ["close", "drain", "open"]
+
+
+def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
+    """A helper of the server that will not end costs this one attempt: the gate reopens with no return captured,
+    no handoff prepared and no worker touched (razzant/ouroboros#5681)."""
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+    from ouroboros.runtime_limits import REPO_WRITER_DRAIN_SEC
+
+    calls = []
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: calls.append("open"))
+    monkeypatch.setattr(maintenance.child, "settle", lambda window: calls.append(("yield", window)) or ["promotion"])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *_a, **_kw: calls.append("capture"))
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kwargs: calls.append("kill") or [])
+
+    assert control._quiesce_repo_writers("test") == ["maintenance:promotion"]
+    assert calls == ["close", "drain", ("yield", REPO_WRITER_DRAIN_SEC), "open"]
 
 
 def test_durable_assisted_tx_keeps_pending_tasks_behind_the_writer_gate(
