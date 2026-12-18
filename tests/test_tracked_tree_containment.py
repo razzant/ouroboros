@@ -645,6 +645,31 @@ def test_an_unmeasured_dead_root_stays_unconfirmed(registry, monkeypatch):
     assert shell_process.unsettled_tracked_children()["pids"] == [424242]
 
 
+def test_windows_browser_smoke_checks_escapes_but_cleans_only_job_members(monkeypatch):
+    from ouroboros import process_overload
+    from tests import test_tracked_chromium_smoke as smoke
+
+    # The old parent of 5 had the same PID as today's command. Its children are still running.
+    rows = {2: (1, "run-driver"), 3: (2, "our-profile"), 4: (3, "--type=renderer"),
+            5: (1, "old system process"), 6: (5, "unrelated child"), 7: (2, "unnamed helper")}
+    job, members, sent = object(), {2, 3, 4, 7}, []
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    monkeypatch.setattr(smoke, "_process_rows", lambda: rows)
+    monkeypatch.setattr(process_overload, "_in_job", lambda pid, handle: handle is job and pid in members)
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: f"win-filetime:{pid}")
+    monkeypatch.setattr(smoke, "_gone", lambda *_: False)
+    monkeypatch.setattr(platform_layer, "force_kill_pid", sent.append)
+    tree = smoke._tree(1, "our-profile", job)
+    assert set(smoke._outliving(tree, 0)) == members
+    smoke._end_leftovers(tree)
+    assert set(sent) == members
+    for pid in (2, 3, 4):
+        members.remove(pid)
+        with pytest.raises(AssertionError, match="outside the command's Job"):
+            smoke._tree(1, "our-profile", job)
+        members.add(pid)
+
+
 @pytest.mark.parametrize(("birth", "current", "signals"), [
     ("born", "born", [424242]), ("born", "reused", []), ("", "born", []), ("born", "", []),
 ])
