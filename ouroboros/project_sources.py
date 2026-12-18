@@ -486,9 +486,11 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
     A worktree at the selected root is left alone, even if Git finds its
     metadata in a parent. Its HEAD must resolve to a commit when the caller
     explicitly requests a snapshot. Returns
-    ``(error, skipped_sensitive)``: error "" on success."""
+    ``(error, skipped_sensitive)``: error "" on success. An unconfirmed work
+    process raises ``WorkDomainUnsettled``; its effect may have happened."""
+    from ouroboros import work_domain
+
     try:
-        from ouroboros import work_domain
         from ouroboros.git_observation import git_output_line
         from ouroboros.workspace_admission import matches_git_root
 
@@ -557,10 +559,12 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
         git("-c", "user.name=Ouroboros", "-c", "user.email=ouroboros@local",
             "commit", "-q", "--allow-empty", "-m", "ouroboros: attach snapshot", timeout=120, check=True)
         return "", skipped
+    except work_domain.WorkDomainUnsettled:
+        raise
     except subprocess.CalledProcessError as exc:
         output = (exc.stderr or exc.stdout or b"").decode("utf-8", "replace").strip()
         return (output or str(exc))[:300], []
-    except Exception as exc:  # noqa: BLE001 — attach must fail typed, not raise
+    except Exception as exc:  # noqa: BLE001 — preserve the reported snapshot failure
         return f"{type(exc).__name__}: {exc}", []
 
 

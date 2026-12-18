@@ -1209,11 +1209,14 @@ def test_project_save_keeps_the_picker_address(tmp_path, monkeypatch, project_pi
         assert saved == before
 
 
-def test_project_create_reports_unsettled_workspace_before_registration(tmp_path, monkeypatch, project_picker_request):
+@pytest.mark.parametrize("init_git", [False, True])
+def test_project_create_reports_unsettled_workspace_before_registration(
+    tmp_path, monkeypatch, project_picker_request, init_git,
+):
     import asyncio
     import json
 
-    from ouroboros import workspace_admission
+    from ouroboros import project_sources, workspace_admission
     from ouroboros.gateway.projects import api_projects_create
     from ouroboros.projects_registry import get_project
     from ouroboros.work_domain import WorkDomainUnsettled
@@ -1225,10 +1228,109 @@ def test_project_create_reports_unsettled_workspace_before_registration(tmp_path
     def unsettled(*args, **kwargs):
         raise WorkDomainUnsettled("Git check has not confirmed exit")
 
+    snapshots = []
+
+    def take_snapshot(path, *, warnings):
+        snapshots.append(path)
+        return "", []
+
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", take_snapshot)
     monkeypatch.setattr(workspace_admission, "validate_project_workspace", unsettled)
-    reply = asyncio.run(api_projects_create(Request("POST", {"id": "picker", "path": str(picked.resolve())})))
-    assert reply.status_code == 503 and "has not confirmed exit" in json.loads(reply.body)["error"]
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": init_git,
+    })))
+    error = json.loads(reply.body)["error"]
+    assert reply.status_code == 503 and "has not confirmed exit" in error
+    assert ("Check the folder before trying again. A local Git snapshot may already exist." in error) is init_git
+    assert snapshots == ([picked.resolve()] if init_git else [])
     assert get_project(data, "picker") is None
+
+
+def test_project_create_reports_unsettled_git_snapshot_before_registration(tmp_path, monkeypatch, project_picker_request):
+    import asyncio
+    import json
+
+    from ouroboros import work_domain, workspace_admission
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.projects_registry import get_project
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    commands = []
+
+    def run_git(argv, **kwargs):
+        commands.append(argv)
+        assert kwargs["cwd"] == str(picked.resolve())
+        if "commit" in argv:
+            raise work_domain.WorkDomainUnsettled("Git commit has not confirmed exit")
+        if "--git-dir=." in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository: '.'\n")
+        if "--show-toplevel" in argv:
+            return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository (or any parent): .git\n")
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("unsettled snapshot reached final validation")
+
+    monkeypatch.setattr(work_domain, "run", run_git)
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", unexpected_check)
+    reply = asyncio.run(api_projects_create(Request("POST", {
+        "id": "picker", "path": str(picked.resolve()), "init_git": True,
+    })))
+    assert [i for i, command in enumerate(commands) if "commit" in command] == [len(commands) - 1]
+    error = json.loads(reply.body)["error"]
+    assert reply.status_code == 503 and "Git commit has not confirmed exit" in error
+    assert "Check the folder before trying again. A local Git snapshot may already exist." in error
+    assert get_project(data, "picker") is None
+
+
+@pytest.mark.parametrize("phase", ["read", "before_clear", "before_choose", "after_choose"])
+def test_project_folder_reports_unsettled_check_at_its_write_boundary(
+    tmp_path, monkeypatch, project_picker_request, phase,
+):
+    import asyncio
+    import json
+
+    from ouroboros import workspace_admission
+    from ouroboros.gateway.projects import api_project_folder
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.work_domain import WorkDomainUnsettled
+
+    Request, data = project_picker_request
+    picked = tmp_path / "picked"
+    picked.mkdir()
+    path = str(picked.resolve())
+    already_bound = phase in {"read", "before_clear"}
+    create_project(data, "picker", working_dir=path if already_bound else "")
+    current = asyncio.run(api_project_folder(Request("GET")))
+    assert current.status_code == 200
+    expected = json.loads(current.body)["folder"]["expected"]
+    before = get_project(data, "picker")
+    checks = 0
+
+    def check(folder, **kwargs):
+        nonlocal checks
+        assert pathlib.Path(folder) == picked.resolve()
+        checks += 1
+        if phase == "after_choose" and checks == 1:
+            return picked.resolve()
+        raise WorkDomainUnsettled("Git check has not confirmed exit")
+
+    monkeypatch.setattr(workspace_admission, "validate_project_workspace", check)
+    body = {"action": "clear" if phase == "before_clear" else "choose", "expected": expected, "path": path}
+    reply = asyncio.run(api_project_folder(Request("GET" if phase == "read" else "POST", body)))
+    payload = json.loads(reply.body)
+    if phase == "after_choose":
+        assert checks == 2
+        assert reply.status_code == 200 and payload["folder"] is None
+        assert "Git check has not confirmed exit" in payload["folder_error"]
+        assert payload["receipt"]["new"]["working_dir"] == get_project(data, "picker")["working_dir"] == path
+    else:
+        assert checks == 1
+        assert reply.status_code == 503
+        assert payload == {"error": "Project folder could not be checked: Git check has not confirmed exit"}
+        assert get_project(data, "picker") == before
 
 
 def test_project_create_counts_exclusions_in_the_capped_snapshot_receipt(tmp_path, monkeypatch, project_picker_request):

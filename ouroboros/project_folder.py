@@ -56,6 +56,7 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str]:
     if not folder:
         return (NONE, "") if "no_folder" in row else (UNSET, "")
     from ouroboros.project_sources import temporary_copy_refusal
+    from ouroboros.work_domain import WorkDomainUnsettled
     from ouroboros.workspace_admission import WorkspaceRootError, unavailable_workspace_address, validate_project_workspace
 
     try:
@@ -65,6 +66,8 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str]:
         except WorkspaceRootError as exc:
             absent = unavailable_workspace_address(folder, system_repo_dir=repo_dir, drive_root=drive_root)
             return (MISSING if absent else UNUSABLE), "; ".join(part for part in (str(exc), temporary) if part)
+    except WorkDomainUnsettled:
+        raise  # the check found no settled state from which to offer a repair
     except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
         return UNUSABLE, f"{folder} cannot be examined: {type(exc).__name__}: {exc}"
     return (UNUSABLE, temporary) if temporary else (USABLE, "")
@@ -126,7 +129,7 @@ def folder_view(drive_root: Any, project_id: Any, *, repo_dir: Any, row: Optiona
     """One room's folder choice and what was observed of it now; ``None`` for no active Project.
 
     ``actions`` are the changes this state offers (none for a folder in place); ``expected`` is the
-    word ``change_folder`` compares. Reads one registry row, one folder and the queue's publication."""
+    word ``change_folder`` compares. An unsettled work-domain check raises rather than offering actions."""
     row = _active_row(drive_root, project_id) if row is None else row
     if row is None:
         return None
@@ -205,12 +208,14 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     ``changed`` (the row moved while this wrote). Nothing is written on a refusal. The folder is
     validated as an attach is: it exists, is no temporary host copy, and keeps Ouroboros's own
     repository and data apart; a folder the filesystem will not let it examine is invalid too.
+    An unsettled work-domain check before the write raises ``WorkDomainUnsettled``.
     With ``from_picker`` the validated address must still match the displayed ``path`` exactly.
     ``actor`` is ``owner`` or ``ouroboros:<task id>``; ``lock_wait_sec`` bounds the wait for the registry writer."""
     from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
     from ouroboros.project_sources import TemporaryCopyRefused, validate_attach_path
     from ouroboros.projects_registry import update_project
     from ouroboros.utils import append_jsonl, utc_now_iso
+    from ouroboros.work_domain import WorkDomainUnsettled
     from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
     row = _active_row(drive_root, project_id)
@@ -236,6 +241,8 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
                     error = str(exc)
                 else:
                     error = picker_path_refusal(path, resolved, from_picker=from_picker)
+        except WorkDomainUnsettled:
+            raise
         except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
             error = f"{path} cannot be examined: {type(exc).__name__}: {exc}"
         if error:
@@ -248,7 +255,11 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
         saved = update_project(drive_root, row["id"], admission_basis=project_admission_basis(row["id"], row),
                                lock_wait_sec=lock_wait_sec, **updates)
     except ProjectAdmissionError as exc:
-        return _refused("changed", str(exc), folder_view(drive_root, row["id"], repo_dir=repo_dir))
+        try:
+            current_view = folder_view(drive_root, row["id"], repo_dir=repo_dir)
+        except WorkDomainUnsettled:
+            current_view = None  # the refusal still stands without a fresh view
+        return _refused("changed", str(exc), current_view)
     except TemporaryCopyRefused as exc:  # the writer's own durable-folder check has the last word
         return _refused("invalid_folder", str(exc), view)
     if saved is None:

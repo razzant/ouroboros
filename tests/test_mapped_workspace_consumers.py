@@ -32,6 +32,8 @@ def mapped(tmp_path, monkeypatch, request):
     executor = {"type": "docker_exec", "container_name": "work", "path_mappings": [
         {"host_path": str(source), "backend_path": target} for source, target in mounts
     ]}
+    if getattr(request, "param", None) == "network-none":
+        executor["network"] = "none"
     policy.write_text(json.dumps({"version": 1, "execution": {"executor": executor}}), encoding="utf-8")
     monkeypatch.delenv(deployment_policy.GENERATION_ENV, raising=False)
     monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
@@ -314,6 +316,104 @@ def test_a_bound_cwd_starts_in_the_admitted_folder_or_not_at_all(mapped, monkeyp
     shared.mkdir()
     result = workspace_executor.execute(ctx, ["pwd"], shared, 30)
     assert result.returncode == 0 and launches() == [["/work/shared", "work"]]
+
+
+@pytest.mark.parametrize("consumer", ["shell", "service"])
+def test_stale_bound_folder_is_refused_before_process_preflight(mapped, monkeypatch, consumer):
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tools import services, shell, shell_outputs
+    from ouroboros.tools.tool_context import ToolContext
+
+    folder = mapped.folder
+    folder.mkdir()
+    ctx = ToolContext(repo_dir=mapped.REPO_DIR, drive_root=mapped.DRIVE_ROOT,
+                      workspace_root=folder, workspace_mode="external")
+    binding = build_resolved_resource_binding(ctx, operation=consumer, process_cwd="")
+    assert binding.target_path == folder
+    other = folder.parent / "other"
+    other.mkdir()
+    folder.rmdir()
+    folder.symlink_to(other, target_is_directory=True)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Process preflight used the stale folder binding")
+
+    if consumer == "shell":
+        monkeypatch.setattr(shell, "_resolve_git_root", unexpected)
+        text = shell._run_shell(ctx, ["pwd"], _resolved_binding=binding)
+    else:
+        monkeypatch.setattr(shell_outputs, "_prepare_declared_output_context", unexpected)
+        text = services._start_service(ctx, ["true"], outputs=["report.txt"], _resolved_binding=binding)
+    assert "SHELL_CWD_BLOCKED" in text
+    assert f"the selected folder {folder} is unusable (not a directory)" in text
+
+
+@pytest.mark.parametrize("mapped", ["network-none"], indirect=True)
+@pytest.mark.parametrize("consumer", ["command", "service"])
+@pytest.mark.parametrize("state", ["intact", "missing", "replaced", "other-cwd"])
+def test_managed_launch_rechecks_selected_cwd_after_network_inspect(mapped, monkeypatch, consumer, state):
+    from ouroboros import tool_custody, work_domain, workspace_executor
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._workspace_executor_shared import fake_docker_cli
+
+    folder, other = mapped.folder, mapped.folder.parent / "other"
+    folder.mkdir()
+    other.mkdir()
+    cwd = other if state == "other-cwd" else folder
+    address = work_domain.exact_mapped_address(cwd)
+    ctx = ToolContext(repo_dir=mapped.REPO_DIR, drive_root=mapped.DRIVE_ROOT, task_id="network-check",
+                      workspace_root=folder, workspace_mode="external")
+    calls, confirmed = [], []
+    inspect = ["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}", "work"]
+
+    def docker(cmd, *_args, **_kwargs):
+        calls.append(cmd)
+        if cmd == inspect:
+            assert folder.is_dir() and not folder.is_symlink()
+            if state != "intact":
+                folder.rmdir()
+            if state == "replaced":
+                folder.symlink_to(other, target_is_directory=True)
+            return subprocess.CompletedProcess(cmd, 0, stdout="none\n", stderr="")
+        if cmd[:5] == ["docker", "exec", "--workdir", address, "work"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        assert cmd[:3] == ["docker", "exec", "work"]
+        if cmd[-1].startswith("case "):
+            return subprocess.CompletedProcess(cmd, 0, stdout="completed", stderr="")
+        if cmd[-1].startswith("rm -f -- "):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        assert f"cd {address} || exit $?; " in cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, stdout="4321\n", stderr="")
+
+    fake_docker_cli(monkeypatch, docker)
+    monkeypatch.setattr(tool_custody, "external_handoff", lambda kind: lambda: confirmed.append(kind))
+    monkeypatch.setattr(workspace_executor, "_SERVICES", {})
+    monkeypatch.setattr(workspace_executor, "_service_state", lambda _record: "exited")
+
+    def launch():
+        if consumer == "command":
+            return workspace_executor.execute(ctx, ["pwd"], cwd, 30)
+        return workspace_executor.start_service(
+            ctx, name="web", cmd=["true"], host_cwd=cwd, cwd_root="active_workspace",
+            readiness={}, outputs=[], before_outputs={},
+        )
+
+    if state in {"missing", "replaced"}:
+        gap = "missing" if state == "missing" else "not a directory"
+        with pytest.raises(work_domain.WorkDomainRefused, match=rf"is unusable \({gap}\)") as refused:
+            launch()
+        assert refused.value.process_not_started
+        assert calls == [inspect]
+        assert confirmed == ["workspace_process" if consumer == "command" else "backend_service"]
+        assert not workspace_executor._SERVICES
+    else:
+        result = launch()
+        assert calls[0] == inspect and calls.count(inspect) == 1
+        if consumer == "command":
+            assert result.stdout == "ok\n" and result.backend_trace["cwd"] == address
+            assert calls[1][:5] == ["docker", "exec", "--workdir", address, "work"]
+        else:
+            assert len(calls) == 2 and result["backend_cwd"] == address and result["backend_pid"] == "4321"
 
 
 def test_child_inherits_the_direct_chats_address_even_if_the_folder_changes(mapped):

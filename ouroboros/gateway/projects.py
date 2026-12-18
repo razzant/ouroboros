@@ -15,7 +15,8 @@ from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from ouroboros.gateway._helpers import (
-    UTF8JSONResponse, json_exception, request_drive_root, request_profile_scope, request_repo_dir, run_sync_to_completion,
+    UTF8JSONResponse, json_error, json_exception, request_drive_root, request_profile_scope, request_repo_dir,
+    run_sync_to_completion,
 )
 from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
 
@@ -329,20 +330,22 @@ async def api_projects_create(request: Request) -> JSONResponse:
             error = error or picker_path_refusal(attach_path, resolved, from_picker=from_picker)
             if error:
                 return JSONResponse({"error": error}, status_code=400)
-            if bool(body.get("init_git")):
-                # The explicit choice may create a standalone repository inside
-                # an existing one. Validate that resulting worktree geometry.
-                init_error, init_git_skipped = await asyncio.to_thread(attach_snapshot_init, resolved, warnings=init_git_warnings)
-                if init_error:
-                    return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
+            init_git = body.get("init_git") is True
             try:
+                if init_git:
+                    # The explicit choice may create a standalone repository inside
+                    # an existing one. Validate that resulting worktree geometry.
+                    init_error, init_git_skipped = await asyncio.to_thread(
+                        attach_snapshot_init, resolved, warnings=init_git_warnings)
+                    if init_error:
+                        return JSONResponse({"error": f"init_git failed: {init_error}"}, status_code=400)
                 resolved = await asyncio.to_thread(
                     validate_project_workspace, resolved, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
                 )
             except WorkspaceRootError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             except WorkDomainUnsettled as exc:
-                return JSONResponse({"error": f"Project folder could not be checked: {exc}"}, status_code=503)
+                return _folder_check_unavailable(exc, snapshot_requested=init_git)
             if error := picker_path_refusal(attach_path, resolved, from_picker=from_picker):
                 return JSONResponse({"error": error}, status_code=400)
             working_dir, provenance = str(resolved), "attached"
@@ -502,9 +505,19 @@ async def api_project_delete(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+def _folder_check_unavailable(exc: OSError, *, snapshot_requested: bool = False) -> JSONResponse:
+    error = f"Project folder could not be checked: {exc}"
+    if snapshot_requested:
+        error = f"{error.rstrip('.')}. Check the folder before trying again. A local Git snapshot may already exist."
+    return json_error(error, 503)
+
+
 async def api_project_folder(request: Request) -> JSONResponse:
     """GET/POST /api/projects/{project_id}/folder — the room's working folder as ``project_folder`` sees it,
-    or one change of it by the owner. A refusal answers its typed ``reason_code``; nothing was written."""
+    or one change of it by the owner. A refusal names its ``reason_code``; an unsettled inspection
+    before writing answers 503 without presenting a folder state."""
+    from ouroboros.work_domain import WorkDomainUnsettled
+
     try:
         from ouroboros import project_folder
         from ouroboros.gateway.project_folder_contracts import ProjectFolderRequest
@@ -539,6 +552,8 @@ async def api_project_folder(request: Request) -> JSONResponse:
         view = outcome["view"]  # the change stands even when the look after it failed
         return JSONResponse({"folder": view, "receipt": outcome["receipt"],
                              **({"folder_error": outcome["view_error"]} if view is None else {})})
+    except WorkDomainUnsettled as exc:
+        return _folder_check_unavailable(exc)
     except Exception as exc:
         return json_exception(exc)
 

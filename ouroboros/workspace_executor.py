@@ -20,7 +20,8 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import Any, Callable
 
 from ouroboros.docker_process_observer import proc_observer_function as _docker_proc_observer_function
 from ouroboros.execution_domain import _network_none, managed_executor_ref
@@ -34,6 +35,7 @@ from ouroboros.platform_layer import (
     request_process_tree_kill,
     scrub_repo_from_pythonpath, subprocess_new_group_kwargs,
 )
+from ouroboros.tool_access_roots import refuse_unusable_launch_folder
 from ouroboros.tool_custody import invocation_binding
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.workspace_executor_paths import (  # noqa: F401 — public compatibility surface
@@ -125,10 +127,9 @@ def _work_cwd(ctx: Any, executor: ExecutorRef, cwd: Any) -> tuple[pathlib.Path, 
     spelling = work_domain.work_spelling(cwd) if executor.managed else ""
     if not spelling:
         return None
-    from ouroboros.tool_access_roots import refuse_unusable_launch_folder
-
-    refuse_unusable_launch_folder(ctx, pathlib.Path(spelling))
-    return pathlib.Path(spelling), work_domain.container_path(spelling)
+    host_cwd = pathlib.Path(spelling)
+    refuse_unusable_launch_folder(ctx, host_cwd)
+    return host_cwd, work_domain.container_path(spelling)
 
 
 def execute(
@@ -165,9 +166,12 @@ def execute(
             drive_root=drive_root, local_env=candidate_env, stop=stop, memory=memory,
             env_overlay=env_overlay, started=started, **({"target_env": target_env} if target_env else {}),
         )
-    return _execute_docker(executor, cmd, backend_cwd, timeout_sec, drive_root=drive_root, stop=stop,
-                           **({"target_env": overlay_env(candidate_env or {}, target_env), "replace_env": True}
-                              if candidate_env is not None else {"target_env": target_env} if target_env else {}))
+    return _execute_docker(
+        executor, cmd, backend_cwd, timeout_sec, drive_root=drive_root, stop=stop,
+        target_env=overlay_env(candidate_env, target_env) if candidate_env is not None else target_env,
+        replace_env=candidate_env is not None,
+        prepare=partial(refuse_unusable_launch_folder, ctx, cwd_path) if work and executor.network == "none" else None,
+    )
 
 
 def _system_repo_dir() -> str | None:
@@ -199,9 +203,11 @@ def overlay_env(base: "dict[str, str]", env_overlay: "dict[str, str] | None") ->
     return env
 
 
-def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None, **kwargs: Any) -> "tuple[subprocess.Popen, Any]":
+def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None,
+                      prepare: Callable[[], None] | None = None, **kwargs: Any) -> "tuple[subprocess.Popen, Any]":
     """Start ``cmd`` under the Pause gate after its external duty is retained (``tool_custody``); ``admit()``, when
     given, is the caller's last word inside that gate, just before the Popen (a command's absolute deadline).
+    ``prepare()`` rechecks the selected cwd after waits, outside the Pause gate.
 
     Returns ``(proc, confirmed)``: only the caller's later receipt discharges the duty. A start
     that returned no process discharges it at once; an OS refusal is ``process_not_started``."""
@@ -211,6 +217,7 @@ def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None, **kwargs:
     confirmed = external_handoff(kind)
     proc = None
     try:
+        prepare is not None and prepare()
         with operation_start():
             admit is not None and admit()
             try:
@@ -314,6 +321,7 @@ def _execute_docker(
     target_env: "dict[str, str] | None" = None,
     replace_env: bool = False,
     stop: Any = None,
+    prepare: Callable[[], None] | None = None,
 ) -> ExecutorResult:
     from ouroboros.tools.shell_process import communicate_or_stop
 
@@ -342,6 +350,7 @@ def _execute_docker(
     proc, confirmed = _handed_off_popen(
         "workspace_process",
         docker_cmd,
+        prepare=prepare,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -966,6 +975,7 @@ def start_service(
         proc = _submit_service_command(
             ["docker", "exec", *[part for alias in aliases.values() for part in ("--env", alias)],
              executor.container_name, "sh", "-lc", shell],
+            prepare=partial(refuse_unusable_launch_folder, ctx, work[0]) if work and executor.network == "none" else None,
             # Target PATH/DOCKER_HOST/LD_PRELOAD must not reconfigure the host
             # CLI. Only inert aliases cross this hop; values stay out of argv.
             **({"env": {**os.environ, **{aliases[key]: value for key, value in target_env.items()}}} if target_env else {}),
