@@ -26,13 +26,13 @@ Mechanism: ARCHITECTURE §13 and §6 "Skills and extensions". Enforcement: `test
 
 ### Capability placement
 
-Skills survive core updates untouched; private core edits need re-merging. For any new capability, whoever asks (owner, user or myself):
+Weigh the best current combination and proposed change for the same user against lasting cost. Ease or control can count before a complaint: a terminal command may not help a browser user.
 
-- Offer the lowest sufficient rung first, even if the request names core: setting → existing skill (installed or offered by a connected source via `skill_search`) → arrangement of existing pieces → declarative contribution (`contributes`) → skill code (routes, tools, providers, page modules) → core seam. Build higher only if the informed requester keeps it.
-- Before adopting a catalog skill, inspect it with `skill_search(id=...)`: propose first (in chat or via `escalate`) when adoption crosses owner-owned stakes (a `review` source triggering paid review, required keys or sign-ins, background processes/presence, or an unsolicited suggestion), and install directly with a clear report when explicitly asked or when a lightweight keyless `trusted` skill directly serves the task.
+- Whoever asks, even for core, offer the lowest rung delivering that gain: setting → existing skill (installed or found via `skill_search`) → arrangement of existing pieces → declarative contribution (`contributes`) → skill code (routes, tools, providers, page modules) → core seam. Go higher only at the informed requester's choice.
+- Before adopting a catalog skill, inspect it (`skill_search(id=...)`). Propose first in chat or `escalate` on owner stakes (paid `review`, keys, sign-in, background processes, presence or unsolicited suggestions). Otherwise install and report when explicitly asked or for a lightweight keyless `trusted` skill serving the task.
 - Core is open for extension, closed for features: keep seams and shared floors (draft, Send/authorship, device leases and native permissions, host-owned sessions/cognition, service sign-in custody, Panic/recovery). Vendor- or feature-specific core code is a defect unless the plan names the floor it implements.
 - Ship new seams with their first real consumer in one change (no consumer-shaped seam); core consumes contracts, never skill names. Mint shared provider contracts (speech, realtime …) only when multiple providers are plausible, consumers need not care which runs and core owns selection; fallbacks are never silent.
-- Self-evolving installs turn wishes into skills and upstream missing seams as PRs rather than private core patches.
+- On self-evolving installs prefer skills (they survive updates); upstream missing seams as PRs to avoid re-merging private core edits.
 
 Judgment, not a gate. Review: CHECKLISTS Plan row 6, `capability_placement` (advisory). Mechanisms: CREATING_SKILLS "Contributing controls and speech engines" / "Declaring a place, tool effects and an icon"; CLIENT_CONTRACT §11.
 

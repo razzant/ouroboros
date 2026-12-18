@@ -92,6 +92,53 @@ def _participant(h, task_id="task-1"):
     return ask, ask["participants"][0]
 
 
+def test_a_hot_plan_refusal_keeps_the_prompt_page_after_clearing_its_pending_token(plan_session, monkeypatch):
+    from ouroboros import delegate_custody, delegate_pending, dialogue_store
+    from ouroboros.review_session_custody import review_claim_failure
+    from ouroboros.tools import plan_ask, plan_dialogue
+
+    h = plan_session
+    ctx = h.make_ctx()
+    ctx.current_chat_id = 1
+    marker = "ROOM_DECISION " * 1_200
+    dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": marker})
+    # The engine first advertises a tighter text limit at dispatch, after layout.
+    monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
+    sends = []
+    checkpoint = plan_ask.checkpoint_participant
+
+    def unexpected_body(*_args):
+        pytest.fail("the Plan checkpoint read the full saved POST body")
+
+    def checkpoint_without_body(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(delegate_pending, "request_body", unexpected_body)
+            return checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(plan_ask, "checkpoint_participant", checkpoint_without_body)
+
+    def refuse(_self, _thread, request, *, idempotency_key):
+        _, seat = _participant(h)
+        recorded = delegate_custody.invocation_record(h.drive, idempotency_key)
+        sends.append((seat["room_delivery"], recorded["work_order_source_request"], request["prompt"]))
+        raise review_claim_failure("engine_claim_refused", "The claim closed before binding a run", {
+            "status": "refused", "cost_kind": "unknown"})
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", refuse)
+    _write(ctx, ask=["s2"])
+    seat = _settled(h, "failed")
+    assert len(sends) == 1 and not h.engine.runs, seat
+    [(layout, recorded, prompt)] = sends
+    assert layout["conversation_inline_rows"] == 0 and layout["prepared_inline_rows"] == 1  # already at POST
+    assert recorded["turn_sources"]["prompt"] and "ROOM_DECISION" not in prompt
+    assert seat["status"] == "failed" and seat["failure_code"] == "engine_claim_refused"
+    assert seat["prompt_paged"] is True and not seat.get("delegated_run_id")
+    assert seat["room_delivery"]["conversation_inline_rows"] == 0
+    assert seat["room_delivery"]["prepared_inline_rows"] == 1
+    assert "0 of 1 conversation rows inline" in _call(ctx)[0]
+
+
 def _eventually(read, ok, what):
     """The released-reply hook settles and publishes on its own thread."""
     deadline = time.monotonic() + 60
@@ -151,6 +198,13 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
     ctx = h.make_ctx()
     _write(ctx)  # the real plan_task record, without a paid ask yet
     if not busy_checkpoint:  # a legacy neighbor is only needed for the first case
+        from ouroboros import dialogue_store
+        from ouroboros.tools import plan_dialogue
+
+        ctx.current_chat_id = 1
+        dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": "ROOM_DECISION " * 1_200})
+        monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
+        monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
         h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
 
     class WorkerLost(BaseException):
@@ -163,6 +217,8 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         ask, seat = _participant(h)
         if not busy_checkpoint:
             assert not ask["participants"][1].get("pending_invocation_id")
+            assert seat["room_delivery"]["conversation_inline_rows"] == 0
+            assert seat["room_delivery"]["prepared_inline_rows"] == 1
         assert seat.get("pending_invocation_id") == idempotency_key
         observed.update(seat)
         return start(self, *args, idempotency_key=idempotency_key, **kwargs)
@@ -245,16 +301,32 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
                                    facts={"status": "pending", "operation_id": "", "pending_invocation_id": ""})
     assert (_participant(h)[1]["operation_id"], _participant(h)[1]["pending_invocation_id"]) == (seat["operation_id"], token)
 
-    # Seed the pre-checkpoint shape only for s3: a retained prompt/operation is not an invocation address.
+    # Simulate two old writers: s2 kept the token but not the pre-POST layout correction; s3 never bound a token.
     def legacy_neighbor(row):
         record = json.loads(json.dumps(row["plan_record"]))
         saved_ask = next(a for a in record["asks"] if a["ask_id"] == ask["ask_id"])
+        first = saved_ask["participants"][0]
+        first.pop("prompt_paged")
+        first["room_delivery"]["conversation_inline_rows"] = first["room_delivery"].pop("prepared_inline_rows")
+        first.update(http_status=413, transport_status="http_error", settlement_deferred=True)
         legacy = next(p for p in saved_ask["participants"] if p["seat_id"] == "s3")
         legacy.pop("checkpoint_required")
         legacy["operation_id"] = "unbound-old-operation"
         return {**row, "plan_record": record}
 
     task_store.patch_document(h.drive, "task-1", legacy_neighbor)
+    from ouroboros import review_operation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_operation, "controller_state", lambda _identity: "dead")
+        pending_reads = _observe(patch, {"runId": "run-1", "summary": {"state": "running"}})
+        text, result = _call(h.make_ctx())
+    _, pending = _participant(h)
+    assert result.status == "ok" and "0 of 1 conversation rows inline" in text
+    assert pending["status"] == "pending" and pending["settlement_deferred"] is True
+    assert pending["room_delivery"]["prepared_inline_rows"] == 1
+    assert (pending["http_status"], pending["transport_status"]) == (413, "http_error")
+    assert pending_reads == [("handshake",), ("get_run", "run-1"), ("close",)]
     reads = _observe(monkeypatch, _terminal_detail(CLEAN))
     text, result = _call(h.make_ctx())
     assert result.status == "ok", text

@@ -188,7 +188,7 @@ async def run_plan_review_slots(
     retry_key: str = "",
     reconciliation_identity: Optional[dict] = None,
     release_at_dispatch: bool = False,
-    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
     reserved_operations: Optional[Dict[str, str]] = None,
 ) -> list[dict]:
     """ONE ``ReviewRequest`` fanned across the named participants through the substrate.
@@ -263,7 +263,7 @@ async def run_plan_review_slots(
 
 
 def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, operation_id: str, token: str,
-                           *, retry_key: str = "") -> None:
+                           *, retry_key: str = "", prompt_paged: bool = False) -> None:
     """Address this initial seat's durable invocation before its external turn is sent; refused (nothing is sent)
     when the ask number now names another dispatch than ``retry_key``."""
     from ouroboros import plan_record
@@ -272,6 +272,7 @@ def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_i
     plan_record.update_participant(root, task_id, ask_id=ask_id, seat_id=seat_id, checkpoint=True, retry_key=retry_key, facts={
         "operation_id": operation_id, "pending_invocation_id": token, "review_controller": controller_identity(),
         "operation_state": "pending_dispatch", "late_result_pending": True,
+        **({"prompt_paged": True} if prompt_paged else {}),
     })
 
 
@@ -359,7 +360,18 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
             and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
         return None  # without its outcome, a reserved address proves neither a send nor a loss while its dispatcher may live
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
-        return None  # still running or deferred to its controller
+        if actor.get("operation_id") != participant["operation_id"]:
+            return None
+        usage = actor.get("usage") or {}
+        delivery = {}
+        if ((participant.get("room_delivery") or {}).get("conversation_inline_rows")
+                and _actor_prompt_paged(usage, slot_is_session(slot))):
+            delivery["prompt_paged"] = True
+        if (run := str(usage.get("delegated_run_id") or "")) and run != str(participant.get("delegated_run_id") or ""):
+            delivery["delegated_run_id"] = run  # this operation's verified run binding outdates its start's diagnostic
+        elif usage.get("engine_claim") == "unknown" and actor.get("error"):
+            delivery["error"] = actor["error"]  # a recorded cause can precede the engine's decision
+        return {"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None
     return _plan_row_from_actor(actor, slot)
 
 
@@ -375,6 +387,12 @@ def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
     facts["failure_details"] = dict(details) if isinstance(details, dict) else {}
     return {key: value if key in {"http_status", "failure_details"} else str(value or "")
             for key, value in facts.items()}
+
+
+def _actor_prompt_paged(usage: dict, session: bool) -> bool:
+    from ouroboros.review_session_usage import prompt_page_delivery
+
+    return bool(prompt_page_delivery(usage.get("review_source_delivery")) if session else usage.get("native_initial_source"))
 
 
 def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
@@ -422,6 +440,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
             or (HOST_FILE_READ_UNOBSERVED if session else HOST_FILE_READ_ASSEMBLED)
         ),
         **({"room_read_coverage": coverage} if (coverage := _room_read_coverage(usage)) else {}),
+        **({"prompt_paged": True} if _actor_prompt_paged(usage, session) else {}),
         "text": text,
         "error": error or None,
         "prompt_ref": actor.get("prompt_ref") or {},
@@ -531,11 +550,13 @@ _PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state",
 # Receipts the substrate produced for this seat (absent when it produced none): the applied
 # account, the engine's resolved model, the room-read coverage and the host's read attestation.
 _PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
-                             "room_read_coverage", "host_file_read_attestation")
+                             "room_read_coverage", "host_file_read_attestation", "prompt_paged")
 
 
 def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Project the actor's receipts, or a pending read gap with only the facts it observed."""
+    if row.get("delivery_only"):
+        return {**row, "status": "pending"}
     if row.get("operation_state") == "custody_lost" and row.get("failure_code") == UNREAD_OUTCOME:
         # An unread outcome supplies no new metadata, reply or cost. Keep the facts of the original send.
         return {**{key: row[key] for key in ("operation_id", "operation_state", "late_result_pending", "error", "failure_code")},
@@ -783,9 +804,9 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     # Only api_chat rows are sized: a RETRIEVING (agent_session) row's model id is an opaque
     # harness target, not a provider route (`reviewer_window.reviewer_route(session=True)`), and
     # the review organ's convention (triad: "session rows are not constrained by this pack")
-    # is that such a row is never fit-excluded — it retrieves with its own tools. Its inline
-    # conversation is fitted only to an owner-asserted `reviewer:<slot>` window
-    # (`plan_dialogue.dialogue_slot_inputs`); without one the host invents no window.
+    # is that such a row is never fit-excluded — it retrieves with its own tools. Only its inline
+    # conversation is fitted (`plan_dialogue.dialogue_slot_inputs`). A missing window or engine
+    # bound keeps the session inline ceiling, a layout and no claim about the model.
     api_slots = [slot for slot in slots if not slot_retrieves(slot)]
     api_models = [str(getattr(slot, "model", "") or "") for slot in api_slots]
     limits = per_slot_input_token_limits(

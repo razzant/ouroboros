@@ -12,7 +12,6 @@ from ouroboros.config import runtime_setting
 from ouroboros.model_wait import monotonic_now
 
 from dataclasses import asdict, replace
-from functools import partial
 import copy
 import logging
 import pathlib
@@ -332,7 +331,7 @@ class ReviewCoordinator:
         )
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
-            bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+            bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
             reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
@@ -405,7 +404,10 @@ class ReviewCoordinator:
             # delegated start, recovery and settlement rows.
             if bind_pending_invocation is not None:
                 # The caller's callback belongs to this wave, not to the shared ToolContext.
-                checkpoint = partial(bind_pending_invocation, slot.slot_id, operation_id)
+                def checkpoint(token: str) -> None:
+                    # The physical worker holds the exact prepared start. Carry the page with the
+                    # token into the same checkpoint, without a second, fallible custody read.
+                    bind_pending_invocation(slot.slot_id, operation_id, token, retry_state.pop("paged_invocation", None) == token)
             with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
                 return self._run_slot(
                     request,
@@ -896,7 +898,7 @@ def run_review_request(
     drive_root: pathlib.Path | None = None,
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
-    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
+    bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
     reserved_operations: Dict[str, str] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool

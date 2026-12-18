@@ -38,6 +38,7 @@ from ouroboros.model_wait import TaskModelWait, control_probe_requires_current, 
 # Seat gaps are built by the seat-outcome owner; their names stay importable here.
 from ouroboros.review_seat_outcome import UNREAD_OUTCOME, row_gap_actor as _row_actor, unread_outcome_actor  # noqa: F401
 from ouroboros.review_seat_outcome import raise_review_read_contention, read_gap, read_review_producer_receipt
+from ouroboros.review_session_usage import recorded_source_delivery, recovered_producer_usage
 from ouroboros.utils import utc_now_iso
 from ouroboros.store import StoreBusy
 
@@ -946,9 +947,10 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
         frozen_tokens = recorded_invocation_tokens(row)
         if frozen_tokens and frozen_tokens != {token}:
             raise ValueError("recorded pending invocation mismatch")
+        invocation = None
         if str(getattr(slot.route, "value", slot.route)) == "agent_session":
             from ouroboros.review_session_custody import validate_producer_invocation
-            validate_producer_invocation(root, token, expected, payload, outcome, error_source=suffix == "error")
+            invocation = validate_producer_invocation(root, token, expected, payload, outcome, error_source=suffix == "error")
         if outcome.get("operation_id") != operation or outcome.get("slot_id") != slot.slot_id:
             raise ValueError("producer actor identity mismatch")
         # The outcome is stamped before its failure is logged; this verified operation's row holds the receipt (#1578).
@@ -956,7 +958,7 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
             outcome.get("error_event_logged") or row.get("error_event_logged"))})
         message = payload.get("message")
         actor.raw_text = str(message.get("content") or "") if isinstance(message, dict) else ""
-        actor.usage = dict(payload.get("usage") or {})
+        actor.usage = recovered_producer_usage(payload, invocation)
         actor.prompt_ref = prompt_ref or None
         actor.response_ref = {**refs, "redaction": manifest["redaction"]} if "redaction" in manifest else refs
         if request.surface == "plan_review":
@@ -1205,15 +1207,16 @@ def stopped_review_start(root: Any, *, task_id: str, root_task_id: str, surface:
 
 def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, operation_id: str,
                               *, controller_known: bool = True, usage_ctx: Any = None, lookup_only: Any = None,
-                              decide_claim: bool = False, prompt_ref: Optional[dict] = None,
+                              decide_claim: bool = False, delivery_status: Any = None, prompt_ref: Optional[dict] = None,
                               raise_source_busy: bool = False) -> Tuple[Any, str]:
     """Attach to a verified seat: only a terminal run or exact closure settles it; missing history proves nothing.
-    An unknown controller may still bind a run. Open rows keep their own service gap and lookup-only fence."""
+    An unknown controller may still bind a run. Open rows keep their own service gap and lookup-only fence; a start
+    left unresolved names the transport status its verified producer recorded (``delivery_status``), never a bound one."""
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
-    from ouroboros.review_session_custody import pending_claim_observation
-    from ouroboros.review_session_usage import bound_run_pending, join_service_gap
+    from ouroboros.review_session_custody import pending_claim_observation, with_transport_status
+    from ouroboros.review_session_usage import bound_run_pending, join_pending_source_delivery
 
     if recorded_binding_conflicts(row.get("recovery_binding"), review_operation_binding(request, slot, operation_id)):
         return _row_actor(slot, operation_id, row, state="custody_lost",
@@ -1233,8 +1236,8 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "root_task_id": (request.reconciliation_identity or {}).get("root_task_id") or request.task_id}, recorded_invocation_tokens(row)):
         return _row_actor(slot, operation_id, row, state="custody_lost",
                           reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
-    if observed := pending_claim_observation(root, request, slot, row, operation_id, record, decide=decide_claim,
-                                             usage_ctx=usage_ctx, prompt_ref=prompt_ref, raise_source_busy=raise_source_busy):
+    if observed := pending_claim_observation(root, request, slot, row, operation_id, record, decide=decide_claim, usage_ctx=usage_ctx,
+                                             prompt_ref=prompt_ref, raise_source_busy=raise_source_busy, delivery_status=delivery_status):
         return observed
     gap = recorded_source_delivery(record) if record is not None and record.get("state") != "failed_definite" else {}
     if record is not None and record.get("state") == "started" and record.get("run_id"):
@@ -1243,34 +1246,27 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
         return (observed, COLLECTED) if observed is not None else (
             bound_run_pending(_frozen_actor(row, slot), record["run_id"], gap, lookup_only=bool(lookup_only)), DEFERRED)
     if not controller_known:
-        return join_service_gap(lookup_only or _frozen_actor(row, slot), gap), DEFERRED
+        return join_pending_source_delivery(lookup_only or _frozen_actor(row, slot), gap), DEFERRED
     if record is None:
         return _row_actor(slot, operation_id, row, state="custody_lost", reason=(
             "No durable start request was found for this reviewer; the custody history cannot prove "
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
-        return _row_actor(slot, operation_id, row, state="not_dispatched",
-                          reason="The daemon definitively refused this reviewer's start."), NEVER_DISPATCHED
-    actor = lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=(
-        "A start was requested but no run was ever bound to it; its outcome stays unknown and it is never re-posted."))
+        actor = _row_actor(slot, operation_id, row, state="not_dispatched",
+                           reason="The daemon definitively refused this reviewer's start.")
+        # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
+        from ouroboros.review_session_usage import prompt_page_delivery
+
+        if page := prompt_page_delivery(recorded_source_delivery(record)):
+            actor.usage["review_source_delivery"] = page
+        return actor, NEVER_DISPATCHED
+    actor = with_transport_status(lookup_only or _row_actor(slot, operation_id, row, state="custody_lost", reason=(
+        "A start was requested but no run was ever bound to it; its outcome stays unknown and it is never re-posted.")), delivery_status)
     actor.operation_state = "custody_lost"  # no worker to wait for; final collection can still close this as unknown
     # Only the seat's own token and the retained exact body let its review's collection replay it.
     if (lookup_only or recorded_invocation_tokens(row)) and isinstance(record.get("request"), dict) and record["request"]:
         actor.usage["custody_state"] = START_UNBOUND
-    return join_service_gap(actor, gap), UNAVAILABLE
-
-
-def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
-    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
-    work-order source request kept them, its ``strict_model`` decision and ``service_gap`` code; never a live catalog's."""
-    from ouroboros.workspace_preflight import preparation_failure
-
-    recorded = invocation.get("work_order_source_request")
-    recorded = recorded if isinstance(recorded, dict) else {}
-    strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
-    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
-                "strict_model": strict_model if isinstance(strict_model, dict) else None}
-    return {key: copy.deepcopy(value) for key, value in delivery.items() if value}
+    return join_pending_source_delivery(actor, gap), UNAVAILABLE
 
 
 def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_id: str, invocation: dict,
@@ -1408,8 +1404,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         usage["effort_resolution"] = observed["effort_resolution"]
     # Requested identity comes only from this paid invocation, never live settings
     # or the summary's request echoes. Absent final-attempt facts stay unknown.
-    delivery = recorded_source_delivery(invocation)
-    if delivery:
+    if delivery := recorded_source_delivery(invocation):
         usage["review_source_delivery"] = delivery
     usage.update(applied_profile=observed.get("profile_id", ""),
                  applied_access=str(summary.get("effectiveAccess") or ""))
@@ -1523,8 +1518,9 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
     earlier_pending |= bool(recovered and (recovered.usage or {}).get("earlier_answer_read_pending"))
     if earlier_pending or lookup_only or ((decide_claim or state != "alive") and slot.route == "agent_session"):
         return _observe_delegated_review(root, request, slot, row, operation_id, lookup_only=lookup_only, prompt_ref=prompt_ref,
+                                         delivery_status=getattr(recovered, "http_status", None),
                                          controller_known=earlier_pending or state != "unknown", usage_ctx=usage_ctx,
-                                         raise_source_busy=raise_source_busy, **({"decide_claim": True} if decide_claim else {}))
+                                         raise_source_busy=raise_source_busy, decide_claim=decide_claim)
     if state in {"alive", "unknown"}:
         return _frozen_actor(row, slot), DEFERRED  # another process owns or may own this worker
     return _row_actor(slot, operation_id, row, state="custody_lost", reason=(

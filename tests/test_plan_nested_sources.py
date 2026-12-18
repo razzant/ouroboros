@@ -204,7 +204,8 @@ def test_a_first_ask_reaches_a_writable_thread_seat_through_the_coordinator(harn
     """#4195 review: the real plan ask, coordinator, freeze and thread-turn assembly in one pass, the engine a double.
     The seat's copy holds outer edits and the recorded gitlink, never an unregistered repository's files; its
     instructions name what was left out and where this ask's exhibits are, whose bytes are exactly the retained ones;
-    the long prompt is paged into the copy; the author's indexes and shared info/exclude stay as they were."""
+    the long prompt is paged whole to the task's own store, read at its absolute path, and nothing of it lands in the
+    copy or the project; the author's indexes and shared info/exclude stay as they were."""
     from ouroboros import delegate_custody as custody
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
@@ -237,8 +238,15 @@ def test_a_first_ask_reaches_a_writable_thread_seat_through_the_coordinator(harn
     recorded = custody.invocation_record(harness.drive, key)["work_order_source_request"]["plan_attachments"]
     assert [(saved["sha256"], saved["status"], Path(saved["path"])) for saved in recorded] == [
         (row["ref"]["sha256"], "ready", _delivered(told, row["ref"])) for row in rows]
-    paged = re.search(r"\.review-drive/\S+?\.txt", prompt).group(0)
-    assert paged not in exhibits and "public selection B" in files[paged].decode("utf-8")
+    pointer = re.search(r"sha256 `([0-9a-f]{64})`\.\nRead the file `([^`]+)` with your file tools", prompt)
+    assert pointer, prompt[:600]
+    digest, paged = pointer.groups()
+    page, store = Path(paged), (harness.drive / "task_results" / "artifacts" / ctx.task_id).resolve()
+    assert page.is_absolute() and page.resolve().is_relative_to(store)
+    assert page.name == f"review-turn-prompt-{digest}.txt"
+    raw = page.read_bytes()
+    assert sha256(raw).hexdigest() == digest and "public selection B" in raw.decode("utf-8")
+    assert not any(Path(name).name == page.name or content == raw for name, content in files.items())
     assert _author_state(p, project.app) == project.before and not (p / ".review-drive").exists()
 
 
