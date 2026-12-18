@@ -169,23 +169,210 @@ def test_late_ledger_publication_revises_existing_receipt_after_transaction(tmp_
     assert load_task_result(tmp_path, "root")["swarm_receipt"] == after
 
 
-def test_late_settlement_replaces_unknown_cost_of_same_attempt(tmp_path):
+def _count_tree_reads(monkeypatch):
+    from ouroboros import swarm_receipt_sources
+
+    tree_inputs = swarm_receipt_sources.tree_inputs
+    roots = []
+
+    def count(root, root_id, **kwargs):
+        roots.append(root_id)
+        return tree_inputs(root, root_id, **kwargs)
+
+    monkeypatch.setattr(swarm_receipt_sources, "tree_inputs", count)
+    return roots
+
+
+@pytest.mark.parametrize("actor", ["root", "child"])
+def test_late_settlement_replaces_unknown_cost_of_same_attempt(tmp_path, monkeypatch, actor):
     from ouroboros.usage_store import hold
 
-    write_task_result(tmp_path, "root", "completed")
+    if actor == "root":
+        write_task_result(tmp_path, "root", "completed")
+    else:
+        write_task_result(tmp_path, "root", "completed", root_task_id="root", metadata={"root_task_id": "other"})
+        write_task_result(tmp_path, "child", "completed", root_task_id="root", parent_task_id="root")
     receipt.publish(tmp_path, "root")
+    reads = _count_tree_reads(monkeypatch)
     previous = None
     for state in ("reserved", "dispatched", "unresolved", "settled"):
+        reads.clear()
         fields = {"attempt_id": "late-api", "kind": "attempt", "state": state,
-                  "task_id": "root", "root_task_id": "root", "provider": "test", "model": "test/model"}
+                  "task_id": actor, "root_task_id": "root", "provider": "test", "model": "test/model"}
         if state == "settled":
             fields.update(cost_usd=0.4, cost_final=True, settle_reason="late_receipt")
         with hold(tmp_path) as txn:
             previous = txn.write(fields, previous)
         result = load_task_result(tmp_path, "root")["swarm_receipt"]
-        assert len(result["cost"]["attempts"]) == 1
+        assert reads == ["root"]  # for a child, the real writer notified both IDs after this commit
+        [attempt] = result["cost"]["attempts"]
+        assert (attempt["attempt_id"], attempt["task_id"], attempt["cost_final"]) == (
+            "late-api", actor, state == "settled")
         assert result["cost"]["total_usd"] == (0.4 if state == "settled" else None)
-    assert receipt.publish(tmp_path, "root") == result
+    reads.clear()
+    receipt.usage_changed(tmp_path, [actor, "root"])
+    assert reads == ["root"] and load_task_result(tmp_path, "root")["swarm_receipt"] == result
+
+
+@pytest.mark.parametrize("fault", ["publish_once", "publish_twice", "usage_read_once", "tree_read_once"])
+def test_usage_refresh_keeps_the_next_alias_and_commit_after_failure(tmp_path, monkeypatch, fault):
+    from ouroboros import swarm_rollup, task_store, usage_store
+    from ouroboros.store import StoreBusy
+    from ouroboros.usage_accounting import record_subscription_session
+
+    write_task_result(tmp_path, "root", "completed")
+    write_task_result(tmp_path, "child", "completed", root_task_id="root", parent_task_id="root")
+    with usage_store.hold(tmp_path):
+        pass
+    before = receipt.publish(tmp_path, "root")
+    reads = _count_tree_reads(monkeypatch)
+    patch = task_store.patch_document
+    hold = usage_store.hold
+    patch_failures = {"publish_once": 1, "publish_twice": 2}.get(fault, 0)
+    read_failure = fault == "usage_read_once"
+
+    def patch_receipt(*args, **kwargs):
+        nonlocal patch_failures
+        if patch_failures:
+            patch_failures -= 1
+            raise StoreBusy("publication held", reason="contention")
+        return patch(*args, **kwargs)
+
+    def hold_ledger(*args, **kwargs):
+        nonlocal read_failure
+        if read_failure and reads and kwargs.get("write") is False:  # tree inputs, after admission and COMMIT
+            read_failure = False
+            raise usage_store.UsageLockUnavailable("ledger read held", reason="contention")
+        return hold(*args, **kwargs)
+
+    if fault == "tree_read_once":
+        rollup = swarm_rollup.rollup_from_document
+
+        tree_failure = True
+
+        def read_tree(row):
+            nonlocal tree_failure
+            if tree_failure and reads == ["root"]:
+                tree_failure = False
+                raise OSError("fan-out witness unavailable")
+            return rollup(row)
+
+        monkeypatch.setattr(swarm_rollup, "rollup_from_document", read_tree)
+
+    monkeypatch.setattr(task_store, "patch_document", patch_receipt)
+    monkeypatch.setattr(usage_store, "hold", hold_ledger)
+    actors = {"drive_root": tmp_path, "route": "codex", "task_id": "child", "root_task_id": "root"}
+    first = record_subscription_session("first", **actors, spend_usd=0.25)
+    after = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert reads == ["root", "root"]
+    if fault == "publish_twice":
+        assert after == before
+    else:
+        assert after["coverage"]["tree"] == after["coverage"]["usage"] == "complete"
+        assert after["cost"]["total_usd"] == 0.25
+        assert after["revision"] > before["revision"]
+    reads.clear()
+    second = record_subscription_session("second", **actors, spend_usd=0.5)
+    final = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert reads == ["root"]
+    assert final["revision"] > after["revision"] and final["cost"]["total_usd"] == 0.75
+    assert {row["attempt_id"] for row in final["cost"]["attempts"]} == {first, second}
+
+
+@pytest.mark.parametrize("replacement", ["before_anchor", "before_lock"])
+def test_usage_refresh_rechecks_receipt_replaced_between_aliases(tmp_path, monkeypatch, replacement):
+    from ouroboros import platform_layer, usage_store
+    from ouroboros.usage_accounting import record_subscription_session
+
+    write_task_result(tmp_path, "root", "completed")
+    write_task_result(tmp_path, "child", "completed", root_task_id="root", parent_task_id="root")
+    attempt = record_subscription_session("one", drive_root=tmp_path, route="codex", task_id="child",
+                                          root_task_id="root", spend_usd=0.25)
+    initial = receipt.publish(tmp_path, "root")
+    assert initial["cost"]["total_usd"] == 0.25
+    reads = _count_tree_reads(monkeypatch)
+    hold = usage_store.hold
+    sibling_pending = replacement == "before_lock"
+
+    def unavailable(*args, **kwargs):
+        if kwargs.get("write") is False:
+            raise usage_store.UsageLockUnavailable("ledger held", reason="contention")
+        return hold(*args, **kwargs)
+
+    def replace_receipt():
+        nonlocal sibling_pending
+        sibling_pending = False
+        with monkeypatch.context() as overlay:
+            overlay.setattr(usage_store, "hold", unavailable)
+            incomplete = receipt.publish(tmp_path, "root")
+        assert incomplete["coverage"]["usage"] == "unknown" and incomplete["cost"]["total_usd"] is None
+        assert incomplete["revision"] == initial["revision"] + 1
+
+    acquire = platform_layer.acquire_exclusive_file_lock
+
+    def acquire_after_sibling(path, **kwargs):
+        if sibling_pending and path.name.startswith("swarm_receipt."):
+            # The alias already saw the complete revision; the sibling finishes before it takes the lock.
+            monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire)
+            replace_receipt()
+        return acquire(path, **kwargs)
+
+    def aliases():
+        yield "child"
+        if replacement == "before_anchor":
+            replace_receipt()
+        else:
+            monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire_after_sibling)
+        yield "root"
+
+    receipt.usage_changed(tmp_path, aliases())
+    if sibling_pending:
+        # A skipped alias leaves the in-flight publisher free to finish after it returns.
+        replace_receipt()
+    final = load_task_result(tmp_path, "root")["swarm_receipt"]
+    assert final["revision"] == initial["revision"] + 2 and final["cost"]["total_usd"] == 0.25
+    assert [row["attempt_id"] for row in final["cost"]["attempts"]] == [attempt]
+    assert reads == ["root"] * 3
+
+
+def test_usage_refresh_resolves_each_alias_against_the_current_tree(tmp_path, monkeypatch):
+    from ouroboros import task_store
+    from ouroboros.usage_store import hold
+
+    for task_id in ("root", "other", "no-receipt"):
+        write_task_result(tmp_path, task_id, "running")
+    write_task_result(tmp_path, "moving", "running", root_task_id="root", parent_task_id="root")
+    with hold(tmp_path):
+        pass
+    before = receipt.publish(tmp_path, "root")
+    other_before = receipt.publish(tmp_path, "other")
+    reads = _count_tree_reads(monkeypatch)
+    anchor = task_store.receipt_anchor
+    looked_up = []
+
+    def read_anchor(root, identity):
+        looked_up.append(identity)
+        if identity == "temporarily-unreadable":
+            raise OSError("anchor unavailable")
+        return anchor(root, identity)
+
+    monkeypatch.setattr(task_store, "receipt_anchor", read_anchor)
+
+    def affected_ids():
+        yield from (None, "system:provider_test", "temporarily-unreadable", "absent", "no-receipt", "root")
+        # Change membership after this batch's first publication, before the next lookup.
+        write_task_result(tmp_path, "moving", "running", root_task_id="other", parent_task_id="other",
+                          _refresh_swarm_receipt=False)
+        yield from ("moving", "other")
+
+    receipt.usage_changed(tmp_path, affected_ids())
+    assert looked_up == ["temporarily-unreadable", "absent", "no-receipt", "root", "moving", "other", "other"]
+    assert reads == ["root", "other"]
+    assert load_task_result(tmp_path, "root")["swarm_receipt"] == before
+    assert "swarm_receipt" not in load_task_result(tmp_path, "no-receipt")
+    after = load_task_result(tmp_path, "other")["swarm_receipt"]
+    assert after["revision"] > other_before["revision"]
+    assert {row["id"] for row in after["actor_intervals"]} == {"task:other", "task:moving"}
 
 
 def test_sleep_selection_and_actual_wake_produce_only_observed_edges(tmp_path, monkeypatch):
@@ -362,7 +549,7 @@ def test_full_task_handoff_discloses_receipt_only_when_recorded():
 
 @pytest.mark.parametrize("task_id,expected", [("root", True), ("system:provider_test", False)])
 def test_accounting_refresh_reads_only_task_result_identities(tmp_path, monkeypatch, task_id, expected):
-    """The hook asks the store for two typed fields of a task identity; it never parses a
+    """The hook asks the store for typed facts of a task identity; it never parses a
     task result and never asks about a system accounting id."""
     from ouroboros import swarm_receipt, task_results, task_store
 
@@ -370,7 +557,7 @@ def test_accounting_refresh_reads_only_task_result_identities(tmp_path, monkeypa
     monkeypatch.setattr(task_results, "load_task_result",
                         lambda root, identity, **kwargs: pytest.fail("a receipt refresh parsed a task result"))
     monkeypatch.setattr(task_store, "receipt_anchor",
-                        lambda root, identity: lookups.append(identity) or (identity, True))
+                        lambda root, identity: lookups.append(identity) or (identity, True, 1))
     monkeypatch.setattr(swarm_receipt, "publish", lambda root, identity: publishes.append(identity))
     swarm_receipt.refresh_for_task(tmp_path, task_id)
     assert lookups == publishes == ([task_id] if expected else [])
@@ -407,20 +594,21 @@ def test_receipt_anchor_resolves_the_root_and_the_receipt_without_a_body_parse(t
         txn.conn.execute("UPDATE tasks SET root_task_id=NULL WHERE task_id='legacy'")
         txn.store_task({"task_id": "self", "status": "running"})
         txn.conn.execute("UPDATE tasks SET root_task_id=NULL WHERE task_id='self'")
-    assert task_store.receipt_anchor(tmp_path, "child") == ("root", True)
-    assert task_store.receipt_anchor(tmp_path, "legacy") == ("root", True)
-    assert task_store.receipt_anchor(tmp_path, "self") == ("self", False)
+    assert task_store.receipt_anchor(tmp_path, "child") == ("root", True, 1)
+    assert task_store.receipt_anchor(tmp_path, "legacy") == ("root", True, 1)
+    assert task_store.receipt_anchor(tmp_path, "self") == ("self", False, None)
     assert task_store.receipt_anchor(tmp_path, "missing") is None
     with store.open_store(tmp_path, write=True) as txn:
         txn.conn.execute("UPDATE tasks SET root_task_id='' WHERE task_id='legacy'")
-    assert task_store.receipt_anchor(tmp_path, "legacy") == ("root", True)
-    for value, expected in ((None, False), ({}, True), (False, True), ({"revision": 2}, True)):
+    assert task_store.receipt_anchor(tmp_path, "legacy") == ("root", True, 1)
+    for value, expected, revision in ((None, False, None), ({}, True, None), (False, True, None),
+                                      ({"revision": True}, True, None), ({"revision": 2}, True, 2)):
         with store.open_store(tmp_path, write=True) as txn:
             txn.store_task({"task_id": "root", "status": "running", "swarm_receipt": value})
-        assert task_store.receipt_anchor(tmp_path, "child") == ("root", expected), value
+        assert task_store.receipt_anchor(tmp_path, "child") == ("root", expected, revision), value
     with store.open_store(tmp_path, write=True) as txn:
         txn.conn.execute("DELETE FROM task_bodies WHERE task_id='root'")
-    assert task_store.receipt_anchor(tmp_path, "child") == ("root", False)
+    assert task_store.receipt_anchor(tmp_path, "child") == ("root", False, None)
     assert task_store.receipt_anchor(tmp_path, "root") is None
 
 

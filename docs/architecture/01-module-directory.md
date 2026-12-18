@@ -133,7 +133,7 @@ ouroboros/ — agent core and shared runtime (§6)
   maintenance.py, maintenance_jobs.py, maintenance_retirement.py, plan_collection_job.py, record_compression.py, saved_state_retirement.py, temp_sweep.py — `job:<name>` maintenance children (§5)
   task_finalization.py, swarm_rollup.py, swarm_receipt.py, swarm_receipt_sources.py, swarm_wait_facts.py — delivery finalization, fan-out facts, tree receipts (§6)
   mutation_attribution.py — root baseline, predecessor adoption, committed delta (§6 Git and commit review)
-  post_task_checkpoint.py — root phase/cost, saved late-work Pause (§6)
+  post_task_checkpoint.py — root phase/cost, legacy Pause, replica overlay, owner words (§6)
   terminal_projection.py, terminal_time.py — cognition-free settled-result/Main projection (§3); per-attempt end time
   dialogue_provenance.py — exact transport-provenance rendering (§6)
   dialogue_words.py, dialogue_recall.py, dialogue_word_index.py — word predicate, `chat_history(words=…)`, disposable postings (§6)

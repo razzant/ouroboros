@@ -59,6 +59,112 @@ def test_same_terminal_status_enrichment_allowed(drive):
     assert data["trace_summary"] == "trace"
 
 
+@pytest.mark.parametrize(("words", "nested", "omit"), [
+    pytest.param([{"text": "Слово", "attachments": [{"ordinal": 1}]}],
+                 [{"text": "Слово", "attachments": [{"ordinal": 1}]}], True, id="exact"),
+    pytest.param([{"text": "same", "attachments": [{"ordinal": 1}]}],
+                 [{"text": "same", "attachments": [{"ordinal": True}]}], False, id="typed-attachment"),
+    pytest.param([{"text": "same", "attachments": [{"name": "first"}]}],
+                 [{"text": "same", "attachments": [{"name": "second"}]}], False, id="different-attachment"),
+    pytest.param([{"text": "first"}, {"text": "second"}], [{"text": "second"}, {"text": "first"}],
+                 False, id="list-order"),
+    pytest.param([{"text": "same", "ref": "m1"}], [{"ref": "m1", "text": "same"}], False, id="key-order"),
+    pytest.param([{"offset": -0.0}], [{"offset": 0.0}], False, id="signed-zero"),
+    pytest.param([{"offset": 1}], [{"offset": 1.0}], False, id="int-float"),
+    pytest.param([{"offset": 1.5}], [{"offset": 1.5}], True, id="same-float"),
+    pytest.param([], [], False, id="empty"),
+    pytest.param({"text": "not a list"}, {"text": "not a list"}, False, id="not-a-list"),
+    pytest.param(None, [{"text": "only nested"}], False, id="missing-top-level"),
+])
+def test_new_child_final_omits_only_exact_nonempty_owner_word_lists(drive, words, nested, omit):
+    from ouroboros.owner_words import ABSENT_FIELD, FIELD, ROOM_FIELD
+    from ouroboros.utils import machine_json
+
+    room = [{"text": "room source"}]
+    top = {FIELD: words} if words is not None else {ABSENT_FIELD: "system"}
+    metadata = {FIELD: nested, ROOM_FIELD: room, "other_fact": "keep"}
+    tr.write_task_result(drive, "child", tr.STATUS_RUNNING, delegation_role="subagent", parent_task_id="parent",
+                         root_task_id="parent", metadata=metadata, **top, **{ROOM_FIELD: room})
+    tr.write_task_result(drive, "child", tr.STATUS_INTERRUPTED, metadata=metadata)
+    assert machine_json(tr.load_task_result(drive, "child")["metadata"]) == machine_json(metadata)
+
+    # Finalization supplies metadata but no top-level lists: compare the actual merged document, not the patch.
+    tr.write_task_result(drive, "child", tr.STATUS_COMPLETED, result="answer", metadata=metadata)
+    stored = tr.load_task_result(drive, "child")
+    assert stored[ROOM_FIELD] == room and ROOM_FIELD not in stored["metadata"]
+    for field, value in top.items():
+        assert machine_json(stored[field]) == machine_json(value)
+    if omit:
+        assert FIELD not in stored["metadata"]
+    else:
+        assert machine_json(stored["metadata"][FIELD]) == machine_json(nested)
+    assert stored["metadata"]["other_fact"] == "keep" and stored["result"] == "answer"
+    assert set(metadata) == {FIELD, ROOM_FIELD, "other_fact"}  # not stripped from the caller's live snapshot
+
+
+def test_first_terminal_replacement_does_not_reinstate_live_metadata(drive):
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, task_governing_words
+
+    live = {FIELD: [{"source": "origin_message", "text": "earlier"}], ROOM_FIELD: []}
+    tr.write_task_result(drive, "child", tr.STATUS_RUNNING, delegation_role="subagent", parent_task_id="p",
+                         root_task_id="p", metadata=live, **{ROOM_FIELD: [{"text": "current"}]})
+    assert task_governing_words(tr.load_task_result(drive, "child"))[0]
+    tr.write_task_result(drive, "child", tr.STATUS_COMPLETED, metadata={"worker_fact": 1})
+    final = tr.load_task_result(drive, "child", strict=True)
+    assert final[ROOM_FIELD] == [{"text": "current"}]
+    assert final["metadata"] == {"worker_fact": 1} and not task_governing_words(final)[0]
+
+
+def test_replica_word_projection_compares_long_plain_text_without_reencoding(monkeypatch):
+    from ouroboros import post_task_checkpoint as checkpoint
+    from ouroboros.owner_words import FIELD
+
+    def words():
+        return [{"text": "long text " * 6000, "reply": None, "file": [{"id": 7, "sent": True}]}]
+
+    canonical = {"task_id": "child", "status": "completed", "delegation_role": "subagent", FIELD: words()}
+    overlay = {"metadata": {FIELD: words(), "other_fact": "keep"}}
+    monkeypatch.setattr(checkpoint, "machine_json", lambda value: pytest.fail("encoded an exact plain copy"))
+    checkpoint.project_terminal_owner_word_copies(canonical, overlay)
+    assert canonical[FIELD] == words()
+    assert overlay["metadata"] == {"other_fact": "keep"}
+
+
+def test_running_to_failed_without_metadata_compacts_nested_owner_word_copies(drive):
+    """A supervisor exhausting crash retries only sends failure fields at the first terminal write."""
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+
+    words = {FIELD: [{"text": "source", "attachments": [{"ordinal": 1}]}], ROOM_FIELD: [{"text": "room"}]}
+    metadata = {**words, "other_fact": "keep"}
+    tr.write_task_result(drive, "child", tr.STATUS_RUNNING, delegation_role="subagent", parent_task_id="parent",
+                         root_task_id="parent", metadata=metadata, **words)
+    assert tr.load_task_result(drive, "child")["metadata"] == metadata
+    tr.write_task_result(drive, "child", tr.STATUS_FAILED, result="Worker retries exhausted")
+    final = tr.load_task_result(drive, "child", strict=True)
+    assert final["status"] == tr.STATUS_FAILED
+    assert {key: final[key] for key in words} == words
+    assert final["metadata"] == {"other_fact": "keep"}
+
+
+@pytest.mark.parametrize("legacy_child", [False, True], ids=["new-root", "existing-child-final"])
+def test_terminal_owner_word_copies_leave_roots_and_legacy_nested_values_alone(drive, legacy_child):
+    from ouroboros.owner_words import FIELD, ROOM_FIELD
+
+    words = {FIELD: [{"text": "source"}], ROOM_FIELD: [{"text": "room"}]}
+    if legacy_child:
+        seed_result(drive, "t", {
+            "status": tr.STATUS_COMPLETED, "delegation_role": "subagent", "parent_task_id": "p", "root_task_id": "p",
+            "metadata": words, **words,
+        })
+        tr.write_task_result(drive, "t", tr.STATUS_COMPLETED, metadata={**words, "review_note": "late"})
+        # Enrichment from a producer already holding one copy must not rewrite the old final's nested paths.
+        tr.write_task_result(drive, "t", tr.STATUS_COMPLETED, metadata={"review_note": "late"})
+    else:
+        tr.write_task_result(drive, "t", tr.STATUS_COMPLETED, delegation_role="root",
+                             metadata={**words, "review_note": "late"}, **words)
+    assert tr.load_task_result(drive, "t")["metadata"] == {**words, "review_note": "late"}
+
+
 @pytest.mark.parametrize(("terminal", "previous"), [
     pytest.param(tr.STATUS_COMPLETED, None, id='completed-None'),
     pytest.param(tr.STATUS_FAILED, tr.STATUS_RUNNING, id='failed-running'),
