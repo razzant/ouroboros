@@ -375,7 +375,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_plan_gate_reminder', '_forced_delegation_note', '_forced_fallback_result',
         '_forced_orphan_note', '_forced_unaccepted_binding', '_handle_model_wait_control', '_live_delivery_candidate',
         '_load_direct_child_results', '_last_assistant_text', '_prepare_forced_prompt', '_project_child_result_dispositions',
-        'provider_no_call_source',
+        '_provider_terminal_fallback_text', 'provider_no_call_source',
         '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
         '_server_web_allowed_by_task',

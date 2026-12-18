@@ -42,15 +42,17 @@ def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: 
 
 def plan_seat_cash(facts: Mapping[str, Any], *, route: str, model: str,
                    prior: Mapping[str, Any] | None = None) -> dict:
-    """One Plan operation's money in both records. A weaker repeat cannot retract an exact bill."""
-    if prior and facts.get("operation_id") and facts["operation_id"] == prior.get("operation_id"):
-        if prior.get("cost_kind") == "measured" and prior.get("cost_usd") is not None:
-            return review_cost_facts(prior["cost_usd"], recorded_kind="measured")
-    return review_cost_facts(facts.get("cost"), route=route, model=model,
+    """A measured Plan cost can refine the display, including to zero. A weaker observation cannot erase it."""
+    cash = review_cost_facts(facts.get("cost"), route=route, model=model,
                              observed={"route": route, "physical_dispatch_observed": True} if (
                                  route == "agent_session" and facts.get("delegated_run_id")) else None,
                              incomplete=facts.get("cost_incomplete") is True,
                              recorded_kind=str(facts.get("cost_kind") or ""))
+    if (cash["cost_kind"] != "measured" and prior and facts.get("operation_id")
+            and facts["operation_id"] == prior.get("operation_id")
+            and prior.get("cost_kind") == "measured" and prior.get("cost_usd") is not None):
+        return review_cost_facts(prior["cost_usd"], recorded_kind="measured")
+    return cash
 
 
 def seat_operation_cost(seat: Dict[str, Any]) -> Dict[str, Any]:

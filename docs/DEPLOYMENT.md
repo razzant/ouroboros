@@ -444,6 +444,14 @@ the last `X-Forwarded-For` entry that is not such a proxy:
   beside the `expected=` origin it saw.
 - Visitors who are not loopback need `OUROBOROS_FILE_BROWSER_DEFAULT` for Files;
   without it the path-addressed `/api/files/*` operations refuse them.
+- `OUROBOROS_MCP_PUBLIC_BASE=https://host[:port]` (public HTTPS origin, no path)
+  serves `/auth/mcp-client.json` without a password for sign-ins there or by a
+  tool. Without it, new tool sign-ins normally use loopback. A plain HTTP LAN
+  browser also falls back to loopback. A saved owner-registered client at the
+  same issuer keeps its HTTPS callback even for tool sign-in. For manual setup,
+  register the exact return address shown by `begin`; enter the app ID and any
+  secret under Details in Extensions → MCP servers. On desktop, use `127.0.0.1`
+  or `[::1]` when the port differs from 8765.
 
 With or without a password, on loopback too, the core answers another site's
 page with HTTP 403, including at the WebSocket handshake (browsers usually report

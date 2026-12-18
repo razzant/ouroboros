@@ -670,7 +670,12 @@ class _PathResolver:
                                 consumed.add(id(cur.left))
                             cur = cur.left
                         rel, ok = self.resolve(node, consts, local)
-                        if ok and _is_named(rel):
+                        if (ok and rel == "observability/*" and path == self.root / "ouroboros/observability.py"
+                                and getattr(scope, "name", "") == "_ref_path" and ast.unparse(node) == "root / relative"):
+                            # The three readers pass a blob locator or a task's call manifest. A module-wide
+                            # alias would also cover a writer with an unknown filename in this same store.
+                            found.update(("observability/blobs/*.*.gz", "observability/calls/*/*.json"))
+                        elif ok and _is_named(rel):
                             found.update(self._aliased(rel))
                     elif isinstance(node, ast.Call) \
                             and _call_name(node) in DATA_REL_CALL_NAMES and node.args:
@@ -1235,6 +1240,26 @@ def test_pure_resolved_store_helper_keeps_its_prefix(tmp_path):
     assert "observability/blobs/known.gz" in paths
     assert "observability/*" not in paths
     assert not any(path.startswith("blobs/") or path.endswith("unknown.json") for path in paths)
+
+
+def test_reference_reader_does_not_cover_an_unknown_observability_writer(tmp_path):
+    module = tmp_path / "ouroboros" / "observability.py"
+    module.parent.mkdir()
+    reader = (
+        "def _observability_dir(data_dir):\n"
+        "    return (data_dir / 'observability').resolve(strict=False)\n"
+        "def _ref_path(data_dir, relative):\n"
+        "    root = _observability_dir(data_dir)\n"
+        "    return root / relative\n"
+    )
+    module.write_text(reader, encoding="utf-8")
+    paths = _PathResolver(tmp_path).paths()
+    assert {"observability/blobs/*.*.gz", "observability/calls/*/*.json"} <= paths
+    assert "observability/*" not in paths
+    module.write_text(reader + "def writer(data_dir, relative):\n"
+                      "    root = _observability_dir(data_dir)\n"
+                      "    (root / relative).write_bytes(b'new')\n", encoding="utf-8")
+    assert "observability/*" in _undocumented(_PathResolver(tmp_path).paths(), DOC.read_text(encoding="utf-8"))
 
 
 def test_literal_source_handle_calls_match_real_writer_outputs(tmp_path):

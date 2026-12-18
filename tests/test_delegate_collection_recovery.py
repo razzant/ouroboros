@@ -178,7 +178,7 @@ def test_abandoned_review_retries_only_its_retained_terminal_bill(tmp_path, monk
 
     monkeypatch.setattr(usage_accounting, "record_subscription_session", write)
     monkeypatch.setattr(body, "_read_source", read)
-    invocation = {"invocation_id": entry.invocation_id, "run_id": entry.run_id}
+    invocation = {"task_id": entry.task_id, "invocation_id": entry.invocation_id, "run_id": entry.run_id}
     reads = []
     gateway = ObservingGateway(detail, reads)
     gateway.engine_ref = None
