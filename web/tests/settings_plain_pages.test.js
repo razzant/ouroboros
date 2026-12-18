@@ -529,6 +529,35 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     await customBox.querySelector('[data-editor-save]').fire('click');
     await settle();
     assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · applies from the next task/);
+    // Lost Turn off must NOT claim Saved when a legacy rechecks_flags row still survives on disk.
+    const survivingLegacy = {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'leg', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+        _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-L', OUROBOROS_SUBAGENTS: 'tok-S' } },
+    };
+    reads.push(survivingLegacy);
+    readIdx = reads.length - 1;
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await customBox.querySelector('[data-recheck-off]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Outcome unknown/);
+    // Once the legacy mark is actually cleared on disk, a lost Turn off reconciles as Saved.
+    reads.push({
+        OUROBOROS_MODEL_SAFETY_RECHECK: '', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'leg', enabled: true, rechecks_flags: false, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+        _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-L2', OUROBOROS_SUBAGENTS: 'tok-S2' } },
+    });
+    readIdx = reads.length - 1;
+    await customBox.querySelector('[data-recheck-off]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · Second check is off from the next task/);
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {

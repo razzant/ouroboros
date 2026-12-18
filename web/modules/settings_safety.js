@@ -447,7 +447,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                 say({ text: 'Outcome unknown — checking saved settings…', tone: 'warn' });
                 const latest = await read();
                 if (gone) return;
-                const matched = Boolean(latest) && [
+                const matched = Boolean(latest) && !recheckFromSettings(latest).rowId && [
                     SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY,
                 ].every((k) => String(latest[k] ?? '').trim() === String(payload[k] ?? '').trim());
                 if (matched) {
@@ -457,7 +457,9 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
                         ? 'Saved · applies from the next task'
                         : 'Saved · Second check is off from the next task', tone: 'ok' });
                 } else {
-                    say({ text: 'Outcome unknown — saved settings differ; review and retry if needed.', tone: 'warn' });
+                    say({ text: latest
+                        ? 'Outcome unknown — saved settings differ; review and retry if needed.'
+                        : 'Outcome unknown — could not confirm saved settings; review and retry if needed.', tone: 'warn' });
                 }
             } else {
                 say({ text: `Not saved. ${msg}`, tone: 'danger' });
