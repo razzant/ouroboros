@@ -80,7 +80,27 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
                           **{light: '', key: launch})
     meta = ui['settings']['_meta']
     meta['retained_tier'] = {'tier': 'fast', 'launch': launch}
-    meta['tokens'][light] = 'fixture-light'
+    tokens = meta['tokens']
+    tokens[light] = 'fixture-light'
+
+    def route_save(route):
+        payload = route.request.post_data_json
+        if 'role_options' in payload:
+            return route.fallback()  # The explicit tier pick uses role_ui's scoped map writer.
+        # A route alone moves the retained tier's fill. The real receipt advances both tokens
+        # without storing a tier pick (test_a_role_map_token_follows_the_roles_a_retained_tier_fills).
+        ui['posts'].append(('/api/owner/safety-model', payload))
+        old, new = ui['settings'][light], payload['settings'][light]
+        ui['settings'][light] = new
+        ui['settings'][key] = {**launch, **({'light': 'fast'} if new else {})}
+        tokens[light] += '-next'
+        tokens[key] += '-next'
+        route.fulfill(json={'ok': True, 'saved': True, 'changes': {
+            light: {'old': old, 'new': new, 'token': tokens[light]},
+            key: {'withheld': 'structure', 'token': tokens[key]},
+        }})
+
+    ui['page'].route('**/api/owner/safety-model', route_save)
     page = roles.open_models(ui, 'light')
     row = page.locator('[data-model-role="light"]')
     model = row.locator('[data-model-role-model]')
@@ -100,6 +120,9 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
         guards = (light, 'USE_LOCAL_LIGHT', 'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', key)
         conditions = {name: meta['tokens'][name] for name in guards}
         assert press_editor_save(page).startswith('Saved')
+        # The result must survive the full settings read that re-enables Save.
+        expect(row.locator('[data-editor-save]')).to_be_enabled()
+        expect(row.locator('[data-editor-result]')).to_contain_text('Saved')
         assert ui['posts'][before:] == [('/api/owner/safety-model', {
             'settings': expected, 'if_unchanged': conditions, **({'role_options': 'light'} if key in expected else {}),
         })]
@@ -115,6 +138,7 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
         expect(select).to_have_value(value)
         roles.capture(page, f'processing-settings-light-{frame}-before-save')
         save({light: route})
+        assert 'light' not in meta['role_options_saved'][key]
 
     model.fill(own_model)
     model.press('Escape')
