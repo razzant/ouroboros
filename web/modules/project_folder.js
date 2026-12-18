@@ -21,7 +21,7 @@ import { showToast } from './toast.js';
 // What one look found, as a status sentence (ui.css .ui-status): its tone and its words.
 const STATES = {
     usable: ['ok', 'This folder is in place. New tasks in this project start there.'],
-    missing: ['danger', 'This folder is no longer on this computer.'],
+    missing: ['danger', 'This folder is no longer on the Ouroboros server.'],
     unusable: ['danger', 'This folder cannot be used as a working folder.'],
     unset: ['muted', 'No folder chosen yet. The first task started in this project would create one.'],
     none: ['muted', 'No folder. Tasks in this project work in their own temporary area.'],
@@ -420,7 +420,8 @@ export function openProjectFolderDialog({ apiClient, project }) {
             setError({ text: 'Saving… You can close this dialog; closing does not cancel the change.', tone: 'info' });
             try {
                 await apiClient.projectFolderChange(project.id, {
-                    action, expected: view.expected, ...(action === 'choose' ? { path: browser.selected() } : {}),
+                    action, expected: view.expected,
+                    ...(action === 'choose' ? { path: browser.selected(), from_picker: true } : {}),
                 });
                 finish(true);
             } catch (e) {

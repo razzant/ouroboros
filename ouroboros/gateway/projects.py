@@ -314,15 +314,19 @@ async def api_projects_create(request: Request) -> JSONResponse:
         init_git_skipped: list = []
         init_git_warnings: list = []
         if attach_path:
+            from ouroboros.project_folder import picker_path_refusal
             from ouroboros.project_sources import (
                 attach_snapshot_init,
                 validate_attach_path,
             )
+            from ouroboros.work_domain import WorkDomainUnsettled
             from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
+            from_picker = body.get("from_picker") is True
             resolved, error = await asyncio.to_thread(
                 validate_attach_path, attach_path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=True
             )
+            error = error or picker_path_refusal(attach_path, resolved, from_picker=from_picker)
             if error:
                 return JSONResponse({"error": error}, status_code=400)
             if bool(body.get("init_git")):
@@ -337,6 +341,10 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 )
             except WorkspaceRootError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+            except WorkDomainUnsettled as exc:
+                return JSONResponse({"error": f"Project folder could not be checked: {exc}"}, status_code=503)
+            if error := picker_path_refusal(attach_path, resolved, from_picker=from_picker):
+                return JSONResponse({"error": error}, status_code=400)
             working_dir, provenance = str(resolved), "attached"
         elif git_url:
             from ouroboros.project_sources import clone_project_repo
@@ -396,6 +404,8 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 # Disclosed omission (P1): credential-shaped files excluded from the
                 # attach snapshot; they stay untracked via .git/info/exclude.
                 payload["init_git_skipped"] = init_git_skipped[:50]
+                payload["init_git_skipped_total"] = len(init_git_skipped)
+                payload["init_git_skipped_truncated"] = len(init_git_skipped) > len(payload["init_git_skipped"])
             # Other open tabs learn of the new project immediately, matching the
             # update/delete/promote siblings (scope r6: creation relied on the 20s poll).
             _broadcast_projects_changed(str(entry.get("id") or ""), entry.get("chat_id"))
@@ -515,7 +525,8 @@ async def api_project_folder(request: Request) -> JSONResponse:
             """The change and its broadcast in one worker: a cancelled request still publishes what it changed."""
             outcome = project_folder.change_folder(
                 drive_root, project_id, action=body["action"], expected=body["expected"], actor="owner",
-                repo_dir=repo_dir, path=str(body.get("path") or ""), lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
+                repo_dir=repo_dir, path=str(body.get("path") or ""), from_picker=body.get("from_picker") is True,
+                lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
             if outcome["status"] == "changed":
                 view = outcome["view"]  # None: changed, but the look after it failed (``folder_error``)
                 _broadcast_projects_changed(outcome["receipt"]["project_id"], view["chat_id"] if view else None)

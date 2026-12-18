@@ -116,6 +116,21 @@ def executor_ref_from_ctx(ctx: Any) -> ExecutorRef | None:
     return normalize_executor_ref(raw)
 
 
+def _work_cwd(ctx: Any, executor: ExecutorRef, cwd: Any) -> tuple[pathlib.Path, str] | None:
+    """A work cwd's spelling and container path on a deployment's pinned executor, else ``None`` (mapped as before).
+    The container resolves it: a service-side resolve could follow a link the work made into another folder. The
+    task's selected folder is examined again here, so a cwd bound before it was replaced or removed starts nothing."""
+    from ouroboros import work_domain
+
+    spelling = work_domain.work_spelling(cwd) if executor.managed else ""
+    if not spelling:
+        return None
+    from ouroboros.tool_access_roots import refuse_unusable_launch_folder
+
+    refuse_unusable_launch_folder(ctx, pathlib.Path(spelling))
+    return pathlib.Path(spelling), work_domain.container_path(spelling)
+
+
 def execute(
     ctx: Any,
     cmd: list[str],
@@ -139,8 +154,9 @@ def execute(
         raise ValueError("no executor_ref configured")
     drive_root = _custody_drive_root(getattr(ctx, "drive_root", None))
     bootstrap_process_path()
-    cwd_path = pathlib.Path(cwd).resolve(strict=False)
-    backend_cwd = map_host_path(executor, cwd_path)
+    work = _work_cwd(ctx, executor, cwd)
+    cwd_path = work[0] if work else pathlib.Path(cwd).resolve(strict=False)
+    backend_cwd = work[1] if work else map_host_path(executor, cwd_path)
     from ouroboros.body_candidate import executor_environment
     candidate_env = executor_environment(ctx, cwd_path, executor=executor, map_path=map_host_path)
     if executor.kind == "local":
@@ -867,7 +883,8 @@ def start_service(
         with _STATE_LOCK:
             if _SERVICES.get(key) is not None:  # a stop finishing its log and outputs, or a newer start
                 raise RuntimeError("another call still holds this service name")
-    backend_cwd = map_host_path(executor, host_cwd)
+    work = _work_cwd(ctx, executor, host_cwd)
+    backend_cwd = work[1] if work else map_host_path(executor, host_cwd)
     from ouroboros.body_candidate import executor_environment
     from ouroboros.process_census import LAUNCH_SCOPE_PREFIX, SCOPE_VALUE, birth_text, mint_marker
     candidate_env = executor_environment(ctx, host_cwd, executor=executor, map_path=map_host_path)

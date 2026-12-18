@@ -810,6 +810,38 @@ def test_an_api_start_whose_folder_check_did_not_end_answers_503_before_reservin
 
 # --- the service's own Git ---------------------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits trailing spaces in directory names")
+def test_a_local_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path):
+    from ouroboros.workspace_admission import WorkspaceRootError
+    from tests._workspace_git import git
+
+    outer = git_repository(tmp_path.resolve() / "outer", unborn=True)
+    selected, effective = outer / "app", outer / "app "
+    selected.mkdir()
+    effective.mkdir()
+    git(outer, "config", "core.worktree", "../app ")
+    assert git(selected, "rev-parse", "--show-toplevel") == os.fsencode(effective) + b"\n"
+
+    with pytest.raises(WorkspaceRootError, match="must be the git worktree root") as refused:
+        _admit(selected, data)
+    assert str(refused.value).endswith(str(effective))
+
+
+def test_an_executor_git_root_with_trailing_space_is_not_its_sibling(data, tmp_path, deploy, container):
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    host = _folder(tmp_path, "work")
+    (host / "app").mkdir()
+    (host / "app ").mkdir()
+    deploy((host, "/work"))
+    container.git = (0, b"false\n/work/app \n", b"")
+
+    with pytest.raises(WorkspaceRootError, match="must be the git worktree root") as refused:
+        _admit(host / "app", data)
+    assert str(refused.value).endswith("/work/app ")
+    assert container.calls == [(GIT_PROBE, str(host / "app"))]
+
+
 @pytest.mark.parametrize("name", ["donn\u00e9es", "\u041f\u0440\u043e\u0435\u043a\u0442 \u0401"], ids=["latin", "cyrillic"])
 def test_a_local_worktree_path_is_read_as_utf8_whatever_the_code_page(data, tmp_path, monkeypatch, name):
     """Git for Windows prints paths in UTF-8, while text mode without an encoding reads the machine's code page."""
@@ -833,7 +865,7 @@ def test_a_local_worktree_path_is_read_as_utf8_whatever_the_code_page(data, tmp_
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows names are Unicode")
 def test_a_worktree_whose_name_is_not_utf8_stays_refused(data, tmp_path):
-    """The replaced characters may even spell another folder: they never stand for this one."""
+    """An unrepresentable name must not be taken for a sibling with replacement characters in its name."""
     from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
 
     folder = tmp_path / "folders" / os.fsdecode(b"caf\xe9")

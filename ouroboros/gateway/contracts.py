@@ -600,12 +600,12 @@ class ProjectCreateRequest(TypedDict, total=False):
     """POST /api/projects body (v6.59.0). ONE source: ``path`` (attach an existing
     owner folder; optional ``init_git`` attach-snapshot commit — never auto-init),
     ``git_url`` (server-side clone, typed ``auth_required`` on credential failure),
-    ``with_workspace`` (genesis provision), or none (file-less project).
-    ``name``-only creation derives a filesystem id."""
+    ``with_workspace`` (genesis) or none. ``name`` alone derives a filesystem id."""
 
     id: str  # ``project_id`` is accepted as an alias
     name: str
     path: str
+    from_picker: bool  # the server's canonical listing path, to be checked again on save
     init_git: bool
     git_url: str
     with_workspace: bool

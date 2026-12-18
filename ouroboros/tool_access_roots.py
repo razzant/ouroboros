@@ -280,6 +280,42 @@ def _skill_payload_base(
     )
 
 
+def refuse_unusable_work_root(root: pathlib.Path, *, launch: bool = False) -> None:
+    """Refuse a process cwd in a work-domain folder that no longer serves as the folder admitted there.
+
+    The folder keeps its spelling (``work_domain.settle``) and the container resolves it, so a link, a file or a
+    folder that cannot be examined in its place would start the command somewhere else: it refuses before anything
+    starts, by admission's own held metadata (``_mapped_folder_gap``). A binding keeps an absent folder selected
+    (#1799); a ``launch`` refuses it too, since nothing can start there. A path outside the work domain is not
+    examined here."""
+    from ouroboros import work_domain
+
+    if not work_domain.is_work(root):
+        return
+    from ouroboros.workspace_admission import _mapped_folder_gap
+
+    gap = _mapped_folder_gap(root)
+    if gap and (launch or gap != "missing"):
+        raise work_domain.WorkDomainRefused(
+            f"the selected folder {root} is unusable ({gap}): fix or re-attach the folder; nothing was started")
+
+
+def refuse_unusable_launch_folder(ctx: Any, cwd: pathlib.Path) -> None:
+    """The binding's check again at a launch's handoff, for a work cwd in the task's selected folder (its workspace,
+    else a direct chat's room folder as ``project_room_lens_dir`` reads it): a cwd bound earlier never starts in a
+    folder replaced, or gone, since. Any other cwd is not examined; reading the selected folder creates nothing."""
+    from ouroboros import work_domain
+
+    workspace, meta = getattr(ctx, "workspace_root", None), getattr(ctx, "task_metadata", None)
+    if workspace:  # not is_workspace_mode(): it resolves, so a link to a protected root would hide the folder
+        raw = workspace if str(getattr(ctx, "workspace_mode", "") or "").strip() else ""
+    else:
+        raw = meta.get("_project_room_dir") if getattr(ctx, "is_direct_chat", False) and isinstance(meta, dict) else ""
+    folder = work_domain.work_spelling(str(raw or "").strip())
+    if folder and pathlib.PurePath(cwd).is_relative_to(folder):
+        refuse_unusable_work_root(pathlib.Path(folder), launch=True)
+
+
 def resource_root_path(
     ctx: Any,
     root: ResourceRoot,

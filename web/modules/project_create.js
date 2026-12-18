@@ -26,7 +26,7 @@ const SOURCES = [
 ];
 // A failure's owner words: a typed refusal says what to do; anything else is errorWords' (the raw text in Details).
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
-    ? { text: 'This repository needs credentials. Set up Git access on this computer, then try again.', tone: 'danger',
+    ? { text: 'This repository needs credentials. Set up Git access on the Ouroboros server, then try again.', tone: 'danger',
         details: errorWords(e).details }
     : errorWords(e, { authored: true }));
 
@@ -104,14 +104,21 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         backdrop.querySelectorAll('input[name="np-source"]').forEach((radio) => {
             radio.addEventListener('change', syncSource);
         });
-        // Ticking the Git choice is the owner's own act: its field comes clear of the body's real fade, then the box itself,
-        // as the shared focus reveal does, so a field taller than the clear part keeps the box in view. Nothing moves while
-        // a folder is only viewed or selected, and the focus stays on the box.
-        q('[data-np-initgit]').addEventListener('change', (event) => {
-            if (!event.target.checked) return;
+        // The Git choice's field comes clear of the body's real fade, then the box itself, as the shared focus reveal
+        // does, so a field taller than the clear part keeps the box in view and its help reads before the choice is made.
+        // The keyboard reveals it on arrival; a pointer's press focuses the box too, and a body that moves under it
+        // before the release would miss, so a press moves nothing and ticking still reveals it. Nothing moves while a
+        // folder is only viewed or selected, and the focus stays on the box.
+        const revealGit = (box) => {
             const body = q('.ui-modal-body');
-            revealPastFade(body, event.target.closest('.ui-field'));
-            revealPastFade(body, event.target);
+            revealPastFade(body, box.closest('.ui-field'));
+            revealPastFade(body, box);
+        };
+        q('[data-np-initgit]').addEventListener('focus', (event) => {
+            if (event.target.matches?.(':focus-visible')) revealGit(event.target);
+        });
+        q('[data-np-initgit]').addEventListener('change', (event) => {
+            if (event.target.checked) revealGit(event.target);
         });
 
         const finish = (value) => {
@@ -135,6 +142,7 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             if (source === 'attach') {
                 if (!browser.selected()) { setError('Choose a folder to attach.'); return; }
                 payload.path = browser.selected();
+                payload.from_picker = true;  // the server refuses a path that resolved elsewhere than the one the picker showed
                 payload.init_git = Boolean(q('[data-np-initgit]').checked);
             }
             if (source === 'clone') {

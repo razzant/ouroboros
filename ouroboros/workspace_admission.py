@@ -250,6 +250,7 @@ def inspect_workspace_root(
     if not text:
         return None
     from ouroboros import work_domain
+    from ouroboros.git_observation import git_output_line
 
     root = pathlib.Path(text).expanduser()
     in_work = work_domain.managed() and (project_picker or work_domain.is_work(root))
@@ -278,12 +279,12 @@ def inspect_workspace_root(
     try:
         if in_work:
             # Set the locale in the executor even if the service already uses C.
-            res = _run_work_probe(["env", "LC_ALL=C", *argv], root, text=True)
+            res = _run_work_probe(["env", "LC_ALL=C", *argv], root)
         else:
-            # Git writes a path in UTF-8 on Windows too, where the default is the machine's code page. A name that
-            # is not UTF-8 stays refused: replaced characters never match its folder.
-            res = subprocess.run(argv, cwd=str(root), capture_output=True, text=True, timeout=5,
-                                 encoding="utf-8", errors="replace")
+            res = subprocess.run(argv, cwd=str(root), capture_output=True, timeout=5)
+        # Keep the previous diagnostic text behavior. The reported path stays in bytes until parsed below.
+        res.stderr = (res.stderr or b"").decode("utf-8", "strict" if in_work else "replace").replace(
+            "\r\n", "\n").replace("\r", "\n")
     except work_domain.WorkDomainUnsettled:
         raise  # Git may have run: its exit is unconfirmed, never "could not start" (``_run_work_probe``)
     except FileNotFoundError:
@@ -296,10 +297,12 @@ def inspect_workspace_root(
     except (subprocess.SubprocessError, UnicodeError) as exc:
         failure = f"git rev-parse could not complete ({type(exc).__name__})"
         res = None
-    output = (res.stdout or "").strip() if res is not None else ""
-    if output.splitlines()[:1] == ["true"]:
+    bare, _, raw_root = ((res.stdout or b"") if res is not None else b"").partition(b"\n")
+    if bare.strip() == b"true":
         raise WorkspaceRootError("workspace_root must be a Git worktree, not a bare repository")
-    git_root_text = output.partition("\n")[2] if res is not None and res.returncode == 0 else ""
+    git_root_text = git_output_line(raw_root) if res is not None and res.returncode == 0 else ""
+    if any("\udc80" <= char <= "\udcff" for char in git_root_text):
+        raise WorkspaceRootError("workspace_root must be the git worktree root: Git reported a path that is not UTF-8")
     if in_work:
         try:
             git_missing = False

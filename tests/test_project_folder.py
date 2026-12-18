@@ -611,9 +611,11 @@ def _managed_picker_commands(monkeypatch):
             child_env["LC_ALL"] = "C"
         result = subprocess.run(translated, cwd=cwd, input=stdin, stdout=stdout, stderr=stderr,
                                 env=child_env, timeout=timeout_sec)
-        if translated == ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"] and result.returncode == 0:
-            bare, _, path = result.stdout.decode().rstrip("\n").partition("\n")
-            result.stdout = f"{bare}\n{work_domain.container_path(path)}\n".encode()
+        if translated[:2] == ["git", "rev-parse"] and translated[-1] == "--show-toplevel" and result.returncode == 0:
+            has_bare_line = "--is-bare-repository" in translated
+            bare, separator, raw = result.stdout.partition(b"\n") if has_bare_line else (b"", b"", result.stdout)
+            path = os.fsdecode(raw.removesuffix(b"\n"))
+            result.stdout = bare + separator + os.fsencode(work_domain.container_path(path)) + b"\n"
         result.backend_settled = result.cli_settled = True
         return result
 
@@ -742,8 +744,10 @@ def test_managed_snapshot_sends_large_literal_exclusion_list_on_stdin(managed_pi
 
     def run(argv, *, cwd=None, stdin=None, **_kwargs):
         calls.append((argv, cwd, stdin))
-        if "--git-dir=." in argv:
-            result = subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository: '.'\n")
+        if "--git-dir=." in argv or "--show-toplevel" in argv:
+            reason = (b"fatal: not a git repository: '.'\n" if "--git-dir=." in argv else
+                      b"fatal: not a git repository (or any of the parent directories): .git\n")
+            result = subprocess.CompletedProcess(argv, 128, b"", reason)
         else:
             result = subprocess.CompletedProcess(argv, 0, payload if "diff" in argv else b"", b"")
         result.backend_settled = result.cli_settled = True
@@ -1514,6 +1518,52 @@ def test_a_managed_opt_in_snapshot_only_probes_a_bare_store(managed_picker, monk
     refused = project_sources.attach_snapshot_init(store)
     assert "bare Git repository" in refused[0] and not (store / ".git").exists()
     assert calls == [(["env", "LC_ALL=C", "git", "--git-dir=.", "rev-parse", "--is-bare-repository"], str(store))]
+
+
+@pytest.mark.parametrize("domain", ["local", "managed"])
+@pytest.mark.parametrize("kind", ["committed", "unborn", "plain", "nested"])
+def test_create_with_snapshot_checks_the_selected_git_root(client, data, tmp_path, monkeypatch, request, domain, kind):
+    """A markerless root may already use its parent's Git store. Only an unrelated parent permits a nested init."""
+    from ouroboros.projects_registry import get_project
+    from tests._workspace_git import git, git_repository
+
+    base = request.getfixturevalue("managed_picker")[0] if domain == "managed" else tmp_path.resolve()
+    parent = base / "outer"
+    if kind == "plain":
+        parent.mkdir()
+    else:
+        git_repository(parent, unborn=kind == "unborn")
+    folder = parent / "app"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("New notes\n", encoding="utf-8")
+    existing = kind in {"committed", "unborn"}
+    if existing:
+        git(parent, "config", "core.worktree", "../app")
+        assert pathlib.Path(git(folder, "rev-parse", "--show-toplevel").decode().splitlines()[0]).resolve() == folder
+
+    def parent_git_files():
+        return {file.relative_to(parent): file.read_bytes() for file in (parent / ".git").rglob("*") if file.is_file()}
+
+    before = parent_git_files()
+    calls = _managed_picker_commands(monkeypatch) if domain == "managed" else []
+    assert not (folder / ".git").exists()
+    response = client.post("/api/projects", json={"name": "Snapshot", "path": str(folder), "init_git": True})
+    assert response.status_code == (400 if kind == "unborn" else 200), response.text
+    assert parent_git_files() == before
+    assert (folder / "notes.txt").read_text(encoding="utf-8") == "New notes\n"
+    assert (folder / ".git").exists() is not existing
+    if kind == "unborn":
+        assert "no confirmed HEAD commit" in response.json()["error"]
+        assert get_project(data, "snapshot") is None
+    else:
+        assert response.json()["project"]["working_dir"] == str(folder)
+        assert get_project(data, "snapshot")["working_dir"] == str(folder)
+        assert git(folder, "ls-tree", "-r", "--name-only", "HEAD").splitlines() == ([] if existing else [b"notes.txt"])
+    if domain == "managed":
+        assert all(cwd == str(folder) for _, cwd in calls)
+        assert any("--show-toplevel" in argv for argv, _ in calls)
+        assert any("HEAD^{commit}" in argv for argv, _ in calls) is existing
+        assert any("init" in argv for argv, _ in calls) is not existing
 
 
 def test_http_create_and_rebind_accept_folders_inside_the_configured_jail(client, data, tmp_path, monkeypatch):

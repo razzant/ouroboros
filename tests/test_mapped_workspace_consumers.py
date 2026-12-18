@@ -239,6 +239,83 @@ def test_queued_workspace_and_its_child_capture_keep_the_admitted_address(mapped
     assert parent == {"root": str(folder), "mode": "external", "source": "active_workspace"}
 
 
+@pytest.mark.parametrize(("mapped", "state"), [(None, "intact"), ("overlap", "intact"), (None, "replaced"),
+                                               (None, "missing")], indirect=["mapped"])
+def test_a_bound_cwd_starts_in_the_admitted_folder_or_not_at_all(mapped, monkeypatch, state):
+    """A queued task's command takes run_command's own binding and the executor to ``docker exec --workdir``. The
+    Project folder keeps its admitted mapping there (the most specific one when mounts overlap), and so does its
+    container address given as cwd. A folder a link replaced (its destination inside the same mapping) or removed
+    after its cwd was bound starts neither a command nor a service, before any backend call; a new binding refuses
+    the link at once and keeps an absent folder's address (#1799). A work folder outside the Project still starts."""
+    from ouroboros import work_domain, workspace_executor
+    from ouroboros.agent import Env, OuroborosAgent
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from tests._workspace_executor_shared import fake_docker_cli
+
+    folder = mapped.folder
+    address = work_domain.exact_mapped_address(folder)
+    assert address == ("/src/sub/app" if folder.parent.name == "sub" else "/work/app")
+    folder.mkdir()
+    calls = []
+
+    def docker(cmd, *_args, **_kwargs):
+        calls.append([str(part) for part in cmd])
+        if cmd[:3] == ["docker", "exec", "--workdir"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        if cmd[:3] == ["docker", "exec", "work"] and cmd[-1].startswith("case "):
+            return subprocess.CompletedProcess(cmd, 0, stdout="completed", stderr="")
+        if cmd[:3] == ["docker", "exec", "work"] and cmd[-1].startswith("rm -f -- "):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(cmd)
+
+    def launches():
+        return [call[3:5] for call in calls if call[:3] == ["docker", "exec", "--workdir"]]
+
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr(OuroborosAgent, "_capture_mutation_baseline", lambda *_args: None)
+    monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kwargs: ([], {}))
+    agent = OuroborosAgent(Env(repo_dir=mapped.REPO_DIR, drive_root=mapped.DRIVE_ROOT))
+    task = {"id": "mapped-command", "type": "task", "text": "Run a command in the selected folder.",
+            "workspace_root": str(folder), "workspace_mode": "external"}
+    ctx, _messages, _caps = agent._prepare_task_context(task, authority_refusal={})
+    assert ctx.workspace_root == folder
+    fake_docker_cli(monkeypatch, docker)
+    binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd="")
+    assert (binding.root, binding.base_path, binding.target_path) == ("active_workspace", folder, folder)
+    if state == "intact":
+        alias = build_resolved_resource_binding(ctx, operation="shell", process_cwd=address)
+        assert (alias.root, alias.target_path) == ("active_workspace", folder)
+        for bound in (binding, alias):
+            result = workspace_executor.execute(ctx, ["pwd"], bound.target_path, 30)
+            assert result.returncode == 0 and result.stdout == "ok\n"
+        assert launches() == [[address, "work"]] * 2
+        return
+    folder.rmdir()
+    if state == "replaced":
+        other = folder.parent / "other"  # the container would follow the link into /work/other
+        other.mkdir()
+        folder.symlink_to(other, target_is_directory=True)
+        for cwd in ("", str(folder)):  # an explicit cwd inside it takes no other root either
+            with pytest.raises(work_domain.WorkDomainRefused, match=r"is unusable \(not a directory\)"):
+                build_resolved_resource_binding(ctx, operation="shell", process_cwd=cwd)
+    else:
+        assert build_resolved_resource_binding(ctx, operation="shell", process_cwd="").target_path == folder
+    gap = "not a directory" if state == "replaced" else "missing"
+    for start in (lambda: workspace_executor.execute(ctx, ["pwd"], binding.target_path, 30),
+                  lambda: workspace_executor.start_service(
+                      ctx, name="web", cmd=["true"], host_cwd=binding.target_path, cwd_root=binding.root,
+                      readiness={}, outputs=[], before_outputs={})):
+        with pytest.raises(work_domain.WorkDomainRefused, match=rf"is unusable \({gap}\)") as refused:
+            start()
+        assert refused.value.process_not_started and "nothing was started" in str(refused.value)
+    assert calls == []
+    assert build_resolved_resource_binding(ctx, operation="shell", process_cwd="task_drive").root == "task_drive"
+    shared = folder.parent / "shared"
+    shared.mkdir()
+    result = workspace_executor.execute(ctx, ["pwd"], shared, 30)
+    assert result.returncode == 0 and launches() == [["/work/shared", "work"]]
+
+
 def test_child_inherits_the_direct_chats_address_even_if_the_folder_changes(mapped):
     """A direct turn has a room address but no explicit task workspace. The child must receive that same address
     for its own admission, never the service-side destination of a link installed since the turn started."""

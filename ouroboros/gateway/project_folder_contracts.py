@@ -51,6 +51,7 @@ class ProjectFolderRequest(TypedDict):
     action: Literal["clear", "choose"]
     expected: str
     path: NotRequired[str]
+    from_picker: NotRequired[bool]  # choose only; path is the canonical address shown by the picker
 
 
 class ProjectFolderReceipt(TypedDict):

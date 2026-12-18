@@ -752,6 +752,8 @@ selected. It refuses a snapshot across a shadowing mount. The work executor crea
 and local exclusions and checks mapped worktrees on save, inspection and admission. These Git
 probes use executor custody even when inspecting a folder; listing names and Git markers uses held
 directories only. If the executor reports Git missing, a plain folder without Git metadata still works.
+Preflight reads project manifests in this same domain. Commands and services keep the mapped
+working directory; if the selected folder is missing or has become a link, launch refuses it.
 
 A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file

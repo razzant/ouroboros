@@ -187,8 +187,15 @@ def view_outcome(drive_root: Any, project_id: Any, *, repo_dir: Any) -> dict:
     return {"status": "view", "view": view}
 
 
+def picker_path_refusal(path: str, resolved: Optional[pathlib.Path], *, from_picker: bool) -> str:
+    """The picker submits the canonical spelling it showed; only direct callers may submit aliases."""
+    if from_picker and path != str(resolved):
+        return "The selected folder changed. Open it and select it again."
+    return ""
+
+
 def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: str, actor: str, repo_dir: Any,
-                  path: str = "", note: str = "", lock_wait_sec: float = 4.0) -> dict:
+                  path: str = "", from_picker: bool = False, note: str = "", lock_wait_sec: float = 4.0) -> dict:
     """Record No folder (``clear``) or attach the existing durable folder ``path`` (``choose``).
 
     Answers ``{status: "changed", receipt, view}`` (``view`` None and ``view_error`` when the look after
@@ -198,6 +205,7 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     ``changed`` (the row moved while this wrote). Nothing is written on a refusal. The folder is
     validated as an attach is: it exists, is no temporary host copy, and keeps Ouroboros's own
     repository and data apart; a folder the filesystem will not let it examine is invalid too.
+    With ``from_picker`` the validated address must still match the displayed ``path`` exactly.
     ``actor`` is ``owner`` or ``ouroboros:<task id>``; ``lock_wait_sec`` bounds the wait for the registry writer."""
     from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
     from ouroboros.project_sources import TemporaryCopyRefused, validate_attach_path
@@ -219,12 +227,15 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
         try:  # a folder one may not look into (no search permission, a symlink loop) cannot serve: a refusal
             resolved, error = validate_attach_path(
                 path, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=actor == "owner")
+            error = error or picker_path_refusal(path, resolved, from_picker=from_picker)
             if not error:
                 try:
                     resolved = validate_project_workspace(
                         resolved, system_repo_dir=repo_dir, drive_root=drive_root, owner_picker=actor == "owner")
                 except WorkspaceRootError as exc:
                     error = str(exc)
+                else:
+                    error = picker_path_refusal(path, resolved, from_picker=from_picker)
         except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
             error = f"{path} cannot be examined: {type(exc).__name__}: {exc}"
         if error:

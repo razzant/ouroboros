@@ -163,13 +163,30 @@ test('the New project Git consent says what the snapshot takes and what happens 
     const answer = openNewProjectDialog({ apiClient: h.apiClient });
     const consent = h.doc.getElementById('new-project-init-git-help');
     assert.equal(h.dialog().querySelector('[data-np-initgit]').getAttribute('aria-describedby'), consent.id);
-    for (const fact of [/selected folder and its subfolders locally as Ouroboros/,
-        /Git ignores apply/, /secrets: Cyber Pro can include them; other modes filter only some/,
-        /Existing repositories stay unchanged and must have a commit/]) {
+    // What it says, not how: the snapshot's scope and author, Git ignores, Cyber Pro including secrets where other
+    // modes only partially filter them, and an existing repository staying unchanged but needing its own commit.
+    for (const fact of [/subfolders/i, /locally/i, /Ouroboros/, /ignore/i,
+        /secrets:.*cyber pro.*include/i, /other modes.*filter only some/i,
+        /existing repositor\w*.*unchanged.*must have a commit/i]) {
         assert.match(consent.textContent, fact);
     }
     h.dialog().querySelector('[data-np-cancel]').emit('click');
     assert.equal(await answer, null);
+});
+
+test('a chosen folder is saved with the path the picker showed, flagged as picked', async (t) => {
+    const h = dialogHarness(t);
+    const answer = h.open();
+    await turn();
+    h.dialog().querySelectorAll('input').find((input) => input.value === 'choose').emit('change');
+    await turn();
+    const select = h.dialog().querySelector('[data-np-path] button');
+    select.classList.replace = () => {};
+    select.emit('click');
+    h.dialog().querySelector('[data-pf-save]').emit('click');
+    h.post.resolve({});
+    assert.equal(await answer, true);
+    assert.deepEqual(h.writes, [['room', { action: 'choose', expected: 'before', path: '/home', from_picker: true }]]);
 });
 
 test('the Working folder dialog shows the registered and the chosen path as left-to-right runs', async (t) => {

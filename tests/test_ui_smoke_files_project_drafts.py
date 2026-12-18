@@ -1706,7 +1706,7 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
                     chosen_line = page.locator(".new-project-dialog .ui-modal-actions [data-np-selected]")
                     expect(chosen_line.locator('bdi[dir="ltr"]')).to_have_text("/workspace/chosen")
                     page.locator("[data-np-initgit]").check()
-                    expected.update(path="/workspace/chosen", init_git=True)
+                    expected.update(path="/workspace/chosen", from_picker=True, init_git=True)
                     _capture(page, f"project-{engine}-selected-target")
                 elif source == "clone":
                     page.locator("[data-np-giturl]").fill("https://example.com/repository.git")
@@ -1960,7 +1960,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["project"]["working_dir"] == str(selected)
             expect(page.locator(".new-project-dialog")).to_have_count(0)
-            assert writes == [{"name": "Field notes", "path": str(selected), "init_git": False}] * 2
+            assert writes == [{"name": "Field notes", "path": str(selected), "from_picker": True, "init_git": False}] * 2
 
             page.evaluate("window.openWorkingFolder()")
             save = page.locator("[data-pf-save]")
@@ -1990,7 +1990,7 @@ def test_project_dialogs_share_server_folder_picker(direct_server_with_data, tmp
             assert sent.value.ok, sent.value.text()
             assert sent.value.json()["folder"]["folder"] == str(selected)
             expect(page.locator(".project-folder-dialog")).to_have_count(0)
-            assert len(writes) == 4 and writes[-1]["path"] == str(selected)
+            assert len(writes) == 4 and writes[-1]["path"] == str(selected) and writes[-1]["from_picker"] is True
             expected_refusals = {("/api/fs/dirs", 404): 2, ("/api/projects", 400): 1,
                                  ("/api/projects/repair/folder", 400): 1}
             for path, status in failed:
@@ -2026,6 +2026,16 @@ _GIT_FIELD_GEOMETRY = """() => {
     return {top: area.top + (body.hasAttribute('data-scroll-above') ? depth : 0),
         bottom: area.bottom - (body.hasAttribute('data-scroll-below') ? depth : 0),
         box: [box.top, box.bottom], help: [help.top, help.bottom]};
+}"""
+
+
+_PARK_GIT_BOX = """() => {
+    const body = document.querySelector('.new-project-dialog .ui-modal-body');
+    const style = getComputedStyle(body), area = body.getBoundingClientRect();
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
+        area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const box = document.querySelector('[data-np-initgit]').getBoundingClientRect();
+    body.scrollTop += box.bottom - (area.bottom - depth - 4);  // the box just clear, its help still below
 }"""
 
 
@@ -2140,18 +2150,28 @@ def test_a_phone_keeps_the_chosen_path_and_consent_usable_while_a_listing_waits(
             target = page.locator("[data-np-selected]")
             expect(target).to_contain_text(long)
             expect(grant).not_to_be_checked()  # the staged folder needs its own consent
-            # Ticking the Git choice brings its help into the body's clear part, past the real fade (not a fixed margin).
+            # The Git choice's help comes into the body's clear part, past the real fade (not a fixed margin), when the
+            # keyboard arrives on the box, before anything is decided; a press moves nothing; ticking keeps it in view.
             _resize(page, 390, 640)  # a window short enough that the body scrolls
             expect(page.get_by_role("checkbox", name=re.compile("subfolders", re.I))).to_have_count(1)
-            grant.focus()
-            page.evaluate('''() => {
-                const body = document.querySelector('.new-project-dialog .ui-modal-body');
-                const style = getComputedStyle(body), area = body.getBoundingClientRect();
-                const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-edge')) || 0,
-                    area.height * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
-                const box = document.querySelector('[data-np-initgit]').getBoundingClientRect();
-                body.scrollTop += box.bottom - (area.bottom - depth - 4);  // the box just clear, its help still below
-            }''')
+            body_scroll = "document.querySelector('.new-project-dialog .ui-modal-body').scrollTop"
+            page.evaluate(f"{body_scroll} = 0")
+            page.evaluate(FRAMES)
+            rows.last.focus()
+            page.evaluate(_PARK_GIT_BOX)  # the box sits just clear, its help still below the fade
+            page.evaluate(FRAMES)
+            unseen = page.evaluate(_GIT_FIELD_GEOMETRY)
+            assert unseen["help"][1] > unseen["bottom"] + 1, unseen  # the help starts out of view
+            tab = "Alt+Tab" if engine == "webkit" else "Tab"
+            page.keyboard.press(tab)
+            expect(grant).to_be_focused()
+            page.evaluate(FRAMES)
+            arrived = page.evaluate(_GIT_FIELD_GEOMETRY)
+            # The help comes fully clear of the fade on arrival, before the choice is made.
+            assert arrived["top"] - 1 <= arrived["box"][0] and arrived["help"][1] <= arrived["bottom"] + 1, arrived
+            expect(grant).not_to_be_checked()  # reading it decided nothing
+            expect(target).to_contain_text(long)
+            page.evaluate(_PARK_GIT_BOX)
             page.evaluate(FRAMES)
             before = page.evaluate(_GIT_FIELD_GEOMETRY)
             assert before["box"][0] >= before["top"] - 1 and before["box"][1] <= before["bottom"] + 1, before
@@ -2164,6 +2184,20 @@ def test_a_phone_keeps_the_chosen_path_and_consent_usable_while_a_listing_waits(
             after = page.evaluate(_GIT_FIELD_GEOMETRY)
             assert after["top"] - 1 <= after["box"][0] and after["help"][1] <= after["bottom"] + 1, after
             expect(page.locator("#new-project-init-git-help")).to_be_visible()
+            # A real press focuses the box without `:focus-visible`, so it reveals and moves nothing; release on the
+            # box itself still toggles it, like any native checkbox.
+            rows.last.focus()
+            page.evaluate(_PARK_GIT_BOX)
+            page.evaluate(FRAMES)
+            parked, box = page.evaluate(body_scroll), grant.bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.evaluate(FRAMES)
+            assert page.evaluate(body_scroll) == parked  # the press alone moved nothing
+            assert grant.bounding_box() == box
+            page.mouse.up()
+            expect(grant).not_to_be_checked()  # release on the box toggled the real control
+            grant.check()  # restore the consent the rest of this test still needs
             sideways = """() => ['.ui-modal-body', '.new-project-browser-address', '[data-np-path]',
                 '[data-np-dirs]'].filter((part) => {
                 const el = document.querySelector('.new-project-dialog ' + part);
@@ -2695,7 +2729,7 @@ def test_a_missing_folder_is_shown_removed_and_replaced_through_the_project_menu
     ui.expect(dialog.locator("[data-pf-name]")).to_have_text(LONG_NAME)
     ui.expect(dialog.locator("[data-pf-path]")).to_have_text(str(gone))
     state = dialog.locator("[data-pf-state]")
-    ui.expect(state).to_have_text("This folder is no longer on this computer.")
+    ui.expect(state).to_have_text(re.compile(r"no longer on the Ouroboros server"))
     assert state.get_attribute("data-tone") == "danger"
     ui.expect(dialog.locator("[data-pf-reason] pre")).to_contain_text("not a directory")
     assert dialog.locator('input[name="pf-action"]').evaluate_all("els => els.map((el) => [el.value, el.checked])") == [

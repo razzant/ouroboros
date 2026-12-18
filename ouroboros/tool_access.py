@@ -58,7 +58,7 @@ from ouroboros.tool_access_roots import (  # noqa: F401 — re-exported moved su
     is_external_workspace,
     load_bound_skill,
     predicted_subagent_profile,
-    project_room_lens_dir,
+    project_room_lens_dir, refuse_unusable_work_root,
     resource_root_path,
 )
 from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported moved surface
@@ -292,7 +292,7 @@ def _process_root_candidates(
     include_skill: bool = False,
     require_active: bool = True,
 ) -> list[tuple[ResourceRoot, pathlib.Path, str, str]]:
-    """Return side-effect-free ``(root, base, source, skill)`` candidates."""
+    """Return side-effect-free ``(root, base, source, skill)`` candidates, each base as a binding keeps it."""
 
     profile = active_tool_profile(ctx)
     candidates: list[tuple[ResourceRoot, pathlib.Path, str, str]] = []
@@ -331,7 +331,7 @@ def _process_root_candidates(
         )
         candidates.append(("skill_payload", base, source, selected_name))
     return [
-        (label, pathlib.Path(root).resolve(strict=False), source, selected_name)
+        (label, _settle(root), source, selected_name)
         for label, root, source, selected_name in candidates
         if decide_tool_access(profile=profile, root=label, operation=operation).allow
     ]
@@ -596,7 +596,9 @@ def _select_process_target(
         *, scoped_allowed: list[tuple[str, pathlib.Path]] | None = None,
     ) -> tuple[ResourceRoot, pathlib.Path, pathlib.Path, str, str, list[tuple[str, pathlib.Path]]]:
         label, base, source, selected_name = record
-        selected = pathlib.Path(target).resolve(strict=False)
+        if label == "active_workspace":
+            refuse_unusable_work_root(base)  # the container would resolve a replaced folder into another one
+        selected = _settle(target)  # a work path keeps its admitted spelling; any other path resolves as before
         if label == "user_files":
             reason = user_files_path_block_reason(ctx, selected)
             if reason:
@@ -641,6 +643,8 @@ def _select_process_target(
                 try:
                     return _finish(record, target)
                 except ValueError:
+                    if label == "active_workspace":
+                        raise  # the task's own folder refused: no other root takes a target inside it
                     continue
     # Host paths outside named roots remain an exact user-files cwd, not `/`.
     from ouroboros.tool_access_reads import outside_home_allowed

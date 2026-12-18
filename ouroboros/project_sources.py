@@ -483,11 +483,14 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
     attach-snapshot of the CURRENT state with a local identity (no global config
     touched). The existing credential policy governs exclusion; PEM findings
     remain advisory in effective Cyber mode and are returned through ``warnings``.
-    An existing repo is left alone. Its HEAD must resolve to a commit when
-    the caller explicitly requests a snapshot. Returns
+    A worktree at the selected root is left alone, even if Git finds its
+    metadata in a parent. Its HEAD must resolve to a commit when the caller
+    explicitly requests a snapshot. Returns
     ``(error, skipped_sensitive)``: error "" on success."""
     try:
         from ouroboros import work_domain
+        from ouroboros.git_observation import git_output_line
+        from ouroboros.workspace_admission import matches_git_root
 
         managed = work_domain.managed()
         if managed:
@@ -523,19 +526,31 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
                 present = True
         else:
             present = os.path.lexists(marker)
+        if not present:
+            # Name the selected folder as the Git directory itself so a parent repository cannot answer for it.
+            probe = git("--git-dir=.", "rev-parse", "--is-bare-repository", timeout=30, check=False, c_locale=True)
+            if probe.returncode == 0:
+                what = ("a bare Git repository with no working files" if probe.stdout.strip() == b"true"
+                        else "a Git metadata directory; choose its working folder instead")
+                return f"This folder is {what}. The snapshot was not created and no nested repository was initialized.", []
+            if not (probe.returncode == 128 and probe.stderr.startswith(b"fatal: not a git repository:")):
+                probe.check_returncode()
+            # With core.worktree, Git can name this exact folder even when a parent's .git owns it.
+            # A different root still permits the owner's opt-in to create a separate nested repository.
+            probe = git("rev-parse", "--show-toplevel", timeout=30, check=False, c_locale=True)
+            if probe.returncode == 0:
+                root = git_output_line(probe.stdout)
+                if not root:
+                    return "Git did not report a worktree root. The snapshot was not created.", []
+                present = (root == work_domain.exact_mapped_address(path) if managed else
+                           matches_git_root(path, pathlib.Path(root).resolve(strict=False)))
+            elif not (probe.returncode == 128 and probe.stderr.startswith(b"fatal: not a git repository (or any ")):
+                probe.check_returncode()
         if present:
             head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}", timeout=30, check=False)
             if head.returncode != 0:
                 return "Existing Git metadata has no confirmed HEAD commit. The snapshot was not created.", []
             return "", []
-        # Name the selected folder as the Git directory itself so a parent repository cannot answer for it.
-        probe = git("--git-dir=.", "rev-parse", "--is-bare-repository", timeout=30, check=False, c_locale=True)
-        if probe.returncode == 0:
-            what = ("a bare Git repository with no working files" if probe.stdout.strip() == b"true"
-                    else "a Git metadata directory; choose its working folder instead")
-            return f"This folder is {what}. The snapshot was not created and no nested repository was initialized.", []
-        if probe.returncode and not (probe.returncode == 128 and probe.stderr.startswith(b"fatal: not a git repository:")):
-            probe.check_returncode()
         git("init", "-q", timeout=30, check=True)
         git("add", "-A", timeout=120, check=True)
         skipped = _unstage_sensitive_paths(path, git, managed=managed, warnings=warnings)

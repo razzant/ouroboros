@@ -405,7 +405,7 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "1")
     original_run = subprocess.run
     sensitive_url = "https://fixture-user:fixture-password@example.invalid/path"
-    stderr = f"fatal: invalid Git metadata\n{sensitive_url}\t\x1b" + "noise " * 250
+    stderr = (f"fatal: invalid Git metadata\n{sensitive_url}\t\x1b" + "noise " * 250).encode()
     seen = []
 
     def fail_probe(args, **kwargs):
@@ -419,8 +419,8 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
         if failure == "oserror":
             raise PermissionError(13, sensitive_url)
         if failure == "incomplete":
-            return subprocess.CompletedProcess(args, 0, "false\n", stderr)
-        return subprocess.CompletedProcess(args, 128, "", stderr)
+            return subprocess.CompletedProcess(args, 0, b"false\n", stderr)
+        return subprocess.CompletedProcess(args, 128, b"", stderr)
 
     monkeypatch.setattr(subprocess, "run", fail_probe)
     monkeypatch.setattr(subagent_worktrees, "provision_worktree", lambda **_: pytest.fail("created a copy after refusal"))

@@ -850,7 +850,9 @@ class ProjectCreateResponse(TypedDict):
 
     project: ProjectEntry
     init_git_warnings: NotRequired[List[Any]]
-    init_git_skipped: NotRequired[List[str]]
+    init_git_skipped: NotRequired[List[str]]  # first 50 exclusions
+    init_git_skipped_total: NotRequired[int]
+    init_git_skipped_truncated: NotRequired[bool]
 
 
 class ProjectUpdateRequest(TypedDict, total=False):
