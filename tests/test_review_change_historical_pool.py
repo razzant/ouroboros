@@ -1,6 +1,5 @@
 """Public change/preflight collection keeps the original operation across pool edits."""
 import json
-import threading
 from pathlib import Path
 
 import pytest
@@ -13,39 +12,10 @@ from ouroboros.tools.preflight_review import _handle_preflight_review
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change import run_review_change
 from tests._review_session_route_shared import (  # noqa: F401
-    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route,
+    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route, hold_first_observation,
 )
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_review_change_end_to_end import staged_body  # noqa: F401
-
-
-def _hold_first_observation(monkeypatch):
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    FakeGateway.detail = _terminal_detail("[]", conformance="passed")
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    # Let the real worker reach the first read. Only then expire the observer's
-    # window, with the response still held until the caller sees the pending seat.
-    clock = review_custody.monotonic_now
-    window = 30.0
-
-    def observer_now(slot):
-        return clock(slot) + (window if entered.is_set() else 0.0)
-
-    monkeypatch.setattr(FakeGateway, "get_run", delayed)
-    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
-    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: window)
-    monkeypatch.setattr(review_custody, "monotonic_now", observer_now)
-    return entered, release, settled
 
 
 @pytest.mark.parametrize(("catalog_change", "surface"), [
@@ -71,7 +41,8 @@ def test_public_collection_keeps_paid_request_and_operation(
 
         ctx._commit_review_frames = freeze_frames_manifest(
             _frames_manifest(tmp_path / "shots"), data_root=ctx.drive_root, task_id=ctx.task_id)
-    entered, release, settled = _hold_first_observation(monkeypatch)
+    FakeGateway.detail = _terminal_detail("[]", conformance="passed")
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
         if surface == "commit_look":  # the gate's own send of its look; what the look returned is its record, read back
@@ -169,7 +140,8 @@ def test_rejoin_keeps_the_paid_waves_history_binding_not_todays_heads(
     ctx.task_attempt = 1
     set_review_pool(monkeypatch, pool_roster(pool_seat(
         "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly")))
-    entered, release, settled = _hold_first_observation(monkeypatch)
+    FakeGateway.detail = _terminal_detail("[]", conformance="passed")
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
         return run_review_change(ctx, root="system_repo", subject="index", goal="same paid task")

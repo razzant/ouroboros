@@ -759,13 +759,17 @@ def test_a_talking_owner_spends_one_refit_per_renewal_and_the_call_still_switche
                            and not run.call.tool_refit.is_set(), 60)
             assert len(run.provider.connections) == 3, 'one refit must suffice despite the second late answer'
             serving = run.provider.connections[run.host.connection_number - 1]
-            await run.wait(lambda: 'p2-call' in json.dumps(serving.sent), 60)
-            archived = [r['role'] for r in _archive_records(serving) if 'Brisk answer 2.' in str(r.get('content'))]
-            assert archived == ['assistant']
-            late = [part['text'] for e in serving.sent for turn in e.get('clientContent', {}).get('turns', ())
-                    if turn['role'] == 'model' for part in turn['parts']]
-            assert late == ['Brisk answer 3.'], late
-            assert 'p2-call' in json.dumps(serving.sent), 'the withheld result is in the adopted connection'
+
+            def late_answers():
+                return [part['text'] for e in serving.sent for turn in e.get('clientContent', {}).get('turns', ())
+                        if turn['role'] == 'model' for part in turn['parts']]
+
+            await run.wait(lambda: 'Brisk answer 3.' in late_answers(), 60)
+            assert late_answers() == ['Brisk answer 3.']
+            archive = _archive_records(serving)
+            assert [r['role'] for r in archive if 'Brisk answer 2.' in str(r.get('content'))] == ['assistant']
+            result, = [r for r in archive if r['role'] == 'tool' and r.get('tool_call_id') == 'p2-call']
+            assert 'read_file' in result['content'] and 'p2-call' not in first.outputs
     asyncio.run(exercise())
 
 
