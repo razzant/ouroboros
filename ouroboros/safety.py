@@ -1224,11 +1224,11 @@ def _run_llm_check(
                 skipped.append({"model": answered_binding[0], "role": role,
                                 "error": sanitize_tool_result_for_log(f"{type(repair_denial).__name__}: {repair_denial}")[:300]})
                 continue
-            if early is not None:
-                return early
             if skipped:
                 log.warning("Safety check for %s answered by %s after %s", tool_name, answered_binding[0], skipped)
                 record_skips({"model": answered_binding[0], "role": role})
+            if early is not None:
+                return early
             break
         skipped.append({"model": light_model, "role": role, **refused.get("facts", {}),  # a size refusal: its fact only
                         "error": refused.get("reason") or sanitize_tool_result_for_log(failure)[:300]})
@@ -1562,7 +1562,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
                              observed=prior, generation=generation, flag_snapshot=flag_snapshot, winner=winner) if flagged else ""
         eff_status, eff_verdicts = winner.get("status") or status, winner.get("verdicts") or verdicts
         eff_read = winner.get("read") if (winner and eff_status != status) else src.get("read", "")
-        _emit_durable_safety_event(ctx, {**event_base, **({"effective": eff_verdicts} if flagged and eff_verdicts != verdicts else {})})
+        _emit_durable_safety_event(ctx, {**event_base, **({"effective": eff_verdicts} if flagged and list(eff_verdicts) != list(verdicts) else {})})
         if not flagged:
             return assessment
         tail = f" {close(kept == 'DANGEROUS' and not (cyber and repeat))}" if kept else ""  # nothing kept, no exit

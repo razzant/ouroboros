@@ -559,19 +559,28 @@ export function recheckFromSettings(settings = {}) {
     const eligible = items.filter((item) => text(item.route?.kind).toLowerCase() === 'api_model'
         && text(item.delivery || 'native').toLowerCase() === 'packet' && item.enabled !== false);
     const marked = items.find((item) => item.rechecks_flags === true);
-    let remote = false;
+    let remote = '';
     if (marked) {
         const target = text(marked.route?.target_id);
         const low = target.toLowerCase();
-        if (low.startsWith('claudexor@')) {
-            remote = true;
+        const routeEngine = text(marked.route?.engine);
+        if (low.startsWith('claudexor@') || (routeEngine && !['local', 'this_computer', 'default'].includes(routeEngine))) {
+            remote = 'remote_engine';
         } else if (low.startsWith('claudexor::')) {
-            try {
-                const rawComp = settings.OUROBOROS_SUBAGENT_COMPUTERS;
-                const comp = typeof rawComp === 'string' ? JSON.parse(rawComp || '{}') : rawComp;
-                const placed = text(comp?.agents?.[text(marked.subagent_id)]);
-                if (placed && placed !== 'local' && placed !== 'this_computer' && placed !== 'default') remote = true;
-            } catch { /* unreadable placement map handled by server */ }
+            const rawComp = settings.OUROBOROS_SUBAGENT_COMPUTERS;
+            if (rawComp !== undefined && rawComp !== null && rawComp !== '') {
+                try {
+                    const comp = typeof rawComp === 'string' ? JSON.parse(rawComp) : rawComp;
+                    if (!object(comp)) {
+                        remote = 'placement_unreadable';
+                    } else {
+                        // Stored shape is the flat map `{ subagent_id: computer }` (remote_placement.py:76-99);
+                        // Settings default never moves a second check.
+                        const placed = text(comp[text(marked.subagent_id)]);
+                        if (placed && !['local', 'this_computer', 'default'].includes(placed)) remote = 'remote_engine';
+                    }
+                } catch { remote = 'placement_unreadable'; }
+            }
         }
     }
     return {
@@ -579,7 +588,7 @@ export function recheckFromSettings(settings = {}) {
         rowId: marked ? text(marked.subagent_id) : '',
         // The host consults only an enabled marked row on this computer's engine or an API key, while Delegation is on.
         offReason: !marked ? '' : marked.enabled === false ? 'row_disabled'
-            : roster.enabled === false ? 'delegation_off' : remote ? 'remote_engine' : '',
+            : roster.enabled === false ? 'delegation_off' : remote,
         eligibleRows: [...new Set(eligible.map((item) => text(item.subagent_id)).filter(Boolean))],
         measured: false,
     };

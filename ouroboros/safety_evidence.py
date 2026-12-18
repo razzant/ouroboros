@@ -769,14 +769,13 @@ def _sizes(render, bundle: Mapping[str, Any], sources: list) -> list:
 
 
 def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), verdict=None):
-    """The first rendering of one capture whose prompt, inside ``around`` and followed by ``verdict`` (the first verdict
-    a second check reviews, in the form of the evidence beside it), fits ``budget`` bytes: ``start`` (the form already
-    built, its verdict indented as ever; returned at once when it fits: nothing else is rendered, copied or scanned),
-    then compact JSON, the verdict included, then compact with a proven repeat given once (``fold_repeated_words``);
-    never a truncation or a second read of the stores. ``(prompt, None)`` when one fits, else ``(None, _hold
-    keywords)``: a cause and a hint telling an over-long call from host evidence that leaves no room even for an empty
-    argument object, as this reading measured them (``_FRESH``), and the sizes the durable record keeps (no words,
-    names or addresses)."""
+    """The first rendering of one capture whose prompt, inside ``around`` (plus optional ``verdict`` when a caller
+    appends one; blind second checks pass ``verdict=None`` and reuse the first prompt verbatim), fits ``budget`` bytes:
+    ``start`` (returned at once when it fits: nothing else is rendered, copied or scanned), then compact JSON, then
+    compact with a proven repeat given once (``fold_repeated_words``); never a truncation or a second read of the
+    stores. ``(prompt, None)`` when one fits, else ``(None, _hold keywords)``: a cause and a hint telling an over-long
+    call from host evidence that leaves no room even for an empty argument object, as this reading measured them
+    (``_FRESH``), and the sizes the durable record keeps (no words, names or addresses)."""
     def framed(prompt, compact=False):
         return around[0] + prompt + around[1] + ("" if verdict is None else render(verdict, compact=compact))
 
@@ -1033,6 +1032,33 @@ def _non_placeholder_text(text: str) -> bool:
     return bool(re.sub(r"\[REDACTED\]|\s+", "", str(text or "")))
 
 
+def _nested_place_replies(row: Mapping[str, Any], bundle: Mapping[str, Any], given: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Extract quoted reply/excerpt text from both row-level ``reply_to`` and nested place ``event.message`` shapes."""
+    out: list[tuple[str, str]] = []
+    from ouroboros.safety_records import _plain
+
+    reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
+    for key in ("text", "message_text", "caption"):
+        if text := _plain(reply.get(key)):
+            out.append((str(reply.get("author") or "quoted context"), text))
+    event = row.get("event") if isinstance(row.get("event"), Mapping) else {}
+    msg = event.get("message") if isinstance(event.get("message"), Mapping) else {}
+    rtm = msg.get("reply_to_message") if isinstance(msg.get("reply_to_message"), Mapping) else {}
+    rtm_from = rtm.get("from") if isinstance(rtm.get("from"), Mapping) else {}
+    rtm_author = str(rtm_from.get("username") or rtm_from.get("first_name") or rtm.get("author") or "quoted context")
+    for key in ("text", "caption", "message_text"):
+        if text := _plain(rtm.get(key)):
+            out.append((rtm_author, text))
+    quote_obj = msg.get("quote") if isinstance(msg.get("quote"), Mapping) else {}
+    if qtext := _plain(quote_obj.get("text")):
+        out.append((rtm_author, qtext))
+    for gkey, gpath in given.items():
+        if "reply_to" in str(gkey) or "quote" in str(gkey):
+            if text := _plain(_bundle_path(bundle, gpath)):
+                out.append((str(reply.get("author") or rtm_author), text))
+    return out
+
+
 def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict[str, Any]:
     """Host-verified provenance of a Safety verdict's ``quote`` inside the masked capture it read; never alters verdicts."""
     if not isinstance(quote, str) or not quote.strip():
@@ -1041,14 +1067,14 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
         return {"kind": "not_found"}
     from ouroboros.answer_facts import AFTER_ANSWER
     from ouroboros.owner_words import OWNER_WORD_SOURCES, PLACE_CONFIRMED
-    from ouroboros.safety_records import _masked_copy, _plain, closure_notice
+    from ouroboros.safety_records import _masked_copy, _owner_source_kind, _plain, closure_notice
 
     masked_q = str(_masked_copy(quote))
     candidates = [quote] + ([masked_q] if masked_q and masked_q != quote and _non_placeholder_text(masked_q) else [])
     needles = tuple(c for c in candidates if _non_placeholder_text(c))
     if not needles:
         return {"kind": "not_found"}
-    norm_needles = tuple(dict.fromkeys(" ".join(c.split()) for c in needles if " ".join(c.split()) != c))
+    norm_needles = tuple(dict.fromkeys(" ".join(c.split()) for c in needles))
     match = lambda val: _has_text(val, needles, norm_needles=norm_needles)
     hits: list[tuple[str, dict]] = []
     subject = {k: v for k, v in (bundle.get("subject") or {}).items() if k != "returned_and_pending"}
@@ -1061,6 +1087,7 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
     occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
     retained = bool(occasion.get("retained_host_sources"))
     owner_hit, other_hit, quoted_hit = None, None, None
+    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer"}
     for row in occasion.get("sources") or ():
         if not isinstance(row, Mapping):
             continue
@@ -1071,22 +1098,33 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
             _plain(_bundle_path(bundle, given.get("content"))) if "content" in given else "",
             _plain(_bundle_path(bundle, given.get("message_text"))) if "message_text" in given else "",
         ) if b]
+        kind_label, _ = _owner_source_kind(row)
+        # Bare test fixtures without an explicit ``author`` still count as owner words only when their source is a
+        # genuine word source and not an unrecorded-kind/card-form/carried/closure row.
+        has_author = bool(str(row.get("author") or "").strip())
+        verified_owner_kind = (kind_label in _owner_word_kinds) if has_author else (
+            row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
+            and kind_label not in {"unrecorded-kind mail row", "owner card form", "carried owner input"})
         is_owner = ((retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
-                    and row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
-                    and not closure_notice(row))
+                    and verified_owner_kind and not closure_notice(row))
         if any(match(b) for b in bodies):
             if is_owner and owner_hit is None:
                 owner_hit = str(row.get("msg_id") or "")
             elif not is_owner and other_hit is None:
-                other_hit = str(row.get("author") or row.get("source") or "another source")
-        reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
-        reply_bodies = [b for b in (
-            _plain(reply.get("text")),
-            _plain(reply.get("message_text")),
-            _plain(_bundle_path(bundle, given.get("reply_to"))) if "reply_to" in given else "",
-        ) if b]
-        if quoted_hit is None and any(match(b) for b in reply_bodies):
-            quoted_hit = str(reply.get("author") or "quoted context")
+                fallback_name = kind_label if kind_label in {
+                    "unrecorded-kind mail row", "owner card form", "carried owner input",
+                    "owner press", "owner card input",
+                } else str(row.get("author") or row.get("source") or "another source")
+                other_hit = str(row.get("author") or "") if (
+                    has_author and kind_label not in {"unrecorded-kind mail row", "owner card form", "carried owner input"}
+                ) else fallback_name
+        if quoted_hit is None:
+            for r_author, r_text in _nested_place_replies(row, bundle, given):
+                if match(r_text):
+                    quoted_hit = r_author
+                    break
+        if other_hit is None and row.get("addressed_exchange") and match(row.get("addressed_exchange")):
+            other_hit = "wake exchange"
     if owner_hit is not None:
         hits.append(("owner", {"address": owner_hit} if owner_hit else {}))
     if quoted_hit is not None:

@@ -137,8 +137,7 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, drawn
-    // wherever the second check can run and shown with each read's words in place (paintSecondCheckMore).
+    // The state in one phrase; the blind second-check explanation waits behind its More (paintSecondCheckMore).
     second.meta = settings ? facts.secondCheck : '';
     second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.

@@ -456,6 +456,69 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     assert.equal(dormant.container.querySelector('[data-recheck-model]').value, '');
     assert.match(dormant.container.querySelector('[data-recheck-legacy]').textContent, /currently off/i);
     assert.doesNotMatch(dormant.container.querySelector('[data-recheck-legacy]').textContent, /Currently using/);
+
+    // Flat OUROBOROS_SUBAGENT_COMPUTERS remote placement marks legacy subscription row off (never pre-filled).
+    const remoteLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENT_COMPUTERS: JSON.stringify({ second: 'vps' }),
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'second', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-6.3-astra' },
+        }] }),
+    } });
+    assert.equal(remoteLegacy.container.querySelector('[data-recheck-model]').value, '');
+    assert.match(remoteLegacy.container.querySelector('[data-recheck-legacy]').textContent, /remote engine/i);
+
+    // Subscription harness picker composes claudexor::<harness>=<model>, and xhigh legacy effort is disclosed.
+    const xhighLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'deep', enabled: true, rechecks_flags: true, delivery: 'packet', effort: 'xhigh',
+            route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-6.3-astra' },
+        }] }),
+    } });
+    assert.match(xhighLegacy.container.querySelector('[data-recheck-legacy]').textContent, /xhigh effort.*High effort/);
+    assert.equal(xhighLegacy.container.querySelector('[data-recheck-source]').value, 'subscription:codex');
+    assert.equal(xhighLegacy.container.querySelector('[data-recheck-model]').value, 'gpt-6.3-astra');
+    await xhighLegacy.container.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(xhighLegacy.server.writes('/api/owner/safety-model').at(-1).settings.OUROBOROS_MODEL_SAFETY_RECHECK,
+        'claudexor::codex=gpt-6.3-astra');
+
+    // Error envelope handling: 500 with body.saved=true never claims "Not saved.", 409 reloads, unknown stays unknown,
+    // and a background read arriving while dirty does NOT overwrite draftBaseline tokens.
+    const sentOpts = [];
+    let readIdx = 0;
+    const reads = [
+        { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/a', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-A' } } },
+        { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/b', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-B' } } },
+    ];
+    let saveBehavior = () => Promise.resolve({ ok: true });
+    const customBox = new NodeStub();
+    const customHandle = settingsPageFor('permissions/second-check').mount(customBox, {
+        path: 'permissions/second-check', row: '',
+        ctx: { readSettings: async () => reads[Math.min(readIdx++, reads.length - 1)] },
+        save: (payload, opts) => { sentOpts.push({ payload, opts }); return saveBehavior(payload, opts); },
+    });
+    t.after(() => customHandle.unmount());
+    await settle();
+    const cModel = customBox.querySelector('[data-recheck-model]');
+    cModel.value = 'openai/draft';
+    await cModel.fire('input', { target: cModel });
+    // Trigger background page-shown read returning tok-B while dirty -> Save must still send tok-A!
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    const err500 = Object.assign(new Error('HTTP 500'), { status: 500, body: { saved: true, error: 'projection failed' } });
+    saveBehavior = () => Promise.reject(err500);
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(sentOpts.at(-1).opts.ifUnchanged.OUROBOROS_MODEL_SAFETY_RECHECK, 'tok-A');
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved, with a follow-up error/);
+    const err409 = Object.assign(new Error('HTTP 409'), { status: 409, body: { code: 'settings_changed_elsewhere', error: 'changed' } });
+    saveBehavior = () => Promise.reject(err409);
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Changed elsewhere/);
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
