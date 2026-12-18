@@ -1424,7 +1424,7 @@ def test_windows_picker_checks_identity_of_case_variant_ascent(client, tmp_path,
     if not alternate.is_dir():
         pytest.skip("fixture volume distinguishes these case variants")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
-    walked = str(alternate / "inside" / ".." / target.name)
+    walked = str(alternate / "folders" / "inside" / ".." / target.name)
     listed = client.get("/api/fs/dirs", params={"path": walked})
     assert listed.status_code == 200 and listed.json()["path"] == str(target)
 
