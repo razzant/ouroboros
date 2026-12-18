@@ -600,15 +600,8 @@ def _acceptance_observation_state(ctx: Any) -> Dict[str, Any]:
 
 
 def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
-    """Typed kinds of drained mailbox entries that carry owner authority.
-
-    Context-only task mail (a host system frame, a descendant's escalation, an
-    independent task) and note-only ``tell_task`` relays wake the mind but are
-    not the owner's input — the same provenance boundary the ordinary drain uses
-    for the owner corpus. Passive carriage (``owner_mailbox.passive_mail``: a row
-    another work answers) neither wakes nor enters the corpus, so it never holds
-    acceptance or the seal open.
-    """
+    """Typed kinds of drained mailbox entries carrying owner authority (excluding passive carriage, context-only task
+    mail, and note-only ``tell_task`` relays — matching the ordinary drain's owner-corpus boundary)."""
     from ouroboros.owner_mailbox import CONTEXT_ONLY_TASK_PROVENANCES, KIND_OWNER_TEXT, KIND_TASK_MESSAGE, passive_mail
     from ouroboros.owner_relay import is_plain_relay_note
 
