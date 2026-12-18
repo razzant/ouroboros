@@ -928,9 +928,15 @@ test('a role\'s Save sends one guarded request through its owner or generic writ
             assert.deepEqual(precondition, Object.fromEntries(Object.keys(settings).map(key => [key, before._meta.tokens[key]])), slot);
         }
     }
-    // Every key of the checker has a role that writes it here (the roster is the Agents page's).
+    // Every key of the checker has a role that writes it here (the roster is the Agents page's,
+    // and Second check has its own page under Permissions and checks › Second check).
     const written = ['main', 'light', 'safety'].flatMap((slot) => Object.keys(roleBody(VALUES, entryOf(slot))));
-    assert.deepEqual(SAFETY_MODEL_KEYS.filter((key) => !written.includes(key)), ['OUROBOROS_SUBAGENTS']);
+    assert.deepEqual(SAFETY_MODEL_KEYS.filter((key) => !written.includes(key)), [
+        'OUROBOROS_MODEL_SAFETY_RECHECK',
+        'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT',
+        'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING',
+        'OUROBOROS_SUBAGENTS',
+    ]);
     // A map whose change reaches another role's entry is the checker's, whatever its fallbacks' entry does.
     const read = { [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [0, 128000] } };
     assert.deepEqual([{ light: 64000, fallback: [128000, 0] }, { light: 0, fallback: [128000, 0] }, { light: 64000 }]

@@ -105,6 +105,35 @@ def test_direct_incoming_owner_input_still_prevents_final_seal(case):
     assert not ctx.incoming_messages.empty()
 
 
+def test_note_only_relay_wakes_without_holding_acceptance_while_quoted_relay_holds(case):
+    from ouroboros.loop_messages import owner_authority_kinds
+    from ouroboros.owner_mailbox import passive_mail
+    from ouroboros.owner_relay import owner_quote, write_relay
+
+    tool_ctx, _tools, ctx, trace, _candidate = case
+    calls = _fence(tool_ctx)
+    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    plain, written = write_relay(tool_ctx.drive_root, "root", relay_id="r-note", note="Hold merge until review",
+                                 quotes=[], chat_id=1, teller_task_id="peer-wake", canonical_root=tool_ctx.drive_root)
+    assert written and not passive_mail(plain) and owner_authority_kinds([plain]) == []
+    assert _owner_signal_pending(ctx.incoming_messages, tool_ctx.drive_root, "root", set(), 1)
+    assert acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
+    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == observed
+    assert _end_task_acceptance_fence(tool_ctx, outcome="terminal") and calls[-1]["outcome"] == "terminal"
+
+    # Positive counter-direction: a relay carrying an owner quote still holds acceptance open.
+    calls = _fence(tool_ctx)
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-12-17T20:06:50+00:00", "text": "Merge it now.",
+           "client_message_id": "m-owner-1"}
+    quoted, _ = write_relay(tool_ctx.drive_root, "root", relay_id="r-quoted", note="Passing owner word",
+                            quotes=[owner_quote(tool_ctx.drive_root, row, address="row:1@2026-12-17T20:06:50+00:00#abc")],
+                            chat_id=1, teller_task_id="peer-wake", canonical_root=tool_ctx.drive_root)
+    assert owner_authority_kinds([quoted]) == ["relay_entry"]
+    assert not acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])
+    assert capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages) == {}
+    assert _end_task_acceptance_fence(tool_ctx, outcome="terminal") and calls[-1]["outcome"] == "revision"
+
+
 @pytest.mark.parametrize("carriage, passive", [({"went_to": "other-root", "context_only": True}, True),
                                                ({"went_to": "routed:head", "handled_by_source_room": True}, True),
                                                (None, False), ({"went_to": ""}, False)],

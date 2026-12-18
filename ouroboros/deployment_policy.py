@@ -90,6 +90,8 @@ ACCESS_KEY = "OUROBOROS_RUNTIME_MODE"
 COVERAGE_KEYS = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
 CHECKER_KEY = "OUROBOROS_MODEL_SAFETY"
 CHECKER_ROLE = "safety"
+RECHECK_KEYS = ("OUROBOROS_MODEL_SAFETY_RECHECK", "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT",
+                "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING")
 UPDATE_CHANNEL_KEY = "OUROBOROS_UPDATE_CHANNEL"  # which official feed an in-app Update applies: a body door
 ROLE_OPTION_KEYS = (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
 _ACCESS_CEILINGS = ("light", "advanced", "pro")
@@ -620,7 +622,12 @@ def _refusal(policy: DeploymentPolicy, what: str) -> str:
 def choice_refusal(key: str, value: Any) -> str:
     """Why this deployment refuses ``value`` as an explicit choice of ``key``; "" when it allows it."""
     policy = current()
-    if policy is None or key not in policy.managed or key in ROLE_OPTION_KEYS:
+    if policy is None:
+        return ""
+    if policy.checker is not None and key in RECHECK_KEYS:
+        return ("The second check of flagged Safety verdicts is managed by this deployment's policy file: the "
+                "organization's Supervisor decides alone, so no Settings row can take it; nothing was saved.")
+    if key not in policy.managed or key in ROLE_OPTION_KEYS:
         return ""
     allowed = _normalized(key, _managed_value(policy, key, value)) == _normalized(key, value)
     return "" if allowed else _refusal(policy, key)
@@ -839,7 +846,8 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
             raise DeploymentPolicyRefusal(
                 "A connection the organization's Safety Supervisor uses is managed by this deployment's policy "
                 "file; nothing was saved. Use another connection for your own models.")
-        if _second_checkers(written) - _second_checkers(document):
+        if (_second_checkers(written) - _second_checkers(document)
+                or any(str(written.get(k) or "").strip() != str(document.get(k) or "").strip() for k in RECHECK_KEYS)):
             raise DeploymentPolicyRefusal(
                 "The second check of flagged Safety verdicts is managed by this deployment's policy file: the "
                 "organization's Supervisor decides alone, so no Settings row can take it; nothing was saved.")

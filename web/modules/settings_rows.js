@@ -71,7 +71,7 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:second-check', keys: [], page: 'permissions', fold: false,
         name: 'Second check', meta: '', more: '',
-        control: { kind: 'door', to: 'agents' }, aliases: ['re-check', 'recheck', 'flagged actions'],
+        control: { kind: 'door', to: 'permissions/second-check' }, aliases: ['re-check', 'recheck', 'rechecks_flags', 'flagged actions', 'second reader'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_TASK_REVIEW_MODE', keys: ['OUROBOROS_TASK_REVIEW_MODE'], page: 'permissions', fold: false,
         name: 'Results of your tasks', meta: 'Whether a finished task gets a second look.',
@@ -105,6 +105,12 @@ export const ROWS = [
     { id: 'OUROBOROS_SAFETY_OWNER_RULES', keys: ['OUROBOROS_SAFETY_OWNER_RULES'], page: 'rules', fold: false,
         name: 'Your rules', meta: 'Standing rules in your own words.', more: '',
         control: { kind: 'custom' }, aliases: ['rules', 'never', 'always', 'forbid'], writer: 'safetyRules', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_MODEL_SAFETY_RECHECK',
+        keys: ['OUROBOROS_MODEL_SAFETY_RECHECK', 'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT', 'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING'],
+        page: 'permissions/second-check', fold: false,
+        name: 'Second check', meta: 'Optional blind second model run only when the Safety Supervisor flags an action.', more: '',
+        control: { kind: 'custom' }, aliases: ['re-check', 'recheck', 'rechecks_flags', 'flagged actions', 'second reader'],
+        writer: 'checker', codec: '', confirm: '', hiddenWhen: '' },
 
     // Appearance: theme and size are this device's (theme.js, interface_size.js); the language is the install's and
     // writes through its own endpoint (settings_language.js).

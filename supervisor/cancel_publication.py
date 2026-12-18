@@ -82,6 +82,20 @@ CANCEL_SOURCE_LABELS = {
 CANCEL_REASON_MAX_CHARS = 160
 CANCEL_REASON_PREVIEW_NOTE = " (preview; the full reason is kept with the task)"
 
+def agent_cancel_origin(drive_root: Any, caller_id: str, reason_text: str) -> Dict[str, Any]:
+    """Typed ``request_origin`` for an agent ``cancel_task`` call, carrying its event-time human label (never raw id
+    as label) and explicit ``reason_omitted`` when called with no reason."""
+    cid, label = str(caller_id or ""), ""
+    if cid:
+        try:
+            from ouroboros.projects_registry import task_presentation_snapshot
+            label = str(task_presentation_snapshot(drive_root, cid, fallback="").get("target_label") or "").strip()
+        except Exception:
+            label = ""
+    return {"kind": "agent_task", "task_id": cid, **({"label": label} if label else {}),
+            **({"reason_omitted": True} if not str(reason_text or "").strip() else {})}
+
+
 def cancel_cause_clauses(
     origin: Dict[str, Any], result: Dict[str, Any], event: Dict[str, Any],
 ) -> List[str]:
@@ -106,11 +120,11 @@ def cancel_cause_clauses(
     from ouroboros.utils import strip_markdown
 
     request_origin = origin.get("request_origin")
-    actor = (
-        str(request_origin.get("task_id") or "")
-        if isinstance(request_origin, dict) and request_origin.get("kind") == "agent_task"
-        else ""
-    )
+    is_agent = isinstance(request_origin, dict) and request_origin.get("kind") == "agent_task"
+    actor = str(request_origin.get("task_id") or "") if is_agent else ""
+    raw_label = " ".join(strip_markdown(str(request_origin.get("label") or "")).split()) if is_agent else ""
+    actor_label = (raw_label[:179].rstrip() + "\u2026") if len(raw_label) > 180 else raw_label
+    reason_omitted = bool(request_origin.get("reason_omitted")) if is_agent else False
     source = str(origin.get("source") or "")
     asked = str(origin.get("requested_by") or "")
     closed = source == "deadline_close"
@@ -130,16 +144,19 @@ def cancel_cause_clauses(
               else " ".join(strip_markdown(stated).split()))
     if len(reason) > CANCEL_REASON_MAX_CHARS:
         reason = reason[:CANCEL_REASON_MAX_CHARS - 1].rstrip() + "\u2026" + CANCEL_REASON_PREVIEW_NOTE
+    if not reason and source == "agent_tool" and reason_omitted:
+        reason = "no reason supplied"
     # Hardening a Wrap up keeps its original source but changes the effective button.
     phrase_source = ({"immediate": "http_single", "finalize_then_cancel": "http_graceful"}
                      .get(str(origin.get("stop_policy") or ""), source)
                      if source in {"http_single", "http_cascade", "http_graceful"} else source)
+    requester = (f"Requested by {actor_label}" if actor_label else "Requested by a task")
     return [
         CANCEL_SOURCE_PHRASES.get(phrase_source, source),
         reason,
         "this task and its sub-tasks" if origin.get("scope") == "cascade" else "",
         relation,
-        "Requested by a task" if actor and not (asker and relation and actor == asked) else "",
+        requester if actor and not (asker and relation and actor == asked) else "",
     ]
 
 def _load_result_row(q: Any, task_id: str) -> Dict[str, Any]:

@@ -1327,5 +1327,12 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
         source(str(route.get("target_id") or ""), None,  # a row's label is its lane
                override=str(row.get("processing_preference") or "") or None)  # the row's own tier
         for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])]
+    if checks and managed is None:
+        from ouroboros.provider_models import claudexor_engine
+        recheck_raw = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
+        if recheck_raw and not recheck_raw.endswith(" (local)") and not claudexor_engine(recheck_raw):
+            recheck_tier = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING") or "").strip() or None
+            groups += [("Safety second check", said) for said in conditions([
+                source(recheck_raw, False, override=recheck_tier)])]
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])
