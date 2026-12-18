@@ -426,17 +426,18 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     author = objective_author_text(ctx)  # one typed fact per task: byte-stable across its asks (the cached prefix)
     limits = session_input_limits(slots)
 
-    def deliver(seats: List[Participant], manifest: Mapping[str, Any], room: Any, frame: str, *, policy: bool = True) -> None:
+    def deliver(seats: List[Participant], manifest: Mapping[str, Any], room: Any, frame: str, *, admitting: bool = True) -> None:
         # One reading of the room serves every seat. The deliveries are built without its rows: each seat's own fit puts
         # the newest rows it can hold before the plan, at the seams its assembly recorded, and the capture facts after
         # the plan name what it left out.
+        # A preview and a real ask use the same unplaced sources for admission. Only the send refits.
         dialogue_section, snapshot_section = render_dialogue(manifest, room=room, keep=0)
         for participant in seats:
             sid = participant.seat_id
             contents[sid], seams[sid] = participant_content(
                 ctx, record, revision, participant, message=message, manifest=manifest, dialogue_section=dialogue_section,
                 legacy=legacy, state_root=state_root, task_id=task_id, objective_author=author,
-                snapshot_section=snapshot_section, managed_preview=managed and not place_copies)
+                snapshot_section=snapshot_section, managed_preview=managed and admitting)
             session_tasks[sid] = _session_task_text(frame if slot_is_session(participant.slot) else session_prompt,
                                                     contents[sid], str(active_root))
             _ask, prior = plan_delivery.last_answer_row(record, sid)
@@ -460,7 +461,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                 output_contract=plan_packet.PLAN_REPLY_CONTRACT, room=room, seams=seams[sid])
             for key in ("slot_messages", "slot_session_tasks", "slot_prompt_chars", "dialogue_delivery", "continuation_restarted"):
                 merged[key].update(one.get(key) or {})
-            if policy:  # the request every seat was admitted with
+            if admitting:  # the request every seat was admitted with
                 merged["request_policy"] = one.get("request_policy") or merged["request_policy"]
 
     room = RoomReading(manifest["own_dialogue"], managed=managed)
@@ -499,7 +500,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                                          [slot for slot in callable_slots if str(slot.slot_id) in readers],
                                          plan_packet.work_engine_books(work[0]) if work else {})
         deliver([p for p in participants if p.seat_id in readers], manifest, room.located(manifest["own_dialogue"]),
-                plan_packet.work_engine_prompt(work[0], books) if work else session_prompt, policy=False)
+                plan_packet.work_engine_prompt(work[0], books) if work else session_prompt, admitting=False)
     return PreparedAsk(
         ask_id=ask_id, retry_key=retry_key, participants=participants, callable=callable_slots, not_sendable=not_sendable,
         system_prompt=system_prompt, session_prompt=session_prompt, contents=contents, session_tasks=session_tasks,
