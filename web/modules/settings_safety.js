@@ -4,9 +4,10 @@
 // deployment closes, and how many checks were let through. Your rules is its own page: one text with its own Save,
 // written by the row helper through the owner endpoint (its writer `safetyRules`) and read again by Ouroboros and the
 // Supervisor from the next task or turn.
-import { apiClient } from './api_client.js';
-import { recheckFromSettings } from './consciousness_api.js';
-import { parseModelSource } from './route_editor_primitives.js';
+import { APP_SETTINGS_ORIGIN, apiClient } from './api_client.js';
+import { recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
+import { API_PROVIDER_LABELS } from './harness_presentation.js';
+import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, parseModelSource, processingLabel } from './route_editor_primitives.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -14,8 +15,26 @@ import { setResult } from './ui_primitives.js';
 
 export const SAFETY_RULES_KEY = 'OUROBOROS_SAFETY_OWNER_RULES';
 export const SAFETY_MODEL_KEY = 'OUROBOROS_MODEL_SAFETY';
+export const SAFETY_RECHECK_MODEL_KEY = 'OUROBOROS_MODEL_SAFETY_RECHECK';
+export const SAFETY_RECHECK_ACCOUNT_KEY = 'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT';
+export const SAFETY_RECHECK_PROCESSING_KEY = 'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING';
 
 const modelName = (value) => parseModelSource(value).model || String(value || '');
+
+const isChecked = (value) => value === true || String(value ?? '').trim().toLowerCase() === 'true' || String(value ?? '').trim() === '1';
+
+/** The effective primary Safety Supervisor model across the full inheritance chain (own -> Light -> Main). */
+export function effectiveSupervisorWords(settings = {}) {
+    const own = String(settings?.[SAFETY_MODEL_KEY] ?? '').trim();
+    if (own) return modelName(own);
+    const light = String(settings?.OUROBOROS_MODEL_LIGHT ?? '').trim();
+    const localLight = isChecked(settings?.USE_LOCAL_LIGHT);
+    const localMain = isChecked(settings?.USE_LOCAL_MAIN);
+    const main = String(settings?.OUROBOROS_MODEL ?? '').trim();
+    if (light) return `Uses Light: ${modelName(light)}${localLight ? ' (local)' : ''}`;
+    if (main) return `Uses Main (via Light): ${modelName(main)}${(localLight || localMain) ? ' (local)' : ''}`;
+    return 'The Light model';
+}
 
 /** An Agents row by the handle the roster shows (its route's model), else its stored id. */
 export function agentRowHandle(rowId, settings = {}) {
@@ -29,41 +48,41 @@ export function agentRowHandle(rowId, settings = {}) {
     return row?.route?.target_id ? modelName(row.route.target_id) : rowId;
 }
 
-// The second check's More (settings_controls.js draws a door row's More under its press): what makes an agent ready,
-// and, until a replay measures it, that none has.
-const SECOND_CHECK_NEEDS = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery.';
-const UNMEASURED = 'Not measured yet: no replay of real checks exists.';
+// The second check's More (settings_controls.js draws a door row's More under its press): blind second opinion on flags.
+const SECOND_CHECK_MORE = 'Runs blind on the same masked call only when the Safety Supervisor flags an action '
+    + '(zero cost on SAFE calls), and replaces the first verdict.';
 
-/** Who re-checks a flagged action, from the saved Agents roster (the marked row and the rows that may be marked). */
+/** Who re-checks a flagged action: the dedicated Safety recheck setting first, else any legacy Agents mark. */
 export function secondCheckWords(recheck, settings = {}) {
-    if (!recheck.rowId) {
-        return recheck.known && !recheck.eligibleRows.length
-            ? 'Off. No agent is ready to re-check flagged actions.' : 'Off';
+    const dedicated = String(settings?.[SAFETY_RECHECK_MODEL_KEY] ?? '').trim();
+    if (dedicated) {
+        const account = String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '').trim();
+        const tier = String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '').trim();
+        const parts = [modelName(dedicated), account && `account ${account}`, tier].filter(Boolean);
+        return parts.join(' · ');
     }
-    if (recheck.offReason === 'row_disabled') return 'Off: the marked agent is disabled';
+    if (!recheck?.rowId) return 'Off';
+    if (recheck.offReason === 'row_disabled') return 'Off: the legacy marked agent is disabled';
     if (recheck.offReason === 'delegation_off') return 'Off: Delegation is off in Agents';
-    return `${agentRowHandle(recheck.rowId, settings)} re-checks flagged actions`;
+    if (recheck.offReason === 'remote_engine') return 'Off: the legacy marked agent runs on a remote engine';
+    if (recheck.offReason === 'placement_unreadable') return 'Off: engine placement map is unreadable';
+    return `${agentRowHandle(recheck.rowId, settings)} (from Agents)`;
 }
 
 /**
- * The facts beside the two levels, from one settings document: `supervisor` (the model that checks: the Safety
- * Supervisor's own, else the Light model), `secondCheck` and the paragraph behind its More (`secondCheckMore`), and a
- * managed deployment's part: its checker decides alone and is said, never offered for change (`fixed`), the exits it
- * closes (`exits`) and whether its own rules apply too (`organizationRules`).
+ * The facts beside the two levels, from one settings document: `supervisor` (the effective model that checks),
+ * `secondCheck` and the paragraph behind its More (`secondCheckMore`), and a managed deployment's part.
  */
 export function safetyFacts(settings = {}) {
     const deployment = deploymentOf(settings?._meta);
-    const own = String(settings?.[SAFETY_MODEL_KEY] ?? '').trim();
     if (deployment?.checker) {
         return { fixed: true, supervisor: `${modelName(deployment.checker.model)} · Set by your organization`,
             secondCheck: 'None. Your organization’s Supervisor decides alone.', secondCheckMore: '',
             exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment.organization_rules) };
     }
     const recheck = recheckFromSettings(settings);
-    return { fixed: false, supervisor: own ? modelName(own) : 'The Light model', secondCheck: secondCheckWords(recheck, settings),
-        // Said wherever the second check can run, the default Off and an unreadable roster included; the page shows it
-        // once a settings document says where it runs (settings_ui.js paintSecondCheckMore).
-        secondCheckMore: recheck.measured ? SECOND_CHECK_NEEDS : `${SECOND_CHECK_NEEDS} ${UNMEASURED}`,
+    return { fixed: false, supervisor: effectiveSupervisorWords(settings), secondCheck: secondCheckWords(recheck, settings),
+        secondCheckMore: SECOND_CHECK_MORE,
         exits: safetyExitsNote(deployment), organizationRules: Boolean(deployment?.organization_rules) };
 }
 
@@ -226,3 +245,264 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
 
 /** Forget the unsaved text (a test). */
 export function forgetUnsavedRules() { unsavedRules = null; }
+
+const SECOND_CHECK_SOURCES = [
+    ...API_PROVIDER_ORDER.map((id) => ({ value: id, label: API_PROVIDER_LABELS[id] || id })),
+    { value: 'subscription:claude', label: 'Claude Code (subscription)' },
+    { value: 'subscription:codex', label: 'Codex (subscription)' },
+    { value: 'subscription:cursor', label: 'Cursor (subscription)' },
+    { value: 'subscription:gemini', label: 'Gemini / Antigravity (subscription)' },
+    { value: 'local', label: 'Local model' },
+];
+
+function splitSecondCheckRoute(rawValue) {
+    const raw = String(rawValue || '').trim();
+    if (!raw) return { source: 'openrouter', model: '' };
+    if (raw.endsWith(' (local)')) return { source: 'local', model: raw.slice(0, -' (local)'.length).trim() };
+    const parsed = parseModelSource(raw);
+    if (parsed.source.startsWith('subscription:')) return { source: parsed.source, model: parsed.model };
+    if (parsed.source && !parsed.source.startsWith('remote:')) return { source: parsed.source, model: parsed.model };
+    return { source: 'openrouter', model: raw };
+}
+
+function buildSecondCheckRoute(source, modelInput, anchor = '') {
+    const value = String(modelInput || '').trim();
+    if (!value) return '';
+    if (source === 'local') return value.endsWith(' (local)') ? value : `${value} (local)`;
+    return composeModelSource(source, value, anchor);
+}
+
+/** Dedicated Second check page (`permissions/second-check`): one optional blind model route, Off by default,
+ *  saved via POST /api/owner/safety-model with app origin and optimistic read tokens (atomically clears any legacy
+ *  Agents mark). */
+export function mountSecondCheckPage(container, { ctx, save = saveCheckerSettings } = {}) {
+    const sourceOptions = SECOND_CHECK_SOURCES.map(({ value, label }) => `<option value="${value}">${label}</option>`).join('');
+    const procOptions = PROCESSING_CHOICES.map((value) => `<option value="${value}">${processingLabel(value)}</option>`).join('');
+    container.innerHTML = `<section class="ui-card settings-card" data-setting-row="${SAFETY_RECHECK_MODEL_KEY}">
+            <p class="settings-card-lead">Optional blind second model run only when the Safety Supervisor flags an action (no second call when the first says SAFE). Runs at High reasoning effort; its verdict replaces the first, while both stay recorded.</p>
+            <p class="settings-card-note" data-recheck-legacy hidden></p>
+            <p class="settings-card-note" data-recheck-fixed hidden>Managed by your organization: its Safety Supervisor decides alone.</p>
+            <label class="ui-field"><span>Source</span>
+                <select id="settings-safety-recheck-source" class="ui-control" data-recheck-source disabled>${sourceOptions}</select>
+            </label>
+            <label class="ui-field"><span>Model</span>
+                <input id="settings-safety-recheck-model" type="text" class="ui-control" spellcheck="false" disabled
+                    placeholder="Off (empty disables second check)" data-recheck-model />
+                <span class="ui-field-help">Pick the provider, subscription harness, or local lane and enter its model ID (or paste a full route). Runs on this computer’s engine or an API key, without tools.</span>
+            </label>
+            <label class="ui-field"><span>Account (optional)</span>
+                <input id="settings-safety-recheck-account" type="text" class="ui-control" spellcheck="false" disabled
+                    placeholder="Auto" data-recheck-account />
+            </label>
+            <label class="ui-field"><span>Processing</span>
+                <select id="settings-safety-recheck-processing" class="ui-control" data-recheck-processing disabled>
+                    <option value="">Default</option>
+                    ${procOptions}
+                </select>
+            </label>
+            <div class="ui-action-row">
+                <button type="button" class="btn btn-save" data-editor-save disabled>Save</button>
+                <button type="button" class="btn btn-default" data-recheck-off hidden disabled>Turn off</button>
+                <span class="ui-result" data-editor-result role="status" aria-live="polite"></span>
+            </div>
+            <p class="settings-card-note">Applies from the next task; running tasks keep their captured checker.</p>
+        </section>`;
+    const sourceSelect = container.querySelector('[data-recheck-source]');
+    const modelInput = container.querySelector('[data-recheck-model]');
+    const accountInput = container.querySelector('[data-recheck-account]');
+    const procSelect = container.querySelector('[data-recheck-processing]');
+    const saveBtn = container.querySelector('[data-editor-save]');
+    const offBtn = container.querySelector('[data-recheck-off]');
+    const result = container.querySelector('[data-editor-result]');
+    const legacyNote = container.querySelector('[data-recheck-legacy]');
+    const fixedNote = container.querySelector('[data-recheck-fixed]');
+    let gone = false;
+    let dirty = false;
+    let fixed = false;
+    let saving = false;
+    let baseline = null;
+    let draftBaseline = null;  // kept frozen while dirty so a background read never refreshes tokens beneath user edits
+    let anchor = '';
+    let readSeq = 0;
+    const say = (words) => setResult(result, words || {});
+    const ensureSourceOption = (value) => {
+        if (!value || [...(sourceSelect.options || [])].some((o) => o.value === value)) return;
+        if (typeof globalThis.document?.createElement === 'function') {
+            const opt = globalThis.document.createElement('option');
+            opt.value = value;
+            opt.textContent = value;
+            sourceSelect.appendChild(opt);
+        }
+    };
+    const locked = () => fixed || saving || !baseline;
+    const syncDisabled = () => {
+        const on = locked();
+        sourceSelect.disabled = modelInput.disabled = accountInput.disabled = procSelect.disabled = saveBtn.disabled = offBtn.disabled = on;
+    };
+    const syncOff = () => {
+        const hasLegacy = Boolean(baseline && !String(baseline[SAFETY_RECHECK_MODEL_KEY] ?? '').trim()
+            && recheckFromSettings(baseline).rowId);
+        offBtn.hidden = fixed || !baseline || (!modelInput.value.trim() && !hasLegacy);
+    };
+    const adopt = (settings) => {
+        baseline = settings;
+        fixed = Boolean(deploymentOf(settings?._meta)?.checker);
+        fixedNote.hidden = !fixed;
+        const dedicated = String(settings?.[SAFETY_RECHECK_MODEL_KEY] ?? '').trim();
+        const recheck = recheckFromSettings(settings || {});
+        let legacyRow = null;
+        if (!fixed && !dedicated && recheck.rowId) {
+            try {
+                const raw = settings?.OUROBOROS_SUBAGENTS;
+                const parsed = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw;
+                legacyRow = (parsed?.items || []).find((item) => String(item?.subagent_id || '') === recheck.rowId) || null;
+            } catch { legacyRow = null; }
+        }
+        const legacyActive = Boolean(legacyRow && !recheck.offReason);
+        legacyNote.hidden = !legacyRow;
+        if (legacyRow) {
+            const handle = agentRowHandle(recheck.rowId, settings);
+            const eff = String(legacyRow.effort || '').trim();
+            if (legacyActive && eff && eff !== 'high') {
+                legacyNote.textContent = `Currently using legacy Agents mark (${handle}, ${eff} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.`;
+            } else if (legacyActive) {
+                legacyNote.textContent = `Currently using legacy Agents mark (${handle}). Save here to manage it directly, or choose Turn off.`;
+            } else {
+                legacyNote.textContent = `Legacy Agents mark (${handle}) is currently off (${secondCheckWords(recheck, settings)}). Save a model here to turn Second check on, or choose Turn off to clear the mark.`;
+            }
+        }
+        if (!dirty) {
+            draftBaseline = settings;
+            const initialRaw = dedicated || (legacyActive ? String(legacyRow?.route?.target_id || '') : '');
+            anchor = initialRaw;
+            const split = splitSecondCheckRoute(initialRaw);
+            ensureSourceOption(split.source);
+            sourceSelect.value = split.source;
+            modelInput.value = split.model;
+            accountInput.value = dedicated ? String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '')
+                : (legacyActive ? String(legacyRow?.route?.credential_profile_id || '') : '');
+            const proc = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
+                : (legacyActive ? String(legacyRow?.processing_preference || '') : '');
+            procSelect.value = PROCESSING_CHOICES.includes(proc) ? proc : '';
+        }
+        syncDisabled();
+        syncOff();
+    };
+    async function read() {
+        const seq = ++readSeq;
+        if (!baseline) say({ text: settingsReadMessage(), tone: 'muted' });
+        let settings = null;
+        try {
+            settings = await ctx.readSettings();
+        } catch {
+            if (gone || seq !== readSeq) return null;
+            if (!baseline) say({ text: 'Could not be read', tone: 'danger' });
+            return null;
+        }
+        if (gone || seq !== readSeq || !settings) return null;
+        if (!baseline) say(null);
+        adopt(settings);
+        return settings;
+    }
+    const buildIfUnchanged = () => {
+        const sourceDoc = dirty && draftBaseline ? draftBaseline : baseline;
+        const tokens = sourceDoc?._meta?.tokens;
+        if (!tokens || typeof tokens !== 'object') return null;
+        const keys = [SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY];
+        if (recheckFromSettings(sourceDoc).rowId) keys.push('OUROBOROS_SUBAGENTS');
+        const map = Object.fromEntries(keys.filter((k) => tokens[k]).map((k) => [k, tokens[k]]));
+        return Object.keys(map).length ? map : null;
+    };
+    const write = async (payload) => {
+        if (locked()) return;
+        saving = true;
+        syncDisabled();
+        saveBtn.setAttribute('aria-busy', 'true');
+        try {
+            await save(payload, { ifUnchanged: buildIfUnchanged(), headers: APP_SETTINGS_ORIGIN });
+            if (gone) return;
+            dirty = false;
+            await read();
+            if (gone) return;
+            say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
+                ? 'Saved · applies from the next task'
+                : 'Saved · Second check is off from the next task', tone: 'ok' });
+        } catch (err) {
+            if (gone) return;
+            const body = err?.body || err?.payload || {};
+            const code = body.code || err?.code || '';
+            const saved = body.saved === true || err?.saved === true;
+            const msg = body.error || err?.message || String(err);
+            if (saved) {
+                dirty = false;
+                await read();
+                if (gone) return;
+                say({ text: `Saved, with a follow-up error: ${msg}`, tone: 'warn' });
+            } else if (err?.status === 409 && code === 'settings_changed_elsewhere') {
+                dirty = false;
+                await read();
+                if (gone) return;
+                say({ text: `Changed elsewhere. ${msg}`, tone: 'danger' });
+            } else if (!err?.status && !body.error && !saved) {
+                say({ text: 'Outcome unknown — checking saved settings…', tone: 'warn' });
+                const latest = await read();
+                if (gone) return;
+                const matched = Boolean(latest) && !recheckFromSettings(latest).rowId && [
+                    SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY,
+                ].every((k) => String(latest[k] ?? '').trim() === String(payload[k] ?? '').trim());
+                if (matched) {
+                    dirty = false;
+                    adopt(latest);
+                    say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
+                        ? 'Saved · applies from the next task'
+                        : 'Saved · Second check is off from the next task', tone: 'ok' });
+                } else {
+                    say({ text: latest
+                        ? 'Outcome unknown — saved settings differ; review and retry if needed.'
+                        : 'Outcome unknown — could not confirm saved settings; review and retry if needed.', tone: 'warn' });
+                }
+            } else {
+                say({ text: `Not saved. ${msg}`, tone: 'danger' });
+            }
+        } finally {
+            saving = false;
+            if (!gone) {
+                saveBtn.removeAttribute('aria-busy');
+                syncDisabled();
+                syncOff();
+            }
+        }
+    };
+    const onInput = () => { dirty = true; say(null); syncOff(); };
+    const onSave = () => {
+        const composed = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
+        return write({
+            [SAFETY_RECHECK_MODEL_KEY]: composed,
+            [SAFETY_RECHECK_ACCOUNT_KEY]: composed ? accountInput.value.trim() : '',
+            [SAFETY_RECHECK_PROCESSING_KEY]: composed ? procSelect.value : '',
+        });
+    };
+    const onOff = () => write({
+        [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '',
+    });
+    const onShown = (event) => { if (event.detail?.path === 'permissions/second-check') void read(); };
+    sourceSelect.addEventListener('change', onInput);
+    modelInput.addEventListener('input', onInput);
+    accountInput.addEventListener('input', onInput);
+    procSelect.addEventListener('change', onInput);
+    saveBtn.addEventListener('click', onSave);
+    offBtn.addEventListener('click', onOff);
+    globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
+    if (settingsSnapshot()) adopt(settingsSnapshot());
+    void read();
+    return { unmount() {
+        gone = true;
+        sourceSelect.removeEventListener('change', onInput);
+        modelInput.removeEventListener('input', onInput);
+        accountInput.removeEventListener('input', onInput);
+        procSelect.removeEventListener('change', onInput);
+        saveBtn.removeEventListener('click', onSave);
+        offBtn.removeEventListener('click', onOff);
+        globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown);
+    } };
+}

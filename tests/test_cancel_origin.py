@@ -240,3 +240,33 @@ def test_ouroboros_cancel_task_keeps_its_whole_reason_through_custody_and_receip
     assert child["cancel_receipt"]["stop_reason"] == whole
     line = _completion_verdict(child, {})
     assert tail not in line and CANCEL_REASON_PREVIEW_NOTE.strip() in line
+
+
+def test_ouroboros_cancel_task_records_caller_label_and_explicit_missing_reason(qenv, monkeypatch):
+    """Non-parent cancel_task stamps the caller's event-time label and states when no reason was given."""
+    import queue
+
+    from ouroboros.project_dialogue import _completion_verdict
+    from ouroboros.tools.join_ledger import _cancel_task
+
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+    write_task_result(qenv.drive, "wake-bc", "running", task_type="consciousness",
+                      title="Background Consciousness")
+    qenv.q.PENDING.append({"id": "lead-1", "chat_id": 0, "parent_task_id": "owner-root", "root_task_id": "owner-root"})
+    write_task_result(qenv.drive, "lead-1", "scheduled", parent_task_id="owner-root", root_task_id="owner-root",
+                      delegation_role="root")
+    caller = SimpleNamespace(task_id="wake-bc", drive_root=qenv.drive, pending_events=[], event_queue=queue.Queue(),
+                             task_metadata={"root_task_id": "wake-bc", "delegation_role": "root"})
+    _cancel_task(caller, "lead-1", "   ")
+    assert qenv.tl.cancel_task_custody("lead-1") == qenv.tl.CANCEL_CANCELLED
+
+    stopped = load_task_result(qenv.drive, "lead-1")
+    origin = stopped["cancel_origin"]
+    assert "requested_by" not in origin
+    assert origin["request_origin"]["reason_omitted"] is True
+    assert origin["request_origin"]["kind"] == "agent_task"
+    assert origin["request_origin"]["task_id"] == "wake-bc"
+    assert origin["request_origin"]["label"] == "Background Consciousness"
+    verdict = _completion_verdict(stopped, {})
+    assert verdict == "Stopped by Ouroboros · no reason supplied · Requested by Background Consciousness."
+    assert "wake-bc" not in verdict

@@ -564,9 +564,12 @@ def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_
             if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" in stored and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings:
                 carried["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = stored["OUROBOROS_CONTEXT_MODE_AUTO_LOW"]
             settings = {**carried, **settings}
-    if isinstance(stored, dict):  # a saved Safety level the write leaves out stays: its absence would move the level in
-        # force (the owner's to the existing document's Full); only the writer's ``unset``, applied after, removes it.
-        settings = {**{key: stored[key] for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
+    if isinstance(stored, dict):  # a saved Safety level or dedicated Second check left out of a whole-doc write stays;
+        # only an explicit write or ``unset`` changes or removes it.
+        settings = {**{key: stored[key] for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING")
                        if key in stored and key not in settings}, **settings}
     carry_fresh_low = (stored is None and not env_context
                        and settings.get("OUROBOROS_CONTEXT_MODE") == "low")

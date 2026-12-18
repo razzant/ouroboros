@@ -18,7 +18,9 @@ from ouroboros.remote_placement import COMPUTERS_KEY, normalize_subagent_compute
 # Models inherits Light then Main. The same owner transaction can edit that
 # inherited route or the catalog mark without exposing a generic-save bypass.
 SAFETY_MODEL_KEYS = frozenset({
-    "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL",
+    "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
+    "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL",
     "USE_LOCAL_LIGHT", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
     "OUROBOROS_SUBAGENTS",
@@ -33,7 +35,8 @@ def audit_safety_change(request: Request, before: dict, after: dict) -> None:
 
     previous, current = safety_configuration(before), safety_configuration(after)
     if previous != current:
-        keys = SAFETY_MODEL_KEYS | {"OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES"}
+        keys = (SAFETY_MODEL_KEYS | {COMPUTERS_KEY, "OUROBOROS_SAFETY_MODE",
+                                     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES"})
         _owner_audit(request, "safety_settings", {"runtime_mode": get_runtime_mode(),
                     "changed_settings": sorted(k for k in keys if before.get(k) != after.get(k)),
                     "previous_checker": previous[0], "checker": current[0]})
@@ -137,12 +140,16 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     from ouroboros.configured_subagents import normalize_configured_subagents
     from ouroboros.config import safety_configuration
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
+    from ouroboros.model_slots import normalize_processing_preference
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS, SAFETY_RECHECK_PROCESSING_KEY
 
     settings = dict(settings)
     try:
         for key, value in settings.items():
-            if key in MODEL_ROLE_SETTINGS.values() and not isinstance(value, str):
-                raise ValueError(f"{key} must be a model string")
+            if (key in MODEL_ROLE_SETTINGS.values() or key in SAFETY_RECHECK_KEYS) and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+            if key == SAFETY_RECHECK_PROCESSING_KEY and value.strip():
+                settings[key] = normalize_processing_preference(value)
             if key.startswith("USE_LOCAL_") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be a boolean")
         if "OUROBOROS_SUBAGENTS" in settings:
@@ -177,9 +184,28 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
             check_role_map_sources(role_options, current, proposed, if_unchanged or {})
         if action == "safety_model":
             from ouroboros.config import load_settings_lock_held
+            from ouroboros.configured_subagents import normalize_configured_subagents, parse_configured_subagents
             from ouroboros.gateway.settings import REVIEW_LANES_KEY, review_pool_save_judgement
             from ouroboros.remote_placement import save_route_error
+            from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY
             from ouroboros.server_runtime import has_startup_ready_provider
+
+            # Saving the dedicated Second check (a model or explicit Off) retires any legacy Agents recheck mark
+            # atomically from the merged roster (whether submitted alongside or kept from current) so Off never
+            # falls back to a surviving rechecks_flags row and two authorities never coexist.
+            if SAFETY_RECHECK_MODEL_KEY in fields and proposed.get("OUROBOROS_SUBAGENTS"):
+                try:
+                    raw_sub = proposed["OUROBOROS_SUBAGENTS"]
+                    legacy = parse_configured_subagents(raw_sub)
+                    if any(item.rechecks_flags for item in legacy.items):
+                        import json as _json
+                        doc = _json.loads(raw_sub) if isinstance(raw_sub, str) else dict(raw_sub)
+                        doc["items"] = [{k: v for k, v in item.items() if k != "rechecks_flags"}
+                                        for item in (doc.get("items") or ())]
+                        proposed["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(doc)[1]
+                except ValueError:
+                    if "OUROBOROS_SUBAGENTS" in fields:
+                        raise
 
             # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
             stored = load_settings_lock_held(persist_upgrades=False)
@@ -192,9 +218,10 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
                 # A row editor must not turn an unreadable placement map into an empty one.
                 if COMPUTERS_KEY in changes and (error := normalize_subagent_computers(stored.get(COMPUTERS_KEY))[2]):
                     raise ValueError(error)
-                if error := settings_roster_error(changes["OUROBOROS_SUBAGENTS"], stored, changes):
+                merged_sub = proposed["OUROBOROS_SUBAGENTS"]
+                if error := settings_roster_error(merged_sub, stored, {**changes, "OUROBOROS_SUBAGENTS": merged_sub}):
                     raise ValueError(error)
-                if error := review_pool_save_judgement(changes["OUROBOROS_SUBAGENTS"], stored, allow_empty=allow_empty):
+                if error := review_pool_save_judgement(merged_sub, stored, allow_empty=allow_empty):
                     raise _EmptyReviewPool(error)
                 proposed.pop(REVIEW_LANES_KEY, None)
         return proposed

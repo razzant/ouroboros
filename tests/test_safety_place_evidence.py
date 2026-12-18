@@ -140,7 +140,7 @@ def test_a_speech_refusal_names_the_words_the_rule_and_the_destinations_notes(su
     h.replies.append({"status": "DANGEROUS", "reason": "owner rule 1 keeps work private", "speech": True,
                       "quote": "The confidential launch is next week"})
     ok, message = h.module.check_safety("connector_send", {"chat_id": "-100", "text": "Alex: The confidential launch is next week."}, ctx=h.ctx)
-    assert not ok and "owner rule 1 keeps work private" in message and 'Flagged words: "The confidential launch is next week"' in message
+    assert not ok and "owner rule 1 keeps work private" in message and 'Flagged words (from the call): "The confidential launch is next week"' in message
     assert ('[DESTINATION] Telegram · Studio: your human\'s notes for this place: "Do not disclose private work here."'
             in message) and "They like brevity" not in message
     assert h.module.check_safety("connector_send", {"chat_id": "-100", "text": "The public example checks passed."}, ctx=h.ctx) == (True, "")

@@ -1320,3 +1320,25 @@ test('a roster read empty is a known zero: All 0 and 0 agents, and Add stays ope
     assert.equal(page.container.querySelector('[data-subagent-add]').disabled, false);
     page.handle.unmount();
 });
+
+test('duplicating a legacy rechecks_flags agent strips rechecks_flags so the copy saves cleanly', async (t) => {
+    const page = await open(t, 'agents/recheck');
+    const duplicate = page.container.querySelector('[data-subagent-duplicate]');
+    await duplicate.fire('click', { target: duplicate });
+    await settle();
+    assert.deepEqual(page.opened, ['agents/new']);
+    const copy = await open(t, 'agents/new', { env: page.env, server: page.server });
+    assert.equal(copy.container.querySelector('[data-subagent-field="rechecks_flags"]'), null);
+    const model = copy.container.querySelector('[data-subagent-field="model"]');
+    model.value = 'qwen/qwen3.8-max';
+    model.events.get('input')[0]({ target: model });
+    const save = copy.container.querySelector('[data-editor-save]');
+    await save.fire('click', { target: save });
+    await settle();
+    assert.equal(page.server.posts.length, 1);
+    const added = page.server.roster.items.at(-1);
+    assert.equal(added.route?.target_id, 'qwen/qwen3.8-max');
+    assert.equal(Boolean(added.rechecks_flags), false, 'legacy rechecks_flags was stripped from the copy');
+    copy.handle.unmount();
+    page.handle.unmount();
+});

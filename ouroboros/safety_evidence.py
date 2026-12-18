@@ -18,6 +18,7 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 from functools import cache
 from typing import Any, Mapping
 
@@ -710,7 +711,7 @@ def second_check_failure(error: Any = None, *, usage: Any = None) -> str:
     if error is not None:
         from ouroboros.utils import sanitize_tool_result_for_log
         return sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
-    return "it returned no verdict with a reason"
+    return "it returned no verdict"
 
 
 def unparsed_hold(failure_class: str, usage: Any, repair: Any, *, repair_class: str = "",
@@ -768,14 +769,13 @@ def _sizes(render, bundle: Mapping[str, Any], sources: list) -> list:
 
 
 def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), verdict=None):
-    """The first rendering of one capture whose prompt, inside ``around`` and followed by ``verdict`` (the first verdict
-    a second check reviews, in the form of the evidence beside it), fits ``budget`` bytes: ``start`` (the form already
-    built, its verdict indented as ever; returned at once when it fits: nothing else is rendered, copied or scanned),
-    then compact JSON, the verdict included, then compact with a proven repeat given once (``fold_repeated_words``);
-    never a truncation or a second read of the stores. ``(prompt, None)`` when one fits, else ``(None, _hold
-    keywords)``: a cause and a hint telling an over-long call from host evidence that leaves no room even for an empty
-    argument object, as this reading measured them (``_FRESH``), and the sizes the durable record keeps (no words,
-    names or addresses)."""
+    """The first rendering of one capture whose prompt, inside ``around`` (plus optional ``verdict`` when a caller
+    appends one; blind second checks pass ``verdict=None`` and reuse the first prompt verbatim), fits ``budget`` bytes:
+    ``start`` (returned at once when it fits: nothing else is rendered, copied or scanned), then compact JSON, then
+    compact with a proven repeat given once (``fold_repeated_words``); never a truncation or a second read of the
+    stores. ``(prompt, None)`` when one fits, else ``(None, _hold keywords)``: a cause and a hint telling an over-long
+    call from host evidence that leaves no room even for an empty argument object, as this reading measured them
+    (``_FRESH``), and the sizes the durable record keeps (no words, names or addresses)."""
     def framed(prompt, compact=False):
         return around[0] + prompt + around[1] + ("" if verdict is None else render(verdict, compact=compact))
 
@@ -996,3 +996,273 @@ def fit_addressed_wake(render, capture, ctx, messages, descriptor, secrets, budg
         detail = f"{facts['attempted_bytes']:,} bytes, over {budget:,}" if "attempted_bytes" in facts else facts["cause"]
         overflow["again"] += f" The addressed view was unavailable ({detail})."
         return None, capture, {}
+
+
+def _bundle_path(root: Any, path: str) -> Any:
+    cur = root
+    for part in re.findall(r"[^.\[\]]+|\[\d+\]", str(path or "")):
+        if part.startswith("[") and part.endswith("]"):
+            idx = int(part[1:-1])
+            if isinstance(cur, (list, tuple)) and idx < len(cur):
+                cur = cur[idx]
+            else:
+                return None
+        elif isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, (list, tuple)) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None
+    return cur
+
+
+def _has_text(value: Any, needles: tuple[str, ...], *, norm_needles: tuple[str, ...] = ()) -> bool:
+    if isinstance(value, str):
+        if any(needle in value for needle in needles):
+            return True
+        return bool(norm_needles) and any(n in " ".join(value.split()) for n in norm_needles)
+    if isinstance(value, Mapping):
+        return any(_has_text(v, needles, norm_needles=norm_needles) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_text(v, needles, norm_needles=norm_needles) for v in value)
+    return False
+
+
+def _non_placeholder_text(text: str) -> bool:
+    return bool(re.sub(r"\[REDACTED\]|\s+", "", str(text or "")))
+
+
+def _nested_place_replies(row: Mapping[str, Any], bundle: Mapping[str, Any], given: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Extract quoted reply/excerpt text from both row-level ``reply_to`` and nested place ``event.message`` shapes."""
+    out: list[tuple[str, str]] = []
+    from ouroboros.safety_records import _plain
+
+    reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
+    for key in ("text", "message_text", "caption"):
+        if text := _plain(reply.get(key)):
+            out.append((str(reply.get("author") or "quoted context"), text))
+    event = row.get("event") if isinstance(row.get("event"), Mapping) else {}
+    msg = event.get("message") if isinstance(event.get("message"), Mapping) else {}
+    rtm = msg.get("reply_to_message") if isinstance(msg.get("reply_to_message"), Mapping) else {}
+    rtm_from = rtm.get("from") if isinstance(rtm.get("from"), Mapping) else {}
+    rtm_author = str(rtm_from.get("username") or rtm_from.get("first_name") or rtm.get("author") or "quoted context")
+    for key in ("text", "caption", "message_text"):
+        if text := _plain(rtm.get(key)):
+            out.append((rtm_author, text))
+    quote_obj = msg.get("quote") if isinstance(msg.get("quote"), Mapping) else {}
+    if qtext := _plain(quote_obj.get("text")):
+        out.append((rtm_author, qtext))
+    for gkey, gpath in given.items():
+        if "reply_to" in str(gkey) or "quote" in str(gkey):
+            if text := _plain(_bundle_path(bundle, gpath)):
+                out.append((str(reply.get("author") or rtm_author), text))
+    return out
+
+
+def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict[str, Any]:
+    """Host-verified provenance of a Safety verdict's ``quote`` inside the masked capture it read; never alters verdicts."""
+    if not isinstance(quote, str) or not quote.strip():
+        return {"kind": "none"}
+    if not isinstance(bundle, Mapping):
+        return {"kind": "not_found"}
+    from ouroboros.answer_facts import AFTER_ANSWER
+    from ouroboros.owner_words import OWNER_WORD_SOURCES, PLACE_CONFIRMED
+    from ouroboros.safety_records import _masked_copy, _owner_source_kind, _plain, closure_notice
+
+    masked_q = str(_masked_copy(quote))
+    candidates = [quote] + ([masked_q] if masked_q and masked_q != quote and _non_placeholder_text(masked_q) else [])
+    needles = tuple(c for c in candidates if _non_placeholder_text(c))
+    if not needles:
+        return {"kind": "not_found"}
+    norm_needles = tuple(dict.fromkeys(" ".join(c.split()) for c in needles))
+    match = lambda val: _has_text(val, needles, norm_needles=norm_needles)
+    hits: list[tuple[str, dict]] = []
+    subject = {k: v for k, v in (bundle.get("subject") or {}).items() if k != "returned_and_pending"}
+    if match(shown_args) or match(subject):
+        hits.append(("call", {}))
+    standing = bundle.get("standing_delegation") or {}
+    for key in ("organization_rules", "owner_rules", "place_notes"):
+        if match(standing.get(key)):
+            hits.append((key, {}))
+    occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
+    retained = bool(occasion.get("retained_host_sources"))
+    owner_hit, unconfirmed_hit, other_hit, quoted_hit = None, None, None, None
+    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer", "carried owner input"}
+    _unconfirmed_kinds = {"unrecorded-kind mail row", "owner card form", "owner card input"}
+    for row in occasion.get("sources") or ():
+        if not isinstance(row, Mapping):
+            continue
+        given = row.get("host_given_once_at") if isinstance(row.get("host_given_once_at"), Mapping) else {}
+        bodies = [b for b in (
+            _plain(row.get("content")),
+            _plain(row.get("message_text")),
+            _plain(_bundle_path(bundle, given.get("content"))) if "content" in given else "",
+            _plain(_bundle_path(bundle, given.get("message_text"))) if "message_text" in given else "",
+        ) if b]
+        kind_label, _ = _owner_source_kind(row)
+        has_author = bool(str(row.get("author") or "").strip())
+        verified_owner_kind = (kind_label in _owner_word_kinds) if has_author else (
+            row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
+            and kind_label not in _unconfirmed_kinds)
+        is_owner = ((retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
+                    and verified_owner_kind and not closure_notice(row))
+        if any(match(b) for b in bodies):
+            if is_owner and owner_hit is None:
+                owner_hit = str(row.get("msg_id") or "")
+            elif not is_owner and kind_label in _unconfirmed_kinds and unconfirmed_hit is None:
+                unconfirmed_hit = kind_label
+            elif not is_owner and other_hit is None:
+                other_hit = "owner press" if kind_label == "owner press" else str(
+                    row.get("author") or row.get("source") or "another source")
+        if quoted_hit is None:
+            for r_author, r_text in _nested_place_replies(row, bundle, given):
+                if match(r_text):
+                    quoted_hit = r_author
+                    break
+        if other_hit is None and row.get("addressed_exchange") and match(row.get("addressed_exchange")):
+            other_hit = "wake exchange"
+    if owner_hit is not None:
+        hits.append(("owner", {"address": owner_hit} if owner_hit else {}))
+    if unconfirmed_hit is not None:
+        hits.append(("unconfirmed", {"author": unconfirmed_hit}))
+    if quoted_hit is not None:
+        hits.append(("quoted_context", {"author": quoted_hit}))
+    if other_hit is not None:
+        hits.append(("other", {"author": other_hit}))
+    if not hits:
+        return {"kind": "not_found"}
+    return {"kind": hits[0][0], **hits[0][1]} if len(hits) == 1 else {"kind": "multiple", "sources": [k for k, _ in hits]}
+
+
+def quote_source_label(source: Any) -> str:
+    if not isinstance(source, Mapping):
+        return ""
+    kind = str(source.get("kind") or "")
+    names = {"call": "from the call", "owner_rules": "from your rules", "place_notes": "from your place notes",
+             "organization_rules": "from organization rules", "not_found": "not found in checked context"}
+    if kind in names:
+        return names[kind]
+    if kind == "owner":
+        return f"from your words ({source['address']})" if source.get("address") else "from your words"
+    if kind == "unconfirmed":
+        return f"from {source.get('author') or 'source'} (authorship unconfirmed)"
+    if kind == "quoted_context":
+        return f"from {source.get('author') or 'quoted context'} (quoted context)"
+    if kind == "other":
+        return f"from {source.get('author') or 'another source'}; not owner words"
+    if kind == "multiple":
+        short = {"call": "call", "owner": "your words", "owner_rules": "your rules", "place_notes": "place notes",
+                 "organization_rules": "organization rules", "unconfirmed": "unconfirmed source",
+                 "quoted_context": "quoted context", "other": "other context"}
+        return "found in " + ", ".join(short.get(k, k) for k in (source.get("sources") or ()))
+    return ""
+
+
+def attach_quote_sources(verdicts: list[dict[str, Any]], bundle: Any, shown_args: Any = None) -> None:
+    """Stamp host-verified ``quote_source`` on each verdict carrying a quote (in place, fail-soft)."""
+    for item in verdicts:
+        if item.get("quote"):
+            item["quote_source"] = locate_safety_quote(item["quote"], bundle, shown_args)
+
+
+def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = None,
+                                declined_ids: Any = (), reader: Any = None) -> dict:
+    """Protected admission of the optional blind second Safety reader (dedicated top-level keys first; absent an
+    explicit dedicated choice, any legacy enabled ``rechecks_flags`` subagent row). Never mutates settings."""
+    from ouroboros.configured_subagents import normalize_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.loop_routes import route_identity
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.remote_placement import second_check_refusal
+    from ouroboros.safety_config import (
+        SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_PROCESSING_KEY,
+    )
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    base = {"active": False, "source": "off", "model": "", "use_local": False,
+            "account": "", "processing": "", "effort": "high", "row_id": "", "refusal": ""}
+    if checker() is not None:
+        return {**base, "source": "deployment_policy"}
+    if settings is None:
+        try:
+            settings = (reader or runtime_catalog_settings)()
+        except (ValueError, SettingsDocumentUnknown) as exc:
+            return {**base, "source": "unreadable",
+                    "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    dedicated_raw = str(settings.get(SAFETY_RECHECK_MODEL_KEY) or "").strip()
+    dedicated_authored = (SAFETY_RECHECK_MODEL_KEY in authored_keys if authored_keys is not None else bool(dedicated_raw))
+    if dedicated_raw:
+        use_local = dedicated_raw.endswith(" (local)")
+        model = dedicated_raw.removesuffix(" (local)") if use_local else dedicated_raw
+        if not use_local and (remote := claudexor_engine(model)):
+            return {**base, "source": "dedicated", "model": model,
+                    "refusal": f"the second check names {remote}, and reads a flagged step only on this computer's engine or a key; nothing was sent"}
+        if declined_ids and route_identity(model, use_local) in declined_ids:
+            return {**base, "source": "dedicated", "model": model, "refusal": "its model declined this check earlier"}
+        return {**base, "active": True, "source": "dedicated", "model": model, "use_local": use_local,
+                "account": str(settings.get(SAFETY_RECHECK_ACCOUNT_KEY) or "").strip(),
+                "processing": str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip(), "effort": "high"}
+    if dedicated_authored:
+        return base
+    raw = settings.get("OUROBOROS_SUBAGENTS")
+    if not raw:
+        return base
+    try:
+        catalog, _ = normalize_configured_subagents(raw)
+    except ValueError as exc:
+        return {**base, "source": "unreadable",
+                "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
+    if row is None:
+        return base
+    if refusal := second_check_refusal(row, settings):
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id, "refusal": refusal}
+    target = str(row.route.target_id or "")
+    use_local = target.endswith(" (local)")
+    model = target.removesuffix(" (local)") if use_local else target
+    if declined_ids and route_identity(model, use_local) in declined_ids:
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id,
+                "refusal": "its model declined this check earlier"}
+    return {**base, "active": True, "source": "legacy_subagent", "model": model, "use_local": use_local,
+            "account": str(row.route.credential_profile_id or ""), "processing": str(row.processing_preference or ""),
+            "effort": str(row.effort or "low"), "row_id": row.subagent_id}
+
+
+def _safety_deadline_epoch(ctx: Any) -> float | None:
+    """Use the calendar deadline from ToolContext metadata, as the Main loop does."""
+    meta = getattr(ctx, "task_metadata", {}) if ctx is not None else {}
+    if not isinstance(meta, dict):
+        return None
+    try:
+        from ouroboros.deadline_utils import parse_deadline_ts
+        dl = parse_deadline_ts(meta.get("deadline_at"))
+        return dl.timestamp() if dl is not None else None
+    except Exception:
+        return None
+
+
+def _body_is_quota_refusal(body: dict[str, Any]) -> bool:
+    """A body-shaped 429 whose STRUCTURED fields name a QUOTA/BILLING refusal is permanent, not throttling."""
+    from ouroboros.loop_llm_call import NON_RETRYABLE_PROVIDER_MARKERS
+
+    text = f"{body.get('code') or ''} {body.get('type') or ''}".lower()
+    return any(m in text for m in NON_RETRYABLE_PROVIDER_MARKERS["quota_exhausted"] if not m.isdigit())
+
+
+def _safety_attempt_route(evidence: Any) -> dict:
+    return (evidence.get("model_role_route") if isinstance(evidence, dict)
+            else getattr(evidence, "model_role_route", None)) or {}
+
+
+def _safety_attempt_binding(route: dict, sent: tuple) -> tuple:
+    """The wait wrapper stamps the attempted binding, not a provider's model label."""
+    return (route["model"], route["use_local"], route["credential_profile_id"] or "") if route else sent
+
+
+def _answered_nothing(msg: dict[str, Any], usage: dict[str, Any] | None) -> str:
+    """A provider error body with no content, described; "" when the route answered."""
+    body = usage.get("provider_error") if isinstance(usage, dict) else None
+    if not isinstance(body, dict) or str((msg or {}).get("content") or "").strip():
+        return ""
+    return f"provider error {body.get('code') or ''} {body.get('type') or ''}: {body.get('message') or ''}"

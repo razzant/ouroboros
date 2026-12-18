@@ -405,7 +405,7 @@ def test_the_owner_notice_masks_what_it_shows_and_keys_on_the_raw_destination(su
     assert TOKEN not in json.dumps(row, ensure_ascii=False)
     lines = row["text"].split("\n")
     assert lines[1] == 'Call: connector_send → Audience: {"recipient": "https://hooks.example.invalid/services/[REDACTED]"}'
-    assert lines[2] == "Flag (DANGEROUS): posts [REDACTED] outside" and "Quoted: «key [REDACTED]»" in lines
+    assert lines[2] == "Flag (DANGEROUS): posts [REDACTED] outside" and "Quoted (not found in checked context): «key [REDACTED]»" in lines
 
 
 class _Transcript(list):
