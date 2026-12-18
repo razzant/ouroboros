@@ -221,6 +221,34 @@ def test_generated_public_files_match_source():
         assert (SITE / "public" / name).read_bytes() == (DOCS / name).read_bytes()
 
 
+def test_mcp_client_metadata_document_is_the_desktop_cimd_contract():
+    """The desktop OAuth client's published identity: a Client ID Metadata Document (MCP 2026-07-28 client
+    registration) whose own address is its ``client_id``, naming one public native client with the loopback
+    return address on every host form at the default port, plus portless IP loopback entries for providers
+    that match variable loopback ports only against registrations without a port."""
+    from ouroboros.config import AGENT_SERVER_PORT
+    from ouroboros.oauth_engine import RETURN_PATH
+
+    source = (SITE / "public" / "mcp-client.json").read_bytes()
+    assert source == (DOCS / "mcp-client.json").read_bytes()
+    doc = json.loads(source)
+    assert doc == {
+        "client_id": f"{ORIGIN}/mcp-client.json",
+        "client_name": "Ouroboros",
+        "client_uri": f"{ORIGIN}/",
+        "redirect_uris": [
+            *(f"http://{host}:{AGENT_SERVER_PORT}{RETURN_PATH}" for host in ("127.0.0.1", "[::1]", "localhost")),
+            f"http://127.0.0.1{RETURN_PATH}",
+            f"http://[::1]{RETURN_PATH}",
+        ],
+        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_methods_supported": ["none"],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "application_type": "native",
+    }
+
+
 def test_readme_install_page_and_deployment_guide_name_the_factory_values():
     """What a newcomer reads before installing is the factory limits themselves, in one paragraph on every surface;
     an operator's deployment guide states the same factory values as rows of its first-run table."""
