@@ -1,12 +1,12 @@
 # Isolated manual qualification branch only. Never merge this workflow.
-name: Verify the replica move with the Windows test environment
+name: Check page read counts and capture call sites on Ubuntu
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  replica:
-    runs-on: windows-latest
+  history_reads:
+    runs-on: ubuntu-latest
     timeout-minutes: 46
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -15,7 +15,6 @@ jobs:
           persist-credentials: false
           ref: dda5dceafad57a3ce83249ef321d204662dcb7ff
       - name: Require the exact release revision
-        shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "dda5dceafad57a3ce83249ef321d204662dcb7ff"
           test "$(cat VERSION)" = "7.14.3"
@@ -26,10 +25,42 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      - name: Run the affected test modules and release checks
+      - name: Capture page transaction callers after the failure in job 154909252027
         shell: bash
         run: |
-          # Follow up job 154923684092. A bare child python resolved to the base interpreter without pytest.
-          runner="$(cygpath -w "$PWD/.venv/Scripts/python.exe")"
-          "$runner" -c "import sys,pytest,sqlite3; print(sys.executable, sys.version, pytest.__version__, sqlite3.sqlite_version)"
-          "$runner" -I -S scripts/safe_test.py --timeout 2300 -- "$runner" -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=300 -rs  tests/test_copyback_terminal_files.py tests/test_store_connections.py
+          python -I -S scripts/safe_test.py --timeout 320 -- "$PWD/.venv/bin/python" -m pytest -p no:cacheprovider -vv --color=no --tb=short --timeout=200 -rs tests/test_task_reads.py
+      - name: Trace the original module order without changing the page or its assertions
+        shell: bash
+        if: ${{ !cancelled() }}
+        run: |
+          cat > "$RUNNER_TEMP/trace.py" <<'PYTRACE'
+          import sys, threading, collections, os
+          from pathlib import Path
+          sys.path.insert(0,os.getcwd())
+          import pytest
+          stacks=collections.Counter()
+          class Trace:
+           @pytest.hookimpl(hookwrapper=True,tryfirst=True)
+           def pytest_runtest_call(self,item):
+            if item.name!='test_a_page_reads_its_tasks_in_a_few_store_transactions':
+             yield
+             return
+            saved=threading.getprofile()
+            def record(frame,event,arg):
+             if event=="call" and frame.f_code.co_name=="counted" and frame.f_code.co_filename.endswith("test_task_reads.py"):
+              stack=[]; f=frame.f_back
+              while f and len(stack)<7:
+               stack.append((Path(f.f_code.co_filename).name,f.f_code.co_name,f.f_lineno));f=f.f_back
+              stacks[tuple(stack)]+=1
+            initial=sys.getprofile()
+            try:
+             threading.setprofile(record);sys.setprofile(record)
+             yield
+            finally:
+             sys.setprofile(initial);threading.setprofile(saved)
+             with item.config.pluginmanager.getplugin("capturemanager").global_and_fixture_disabled():
+              print("READ_TRACE_TOTAL",sum(stacks.values()))
+              for k,n in stacks.most_common(12): print('READ_TRACE',n,*['%s/%s:%s'%s for s in k])
+          raise SystemExit(pytest.main(['-p','no:cacheprovider','--tb=short',*sys.argv[1:]],plugins=[Trace()]))
+          PYTRACE
+          python -I -S scripts/safe_test.py --timeout 2300 -- "$PWD/.venv/bin/python" "$RUNNER_TEMP/trace.py" -vv --color=no --timeout=300 -rs tests/test_extension_generation_adoption.py tests/test_memory_sealing.py tests/test_place_guard.py tests/test_state_census_reads.py tests/test_consciousness_switch_words.py tests/test_smoke.py::test_version_in_readme tests/test_release_sync.py tests/test_update_letter.py tests/test_generated_inventories.py tests/test_platform_ci_events.py tests/test_claudexor_runtime_delivery.py tests/test_claudexor_status_freshness.py tests/test_settings_honesty.py tests/test_two_part_brief.py tests/test_builtin_skill_source.py tests/test_task_ownership_reads.py tests/test_delegate_plan_promotion.py tests/test_pricing.py tests/test_acting_subagents.py tests/test_authored_memory.py tests/test_chat_model_choice.py tests/test_config_extraction.py tests/test_context_image_floors.py tests/test_continue_quiz_origin.py tests/test_cost_cap_dialogue.py tests/test_delegate_capture_retry.py tests/test_delegate_documents.py tests/test_delegate_store_identity.py tests/test_denial_live_repairs_after_a_refusal.py tests/test_denial_walk_deadline.py tests/test_devtools_benchmarks.py tests/test_dialogue_store.py tests/test_fold_turns_and_whole_reply.py tests/test_git_extraction.py tests/test_investigation_custody.py tests/test_late_result_builtin_letters.py tests/test_manual_restart_execution.py tests/test_memory_reading_two_builds.py tests/test_module_handle_extraction.py tests/test_not_delivered_same_route.py tests/test_owner_model_custody.py tests/test_owner_words_identity.py tests/test_place_conversation_work.py tests/test_presence_private_start.py tests/test_primary_route_observation.py tests/test_quiz_delivery_recovery.py tests/test_receptive_commit_review.py tests/test_remote_start_outcome.py tests/test_retry_pause_identity.py tests/test_review_record_reads.py tests/test_safety_hold.py tests/test_safety_return_basis.py tests/test_saved_queue_custody.py tests/test_schedule_report_door.py tests/test_session_input_events.py tests/test_steer_relay.py tests/test_storage_free_manual.py tests/test_swarm_hot_reads.py tests/test_task_reads.py tests/test_tool_effects.py tests/test_update_apply_routing.py tests/test_update_quiz_return_reader.py tests/test_working_checkpoint.py
