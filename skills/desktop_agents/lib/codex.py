@@ -1,8 +1,8 @@
 """Codex: threads from Codex's own state database, delivery only through Codex's own message queue, replies read
 from the thread's rollout.
 
-A send is one ``codex queue --thread <full uuid> --message <text>`` under the person's own ``CODEX_HOME`` (the
-contract of codex-cli 0.177.1's ``codex queue --help``): Codex keeps the message in its queue store, and the Codex
+Explicit next-turn delivery uses one ``codex queue --thread <full uuid> --message <text>`` under the person's
+``CODEX_HOME`` (codex-cli 0.177.1's ``codex queue --help``): Codex keeps the message in its queue store, and the Codex
 that holds the thread runs it as a turn of its own once the turn running there ends (seen in a live probe). The
 receipt ``Queued message <id> for thread <uuid>.`` proves queueing only. An archived thread or a finished ``codex
 exec`` run is refused before the queue, and so is a thread observed interrupted as a precaution: its queue may
@@ -92,6 +92,16 @@ _WRAPPER = ("on Windows a multi-line letter needs the native codex.exe; this Cod
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _RECEIPT = re.compile(r"^Queued message (\S+) for thread ([0-9a-f-]{36})\.", re.M)
+_FULL_UUID_REQUIRED = "a Codex thread is addressed by its full UUID only"
+
+
+def current_turn_refusal(session_id: str) -> tuple[str, str]:
+    """Decline immediate delivery without looking up this thread or trying another route."""
+    if not _UUID.fullmatch(session_id):
+        return c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
+    return c.CURRENT_TURN_UNAVAILABLE, (
+        f"The message did not reach Codex thread {session_id}: this version can only queue. Nothing was sent or queued. "
+        "Tell the person now which chat and correction were missed. Do not retry via the queue.")
 
 
 def _state_db() -> Optional[pathlib.Path]:
@@ -172,7 +182,7 @@ def discover(*, include_closed: bool = False, keep: Optional[Callable[[dict], bo
     out = [{"program": PROGRAM, "session_id": t["id"], "title": c.redact(t["name"] or t["title"], 200),
             "workspace_path": str(t["cwd"] or ""), "live": None,
             "send_capable": sends and not t["archived"] and bool(_UUID.fullmatch(str(t["id"]))),
-            "transport": "codex_queue",
+            "transport": "codex_queue", "delivery": "next_turn",
             "state": "archived" if t["archived"] else "unknown", "last_active_at": _iso(t["updated_at_ms"]),
             "preview": c.redact(t["preview"], 200), "_pos": p["_pos"]}
            for p in page if (t := rows.get(p["session_id"]))]
@@ -307,7 +317,7 @@ def target(session_id: str) -> tuple[Optional[dict], str, str]:
     if shell_wrapper(exe):
         return None, c.UNSUPPORTED, _WRAPPER
     if not _UUID.fullmatch(session_id):
-        return None, c.SESSION_NOT_FOUND, "a Codex thread is addressed by its full UUID only"
+        return None, c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
     row = c.first(threads(session_id=session_id, include_closed=True, limit=1, include_exec=True))
     if not row or row["id"] != session_id:
         return None, c.SESSION_NOT_FOUND, ""
@@ -382,20 +392,20 @@ def _read_on(path: pathlib.Path, offset: int, witness: Any, *,
         return rows, ahead, _witness(handle, ahead), False
 
 
-_WHEN = {"busy": "a turn was running in the thread, so the letter waits until that turn ends",
-         "idle": "the thread was idle; Codex runs the letter once it has this thread open",
-         "unknown": "the thread's state could not be read"}
-
-
-def send(row: dict, text: str, *, run=c.run) -> tuple[str, str]:
-    """Exactly one ``codex queue`` for the thread ``target`` returned. ``queued_next_turn`` only on Codex's own
+def send(row: dict, text: str, *, run=c.run, delivery: str = "now") -> tuple[str, str]:
+    """One explicit ``codex queue`` for the thread ``target`` returned. ``queued_next_turn`` only on Codex's own
     receipt naming this thread; a command that ran without one is ``sent_unconfirmed`` (it may be queued: watched,
     never resent, never another route); one that never started is ``failed``."""
-    thread, exe = str(row["id"]), binary()
+    if not isinstance(delivery, str) or delivery not in ("now", "next_turn"):
+        return c.FAILED, "delivery must be 'now' or 'next_turn'; nothing was sent"
+    thread = str(row.get("id") or "")
+    if delivery == "now":
+        return current_turn_refusal(thread)
     if "\x00" in text:
         return c.FAILED, NUL_LETTER
     if not _UUID.fullmatch(thread) or text.startswith("-"):
         return c.FAILED, "not a full thread UUID or a signed letter; nothing queued"
+    exe = binary()
     if not exe or shell_wrapper(exe):
         return c.UNSUPPORTED, _WRAPPER if exe else "the codex CLI is not on PATH; nothing queued"
     argv = [exe, "queue", "--thread", thread, "--message", text]
@@ -409,15 +419,15 @@ def send(row: dict, text: str, *, run=c.run) -> tuple[str, str]:
     receipt = _RECEIPT.search(done.stdout or "")
     if done.returncode == 0 and receipt and receipt.group(2) == thread:
         return c.QUEUED_NEXT_TURN, (f"queued as Codex message {receipt.group(1)}; "
-                                    f"{_WHEN.get(str(row.get('observed')), _WHEN['unknown'])}; the answer is the turn "
-                                    "Codex runs on this letter alone, and no time is promised")
+                                    "Codex has not confirmed a take. Even an idle thread may have to be opened. "
+                                    "Report the delay now; check by reference and do not resend.")
     return c.SENT_UNCONFIRMED, (f"codex queue exited {done.returncode} without a receipt for this thread: {out}; "
                                 "the outcome is uncertain, not resent")
 
 
-def deliver(row: dict, text: str) -> dict:
+def deliver(row: dict, text: str, *, delivery: str = "now") -> dict:
     """``send`` as a letter's record keeps it: status, detail and the id Codex gave the queued message."""
-    status, detail = send(row, text)
+    status, detail = send(row, text, delivery=delivery)
     queued = receipt_id(detail) if status == c.QUEUED_NEXT_TURN else ""
     return {"status": status, "detail": detail, **({"native_message_id": queued} if queued else {})}
 
