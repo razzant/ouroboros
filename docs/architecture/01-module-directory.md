@@ -591,7 +591,7 @@ ouroboros/ — agent core and shared runtime (§6)
     memory_tools.py — `registry.md` tools
     health.py — codebase health tool
     compact_context.py — context compaction tool (§6 Context fitting)
-    project_journal.py — journal/workpad (foreign writes refused), `update_focus`, `mirror_tree_coordination_to_journal`
+    project_journal.py, project_journal_reader.py — journal/workpad (foreign writes refused), `update_focus`, tree mirror
     presence.py — `configure_presence`, `presence_cancel_work` (§12)
     peer_delegate.py, peer_letter.py — `delegate_to_ouroboros`, `message_ouroboros`, `ask_sender` (§6, §12)
     task_tree.py — `tree_note`/`tree_read`

@@ -1148,6 +1148,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/presence.py" = "D20"
 "ouroboros/tools/peer_letter.py" = "D20"
 "ouroboros/tools/project_journal.py" = "D17"
+"ouroboros/tools/project_journal_reader.py" = "D17"
 "ouroboros/tools/query_code.py" = "D05"
 "ouroboros/tools/query_data.py" = "D05"
 "ouroboros/query_data_sql.py" = "D05"
