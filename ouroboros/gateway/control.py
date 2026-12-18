@@ -455,17 +455,19 @@ async def api_update_check(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
-def _respawn_workers_after_failed_update(expected_reason: str = "") -> None:
+def _respawn_workers_after_failed_update(expected_reason: str = "") -> bool:
     """Revive workers when an update aborts after they were stopped (no restart follows), once this generation's boot
     started its pool after restoring its saved queue, its first tick or not; before that, that boot starts them (#5136).
-    """
+    True when this server can take work again: admission reopened, and the pool started or is that boot's to start."""
     try:
         from supervisor import workers
 
-        if workers.open_repo_writer_admission_after_update_abort(expected_reason) and workers.BOOT_POOL_STARTED:
-            workers.ensure_worker_pool_started(allow_disabled_restart=True)
+        if not workers.open_repo_writer_admission_after_update_abort(expected_reason):
+            return False
+        return not workers.BOOT_POOL_STARTED or workers.ensure_worker_pool_started(allow_disabled_restart=True)
     except Exception:
         log.warning("update_apply: failed to respawn workers after aborted update", exc_info=True)
+        return False
 
 
 async def api_update_preflight(_request: Request) -> JSONResponse:
@@ -766,21 +768,28 @@ def _stop_repo_writers(reason: str) -> list[str]:
     return blockers
 
 
-def _fence_failure(blockers: list[str], stash_note: str = "") -> JSONResponse:
-    active_only = bool(blockers) and all(str(item).startswith("active:") for item in blockers)
-    restart_required = not active_only
-    if active_only:
-        names = ", ".join(str(item)[len("active:"):] for item in blockers)
+def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
+    """What the refused stop left behind, read from facts. Restart is required while this server's writer gate is
+    closed (work is held, by this attempt or by an earlier refused stop) and when the one path that returns work after
+    a teardown (RETURNED) left no pool to take it. An open gate with no teardown means this attempt stopped nothing."""
+    from supervisor.workers import repo_writer_gate_held
+
+    restart_required = repo_writer_gate_held() or returned is False
+    active = [str(item)[len("active:"):] for item in blockers if str(item).startswith("active:")]
+    if restart_required:
+        error = ("The update was not applied and the repository was not changed, but work it stopped could not be "
+                 "proven stopped or brought back. Restart Ouroboros to continue; the blockers name what did not settle.")
+    elif active and len(active) == len(blockers):
         error = (
-            f"Active work is still running or finishing review ({names}). No work was stopped and the repository "
+            f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
             "was not changed; wait for it to finish, pause it, or restart Ouroboros to clear the blocker. Paused work "
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
+    elif returned:
+        error = "The update was not applied. Work was interrupted and has been returned; the repository was not changed."
     else:
-        error = (
-            "Could not prove every repository writer stopped. The repository was not "
-            "changed, but runtime shutdown may be incomplete."
-        )
+        error = ("The update was not applied: background maintenance or a handoff had not settled. This attempt stopped "
+                 "no work and the repository was not changed; try again later.")
     return JSONResponse(
         {
             "error": error,
@@ -1277,9 +1286,8 @@ def _apply_smart_update_fenced(
         from ouroboros.gateway.history_reader import reader
         from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
-        if blocked := reader.retire_for_checkout(DRIVE_ROOT):
-            _respawn_workers_after_failed_update()  # the pool stopped; no checkout ran
-            return _fence_failure([blocked])
+        if blocked := reader.retire_for_checkout(DRIVE_ROOT):  # the pool stopped; no checkout ran
+            return _fence_failure([blocked], returned=_respawn_workers_after_failed_update())
         # Q9: stash first so the replan's lane and conflicts describe the exact clean tree.
         update_progress.advance("preparing")
         tx, stash_failure = _stash_local_work_fenced(

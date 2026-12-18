@@ -1151,6 +1151,53 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     assert calls == ["close", "drain", "open"]
 
 
+@pytest.mark.parametrize("held, blockers, returned, restart, says", [
+    # An open gate with no teardown: this attempt stopped nothing, whatever the blocker is called.
+    (False, ["maintenance:promotion"], None, False, "stopped no work"),
+    (False, ["owner_wait_handoff:RuntimeError: boom"], None, False, "stopped no work"),
+    (False, ["active:Main conversation"], None, False, "No work was stopped"),
+    # A closed gate: work is held, by this attempt's teardown or by an earlier refused stop a second Update met.
+    (True, ["custody_service:4242"], None, True, "Restart Ouroboros"),
+    (True, ["worker:7"], None, True, "Restart Ouroboros"),
+    (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
+     "Restart Ouroboros"),
+    # The one path that returns work after a teardown (the history reader): its outcome decides.
+    (False, ["room history reader stop unconfirmed"], True, False, "has been returned"),
+    (False, ["room history reader stop unconfirmed"], False, True, "Restart Ouroboros"),
+])
+def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):
+    """``restart_required`` follows facts, not the blocker's spelling: the writer gate still closed, or a return
+    after teardown that left no pool. A refusal that stopped nothing asks for no restart (razzant/ouroboros#5681)."""
+    import supervisor.workers as workers
+
+    if held:
+        workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(blockers, returned=returned))
+    finally:
+        workers.open_repo_writer_admission()
+    assert (body["reason"], body["blockers"], body["restart_required"]) == ("update_writer_fence_blocked", blockers, restart)
+    assert says in body["error"], body["error"]
+
+
+@pytest.mark.parametrize("reopened, boot_started, start, expected", [
+    (True, True, lambda **_kw: True, True),
+    (True, False, lambda **_kw: pytest.fail("boot owns the first start"), True),
+    (False, True, lambda **_kw: pytest.fail("no pool behind a held gate"), False),
+    (True, True, lambda **_kw: False, False),  # the pool stays disabled for another reason
+    (True, True, lambda **_kw: (_ for _ in ()).throw(OSError("no process")), False),  # the owed start failed
+])
+def test_the_abort_recovery_reports_whether_work_can_run_again(monkeypatch, reopened, boot_started, start, expected):
+    """A reopened gate is not a working pool: the recovery answers for both, so the refusal after a returned
+    teardown keeps Restart on screen when the owed pool start failed."""
+    import supervisor.workers as workers
+
+    monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort", lambda _reason="": reopened)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", boot_started)
+    monkeypatch.setattr(workers, "ensure_worker_pool_started", start)
+    assert control._respawn_workers_after_failed_update() is expected
+
+
 def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
     """A helper of the server that will not end costs this one attempt: the gate reopens with no return captured,
     no handoff prepared and no worker touched (razzant/ouroboros#5681)."""
