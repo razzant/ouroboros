@@ -925,8 +925,11 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         facts = {**facts, **room}
     pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
-        unconfirmed = facts.get("operation_state") == "pending_dispatch" and not facts.get("delegated_run_id")
-        if participant["status"] != "pending" or (unconfirmed and (participant.get("unresolved") or participant.get("delegated_run_id"))):
+        unbound, state = not facts.get("delegated_run_id"), facts.get("operation_state")
+        # An unbound start (also a sibling's replay of its in-flight copy) never unbinds a run or restores its start error.
+        if participant["status"] != "pending" or (unbound and (
+                (state == "pending_dispatch" and participant.get("unresolved"))
+                or (state in {"pending_dispatch", "in_flight"} and participant.get("delegated_run_id")))):
             return room_observation if participant["status"] == "pending" else {}
         if participant.get("settlement_deferred") and not facts.get("settlement_deferred"):
             return room_observation  # delivery alone cannot retract the returned operation

@@ -1305,14 +1305,17 @@ def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_s
     """A lost create left a Plan seat awaiting dispatch beside its recorded transport status. A later read of the same
     operation's claim binds the run while it still runs (``pending_claim_observation``): the seat takes the binding,
     drops the start's diagnostic and stays pending. It never replaces another operation, a settled or unknown outcome
-    or another run, and the run's own settlement still lands."""
+    or another run, and the run's own settlement still lands. A sibling's later callback that replays custody's earlier
+    in-flight copy of the seat neither unbinds the run nor restores the start's diagnostic."""
     from dataclasses import asdict
+    from types import SimpleNamespace
 
+    from ouroboros import plan_record
     from ouroboros.plan_record import awaits_dispatch, empty_record, participant_patch
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_records import ReviewActorRecord, ReviewSlot
     from ouroboros.review_session_usage import bound_run_pending
-    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_ask import reply_facts_from_row, settle_released_reply
     from ouroboros.tools.plan_review import render_record
     from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
 
@@ -1342,6 +1345,26 @@ def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_s
     for other in ({"operation_id": "a later operation"}, {"status": "answered"}, {"unresolved": True},
                   {"settlement_deferred": True}, {"delegated_run_id": "run-0"}):
         assert not participant_patch({**seat, **other}, facts), other
+
+    # Recorded: the seat's own callback left it in flight, the free read bound its run, then a sibling settles.
+    sibling = ReviewSlot(slot_id="sibling", model="other-route=reviewer", route=ReviewRouteKind.AGENT_SESSION)
+    sibling_seat = {"seat_id": sibling.slot_id, "model": sibling.model, "route": sibling.route.value, "status": "pending",
+                    "operation_id": "sibling-operation"}
+    plan_record.append_ask(tmp_path, "task-1", {**ask, "participants": [seat, sibling_seat]})
+    plan_record.update_participant(tmp_path, "task-1", ask_id="a1", seat_id=slot.slot_id, facts=facts, retry_key="bound-wave")
+    in_flight = ReviewActorRecord(slot.slot_id, slot.model, "error", error=stale, operation_id=operation,
+                                  operation_state="in_flight", late_result_pending=True)
+    failed = ReviewActorRecord(sibling.slot_id, sibling.model, "error", error="run ended failed",
+                               operation_id="sibling-operation", failure_code="run_failed")
+    settle_released_reply(
+        SimpleNamespace(drive_root=tmp_path, task_id="task-1"), task_id="task-1", actor=failed,
+        request=SimpleNamespace(surface="plan_review", retry_key="bound-wave", reconciliation_identity={"plan_ask_id": "a1"}),
+        settled_wave={slot.slot_id: review_custody.RELEASED_UNRESOLVED, sibling.slot_id: "error"},
+        settled_actors={slot.slot_id: {"actor": in_flight, "slot": slot}, sibling.slot_id: {"actor": failed, "slot": sibling}})
+    recorded = {p["seat_id"]: p for p in plan_record.load_plan_record(tmp_path, "task-1")["asks"][0]["participants"]}
+    assert recorded[sibling.slot_id]["status"] == "failed"
+    assert {k: recorded[slot.slot_id].get(k) for k in ("status", "delegated_run_id", "error")} == {
+        "status": "pending", "delegated_run_id": "run-1", "error": ""}
 
     reply = '{"prose": "The rollback path is missing.", "objections": [], "withdrawn": []}'
     answer = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=reply, operation_id=operation,
