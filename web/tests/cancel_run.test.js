@@ -6,13 +6,15 @@ import {
     summarizeChatLiveEvent,
     summarizeLogEvent,
     taskCancelPending,
+    taskDoneIsTerminal,
     taskOutcomeSeverity,
     taskTerminalPhase,
 } from '../modules/log_events.js';
-import { cardMetaKeys, isTerminalTaskPhase } from '../modules/chat_activity.js';
+import { isTerminalTaskPhase, rootProgressSummary, withTaskCostMeta } from '../modules/chat_activity.js';
 import { attemptOf } from '../modules/settled_card.js';
 import { cancelRunEligibility } from '../modules/task_control_menu.js';
-import { captureLiveCardPhaseState, restoreLiveCardPhaseState } from '../modules/task_phase_chip.js';
+import { captureLiveCardPhaseState, markCancelPending, restoreLiveCardPhaseState } from '../modules/task_phase_chip.js';
+import { ElementStub, TextStub } from './chat_dom_fixture.js';
 
 // --- cancelled severity reducer (added ONCE, consumed everywhere) ---
 
@@ -39,8 +41,7 @@ test('taskCancelPending reads the typed projection, never the status', () => {
 });
 
 test('the cancel click shows the honest interim, not an instant Stopped', () => {
-    // Pinned at source: the click handler marks the card "Cancelling…" while the
-    // durable intent settles, and the stored-record reconcile branches keep the
+    // The click handler marks the card before dispatch, and the stored-record reconcile branches keep the
     // interim for a nonterminal record with cancel_state=pending instead of
     // finishing the card — through the SHARED taskCancelPending helper (AR2-8:
     // one consumer path for the typed projection, never an inline status peek).
@@ -49,13 +50,21 @@ test('the cancel click shows the honest interim, not an instant Stopped', () => 
     // contract tests check behavior, not the platform's line-ending policy.
     const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8')
         .replace(/\r\n/g, '\n');
-    assert.match(chat, /function markLiveCardCancelPending\(/);
     assert.match(chat, /markLiveCardCancelPending\(taskId, soft\);\n[\s\S]{0,600}await requestStop\(/);
-    assert.match(chat, /taskCancelPending\(stored\)[\s\S]{0,200}return markLiveCardCancelPending\(taskId[,)]/);
+    assert.match(chat, /taskCancelPending\(stored\)[\s\S]{0,200}return markLiveCardCancelPending\(taskId, taskSoftStopPending\(stored\)\)/);
     assert.doesNotMatch(chat, /cancel_state === 'pending'/);
-    assert.match(chat, /Cancelling…/);
-    // S3 (Q1): the pending SOFT stop shows "Finalizing…" from the same seam.
-    assert.match(chat, /Finalizing…/);
+    // Both pending words now come from the shared painter, not literals in chat.js.
+    const doc = { createElement: (tag) => new ElementStub(tag, doc), createTextNode: (text) => new TextStub(text) };
+    const liveCardRecords = new Map();
+    const markPending = cardHandlers(['markLiveCardCancelPending'], { liveCardRecords, taskKey, markCancelPending });
+    for (const [soft, policy, words] of [[false, 'immediate', 'Cancelling…'], [true, 'finalize', 'Finalizing…']]) {
+        const record = { finished: false, phaseEl: doc.createElement('span') };
+        liveCardRecords.set('r', record);
+        assert.equal(markPending('r', soft), true);
+        assert.equal(record.cancelPendingPolicy, policy);
+        assert.equal(record.phaseEl.textContent, words);
+        assert.equal(record.finished, false, 'pending is not a settled card');
+    }
 });
 
 test('cancellation wins over failure-shaped teardown side facts', () => {
@@ -173,9 +182,11 @@ test('a timeout-retry root gains Cancel run: the host marker is the truth for it
     const retry = { task_id: 'retry-1', root_task_id: 'original-1', task_attempt: 2, cancelable: true };
     const cancelableTaskIds = new Set();
     const progress = cardHandlers(['markTaskCancelable', 'updateLiveCardFromProgressMessage'], {
-        taskKey, attemptOf, cardMetaKeys, cancelableTaskIds, liveCardRecords: new Map([[retry.task_id, { cardAttempt: 2 }]]),
+        taskKey, attemptOf, cancelableTaskIds, liveCardRecords: new Map([[retry.task_id, { cardAttempt: 2 }]]),
         modelWaits: { observe() {} }, _historyReplayActive: false, noteToolMetrics: () => true,
-        syncCancelRunButton: () => false, subagentChildParents: new Map(), summarizeChatLiveEvent: () => null,
+        syncCancelRunButton: () => false, subagentChildParents: new Map(), rootProgressSummary,
+        lineReplyFields: () => ({}), withTaskCostMeta, queueTaskLiveUpdate: () => false,
+        applySuggestedName: () => false, taskDoneIsTerminal,
     });
     assert.equal(progress({ ...retry, task_id: '' }), false, 'no task identity means no change');
     for (const [label, row, scope] of [

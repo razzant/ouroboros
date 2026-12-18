@@ -1,5 +1,6 @@
 import { backrefs } from './dom_backrefs.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
+import { domDouble } from './dom_double.js';
 
 // The proven data profile a core-served document names before the chat mounts (server_web.chat_preview_scope):
 // the saved preview keys its rooms by this fact, so a test document that never says it opens cold.
@@ -287,7 +288,48 @@ export function modelChromeOverlay(doc, controls, textControls = []) {
     }
 }
 
-export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) }), { windowEvents = false } = {}) {
+// Only timeline rows need text nodes for the keyed patcher. Keep the flat fixture's other markup as before.
+function includeTimelineText(document) {
+    const { doc } = domDouble({ parseHtml: true });
+    const create = document.createElement;
+    const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
+    function copy(source) {
+        const node = create(source.tagName);
+        node.className = source.className;
+        node.hidden = source.hidden;
+        Object.assign(node.dataset, source.dataset);
+        for (const [key, value] of source.attrs) node.setAttribute(key, value);
+        node.matches = selector => source.matches(selector);
+        node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);
+        node.attributes[Symbol.iterator] = function* () { for (const [name, value] of this.entries()) yield { name, value }; };
+        Object.defineProperties(node, {
+            nodeType: { value: 1 },
+            nodeName: { value: node.tagName },
+            outerHTML: { get: () => JSON.stringify([node.tagName, node.className, node.dataset, [...node.attributes],
+                node.childNodes.map(child => child.outerHTML ?? child.nodeValue)]) },
+            textContent: { get: () => node.childNodes.map(child => child.textContent).join('') },
+        });
+        if (source._text) {
+            const text = document.createTextNode(source._text);
+            Object.defineProperty(text, 'nodeValue', { get: () => text.data, set: value => { text.data = value; } });
+            node.appendChild(text);
+        }
+        node.append(...source.children.map(copy));
+        return node;
+    }
+    document.createElement = tag => {
+        const el = create(tag);
+        Object.defineProperty(el, 'innerHTML', { ...html, set(source) {
+            if (!/^\s*<div\b[^>]*\bclass="chat-live-line(?:\s|")/.test(source)) return html.set.call(this, source);
+            const box = doc.createElement('div');
+            box.innerHTML = source;
+            this.replaceChildren(...box.children.map(copy));
+        } });
+        return el;
+    };
+}
+
+export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) }), { windowEvents = false, timelineText = false } = {}) {
     const prior = {
         document: globalThis.document, window: globalThis.window,
         sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, fetch: globalThis.fetch,
@@ -335,6 +377,7 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     };
     // A mounted chat has a body (room visibility/toasts) and a document root
     // (language changes). The overlay walks text nodes, not the HTML strings.
+    if (timelineText) includeTimelineText(document);
     document.documentElement = new ElementStub('html', document);
     document.documentElement.isConnected = true;
     document.body = new ElementStub('body', document);

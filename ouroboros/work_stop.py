@@ -571,6 +571,11 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
 
 
 def restored_rows_text(drive_root: Any, pending: Any, fences: dict) -> str:
+    """English wording of the restored-queue parts, independent of the installation language."""
+    return " ".join(part["template"].format(**part["values"]) for part in restored_rows_parts(drive_root, pending, fences))
+
+
+def restored_rows_parts(drive_root: Any, pending: Any, fences: dict) -> list[dict]:
     """What the rows of a restored queue need now, for the startup notice: ``Continuing by themselves: 2; waiting for
     Resume: 19; still paused: 5.`` Empty when there is no row, a row is ``unknown`` or the reading fails: the notice
     then keeps its count alone, never a guessed class. The rows' control facts are read as the work projection reads
@@ -588,11 +593,19 @@ def restored_rows_text(drive_root: Any, pending: Any, fences: dict) -> str:
             classes = [restored_row_class(drive_root, row, fences) for row in rows]
     except Exception:
         log.warning("Restored queue rows were not classified; the startup notice keeps its count alone", exc_info=True)
-        return ""
+        return []
+    if "unknown" in classes:
+        return []
     words = {"continues": "continuing by themselves", "not_starting": "not starting by themselves",
              "resume": "waiting for Resume", "paused": "still paused", "expired": "deadline expired"}
-    parts = "; ".join(f"{text}: {classes.count(key)}" for key, text in words.items() if key in classes)
-    return f"{parts[0].upper()}{parts[1:]}." if parts and "unknown" not in classes else ""
+    parts = []
+    for key, label in words.items():
+        if count := classes.count(key):
+            parts.append({"template": (label if parts else label[0].upper() + label[1:]) + ": {n};",
+                          "values": {"n": count}})
+    if parts:
+        parts[-1]["template"] = parts[-1]["template"][:-1] + "."
+    return parts
 
 
 # What makes a stop the same stop: its own records, never an amount, a result or a time read now. A stop declared anew
@@ -993,6 +1006,36 @@ def unsafe_replay_response(observation: dict) -> dict:
             **({"refusal_basis": basis} if basis else {})}
 
 
+RESUME_REFUSED_PREFIX = "Resume refused: "
+_RESUME_CONTROL_WORDS = {
+    "panic_requires_owner_resume": "Only the owner can release a Panic hold.",
+    "installation_panic_pending": "Panic is still in effect for this installation. No work was resumed.",
+    "panic_selection_changed": "The selected Panic hold changed or is no longer current. Read the list again.",
+    "selection_owner_held": "A separate stop still holds this task. This selection does not release it.",
+    "selection_authority_unavailable": "The current stop or permission to resume could not be verified. Try again later.",
+    "update_in_progress": "An update is in progress; press Resume after the restart.",
+    "root_still_paused": STOP_TEXT["awaiting_selection"],
+    "root_resume_grant_missing": "The helper is still paused.",
+    "child_resume_request_stale": "This Resume request is no longer current. The helper was not resumed.",
+}
+_ROOT_RESUME_ACTION_TEXT = {
+    "resume_root_first": " Use Resume on the main task first.",
+    "resume_child_directly": " Use Resume on the helper's card if it is available.",
+}
+
+
+def fixed_resume_refusal_sources() -> frozenset[str]:
+    """Closed text for the response and its history projection; never include per-attempt blockers or labels."""
+    from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS, RESUME_REFUSAL_WORDS
+
+    sources = frozenset((*_RESUME_CONTROL_WORDS.values(), *RESUME_REFUSAL_WORDS.values(),
+                         *AUTHORITY_WAIT_TEXTS, *_REFUSAL_TEXT.values(), STOP_TEXT["held"],
+                         STOP_TEXT["start_unconfirmed"], APP_STOP_LIFETIME_DETAIL,
+                         *(_RESUME_CONTROL_WORDS["root_resume_grant_missing"] + suffix
+                           for suffix in _ROOT_RESUME_ACTION_TEXT.values())))
+    return sources.union(RESUME_REFUSED_PREFIX + text for text in sources)
+
+
 def resume_outcome(outcome: dict) -> dict:
     """Ordinary words beside typed refusals, shared by HTTP and both mind doors; an accepted Resume also names
     the Project hold it leaves and the damaged records its Pause did not wait for (``membership_gaps``), and a
@@ -1007,27 +1050,16 @@ def resume_outcome(outcome: dict) -> dict:
         words = held + gap_words(outcome.get("membership_gaps"))
         return {**outcome, "message": "Resume accepted." + words} if words else outcome
     if held and outcome.get("error") == "task_not_budget_paused":  # the code stays; the words name what holds it
-        return {**outcome, "message": "Resume refused: it is not paused." + held}
+        return {**outcome, "message": RESUME_REFUSED_PREFIX + "it is not paused." + held}
     if outcome.get("runs") and not outcome.get("blockers"):
         outcome = {**outcome, "blockers": [{"kind": "delegated_run", **run} for run in outcome["runs"]]}
     error = str(outcome.get("error") or "")
     from ouroboros.pause_notices import RESUME_REFUSAL_WORDS, authority_wait_text
-    phrases = {"panic_requires_owner_resume": "Only the owner can release a Panic hold.",
-               "installation_panic_pending": "Panic is still in effect for this installation. No work was resumed.",
-               "panic_selection_changed": "The selected Panic hold changed or is no longer current. Read the list again.",
-               "selection_owner_held": "A separate stop still holds this task. This selection does not release it.",
-               "selection_authority_unavailable": "The current stop or permission to resume could not be verified. Try again later.",
-               "update_in_progress": "An update is in progress; press Resume after the restart.",
-               "root_still_paused": STOP_TEXT["awaiting_selection"],
-               "root_resume_grant_missing": "The helper is still paused.",
-               "child_resume_request_stale": "This Resume request is no longer current. The helper was not resumed.",
-               **RESUME_REFUSAL_WORDS}
+    phrases = {**_RESUME_CONTROL_WORDS, **RESUME_REFUSAL_WORDS}
     if error == outcome.get("refusal_basis") == "lifetime_exhausted":
         phrases[error] = APP_STOP_LIFETIME_DETAIL
     if error == "root_resume_grant_missing":
-        phrases[error] += {"resume_root_first": " Use Resume on the main task first.",
-                           "resume_child_directly": " Use Resume on the helper's card if it is available."}.get(
-            outcome.get("action"), "")
+        phrases[error] += _ROOT_RESUME_ACTION_TEXT.get(outcome.get("action"), "")
     if error in {"billing_authority_unavailable", "billing_authority_unreadable", "control_authority_unreadable"} and (
             cause := authority_wait_text(outcome.get("cause"))):
         phrases[error] = cause
@@ -1062,14 +1094,13 @@ def resume_outcome(outcome: dict) -> dict:
                       "workspace_executor": f"a workspace process of task {tid} is not settled"}.get(
                           kind, str(kind or "unknown").replace("_", " ")))
     accept = [] if outcome.get("selection_scope_mismatch") else acceptable_unknown(outcome.get("blockers"))
-    return {**outcome, **({"acceptable_unknown": accept} if accept else {}), "message": "Resume refused: " + (
+    return {**outcome, **({"acceptable_unknown": accept} if accept else {}), "message": RESUME_REFUSED_PREFIX + (
         "; ".join(dict.fromkeys(words)) if words else phrases.get(error, error.replace("_", " ")))}
 
 
 # --- The task's latest Resume attempt: one dated answer on its own record (#2380, #2411) -------------------
 
 ATTEMPT_KEY = "resume_attempt"
-_REFUSED = "Resume refused: "
 # Who asked, as the door bound it: the owner's own door (``control_actor.owner_door``), a mind's control call, or
 # neither (the host's own release of a Continue's writer wait, ``continuation_admission.release_settled_continuations``,
 # whose ``host_control`` unbinds both wherever a door's call reaches it).
@@ -1277,4 +1308,4 @@ def last_resume(attempt: Any, control: dict) -> dict:
         return {}
     return {"at": attempt["at"], "by": {"actor": actor},
             "error": str(answer.get("error") or ""),
-            "text": message[len(_REFUSED):] if message.startswith(_REFUSED) else message}
+            "text": message.removeprefix(RESUME_REFUSED_PREFIX)}

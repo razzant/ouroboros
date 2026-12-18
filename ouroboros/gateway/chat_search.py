@@ -192,7 +192,7 @@ def _candidate(entry, data_dir, answers=None) -> Dict[str, Any]:
             found[key] = str(entry[key])
     if entry.get("narration") is True:  # authored words outrank a stale host type (host_notice_text.js)
         found["narration"] = True
-    found.update(host_notice.view(entry))  # a notice's line is its visible words (a read: no translation is offered)
+    found.update(host_notice.view(entry, drive_root=data_dir))  # passive: no missed translation is offered
     from ouroboros.dialogue_provenance import agent_note_text, declared_author, row_author
 
     if host_notice.project_notice_skill(entry):  # keep its System rendering, name the same speaker as Reply

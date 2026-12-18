@@ -14,6 +14,7 @@ import logging
 from typing import Any, Dict, Optional
 from ouroboros.headless_status import ARTIFACT_STATUS_FAILED
 from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY
+from ouroboros.host_notice import phrase
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
 from ouroboros.task_results import (
     STATUS_FAILED,
@@ -41,7 +42,7 @@ from supervisor.events_subagent_admission import _named_notes_admission_refusal
 from supervisor.events_subagent_admission import _record_delegation_constraint
 from supervisor.events_subagent_admission import _resolve_subagent_constraint
 from supervisor.events_subagent_admission import _subagent_cap_blocks
-from supervisor.events_subagent_admission import _subagent_scheduled_meta
+from supervisor.events_subagent_admission import _scheduled_notice, _subagent_scheduled_meta
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 from supervisor.message_bus import coerce_chat_identity, notification_chat_route
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
@@ -115,7 +116,7 @@ def _reject_schedule_task(
     result_fields: Dict[str, Any],
     detail: str,
     status: str = STATUS_FAILED,
-    fallback_message: str = "",
+    fallback: tuple[str, dict] = ("", {}),
     reason_code: Optional[str] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
     persist_result: bool = True,
@@ -134,6 +135,7 @@ def _reject_schedule_task(
     refusal records it). Returns whether the refusal was durably confirmed.
     """
     log.warning("Rejecting scheduled task %s: %s", tid, detail)
+    template, values = fallback
     write_fields = {**result_fields, **(extra_fields or {})}
     if preparation is not None:
         write_fields.update(admission_outcome="never_admitted", artifact_status=ARTIFACT_STATUS_FAILED,
@@ -172,8 +174,8 @@ def _reject_schedule_task(
                 unrecorded = " The refusal was not recorded{}; recovery keeps the request."
                 abandoned = preparation.abandon()
                 detail += held if abandoned else unrecorded.format(" (scheduled_result_authority_unknown)")
-                if fallback_message:  # the owner's sentence carries the same fact without the code
-                    fallback_message += held if abandoned else unrecorded.format("")
+                if template:  # the owner's sentence carries the same fact without the code
+                    template += held if abandoned else unrecorded.format("")
     if refusal_confirmed and never_admitted:
         if preparation is not None:
             preparation.after_refusal(functools.partial(_remove_refused_child_drive, ctx, tid))
@@ -183,6 +185,7 @@ def _reject_schedule_task(
     # A torn-down notification bus must not escape into the supervisor loop.
     try:
         if chat_id is not None:
+            message, said = phrase("task_schedule_refused", template, **values) if template else ("", {})
             if delegation_role == "subagent":
                 # The stored result keeps ``detail`` for the parent model; the card
                 # shows the producer's owner sentence when it wrote one (#1403).
@@ -195,15 +198,16 @@ def _reject_schedule_task(
                     root_task_id=root_task_id,
                     role=role,
                     status=status,
-                    detail=fallback_message.removeprefix("⚠️ ") or detail,
+                    detail=message or detail, said=said,
                     # Selection and cognition carried by the request or its confirmed refusal receipt.
                     configured_subagent=result_fields.get("configured_subagent")
                     or recorded.get("configured_subagent"),
                     parent_cognitive_route=result_fields.get("parent_cognitive_route")
                     or recorded.get("parent_cognitive_route"),
                 )
-            elif fallback_message:
-                ctx.send_with_budget(chat_id, fallback_message, role="system", system_type="task_admission_notice")
+            elif message:
+                ctx.send_with_budget(chat_id, f"⚠️ {message}", progress_meta=said,
+                                     role="system", system_type="task_admission_notice")
     except Exception:
         log.warning("Failed to notify schedule rejection for %s", tid, exc_info=True)
     return refusal_confirmed
@@ -713,7 +717,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
             parent_id=parent_id, root_task_id=root_task_id, role=role,
             result_fields=result_fields,
             detail=detail,
-            fallback_message=f"⚠️ Task rejected: subtask depth limit ({max_depth}) exceeded.",
+            fallback=("Task rejected: subtask depth limit ({limit}) exceeded.", {"limit": max_depth}),
         )
         return
 
@@ -734,7 +738,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
                 "yourself, or retry after /restart."
             ),
             reason_code="workers_unavailable",
-            fallback_message=f"⚠️ Task {tid} not scheduled: worker pool unavailable.",
+            fallback=("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": tid}),
         )
         return
     if not desc:
@@ -979,13 +983,9 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
         progress_meta["task_event"] = "scheduled"
     from supervisor.worker_pool_lifecycle import acting_room
 
-    if acting_room(getattr(view, "WORKERS", {}) or {}, getattr(view, "RUNNING", {}) or {}) == 0:
+    saturated = acting_room(getattr(view, "WORKERS", {}) or {}, getattr(view, "RUNNING", {}) or {}) == 0
+    if saturated:
         progress_meta["worker_saturation_warning"] = True  # the owner's cap counts acting tasks, not processes
-        suffix = " (the owner's limit of acting tasks is reached; it will start when one is free)"
-    else:
-        suffix = ""
-    if delegation_role == "subagent" and queued_behind_active_cap:
-        suffix = f" (queued behind active subagent cap {max_active}; it will start when a slot frees)"
     # A subagent's scheduled notice routes to its root project thread by lineage (C4.4); else its own chat, the hidden partition included (membership, not truthiness).
     _notice_chat = notification_chat_route(
         (_bound_project_chat_id(ctx, tid, parent_id, root_task_id) or None)
@@ -997,9 +997,10 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
     # host toast there would be published as the agent's own narration. The
     # durable record still keeps the true address (row_chat_identity).
     if _notice_chat is not None and _notice_chat != HIDDEN_CHAT_ID:
+        text, said = _scheduled_notice(tid, r.desc, role, delegation_role == "subagent", saturated,
+                                       max_active if queued_behind_active_cap else None)
+        progress_meta.update({"notice": said["notice"]})
         ctx.send_with_budget(
-            _notice_chat,
-            f"🗓️ Scheduled subagent {tid}{' (' + role + ')' if role else ''}: {r.desc}{suffix}" if delegation_role == "subagent" else f"🗓️ Scheduled task {tid}: {r.desc}",
-            is_progress=True, task_id=tid, progress_meta=progress_meta,
+            _notice_chat, text, is_progress=True, task_id=tid, progress_meta=progress_meta,
             role="system", system_type="task_scheduled")
     ctx.persist_queue_snapshot(reason="schedule_subagent_event")

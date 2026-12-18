@@ -2,27 +2,24 @@ import { acceptanceGroupWithIncident, acceptanceIncidentFromTaskDetail } from '.
 export { acceptanceIncidentFromTaskDetail } from './acceptance_incident_presentation.js';
 import { setInertCardPresentation } from './task_phase_chip.js';
 import { escapeHtmlAttr, sinceLocalTime } from './utils.js';
-import { isStoreMigrating, taskSourceDownloadUrl } from './api_client.js';
+import { getTaskReviewHistory, isStoreMigrating, taskSourceDownloadUrl } from './api_client.js';
 import { harnessIdentityMarkup } from './harness_presentation.js';
 import { bindScrollFade, replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { reconcileReviewMarkup } from './review_dom_patch.js';
-import { noticeLine } from './host_notice_text.js';
+import { fmt, tx } from './i18n.js';
 import {
     actorAnswered, actorAwaiting, actorUnresolved, authorDoctrineLines, formatReviewProjection, heldProgress,
     inheritReviewRecordPhase, mergeReviewRecordAttempt, mergeReviewTaskPhase, reviewRecordActivity, seatAdviser, seatOwed,
 } from './review_record_card.js';
 import { planRecordEngaged, planRecordGroup } from './plan_record_presentation.js';
-import { renderOpinionReviews, reviewViews } from './review_opinions.js';
-import { getTaskReviewHistory } from './api_client.js';
+import { renderOpinionReviews, reviewSummaryNotice, reviewViews, writeReviewAnchorTitle } from './review_opinions.js';
+export { resayReviewAnchor } from './review_opinions.js';
 export { formatReviewProjection } from './review_record_card.js';
 
 const escapeHtmlText = escapeHtmlAttr;
 
 const SURFACE_ORDER = new Map([
-    ['skill', 0],
-    ['plan', 1],
-    ['task_acceptance', 2],
-    ['review_record', 3],
+    ['skill', 0], ['plan', 1], ['task_acceptance', 2], ['review_record', 3],
 ]);
 
 const ACTIVE_STATES = new Set(['queued', 'running', 'open', 'working', 'pending']);
@@ -58,7 +55,7 @@ export function setReviewAnchor(record, enabled, writePhase) {
     record.reviewAnchor = enabled;
     setInertCardPresentation(record, enabled);
     if (enabled) {
-        record.titleEl.textContent = record.suggestedName || 'Reviews';
+        writeReviewAnchorTitle(record);
     } else {
         writePhase(record, 'working');
         if (!record.suggestedName && !record.lastHumanHeadline) {
@@ -183,6 +180,7 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
         attempt.review_round != null ? `round ${attempt.review_round}` : '',
         attempt.snapshot_attempt != null ? `attempt ${attempt.snapshot_attempt}` : '',
     ].filter(Boolean).join(' · ');
+    const summary = text(attempt.summaryNotice?.text || attempt.summary || attempt.text || attempt.terminal_reason || attempt.error);
     return {
         id,
         surface: 'skill',
@@ -199,11 +197,11 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
         ...(position?.source === 'chat' && Number.isSafeInteger(position.offset) ? { historyOffset: position.offset } : {}),
         ...(attempt.history_id ? { historyId: text(attempt.history_id) } : {}),
         ...(attempt.history_id && defaults.pageCursor ? { historyPage: { id: text(attempt.history_id), cursor: defaults.pageCursor } } : {}),
-        ordinal,
+        ordinal, round: attempt.review_round, snapshotAttempt: attempt.snapshot_attempt,
         label: label || `attempt ${ordinal + 1}`,
         ...(!label ? { pageOrdinalLabel: true } : {}),
-        summary: text(attempt.summary || attempt.text || attempt.terminal_reason || attempt.error)
-            || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
+        summaryNotice: attempt.summaryNotice ?? null, summaryFallback: !summary && lifecycleOnly,
+        summary: summary || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
         superseded: Boolean(attempt.superseded),
         replayed: Boolean(attempt.replayed || attempt.replay || attempt.replay_of || attempt.replayed_from_ts),
         revised: Boolean(attempt.snapshot_revised || attempt.revised_snapshot || attempt.revised),
@@ -341,8 +339,7 @@ export function classifyReviewLifecycle(row) {
         count_is_authoritative: lifecycle.count_is_authoritative === true,
         attempts: lifecycle.job_id || lifecycle.id ? [{
             ...lifecycle,
-            // A host notice says its line (its phrase and its step, e.g. a fresh review), never its raw reason (`error`).
-            ...(noticeLine(row) ? { summary: noticeLine(row) } : {}),
+            summaryNotice: reviewSummaryNotice(row),
             ts: timestamp,
             job_id: lifecycle.job_id || lifecycle.id,
             status: reviewStatus,
@@ -434,18 +431,18 @@ function planAttempt(wave, index, isCurrent, live) {
     // whose reviewers were too few for a verdict reports the same counts in the neutral
     // tone (the stored DEGRADED word is the host's placeholder and never paints).
     const settledNoQuorum = !custodyPending && verdict === 'DEGRADED';
-    const [progress, heldTone] = custodyPending || settledNoQuorum ? heldProgress(
+    const [progress, heldTone, progressFacts] = custodyPending || settledNoQuorum ? heldProgress(
         custodyPending && roster.some(actorUnresolved) && !roster.some(actorAwaiting) ? 'unresolved' : (custodyPending && live ? 'in progress' : 'no verdict'), roster, (actor) => actor.ok === true) : ['', ''];
     return {
         id,
         surface: 'plan',
         state,
-        progress,
+        progress, progressFacts,
         tone: settledNoQuorum ? 'neutral' : heldTone || statusTone(state, custodyPending ? '' : verdict),
         verdict,
         timestamp: text(wave.reviewed_at || wave.ts || wave.timestamp || wave.closed_at),
-        ordinal: index,
-        label: wave.cycle_index != null ? `wave ${wave.cycle_index}` : `wave ${index + 1}`,
+        ordinal: index, waveNumber: wave.cycle_index ?? index + 1,
+        label: `wave ${wave.cycle_index ?? index + 1}`,
         summary: text(wave.reason || wave.summary),
         superseded,
         compact: Boolean(wave.compact),
@@ -478,7 +475,7 @@ function currentPlanAttempt(current, index) {
         verdict: status,
         timestamp: text(current.ts || current.timestamp),
         ordinal: index,
-        label: 'current attempt',
+        label: 'current attempt', currentAttemptLabel: true,
         summary: text(current.reason),
         superseded: false,
         compact: false,
@@ -760,7 +757,7 @@ export function planReviewGroupFromTaskDetail(detail, ownerTaskId = '') {
         subjectTaskId: owner,
         initiatorTaskId: owner,
         state,
-        progress,
+        progress, progressFacts: currentAttempt?.progressFacts,
         tone: progress ? currentAttempt.tone : statusTone(state, currentVerdict),
         verdict: currentVerdict,
         summary: text(current.reason || currentAttempt?.summary),
@@ -816,25 +813,25 @@ export function taskAcceptanceGroupFromTaskDetail(detail, ownerTaskId = '') {
         // slot is a recorded gap. A settled panel without a verdict says so in words; DEGRADED stays in its detail.
         const live = awaited && text(detail?.status).toLowerCase() === 'running' && !panel?.superseded && index === panels.length - 1;
         const held = { FAIL: 'FAIL', PASS: live ? 'PASS so far' : 'PASS' }[verdict.toUpperCase()] || (live ? 'in progress' : 'no verdict');
-        const [progress, heldTone] = awaited || verdict.toUpperCase() === 'DEGRADED' ? heldProgress(held, roster, (actor) => text(actor.transport_status) === 'success') : ['', ''];
+        const [progress, heldTone, progressFacts] = awaited || verdict.toUpperCase() === 'DEGRADED' ? heldProgress(held, roster, (actor) => text(actor.transport_status) === 'success') : ['', ''];
         // The host composed this sentence; the card prints it verbatim and
         // leads the detail with it, because the renderer shows detailText over
         // summary. The panel's own verdict and identity are untouched.
         const late = panel?.late_settlement && typeof panel.late_settlement === 'object' ? panel.late_settlement : null;
-        const lateNote = late ? text(late.note) : '';
+        const lateNote = late ? text(late.note) : '', panelLabel = text(panel?.panel_id || index + 1);
         return {
             id: [attemptIdentity(panel, `panel:${index + 1}`),
                 panel.task_attempt == null ? '' : `task-attempt:${panel.task_attempt}`,
                 panel.panel_index == null ? '' : `panel-index:${panel.panel_index}`].filter(Boolean).join(':'),
             surface: 'task_acceptance',
             state: live ? 'running' : (panel?.superseded ? 'superseded' : 'terminal'),
-            progress,
+            progress, progressFacts,
             tone: !awaited || held === 'FAIL' ? statusTone('terminal', verdict)
                 : (heldTone || (live ? 'working' : (held === 'PASS' ? statusTone('terminal', verdict) : 'neutral'))),
             verdict,
             timestamp: text(panel?.ts || panel?.timestamp),
-            ordinal: index,
-            label: `panel ${text(panel?.panel_id || index + 1)}${late ? ' · settled after the task ended' : ''}`,
+            ordinal: index, panelLabel, lateSettlement: Boolean(late),
+            label: `panel ${panelLabel}${late ? ' · settled after the task ended' : ''}`,
             summary: lateNote || text(panel?.reason),
             superseded: Boolean(panel?.superseded),
             replayed: false,
@@ -848,7 +845,7 @@ export function taskAcceptanceGroupFromTaskDetail(detail, ownerTaskId = '') {
                 authorDispositionText(panel.author_disposition), 'Cost unavailable'].filter(Boolean).join('\n'),
         };
     });
-    return acceptanceGroupWithIncident({ owner, attempts, incident, authorDecisionText, statusTone });
+    return { ...acceptanceGroupWithIncident({ owner, attempts, incident, authorDecisionText, statusTone }), progressFacts: attempts.at(-1)?.progressFacts };
 }
 
 /** The task's own review-ledger records (panels carrying `record_id`), one attempt per record, oldest first. */
@@ -959,6 +956,9 @@ export function mergeReviewGroup(store, incoming) {
         let mergedAttempt = previousTerminal && incomingActive && !replacesCompactedPlan
             ? { ...attempt, ...previous }
             : { ...(previous || {}), ...attempt };
+        if (previous?.summaryNotice && !attempt.summaryNotice && attempt.lifecycleOnly && previous.lifecycleStatus === attempt.lifecycleStatus) {
+            mergedAttempt.summaryNotice = previous.summaryNotice; // the plain history summary of this same job has no template
+        }
         // A lifecycle terminal frame can arrive after the domain history row
         // for the same attempt.  It contributes timing/execution facts, but
         // its `succeeded`/`completed` word is not a review verdict and must
@@ -975,7 +975,8 @@ export function mergeReviewGroup(store, incoming) {
                     ? lifecycleOnlyTone(attempt.lifecycleStatus, previous.state)
                     : previous.tone,
                 verdict: previous.verdict,
-                summary: previous.summary || attempt.summary,
+                summary: previous.summary || attempt.summary, summaryFallback: previous.summary ? previous.summaryFallback : attempt.summaryFallback,
+                summaryNotice: previous.summary ? previous.summaryNotice : attempt.summaryNotice,
                 lifecycleOnly: false,
             };
         }
@@ -1002,7 +1003,7 @@ export function mergeReviewGroup(store, incoming) {
                 && (attempt.state === 'queued' || attempt.state === 'running')
             ) {
                 mergedById.set(id, {
-                    ...attempt, state: 'superseded', tone: 'neutral', superseded: true, progress: '',
+                    ...attempt, state: 'superseded', tone: 'neutral', superseded: true, progress: '', progressFacts: undefined,
                 });
             }
         }
@@ -1135,8 +1136,8 @@ export function mergeReviewGroup(store, incoming) {
         merged.attempts,
         incoming.initiatorTaskId || prior.initiatorTaskId,
     );
-    // The progress phrase belongs to the attempt the header speaks for.
-    if ('progress' in merged) merged.progress = text((activeAttempts.at(-1) || merged.attempts.at(-1))?.progress);
+    const progressAttempt = activeAttempts.at(-1) || merged.attempts.at(-1);
+    if ('progress' in merged) Object.assign(merged, { progress: text(progressAttempt?.progress), progressFacts: progressAttempt?.progressFacts });
     if (JSON.stringify(prior) === JSON.stringify(merged)) return prior;
     store.set(merged.id, merged);
     return merged;
@@ -1435,7 +1436,6 @@ export function createReviewPresentationController({
     if (!(state.expandedGroups instanceof Set)) state.expandedGroups = new Set();
     if (state.sectionExpanded !== true) state.sectionExpanded = false;
 
-    // Only the toggled facts and the open boxes a render retired need work. Keyed survivors keep their binding.
     const factsFades = new Set();
     const releaseFacts = (body) => { replaceScrollFade(body); factsFades.delete(body); };
     const onFactsToggle = ({ target }) => {
@@ -1447,8 +1447,7 @@ export function createReviewPresentationController({
     };
     host?.addEventListener?.('toggle', onFactsToggle, true);
 
-    // Keyed reconciliation keeps a focused control in place; a node an update had to replace hands
-    // focus to its successor (the same group, source, facts or action), never to the page.
+    // A retired focused control hands focus to its keyed successor, never to the page.
     const focusedControl = () => {
         const active = host?.ownerDocument?.activeElement;
         if (!active || !host?.contains?.(active)) return null;
@@ -1478,7 +1477,8 @@ export function createReviewPresentationController({
         // The door's words are its one text node, before the chevron its card draws (chat.js), as a status chip's are.
         let words = summary.firstChild;
         if (words?.nodeType !== 3) words = summary.insertBefore(summary.ownerDocument.createTextNode(''), words || null);
-        const said = groupCount ? `Reviews ${groupCount}${activeCount ? ` · ${activeCount} active` : ''}` : (failedEmpty ? 'Reviews' : '');
+        const said = groupCount ? [fmt('Reviews {n}', { n: groupCount }), activeCount && fmt('{n} active', { n: activeCount })].filter(Boolean).join(' · ')
+            : failedEmpty ? tx('Reviews') : '';
         if (words.data !== said) words.data = said;
         summary.setAttribute?.('aria-expanded', state.sectionExpanded ? 'true' : 'false');
         const history = [...groups.values()].find(group => group.historyTask);
@@ -1504,9 +1504,9 @@ export function createReviewPresentationController({
             // The reader names the file by the source's words, never a path a model chose. A reviewer's answer
             // reads as Markdown (its Source view and Download keep the exact text); saved detail stays plain text.
             const markdown = read.dataset.reviewReadKind === 'markdown';
-            const filename = `${String(read.dataset.reviewReadName || 'Saved review').replace(/[\\/:]+/g, '-')}.${markdown ? 'md' : 'txt'}`;
+            const filename = `${String(read.dataset.reviewReadName || tx('Saved review')).replace(/[\\/:]+/g, '-')}.${markdown ? 'md' : 'txt'}`;
             onRead({ filename, mime: markdown ? 'text/markdown' : 'text/plain', kind: markdown ? 'markdown' : 'text', source: { durable: url }, reader: { url },
-                provenance: read.dataset.reviewReadSha ? `Saved source ${read.dataset.reviewReadSha}` : 'Saved review text' }, read, event);
+                provenance: read.dataset.reviewReadSha ? fmt('Saved source {sha}', { sha: read.dataset.reviewReadSha }) : tx('Saved review text') }, read, event);
             return;
         }
         const history = event.target?.closest?.('[data-review-history]');

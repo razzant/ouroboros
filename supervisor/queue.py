@@ -38,7 +38,7 @@ from ouroboros.config import (
 from ouroboros.consciousness_authority import apply_consciousness_authority, is_consciousness_origin
 from ouroboros.contracts.task_contract import attach_task_contract, build_task_contract, normalize_allowed_resources  # noqa: F401
 from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, schedule_slug  # noqa: F401
-from ouroboros.host_notice import with_notice
+from ouroboros.host_notice import fixed_source, with_notice
 from ouroboros.outcomes import terminal_outcome_axes
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso  # noqa: F401
 from supervisor.evolution_lifecycle import (  # noqa: F401 -- public queue API and lazy scheduler dependencies
@@ -1290,7 +1290,7 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         try:
             system_review_row(reviewer)
         except ReviewChangeArgumentError as exc:  # the row's cause is the notice's detail (DESIGN principle 7)
-            send_with_budget(int(target_chat_id), "Deep self-review could not be queued for this reviewer row.", role="system",
+            send_with_budget(int(target_chat_id), fixed_source("deep_self_review_unavailable", 1), role="system",
                              **with_notice(answers, "deep_self_review_unavailable", step="choose_reviewer", details=exc),
                              system_type="deep_self_review_unavailable")
             return None
@@ -1316,7 +1316,7 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         # Restart restores a disabled worker pool and nothing else: a billing,
         # lookup or fence refusal keeps its own reason without that advice.
         restart = admitted["_admission_blocked"] == "worker_pool_unavailable"
-        send_with_budget(int(target_chat_id), "Deep self-review could not be queued.", **with_notice(
+        send_with_budget(int(target_chat_id), fixed_source("deep_self_review_not_admitted"), **with_notice(
             answers, "deep_self_review_not_admitted", step="restart" if restart and not detail else "",
             details=f"{reason}{': ' + detail if detail else ''}"), role="system", system_type="deep_self_review_unavailable")
         return None

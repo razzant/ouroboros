@@ -150,6 +150,7 @@ def test_pro_lowering_ratchets_use_effective_boot_mode(cyber_settings, monkeypat
 def test_cyber_generic_post_saves_controls_and_preserves_fact_provenance(cyber_settings, monkeypatch):
     from ouroboros import config as cfg
     from ouroboros.gateway import settings as settings_mod
+    from ouroboros.gateway.owner_settings import settings_change_notice
 
     app = _settings_app(monkeypatch, cyber_settings)
     monkeypatch.setattr(settings_mod, "_apply_settings_to_env", cfg.apply_settings_to_env)
@@ -181,6 +182,11 @@ def test_cyber_generic_post_saves_controls_and_preserves_fact_provenance(cyber_s
     change, later_change = (event for event in events if event.get("action") == "settings_changed")
     assert change["changes"]["OUROBOROS_SAFETY_MODE"] == {"old": "full", "new": "off"}
     assert change["changes"]["OUROBOROS_CONTEXT_MODE"] == {"old": "max", "new": "low"}
+    text, fields = settings_change_notice(change["changes"], change)
+    assert "OUROBOROS_CONTEXT_MODE: max → low." in text
+    context = next(part for part in fields["notice"]["parts"] if part["values"].get("setting") == "OUROBOROS_CONTEXT_MODE")
+    assert context["terms"] == {"old": {"text": "Max", "scope": ".chat-context-strip"},
+                                "new": {"text": "Low", "scope": ".chat-context-strip"}}
     assert change["changes"]["OUROBOROS_TASK_REVIEW_MODE"] == {"old": "required", "new": "auto"}
     assert change["changes"]["OUROBOROS_RUNTIME_MODE"] == {"old": "cyber_pro", "new": "pro"}
     assert change["changes"]["SERVICE_API_KEY"] == {"withheld": "secret"}

@@ -14,6 +14,7 @@ import { tr, tx } from './i18n.js';
 import { reasonCodesNote, taskPresentation } from './log_events.js';
 import { projectReference } from './project_reference.js';
 import { syncFoldStops } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { outcomeTone } from './task_phase_chip.js';
 import { terminalTimeNote } from './utils.js';
 
@@ -146,16 +147,14 @@ export function decorateProjectRow(bubble, { role = 'system', projectId = '', pr
     if (completion) {
         const notice = endingNotice(completionNotice);
         if (!paintProjectEnding(message, { role, completionNotice, taskName, projectName }) && limitation && role === 'assistant') {
-            const shown = notice?.cause || limitation;
             const warning = bubble.ownerDocument.createElement('div');
             warning.className = 'msg-provenance project-answer-limitation';
-            warning.textContent = shown;
-            warning.title = shown;
+            bindProjectChrome(warning, () => endingCauseWords(notice) || limitation, true);
             bubble.insertBefore(warning, actions);
             const details = recordedDetails(bubble.ownerDocument, notice?.codes);
             if (details) bubble.insertBefore(details, actions);
         }
-        paintTerminalTime(bubble, terminalTimeNote(terminalTime, addedAt));
+        paintTerminalTime(bubble, terminalTime, addedAt);
     }
     return actions;
 }
@@ -175,11 +174,16 @@ function endingNotice(notice) {
     if (!notice || typeof notice !== 'object' || typeof notice.cause !== 'string') return null;
     const incident = notice.provider_incident;
     return {
-        phase: String(notice.phase || ''), cause: incident && notice.cause.startsWith(incident)
-            ? tx(incident) + notice.cause.slice(incident.length) : notice.cause,
+        phase: String(notice.phase || ''), cause: notice.cause,
+        incident: incident && notice.cause.startsWith(incident) ? incident : '',
         salvage: typeof notice.salvage === 'string' ? notice.salvage : '',
         codes: Array.isArray(notice.undescribed) ? notice.undescribed.map(String).filter(Boolean) : [],
     };
+}
+
+function endingCauseWords(notice) {
+    const { cause = '', incident } = notice || {};
+    return incident ? tx(incident) + cause.slice(incident.length) : cause;
 }
 
 // The status sentence's tones (ui.css `.ui-status`) for the chips' outcome hues (status_mark.js).
@@ -198,14 +202,40 @@ function paintEnding(message, notice, title) {
     };
     const head = node('div', 'project-ending-head', '');
     if (title) head.append(node('span', 'project-ending-title', title), doc.createTextNode(' '));
-    const outcome = node('span', 'ui-status', taskPresentation(notice.phase).headline);
+    const outcome = node('span', 'ui-status', '');
+    bindProjectChrome(outcome, () => taskPresentation(notice.phase).headline);
     outcome.dataset.tone = ENDING_TONES[outcomeTone(notice.phase)] || 'neutral';
     head.append(outcome);
-    const parts = [head, notice.cause && node('p', 'project-ending-cause', notice.cause), recordedDetails(doc, notice.codes),
+    const cause = notice.cause && node('p', 'project-ending-cause', notice.cause);
+    if (cause && notice.incident) bindProjectChrome(cause, () => endingCauseWords(notice));
+    const parts = [head, cause, recordedDetails(doc, notice.codes),
         notice.salvage && node('p', 'project-ending-salvage', notice.salvage)].filter(Boolean);
     message.classList.add('project-ending');
     // Line breaks between the parts keep the row's words readable where only its text is read (a Reply's snippet).
     message.replaceChildren(...parts.flatMap((part, index) => (index ? [doc.createTextNode('\n'), part] : [part])));
+}
+
+const recordedDetailsLabel = () => tr('project.ending.recorded_details', 'Recorded details');
+const projectChrome = new WeakMap();
+
+function sayProjectChrome(node, { read, title }, retained) {
+    const words = read();
+    writeTextInPlace(node, words, retained);
+    if (title && node.title !== words) node.title = words;
+}
+
+function bindProjectChrome(node, read, title = false) {
+    const chrome = { read, title };
+    projectChrome.set(node, chrome);
+    node.dataset.projectAnswerChrome = '';
+    sayProjectChrome(node, chrome);
+}
+
+export function resayProjectAnswerChrome(root, retained) {
+    for (const node of root.querySelectorAll('[data-project-answer-chrome]')) {
+        const chrome = projectChrome.get(node);
+        if (chrome) sayProjectChrome(node, chrome, retained);
+    }
 }
 
 // The cause line says a typed code has no sentence yet; its exact code opens here by pointer, touch and keyboard
@@ -216,27 +246,39 @@ function recordedDetails(doc, codes) {
     const details = doc.createElement('details');
     details.className = 'project-ending-details';
     const summary = doc.createElement('summary');
-    summary.textContent = tr('project.ending.recorded_details', 'Recorded details');
+    bindProjectChrome(summary, recordedDetailsLabel);
     const line = doc.createElement('p');
-    line.textContent = note;
+    bindProjectChrome(line, () => reasonCodesNote(codes));
     details.append(summary, line);
     return details;
 }
 
 // One compact time line (owner 17.10, Q7 A): the row's own time also says when its task ended, both facts only
 // when their minutes differ; the full instants are its tooltip and what a screen reader hears.
-function paintTerminalTime(bubble, { short, full }) {
+const terminalTimes = new WeakMap();
+
+export function resayTerminalTime(bubble) {
+    const owned = terminalTimes.get(bubble);
+    if (!owned) return;
+    const { time, shown, spoken, terminalTime, addedAt } = owned;
+    const { short, full } = terminalTimeNote(terminalTime, addedAt);
+    if (time.title !== full) time.title = full;
+    if (shown.textContent !== short) shown.textContent = short;
+    if (spoken.textContent !== full) spoken.textContent = full;
+}
+
+function paintTerminalTime(bubble, terminalTime, addedAt) {
     const doc = bubble.ownerDocument;
     const time = bubble.querySelector('.msg-time') || bubble.appendChild(doc.createElement('div'));
     time.className = 'msg-time';
-    time.title = full;
+    delete time.dataset.messageTime;
     const shown = doc.createElement('span');
     shown.setAttribute('aria-hidden', 'true');
-    shown.textContent = short;
     const spoken = doc.createElement('span');
     spoken.className = 'msg-time-full';
-    spoken.textContent = full;
     time.replaceChildren(shown, spoken);
+    terminalTimes.set(bubble, { time, shown, spoken, terminalTime, addedAt });
+    resayTerminalTime(bubble);
 }
 
 /** Kept beside the authored body; adoption never replaces the selected text. */
@@ -252,7 +294,8 @@ export function syncSavedProjectContext(bubble, projected, originId = '') {
     if (prior) return false;
     const note = bubble.ownerDocument.createElement('div');
     note.className = 'msg-provenance saved-project-context';
-    note.textContent = tr('project.saved_context_note', 'Saved project context — original request retained here; surrounding history may still need loading.');
+    bindProjectChrome(note, () => tr('project.saved_context_note',
+        'Saved project context — original request retained here; surrounding history may still need loading.'));
     bubble.insertBefore(note, bubble.querySelector('.message')?.nextSibling || null);
     bubble.dataset.originProjected = '1';
     return true;

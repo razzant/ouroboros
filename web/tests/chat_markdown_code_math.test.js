@@ -13,7 +13,8 @@ vm.runInThisContext(readFileSync(new URL('../marked.min.js', import.meta.url), '
 class Node {
     constructor(tag, attributes = {}, children = []) {
         Object.assign(this, { tagName: tag.toUpperCase(), attributes: { ...attributes }, dataset: {}, className: '', childNodes: [] });
-        this.classList = { add: (name) => { this.className = `${this.className} ${name}`.trim(); } };
+        this.classList = { add: (name) => { this.className = `${this.className} ${name}`.trim(); },
+            contains: name => this.className.split(/\s+/).includes(name) };
         this.append(...children);
     }
     getAttribute(name) { return this.attributes[name] ?? null; }

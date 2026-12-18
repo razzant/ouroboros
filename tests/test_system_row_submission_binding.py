@@ -137,7 +137,11 @@ def test_direct_lane_refusals_name_their_submission(tmp_path, monkeypatch):
     assert worker_chat_lane.owner_conversation_admitted(1, "cm-3") is False
     (args, kwargs), = sent
     assert args[1].startswith("🔒 An update is using the repository.")
-    assert kwargs["progress_meta"] == {"client_message_id": "cm-3"} and kwargs["system_type"] == "managed_update_notice"
+    assert kwargs["system_type"] == "managed_update_notice"
+    assert kwargs["progress_meta"] == {
+        "client_message_id": "cm-3",
+        "notice": {"code": "update_blocks_turn", "template": args[1].removeprefix("🔒 "), "values": {}},
+    }
 
 
 def test_ordinary_host_failure_names_its_submission():

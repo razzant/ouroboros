@@ -199,7 +199,7 @@ def parse_schedule_task_depth(
                 },
                 detail=f"{'Subagent' if delegation_role == 'subagent' else 'Task'} rejected: invalid task depth: {exc}",
                 reason_code="invalid_task_depth",
-                fallback_message="⚠️ Task rejected: depth must be a non-negative integer.",
+                fallback=("Task rejected: depth must be a non-negative integer.", {}),
             )
             return 0, True
 
@@ -1290,17 +1290,16 @@ def subagent_schedule_preflight(
             raise  # the existing preparation owner waits only after Q unwinds
         from supervisor.events import _reject_schedule_task
 
-        label = "Subagent" if delegation_role == "subagent" else "Task"
+        child = delegation_role == "subagent"
+        detail = (("Subagent" if child else "Task") + " not scheduled: the existing durable result for this task id "
+                  "is unreadable, so its identity authority was preserved.")
         _reject_schedule_task(
             ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
             parent_id=evt.get("parent_task_id"),
             root_task_id=str(evt.get("root_task_id") or evt.get("parent_task_id") or tid),
             role=str(evt.get("role") or "").strip(),
             result_fields={key: evt[key] for key in ("configured_subagent", "parent_cognitive_route") if key in evt},
-            detail=(
-                f"{label} not scheduled: the existing durable result for this task id "
-                "is unreadable, so its identity authority was preserved."
-            ),
+            detail=detail, fallback=(detail, {}) if child else ("", {}),
             reason_code="scheduled_result_authority_unknown", persist_result=False,
         )
         return True

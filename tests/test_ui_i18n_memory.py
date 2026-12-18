@@ -6,6 +6,7 @@ changes AND what it leaves alone.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -320,3 +321,43 @@ def test_inline_slots_are_flat_and_may_be_reordered_but_never_nested_or_crossed(
         memory.validate_memory(doc)
     doc["entries"][key] = {"text": "Für LAN <2>0.0.0.0</2>, sonst <1>127.0.0.1</1>.", "provenance": "imported"}
     assert memory.validate_memory(doc)["entries"][key]["text"].startswith("Für LAN")
+
+
+def test_host_notice_slot_validation_keeps_old_memory_and_rejects_new_bad_wording(tmp_path):
+    from ouroboros import host_notice
+    from ouroboros.pause_notices import _pause_notice
+
+    demo = json.loads((Path(__file__).parent / "fixtures" / "host_notice_parity.json").read_text(encoding="utf-8"))
+    case, = (case for case in demo["cases"] if "invalid_translations" in case)
+    lang, key = demo["language"], case["notice"]["template"]
+    paused, said = _pause_notice({"reason": "owner", "by": {"actor": "owner", "text": "Keep {words} as written."}})
+    pause_key = said["notice"]["template"]
+    plural, = (case for case in demo["cases"] if "invalid_forms" in case)
+    plural_key = plural["notice"]["template"]
+    for malformed in case["invalid_translations"]:
+        entry = {"text": malformed, "provenance": "imported"}
+        doc = memory.new_memory(lang)
+        with pytest.raises(memory.MemoryFormatError, match="interpolation slots"):
+            memory.apply_import(doc, {key: entry})
+        with pytest.raises(memory.MemoryFormatError, match="interpolation slots"):
+            memory.validate_candidate(key, entry)
+        with pytest.raises(memory.MemoryFormatError, match="interpolation slots"):
+            memory.set_owner_entry(doc, key, entry)
+
+        with pytest.raises(memory.MemoryFormatError, match="interpolation slots"):
+            memory.apply_generated(doc, {plural_key: {"forms": plural["invalid_forms"]}}, model="mock")
+        doc["plural_select"] = demo["plural_select"]
+        doc["entries"] = {**demo["entries"], key: entry, plural_key: {"forms": plural["invalid_forms"]},
+                          pause_key: {"text": "Пауза: {{words}}.", "provenance": "owner"}}
+        path = memory.memory_path(tmp_path, lang)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        original = json.dumps(doc, ensure_ascii=False)
+        path.write_text(original, encoding="utf-8")
+        memory._cache_forget(path)
+        row = {"role": "system", "text": case["text"], "notice": {**case["notice"], "step": "try_again"}}
+        assert host_notice.notice_line(row, lang, drive_root=tmp_path) == case["text"] + " You can try it again."
+        row = {"role": "system", "text": plural["text"], "notice": plural["notice"]}
+        assert host_notice.notice_line(row, lang, drive_root=tmp_path) == plural["text"] + " You can try it again."
+        assert host_notice.notice_line({"role": "system", "text": paused, **said}, lang, drive_root=tmp_path) == paused
+        assert memory.tr("Max", lang, drive_root=tmp_path) == "Макс", "one stale wording doesn't hide the dictionary"
+        assert path.read_text(encoding="utf-8") == original and not memory.pending_path(tmp_path, lang).exists()

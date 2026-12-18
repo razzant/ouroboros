@@ -680,7 +680,7 @@ def test_helper_rejection_card_carries_the_owner_sentence(tmp_path, monkeypatch)
     detail = "Subagent not scheduled: the worker pool is unavailable. Do the work inline yourself, or retry after /restart."
     _reject_schedule_task(ctx, tid="kid12345", chat_id=42, delegation_role="subagent", parent_id="root1",
                           root_task_id="root1", role="researcher", result_fields={}, detail=detail,
-                          fallback_message="⚠️ Task kid12345 not scheduled: worker pool unavailable.")
+                          fallback=("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": "kid12345"}))
     assert read_result(tmp_path / "drive", "kid12345")["result"] == detail
     plugin, api = _setup(tmp_path, monkeypatch)
     asyncio.run(plugin._make_outbound(api)(frames[0]))
@@ -703,6 +703,7 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
 
     detail = "Subagent not scheduled: worker pool unavailable. Do the work inline yourself."
     owner = "Task kid12345 not scheduled: worker pool unavailable."
+    fallback = ("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": "kid12345"})
     addendum = (" Another owner now holds this request; nothing was overwritten." if abandoned else
                 " The refusal was not recorded (scheduled_result_authority_unknown); recovery keeps the request.")
     # The owner's sentence keeps the uncertainty and the kept request, without the internal code.
@@ -717,7 +718,7 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, send_with_budget=lambda *a, **kw: sent.append((a, kw)))
     kwargs = dict(tid="kid12345", chat_id=42, delegation_role=delegation_role, parent_id="root1",
                   root_task_id="root1", role="researcher", result_fields={}, detail=detail,
-                  fallback_message="⚠️ " + owner if owner_sentence else "", preparation=preparation)
+                  **({"fallback": fallback} if owner_sentence else {}), preparation=preparation)
     if persistence == "busy":
         with pytest.raises(StoreBusy):
             events_schedule_task._reject_schedule_task(ctx, **kwargs)

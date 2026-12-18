@@ -227,9 +227,14 @@ def test_cancel_refusal_is_one_system_notice_only_when_no_owner_receipt_can_tell
     else:
         # No bridge handed the ACK over, so no owner receipt can tell it, labelled or not: this row is the
         # notice's carrier, answering no owner row (the host accepted none under "owner-message" here).
-        assert notices == [(chat_id, "Review · " + routing_refusal_cause("steer_task", "rejected", "cancel_pending"), {
+        cause = routing_refusal_cause("steer_task", "rejected", "cancel_pending")
+        assert notices == [(chat_id, "Review · " + cause, {
             "role": "system", "system_type": "steer_not_delivered", "task_id": "target",
-            "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}},
+            "progress_meta": {
+                "routing_notice_carrier": "system", "reply_to": {},
+                "notice": {"code": "routing_refusal", "template": "{title} · " + cause,
+                           "values": {"title": "Review"}},
+            },
         })]
 
 

@@ -4,12 +4,12 @@
 // message it quotes, and the owner's words a relay carries into a work's room (one Ouroboros bubble: his words in
 // a quote panel above the note). A reply is a reference the host resolves: this module sends only the quoted
 // row's address and never decides who reads the words.
-import { tr } from './i18n.js';
+import { lookupString, tr, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { isStoreMigrating } from './api_client.js';
 import { ownerRowRoom } from './chat_history_replay.js';
-import { authorOf, createRelayQuote, createReplyQuote, derivedQuoteRaw, normalizeReplyRef, quoteSignatureOf, releaseQuoteFades, replyQuoteSignature,
-    replyLine, replySnippet } from './chat_reply_quote.js';
+import { DEFAULT_AUTHOR, createRelayQuote, createReplyQuote, derivedQuoteRaw, normalizeReplyRef, quoteSignatureOf, releaseQuoteFades, replyQuoteSignature,
+    replyLine, replySnippet, resayReplyLabel } from './chat_reply_quote.js';
 import { createRelayDecks } from './chat_relay_deck.js';
 import { fullText } from './text_fit.js';
 import { askedWords, bindBubbleActions } from './message_actions.js';
@@ -49,6 +49,24 @@ function failureText({ state, task_id: taskId, error }, what = 'quoted message')
         return ['source_unavailable', `Saved history that may hold the ${what} could not be read.`];
     }
     return ['unknown', `Could not load the ${what}. Try again.`];
+}
+
+/** The row stamp keeps the source label and the host's default-author fact together. Sparse updates keep both. */
+function stampAuthor(bubble, row) {
+    if (!bubble || !row?.reply_author_label) return;
+    bubble.dataset.replyAuthor = row.reply_author_label;
+    if (row.reply_author_default === true) bubble.dataset.replyAuthorDefault = '1';
+    else delete bubble.dataset.replyAuthorDefault;
+}
+
+function sayReplyControl(button) {
+    const label = tr('chat.reply.reply', 'Reply');
+    const changed = button.title !== label || button.getAttribute('aria-label') !== label;
+    if (changed) {
+        button.title = label;
+        button.setAttribute('aria-label', label);
+    }
+    return changed;
 }
 
 /**
@@ -191,8 +209,9 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const position = reading();
         const following = held?.claimed() ? held.following : position.stick;
         const claimed = position.claim ? position.claim() : (position.cancel(), () => true);
-        const theirs = () => !destroyed && present() && claimed() && isCurrent();
-        const wanted = () => theirs() && (!claim || navigate?.current?.(claim) !== false);
+        // Find may retire a match while this is still the reader's claim to the viewport.
+        const theirs = () => !destroyed && present() && claimed();
+        const wanted = () => theirs() && isCurrent() && (!claim || navigate?.current?.(claim) !== false);
         const generation = revealing = ++revealGeneration;
         const own = held = { following, claimed };
         position.stick = false;
@@ -266,11 +285,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const locate = ref.excerpt ? target => {
             const range = target.dataset.rowAddress === ref.address && excerptRange(target, ref.excerpt);
             if (!range) {
-                showToast(tr('chat.reply.passage_changed', 'The message is here. The quoted passage could not be located.'), 'info');
+                showToast(tr('chat.reply.passage_changed', 'The message is here. The quoted passage could not be located.'), 'info', { translate: false });
                 return null;
             }
             if (foldHides(range, target)) {
-                showToast(tr('chat.find.folded', 'The words are in the folded part of this answer: its Project shows it in full.'), 'info');
+                showToast(tr('chat.find.folded', 'The words are in the folded part of this answer: its Project shows it in full.'), 'info', { translate: false });
                 return null;
             }
             highlightExcerpt(range, TARGET_MS);
@@ -283,8 +302,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const result = await reveal(ref.address, () => true, null, { locate, elsewhere: copy || (ref.derived_question === true && Boolean(ref.room)),
             continues: navigate?.claim?.(true) || null });
         if (!result || result.state === 'found') return;
-        const [code, words] = failureText(result, ref.link ? 'linked message' : undefined);
-        showToast(tr(`chat.reply.${ref.link ? 'link_' : ''}${code}`, words), 'info');
+        const [code, english] = failureText(result, ref.link ? 'linked message' : undefined);
+        const key = `chat.reply.${ref.link ? 'link_' : ''}${code}`;
+        // The old exact-English memory competes by provenance. An unfilled slot offers only its stable code.
+        const words = lookupString(english).found ? tx(english, key, { passive: true }) : tr(key, english);
+        showToast(words, 'info', { translate: false });
     }
 
     // The strip opens and closes like the capsule row's fold (style.css): its height runs from 0 while its words fade,
@@ -402,7 +424,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             const words = bubble.dataset.rowWords || (role === 'assistant' ? (body || title) : (title || body));
             const rawTs = /^row:-?\d+@([^#]+)#/.exec(address)?.[1] || '';
             return { address, chat_id: chatId, role, kind: role === 'system' ? 'system' : 'message',
-                author_label: authorOf(role), snippet: replySnippet(words),
+                author_label: DEFAULT_AUTHOR[role], author_default: true, snippet: replySnippet(words),
                 ts: Number.isFinite(Date.parse(rawTs)) ? rawTs : '',
                 task_id: bubble.closest?.('.chat-live-card')?.dataset?.taskId || '' };
         }
@@ -415,11 +437,15 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const sender = bubble.querySelector(':scope > .sender, :scope > .chat-bubble-voice > .sender');
         // A signed notice's literal display is a host receipt line followed by its program's words.
         const notice = role === 'system' && bubble.dataset.systemType === 'project_notice'
-            && bubble.dataset.replyAuthor && bubble.dataset.replyAuthor !== 'System';
+            && bubble.dataset.replyAuthor && bubble.dataset.replyAuthorDefault !== '1';
         const snippet = replyLine(notice ? words.split('\n').slice(1).join('\n') : words);
+        const sourceAuthor = caption?.dataset.sourceAuthor ? caption.dataset : null;
+        const label = sourceAuthor?.sourceAuthor || bubble.dataset.replyAuthor;
+        const defaultAuthor = sourceAuthor ? sourceAuthor.sourceAuthorDefault === '1'
+            : bubble.dataset.replyAuthorDefault === '1' || (!label && role === 'system');
         return { address, chat_id: chatId, role,
-            author_label: role === 'system' && !notice ? authorOf('system')
-                : caption?.dataset.sourceAuthor || bubble.dataset.replyAuthor || sender?.textContent || '',
+            author_label: label || (defaultAuthor ? DEFAULT_AUTHOR[role] : sender?.textContent) || '',
+            ...(defaultAuthor ? { author_default: true } : {}),
             kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet,
             ...(notice && !snippet ? { unresolved: true } : {}),
             ts: caption ? caption.dataset.sourceTs || '' : bubble.dataset.ts ? new Date(Number(bubble.dataset.ts)).toISOString() : '',
@@ -433,8 +459,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         button.type = 'button';
         button.className = 'chat-message-reply ui-hit-area';
         button.innerHTML = SHELL_ICONS.reply;
-        button.title = tr('chat.reply.reply', 'Reply');
-        button.setAttribute('aria-label', tr('chat.reply.reply', 'Reply'));
+        sayReplyControl(button);
         button.dataset.rowReply = '1';
         button.addEventListener('click', () => start(bubbleRef(bubble)));
         const copy = bubble.querySelector(':scope > .chat-message-copy');
@@ -464,7 +489,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const chip = record.phaseEl?.textContent?.trim() || '';
         return {
             address: `task:${record.groupId}`, chat_id: chatId, role: 'assistant', kind: 'work_card',
-            author_label: record.titleEl?.textContent?.trim() || authorOf('assistant'),
+            author_label: record.titleEl?.textContent?.trim() || DEFAULT_AUTHOR.assistant,
+            ...(record.titleEl?.textContent?.trim() ? {} : { author_default: true }),
             snippet: replySnippet(line || chip), ts: record.latestActivityRaw || '', task_id: record.groupId,
         };
     }
@@ -559,9 +585,10 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
      * The quote's data — the author's label, the room's own name, the snippet — never translate (the overlay skips
      * authored text, so this re-render is the only carrier), Main stays Main by tx, and a revision that changes
      * nothing writes nothing. Focus inside a replaced quote stays on the quote's jump control; the caller's
-     * withStableViewport holds the reading position.
+     * withStableViewport holds the reading position. Other replies refresh their labels and accessible names,
+     * keeping the mounted jump, words, selection and staged reply.
      */
-    function retranslateDerivedQuotes() {
+    function retranslate() {
         let changed = false;
         for (const quote of feed.querySelectorAll('.chat-quote[data-derived-question="1"]')) {
             const raw = derivedQuoteRaw(quote);
@@ -575,6 +602,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             if (hadFocus) next.querySelector('.chat-quote-main')?.focus?.({ preventScroll: true });
             changed = true;
         }
+        for (const quote of feed.querySelectorAll('.chat-quote[data-mode="reply"]')) {
+            changed = resayReplyLabel(quote) || changed;
+        }
+        if (strip?.isConnected) changed = resayReplyLabel(strip) || changed;
+        for (const button of feed.querySelectorAll('.chat-message-reply')) changed = sayReplyControl(button) || changed;
         return changed;
     }
 
@@ -588,7 +620,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         decorate(bubble, row) {
             const address = String(row?.row_address || '');
             if (address) bubble.dataset.rowAddress = address;
-            if (row?.reply_author_label) bubble.dataset.replyAuthor = row.reply_author_label;
+            stampAuthor(bubble, row);
             if (row?.reply_excerpt_disabled) bubble.dataset.replyExcerptDisabled = '1';
             // Work speech another room also shows: its read is shared (read_ahead.js).
             if (row?.room_revisions && typeof row.room_revisions === 'object') bubble.dataset.roomRevisions = JSON.stringify(row.room_revisions);
@@ -612,7 +644,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         stamp(bubble, row) {
             const address = String(row?.row_address || '');
             if (bubble && address && bubble.dataset.rowAddress !== address) bubble.dataset.rowAddress = address;
-            if (bubble && row?.reply_author_label) bubble.dataset.replyAuthor = row.reply_author_label;
+            stampAuthor(bubble, row);
             if (bubble && address) {
                 if (!bubble.classList?.contains('has-reply')) mountControl(bubble);
                 else bubbleActions.sync(bubble);
@@ -631,7 +663,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
                 .find((node) => node.dataset.clientMessageId === cmid && !node.dataset.rowAddress
                     && !node.dataset.originProjected && Number(node.dataset.ownerChatId ?? chatId) === ownerRowRoom(row, chatId));
             if (bubble && row.reply_excerpt_disabled) bubble.dataset.replyExcerptDisabled = '1';
-            if (bubble && row.reply_author_label) bubble.dataset.replyAuthor = row.reply_author_label;
+            stampAuthor(bubble, row);
             if (!bubble || bubble.dataset.rowAddress === address) return false;
             bubble.dataset.rowAddress = address;
             if (row.reply_to?.excerpt || row.reply_to?.role === 'system') {
@@ -649,7 +681,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             return true;
         },
         syncDerivedQuestion,
-        retranslateDerivedQuotes,
+        retranslate,
         /** What the row menu's Reply on this bubble quotes, or null. */
         bubbleRef,
         /** What the row menu's Reply on this work card quotes, or null. */

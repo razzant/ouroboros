@@ -271,13 +271,9 @@ def card_reply_display(root, row: dict) -> str:
 
 
 def projection_fields(row: dict, root=None) -> dict:
-    """Additive fields for live frames and history, from the same stored row.
-
-    An outgoing chat row saved under its own name (a relay's ``relay:<id>:<task>``) carries that name as
-    ``row_client_message_id``: on a live assistant/system frame ``client_message_id`` names the owner's
-    submission the row answers, so the row's own name travels under a field of its own. A progress
-    record is not named: it merges its frame's meta, owner correlation included.
-    """
+    """Live and history fields from the same row. ``client_message_id`` names the submission answered;
+    ``row_client_message_id`` names the outgoing row itself (e.g. ``relay:<id>:<task>``).
+    Progress merges its frame's meta, including owner correlation, and has no such name."""
     fields = {key: row[key] for key in ("reply_to", "relay", "room_revisions") if isinstance(row.get(key), dict)}
     if root is not None and (reply := fields.get("reply_to")) and reply.get("project_notice") is True:
         fields["reply_to"] = _project_notice_preview(root, reply)
@@ -288,7 +284,9 @@ def projection_fields(row: dict, root=None) -> dict:
             and row.get("client_message_id"):
         fields["row_client_message_id"] = str(row["client_message_id"])
     fields["row_address"] = format_address(row_address(row))
-    fields["reply_author_label"] = _reply_author_label(row)
+    fields["reply_author_label"], default_author = _reply_author(row)
+    if default_author:
+        fields["reply_author_default"] = True
     if _card_display_only(row, _card_display(root, row)):
         fields["reply_excerpt_disabled"] = True
     return fields
@@ -360,20 +358,26 @@ def project_answer_text(row: dict) -> str:
 REPLY_ROLES = ("user", "assistant", "system")
 
 
-def _reply_author_label(row: dict) -> str:
+def _reply_author(row: dict) -> tuple[str, bool]:
+    """A recorded label stays literal. Only the role's own fallback is interface text."""
     from ouroboros.dialogue_provenance import (author_words, declared_author, dialogue_speaker, place_machine_actor,
                                                recorded_speaker_name, row_author, row_provenance)
     from ouroboros.host_notice import project_notice_skill
 
     if author := declared_author(row):
-        return author_words(author)
+        return author_words(author), False
     if project_notice_skill(row):
-        return row_author(row)["label"]
+        return row_author(row)["label"], False
     if place_machine_actor(row):
-        return dialogue_speaker(row)
-    if reply_role(row) == "user":
-        return recorded_speaker_name(row) or ("author not recorded" if row_provenance(row) == "place" else "You")
-    return "Ouroboros" if reply_role(row) == "assistant" else "System"
+        return dialogue_speaker(row), False
+    role = reply_role(row)
+    # An outgoing row's transport can name its recipient. Only a named sender is its speaker.
+    name = recorded_speaker_name(row) if role == "user" else str(row.get("sender_label") or "")
+    if name:
+        return name, False
+    if role == "user":
+        return ("author not recorded", False) if row_provenance(row) == "place" else ("You", True)
+    return ("Ouroboros" if role == "assistant" else "System"), True
 
 
 def reply_role(row: dict) -> str:
@@ -416,12 +420,15 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
     if shown is None and row.get("type") == "quiz" and not body:
         shown = drawn_words(preview)  # its card draws Markdown
     quiz = row.get("quiz") if row.get("type") in {"quiz", "quiz_answer"} else None
+    label, default_author = ((str(row.get("sender_label") or "You"), not row.get("sender_label"))
+                             if chose else _reply_author(row))
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
             **({"quiz_id": str(quiz["quiz_id"])} if isinstance(quiz, dict) and quiz.get("quiz_id") else {}),
             **({"program_source": program} if program else {}),
             **({"project_notice": True} if project_notice else {}),
             **({"quote_role": "user"} if chose else {}),
-            "role": role, "author_label": str(row.get("sender_label") or "You") if chose else _reply_author_label(row),
+            "role": role, "author_label": label,
+            **({"author_default": True} if default_author else {}),
             "kind": kind, **_preview(preview, shown),
             "ts": str(row.get("ts") or ""), "task_id": str(row.get("task_id") or ""),
             **({"attachment_failures": failures} if failures else {}),
@@ -447,7 +454,7 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
             task = None
         if task:
             return {"address": address, "chat_id": int(task.get("chat_id") or 1), "role": "assistant",
-                    "author_label": "Ouroboros", "kind": "work_card",
+                    "author_label": "Ouroboros", "author_default": True, "kind": "work_card",
                     **_preview(task.get("title") or task.get("text")),
                     "ts": str(task.get("updated_at") or task.get("started_at") or ""), "task_id": task_id,
                     "target_home": "work"}

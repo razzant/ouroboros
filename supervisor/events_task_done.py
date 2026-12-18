@@ -510,8 +510,8 @@ def _finish_task_done_dispatch(
                 STATUS_REJECTED_DUPLICATE: ("rejected", "rejected"),
                 STATUS_CANCELLED: (STATUS_CANCELLED, STATUS_CANCELLED),
                 STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
-            }.get(status, (status or "done", status or "finished"))
-            subagent_event, verb = status_display
+            }.get(status)
+            subagent_event, verb = status_display or (status or "done", status or "finished")
             if status == STATUS_COMPLETED:
                 # The verb only: `subagent_event` and progress_meta `status` stay the
                 # lifecycle values every card and Telegram consumer keys on.
@@ -598,8 +598,11 @@ def _finish_task_done_dispatch(
             if "model_execution" in task_done_event:
                 progress_meta["model_execution"] = task_done_event["model_execution"]
             # Its id is a detail, never its words; its role is put back as written, never translated.
+            slots = {"role": role} if role_suffix else {}
+            if not status_display:  # a newer host's status is data, even when it contains braces
+                slots["status"], verb = verb, "{status}"
             text, said = phrase("subagent_finished", f"Subagent {verb} ({{role}})." if role_suffix else f"Subagent {verb}.",
-                                details=f"task {task_id}", **({"role": role} if role_suffix else {}))
+                                details=f"task {task_id}", **slots)
             progress_meta.update(said)
             ctx.send_with_budget(
                 chat_id,

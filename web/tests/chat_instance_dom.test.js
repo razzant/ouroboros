@@ -795,13 +795,19 @@ test('a duplicate review pointer with its notice is a System row: its line, the 
         });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const messages = globalThis.document.byId.get('chat-messages');
+        // The window says the notice itself, in its language, from what the row stores (the server's line is Telegram's and Copy's
+        // own reading of the same fields): a Russian memory says it in Russian.
+        const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+        const prior = currentPayload();
+        const english = 'Skill review: `{name}` — already running; progress reports in its original chat.';
         const line = 'Обзор навыка `alpha` уже идёт; ход его видно в исходном чате.';
+        applyPayload({ language: 'ru', english: false, entries: { [english]: { text: 'Обзор навыка `{name}` уже идёт; ход его видно в исходном чате.' } } });
         handlers.get('chat')({
             chat_id: 2, role: 'system', is_progress: true, task_id: '', system_type: 'skill_lifecycle_pointer',
-            content: 'Skill review: `alpha` — already running; progress reports in its original chat.',
+            content: english.replace('{name}', 'alpha'),
             progress_meta: { lifecycle_pointer: { kind: 'review', job_id: 'job-original', status: 'running', target: 'alpha',
                 group_id: 'task:root-pointer:alpha', presentation_owner_task_id: 'root-pointer' } },
-            notice: { code: 'skill_review_duplicate', details: 'job job-original', line },
+            notice: { code: 'skill_review_duplicate', details: 'job job-original', template: english, values: { name: 'alpha' }, line },
         });
         const [row] = messages.children.filter((node) => node.classList.contains('chat-bubble'));
         assert.ok(row.classList.contains('system') && !row.classList.contains('progress'), 'a System row, never a Thought');
@@ -809,6 +815,7 @@ test('a duplicate review pointer with its notice is a System row: its line, the 
         assert.doesNotMatch(row.innerHTML, /already running/);
         const details = row.children.find((child) => child.tagName === 'DETAILS');
         assert.equal(details?.children[1].textContent, 'job job-original', 'the original job opens from Details');
+        applyPayload(prior);
     } finally {
         instance?.destroy();
         restoreDom(prior);

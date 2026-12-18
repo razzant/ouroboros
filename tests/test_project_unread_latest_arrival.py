@@ -49,7 +49,7 @@ def room(tmp_path, monkeypatch):
             monkeypatch.setattr(module, name, getattr(module, name))
     state.init(tmp_path)
     queue.init(tmp_path)
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: None)
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: None)
     project = create_project(tmp_path, "racer")
     chat_id = int(project["chat_id"])
     bridge = message_bus.LocalChatBridge({})

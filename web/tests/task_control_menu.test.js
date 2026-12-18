@@ -641,7 +641,7 @@ test("an accepted Resume names the Project hold it did not lift by that hold's o
     await resumeTaskAction('held-x', { resume: async () => ({ ok: true, project_admission_hold: {
         reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification', explanation } }),
     toast: (text, kind, action) => said.push([text, kind, action]) });
-    assert.deepEqual(said, [[`Resume accepted. ${explanation}`, 'info', undefined]]);
+    assert.deepEqual(said, [[`Resume accepted. ${explanation}`, 'info', { translate: false }]]);
     // Earlier work and a Project hold both keep it: each is said, and its settling promises no start.
     const both = resumeAcceptedWords({ ok: true, held: true, blockers: [RUNNING], project_admission_hold: {
         reason: 'project_assignment_unproven', label: 'Held: original Project not recorded',
@@ -654,7 +654,7 @@ test("an accepted Resume names the Project hold it did not lift by that hold's o
     await resumeTaskAction('held-y', { resume: async () => { throw Object.assign(new Error('task_not_budget_paused'),
         { status: 409, body: { error: 'task_not_budget_paused', task_id: 'held-y', message } }); },
     toast: (...args) => refused.push(args) });
-    assert.deepEqual(refused, [[message, 'error']]);
+    assert.deepEqual(refused, [[message, 'error', { translate: false }]]);
     // No hold left: the ordinary words, never a hold's.
     assert.equal(resumeAcceptedWords({ ok: true, project_admission_hold: {} }),
         'Resuming: the task returns to the queue.');
@@ -678,7 +678,7 @@ test('a Resume held only by calls of unknown outcome asks once, then resumes nam
     await resumeTaskAction('root-u', { resume, toast, askOwner: async (dialog) => { asked.push(dialog); return true; } });
     assert.deepEqual(calls, [null, { accept_unknown: ['op-1'], reason: 'The owner resumed without this result.' }]);
     assert.equal(asked.length, 1);
-    assert.match(asked[0].body, /^It is unknown whether the run_command call of task 96ac2f7c981b4f54 finished/);
+    assert.match(asked[0].body, /^Held work: it is unknown whether the run_command call of task 96ac2f7c981b4f54 finished/);
     assert.match(asked[0].body, /this call is never run again/);
     assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info']]);
 
@@ -779,7 +779,8 @@ test('the choice to resume past earlier requests is said in the singular for one
     assert.equal(one.title, 'Resume without this result?');
     assert.equal(many.title, 'Resume without these results?');
     assert.equal(one.details.summary, 'Inspect the request');
-    assert.equal(many.details.summary, 'Inspect all 2 requests');
+    const { fmt } = await import('../modules/i18n.js');
+    assert.equal(fmt(many.details.summary, many.details.summaryParams), 'Inspect all 2 requests');
     assert.match(one.body, /listed result\? The earlier request was read-only, without permission to change files; its work may still/);
     assert.match(many.body, /listed results\? The earlier requests were read-only, without permission to change files; their work may still/);
     assert.match(one.body, /will not send this request again/);
@@ -787,6 +788,59 @@ test('the choice to resume past earlier requests is said in the singular for one
     for (const dialog of asked) assert.match(dialog.body, /may still be running or spending money/);
     assert.match(sent[0].reason, /the listed start may still be working or spending money\.$/);
     assert.match(sent[1].reason, /the listed starts may still be working or spending money\.$/);
+});
+
+test('the mounted Resume choice retranslates around the same literal facts and confirms the exact original decision', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { applyPayload, currentPayload, pendingMisses, setMissTransport } = await import('../modules/i18n.js');
+    const { window } = setup(t);
+    const previous = currentPayload();
+    setMissTransport(async () => null);
+    const take = payload => {
+        const page = globalThis.document;
+        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => { take(previous); setMissTransport(null); });
+    const id = 'w<original>';
+    const taskId = 'earlier<&>';
+    const invocation = 'lost<&>';
+    const choice = 'delegate_start:original/choice';
+    const calls = [];
+    const running = resumeTaskAction(id, { toast() {}, resume: async (target, body) => {
+        calls.push([target, body]);
+        if (!body) throw Object.assign(new Error('held'), { status: 409, body: { acceptable_unknown: [choice],
+            blockers: [{ kind: 'delegated_run', task_id: taskId, invocation_id: invocation, choice_id: choice, read_only: true }] } });
+        return { ok: true };
+    } });
+    await Promise.resolve(); // Resume's rejected request enters the confirmation before yielding.
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const body = dialog.querySelector('[data-confirm-body]');
+    const label = dialog.querySelector('dt');
+    const value = dialog.querySelector('dd');
+    const button = dialog.querySelector('[data-confirm-ok]');
+    const disclosure = dialog.querySelector('details');
+    assert.ok(body.hasAttribute('data-i18n-fmt') && label.hasAttribute('data-i18n-fmt'));
+    assert.ok(value.hasAttribute('data-i18n-authored'));
+    assert.equal(disclosure.hasAttribute('open'), true);
+    button.focus();
+    take({ language: 'fr', entries: {
+        'Resume the saved task {id} without waiting for the listed result?': { text: 'Continuer la tâche {id} ?' },
+        'Task {id}': { text: 'Tâche {id}' }, 'Start request {id}': { text: 'Requête {id}' },
+        'Resume anyway': { text: 'Reprendre' }, [taskId]: { text: 'WRONG TRANSLATION' },
+    } });
+    assert.match(body.textContent, /^Continuer la tâche w<original> \?/);
+    assert.equal(label.textContent, `Tâche ${taskId}`);
+    assert.equal(value.textContent, `Requête ${invocation}`);
+    assert.equal(button.textContent, 'Reprendre');
+    assert.equal(document.activeElement, button);
+    assert.equal(disclosure.hasAttribute('open'), true);
+    assert.ok(!pendingMisses().some(key => [id, taskId, invocation, choice].some(fact => key.includes(fact))));
+    assert.deepEqual(calls, [[id, undefined]]);
+    await dialog.parentElement.fire('click', { target: button });
+    await running;
+    assert.deepEqual(calls, [[id, undefined], [id, { accept_unknown: [choice],
+        reason: 'The owner accepted that the listed start may still be working or spending money.' }]]);
 });
 
 test('a Resume the owner cancels at that choice sends nothing; the next press asks again and Resume anyway sends the ids once', async () => {
@@ -1053,10 +1107,10 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     // The server's own answer (queue_transitions.resume_budget_paused_task): its message words the same fact.
     await resumeTaskAction('gap-root', { resume: async () => ({ ok: true, membership_gaps: gaps,
         message: 'Resume accepted. The Pause did not wait for 2 saved task records ...' }), toast });
-    assert.deepEqual(toasts[0], ['Resuming: the task returns to the queue.', 'info']);
+    assert.deepEqual(toasts[0], ['Resuming: the task returns to the queue.', 'info', { translate: false }]);
     assert.deepEqual(toasts[1], ['The Pause did not wait for 2 saved task records that could not be read and that '
         + 'nothing ties to this task (stray, stray-2); whether they belong here is unknown.', 'warn',
-    { ttl: 0, dismissLabel: 'Dismiss notice' }]);
+    { ttl: 0, dismissLabel: 'Dismiss notice', translate: false }]);
     toasts.length = 0;
     await resumeTaskAction('tree-gap', { resume: async () => ({ ok: true, tree_only: true,
         membership_gaps: { rows: [{ task_id: 'x', reason: 'identity_mismatch' }], count: 1 } }), toast });
@@ -1064,7 +1118,7 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     assert.match(toasts[1][0], /^The Pause did not wait for 1 saved task record .* \(x\); whether it belongs here is unknown\.$/);
     toasts.length = 0;
     await resumeTaskAction('plain', { resume: async () => ({ ok: true }), toast });
-    assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info']], 'no gap, no second notice');
+    assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info', { translate: false }]], 'no gap, no second notice');
     // Malformed or empty gaps say nothing rather than guess.
     for (const bad of [null, {}, { count: 0, rows: [] }, { count: '2', rows: [] }, { count: -1 }]) {
         assert.equal(membershipGapWords(bad, 'resume'), '');
@@ -1084,9 +1138,30 @@ test('a Resume refusal is said in the sentence the server answered with, never i
     const toasts = [];
     await resumeTaskAction('wake-held', { resume: async () => { throw refused({ error: 'consciousness_disabled', message }); },
         toast: (...args) => toasts.push(args) });
-    assert.deepEqual(toasts, [[message, 'error']]);
+    assert.deepEqual(toasts, [[message, 'error', { translate: false }]]);
     // An answer with no sentence keeps the generic failure: the client holds no words of the server's.
     assert.equal(resumeRefusalWords(refused({ error: 'consciousness_disabled' })), 'Resume refused: consciousness_disabled');
+});
+
+test('typed Resume refusals use exact dictionary hits, with no translation request for recorded details', async () => {
+    const prior = currentPayload(), seen = [], toast = (...args) => seen.push(args);
+    const message = 'Resume refused: consciousness is off.';
+    const translated = 'Возобновление отклонено: сознание выключено.';
+    const unknown = 'Resume refused: the saved record for private-task-0874 is unreadable.';
+    const held = 'Resume refused: it is not paused. Server hold detail.';
+    applyPayload({ language: 'ru', entries: { [message]: { text: translated }, [held]: { text: 'Must stay literal' } } });
+    try {
+        for (const [status, body, words] of [
+            [409, { error: 'consciousness_disabled', message }, translated],
+            [503, { error: 'snapshot_not_persisted', resume_refused: true, message: unknown }, unknown],
+            [409, { error: 'task_not_budget_paused', project_admission_hold: { explanation: 'Server hold detail.' }, message: held }, held],
+        ]) {
+            const error = Object.assign(new Error(body.error), { status, body });
+            await resumeTaskAction('private-task-0874', { resume: async () => { throw error; }, toast });
+            assert.deepEqual(seen.pop(), [words, 'error', { translate: false }]);
+        }
+        assert.deepEqual(pendingMisses(), []);
+    } finally { applyPayload(prior); }
 });
 
 test('a consciousness wake resumed at its daily share says the room its Resume gave it, and only a number says one', async () => {
@@ -1095,7 +1170,7 @@ test('a consciousness wake resumed at its daily share says the room its Resume g
     await resumeTaskAction('wake-held', { resume: async () => ({ ok: true, consciousness_resume: { additional_usd: 4.5 } }),
         toast: (...args) => toasts.push(args) });
     assert.deepEqual(toasts, [['Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness '
-        + 'allowance.', 'info']]);
+        + 'allowance.', 'info', { translate: false }]]);
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 0 } }),
         'Resuming: the task returns to the queue. The consciousness allowance gives it nothing more, so it may pause again.');
     // The total budget is its own limit beside the allowance: what it leaves of the room now is said as an observation.

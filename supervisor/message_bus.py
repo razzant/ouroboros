@@ -1395,6 +1395,10 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "system_type": str(system_type or ""),
             }
             progress_record.update({k: v for k, v in meta.items() if k != "convertible_to_project"})
+            if progress_record.get("notice"):
+                from ouroboros.host_notice import stored as stored_notice
+
+                progress_record["notice"] = stored_notice(progress_record)
             writer = dialogue_store.append if require_write else dialogue_store.append_quietly
             if writer(DATA_DIR, "progress", progress_record, idempotent=require_write) is not None:
                 from ouroboros.task_activity_facts import record_narration
@@ -1446,11 +1450,11 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                     DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
                     role=role, system_type=system_type, is_progress=is_progress)):
                 meta["transport"] = carried  # live only, after the rows are written: a room's binding stays its own
-        if meta.get("notice"):  # its line goes to readers only: the rows above were written without it; the send
-            from ouroboros.host_notice import view  # alone offers a phrase the translation memory lacks
+        if raw_notice := meta.pop("notice", None):  # transient reader fields never enter the stored notice
+            from ouroboros.host_notice import view
 
-            meta.update(view({**meta, "text": _text, "role": role, "system_type": system_type}, drive_root=DATA_DIR,
-                             record_misses=True))
+            meta.update(view({**meta, "text": _text, "role": role or "assistant", "system_type": system_type,
+                              "notice": raw_notice}, drive_root=DATA_DIR, record_misses=True))
 
         transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=meta)
         if replay_delivery_id:

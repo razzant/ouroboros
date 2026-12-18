@@ -864,6 +864,18 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         return failed_outcome
 
 
+def routing_refusal_notice(action: str, status: str, reason: str, title: str) -> tuple[str, dict]:
+    """The ordinary routing receipt's shared wording, with title and an unknown reason kept as values."""
+    from ouroboros.host_notice import phrase
+    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES, routing_refusal_cause
+
+    reason = reason.strip()
+    opaque = bool(reason and status.strip() != "unconfirmed" and reason not in ROUTING_REFUSAL_CAUSES)
+    cause = routing_refusal_cause(action, status, "{reason}" if opaque else reason, None)
+    values = {"reason": reason} if opaque else {}
+    return phrase("routing_refusal", "{title} · " + cause, title=title, **values)
+
+
 def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, carrier: str = "") -> None:
     """The ONE place a HOST-issued promote (skill card, Swarm, picker click)
     tells the owner it did not start (Q2=A). No model turn narrates such a
@@ -883,7 +895,6 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
     if status not in {"needs_manual_target", "unconfirmed"}:
         return
     try:
-        from ouroboros.project_dialogue import routing_refusal_cause
         from supervisor.message_bus import notification_chat_route
 
         chat = notification_chat_route(evt.get("chat_id"))
@@ -902,8 +913,10 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
                          "reply_to": _routing_notice_reply(ctx, evt, chat)}
         if address:
             progress_meta["transport"] = address
+        text, said = routing_refusal_notice(action, status, reason, title)
+        progress_meta.update({"notice": said["notice"]})
         ctx.send_with_budget(
-            chat, f"{title} · {routing_refusal_cause(action, status, reason, None)}", role="system",
+            chat, text, role="system",
             system_type="task_start_unconfirmed" if status == "unconfirmed" else "task_not_started",
             task_id=str(outcome.get("task_id") or evt.get("task_id") or ""),
             progress_meta=progress_meta,

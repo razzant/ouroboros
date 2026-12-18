@@ -6,8 +6,9 @@ import { MAX_DECISION_COMMENT, MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
 import { paintAttachmentOutcome } from './chat_attachments.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
-import { ANSWERABLE_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, questionPresentation, waitFacts, WAIT_FIELDS,
+import { ANSWERABLE_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
     normalizeQuiz, appendRecommendedBadge, renderOwnerAnswer, questionDeliveryPending, unknownDeliveryRemovable,
+    dismissQuestionWords, questionChipWords, questionDetailsUnavailableWords, routingStatusWords, unreadQuestionWords,
     appendQuestionReplyControls, paintChosenAnswer, mountQuizStake, quizOptionWords } from './question_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
 import { syncQuestionMaterials } from './result_files.js';
@@ -28,19 +29,8 @@ const HEAD_ROWS = new WeakMap();
 function paintQuestionHead(card, row = HEAD_ROWS.get(card)) {
     if (!card) return false;
     if (row) HEAD_ROWS.set(card, row);
-    const inFlight = ['sending', 'unknown', 'checking'].includes(card.dataset.submission);
     return paintStatusMark(card.querySelector('.chat-quiz-mark'),
-        inFlight ? { shape: 'dot', hue: 'neutral' } : questionMark(row || {}));
-}
-
-// The status beside the head: the lifecycle's words, saying so when the question's task is a paused or confirmed
-// expired member of its work (`recipient`, from the instance's work projection).
-function paintStatusText(card, row, recipient) {
-    const status = card.querySelector('.chat-quiz-status-text');
-    const next = questionPresentation(row, recipient).status;
-    if (!status || status.textContent === next) return false;
-    status.textContent = next;
-    return true;
+        questionStatusIsLocal(card) ? { shape: 'dot', hue: 'neutral' } : questionMark(row || {}));
 }
 
 // What one observation of a question carries: its identity (its own Project included: '' for Main's own and a
@@ -59,14 +49,6 @@ const waitEndedText = (assumption) => (assumption
     ? fmt('The wait ended; the task continued under its assumption ({assumption}) — you can still answer.', { assumption })
     : tr('quiz.wait_ended_no_answer', 'The wait ended without an answer; the task continued and did not take silence as consent — you can still answer.'));
 
-// Neutral, factual statuses (owner decision 15~A): the card never scolds the
-// router — it states what the click does and what happened.
-const ROUTING_STATUS_TEXT = {
-    open: 'Choose a destination',
-    pending: 'Routing…',
-    answered: 'Routed',
-    superseded: 'Superseded by a newer attempt',
-};
 // Its head's dot, the question's family: the owner's move while it waits for a destination, ok once routed, the head's
 // disabled ink once superseded, neutral while the chosen route is sent.
 const ROUTING_MARK_HUES = { open: 'owner', answered: 'ok', superseded: 'ink' };
@@ -1050,7 +1032,7 @@ export function createChatDecision({
                 remove = document.createElement('button');
                 remove.type = 'button';
                 remove.className = 'chat-quiz-dismiss btn btn-sm btn-default';
-                remove.textContent = tr('quiz.remove_unknown', 'Remove from pending');
+                remove.textContent = dismissQuestionWords();
                 remove.addEventListener('click', () => submitAnswer(card,
                     { taskId: card.dataset.taskId, quizId: card.dataset.quizId, options: [] }, null, '', setCardState, 'dismiss'));
                 card.append(remove);
@@ -1179,7 +1161,7 @@ export function createChatDecision({
         head.className = 'chat-quiz-head';
         const chip = document.createElement('span');
         chip.className = 'chat-quiz-chip';
-        chip.textContent = tr('quiz.chip_question', 'Question');
+        chip.textContent = questionChipWords();
         const status = document.createElement('span');
         status.className = 'chat-quiz-status';
         const statusLabel = document.createElement('span');
@@ -1198,10 +1180,11 @@ export function createChatDecision({
         const question = document.createElement('div');
         question.className = 'chat-quiz-question';
         question.tabIndex = -1;
-        const questionText = quiz.question || 'Open the original question for its text.';
-        if (!quiz.question) card.dataset.textUnread = '1';
-        if (mountMarkdown) mountMarkdown(question, questionText);
-        else question.textContent = questionText;
+        if (!quiz.question) {
+            card.dataset.textUnread = '1';
+            question.textContent = unreadQuestionWords();
+        } else if (mountMarkdown) mountMarkdown(question, quiz.question);
+        else question.textContent = quiz.question;
         card.append(question);
         syncQuestionMaterials(card, quiz.materials, renderMaterial);
 
@@ -1239,7 +1222,7 @@ export function createChatDecision({
         if (complete && quiz.options.length && quiz.detailsUnavailable) {
             const note = document.createElement('div');
             note.className = 'chat-quiz-stake chat-quiz-details-unavailable';
-            note.textContent = tr('quiz.details_not_retained', 'Option details were not retained for this older question.');
+            note.textContent = questionDetailsUnavailableWords();
             card.append(note);
         }
 
@@ -1287,7 +1270,7 @@ export function createChatDecision({
             let changed = card.dataset.state !== state;
             if (changed) card.dataset.state = state;
             const status = card.querySelector('.chat-quiz-status-text');
-            const nextStatus = ROUTING_STATUS_TEXT[state] || 'Closed';
+            const nextStatus = routingStatusWords(state);
             if (status && status.textContent !== nextStatus) {
                 status.textContent = nextStatus;
                 changed = true;
@@ -1545,6 +1528,16 @@ export function createChatDecision({
         for (const view of [...mirrors.values()]) if (root.contains(view.bubble)) releaseMirror(view);
     }
 
+    // The room calls this inside its passive locale write. Pending/unknown submissions and
+    // protected forms own their own displayed status; only the retained lifecycle is ours.
+    function resayQuestionStatuses(retained) {
+        for (const card of quizViews.values()) {
+            if (HEAD_ROWS.has(card) && !questionStatusIsLocal(card) && card.dataset.secretRequest !== '1') {
+                paintStatusText(card, HEAD_ROWS.get(card), recipientState(card.dataset.taskId), retained);
+            }
+        }
+    }
+
     return { buildQuizCard, buildQuestionPointer, appendQuestionPointer, appendActivityQuestion, syncCurrentQuestions, observedQuestion, readQuestion, revealQuestion, addressQuestion, addressRow,
         setCardState, applyQuizStateFrame, renderRoutingDecision,
         // The room's card or Main's copy for this question, by identity (a hidden window keeps only its own changes).
@@ -1556,7 +1549,7 @@ export function createChatDecision({
             const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
             if (broken) breaks += 1;
         },
-        applyRoutingAck, releaseViews,
+        applyRoutingAck, releaseViews, resayQuestionStatuses,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.
         syncWorks(state) {
@@ -1565,7 +1558,7 @@ export function createChatDecision({
                 expired: memberDeadlineExpired(state, taskId),
             });
             return onDomWrite(() => [...quizViews.values()].reduce((changed, card) => (HEAD_ROWS.has(card)
-                && !['sending', 'unknown', 'checking'].includes(card.dataset.submission)
+                && !questionStatusIsLocal(card)
                 && paintStatusText(card, HEAD_ROWS.get(card), recipientState(card.dataset.taskId))) || changed, false));
         },
         setConnected(value) {

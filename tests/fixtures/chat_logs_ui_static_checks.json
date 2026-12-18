@@ -45,7 +45,13 @@
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "<span class=\"chat-live-toggle\" data-live-toggle>Details</span>"
+    "value": "<span class=\"chat-live-toggle\" data-live-toggle></span>"
+  },
+  {
+    "id": "test_live_card_details_reads_its_localized_word",
+    "path": "web/modules/chat_render_batch.js",
+    "kind": "contains",
+    "value": "tr('chat.live.details', 'Details')"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -483,25 +489,25 @@
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "renderMarkdown(displayBody, { inlineHeadingBreaks: true })"
+    "value": "const html = renderMarkdown(text, { inlineHeadingBreaks: true });"
   },
   {
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "regex",
-    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*renderMarkdown\\(displayBody, \\{ inlineHeadingBreaks: true \\}\\)"
+    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(item, 'body', displayBody\\)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "isProgressLine"
+    "value": "const richTitle = !item.hostProjection && !delegated"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "isProgressLine && !delegated ? renderMarkdown(displayHeadline, { inlineHeadingBreaks: true })"
+    "value": "richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",

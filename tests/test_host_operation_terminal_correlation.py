@@ -1,6 +1,5 @@
 """Named ingress keeps terminal reply identity and the normal cancellation owner."""
 
-from tests import _dialogue as dialogue_test
 from types import SimpleNamespace
 
 import pytest
@@ -9,8 +8,10 @@ from ouroboros import agent_task_pipeline as pipeline
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import message_bus, state
 from supervisor.events import _handle_send_message
+from tests import _dialogue as dialogue_test
 from tests.test_cancel_cascade_v664 import _fake_worker, _install_worker, _isolate_queue
 from tests.test_host_service_operations import CHAT, MSG, _client, _headers, _inbound, _origin_ref, _receipt
+from tests.test_ui_control_commands import _drain, host  # noqa: F401 -- host is a pytest fixture
 
 
 @pytest.mark.parametrize("host_operation", [True, False])
@@ -124,30 +125,66 @@ def test_completed_result_uses_existing_live_cancellation_owner(tmp_path, monkey
         assert not (tmp_path / "state/cancel_intents.json").exists()
 
 
-def test_restart_acknowledgement_does_not_claim_the_operation_finished(tmp_path, monkeypatch):
-    import server
-    from ouroboros import server_restart
+def test_evolve_off_settles_its_named_operation(host, monkeypatch):  # noqa: F811 - imported pytest fixture
+    from ouroboros import post_task_evolution
+    from supervisor import evolution_lifecycle, events_runtime_controls, queue
 
-    bridge = message_bus.LocalChatBridge()
-    live_state = {"owner_id": 1, "owner_external_id": 42, "owner_external_chat_id": 42}
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
-    monkeypatch.setattr(message_bus, "load_state", lambda: live_state)
-    monkeypatch.setattr(server_restart, "_safe_restart_serialized", lambda *a, **k: (False, "controlled refusal"))
-    ctx = SimpleNamespace(load_state=lambda: dict(live_state), update_state=lambda fn: fn(live_state),
-                          send_with_budget=message_bus.send_with_budget, safe_restart=object())
-    client = _client(tmp_path, bridge)
-    body = {"chat_id": 42, "user_id": 42, "client_message_id": "restart-refused", "text": "/restart"}
+    monkeypatch.setattr(events_runtime_controls, "_owner_evolution_stop_controls", lambda _reason: ("", {}))
+    monkeypatch.setattr(queue, "stop_evolution_tasks", lambda _reason: {})
+    monkeypatch.setattr(post_task_evolution, "drop_pending_request", lambda _root: None)
+    monkeypatch.setattr(evolution_lifecycle, "complete_evolution_campaign", lambda *_a, **_k: None)
+    host.ctx.DRIVE_ROOT = host.root
+    host.ctx.sort_pending = lambda: None
+    host.ctx.persist_queue_snapshot = lambda **_kw: None
+    client = _client(host.root, host.bridge)
+    body = {"chat_id": 23, "user_id": 17, "client_message_id": "evolve-off", "text": "/evolve off"}
+    accepted = client.post("/chat/inject", headers=_headers(), json=body)
+    assert accepted.status_code == 202 and accepted.json()["operation_ref"] == "23:evolve-off"
+    _drain(host)
+    inbound, reply = dialogue_test.log_rows(host.root / "logs/chat.jsonl")
+    assert reply["origin_message_ref"]["client_message_id"] == inbound["client_message_id"] == "evolve-off"
+    assert reply["task_terminal_status"] == "completed"
+    phrase = "Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start"
+    assert reply["text"] == f"🧬 {phrase}"
+    assert reply["notice"] == {"code": "evolution_campaign_off", "template": phrase, "values": {}}
+    view = client.get("/chat/operations/23:evolve-off", headers=_headers())
+    assert view.status_code == 200
+    assert (view.json()["status"], view.json()["text"]) == ("completed", reply["text"])
+
+
+def test_restart_acknowledgement_does_not_claim_the_operation_finished(host, monkeypatch):  # noqa: F811 - imported pytest fixture
+    from ouroboros import review_overrides, server_restart
+
+    client = _client(host.root, host.bridge)
+    operation = "/chat/operations/23:restart-refused"
+
+    def refuse_restart(*_a, **_kw):
+        pending = client.get(operation, headers=_headers())
+        assert pending.status_code == 200 and pending.json()["status"] == "pending"
+        return False, "controlled refusal"
+
+    monkeypatch.setattr(review_overrides, "landed_line_words", lambda *_a, **_kw: ("", {}))
+    monkeypatch.setattr(server_restart, "_safe_restart_serialized", refuse_restart)
+    host.ctx.safe_restart = object()
+    body = {"chat_id": 23, "user_id": 17, "client_message_id": "restart-refused", "text": "/restart"}
     assert client.post("/chat/inject", headers=_headers(), json=body).status_code == 202
-    server._process_bridge_updates(bridge, 0, ctx)
-    inbound, acknowledgement, refused = list(dialogue_test.log_rows(tmp_path / "logs/chat.jsonl"))
-    assert inbound["direction"] == "in"
-    assert acknowledgement["text"] == "♻️ Restarting."
+    _drain(host)
+    inbound, acknowledgement, refused = dialogue_test.log_rows(host.root / "logs/chat.jsonl")
     assert acknowledgement["origin_message_ref"] == refused["origin_message_ref"]
+    assert refused["origin_message_ref"]["client_message_id"] == inbound["client_message_id"] == "restart-refused"
+    assert acknowledgement["text"] == "♻️ Restarting."
+    assert acknowledgement["notice"] == {"code": "restarting", "template": "Restarting.", "values": {}}
     assert "task_terminal_status" not in acknowledgement
     assert refused["task_terminal_status"] == "failed" and refused["text"] == "The restart was cancelled."
     # The cancellation's own cause is the notice's detail, never the phrase's words (DESIGN principle 7).
     assert refused["notice"] == {"code": "restart_cancelled", "details": "controlled refusal"}
     assert not acknowledgement.get("is_progress") and not refused.get("is_progress")
-    view = client.get("/chat/operations/42:restart-refused", headers=_headers()).json()
-    assert view["status"] == "failed" and view["text"] == refused["text"]
+    view = client.get(operation, headers=_headers())
+    assert view.status_code == 200
+    assert (view.json()["status"], view.json()["text"]) == ("failed", refused["text"])
+
+
+def test_owner_turn_without_task_metadata_has_no_client_message_id():
+    from supervisor.worker_chat_lane import _client_message_id
+
+    assert _client_message_id(None) == ""

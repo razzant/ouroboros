@@ -22,6 +22,7 @@ test('a sender selection names its source separately in the bubble and composer'
         const main = panel.querySelector('.chat-quote-main');
         const head = main.querySelector('.chat-quote-head');
         const words = panel.querySelector('.chat-quote-text');
+        assert.equal(panel.dataset.i18nAuthored, '', 'one overlay boundary covers the jump, sibling excerpt and composer controls');
         assert.equal(main.tagName, 'BUTTON');
         assert.equal(main.querySelector('.chat-quote-text'), null);
         assert.equal(head.children[0].textContent, 'Selected by sender · Source:');
@@ -319,6 +320,29 @@ test('a normalized ref round-trips through normalizeReplyRef without losing its 
         'unknown room_label_kind is ignored so it never translates as host chrome');
 });
 
+test('the default author word is chrome said in the reader\'s language; a supplied name never re-translates', () => withDom(() => {
+    setMissTransport(() => Promise.resolve(null));
+    const EN = { language: '', english: true, revision: 0, entries: {} };
+    const RU = { language: 'ru', english: false, revision: 3, entries: {
+        [CODE_PREFIX + 'chat.sender.ouroboros']: { text: 'Уроборос', source: 'Ouroboros', provenance: 'generated' } } };
+    try {
+        applyPayload(RU);
+        // The host's ref: the English default word travels beside its mark, and the mark wins.
+        const marked = { address: 'row:1@a#1', role: 'assistant', author_label: 'Ouroboros', author_default: true,
+            snippet: 'Which format?', ts: 't' };
+        assert.equal(normalizeReplyRef(marked).author_label, '', 'the default word is not frozen into the stored ref');
+        assert.equal(createReplyQuote(marked, { formatTime: fixedTime }).querySelector('.chat-quote-author').textContent,
+            'Уроборос', 'acceptance says the role word in the reader\'s language');
+        assert.equal(createReplyQuote(marked, { formatTime: fixedTime }).querySelector('.chat-quote-author').textContent,
+            'Уроборос', 'a replay of the same host ref re-says it');
+        assert.equal(normalizeReplyRef({ address: 'row:1@c#3', role: 'user', snippet: 'x' }).author_default, true,
+            'a ref with no supplied name is a default too');
+        // A supplied name is the host's data: whatever the language, it stays exactly what was sent.
+        const named = { address: 'row:1@b#2', role: 'assistant', author_label: 'Ouroboros', snippet: 'Earlier', ts: 't' };
+        assert.equal(createReplyQuote(named, { formatTime: fixedTime }).querySelector('.chat-quote-author').textContent, 'Ouroboros');
+    } finally { applyPayload(EN); }
+}));
+
 test('built-in Main and Project destination labels translate while identically spelled user projects stay verbatim', () => withDom(() => {
     setMissTransport(() => Promise.resolve(null));
     const EN = { language: '', english: true, revision: 0, entries: {} };
@@ -346,7 +370,7 @@ test('built-in Main and Project destination labels translate while identically s
             const panel = createReplyQuote(input, { formatTime: fixedTime });
             const main = panel.querySelector('.chat-quote-main');
             assert.equal(panel.dataset.away, '1');
-            assert.equal(main.dataset.i18nAuthored, '', 'mixed chrome/authored quote stays outside the DOM overlay');
+            assert.equal(panel.dataset.i18nAuthored, '', 'mixed chrome/authored quote stays outside the DOM overlay');
             assert.equal(panel.querySelector('.chat-quote-room').textContent, `· ${shown}`);
             assert.equal(main.getAttribute('aria-label'),
                 `Ответ на Ouroboros, открывается в ${shown}, 00:37: Which format?`,

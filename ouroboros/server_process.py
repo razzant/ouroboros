@@ -13,7 +13,7 @@ At server start ``raise_open_file_limit`` raises the open-file limit (platform r
 from __future__ import annotations
 # Imported with this generation's own code: Restore and vcs_pull_ff change the files on disk before it ends, and
 # the check before the next generation must be this body's (``remote_engines.check_next_generation``).
-from ouroboros import remote_deadline, remote_engines, remote_placement, remote_returns  # noqa: F401,E402
+from ouroboros import host_notice, remote_deadline, remote_engines, remote_placement, remote_returns  # noqa: F401,E402
 
 import functools
 import ipaddress
@@ -107,13 +107,15 @@ def server_source_baseline() -> str:
         return _source_baseline or ""
 
 
-def restart_gate_line(repo_dir: Any, data_dir: Any) -> str:
-    """A restart notice's own line: the commits since this body started that Git recorded over a review FAIL or no
-    verdict, deployment unconfirmed (``review_overrides.landed_line``); "" when there is none."""
-    from ouroboros.review_overrides import landed_line
+def restart_notice(repo_dir: Any, data_dir: Any, code: str = "restarting", template: str = "Restarting.",
+                   **values: Any) -> tuple[str, dict]:
+    """The restart's phrase and optional review disclosure. Only ledger facts and agent words stay literal."""
+    from ouroboros.host_notice import phrase
+    from ouroboros.review_overrides import landed_line_words
 
-    line = landed_line(repo_dir, data_dir, base=server_source_baseline(), target="HEAD", running=False)
-    return f"\n{line}" if line else ""
+    gate, commits = landed_line_words(repo_dir, data_dir, base=server_source_baseline(), target="HEAD", running=False)
+    text, meta = phrase(code, template + ("\n" + gate if gate else ""), **values, **commits)
+    return f"♻️ {text}", meta
 
 
 def record_applied_restart_settings(values: dict, *, server_host_source: str | None = None) -> None:
@@ -656,7 +658,11 @@ def end_generation_on_fault(cause: str, *, exitcode: Any = None, error: Optional
     try:
         st = load_state()
         if st.get("owner_chat_id"):
-            send_with_budget(int(st["owner_chat_id"]), fault_row_text(cause), role="system", system_type="supervisor_failure")
+            # The stored line keeps its mark; the notice's template is the same phrase without it.
+            text = fault_row_text(cause)
+            _, said = host_notice.phrase("supervisor_generation_fault", text.removeprefix("🛑 "))
+            send_with_budget(int(st["owner_chat_id"]), text, role="system", system_type="supervisor_failure",
+                             progress_meta=said)
     except Exception:
         log.debug("Failed to notify the owner about the generation's end", exc_info=True)
     latch_fault_stop(cause)
@@ -757,21 +763,27 @@ def _fault_cause_words(cause: str) -> str:
 
 def previous_fault_sentence(held: int) -> str:
     """The startup notice's clause after a fault exit: the cause and the held count, in owner words."""
+    return " ".join(part["template"].format(**part.get("values", {})) for part in previous_fault_parts(held))
+
+
+def previous_fault_parts(held: int) -> list[dict]:
     previous = previous_fault_entry()
     if not previous:
-        return ""
-    kept = (" No task holds saved work." if held <= 0 else " 1 task keeps its saved work." if held == 1
-            else f" {held} tasks keep their saved work.")
-    return f"The server restarted itself after {_fault_cause_words(str(previous['cause']))}.{kept}"
+        return []
+    kept = ("No task holds saved work." if held <= 0 else "{n} task keeps its saved work." if held == 1
+            else "{n} tasks keep their saved work.")
+    return [{"template": "The server restarted itself after " + _fault_cause_words(str(previous["cause"])) + "."},
+            {"template": kept, "values": {"n": held} if held > 0 else {}}]
 
 
-def restored_queue_sentence(restored: int, pending: Any, drive_root: Any) -> str:
+def restored_queue_parts(restored: int, pending: Any, drive_root: Any) -> list[dict]:
     """The startup notice's restored-queue clause: the count taken at restore, then what the queue's rows need now
-    (``work_stop.restored_rows_text``: empty when a row cannot be read, and not bound to sum to that count)."""
-    from ouroboros.work_stop import restored_rows_text
+    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count)."""
+    from ouroboros.work_stop import restored_rows_parts
     from supervisor.queue import BUDGET_ROOT_FENCES as fences
 
-    return f"Restored pending queue: {restored} tasks. {restored_rows_text(drive_root, pending, fences)}".rstrip()
+    return [{"template": "Restored pending queue: {n} tasks.", "values": {"n": restored}},
+            *restored_rows_parts(drive_root, pending, fences)] if restored > 0 else []
 
 
 def held_saved_work_ids(pending: Any, since: str) -> List[str]:
@@ -885,8 +897,10 @@ def core_loss_recovery_turn(root: Any, chat_id: int, pending: Any, *, admit: Cal
     task_id = str(((meta or {}).get("task") or {}).get("id") or "") if isinstance(meta, dict) else ""
     if not task_id:
         try:
-            send_with_budget(int(chat_id), recovery_refused_row(held),
-                             role="system", system_type="startup_notice")
+            text = recovery_refused_row(held)
+            _, said = host_notice.phrase("recovery_turn_refused", text.removeprefix("♻️ "))
+            send_with_budget(int(chat_id), text,
+                             role="system", system_type="startup_notice", progress_meta=said)
         except Exception:
             log.warning("The refused recovery turn's row could not be posted in Main", exc_info=True)
         append_jsonl(journal, {"ts": utc_now_iso(), "type": "auto_resume_skipped", "trigger": RECOVERY_TRIGGER,

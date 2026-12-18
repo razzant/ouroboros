@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NodeStub, countPropertyWrites, fixture, frameBubble, layOut, laidOutFeed, turn, WS_MSG } from './chat_decision_fixture.js';
-import { questionPresentation } from '../modules/question_presentation.js';
+import { questionPresentation, resayDecisionNotices } from '../modules/question_presentation.js';
+import { applyPayload, currentPayload, pendingMisses, withPassiveLookups } from '../modules/i18n.js';
 import { PREVIEW_SCOPE_META } from '../modules/chat_preview.js';
 // The head's shared status mark (web/modules/status_mark.js): [shape, hue, hidden].
 const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); return [mark.dataset.shape, mark.dataset.hue, mark.hidden]; };
@@ -9,6 +10,48 @@ const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); r
 // can land on it (DESIGN "Replies"); every other option is disabled.
 const settled = (buttons) => buttons.every((btn) => (btn.classList.contains('chosen')
     ? !btn.disabled && btn.getAttribute('aria-disabled') === 'true' && btn.tabIndex === -1 : btn.disabled));
+
+test('a late dictionary updates a mounted quiz without changing its draft or send action', async () => {
+    const previous = currentPayload(), fx = fixture(), feed = new NodeStub();
+    try {
+        const card = fx.decision.buildQuizCard({ ...WS_MSG, question: 'Question', options: ['Question'] });
+        feed.append(card);
+        const field = card.querySelector('.chat-quiz-comment'), send = card.querySelector('.chat-quiz-send'), close = card.querySelector('.chat-quiz-close');
+        const draft = '  My exact draft\nline two  ';
+        Object.assign(field, { value: draft, selectionStart: 2, selectionEnd: 10 });
+        field.focus();
+        field.listeners.get('input')({ target: field });
+        const valueWrites = countPropertyWrites(field, 'value');
+        assert.equal(field.placeholder, 'Your answer or comment…');
+        applyPayload({ language: 'ru', entries: {
+            'code:quiz.chip_question': { text: 'Вопрос' }, 'code:question.status.open': { text: 'Ждёт ответа' },
+            'code:quiz.answer_placeholder': { text: 'Ответ или комментарий…' }, 'code:quiz.answer_label': { text: 'Твой ответ' },
+            'code:quiz.send_answer': { text: 'Отправить ответ' }, 'code:quiz.close_question': { text: 'Закрыть без ответа' },
+            Question: { text: 'НЕ менять слова автора' },
+        } });
+        const repaint = () => withPassiveLookups(() => { resayDecisionNotices(feed); fx.decision.resayQuestionStatuses(); });
+        repaint();
+        assert.deepEqual(pendingMisses(), [], 'repainting legacy detail chrome requests no translation');
+        assert.equal(card.querySelector('.chat-quiz-chip').textContent, 'Вопрос');
+        assert.equal(card.querySelector('.chat-quiz-status-text').textContent, 'Ждёт ответа');
+        for (const selector of ['.chat-quiz-question', '.chat-quiz-option-label']) assert.equal(card.querySelector(selector).textContent, 'Question');
+        assert.deepEqual([field.placeholder, field.getAttribute('aria-label')], ['Ответ или комментарий…', 'Твой ответ']);
+        assert.equal(send.textContent, 'Отправить ответ');
+        assert.deepEqual([send.disabled, close.disabled, close.title, close.getAttribute('aria-label')], [false, true, 'Закрыть без ответа', 'Закрыть без ответа']);
+        assert.equal(document.activeElement, field);
+        assert.deepEqual([field.value, field.selectionStart, field.selectionEnd, valueWrites()], [draft, 2, 10, 0]);
+        assert.equal(fx.calls.length, 0);
+        applyPayload({ language: 'en', entries: {} });
+        repaint();
+        assert.equal(send.textContent, 'Send my answer');
+        for (const [selector, node] of [['comment', field], ['send', send], ['close', close]]) assert.equal(card.querySelector(`.chat-quiz-${selector}`), node);
+        send.click();
+        await turn();
+        assert.equal(fx.calls.length, 1);
+        assert.equal(JSON.parse(fx.calls[0].init.body).comment, draft);
+        assert.equal(card.dataset.state, 'answered');
+    } finally { fx.restore(); applyPayload(previous); }
+});
 test('targeted detail preserves normalized option details, single-flight, and the existing answer form', async () => {
     let calls = 0;
     const block = { ...WS_MSG, options: ['Yes', 'No'], option_details: ['Immediate release', 'Wait for CI'], asked_at: WS_MSG.ts };

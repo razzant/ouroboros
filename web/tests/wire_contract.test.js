@@ -24,6 +24,7 @@ import { accountName, nextUpAccount } from '../modules/claudexor_status_store.js
 import { indexProfilesByHarness } from '../modules/route_editor_primitives.js';
 import { childCauseFacts } from '../modules/log_events.js';
 import { terminalChildFrame } from '../modules/settled_card.js';
+import { createSubagentCardSummarizer, rootProgressSummary } from '../modules/chat_activity.js';
 
 // Source pins below delimit across line breaks; normalize CRLF so a Windows
 // checkout (core.autocrlf) reads the same bytes the delimiters were written for.
@@ -138,7 +139,14 @@ test('the live progress path forwards every progress field the endpoint emits an
         assert.match(chunk, /\.\.\.cardMetaKeys\((msg|evt)\)/, 'both wire seams use the same carry owner');
         return carried;
     };
-    const whitelists = chat.split('summarizeChatLiveEvent({').slice(1)
+    // Root progress now crosses an adapter in chat_activity.js. Pin the caller
+    // as well as its adapter so the live path cannot silently stop using the carry list.
+    const rootHandler = chat.match(/^    function updateLiveCardFromProgressMessage\([\s\S]*?\n    \}/m)?.[0];
+    assert.ok(rootHandler, 'the live root progress handler must exist');
+    assert.match(rootHandler, /\brootProgressSummary\(msg\)/);
+    assert.match(chat, /const summarizeSubagentCardFrame = createSubagentCardSummarizer\(/);
+    assert.match(activity, /function createSubagentCardSummarizer\([\s\S]*?summarizeChatLiveEvent\(\{\s*\.\.\.evt,/);
+    const whitelists = [chat, activity].flatMap((source) => source.split('summarizeChatLiveEvent({').slice(1))
         .map((chunk) => chunk.slice(0, chunk.indexOf('});')))
         .filter((chunk) => !chunk.includes('...evt'));
     assert.ok(whitelists.length > 0, 'no enumerated live call site found — update this test');
@@ -146,9 +154,13 @@ test('the live progress path forwards every progress field the endpoint emits an
         const forwarded = forwardedFields(chunk);
         for (const key of DELEGATION_KEYS) {
             assert.ok(forwarded.has(key),
-                `a chat.js live whitelist drops ${key}: the chip only tells the truth after a reload`);
+                `a live progress whitelist drops ${key}: the chip only tells the truth after a reload`);
         }
     }
+    const makeChildSummary = createSubagentCardSummarizer(() => ({ parentId: 'r', role: 'scout' }), () => null);
+    const live = { task_id: 't', content: 'Preparing result', executor_route: 'codex' };
+    assert.equal(rootProgressSummary(live).executorChip?.harness, 'codex');
+    assert.equal(makeChildSummary(live, 't', { subagent_event: 'running' }).executorChip?.harness, 'codex');
     // The SECOND whitelist of the same class: routeSubagentTerminalToCard synthesizes a
     // terminal from the log-channel task_done as a frame built by terminalChildFrame
     // (settled_card.js) and hands it WHOLE to updateSubagentCardFromEvent. Forgetting the

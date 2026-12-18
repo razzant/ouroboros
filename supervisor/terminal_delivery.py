@@ -27,7 +27,7 @@ from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; 
     _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row, emitted_answer_record,
 )
 from ouroboros.task_finalization import (
-    HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
+    HOST_AUTHORED_TERMINAL_ORIGINS, SERVER_SALVAGE_SUFFIX, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
     TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
     schedule_report_run, terminal_incident_view,
 )
@@ -623,10 +623,9 @@ def _disclose_exhausted_delivery(
         return
     try:
         from ouroboros.chat_references import program_turn
-        from ouroboros.host_notice import fields
+        from ouroboros.host_notice import fields, fixed_source
         from supervisor.message_bus import send_with_budget
 
-        copy_note = "a copy is saved" if preserved else "no copy could be saved"
         cause = (
             f"its pending-outbox slot was taken by newer owed messages (capacity {PENDING_CAP})"
             if capacity else
@@ -635,7 +634,7 @@ def _disclose_exhausted_delivery(
         )
         send_with_budget(
             chat_id,
-            f"A message for a task was not confirmed as sent; {copy_note}.",
+            fixed_source("delivery_unconfirmed", bool(preserved)),
             role="system",
             system_type="terminal_incident",
             progress_meta=fields("delivery_unconfirmed", details=f"task {tid}: {cause}" + (f"; copy: {preserved}" if preserved else "")),
@@ -951,9 +950,13 @@ def project_terminal_result_event(
                 event.update(text=line, log_text=line, terminal_record=core_text)
         receipt = _HOST_SALVAGE_RECEIPT
         if line:
-            receipt = line + " Intermediate output is saved in the task details."
+            receipt = line + SERVER_SALVAGE_SUFFIX
         elif provider_notice:
             receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
+        elif salvage and "notice" not in meta:
+            from ouroboros.host_notice import fields
+
+            meta.update(fields("host_salvage", template=_HOST_SALVAGE_RECEIPT))
         event.update({
             "text": receipt if salvage else (event.get("text") or core_text),
             "role": "system",
@@ -1134,13 +1137,14 @@ def deliver_miss_lane_outcome(
                 return True
             # GR7-4: the id digests the STABLE core (task id + settled status); the mutable note rides the
             # notice only, so a replay whose list shrank dedups instead of owing a second message.
-            from ouroboros.host_notice import fields
+            from ouroboros.host_notice import phrase
 
             core = f"Task {task_id} settled as {status}."
+            text, said = phrase("delegated_runs_open", "This task settled as {status}, and some of its delegated runs may still be live.",
+                                status=status, details=core + note.replace("\n\n⚠️ ", " "))
             event = {  # the words say the fact; the task and its open runs are the notice's details
                 "type": "send_message", "chat_id": chat_id, "task_id": task_id, "delivery_id": delivery_id_for(task_id, core),
-                "text": f"This task settled as {status}, and some of its delegated runs may still be live.",
-                "progress_meta": fields("delegated_runs_open", details=core + note.replace("\n\n⚠️ ", " ")),
+                "text": text, "progress_meta": said,
                 # Host-authored disclosure fact — typed SYSTEM (Q4 non-mimicry).
                 "role": "system", "system_type": "cancel_receipt",
                 "ts": utc_now_iso(),

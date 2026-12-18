@@ -562,7 +562,7 @@ test('a selected reply queued offline frees the field, says so on its own bubble
         const bubble = f.bubble('cm-1');
         assert.ok(bubble.classList.contains('pending'));
         assert.equal(f.notes(bubble).length, 1, 'the bubble itself says where the message is');
-        assert.match(bubble.innerHTML, /<div class="msg-pending">Queued until reconnect<\/div>/);  // the stub keeps no text nodes
+        assert.match(bubble.innerHTML, /<div class="msg-pending" data-pending-code="chat\.pending\.queued">Queued until reconnect<\/div>/);
         assert.ok(bubble.children.some((child) => child.dataset.excerpt === '1'), 'with its quote');
         f.press();
         await f.settle();

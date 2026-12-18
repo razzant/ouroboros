@@ -54,6 +54,13 @@ def light(monkeypatch):
     return monkeypatch
 
 
+def _catalog_subset(monkeypatch, *tables):
+    """Use a small slice of the real catalog so we can inspect the entire Regenerate batch."""
+    catalog = {key: item for key, item in gen.catalog_entries().items() if item["context"]["table"] in tables}
+    monkeypatch.setattr(gen, "catalog_entries", lambda: catalog)
+    return catalog
+
+
 def _ru(tmp_path, **header):
     memory.update_memory(tmp_path, "ru", lambda doc: None, create=True,
                          plural_select={"map": {"1": "one", "2": "few", "5": "many", "0": "many"}, "period": None},
@@ -71,15 +78,181 @@ def _answer(translations):
 
 def test_catalog_enumerates_every_host_table_by_code_with_its_english():
     entries = gen.catalog_entries()
+    assert entries["code:chat.find.translations_changed"]["text"] == "Translations changed. Search again for current results."
+    assert entries["code:chat.find.retry"]["text"] == "Try again"
     assert entries["code:task.headline.done"]["text"] == "Done"
     assert entries["code:task.headline.quiet"]["text"] == "Done · no message"  # the quiet card headline
     assert entries["code:question.status.waiting"]["text"] == "Waiting for your answer"
     assert entries["code:task.cause.author_stop"]["text"].startswith("Ouroboros stopped")
     assert entries["code:routing.refusal.target_unknown"]["text"] == "that task is no longer running"
-    assert all(key.startswith("code:") for key in entries)
+    from ouroboros.composer_cognition import MODEL_CHOICE_NOTICE_TEMPLATES
+    from ouroboros.gateway.owner_settings import settings_notice_catalog
+    from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
+    from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
+    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES
+
+    passive = (HISTORY_TEMPLATES, WS_NOTICE_TEMPLATES, MODEL_CHOICE_NOTICE_TEMPLATES, BOOT_NOTICE_TEMPLATES)
+    assert {key: item["text"] for key, item in entries.items() if not key.startswith("code:")} == {
+        **{memory.key_text(text): text for templates in passive for text in templates.values()},
+        **{key: text for key, (text, _note) in settings_notice_catalog().items() if not memory.is_code_key(key)},
+        **{text: text for text in legacy_fixed_sources()},
+        "Restart complete": "Restart complete"}
+    assert all(item["context"].get("note") for key, item in entries.items() if not memory.is_code_key(key))
     hashes = gen.catalog_source_hashes()
     assert hashes["code:task.headline.done"] == memory.source_hash("Done")
     assert set(hashes) == set(entries)
+
+
+def test_regenerate_queues_once_sent_host_templates_and_context_without_another_notice(tmp_path, light):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import host_notice
+    from ouroboros.gateway import ui_i18n
+
+    _ru(tmp_path)
+    light.setattr(memory, "current_language", lambda: "ru")
+    light.setattr(gen, "on_language_event", lambda *_: None)
+    template = "One-time receipt for {name}."
+    arbitrary = "Unrelated private text."
+    text, notice = host_notice.phrase("fixture", template, name="private-value")
+    row = {"text": text, "role": "system", **notice}
+    fixed = "The total budget is spent, so this turn did not start."
+    entries = _catalog_subset(light, "notice.settings", "notice.step", "notice.fixed")
+    step = host_notice.STEPS["raise_total_budget"]
+    legacy = {"text": fixed, "role": "system", **host_notice.fields("budget_exhausted", step="raise_total_budget")}
+    app = Starlette(routes=[Route("/regenerate", ui_i18n.api_ui_i18n_regenerate_post, methods=["POST"]),
+                            Route("/missing", ui_i18n.api_ui_i18n_missing_post, methods=["POST"])])
+    app.state.drive_root = tmp_path
+
+    class Translator:
+        def chat(self, **kwargs):
+            rows = json.loads(kwargs["messages"][1]["content"].split("\n", 1)[1])
+            assert "private-value" not in json.dumps(rows)
+            translations = [{"id": item["id"], "text": "Перевод: " + item["text"]} for item in rows]
+            return {"content": _answer(translations)[0]}, {"response_finish_reason": "stop"}
+
+    with TestClient(app) as client:
+        # A browser can make an ordinary miss for either key. Its role/host_template is not a producer stamp.
+        resp = client.post("/missing", json={"language": "ru", "items": [
+            {"key": key, "context": {"source": key, "role": "host-text", "host_template": True}, "host_template": True}
+            for key in (template, arbitrary)]})
+        assert resp.json()["accepted"] == 2
+        assert host_notice.notice_line(row, "ru", drive_root=tmp_path, record_misses=True) == text
+        assert host_notice.notice_line(legacy, "ru", drive_root=tmp_path, record_misses=True) == f"{fixed} {step}"
+        host_notice.notice_line({**legacy, "text": arbitrary}, "ru", drive_root=tmp_path, record_misses=True)
+        assert gen.translate_batch(tmp_path, "ru", client=Translator())["applied"] == 4
+        for _ in range(2):
+            resp = client.post("/regenerate", json={"language": "ru"})
+            assert resp.status_code == 200 and "host_templates_not_requeued" not in resp.json()
+            pending = json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]
+            assert set(pending) == set(entries) | {template} and arbitrary not in pending
+            assert all(item["count"] == 1 for item in pending.values())
+            assert set(pending) >= {"Low", "Max", "Nano", "code:processing.tier.economy",
+                                    "New work in this room uses the updated context mode ({old} → {new}, changed by Ouroboros)."}
+            assert host_notice.notice_line(row, "ru", drive_root=tmp_path) == text
+            assert host_notice.notice_line(legacy, "ru", drive_root=tmp_path) == f"{fixed} {step}"
+            assert gen.translate_batch(tmp_path, "ru", client=Translator(), limit=len(pending))["applied"] == len(pending)
+            assert host_notice.notice_line(row, "ru", drive_root=tmp_path) == "Перевод: " + text
+            assert host_notice.notice_line(legacy, "ru", drive_root=tmp_path) == f"Перевод: {fixed} Перевод: {step}"
+
+        # One occupied slot leaves room for only one distinct request in the complete offer.
+        light.setattr(memory, "MAX_PENDING", 2)
+        memory.record_missing(tmp_path, "ru", [{"key": "Another queued sentence."}])
+        resp = client.post("/regenerate", json={"language": "ru"})
+        assert resp.status_code == 200 and resp.json()["host_templates_not_requeued"] == len(pending) - 1
+        from ouroboros.gateway.schema import validate_ingress
+        from ouroboros.gateway.ui_i18n_contracts import UiI18nRegenerateResponse
+        assert not validate_ingress(resp.json(), UiI18nRegenerateResponse)
+
+
+def test_regenerate_requeues_a_contended_offer_without_blocking_the_loop(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from ouroboros import host_notice
+    from ouroboros.gateway import ui_i18n
+
+    fixed = host_notice.PROMOTION_SUCCESS["pushed"]
+    entered, release = threading.Event(), threading.Event()
+    frames = []
+    catalog = _catalog_subset(monkeypatch, "notice.fixed")
+    monkeypatch.setattr(ui_i18n, "_broadcast", lambda frame: frames.append(frame) or True)
+    row = {"text": fixed, "role": "system", **host_notice.fields("promoted", details="owner diagnostic /private")}
+    with memory._memory_lock(memory.pending_path(tmp_path, "ru")):
+        assert host_notice.notice_line(row, "ru", drive_root=tmp_path, record_misses=True) == fixed
+    assert not memory.pending_path(tmp_path, "ru").exists(), "the one-time send did not wait or write"
+
+    _ru(tmp_path)
+    # Make the reset collect a retained template separately from the fixed catalog.
+    template = "One known request for {name}."
+    memory.update_memory(tmp_path, "ru", lambda doc: (memory.apply_generated(
+        doc, {template: {"text": "Нужен {name}.", "context": memory.HOST_TEMPLATE_CONTEXT}}, model="mock"), doc)[1])
+    record_missing = memory.record_missing
+
+    def blocked(root, tag, items, **kwargs):
+        if kwargs.get("once"):
+            entered.set()
+            assert release.wait(3), "regeneration was waiting on the event loop that should handle unrelated inputs"
+        return record_missing(root, tag, items, **kwargs)
+
+    monkeypatch.setattr(memory, "record_missing", blocked)
+
+    class Request:
+        app = SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path))
+
+        async def json(self):
+            return {"language": "ru"}
+
+    async def exercise():
+        task = asyncio.create_task(ui_i18n.api_ui_i18n_regenerate_post(Request()))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert not task.done(), "unrelated loop work ran with a requeue still blocked"
+        finally:
+            release.set()
+        return await task
+
+    result = asyncio.run(exercise())
+    assert result.status_code == 200 and frames == [
+        {"type": "ui_i18n_updated", "language": "ru", "revision": json.loads(result.body)["revision"]}]
+    pending = dict(memory.take_pending(tmp_path, "ru", len(catalog) + 1))
+    assert set(pending) == {template} | set(catalog)
+    assert pending[template]["host_template"] and all(item["count"] == 1 for item in pending.values())
+    assert "owner diagnostic" not in json.dumps(pending)
+
+
+def test_catalog_only_regenerate_reports_a_full_queue_without_reoffering(tmp_path, monkeypatch):
+    from ouroboros.gateway import ui_i18n
+    # Legacy generated entry from a language event, without the send-only producer's marker.
+    catalog = _catalog_subset(monkeypatch, "notice.settings")
+    key = "New work in this room uses the updated context mode ({old} → {new}, changed by Ouroboros)."
+    assert key in catalog
+    memory.update_memory(tmp_path, "ru", lambda doc: (memory.apply_generated(
+        doc, {key: {"text": "Новая работа: {old} → {new}."}}, model="fixture"), doc)[1], create=True)
+    assert not memory.load_memory(tmp_path, "ru")["entries"][key].get("context")
+    monkeypatch.setattr(memory, "MAX_PENDING", 1)
+    memory.record_missing(tmp_path, "ru", [{"key": "One queued request."}])
+    called = []
+    write = memory.record_missing
+
+    def record(root, tag, items, **kwargs):
+        items = list(items)
+        called.append([item["key"] for item in items])
+        return write(root, tag, items, **kwargs)
+
+    monkeypatch.setattr(memory, "record_missing", record)
+    wakes = []
+    monkeypatch.setattr(gen._WORKER, "schedule", wakes.append)
+    monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [gen.on_language_event])
+    response = ui_i18n._regenerate_sync(tmp_path, {"language": "ru"})
+    body = json.loads(response.body)
+    assert response.status_code == 200 and body["removed"] == 1
+    assert body["host_templates_not_requeued"] == len(catalog)
+    assert called == [list(catalog)] and wakes == [tmp_path]
+    assert set(dict(memory.take_pending(tmp_path, "ru", 100))) == {"One queued request."}
 
 
 def test_registered_catalogs_join_the_enumeration(monkeypatch):
@@ -540,6 +713,18 @@ def test_answers_must_keep_the_exact_placeholders_specs_and_every_plural_categor
     assert gen._validate_answer(plural, {"forms": {"one": "заметка", "other": "{n} заметки"}}, ["one", "other"]) is None, "a form without {n}"
     inline = {"key": "Type <1>pt-BR</1> here", "text": "Type <1>pt-BR</1> here", "plural": False}
     assert gen._validate_answer(inline, {"text": "Введите <1>pt-BR здесь"}, []) is None, "an unbalanced inline slot"
+
+
+def test_host_template_generation_distinguishes_escaped_braces_and_fields(light):
+    item = {"key": "example", "text": "Set {{{old}}} → {new}; print {{n}}.", "plural": False,
+            "queued": {"host_template": True}}
+    assert gen._batch_placeholders(item) == {"{old}", "{new}"}
+    kept = {"text": "{new} вместо {{{old}}}; {new}; напечатай {{n}}."}
+    assert gen._validate_answer(item, kept, []) == kept
+    assert gen._validate_answer(item, {"text": "{{old}} и {new}; напечатай {{n}}."}, []) is None
+    assert gen._validate_answer(item, {"text": "{old} и {new}; напечатай {n}."}, []) is None
+    plural = {**item, "text": "{n} tasks await {name}.", "plural": True}
+    assert gen._validate_answer(plural, {"forms": {"one": "{n} ждёт {name}.", "other": "{{n}} ждут {name}."}}, []) is None
 
 
 def test_a_catalog_code_translates_the_hosts_english_not_a_clients_copy(light):
@@ -1297,6 +1482,8 @@ def test_a_settings_frame_covers_a_quiet_write_and_a_windows_own_batch_still_say
     from ouroboros.gateway import ui_i18n
 
     monkeypatch.setattr(ui_i18n, "_broadcast", lambda frame: panel.frames.append(frame) or True)
+    # This test follows announcement revisions. The separate Regenerate tests exercise the catalog batch.
+    monkeypatch.setattr(gen, "catalog_entries", dict)
     posts = {"import": (ui_i18n.api_ui_i18n_import_post, {"language": "ru", "entries": {"Archive": {"text": "Архив"}}}),
              "regenerate": (ui_i18n.api_ui_i18n_regenerate_post, {})}
     told = []

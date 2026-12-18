@@ -1021,7 +1021,7 @@ def _loop_exit_after_exception(
     from supervisor.worker_chat_lane import ConversationRefusal
 
     if isinstance(exc, ConversationRefusal):
-        exit_ctx.accumulated_usage.update(execution_status="infra_failed", reason_code=exc.code, terminal_origin="host_notice")
+        exit_ctx.accumulated_usage.update(exc.usage)
         return exc.owner_text, exit_ctx.accumulated_usage, llm_trace
     if isinstance(exc, PhysicalDispatchInterrupted):
         try:

@@ -225,6 +225,15 @@ def request_owner_restart(state: Any, *, require_consumer: bool = False) -> bool
     return False
 
 
+def command_line(mark: str, status: str, code: str, template: str, **values: Any) -> tuple:
+    """A host command reply's ``reply`` arguments: the phrase under its mark, the status, and its notice
+    (the same phrase without the mark; its values as written)."""
+    from ouroboros.host_notice import phrase
+
+    body, said = phrase(code, template, **values)
+    return f"{mark}{body}", status, said
+
+
 def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) -> None:
     """Schedule accepted Restart after its transport captured the canonical receipt."""
     import logging

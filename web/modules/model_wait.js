@@ -12,7 +12,7 @@ import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipie
 import { keyPath } from './settings_connections.js';
 import { enginePath } from './settings_engine_connections.js';
 import { KIMI_CODE } from './kimi_code_preset.js';
-import { tr } from './i18n.js';
+import { fmt, tx, withPassiveLookups } from './i18n.js';
 
 /** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
 export function connectionSettingsPath(connectionId = '') {
@@ -39,17 +39,17 @@ export function pickerDocument(settings = {}, row = {}) {
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: String(row.processing_preference || '') } };
 }
 
-export function modelWaitRoleLabel(role = '') {
+export function modelWaitRoleLabel(role = '', localize = false) {
     // `lead` is a work on a model of its own (its room's, or one the owner gave it): no Settings slot (CLIENT_CONTRACT §5).
     const labels = { main: 'Main', light: 'Light', vision: 'Vision', consciousness: 'Consciousness',
         safety: 'Safety Supervisor', deep_review: 'Deep self-review', websearch: 'Web search', lead: 'This work\'s model' };
-    if (labels[role]) return labels[role];
+    if (Object.hasOwn(labels, role)) return localize ? tx(labels[role]) : labels[role];
     const [kind, ...identity] = String(role).split(':');
     const suffix = identity.join(':');
-    if (kind === 'fallback' && /^\d+$/.test(suffix)) return `Fallback ${Number(suffix) + 1}`;
-    if (kind === 'reviewer') return `Reviewer · ${suffix}`;
-    if (kind === 'subagent') return `Subagent · ${suffix}`;
-    return String(role || 'Model');
+    if (kind === 'fallback' && /^\d+$/.test(suffix)) return localize ? fmt('Fallback {index}', { index: Number(suffix) + 1 }) : `Fallback ${Number(suffix) + 1}`;
+    if (kind === 'reviewer') return localize ? fmt('Reviewer · {name}', { name: suffix }) : `Reviewer · ${suffix}`;
+    if (kind === 'subagent') return localize ? fmt('Subagent · {name}', { name: suffix }) : `Subagent · ${suffix}`;
+    return role ? String(role) : localize ? tx('Model') : 'Model';
 }
 
 /** A typed API key refusal's words (a wait's `refusal_code`, a fallback's `cause`); '' for any other code. */
@@ -208,16 +208,19 @@ function pendingChoice(row) {
 
 function competingChoiceWords(row, choice) {
     const failure = choice.failure;
-    if (failure?.declined && !choice.persisted) return '';
-    if (choice.sending) return SENDING_CHOICE;
+    if (failure?.declined && !choice.persisted) return null;
+    if (choice.sending) return () => tx(SENDING_CHOICE);
     const saved = savedFor(row, choice.body.request_id, choice.persisted);
     const refused = failure?.winnerId || failure?.refused;
-    return [refused ? CHOICE_NOT_ACCEPTED : saved == null && 'Your choice is unconfirmed.',
+    const lines = [refused ? CHOICE_NOT_ACCEPTED : saved == null && 'Your choice is unconfirmed.',
         saved === true && 'Your choice was saved in Settings.',
         saved === false && !refused && 'Your choice was not saved in Settings.',
-        refused && saved === null && 'Its Settings save is unconfirmed.',
-        refused && !failure.winnerId && failure.message].filter(Boolean).join(' ');
+        refused && saved === null && 'Its Settings save is unconfirmed.'].filter(Boolean);
+    const detail = refused && !failure.winnerId && failure.message;
+    return lines.length || detail ? () => [...lines.map((line) => tx(line)), noticeWords(detail)].filter(Boolean).join(' ') : null;
 }
+
+const noticeWords = (words) => (typeof words === 'function' ? words() : words);
 
 /** The live row owns what's owed; a POST failure speaks only for its own request and observed revision. */
 function decisionView(taskId, row, view) {
@@ -245,8 +248,8 @@ function decisionView(taskId, row, view) {
     const competing = pending && choice && pending.request_id !== choice.body.request_id
         && choice.body.request_id !== row.applied_request_id
         && (winnerId ? pending.request_id === winnerId : pending.revision === choice.body.revision)
-        ? competingChoiceWords(row, choice) : '';
-    const earlier = notSent && pending?.revision === row.revision ? notSent : competing;
+        ? competingChoiceWords(row, choice) : null;
+    const earlier = notSent && pending?.revision === row.revision ? () => tx(notSent) : competing;
     const warning = ((unconfirmed && saved === true) || currentFailure?.winnerId ? '' : currentFailure?.message) || view.error;
     return { pending, repeat, sent, sending, warning, saveWords, withheld, notSent, earlier, retryingEarlier: earlier && same && sending };
 }
@@ -277,6 +280,35 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
     let roomActivities = new Map(), roomMembers = new Map();
     const reviewPortal = (taskId, row) => chatId === 1 && liveReviewWait(row)
         && getRecord(taskId, false)?.root?.dataset.portal === '1';
+
+    // Labels written once into a row's markup, said again when the interface language changes.
+    const STATIC_LABELS = [['[data-wait-change]', 'Change model or account'], ['[data-wait-retry]', 'Try again'],
+        ['[data-wait-persist-label]', 'Also save this role in Settings'], ['[data-wait-apply]', 'Apply to this task'],
+        ['[data-wait-repeat]', 'Retry request']];
+    // Another interface language: every mounted wait says its host words again in place. The owner's open
+    // picker, pending choice and checkboxes keep their state, and a resay reports no missing entry.
+    const say = (node, text) => {
+        if (!node || node.textContent === text) return false;
+        node.textContent = text;
+        return true;
+    };
+    const paintStatic = (node) => STATIC_LABELS.reduce((changed, [selector, english]) =>
+        say(node.querySelector(selector), tx(english)) || changed, false);
+    const resay = () => onDomWrite(() => withPassiveLookups(() => {
+        let changed = false;
+        if (destroyed) return changed;
+        for (const [taskId, task] of tasks) {
+            if (!task.host) continue;
+            changed = paintHostWords(task.host, task.terminalRefusal) || changed;
+            for (const view of task.views.values()) {
+                changed = paintStatic(view.node) || changed;
+                changed = updateView(taskId, view, view.row, true) || changed;
+            }
+        }
+        return changed;
+    }));
+    const languageWindow = typeof globalThis.window?.addEventListener === 'function' ? globalThis.window : null;
+    languageWindow?.addEventListener('ouro:language-changed', resay);
 
     function projectControls(taskId, task) {
         if (!inProject) return false;
@@ -343,6 +375,25 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         task.host = null;
     }
 
+    function paintHostWords(host, ref) {
+        const terminal = host.dataset.terminalConnectionRefusal === '1';
+        const label = tx(terminal ? 'Connection refusal' : 'Model access');
+        let changed = host.getAttribute('aria-label') !== label;
+        if (changed) host.setAttribute('aria-label', label);
+        if (terminal && ref) {
+            changed = say(host.querySelector('[data-wait-refusal-status]'), Number.isInteger(ref.status_code)
+                ? fmt('Refusing · HTTP {status}', { status: ref.status_code }) : tx('Refusing')) || changed;
+            if (ref.org_fixed === true) changed = say(host.querySelector('[data-wait-refusal-managed]'),
+                tx('Managed by your organization — contact your administrator.')) || changed;
+            else changed = say(host.querySelector('[data-terminal-refusal-settings]'), tx('Open Accounts and keys')) || changed;
+        } else if (!terminal) {
+            changed = say(host.querySelector('[data-wait-slot]'), tx(host.dataset.slotHeld === '1'
+                ? 'This task keeps its worker slot. Queued tasks may wait. Completed steps are kept.'
+                : 'Completed steps are kept. Continuation is available while Ouroboros remains running.')) || changed;
+        }
+        return changed;
+    }
+
     function paintTerminalRefusal(taskId, task, record) {
         const ref = task.terminalRefusal;
         const card = record || getRecord(taskId, false);
@@ -354,10 +405,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             task.host = getDoc().createElement('section');
             task.host.className = 'model-waits';
             task.host.dataset.terminalConnectionRefusal = '1';
-            task.host.setAttribute('aria-label', 'Connection refusal');
             card.timelineEl.before(task.host);
         }
-        const status = Number.isInteger(ref.status_code) ? `Refusing · HTTP ${ref.status_code}` : 'Refusing';
         const row = getDoc().createElement('div');
         row.className = 'model-wait-row';
         const head = getDoc().createElement('div');
@@ -367,7 +416,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         const badge = getDoc().createElement('span');
         badge.className = 'ui-status';
         badge.dataset.tone = 'warn';
-        badge.textContent = status;
+        badge.setAttribute('data-wait-refusal-status', '');
         head.append(title, badge);
         row.append(head);
         if (ref.words) {
@@ -379,7 +428,7 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         if (ref.org_fixed === true) {
             const note = getDoc().createElement('div');
             note.className = 'model-wait-meta';
-            note.textContent = 'Managed by your organization — contact your administrator.';
+            note.setAttribute('data-wait-refusal-managed', '');
             row.append(note);
         } else {
             const path = connectionSettingsPath(ref.connection_id) || 'accounts';
@@ -389,42 +438,46 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             btn.className = 'btn btn-default ui-hit-area';
             btn.type = 'button';
             btn.dataset.terminalRefusalSettings = path;
-            btn.textContent = 'Open Accounts and keys';
             btn.addEventListener('click', () => { void openSettings(path); });
             actions.append(btn);
             row.append(actions);
         }
         task.host.replaceChildren(row);
+        paintHostWords(task.host, ref);
         return true;
     }
 
-    function paintDecisionNotice(taskId, view, decision = decisionView(taskId, view.row, view)) {
+    function paintDecisionNotice(taskId, view, decision = decisionView(taskId, view.row, view), wordsOnly = false) {
         const { node, row } = view;
         const movedReview = reviewPortal(taskId, row);
         // A losing press is history; whether this exact editor is vouched for now is not.
         const unavailable = decision.withheld && !canSend(view) ? (movedReview
-            ? tr('model_wait.review_unconfirmed_project', 'Review status is unconfirmed. Check it in the project.')
-            : 'Status unavailable') : '';
+            ? tx('Review status is unconfirmed. Check it in the project.', 'model_wait.review_unconfirmed_project') : tx('Status unavailable')) : '';
         const outcome = unavailable ? '' : movedReview
-            ? tr('model_wait.review_earlier_project', 'Check its outcome in the project.') : 'Waiting for the task to apply it.';
-        const stateWords = decision.pending ? (unavailable ? 'Request accepted.' : movedReview
-            ? tr('model_wait.review_pending_project', 'Request accepted. Check its outcome in the project.')
-            : 'Request accepted; waiting for the task to apply it.') : decision.sending ? SENDING_CHOICE : '';
+            ? tx('Check its outcome in the project.', 'model_wait.review_earlier_project') : tx('Waiting for the task to apply it.');
+        const stateWords = decision.pending ? (unavailable ? tx('Request accepted.') : movedReview
+            ? tx('Request accepted. Check its outcome in the project.', 'model_wait.review_pending_project') : tx('Request accepted; waiting for the task to apply it.'))
+            : decision.sending ? tx(SENDING_CHOICE) : '';
         const notice = node.querySelector('[data-wait-notice]');
         const words = (decision.earlier
-            ? [decision.earlier, decision.pending.action === 'retry' ? 'Earlier accepted request: Try again.'
-                : 'Earlier accepted request:', decision.saveWords, outcome, decision.retryingEarlier ? 'Retrying the earlier request…'
-                : !unavailable && decision.repeat && 'Retry resends the earlier request.', decision.warning, unavailable]
-            : [decision.notSent, decision.saveWords, stateWords, decision.warning, unavailable]).filter(Boolean).join(' ');
-        if (notice.textContent !== words) notice.textContent = words;
+            ? [decision.earlier(), tx(decision.pending.action === 'retry' ? 'Earlier accepted request: Try again.' : 'Earlier accepted request:'),
+                tx(decision.saveWords), outcome, decision.retryingEarlier ? tx('Retrying the earlier request…')
+                    : !unavailable && decision.repeat && tx('Retry resends the earlier request.'), noticeWords(decision.warning), unavailable]
+            : [tx(decision.notSent), tx(decision.saveWords), stateWords, noticeWords(decision.warning), unavailable]).filter(Boolean).join(' ');
+        const changed = say(notice, words);
         const tone = decision.notSent || decision.earlier || decision.warning || unavailable ? 'warn' : 'neutral';
-        if (notice.dataset.tone !== tone) notice.dataset.tone = tone;
+        if (!wordsOnly && notice.dataset.tone !== tone) notice.dataset.tone = tone;
+        return changed;
     }
 
-    function updateView(taskId, view, row) {
-        view.row = row;
-        if (view.withheld?.revision < row.revision) view.withheld = null;
+    function updateView(taskId, view, row, wordsOnly = false) {
+        if (!wordsOnly) {
+            view.row = row;
+            if (view.withheld?.revision < row.revision) view.withheld = null;
+        }
         const node = view.node;
+        let changed = false;
+        const sayAt = (selector, text) => { changed = say(node.querySelector(selector), text) || changed; };
         const decision = decisionView(taskId, row, view);
         const pending = decision.sending || Boolean(decision.pending);
         const observesAccess = row.availability_observation !== 'unavailable';
@@ -446,53 +499,60 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         const membership = row.connection_profile === KIMI_CODE.profile;
         // The host's typed fact: the membership's usage window is spent. Its direct route watches no reset.
         const windowSpent = membership && row.refusal_code === 'subscription_window_exhausted';
-        node.querySelector('[data-wait-role]').textContent = modelWaitRoleLabel(row.role);
-        node.querySelector('[data-wait-reason]').textContent = windowSpent ? 'Membership usage limit reached'
-            : apiRefusal || modelWaitReasonLabel(reason, observesAccess);
-        // Amber only while the wait needs the owner (the host's revision-bound fact); a wait that goes on by itself is a
-        // quiet tray with a neutral sentence (docs/DESIGN.md "Status marks").
-        const owner = row.requires_owner_action === true;
-        if (node.dataset.owner !== (owner ? '1' : '0')) node.dataset.owner = owner ? '1' : '0';
-        node.querySelector('[data-wait-reason]').dataset.tone = owner ? 'warn' : 'neutral';
-        const model = parseModelSource(row.model).model || row.model;
+        sayAt('[data-wait-role]', modelWaitRoleLabel(row.role, true));
+        sayAt('[data-wait-reason]', tx(windowSpent ? 'Membership usage limit reached' : apiRefusal || modelWaitReasonLabel(reason, observesAccess)));
+        const route = parseModelSource(row.model);
         const key = routeConnectionId(row.model);
-        node.querySelector('[data-wait-model]').textContent = `${model || 'Model'} · ${keyOff || apiRefusal
-            ? (key ? connectionLabel(key) : apiProviderLabel(parseModelSource(row.model).source))
-            : windowSpent ? 'Kimi Code membership key' : !observesAccess ? 'Configured API access'
-                : row.credential_profile_id ? `Account: ${row.credential_profile_id}` : 'Auto rotation'}`;
+        const access = keyOff || apiRefusal ? (key ? connectionLabel(key) : apiProviderLabel(route.source))
+            : windowSpent ? tx('Kimi Code membership key') : !observesAccess ? tx('Configured API access')
+                : row.credential_profile_id ? fmt('Account: {id}', { id: row.credential_profile_id }) : tx('Auto rotation');
+        sayAt('[data-wait-model]', fmt('{model} · {access}', { model: route.model || row.model || tx('Model'), access }));
         const reset = row.reset_at ? new Date(row.reset_at) : null;
-        const known = reset && Number.isFinite(reset.getTime());
+        const at = reset && Number.isFinite(reset.getTime()) ? reset.toLocaleString() : '';
         // The organization's Supervisor (deployment_policy, projected on every served row) is never switched here:
         // no branch offers another model or a key its Accounts row cannot turn back on.
         const managed = row.managed === true;
-        node.querySelector('[data-wait-reset]').textContent = ((keyOff
-            ? `This ${membership ? 'membership' : 'API'} key is turned off or removed in Accounts. ${managed ? 'Retry once it is back, or stop.'
-                : 'Turn it back on, choose another model, or stop.'}` : apiRefusal
-            ? (managed ? 'Retry after access is restored, or stop.' : 'Check the key or billing in Accounts, then try again, change model, or stop.') : windowSpent
-            ? `${known ? `The limit resets ${reset.toLocaleString()}.` : 'Reset time not reported; check it in Kimi Code Console.'} Try again after the reset, ${managed ? '' : 'choose another model, '}or stop.`
-            : !observesAccess
-            ? `Automatic access checks are unavailable. Retry after access is restored, ${managed ? '' : 'choose another model, '}or stop.`
-            : remoteSignIn ? 'Sign in on the remote computer, then retry here.' : (mixed
-            ? 'Some accounts need sign-in; others are waiting for quota. ' : '') + (pool
-            ? `No account can serve this model now. ${known ? `The engine reported a reset at ${reset.toLocaleString()}; availability is unconfirmed.` : 'The reset time is not known.'}`
-            : quotaClock ? (known ? `Quota resets ${reset.toLocaleString()}.` : 'Quota reset time is not known.') : ''))
-            + (managed ? ' Your organization sets this model; only its administrator changes it.' : '')).trim();
+        const resetWords = keyOff ? tx(membership
+            ? (managed ? 'This membership key is turned off or removed in Accounts. Retry once it is back, or stop.'
+                : 'This membership key is turned off or removed in Accounts. Turn it back on, choose another model, or stop.')
+            : (managed ? 'This API key is turned off or removed in Accounts. Retry once it is back, or stop.'
+                : 'This API key is turned off or removed in Accounts. Turn it back on, choose another model, or stop.'))
+            : apiRefusal ? tx(managed ? 'Retry after access is restored, or stop.'
+                : 'Check the key or billing in Accounts, then try again, change model, or stop.')
+            : windowSpent ? [at ? fmt('The limit resets {at}.', { at }) : tx('Reset time not reported; check it in Kimi Code Console.'),
+                tx(managed ? 'Try again after the reset, or stop.' : 'Try again after the reset, choose another model, or stop.')].filter(Boolean).join(' ')
+                : !observesAccess ? tx(managed ? 'Automatic access checks are unavailable. Retry after access is restored, or stop.'
+                    : 'Automatic access checks are unavailable. Retry after access is restored, choose another model, or stop.')
+                    : remoteSignIn ? tx('Sign in on the remote computer, then retry here.') : [
+                        mixed && tx('Some accounts need sign-in; others are waiting for quota.'),
+                        pool ? (at ? fmt('No account can serve this model now. The engine reported a reset at {at}; availability is unconfirmed.', { at })
+                            : tx('No account can serve this model now. The reset time is not known.'))
+                            : quotaClock && (at ? fmt('Quota resets {at}.', { at }) : tx('Quota reset time is not known.')),
+                    ].filter(Boolean).join(' ');
+        sayAt('[data-wait-reset]', [resetWords, managed && tx('Your organization sets this model; only its administrator changes it.')]
+            .filter(Boolean).join(' '));
+        // Only a proved quota window is a quota reset; other waits name the access to restore.
+        if (timed) sayAt('[data-wait-auto-label]', tx(quota ? 'Continue automatically when quota resets' : 'Continue automatically when access is restored'));
+        if (reason === 'auth' && observesAccess) sayAt('[data-wait-login]', tx(remoteSignIn ? 'Remote sign-in' : 'Sign in again'));
+        sayAt('[data-wait-settings]', tx(mixedWait || keyOff || apiRefusal ? 'Accounts' : 'Settings'));
+        changed = paintDecisionNotice(taskId, view, decision, wordsOnly) || changed;
+        if (wordsOnly) {
+            sayAt('[data-wait-scope]', tx(view.scopeWords || ''));
+            return changed;
+        }
+        // Amber only while the host's revision-bound fact says the owner needs to act.
+        const owner = row.requires_owner_action === true;
+        if (node.dataset.owner !== (owner ? '1' : '0')) node.dataset.owner = owner ? '1' : '0';
+        node.querySelector('[data-wait-reason]').dataset.tone = owner ? 'warn' : 'neutral';
         node.querySelector('[data-wait-change]').hidden = managed;
         if (managed) node.querySelector('[data-wait-picker]').hidden = true;
         const automatic = node.querySelector('[data-wait-auto]');
         automatic.parentElement.hidden = !timed;
-        // Only a proved quota window is a quota reset; mixed, pool and unconfirmed waits name the access
-        // that has to be restored. For every row the old engine produced this says exactly what it said before.
-        node.querySelector('[data-wait-auto-label]').textContent = quota
-            ? 'Continue automatically when quota resets' : 'Continue automatically when access is restored';
         const requested = decision.pending || (decision.sending ? decision.sent : null);
         automatic.checked = pending && requested?.action === 'auto_continue'
             ? requested.auto_continue : row.auto_continue !== false;
         const auth = node.querySelector('[data-wait-login]');
         auth.hidden = reason !== 'auth' || !observesAccess;
-        if (!auth.hidden) auth.textContent = remoteSignIn ? 'Remote sign-in' : 'Sign in again';
-        node.querySelector('[data-wait-settings]').textContent = mixedWait || keyOff || apiRefusal ? 'Accounts' : 'Settings';
-        paintDecisionNotice(taskId, view, decision);
         node.querySelector('[data-wait-repeat]').hidden = !decision.repeat;
         node.querySelectorAll('button, input, select').forEach((el) => { el.disabled = pending; });
         node.querySelector('[data-wait-repeat]').disabled = decision.sending;
@@ -508,11 +568,11 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         persist.disabled = pending || taskOnlyLocal || ownModel;
         if (taskOnlyLocal || ownModel) persist.checked = false;
         const keepsTier = (row.role === 'main' || row.role === 'reviewer:main') && persist.checked && !persist.disabled;
-        node.querySelector('[data-wait-scope]').textContent = ownModel
-            ? 'This changes this work\'s model only; a room\'s own model is set in its composer.' : taskOnlyLocal
+        view.scopeWords = ownModel ? 'This changes this work\'s model only; a room\'s own model is set in its composer.' : taskOnlyLocal
             ? 'Local applies to all fallbacks in Settings. This change is task-only; edit Models for a permanent change.'
-            : keepsTier ? MAIN_KEEPS_TIER
-            : row.review_operation ? 'This role changes for this review operation.' : 'This role changes until the task ends.';
+            : keepsTier ? MAIN_KEEPS_TIER : row.review_operation ? 'This role changes for this review operation.'
+                : 'This role changes until the task ends.';
+        sayAt('[data-wait-scope]', tx(view.scopeWords));
     }
 
     // Keep the exact wait's ending for a POST that settles after its view is removed.
@@ -550,7 +610,6 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             if (!task.host) {
                 task.host = getDoc().createElement('section');
                 task.host.className = 'model-waits';
-                task.host.setAttribute('aria-label', 'Model access');
                 task.host.innerHTML = '<div data-wait-rows></div><div class="model-wait-footnote" data-wait-slot></div>';
                 // The System door can hold the entire section rather than one editor.
                 waitNotices.set(task.host, () => {
@@ -582,9 +641,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             updateView(taskId, view, row);
         }
         projectControls(taskId, task);
-        task.host.querySelector('[data-wait-slot]').textContent = active.some((row) => row.worker_slot_held === true)
-            ? 'This task keeps its worker slot. Queued tasks may wait. Completed steps are kept.'
-            : 'Completed steps are kept. Continuation is available while Ouroboros remains running.';
+        task.host.dataset.slotHeld = active.some((row) => row.worker_slot_held === true) ? '1' : '0';
+        paintHostWords(task.host);
         syncPhase(taskId, { waiting: true, ownerAction: active.some((row) => row.requires_owner_action === true) });
         return true;
     }
@@ -693,8 +751,8 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
             if (!declined) persisted(failure.saved);
             request.failure = { reason, declined, winnerId: winner && winner.request_id !== body.request_id ? winner.request_id : '',
                 refused: failure.applied === false && (reason === 'main_binding_invalid' || (error?.status >= 400 && error.status < 500)),
-                message: reason === 'mailbox_write_failed' ? 'Delivery to the task could not be confirmed.'
-                    : reason === 'stale_model_wait' ? 'This wait has changed. Check its current state before trying again.'
+                message: reason === 'mailbox_write_failed' ? () => tx('Delivery to the task could not be confirmed.')
+                    : reason === 'stale_model_wait' ? () => tx('This wait has changed. Check its current state before trying again.')
                         : String(error?.message || error),
                 revision: observed ? latest.revision : body.revision, retry: !observed && !declined,
             };
@@ -757,16 +815,17 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
         node.innerHTML = `<div class="model-wait-heading"><strong data-wait-role></strong><span class="ui-status" data-tone="neutral" data-wait-reason></span></div>
             <div class="model-wait-meta" data-wait-model></div><div class="model-wait-meta" data-wait-reset></div>
             <label class="model-wait-auto"><input class="ui-checkbox" type="checkbox" data-wait-auto> <span data-wait-auto-label></span></label>
-            <div class="model-wait-actions"><button class="btn btn-default" type="button" data-wait-change>Change model or account</button>
-                <button class="btn btn-default" type="button" data-wait-login>Sign in again</button>
-                <button class="btn btn-default" type="button" data-wait-retry>Try again</button>
-                <button class="btn btn-default" type="button" data-wait-settings>Settings</button></div>
+            <div class="model-wait-actions"><button class="btn btn-default" type="button" data-wait-change></button>
+                <button class="btn btn-default" type="button" data-wait-login></button>
+                <button class="btn btn-default" type="button" data-wait-retry></button>
+                <button class="btn btn-default" type="button" data-wait-settings></button></div>
             <div class="model-wait-picker" data-wait-picker hidden>${modelRolesHost(editorId)}
-                <label class="model-wait-auto" data-wait-persist-offer><input class="ui-checkbox" type="checkbox" data-wait-persist> Also save this role in Settings</label>
-                <div class="model-wait-actions"><button class="btn btn-default" type="button" data-wait-apply disabled>Apply to this task</button>
+                <label class="model-wait-auto" data-wait-persist-offer><input class="ui-checkbox" type="checkbox" data-wait-persist> <span data-wait-persist-label></span></label>
+                <div class="model-wait-actions"><button class="btn btn-default" type="button" data-wait-apply disabled></button>
                     <span class="model-wait-meta" data-wait-scope></span></div></div>
             <div class="model-wait-notice ui-status" data-wait-notice role="status" aria-live="polite"></div>
-            <button class="btn btn-default" type="button" data-wait-repeat hidden>Retry request</button>`;
+            <button class="btn btn-default" type="button" data-wait-repeat hidden></button>`;
+        paintStatic(node);
         waitNotices.set(node, () => { if (view.withheld) paintDecisionNotice(taskId, view); });
         node.querySelector('[data-wait-auto]').addEventListener('change', (event) => {
             void submit(taskId, view, 'auto_continue', { auto_continue: event.target.checked });
@@ -924,6 +983,9 @@ export function createModelWaitController({ chatId, getRecord, onDomWrite = (fn)
                 if (task.finished && !records.has(id)) { clearViews(task); tasks.delete(id); }
             }
         },
-        destroy() { destroyed = true; readAbort.abort(); for (const task of tasks.values()) clearViews(task); tasks.clear(); },
+        destroy() {
+            languageWindow?.removeEventListener('ouro:language-changed', resay);
+            destroyed = true; readAbort.abort(); for (const task of tasks.values()) clearViews(task); tasks.clear();
+        },
     };
 }

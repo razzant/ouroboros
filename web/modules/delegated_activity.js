@@ -31,7 +31,7 @@
 // line (promote/human false). Consecutive silent rows of one run read as one row.
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, plainActivityText, renderMarkdown } from './utils.js';
 import { taskSourceDownloadUrl } from './api_client.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 
 const RECENT_TECHNICAL = 24;
 // A silent stretch row lists every folded observation's source; past this many the
@@ -493,7 +493,8 @@ function gapLine(gap, activity, journalRetryable) {
         return "Not all of this run's events are shown: its journal can no longer be read, so waiting again will not show the rest. The run's result is reported separately.";
     }
     if (gap.retryable === true) {
-        return `Not all of this run's events are shown yet: the engine could not read its journal. ${gap.final ? 'Another wait on the run tries again.' : "The rest is read at the run's next advance or its end."}`;
+        return `${tx("Not all of this run's events are shown yet: the engine could not read its journal.")} ${tx(gap.final
+            ? 'Another wait on the run tries again.' : "The rest is read at the run's next advance or its end.")}`;
     }
     const span = spanText(gap.after_seq, gap.through_seq);
     if (gap.final) {
@@ -553,7 +554,8 @@ function sourceHtml(activity, { compact = false, journalRetryable, slices = [act
     const availability = source.retained === false
         ? ` (retention failed; ${lost})`
         : typeof journalRetryable === 'boolean' ? ` (${lost})` : '';
-    return escapeHtml(`${compact ? range : `Source: run ${activity.run_id} ${range}`}${availability}`);
+    const citation = compact ? range : fmt('Source: run {run} {range}', { run: activity.run_id, range });
+    return escapeHtml(citation + availability);
 }
 
 function sourcesHtml(sources, journalRetryable) {
@@ -565,7 +567,14 @@ function sourcesHtml(sources, journalRetryable) {
     }
     const compact = originals.size > 1;
     const lines = [...originals.values()].map((slices) => sourceHtml(slices[0], { compact, slices, journalRetryable }));
-    return `${compact ? 'Full sources: ' : ''}${lines.join(' · ')}`;
+    return `${compact ? `${escapeHtml(tx('Full sources:'))} ` : ''}${lines.join(' · ')}`;
+}
+
+// Translations can move the link, but cannot change it or introduce HTML.
+function sourceSentence(template, link) {
+    const translated = fmt(template);
+    const text = translated.split('{source}').length === 2 ? translated : template;
+    return escapeHtml(text).replace('{source}', () => link);
 }
 
 /** Headline of one projected row. */
@@ -582,12 +591,12 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     // problem names its actor in its own line.
     const named = new Set(view.parts.filter(({ part }) => part.kind !== 'problem').map(({ part }) => part.actor)).size > 1;
     const actor = ({ part }) => (named ? `<span class="chat-delegated-actor">${escapeHtml(actorLabel(part.actor))}</span>` : '');
-    const full = sourceLink(activity, 'open the full source');
+    const full = sourceLink(activity, tx('open the full source'));
     // A truncated preview already ends in the shared omission note (length included);
     // the row adds where the whole text is, one click away. A complete text replacing its streamed draft says so when they differ; the
     // row's source holds the draft.
     const notes = (shown) => {
-        const draft = sourceLink(activity, 'the full source');
+        const draft = shown.updated && sourceLink(activity, tx('the full source'));
         return [...(shown.pieces || [shown]).map((piece, index) => {
             const out = [];
             if (piece.continued && !index) out.push('Continues an utterance whose beginning is shown above.');
@@ -596,18 +605,20 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
             if (shown.abandoned && !index) out.push('Abandoned: the executor never completed these words.');
             const whole = piece.part.truncated || piece.beyondPreview;
             const from = piece.from || shown.from;
-            const own = from && from !== activity ? sourceLink(from, 'open the full source') : full;
-            const where = whole ? (own ? `Read it whole: ${own}.` : escapeHtml(unlinked(activity, "The run's journal holds it whole.",
-                'The rest of it can no longer be read.', 'The rest of it was not read yet.', view.journalRetryable))) : '';
+            const own = whole && from && from !== activity ? sourceLink(from, tx('open the full source')) : full;
+            const where = whole ? (own ? sourceSentence('Read it whole: {source}.', own) : escapeHtml(tx(unlinked(activity, "The run's journal holds it whole.",
+                'The rest of it can no longer be read.', 'The rest of it was not read yet.', view.journalRetryable)))) : '';
             return out.length || whole ? `<div class="chat-delegated-note">${[escapeHtml(out.join(' ')), where].filter(Boolean).join(' ')}</div>` : '';
-        }), shown.updated ? `<div class="chat-delegated-note">Updated. ${draft ? `The streamed draft is in ${draft}.` : escapeHtml(unlinked(activity,
-            "The streamed draft stays on the run's journal.", 'The streamed draft can no longer be read.', 'The streamed draft was not read yet.', view.journalRetryable))}</div>` : '',
+        }), shown.updated ? `<div class="chat-delegated-note">${escapeHtml(tx('Updated.'))} ${draft
+            ? sourceSentence('The streamed draft is in {source}.', draft) : escapeHtml(tx(unlinked(activity,
+                "The streamed draft stays on the run's journal.", 'The streamed draft can no longer be read.', 'The streamed draft was not read yet.', view.journalRetryable)))}</div>` : '',
         ].join('');
     };
     const text = (shown) => (shown.text ? renderMarkdown(shown.text, { inlineHeadingBreaks: true }) : '');
     const html = [];
     if (view.superseded) {
-        html.push(`<div class="chat-delegated-note">${escapeHtml(`The exact read of ${spanText(activity.after_seq, activity.through_seq)} failed here (${activity.source.reason}); a later row shows those exact events.`)}</div>`);
+        html.push(`<div class="chat-delegated-note">${escapeHtml(fmt('The exact read of {range} failed here ({reason}); a later row shows those exact events.',
+            { range: spanText(activity.after_seq, activity.through_seq), reason: activity.source.reason }))}</div>`);
     }
     for (const shown of view.parts) {
         const message = `<div class="chat-delegated-message">${actor(shown)}${text(shown)}${notes(shown)}</div>`;
@@ -622,7 +633,8 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     }
     const thinking = view.parts.filter((shown) => shown.part.kind === 'thinking');
     if (thinking.length) {
-        html.push(`<details class="chat-delegated-thinking"><summary>Thinking${thinking.length > 1 ? ` (${thinking.length})` : ''}</summary>${thinking.map((shown) => `<div class="chat-delegated-thought">${actor(shown)}${text(shown)}${notes(shown)}</div>`).join('')}</details>`);
+        const count = thinking.length > 1 ? ` (${thinking.length})` : '';
+        html.push(`<details class="chat-delegated-thinking"><summary>${escapeHtml(tr('task.progress.thinking', 'Thinking'))}${count}</summary>${thinking.map((shown) => `<div class="chat-delegated-thought">${actor(shown)}${text(shown)}${notes(shown)}</div>`).join('')}</details>`);
     }
     const technical = view.stretch || view.technical;
     const counts = countsLine(technical);
@@ -634,7 +646,8 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     }
     // A window the engine's refusal left provisional says so in its gap line; the window itself is in Expand.
     if (activity.source?.provisional && !view.superseded && typeof activity.source.retryable !== 'boolean') {
-        html.push(`<div class="chat-delegated-gap">${escapeHtml(`Bounded timeline window shown meanwhile: the exact read failed (${activity.source.reason}).`)}</div>`);
+        html.push(`<div class="chat-delegated-gap">${escapeHtml(fmt('Bounded timeline window shown meanwhile: the exact read failed ({reason}).',
+            { reason: activity.source.reason }))}</div>`);
     }
     for (const gap of view.gaps) {
         html.push(`<div class="chat-delegated-gap${gap.final ? ' chat-delegated-final' : ''}">${escapeHtml(gapLine(gap, activity, view.journalRetryable))}</div>`);
@@ -653,7 +666,8 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
         // The range and code of a refused journal, quiet here beside the source (which may already name the code).
         for (const gap of view.gaps.filter((row) => typeof row.retryable === 'boolean')) {
             const code = gap.reason === activity.source?.reason ? '' : ` (${gap.reason})`;
-            html.push(`<div class="chat-delegated-note">${escapeHtml(`Not read: ${spanText(gap.after_seq, gap.through_seq)}${code}.`)}</div>`);
+            html.push(`<div class="chat-delegated-note">${escapeHtml(fmt('Not read: {range}{code}.',
+                { range: spanText(gap.after_seq, gap.through_seq), code }))}</div>`);
         }
         // Words shown here from later records (joined draft pieces; a complete text and the draft it
         // replaced) keep those records' sources one click away, though their own rows folded.
@@ -717,8 +731,8 @@ export function appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, 
         return { timelineUpdate: 'duplicate-skip', patchIndex: -1 };
     }
     const item = {
-        phase: summary.phase || 'working', headline: headline || 'Update',
-        fullHeadline: summary.fullHeadline || headline || 'Update',
+        phase: summary.phase || 'working', headline: headline || tx('Update'),
+        fullHeadline: summary.fullHeadline || headline || tx('Update'),
         body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
         fullRef: '', truncated: false, receipt: false, ts: ts || '', sourceTs: rawTs, count: 1,
         dedupeKey: syntheticKey, lineKey: `line-${Date.now()}-${Math.random().toString(16).slice(2)}`,

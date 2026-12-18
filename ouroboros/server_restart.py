@@ -16,12 +16,12 @@ from typing import Any, Dict
 
 # The engine-pin teardown's modules, bound while this generation's checkout is on disk: a restore lands an older tree
 # before the restart, and a first import then would read it (``_stop_owned_daemon_for_new_pin``).
-from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, remote_engines,
+from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, host_notice, remote_engines,
                        store_switch)
 from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
-    restart_gate_line,
+    restart_notice,
 )
 from ouroboros.store_switch import capture_history_handoff, restart_preflight
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -278,14 +278,16 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
             # named a task that was never running; saved work returns after it.
             held = _owner_restart_held_count(ctx)
             returning = len(_LAST_RETURNING)
-            notice = ("Stopping active task. New settings apply to the next message."
-                      if stopped_task_ids else "New settings apply to the next message.")
+            parts = [{"template": "Stopping active task. New settings apply to the next message."
+                      if stopped_task_ids else "New settings apply to the next message."}]
             if returning:
-                notice += f" {returning} task{'' if returning == 1 else 's'} will continue after the restart."
+                parts.append({"template": ("{n} task" if returning == 1 else "{n} tasks") + " will continue after the restart.",
+                              "values": {"n": returning}})
             if held:
-                notice += (f" {held} queued task{'' if held == 1 else 's'} held until you resume "
-                           f"{'it' if held == 1 else 'them'}.")
-            reply(notice, "")
+                parts.append({"template": "{n} queued task held until you resume it." if held == 1 else
+                              "{n} queued tasks held until you resume them.", "values": {"n": held}})
+            notice, said = host_notice.composed("restart_work", parts)
+            reply(notice, "", said)
     except Exception:
         log.warning("Failed to send owner restart stop notice; continuing restart", exc_info=True)
     _request_restart_exit(owner=True)
@@ -641,17 +643,14 @@ def _noticed_bootstrap(safe_restart_fn):
             headline = (str(msg).splitlines() or ["no detail"])[0]
             kept = headline.partition(": ")[2]  # after "Failed checkout <branch>"
             # One phrase; Git's headline (its commit, branch and blocked paths) is the notice's detail.
-            text = ("Startup fell back to the recovery point: the working branch did not pass its import test and "
-                    "keeps that code for repair." if fell_back
-                    else "Startup kept the current files to protect local changes." if kept.startswith("Reset blocked (")
-                    else "Startup could not prepare this code.")
             try:
-                from ouroboros.host_notice import fields
+                from ouroboros.host_notice import fields, fixed_source
                 from supervisor.message_bus import notification_chat_route, send_with_budget
                 from supervisor.state import load_state
 
                 owner_chat = notification_chat_route(load_state().get("owner_chat_id"))
                 if owner_chat is not None:
+                    text = fixed_source("startup_bootstrap", 2 if fell_back else int(kept.startswith("Reset blocked (")))
                     send_with_budget(owner_chat, text, role="system", system_type="startup_notice",
                                      progress_meta=fields("startup_bootstrap", details=headline))
             except Exception:
@@ -789,8 +788,10 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
         return  # preparation/delivery stays executable until this host consumes the exact ready event
     st = ctx.load_state()
     if st.get("owner_chat_id"):
-        notice = f"♻️ Restart requested by agent: {evt.get('reason')}" + restart_gate_line(ctx.REPO_DIR, ctx.DRIVE_ROOT)
-        ctx.send_with_budget(int(st["owner_chat_id"]), notice, role="system", system_type="restart_notice")
+        notice, said = restart_notice(ctx.REPO_DIR, ctx.DRIVE_ROOT, "restart_requested", "Restart requested by agent: {reason}",
+                                     reason=evt.get("reason"))
+        ctx.send_with_budget(int(st["owner_chat_id"]), notice, role="system", system_type="restart_notice",
+                             progress_meta=said)
     from ouroboros.config import get_restart_drain_max_sec
 
     max_wait = get_restart_drain_max_sec()
@@ -808,11 +809,10 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
         if st.get("owner_chat_id"):
             # The owner reads how many tasks it waits for; their ids belong to the log.
             log.info("Restart drain waits for %s", ", ".join(sorted(live)))
-            ctx.send_with_budget(
-                int(st["owner_chat_id"]),
-                f"⏳ Restart drain: waiting up to {max_wait}s for {len(live)} running "
-                f"task{'' if len(live) == 1 else 's'} to finish.",
-                role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_drain", f"Restart drain: waiting up to {{max_wait}}s for {{n}} running task{'' if len(live) == 1 else 's'} to finish.",
+                                           max_wait=max_wait, n=len(live))
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"⏳ {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     server._perform_supervisor_restart(
         ctx, restart_reason=str(evt.get("reason") or "agent_restart_request"),
@@ -874,10 +874,9 @@ def _perform_supervisor_restart(server,
     if evolution_restart and not claim:
         release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_receipt_missing")
         if st.get("owner_chat_id"):
-            ctx.send_with_budget(
-                int(st["owner_chat_id"]),
-                "🧬 Restart cancelled: the exact evolution restart receipt is missing.",
-                role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_receipt_missing", "Restart cancelled: the exact evolution restart receipt is missing.")
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     if claim:
         from supervisor.evolution_lifecycle import check_evolution_authority
@@ -891,11 +890,10 @@ def _perform_supervisor_restart(server,
         if not authority.get("ok"):
             release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_authority_changed")
             if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "🧬 Restart cancelled: evolution authority changed "
-                    f"({authority.get('reason') or 'unknown'}).",
-                    role="system", system_type="restart_notice")
+                body, said = host_notice.phrase("restart_authority_changed", "Restart cancelled: evolution authority changed ({reason}).",
+                                                reason=authority.get('reason') or 'unknown')
+                ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                     progress_meta=said)
             return
         expected_sha = str(claim.get("commit_sha") or "")
         try:
@@ -916,11 +914,9 @@ def _perform_supervisor_restart(server,
         if not expected_sha or head != serving_sha or not clean:
             release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "evolution_checkout_changed")
             if st.get("owner_chat_id"):
-                ctx.send_with_budget(
-                    int(st["owner_chat_id"]),
-                    "🧬 Restart cancelled: the live checkout no longer matches "
-                    "the exact reviewed evolution commit.",
-                    role="system", system_type="restart_notice")
+                body, said = host_notice.phrase("restart_checkout_changed", "Restart cancelled: the live checkout no longer matches the exact reviewed evolution commit.")
+                ctx.send_with_budget(int(st["owner_chat_id"]), f"🧬 {body}", role="system", system_type="restart_notice",
+                                     progress_meta=said)
             return
     restart = server.body_adoption.bind_restart(ctx.safe_restart, ctx.DRIVE_ROOT, restart_reason)
     with capture_history_handoff() as handoff:
@@ -937,7 +933,9 @@ def _perform_supervisor_restart(server,
         except Exception:
             server.log.debug("Failed to pause evolution after blocked agent restart", exc_info=True)
         if st.get("owner_chat_id"):
-            ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ Restart skipped: {msg}", role="system", system_type="restart_notice")
+            body, said = host_notice.phrase("restart_skipped", "Restart skipped: {message}", message=msg)
+            ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ {body}", role="system", system_type="restart_notice",
+                                 progress_meta=said)
         return
     try:
         _finish_supervisor_restart(server, ctx)

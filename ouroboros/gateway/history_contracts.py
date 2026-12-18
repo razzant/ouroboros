@@ -275,6 +275,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     row_address: str
     reply_excerpt_disabled: bool
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
+    reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal
     row_client_message_id: str  # a row's own saved name (outgoing rows; host-fact ingress such as a call's opening); on an outgoing row, the same as its client_message_id
     reply_to: ChatReplyReference
     relay: Dict[str, Any]

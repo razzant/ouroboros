@@ -385,26 +385,37 @@ _LOW_START_WHY = {
 }
 
 
-def low_start_line(plan, mode, task_id):
-    """The owner's Main line for a fresh start of an integrating focus that the window took from my human's Max
-    (to Low, temporarily, or to Nano where protected words leave the Low frame no room), named in the mode
-    it got, by its Max room's cause (``memory_floor.lowered_cause``: memory, what the request itself carries, or the
-    route). Its Max room exists only on the owner's Max with a known window. No numbers: the task's own facts keep
-    them. "" for every other start: a held start, a delegated child or nanny, the owner's Low or Nano, an unknown
-    window."""
-    receipt = (plan.projection(mode).memory_facts or {}) if plan is not None else {}
+def _low_start_notice(receipt, mode, task_id, model):
+    """English and notice for an integrating start lowered from the owner's Max; numbers stay in the task facts."""
+    from ouroboros.host_notice import context_mode_term, phrase
+
     room = receipt.get("max_room")
     if receipt.get("role") in DELEGATED_FOCUS_ROLES:
-        return ""
+        return "", {}
     if mode == "low" and receipt.get("first_contact_preference") == "maps":  # lowered by a recorded refusal: no Max room
-        return (f"Task {task_id} runs in Low for now, not in your Max: {FIRST_SEND_REFUSED}; my memory keeps every "
-                "telling and the body map stands at its parts and addresses. Your setting stays Max.")
-    if not isinstance(room, dict) or room.get("cause") not in ("crowded", "route"):
-        return ""
-    ran = "Nano" if mode == "nano" else "Low"  # protected words the Low frame could not hold beside its reply reserve
-    why = _LOW_START_WHY[floor.lowered_cause(room)].format(model=str(getattr(plan, "model", "") or "") or "this route")
-    return (f"Task {task_id} runs in {ran} for now{floor.REQUIRED_BOOK_WHOLE if room.get('book_required') else ''}, not "
-            f"in your Max: {why}{'; Low did not fit either' if ran == 'Nano' else ''}. Your setting stays Max.")
+        code, values = "low_start_refusal", {}
+        template = ("Task {task_id} runs in {ran} for now, not in your {wanted}: " + FIRST_SEND_REFUSED
+                    + "; my memory keeps every telling and the body map stands at its parts and addresses. "
+                    "Your setting stays {wanted}.")
+    elif not isinstance(room, dict) or room.get("cause") not in ("crowded", "route"):
+        return "", {}
+    else:
+        code = "low_start"
+        why = _LOW_START_WHY[floor.lowered_cause(room)]
+        values = {"model": model} if model and "{model}" in why else {}
+        book = floor.REQUIRED_BOOK_WHOLE if room.get("book_required") else ""
+        template = ("Task {task_id} runs in {ran} for now" + book + ", not in your {wanted}: "
+                    + (why if values else why.replace("{model}", "this route"))
+                    + ("; {low} did not fit either" if mode == "nano" else "") + ". Your setting stays {wanted}.")
+    modes = {"ran": mode if mode == "nano" else "low", "wanted": "max", **({"low": "low"} if mode == "nano" else {})}
+    terms = {slot: context_mode_term(value) for slot, value in modes.items()}
+    return phrase(code, template, terms=terms, task_id=task_id, **{slot: term["text"] for slot, term in terms.items()}, **values)
+
+
+def low_start_line(plan, mode, task_id):
+    """English for the Low-start notice; empty when the capture owes none."""
+    receipt = (plan.projection(mode).memory_facts or {}) if plan is not None else {}
+    return _low_start_notice(receipt, mode, task_id, str(getattr(plan, "model", "") or ""))[0]
 
 
 def _work_room_levels(plan):
@@ -416,29 +427,22 @@ def _work_room_levels(plan):
 
 
 def low_start_episode(root, plan, mode, task_id, send):
-    """One Main line per open period of each cause (owner A, 07.11.2026, replacing 1B of 29.10; a period per cause by
-    the coordinator's option C, 22.11.2026). ``state/low_start_episode.json`` maps each open period's key to ``{since,
-    task, levels, room}``: ``memory`` for the installation, ``request:<model>``, ``route:<model>`` and
-    ``refusal:<model>`` (a recorded refusal of the first send) for the plan's model. A fresh start that the window took
-    from my human's Max (``low_start_line``) sends its line and opens its key's period only when that key has none open;
-    while it is open nothing more is sent for that key, and keys are independent, so a route start never silences the
-    memory line. A start that holds Max (it runs in Max, its room held, no delegated role) silently closes every open
-    period opened in its room (``room_id``) beside its work room (a root keeps two eighths, a chat turn or wake one);
-    the others stay open, so lines never alternate as the owner moves between rooms. A start with no Max room (a refused
-    first send on a route with no known window) records the same two from its receipt's room and its captured view, so a
-    later Max held there closes its period too. Every other start (a delegated child or nanny, the owner's Low or Nano,
-    an unknown window no refusal lowered, a held room in a lower mode, as a voice envelope fitted below Max) leaves the
-    file as it is. The single episode written before periods (a top-level ``since``) holds no period: the first lowered
-    start replaces it. Residual, by design: a period stays open until a start of its opener's room and kind holds Max (a
-    room that never starts again, or keeps starting crowded, keeps it open), so later starts of its cause send no line;
-    the work's own facts and task card always say Low and the cause. The file is rewritten under its lock in the
-    terminal outbox's failure domain; ``send`` runs inside that lock and a period opens only when it queued the line."""
+    """One Main line per open cause of fresh starts lowered from Max (owner A 07.11.2026 replaces 1B 29.10;
+    per-cause periods: coordinator option C 22.11). ``state/low_start_episode.json`` holds ``{since, task, levels,
+    room}`` per cause: ``memory`` install-wide, ``request:<model>``, ``route:<model>``, ``refusal:<model>`` per model.
+    Under its lock, ``send(line, meta)`` opens an absent period only upon terminal outbox enqueue; independent causes
+    can't silence each other. A Max start with a held room and no delegated role closes only periods from its room
+    and work-room level (root: two eighths, chat/wake: one). A refused first send without a Max room records these
+    from the receipt and captured view. Other starts (delegated, owner's Low/Nano, unlowered unknown window, or
+    a held room in an envelope fitted below Max) leave the file alone. A pre-period top-level ``since`` is replaced
+    at the first lowered start. A room that never holds Max again leaves its periods open; its own facts and card
+    still name Low and its cause."""
     receipt = (plan.projection(mode).memory_facts or {}) if plan is not None else {}
     room = receipt.get("max_room") or {}
     held = room.get("cause") == "held" and mode == "max" and receipt.get("role") not in DELEGATED_FOCUS_ROLES
     levels = int(room.get("levels") or 0)  # the start's work room in eighths of its window; 0: no Max room
     place = room["room_id"] if "room_id" in room else receipt.get("room_id")
-    line = low_start_line(plan, mode, task_id)
+    line, meta = _low_start_notice(receipt, mode, task_id, str(getattr(plan, "model", "") or ""))
     refused = receipt.get("first_contact_preference") == "maps"  # a period of its own, by model, like the route's
     cause = "refusal" if line and refused else floor.lowered_cause(room) if line else ""
     key = cause if cause == "memory" else f"{cause}:{str(getattr(plan, 'model', '') or '')}"
@@ -449,7 +453,7 @@ def low_start_episode(root, plan, mode, task_id, send):
             kept = {name: bit for name, bit in opened.items()
                     if not (bit.get("room") == place and int(bit.get("levels") or 1) == (levels or 1))}
             return kept if len(kept) < len(opened) else None
-        if key in opened or not send(line):
+        if key in opened or not send(line, meta):
             return None
         return {**opened, key: {"since": utc_now_iso(), "task": task_id, "levels": levels or _work_room_levels(plan),
                                 "room": place}}
@@ -694,12 +698,9 @@ def required_book_cause(usage, round_idx):
 
 def required_book_row(record, cause):
     """Project the saved cause using only host words, including after recovery."""
-    from ouroboros.host_notice import fields
+    from ouroboros.host_notice import fields, fixed_source
 
-    said = ("The next request, with the development handbook this task requires, does not fit this model's window"
-            + ("; it was not sent" if cause == "required_book_unsent" else "")
-            + ". The transcript and any files written so far are saved. "
-            + "If Continue is available, it starts a new episode of the saved work with this same requirement, and may still not fit.")
+    said = fixed_source("context_capacity", cause == "required_book_unsent")
     return {"text": said, "record": record,
             **fields("context_capacity", step="required_book", details=record.removeprefix("⚠️ "))}
 
