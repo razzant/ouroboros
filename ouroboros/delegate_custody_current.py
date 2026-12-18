@@ -51,9 +51,19 @@ _NUDGE = "delegate_run_nanny_nudge_injected"
 _ATTEMPTS = ("delegate_run_start_requested", "delegate_run_start_blocked", "delegate_run_configured_startup_fault")
 
 
+class _Parsed(dict):
+    """A row parsed from text for this decode alone: no reducer, cache or shared record holds it."""
+
+
+def _parsed(text):
+    facts = json_loads(text)
+    return _Parsed(facts) if type(facts) is dict else facts  # any other value fails in ``_decode`` as before
+
+
 def _decode(raw):
     from ouroboros.delegate_custody import RunCustody
-    raw = deepcopy(raw)  # Reducer mutations must not also mutate the comparison snapshot.
+    if type(raw) is not _Parsed:
+        raw = deepcopy(raw)  # Reducer mutations must not also mutate the comparison snapshot.
     entry = RunCustody(**{f.name: raw[f.name] for f in fields(RunCustody) if f.name in raw})
     entry.verified_source_ranges = [tuple(pair) for pair in entry.verified_source_ranges]
     entry.output_reader_receipts = tuple(tuple(pair) for pair in entry.output_reader_receipts)
@@ -323,16 +333,43 @@ def _any_of(*terms: str) -> str:
     return "run_id IN (" + " UNION ".join(f"SELECT run_id FROM custody_runs WHERE {term}" for term in terms) + ")"
 
 
-def health_runs(root, task_id: str = ""):
-    """The rows the context's delegated-run lines can name, in ONE read and ``run_id`` order:
+def _health_rows(root, task_id: str = "") -> Dict[str, str]:
+    """The rows the context's delegated-run lines can name, as text, in ONE read and ``run_id`` order:
     the reader's own runs, every held run (an undisposed patch is held) and every run whose
     output may be unread. A superset: the callers' own predicates decide, as over ``runs``."""
     terms, legacy, params = [HELD_WHERE, "unlikely(output_unread=1)"], f"state=? OR {_MAYBE_UNREAD}", (HELD,)
     if task_id:
         terms, legacy, params = ["task_id=?", *terms], f"task_id=? OR {legacy}", (str(task_id), HELD)
     with store.open_store(root, write=False) as txn:
-        raw = txn.custody_raw_rows(*_selected(txn, _any_of(*terms), legacy, params))
-    return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+        return txn.custody_raw_rows(*_selected(txn, _any_of(*terms), legacy, params))
+
+
+def health_runs(root, task_id: str = ""):
+    """Eager reference for selection and parity checks. Context builds use ``visit_health_runs``."""
+    return _decode_all({rid: json_loads(text) for rid, text in _health_rows(root, task_id).items()})
+
+
+def visit_health_runs(root, task_id: str, visit) -> int:
+    """Visit one decoded run at a time after one selected read. Return the row count (#4646).
+
+    Fresh JSON belongs to this reader alone; it needs no recursive copy. Preserve the full reader's
+    error order: the first JSON error, otherwise the first row conversion error. The caller must
+    wait for a successful return before publishing anything collected by ``visit``.
+    """
+    rows = _health_rows(root, task_id)
+    texts = iter(rows.items())
+    for run_id, text in texts:
+        facts = _parsed(text)
+        try:
+            entry = _decode(facts)
+        except Exception:  # saving the error in a local would retain these rows through its traceback
+            for _, later in texts:
+                json_loads(later)  # a later row's malformed JSON is the failure instead
+            raise
+        del facts
+        visit(run_id, entry)
+        del entry
+    return len(rows)
 
 
 def run(root, run_id: str):
