@@ -69,13 +69,14 @@ function bindReadState(container, path, read, needsRead = () => false, pendingWr
 }
 
 function bindSaveNotice(container, ctx, path, name) {
-    // Retire just this form's toast on its return, a new press or a superseding outcome.
-    let toast = null;
+    // A late notice can outlive its form. The toast stack owns its lifetime; a return to the same path can retire it.
     return (words) => {
-        if (toast?.isConnected) toast.dispose();
-        toast = words && ['danger', 'warn'].includes(words.tone) && (!container.isConnected || ctx.onScreen?.(path) === false)
-            ? showToast(fmt('{name}: {result}', { name: translateString(name), result: translateString(words.text) }), words.tone, { translate: false })
-            : null;
+        const stack = container.ownerDocument?.getElementById?.('toast-stack');
+        [...(stack?.children || [])].find((node) => node.dataset.modelSaveNotice === path)?.dispose();
+        if (words && ['danger', 'warn'].includes(words.tone) && (!container.isConnected || ctx.onScreen?.(path) === false)) {
+            const toast = showToast(fmt('{name}: {result}', { name: translateString(name), result: translateString(words.text) }), words.tone, { translate: false });
+            toast.dataset.modelSaveNotice = path;
+        }
     };
 }
 
@@ -116,8 +117,8 @@ function mountModels(container, { path, ctx }) {
         <section class="ui-card settings-card" data-setting-row="models:fallbacks">
             <div class="settings-card-head"><h3 class="settings-card-title">Fallback models</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
-                <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-fallback-add disabled>Add fallback</button></div>
-                <span class="ui-status" data-add-status role="status"></span></div>
+                <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-fallback-add disabled>Add fallback</button>
+                    <span class="ui-status" data-add-status role="status"></span></div></div>
             <p class="settings-card-lead">${escapeHtml(wordsOf('models:fallbacks').meta)}</p>
             <div class="settings-rows" data-models-fallbacks></div>
         </section>
@@ -245,7 +246,10 @@ function mountModels(container, { path, ctx }) {
     function revealReturnedStatus({ detail }) {
         const left = shownPath;
         shownPath = detail?.place === 'settings' ? detail.path || '' : '';
-        if (shownPath === path) notice();
+        // A direct link opens the parent and its child in one turn. Only the destination was on screen.
+        if (shownPath === path) queueMicrotask(() => {
+            if (mounted && ctx.onScreen?.(path) !== false) notice();
+        });
         // Only Back from an editor can move the list, and only by the distance needed to clear its fade.
         // The section has already restored its scroll position and opener; catalogue or status repaints never reveal.
         if (shownPath !== path || !left.startsWith(`${path}/role/`)) return;
@@ -617,7 +621,7 @@ function mountRole(container, { path, ctx }, slot, index) {
     }).finally(() => { reading = null; }));
     const onShown = (event) => {
         if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
-        notice();
+        if (ctx.onScreen?.(path) !== false) notice();
         draw(settingsSnapshot());  // includes what a Save proved while this role was away
         void catchUp(shownOnce);
         shownOnce = true;
@@ -798,7 +802,7 @@ function mountWebSearch(container, { path, ctx }) {
     };
     const onShown = (event) => {
         if (event.detail?.path !== path || (event.detail.place && event.detail.place !== 'settings')) return;
-        notice();
+        if (ctx.onScreen?.(path) !== false) notice();
         if (settingsSnapshot() !== drawn) follow(settingsSnapshot());
         void read();
     };

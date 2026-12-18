@@ -1256,6 +1256,60 @@ def test_consciousness_save_notice_retires_when_its_result_changes(subscription_
     page.close()
 
 
+@pytest.mark.parametrize('origin', ['overview', 'editor'])
+def test_a_models_notice_outlives_its_old_form_until_that_path_is_shown(both_engines_ui, origin):
+    from playwright.sync_api import expect
+
+    page, server = _page(both_engines_ui, 1360, 760, **{CONSCIOUSNESS_KEY: CONSCIOUSNESS_OLD})
+    held = []
+
+    def hold_post(route):
+        if route.request.method == 'POST':
+            held.append(route)
+        else:
+            route.fallback()
+
+    page.route('**/api/settings', hold_post)
+    path = 'models' if origin == 'overview' else CONSCIOUSNESS_ROLE
+    level = open_settings(page, path) if origin == 'overview' else _draft(page)
+    level.evaluate('node => { window.oldOrigin = node; }')
+    press = level.locator('[data-fallback-move="1"]').first if origin == 'overview' else level.locator(ROLE_SAVE)
+    press.click()
+    assert _until(page, lambda: len(held) == 1)
+    if origin == 'overview':
+        open_settings(page, 'appearance')
+        assert page.evaluate('!window.oldOrigin.isConnected')
+        held[0].fulfill(status=400, json={'ok': False, 'saved': False, 'error': ROLE_SAVE_ERROR})
+        notice_text = 'Fallback models: Not saved'
+    else:
+        assert go_back(page) == 'models'
+        newer = 'openai::gpt-wake-elsewhere'
+        server.values[CONSCIOUSNESS_KEY], server.versions[CONSCIOUSNESS_KEY] = newer, 2
+        page.evaluate("window.__ouroWs.emit('open', {previouslyConnected: true})")
+        expect(settings_page(page, 'models').locator('[data-entry-id="consciousness"] [data-row-value]')).to_have_text('gpt-wake-elsewhere')
+        held[0].fulfill(json={'ok': True, 'status': 'saved', 'changes': {CONSCIOUSNESS_KEY: {
+            'old': CONSCIOUSNESS_OLD, 'new': CONSCIOUSNESS_NEW, 'token': f'{CONSCIOUSNESS_KEY}#1'}}})
+        notice_text = 'Consciousness: Saved. Settings now show a different choice.'
+    notice = page.locator('#toast-stack .toast').filter(has_text=notice_text)
+    expect(notice).to_be_visible()
+    notice.dispatch_event('pointerenter')  # Expiry must not be what removes the warning.
+    page.evaluate("async () => { const { showToast } = await import('/static/modules/toast.js'); "
+                  "showToast('Unrelated notice', 'info', { ttl: 0 }); }")
+    assert top_path(page) != path
+    expect(notice).to_be_visible()
+    if origin == 'overview':
+        # A direct link mounts the overview below its destination without showing it to the owner.
+        open_settings(page, CONSCIOUSNESS_ROLE)
+        assert top_path(page) == CONSCIOUSNESS_ROLE
+        expect(notice).to_be_visible()
+    reopened = open_settings(page, path)
+    assert reopened.evaluate('node => node !== window.oldOrigin && !window.oldOrigin.isConnected')
+    expect(notice).to_have_count(0)
+    expect(page.locator('#toast-stack .toast').filter(has_text='Unrelated notice')).to_be_visible()
+    assert len(held) == 1
+    page.close()
+
+
 @pytest.mark.parametrize('backend,compatible', [('openrouter', True), ('anthropic', False)])
 def test_web_search_merges_only_a_compatible_concurrent_source(subscription_ui, backend, compatible):
     from playwright.sync_api import expect
@@ -1513,7 +1567,7 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
     note = actions.locator("[data-model-save-state]")
     expect(opener).to_be_visible()
     if fallback:
-        expect(actions).to_have_css("flex-wrap", "nowrap")
+        expect(actions.locator(".models-fallback-controls")).to_have_css("flex-wrap", "nowrap")
         before_height = row.evaluate("row => row.getBoundingClientRect().height")
         source = row.locator(".ui-row-meta").inner_text()
     elif entry == "consciousness":
@@ -1668,7 +1722,57 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
         assert go_back(page) == "models"
         expect(note).to_be_hidden()
         expect(actions).not_to_have_attribute("data-has-save-state", "")
-        expect(actions).to_have_css("flex-wrap", "nowrap")
+        expect(actions.locator(".models-fallback-controls")).to_have_css("flex-wrap", "nowrap")
+    assert server.posts == []
+    page.close()
+
+
+def test_a_lone_fallback_shows_the_whole_unconfirmed_status_without_moving_controls(both_engines_ui):
+    from playwright.sync_api import expect
+
+    page, server = _page(both_engines_ui, 1360, 760, **{
+        'OUROBOROS_MODEL_FALLBACKS': 'openai::gpt-alone', 'OUROBOROS_MODEL_CONTEXT_WINDOWS': {}})
+    models = open_settings(page, 'models')
+    row = models.locator('[data-models-fallbacks] > [data-entry-id]')
+    remove, note = row.locator('[data-fallback-remove]'), row.locator('[data-model-save-state]')
+    expect(row).to_have_count(1)
+    expect(remove).to_be_visible()
+    expect(row.locator('[data-fallback-move]')).to_have_count(0)
+    expect(note).to_be_hidden()
+    geometry = """row => {
+        const box = row.getBoundingClientRect(), note = row.querySelector('[data-model-save-state]');
+        const rect = note.getBoundingClientRect(), range = document.createRange();
+        range.selectNodeContents(note);
+        const words = [...range.getClientRects()];
+        const controls = ['[data-fallback-remove]', '.ui-door-sign'].map(selector => row.querySelector(selector).getBoundingClientRect());
+        return { position: controls.flatMap(r => [r.left - box.left, r.top - box.top]), height: box.height,
+            whole: words.length === 1 && words.every(r => r.left >= rect.left - 1 && r.right <= rect.right + 1
+                && r.top >= rect.top - 1 && r.bottom <= rect.bottom + 1)
+                && rect.right <= box.right + 1 && rect.top >= Math.max(...controls.map(r => r.bottom)) - 1 };
+    }"""
+    before = row.evaluate(geometry)
+
+    def lose_reply(route):
+        if route.request.method == 'POST':
+            route.fulfill(status=503, json={'error': 'Save reply unavailable'})
+        else:
+            route.fallback()
+
+    page.route('**/api/settings', lose_reply)
+    row.locator('[data-entry-open]').click()
+    editor = settings_page(page, 'models/role/fallback/1')
+    _type_model(editor, 'gpt-wanted')
+    save = editor.locator(ROLE_SAVE)
+    save.evaluate(HOLD_ROLE_SAVE, True)
+    save.click()
+    page.wait_for_function("window.roleSaveGate.first === 'POST'")
+    assert go_back(page) == 'models'
+    expect(note).to_have_text('Saving…')
+    page.evaluate('() => window.roleSaveGate.releaseFirst()')
+    expect(note).to_have_text('Save not confirmed')
+    after = row.evaluate(geometry)
+    assert after['whole'] and abs(after['height'] - before['height']) <= 1, (before, after)
+    assert all(abs(a - b) <= 1 for a, b in zip(before['position'], after['position'])), (before, after)
     assert server.posts == []
     page.close()
 
@@ -1696,7 +1800,8 @@ def test_a_new_fallback_without_a_head_is_said_beside_add(both_engines_ui, width
         return {position: [add.left - origin.left, add.top - origin.top],
             fitsStatus: status.width > 0 && status.height > 0 && label.scrollWidth <= label.clientWidth + 1
                 && status.left >= band.left - 1 && status.right <= band.right + 1
-                && status.top >= Math.max(title.bottom, add.bottom) - 1 && status.bottom <= band.bottom + 1};
+                && status.top >= Math.max(title.bottom, add.bottom) - 1 && status.bottom <= band.bottom + 1,
+            nearAdd: Math.abs(status.left - add.left) <= 1 && status.right <= add.right + 1};
     }"""
     before = add.evaluate(geometry)
     add.click()
@@ -1711,6 +1816,7 @@ def test_a_new_fallback_without_a_head_is_said_beside_add(both_engines_ui, width
     after = add.evaluate(geometry)
     assert all(abs(a - b) <= 1 for a, b in zip(after["position"], before["position"])), (before, after)
     assert after["fitsStatus"], after
+    assert after["nearAdd"], after
     assert models.evaluate(FITS) == {"page": 0, "doc": 0, "out": []}
     # The same place opens as it was left; once clean it has nothing to say.
     add.click()
@@ -1719,6 +1825,29 @@ def test_a_new_fallback_without_a_head_is_said_beside_add(both_engines_ui, width
     editor.locator("[data-editor-discard]").click()
     assert go_back(page) == "models"
     expect(said).to_be_hidden()
+    assert server.posts == []
+
+    def lose_reply(route):
+        if route.request.method == 'POST':
+            route.fulfill(status=503, json={'error': 'Save reply unavailable'})
+        else:
+            route.fallback()
+
+    add.click()
+    editor.locator('[data-model-role-source]').select_option('api:openai')
+    _type_model(editor, 'gpt-wanted')
+    page.route('**/api/settings', lose_reply)
+    editor.locator(ROLE_SAVE).click()
+    expect(editor.locator('[data-editor-result]')).to_have_text('Save not confirmed')
+    assert go_back(page) == 'models'
+    expect(said).to_have_text('Save not confirmed')
+    pending = add.evaluate(geometry)
+    assert pending['fitsStatus'] and pending['nearAdd'], pending
+    assert all(abs(a - b) <= 1 for a, b in zip(pending['position'], before['position'])), (before, pending)
+    assert said.evaluate('''node => {
+        const range = document.createRange(); range.selectNodeContents(node);
+        return range.getClientRects().length === 1;
+    }''')
     assert server.posts == []
     page.close()
 
