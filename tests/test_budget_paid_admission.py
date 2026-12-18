@@ -986,7 +986,10 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # isolate money admission
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    monkeypatch.setattr("supervisor.update_merge.existing_failed_update_ref", lambda *_a, **_kw: "")
+    # The writer handoff follows money admission and precedes resolver startup and rescue.
+    monkeypatch.setattr("supervisor.workers.handoff_repo_writer_admission",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(Admitted()))
     if admitted is None:
         from ouroboros import usage_admission
 
@@ -996,7 +999,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
     if admitted:
-        with pytest.raises(Admitted):  # past the money door: the update goes on to its rescue snapshot
+        with pytest.raises(Admitted):
             control._start_assisted_merge_fenced(plan, tx)
     else:
         response = control._start_assisted_merge_fenced(plan, tx)
@@ -1121,7 +1124,9 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
     monkeypatch.setattr(control, "_unwind_stashed_update", lambda _tx, context: unwound.append(context) or "")
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", data_root)
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    monkeypatch.setattr("supervisor.update_merge.existing_failed_update_ref", lambda *_a, **_kw: "")
+    monkeypatch.setattr("supervisor.workers.handoff_repo_writer_admission",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(Admitted()))
     for module in (usage_admission, usage_store):  # every ledger wait this door may meet, scaled
         monkeypatch.setattr(module, "USAGE_LOCK_TIMEOUT_SEC", 0.3)
     plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
@@ -1140,7 +1145,7 @@ def test_the_update_door_keeps_unreadable_money_a_spent_budget_and_a_bad_roster_
         elif case.endswith("-after-a-fetched-zero"):  # from just after the seat's catalog read
             monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: (fetch(*args), hold_once())[0])
         if case == "free":
-            with pytest.raises(Admitted):  # past the money door: on to the rescue snapshot
+            with pytest.raises(Admitted):
                 control._start_assisted_merge_fenced(plan, tx)
         elif case == "roster":
             with pytest.raises(ValueError, match="concrete harness route"):  # not money: the update's own error path

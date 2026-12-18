@@ -113,30 +113,64 @@ def test_memory_ensure_files_generates_world_profile(tmp_path, monkeypatch):
     assert memory.world_path().read_text(encoding="utf-8") == "# WORLD\n"
 
 
-def test_check_uncommitted_changes_never_commits_outside_launcher(monkeypatch, tmp_path):
+@pytest.mark.parametrize("incomplete", [False, True], ids=["complete", "unreadable_rules"])
+def test_check_uncommitted_changes_never_commits_outside_launcher(monkeypatch, tmp_path, incomplete):
     """Worker-side check_uncommitted_changes is warning-only; never commits."""
     env = types.SimpleNamespace(
         repo_dir=tmp_path,
         repo_path=lambda rel: tmp_path / rel,
     )
     calls = []
+    warning = "warning: unable to read '.gitignore': Permission denied"
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        if cmd == ["git", "--no-optional-locks", "status", "--porcelain"]:
-            return types.SimpleNamespace(returncode=0, stdout=" M server.py\n")
+        if cmd == ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]:
+            assert kwargs["env"]["LANGUAGE"] == kwargs["env"]["LC_ALL"] == "C"
+            assert kwargs["env"]["GIT_OPTIONAL_LOCKS"] == "0" and kwargs["timeout"] == 10
+            return types.SimpleNamespace(returncode=0, stdout=b"?? note-\xff\n",
+                                         stderr=(warning + "\n").encode() if incomplete else b"")
         raise AssertionError(f"Unexpected subprocess call: {cmd}")
 
     monkeypatch.delenv("OUROBOROS_MANAGED_BY_LAUNCHER", raising=False)
+    monkeypatch.setenv("LANGUAGE", "fr")
     monkeypatch.setattr(startup_mod.subprocess, "run", fake_run)
+
+    result, issues = startup_mod.check_uncommitted_changes(env)
+
+    if incomplete:
+        assert (result, issues) == ({"status": "error", "error": warning}, 0)
+    else:
+        assert issues == 1
+        assert result["status"] == "warning" and result["files"] == [r"?? note-\xff"]
+        assert result["auto_committed"] is False
+        assert result["auto_rescue_skipped"] == "supervisor_side_rescue_owns_this"
+    assert calls == [["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]]
+
+
+def test_check_uncommitted_changes_sees_new_files_hidden_by_display_settings(tmp_path, monkeypatch):
+    """A repo's status.showUntrackedFiles=no must not hide new files from worker boot."""
+    from tests._git_ops_recovery_shared import _git
+
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "test@ouroboros")
+    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(tmp_path, "config", "status.showUntrackedFiles", "no")
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "draft.txt").write_text("draft\n", encoding="utf-8")
+    env = types.SimpleNamespace(
+        repo_dir=tmp_path,
+        repo_path=lambda rel: tmp_path / rel,
+    )
+    monkeypatch.delenv("OUROBOROS_MANAGED_BY_LAUNCHER", raising=False)
 
     result, issues = startup_mod.check_uncommitted_changes(env)
 
     assert issues == 1
     assert result["status"] == "warning"
-    assert result["auto_committed"] is False
-    assert result["auto_rescue_skipped"] == "supervisor_side_rescue_owns_this"
-    assert calls == [["git", "--no-optional-locks", "status", "--porcelain"]]
+    # Collapsed directory counter: one row, still visible despite the display setting.
+    assert result["files"] == ["?? notes/"]
 
 
 def test_check_budget_reports_corrupt_state_json(tmp_path, monkeypatch):
@@ -525,8 +559,8 @@ def test_check_uncommitted_changes_never_commits_even_when_launcher_managed(monk
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        if cmd == ["git", "--no-optional-locks", "status", "--porcelain"]:
-            return types.SimpleNamespace(returncode=0, stdout=" M server.py\n")
+        if cmd == ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]:
+            return types.SimpleNamespace(returncode=0, stdout=b" M server.py\n", stderr=b"")
         raise AssertionError(
             f"Unexpected subprocess call {cmd}: worker-side check_uncommitted_changes "
             "must not mutate git state (no add/commit)"
@@ -541,4 +575,4 @@ def test_check_uncommitted_changes_never_commits_even_when_launcher_managed(monk
     assert result["status"] == "warning"
     assert result["auto_committed"] is False
     assert result["auto_rescue_skipped"] == "supervisor_side_rescue_owns_this"
-    assert calls == [["git", "--no-optional-locks", "status", "--porcelain"]]
+    assert calls == [["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]]

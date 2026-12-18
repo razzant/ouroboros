@@ -17,6 +17,7 @@ class UpdateMergePlan(TypedDict, total=False):
     auto_mergeable: bool
     kind: Literal["clean", "conflicting", "current", "unavailable", "unknown"]
     error: str
+    reason: str
     remote: str
     remote_branch: str
     target_ref: str
@@ -70,6 +71,7 @@ class UpdateApplyErrorResponse(TypedDict):
     status: NotRequired[Dict[str, Any]]  # preparation observations, not the success discriminator
     update_intent: NotRequired[Dict[str, Any]]
     rescue: NotRequired[Dict[str, Any]]
+    rescue_path: NotRequired[str]  # Local snapshot location; its copy may be incomplete if the update was refused.
     keep_branch: NotRequired[str]
     blockers: NotRequired[List[str]]
     rolled_back: NotRequired[bool]

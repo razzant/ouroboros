@@ -1,6 +1,7 @@
 """Real-Git preservation and crash boundaries of the managed-update stash owner."""
 
 import json
+import os
 import sys
 
 import pytest
@@ -154,7 +155,8 @@ def test_only_proven_inert_stash_can_restore_without_retirement(tmp_path, monkey
         bounded = git_ops._run_git_process_bounded
 
         def fail_index_census(cmd, **kwargs):
-            if {"ls-files", "-v", "-z"}.issubset(cmd) and kwargs.get("text") is False:
+            # Fault the history-reader proof without also faulting the stash-safety census.
+            if cmd[-4:] == ["ls-files", "--stage", "-v", "-z"] and kwargs.get("text") is False:
                 failed_probes.append(True)
                 return 1, b"", b"could not read the index"
             return bounded(cmd, **kwargs)
@@ -176,6 +178,26 @@ def test_only_proven_inert_stash_can_restore_without_retirement(tmp_path, monkey
         assert (repo / name).read_bytes() == (b"tracked by the update\n" if shape == "collision" else b"local note\n")
     if shape == "tracked_symlink":
         assert (repo / "note-alias.txt").readlink().as_posix() == name
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires a Linux filename containing invalid UTF-8")
+def test_boot_restore_records_success_with_non_utf8_stash_output(tmp_path, monkeypatch):
+    name = os.fsdecode(b"scratch-\xff.txt")
+
+    def local_work(repo):
+        _git(repo, "config", "core.quotePath", "false").check_returncode()
+        _git(repo, "config", "status.showUntrackedFiles", "normal").check_returncode()
+        (repo / name).write_bytes(b"owner scratch\n")
+
+    repo, tx = _fixture(tmp_path, monkeypatch, local_work=local_work)
+    result = update_merge.finalize_managed_update_on_boot()
+
+    assert (repo / name).read_bytes() == b"owner scratch\n"
+    assert result["finalized"] is True and result["stash_restore_status"] == "restored", result
+    assert not update_merge.active_update_tx()
+    event = next(row for row in _events(tmp_path) if row["type"] == "managed_update_stash_restored")
+    assert event["stash_sha"] == tx["stash_sha"] and event["apply_returncode"] == 0
+    assert r"scratch-\xff.txt" in event["stdout"]
 
 
 @pytest.mark.parametrize("boundary", ["retired", "stop_unconfirmed", "crash_at_stop", "marker_write_failed"])
@@ -410,16 +432,20 @@ def test_write_ahead_failure_does_not_apply_or_clear_and_retry_still_restores(tm
     assert (repo / "a.txt").read_text(encoding="utf-8") == "owner work\n"
 
 
-def _conflict(tmp_path, monkeypatch):
+def _conflict(tmp_path, monkeypatch, *, stash_drops_ignore=False):
     repo, branch = _init_repo(tmp_path)
     _point_at(monkeypatch, tmp_path, repo, branch)
     path = "conflict 'named' file.txt" if sys.platform == "win32" else " conflict\nname.txt "
     (repo / path).write_text("base\n", encoding="utf-8")
+    if stash_drops_ignore:
+        (repo / ".gitignore").write_text("draft.local\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "conflict base")
     pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
     (repo / path).write_text("owner\n", encoding="utf-8")
     (repo / "scratch.txt").write_text("owner scratch\n", encoding="utf-8")
+    if stash_drops_ignore:
+        (repo / ".gitignore").write_text("# owner removed the rule\n", encoding="utf-8")
     status, sha, _ = update_merge.stash_local_changes_for_update("conflict")
     assert status == "ok"
     (repo / path).write_text("official\n", encoding="utf-8")
@@ -432,8 +458,10 @@ def _conflict(tmp_path, monkeypatch):
     return repo, tx, path
 
 
-def test_real_conflict_census_and_stdout_are_recorded_before_cleanup_and_reach_notice(tmp_path, monkeypatch):
-    repo, tx, path = _conflict(tmp_path, monkeypatch)
+@pytest.mark.parametrize("late_ignored", [False, True], ids=["safe", "ignored_after_cleanup"])
+def test_real_conflict_census_and_stdout_are_recorded_before_cleanup_and_reach_notice(tmp_path, monkeypatch, late_ignored):
+    repo, tx, path = _conflict(tmp_path, monkeypatch, stash_drops_ignore=late_ignored)
+    draft = repo / "draft.local"
     real_capture = git_ops.git_capture
     before_cleanup = []
 
@@ -444,9 +472,13 @@ def test_real_conflict_census_and_stdout_are_recorded_before_cleanup_and_reach_n
             assert record["conflict_paths"] == [path]
             assert record["apply_returncode"] == 1
             assert record["stdout"] and not record["stderr"]
+            assert "git stash apply " + tx["stash_sha"] not in record["note"]
             assert (repo / "scratch.txt").exists()
             before_cleanup.append(record)
-        return real_capture(cmd)
+        observed = real_capture(cmd)
+        if late_ignored and cmd == ["git", "clean", "-fd"]:
+            draft.write_bytes(b"new private draft\n")
+        return observed
 
     monkeypatch.setattr(git_ops, "git_capture", capture)
     result = update_merge.finalize_managed_update_on_boot()
@@ -454,10 +486,17 @@ def test_real_conflict_census_and_stdout_are_recorded_before_cleanup_and_reach_n
     assert result["stash_restore_status"] == "preserved"
     assert json.dumps(path) in result["stash_note"]
     assert "Git diagnostics:" in result["stash_note"]
-    assert "git stash apply " + tx["stash_sha"] in result["stash_note"]
-    # RVD4 15: the owner's notice carries the exact command as its own one-line instruction, apart from Git's note.
+    command = "git stash apply " + tx["stash_sha"]
     notice = update_merge.boot_outcome_notice(result)["progress_meta"]["notice"]
-    assert (notice["step"], notice["instruction"]) == ("restore_kept_changes", "git stash apply " + tx["stash_sha"])
+    if late_ignored:
+        assert draft.read_bytes() == b"new private draft\n"
+        assert _git(repo, "check-ignore", "-q", "draft.local").returncode == 0
+        assert "draft.local" in result["stash_note"] and command not in result["stash_note"]
+        assert "stash_command" not in result and "step" not in notice and "instruction" not in notice
+    else:
+        # The existing typed step and exact command survive a proven safe conflict.
+        assert command in result["stash_note"]
+        assert (notice["step"], notice["instruction"]) == ("restore_kept_changes", command)
     assert _git(repo, "status", "--porcelain").stdout == ""
     assert tx["stash_sha"] in _git(repo, "stash", "list", "--format=%H").stdout
     event = next(row for row in _events(tmp_path) if row["type"] == "managed_update_stash_restore_failed")
@@ -481,6 +520,7 @@ def test_cleanup_failure_is_not_success_and_replay_preserves_unmerged_files(tmp_
     monkeypatch.setattr(git_ops, "git_capture", fail_reset)
     result = update_merge.finalize_managed_update_on_boot()
     assert result["finalized"] is False and "cleanup failed" in result["stash_note"]
+    assert "git stash apply " + tx["stash_sha"] not in result["stash_note"]
     assert update_candidate.live_unmerged_paths() == [path]
     partial = (repo / path).read_bytes()
     (repo / "late.txt").write_text("later work\n", encoding="utf-8")
@@ -518,11 +558,11 @@ def test_pin_failed_gateway_unwind_still_returns_local_work(tmp_path, monkeypatc
     (repo / "scratch.txt").write_text("owner scratch\n", encoding="utf-8")
     real_capture, failed_pins = git_ops.git_capture, []
 
-    def fail_pin(cmd):
-        if cmd[:3] == ["git", "branch", "-f"]:
+    def fail_pin(cmd, **kwargs):
+        if cmd[:3] == ["git", "branch", "-f"] and cmd[3].startswith("rescue-local-"):
             failed_pins.append(cmd)
             return 1, "", "ref write denied"
-        return real_capture(cmd)
+        return real_capture(cmd, **kwargs)
 
     monkeypatch.setattr(git_ops, "git_capture", fail_pin)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
@@ -534,26 +574,58 @@ def test_pin_failed_gateway_unwind_still_returns_local_work(tmp_path, monkeypatc
     assert "local changes restored" in body["stash_note"]
     assert (repo / "a.txt").read_text(encoding="utf-8") == "owner work\n"
     assert (repo / "scratch.txt").read_text(encoding="utf-8") == "owner scratch\n"
-    assert len(failed_pins) == 1  # restore did not impose another ref-write gate
     sha = _git(repo, "stash", "list", "--format=%H").stdout.strip()
-    assert sha and _git(repo, "rev-parse", "--verify", "rescue-local-" + sha[:12]).returncode != 0
+    assert sha
+    pin = "rescue-local-" + sha[:12]
+    assert failed_pins == [["git", "branch", "-f", pin, sha]]  # restore did not impose another ref-write gate
+    assert _git(repo, "rev-parse", "--verify", pin).returncode != 0
     assert not update_merge.active_update_tx()
 
 
-def test_interrupted_restore_preserves_exact_stash_without_repin(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restore_status", ["applying", "cleanup_pending", "preserved", "rollback_restart_pending"])
+def test_interrupted_restore_preserves_exact_stash_without_repin(tmp_path, monkeypatch, restore_status):
     repo, tx = _fixture(tmp_path, monkeypatch, "boot_preapply")
-    assert _git(repo, "branch", "-D", "rescue-local-" + tx["stash_sha"][:12]).returncode == 0
-    tx["stash_restore"] = {"status": "applying", "stash_sha": tx["stash_sha"]}
+    sha = tx["stash_sha"]
+    assert _git(repo, "branch", "-D", "rescue-local-" + sha[:12]).returncode == 0
+    legacy_note = (f'conflicting paths: "a.py"; the original local changes remain in stash {sha[:12]} '
+                   f"and current files should be inspected before recovering with `git stash apply {sha}`"
+                   "\nGit diagnostics:\nCONFLICT (content)")
+    rollback_handoff = restore_status == "rollback_restart_pending"
+    if rollback_handoff:
+        tx.update(phase=update_merge.MARKER_CLEANUP_RETRY_PHASE,
+                  gate_blocked_reason="rollback_restart_pending", gate_blocked_detail=legacy_note)
+    else:
+        tx["stash_restore"] = {"status": restore_status, "stash_sha": sha}
+        if restore_status != "applying":
+            tx["stash_restore"]["note"] = legacy_note
     update_merge.write_update_tx(tx)
     (repo / "late.txt").write_text("later work\n", encoding="utf-8")
     monkeypatch.setattr(update_merge, "create_rescue_local_ref", lambda *_a: pytest.fail("restore tried to repin"))
+    monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal",
+                        lambda *_a, **_kw: pytest.fail("replaying a saved note rechecked the checkout"))
+    real_capture = git_ops.git_capture
+
+    def no_recovery(cmd, **kwargs):
+        if cmd[:3] == ["git", "stash", "apply"] or cmd[1] in {"checkout", "clean", "reset"}:
+            pytest.fail(f"replaying a saved note attempted a restore: {cmd}")
+        return real_capture(cmd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git_capture", no_recovery)
     result = update_merge.finalize_managed_update_on_boot()
-    assert result["stash_restore_status"] == "preserved" and "unconfirmed" in result["stash_note"]
-    assert "git stash apply " + tx["stash_sha"] in result["stash_note"]
+    if rollback_handoff:
+        assert result["finalized"] is True and result["observed"]["outcome"] == "rolled_back"
+    else:
+        assert result["stash_restore_status"] == "preserved"
+        if restore_status != "preserved":
+            assert result["stash_interrupted"] and "unconfirmed" in result["stash_note"]
+    if restore_status != "applying":
+        assert (f'conflicting paths: "a.py"; the original local changes remain in stash {sha}'
+                "\nGit diagnostics:\nCONFLICT (content)") in result["stash_note"]
+    assert sha in result["stash_note"] and "git stash apply" not in result["stash_note"]
     assert "rescue-local-" not in result["stash_note"]
-    # RVD4 15: an interrupted apply's notice asks a look at the current files before its exact command.
     notice = update_merge.boot_outcome_notice(result)["progress_meta"]["notice"]
-    assert (notice["step"], notice["instruction"]) == ("inspect_then_restore_kept_changes", "git stash apply " + tx["stash_sha"])
+    assert "stash_command" not in result and "step" not in notice and "instruction" not in notice
+    assert notice["details"] == result["stash_note"]
     assert (repo / "late.txt").read_text(encoding="utf-8") == "later work\n"
     assert tx["stash_sha"] in _git(repo, "stash", "list", "--format=%H").stdout
     assert not update_merge.active_update_tx()

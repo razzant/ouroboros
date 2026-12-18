@@ -95,6 +95,21 @@ def _body(response):
     return json.loads(response.body)
 
 
+def _no_ignored_at_risk(monkeypatch):
+    """Stub the ignored-file precheck where fake Git names no tree it could read
+    (its real-Git matrix lives in test_git_ops_rescue_snapshot); records each target checked."""
+    import supervisor.git_ops_rescue as git_ops_rescue
+
+    checked = []
+
+    def _refusal(target_ref="HEAD", **_kwargs):
+        checked.append(target_ref)
+        return ""
+
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", _refusal)
+    return checked
+
+
 def _review_catalog(*routes):
     """An owner catalog the real pool builder turns into ReviewSlots (#1881)."""
     return json.dumps({"enabled": True, "items": [
@@ -136,6 +151,7 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
     monkeypatch.setattr(
         git_ops, "git_capture", lambda _cmd: (0, TARGET, "")
     )
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHA: the precheck is the stub's to clear
     monkeypatch.setattr(
         control, "_quiesce_repo_writers", lambda _reason: ["active:direct_chat"]
     )
@@ -152,6 +168,7 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
     assert response.status_code == 409
     assert _body(response)["reason"] == "update_writer_fence_blocked"
     assert released == [lock]
+    assert checked == [TARGET]  # the door checks the exact resolved SHA before stopping any writer
 
 
 def test_repo_mutation_lock_contention_is_a_clear_409(monkeypatch):
@@ -402,7 +419,6 @@ def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkey
 
     fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
 
-    import supervisor.git_ops as git_ops
     import supervisor.state as state
 
     monkeypatch.setattr(state, "load_state", lambda: {})
@@ -410,11 +426,8 @@ def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkey
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(
-        git_ops,
-        "_create_rescue_snapshot",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("budget refusal must happen before rescue/materialization")
-        ),
+        "supervisor.workers.handoff_repo_writer_admission",
+        lambda *_args, **_kwargs: pytest.fail("budget refusal must precede resolver setup"),
     )
 
     response = control._start_assisted_merge_fenced(_plan(
@@ -588,7 +601,7 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     import supervisor.state as state
     from tests._usage_store_testing import fresh_tariff_reads
 
-    class ReachedRescue(Exception):
+    class Admitted(Exception):
         pass
 
     monkeypatch.setattr(state, "load_state", lambda: {})
@@ -596,6 +609,8 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: remaining)  # live, too
     fresh_tariff_reads(monkeypatch)  # #5062: no catalog prices its actors, so at no room they pay
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)
+    monkeypatch.setattr("supervisor.update_merge.existing_failed_update_ref", lambda *_a, **_kw: "")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     (tmp_path / "logs").mkdir()
     api_row, priced = {"kind": "api_model", "target_id": "openai/gpt-test"}, []
@@ -609,9 +624,9 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
             "remaining_usd": kwargs.get("remaining_usd_override"),
         },
     )
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot",
-                        lambda *_a, **_k: (_ for _ in ()).throw(ReachedRescue()))
-    plan = _plan(kind="conflicting", local_dirty_count=0, local_snapshot=BASE, code_conflict_paths=["local.py"])
+    monkeypatch.setattr("supervisor.workers.handoff_repo_writer_admission",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(Admitted()))
+    plan = _plan(kind="conflicting", code_conflict_paths=["local.py"])
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
 
     if remaining <= 0:
@@ -619,7 +634,7 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
         assert response.status_code == 409
         assert "needs model budget" in _body(response)["error"]
         return
-    with pytest.raises(ReachedRescue):
+    with pytest.raises(Admitted):  # passed money admission; stop before the real resolver setup
         control._start_assisted_merge_fenced(plan, tx)
     events = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text().splitlines()]
     estimate = [e for e in events if e["type"] == "managed_update_wave_estimate"]
@@ -740,7 +755,8 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     (tmp_path / "logs").mkdir()
     calls = []
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot",
+                        lambda *_a, **_k: calls.append("rescue") or {"path": str(tmp_path / "rescue")})
     monkeypatch.setattr(
         git_ops, "_collect_repo_sync_state",
         lambda: {
@@ -758,6 +774,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         return 0, "", ""
 
     monkeypatch.setattr(git_ops, "git_capture", _capture)
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHAs: the precheck is the stub's to clear
     monkeypatch.setattr(state, "load_state", lambda: {"owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
     monkeypatch.setattr(update_merge, "create_rescue_local_ref", lambda _sha: True)
@@ -807,6 +824,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     response = control._start_assisted_merge_fenced(_plan(
         kind="conflicting", local_dirty_count=1,
         local_snapshot=BASE, code_conflict_paths=["ouroboros/config.py"],
+        _ignored_merge_tree="d" * 40, _ignored_conflict_trees=("e" * 40, "f" * 40),
     ), {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"})
 
     assert response.status_code == expected_status
@@ -814,7 +832,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         # The owner-control path is preloaded AFTER the resolver proof and BEFORE
         # the first destructive step writes conflict markers into the tree (#283).
         assert calls == [
-            "close_gate", f"resolver_ready:{BASE}", "preload", "tx:materializing_assisted",
+            "close_gate", f"resolver_ready:{BASE}", "preload", "rescue", "tx:materializing_assisted",
             "materialize", "tx:assisted_resolution", "enqueue",
         ]
     else:
@@ -826,6 +844,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     [estimate] = [e for e in events if str(e.get("type")).startswith("managed_update_wave_estimate")]
     assert estimate == {"ts": estimate["ts"], "type": "managed_update_wave_estimate",
                         "exceeds_known_remaining": False, "remaining_usd": 10.0, **wave}
+    assert checked == (["d" * 40] if ready else [])  # one transition check, not a second check of HEAD
 
 
 def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
@@ -836,6 +855,8 @@ def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
     import supervisor.update_merge as update_merge
 
     monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, " M dirty.txt", ""))
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic dirty tree: stub the precheck
+    monkeypatch.setattr("supervisor.git_ops_rescue.checked_update_rescue", lambda *_a: ("/rescue", ""))
     writes, cleared = [], []
     monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: writes.append(dict(tx)))
     monkeypatch.setattr(
@@ -854,9 +875,37 @@ def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
 
     assert tx is None and failure is not None
     assert failure.status_code == 409
-    assert _body(failure)["reason"] == "stash_lookup_unknown"
+    body = _body(failure)
+    assert body["reason"] == "stash_lookup_unknown" and body["rescue_path"] == "/rescue"
+    assert "untracked" in body["stash_note"] and "normalize" in body["stash_note"]
     assert writes, "the durable stashing_local_work tx was never written"
+    assert writes[0]["stash_rescue_path"] == "/rescue"
     assert cleared == [], "the tx was cleared — boot can no longer recover the stash"
+    assert checked == ["HEAD"]  # the stash prologue checks HEAD: git stash push -u resets to it
+
+
+def test_prestash_refusal_uses_stash_order_and_publishes_optional_recovery_fields(monkeypatch):
+    from ouroboros.gateway.schema import contract_document
+    from supervisor import git_ops, git_ops_rescue, update_merge
+
+    monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, "?? draft.txt", ""))
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    checks = []
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda **kw: checks.append(kw) or "")
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda *_a: ("/partial-rescue", "copy incomplete"))
+    monkeypatch.setattr(update_merge, "stash_local_changes_for_update", lambda _id: pytest.fail("unsafe stash started"))
+
+    tx, response = control._stash_local_work_fenced(branch="ouroboros", base_sha=BASE, target_sha=TARGET, plan={})
+
+    assert checks == [{"before_stash": True}]
+    assert tx is None and response.status_code == 409
+    body = _body(response)
+    assert body["rescue_path"] == "/partial-rescue" and body["reason"] == "update_rescue_incomplete"
+    schemas = contract_document()["schemas"]
+    plan = schemas["UpdatePreflightResponse"]["properties"]["merge_plan"]
+    for schema, field in ((schemas["UpdateApplyErrorResponse"], "rescue_path"), (plan, "reason")):
+        assert schema["properties"][field]["type"] == "string"
+        assert field not in schema.get("required", ())
 
 
 def test_resolver_fence_blockers_still_unwind_the_stash(monkeypatch):
@@ -970,7 +1019,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     writes = []
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: {"path": "/rescue"})
     monkeypatch.setattr(
         git_ops, "_collect_repo_sync_state",
         lambda: {
@@ -988,6 +1037,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
         return 0, "", ""
 
     monkeypatch.setattr(git_ops, "git_capture", _capture)
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHAs: the precheck is the stub's to clear
     monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: writes.append(dict(tx)))
     monkeypatch.setattr(update_merge, "apply_managed_merge_update", lambda *_a: (True, "ok"))
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
@@ -1000,6 +1050,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     assert response.status_code == 200
     assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "passed"]
+    assert checked == [TARGET]  # the late check clears the exact merge commit before applying
 
 
 def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
@@ -1008,6 +1059,7 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     writes = []
     plans = iter([_plan(), _plan()])
+    checked = _no_ignored_at_risk(monkeypatch)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _intent: None)
     monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_k: (True, "ok"))
@@ -1032,6 +1084,7 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     assert response.status_code == 200
     assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "pending", "passed"]
+    assert checked == [TARGET]
 
 
 @pytest.mark.parametrize("service, blocked", [

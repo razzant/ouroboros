@@ -18,14 +18,13 @@ import os
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
 from supervisor.update_recovery import (
-    carrier_projection_inventory, inert_boot_stash, stash_recovery_note,
+    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, recorded_stash_note, stash_recovery_note,
     stash_recovery_command as stash_recovery_command,
 )
 
@@ -34,9 +33,8 @@ _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
 deployment may carry ``rerere.enabled=true`` plus a populated rr-cache in the COMMON
 git dir (shared by linked worktrees), and a remembered resolution replayed into one
 invocation but not another would make the plan merge, the materialized merge, and
-the pinned M0 baseline silently disagree. Merge drivers from .gitattributes are
-deliberately NOT neutralized — they are part of the repository's own contract and
-apply identically to every invocation."""
+the pinned M0 baseline silently disagree. Merge drivers are part of Git's merge
+semantics. Assisted checks live attributes for affected ignore rules before materializing M0."""
 
 
 _GIT_RUN_TIMEOUT_SEC = 300.0
@@ -523,7 +521,7 @@ def lookup_update_stash(attempt_id: str) -> Tuple[bool, str, str]:
         return False, "", list_error or "git stash list failed"
     for line in listing.splitlines():
         sha, _sep, subject = line.strip().partition(" ")
-        if marker in subject:
+        if subject.endswith(f": {marker}"):
             return True, sha, ""
     return True, "", ""
 
@@ -534,46 +532,20 @@ def find_update_stash_sha(attempt_id: str) -> str:
     return sha if ok else ""
 
 def stash_local_changes_for_update(attempt_id: str) -> Tuple[str, str, str]:
-    """Stash tracked+untracked local work before a clean auto-update apply
-    (owner decision Q1=C: dirty work rides the stash, never committed history).
-    Returns ``(status, stash_sha, error)`` with status in {"ok", "push_failed",
-    "lookup_unknown"}; "ok" with an empty sha means nothing to stash, and
-    "lookup_unknown" means the entry EXISTS but could not be listed — callers
-    must keep their durable pointers for a later retry."""
+    """Stash local work outside update history (Q1=C). ``push_failed`` can
+    carry the SHA Git saved before failing to clear files; ``lookup_unknown``
+    leaves the attempt's custody to the existing boot recovery."""
     marker = f"managed-update-{attempt_id}"
     rc, _out, error = _g.git_capture(
         ["git", "stash", "push", "--include-untracked", "-m", marker]
     )
-    if rc != 0:
-        return "push_failed", "", error or "git stash push failed"
+    push_error = (error or "git stash push failed") if rc else ""
     ok_l, sha, lookup_error = lookup_update_stash(attempt_id)
     if not ok_l:
-        # The push succeeded but the entry cannot be listed: the entry EXISTS
-        # somewhere — the caller must KEEP its durable tx pointer so boot can
-        # retry the lookup, never clear it as if nothing was stashed.
-        return "lookup_unknown", "", (
-            "git stash list failed after a successful push; the entry named "
-            f"{marker} exists — recovery retries on the next boot — "
-            + (lookup_error or "unreadable stash")
-        )
-    if sha:
-        return "ok", sha, ""
-    # "No local changes to save" — the worktree raced clean; nothing to restore
-    # later. The caller fail-closes if the tree still reports dirty.
-    return "ok", "", ""
-
-
-@dataclass(frozen=True)
-class StashRestoreResult:
-    """Effect, not a success-shaped note: only complete outcomes may clear a tx."""
-
-    status: Literal["not_needed", "restored", "preserved", "incomplete"]
-    note: str = ""
-    evidence: Dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def complete(self) -> bool:
-        return self.status != "incomplete"
+        detail = f"git stash list could not verify {marker}: {lookup_error}"
+        return "lookup_unknown", "", (f"{push_error}; {detail}" if push_error else detail)
+    # A proved empty lookup after success can mean a raced-clean tree; the caller checks its status.
+    return ("push_failed", sha, push_error) if rc else ("ok", sha, "")
 
 
 def restore_update_stash(
@@ -596,6 +568,13 @@ def restore_update_stash(
         return StashRestoreResult("incomplete", f"could not inspect current files: {status_error}; {recovery}")
     if dirty:
         return StashRestoreResult("preserved", f"local changes are present, so the stash was NOT auto-applied; {recovery}")
+    from supervisor.git_ops_rescue import ignored_transition_refusal
+
+    # The applied, rolled-back and untouched trees can have different ignore rules.
+    check_ignored = partial(ignored_transition_refusal, "HEAD", via_head=False, local_dirty=False, stash_sha=stash_sha)
+    if refusal := check_ignored():
+        return StashRestoreResult("preserved", f"Automatic restore stopped: {refusal}\n{recovery}.",
+                                  {"ignored_transition_refusal": refusal})
     rc, stdout, stderr = _g.git_capture(["git", "stash", "apply", stash_sha])
     evidence = {"apply_returncode": rc, "stdout": stdout, "stderr": stderr}
     if rc == 0:
@@ -626,7 +605,11 @@ def restore_update_stash(
     evidence["cleanup"] = {**cleanup, "verified_clean": rc_s == 0 and not dirty}
     if rc_s != 0 or dirty:
         return StashRestoreResult("incomplete", f"{note}\nPartial-apply cleanup was not verified: {status_error or dirty}", evidence)
-    return StashRestoreResult("preserved", note, evidence)
+    if refusal := check_ignored():
+        evidence["ignored_transition_refusal"] = refusal
+        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {refusal}", evidence)
+    note = note.replace(recovery, stash_recovery_note(stash_sha, offer_apply=True), 1)
+    return StashRestoreResult("preserved", note, evidence, manual_apply_safe=True)
 
 
 def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreResult:
@@ -657,14 +640,15 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
 
     try:
         if record.get("status") in {"restored", "preserved"}:
-            result = StashRestoreResult(record["status"], record.get("note", ""), record.get("evidence", {}))
+            result = StashRestoreResult(record["status"], recorded_stash_note(stash_sha, record.get("note", "")),
+                                        record.get("evidence", {}))
         elif record:
             if _rev_parse(stash_sha) != stash_sha:
                 return StashRestoreResult("incomplete", f"interrupted restore: could not verify stash {stash_sha}")
             result = StashRestoreResult(
                 "preserved", "the automatic restore was interrupted; its result is unconfirmed and current files were left unchanged; "
                 + stash_recovery_note(stash_sha)
-                + ("\n" + record["note"] if record.get("note") else ""),
+                + ("\n" + recorded_stash_note(stash_sha, record["note"]) if record.get("note") else ""),
                 {"interrupted": record},
             )
             persist({"status": result.status, "note": result.note, "evidence": result.evidence})
@@ -677,6 +661,8 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
                 f"Git's index lock is held, so restoring the local changes waits for it; they stay in update "
                 f"stash {stash_sha[:12]}, which is kept. Once the lock is resolved, quit and reopen the app "
                 "(or restart the server process); startup then applies that stash. Do not apply it by hand."))
+        elif context == "boot_stash_recovery" and not _um.create_rescue_local_ref(stash_sha):
+            return StashRestoreResult("incomplete", f"Could not pin update stash {stash_sha}; the recovery marker remains.")
         else:
             from ouroboros.gateway.history_reader import reader
 
@@ -693,7 +679,7 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
 
             persist({"status": "applying"})
             result = restore_update_stash(stash_sha, context, before_cleanup=before_cleanup)
-            persist({"status": result.status, "note": result.note, "evidence": result.evidence})
+            persist({"status": result.status, "note": recorded_stash_note(stash_sha, result.note), "evidence": result.evidence})
     except Exception as exc:
         _g.log.warning("update stash recovery did not complete", exc_info=True)
         return StashRestoreResult(
@@ -705,6 +691,8 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
     event = {"type": "managed_update_stash_restored" if result.status == "restored" else "managed_update_stash_restore_failed",
              "context": context, "stash_sha": stash_sha, "restore_status": result.status,
              "stash_note": result.note, **result.evidence}
+    if path := tx.get("stash_rescue_path"):
+        event.update(stash_rescue_path=path, attempt_id=tx["attempt_id"])
     # The existing event is the durable disclosure after the marker is removed.
     # A failed append retains the terminal marker; retrying it never repeats Git.
     try:
@@ -713,7 +701,8 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
         recorded = False
         _g.log.warning("update stash recovery event failed", exc_info=True)
     if not recorded:
-        return StashRestoreResult("incomplete", result.note + "; recovery event could not be saved", result.evidence)
+        return StashRestoreResult("incomplete", recorded_stash_note(stash_sha, result.note) +
+                                  "; recovery event could not be saved", result.evidence)
     return result
 
 

@@ -18,6 +18,7 @@ from typing import Any, Dict
 # before the restart, and a first import then would read it (``_stop_owned_daemon_for_new_pin``).
 from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, remote_engines,
                        store_switch)
+from ouroboros.git_observation import git_scan_env, git_scan_output, git_status_args
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_gate_line,
@@ -898,11 +899,15 @@ def _perform_supervisor_restart(server,
             return
         expected_sha = str(claim.get("commit_sha") or "")
         try:
+            # An observation, not a lock; an incomplete scan cannot prove cleanliness.
+            env = git_scan_env()
             head_proc, status_proc = (server.subprocess.run(
-                ["git", *args], cwd=str(ctx.REPO_DIR), check=False, capture_output=True, text=True,
-            ) for args in (("rev-parse", "HEAD"), ("status", "--porcelain")))
-            head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-            clean = status_proc.returncode == 0 and not status_proc.stdout.strip()
+                ["git", *args], cwd=str(ctx.REPO_DIR), check=False, capture_output=True, env=env,
+            ) for args in (("rev-parse", "HEAD"), git_status_args()))
+            head = (head_proc.stdout.decode("utf-8", "backslashreplace").strip()
+                    if head_proc.returncode == 0 else "")
+            out, _, warning = git_scan_output(status_proc.stdout, status_proc.stderr)
+            clean = status_proc.returncode == 0 and not (out.strip() or warning)
         except Exception:
             head = ""
             clean = False

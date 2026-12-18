@@ -1308,6 +1308,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/events_worker_reports.py" = "D08"
 "supervisor/evolution_cleanup.py" = "D15"
 "supervisor/evolution_lifecycle.py" = "D15"
+"supervisor/git_ignore_transition.py" = "D10"
 "supervisor/git_ops.py" = "D10"
 "supervisor/git_ops_remotes.py" = "D10"
 "supervisor/git_ops_rescue.py" = "D10"
