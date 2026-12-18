@@ -399,21 +399,40 @@ def test_assignment_answers_under_a_held_writer_when_money_is_there(data_root, m
 @pytest.mark.parametrize("reader", [
     "status_text",
     "consciousness_status",
+    "foreign_model_handoffs",
 ])
 def test_every_display_reader_answers_under_a_held_monetary_lock(data_root, supervisor_state, monkeypatch, reader):
     """The wiring, caller by caller: a silent return to the exact read would park the
     supervisor loop (or a gateway worker) for the 45-second monetary timeout again."""
     from ouroboros.consciousness_allowance import allowance_window
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.task_results import write_task_result
 
     _spend(data_root, 0.40)
+    local = data_root.parent / "display"
+    if reader == "foreign_model_handoffs":
+        write_task_result(local, "root", "running", chat_id=0)
     read = {
         "status_text": lambda: supervisor_state.status_text({}, [], {}),
         "consciousness_status": lambda: allowance_window(data_root, allow_stale=True),
+        "foreign_model_handoffs": lambda: works_snapshot(
+            local, [{"activity_id": "root", "phase": "budget_paused", "kind": "managed_task", "chat_id": 0}],
+            {"root": {"model_payer_root": str(data_root)}}),
     }[reader]
     read()
     with _held_ledger_lock(data_root):
-        _, elapsed = _timed(read)
+        available, elapsed = _timed(read)
     assert elapsed < _MAX_READ_SEC, f"{reader} waited {elapsed:.1f}s on the monetary lock"
+    if reader == "foreign_model_handoffs":
+        assert available["works_complete"] and available["works_gaps"] == []
+        assert available["works"][0]["tails"] == []  # only a settled send
+        with _held_exclusive(data_root):
+            unavailable, elapsed = _timed(read)
+        gap = {"reason": "attempt_custody_unreadable", "task_id": "root"}
+        assert elapsed < _MAX_READ_SEC and unavailable["works_complete"] is False
+        assert unavailable["works_gaps"] == [gap]
+        assert "gaps" not in unavailable["works"][0] and unavailable["works"][0]["confirmed"]
+        assert read() == available
 
 
 def test_a_wake_admission_reads_the_allowance_exactly(data_root):
@@ -543,3 +562,33 @@ def test_cost_breakdown_endpoint_reads_the_ledger_off_the_event_loop(data_root, 
     assert seen["kwargs"] == {"allow_stale": True}
     assert response.status_code == 200
     assert json.loads(response.body)["total_cost"] == pytest.approx(0.25)
+
+
+def test_a_shared_deadline_bounds_nested_display_waits_only(monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import store_access
+    from ouroboros.store_access import acquisition_budget, acquisition_until, admission_acquisition, bounded_wait
+
+    now = 100.0
+    monkeypatch.setattr(store_access, "time", SimpleNamespace(monotonic=lambda: now))
+    with acquisition_budget(0.25):
+        now += 0.125
+        assert bounded_wait(10) == 0.25, "ordinary durations do not elapse"
+    with acquisition_until(100.5):
+        assert bounded_wait(10) == 0.375
+        now += 0.125
+        with acquisition_until(101.0), acquisition_budget(5):
+            assert bounded_wait(10) == 0.25, "a later nested deadline cannot add time"
+            with acquisition_until(100.375):
+                assert bounded_wait(10) == 0.125
+        with acquisition_until(0):
+            assert bounded_wait(10) == 0
+            with acquisition_until(101.0):
+                assert bounded_wait(10) == 0
+        with admission_acquisition():
+            assert bounded_wait(10) == 0.0
+        assert bounded_wait(10) == 0.25
+        now = 100.5
+        assert bounded_wait(10) == 0
+    assert bounded_wait(10) == 10, "no display deadline outlives its read"

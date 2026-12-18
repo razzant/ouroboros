@@ -330,6 +330,638 @@ def test_retry_after_a_failed_census_read_reads_what_is_true_now(serving, monkey
     assert third.headers[publication.GENERATION_HEADER] == second.headers[publication.GENERATION_HEADER]
 
 
+def _failed_work_observation(serving, monkeypatch, failure):
+    from ouroboros import budget_pause, place_arrivals
+    from ouroboros.task_results import write_task_result
+    from supervisor import tree_census
+    from tests._budget_pause_exact_helpers import _parked
+
+    malformed = failure == "malformed-send"
+    custody = malformed or failure == "attempt_custody_unreadable"
+    affected_chat = 1 if custody else 12
+    origin = {}
+    if failure == "telegram-collision":
+        from ouroboros import dialogue_store, project_dialogue, projects_registry
+
+        project = projects_registry.create_project(serving.root, "colliding-room", name="Colliding Room",
+                                                  origin="owner_ui")
+        affected_chat = project["chat_id"]
+        identity = {"chat_id": affected_chat, "client_message_id": f"tg:{affected_chat}:77",
+                    "ts": "2026-12-06T10:00:00Z", "text": "Read the deployment notes"}
+        dialogue_store.append(serving.root, "chat", {**identity, "direction": "in", "source": "skill:telegram"},
+                              emit_live=False)
+        ref = project_dialogue.build_owner_message_ref(**identity)
+        # The task carries the opening ref, not the Telegram metadata: after both room sets read successfully,
+        # resolving this exact row is the only way to tell the DM from the Project with the same id.
+        origin = {"origin_message_ref": ref}
+        heal_collision = _fails_until_healed(monkeypatch, project_dialogue, "resolve_owner_message_source",
+                                            lambda _root, source: source == ref)
+    for task_id, chat in (("affected", affected_chat), ("healthy", 1)):
+        task = {"chat_id": chat, "title": task_id, "delegation_role": "root"}
+        if task_id == "affected":
+            task.update(origin)
+        _parked(serving.root, monkeypatch, task_id=task_id, extra=task)
+        write_task_result(serving.root, task_id, "scheduled", root_task_id=task_id, **task)
+        assert budget_pause.budget_pause_row(serving.root, task_id)["state"] == budget_pause.STATE_PAUSED
+    if custody:
+        with usage_store.hold(serving.root) as txn:
+            txn.conn.executemany(
+                "INSERT INTO attempts (attempt_id, seq, seq_first, revision, task_id, root_task_id, state, extra) "
+                "VALUES (?, ?, ?, 1, ?, ?, 'dispatched', ?)",
+                [(attempt, seq, seq, task, task, "[1]" if malformed and attempt == "lost-send" else "{}")
+                 for seq, (attempt, task) in enumerate(
+                    [("lost-send", "affected"), ("known-send", "affected"), ("healthy-send", "healthy")], 1)],
+            )
+        if malformed:
+            return None
+        return _fails_until_healed(monkeypatch, tree_census, "_model_handoff",
+                                  lambda attempt, *_: attempt["attempt_id"] == "lost-send")
+    if failure == "telegram-collision":
+        return heal_collision
+    return _fails_until_healed(monkeypatch, place_arrivals, "place_room_chats")
+
+
+def _assert_paused_controls(work, task_id):
+    assert work["episode"] == {"task_id": task_id, "live": True} and work["confirmed"] is True
+    assert (work["activity"], work["mark"]) == ("paused", "pause")
+    assert {c["action"] for c in work["controls"] if c["target"] == task_id} >= {"resume", "stop"}
+
+
+@pytest.mark.parametrize("failure", ["attempt_custody_unreadable", "conversion_rooms_unavailable", "telegram-collision"])
+def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypatch, failure):
+    """A good revision probe does not certify a later work read. Keep unaffected works and known controls."""
+    custody = failure == "attempt_custody_unreadable"
+    heal = _failed_work_observation(serving, monkeypatch, failure)
+
+    keys, probe = [], publication.probe
+
+    def note_key(*args, **kwargs):
+        key = probe(*args, **kwargs)
+        keys.append(key)
+        return key
+
+    monkeypatch.setattr(publication, "probe", note_key)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        works = {work["work_id"]: work for work in body["works"]}
+        assert set(works) == {"affected", "healthy"} and body["active_chat_activities_complete"] is True
+        assert {row["phase"] for row in body["active_chat_activities"]} == {"budget_paused"}
+        for task_id, work in works.items():
+            _assert_paused_controls(work, task_id)
+            assert "gaps" not in work
+        return response.headers[publication.GENERATION_HEADER], body, works
+
+    before, body, works = read()
+    gap = {"reason": "attempt_custody_unreadable" if custody else "conversion_rooms_unavailable", "task_id": "affected"}
+    assert body["works_complete"] is False and body["works_gaps"] == [gap]
+    assert "temporary read failure" not in json.dumps(body)
+    if custody:
+        assert [t["ids"] for t in works["affected"]["tails"] if t["kind"] == "model"] == [["known-send"]]
+        assert [t["ids"] for t in works["healthy"]["tails"] if t["kind"] == "model"] == [["healthy-send"]]
+    else:
+        assert works["affected"]["convertible_to_project"] is False
+        assert works["healthy"]["convertible_to_project"] is True
+
+    repeated, body, _ = read()
+    assert repeated != before and body["works_gaps"] == [gap]
+    heal()  # no task, queue, usage or room revision changes
+    fresh, body, works = read()
+    assert fresh != repeated and body["works_complete"] is True and body["works_gaps"] == []
+    if custody:
+        assert [t["ids"] for t in works["affected"]["tails"] if t["kind"] == "model"] == [["known-send", "lost-send"]]
+    else:
+        assert works["affected"]["convertible_to_project"] is True
+    assert read()[0] == fresh and keys == [keys[0]] * 4
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["single-episode", "earlier-episode"])
+def test_a_failed_conversion_binding_read_is_a_gap_beside_intact_controls(serving, monkeypatch, later):
+    """An addressed binding read can fail after the census: retain controls and retry at the same revision."""
+    from ouroboros import projects_registry
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    current = "current-episode"
+    identity = {"chat_id": 12, "title": "Read the deployment notes"}
+    work_id = current
+    if later:
+        work_id = "earlier-episode"
+        write_task_result(serving.root, work_id, "completed", **identity)
+        identity["original_task_id"] = work_id
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+    heal = _fails_until_healed(monkeypatch, projects_registry, "project_binding_for_task",
+                              lambda _root, task_id, **kwargs: task_id == current and kwargs.get("strict") is True)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert work["work_id"] == work_id
+        _assert_paused_controls(work, current)
+        held = serving.app.state.state_publication.held
+        return held.key, response.headers[publication.GENERATION_HEADER], body, work["convertible_to_project"]
+
+    key, before, body, convertible = read()
+    assert not body["works_complete"] and convertible is False
+    gap = {"reason": "conversion_rooms_unavailable", "task_id": current}
+    assert body["works_gaps"] == [gap]
+    retry_key, retry, body, convertible = read()
+    assert retry_key == key and retry != before and body["works_gaps"] == [gap] and convertible is False
+    heal()
+    after_key, after, body, convertible = read()
+    assert after_key == key and after != retry and body["works_complete"] and body["works_gaps"] == []
+    assert convertible is True and read()[:2] == (key, after)
+
+
+def test_a_proved_malformed_send_discloses_a_gap_and_reuses_until_the_ledger_moves(serving, monkeypatch):
+    _ready_boot(serving, monkeypatch)
+    _failed_work_observation(serving, monkeypatch, "malformed-send")
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        assert set(body) == STATE_FIELDS and "revision_covered" not in json.dumps(body)
+        works = {work["work_id"]: work for work in body["works"]}
+        for task_id, work in works.items():
+            _assert_paused_controls(work, task_id)
+        assert [t["ids"] for t in works["healthy"]["tails"] if t["kind"] == "model"] == [["healthy-send"]]
+        return response.headers[publication.GENERATION_HEADER], body, works["affected"]
+
+    first, body, affected = read()
+    assert not body["works_complete"] and body["works_gaps"] == [
+        {"reason": "attempt_custody_unreadable", "task_id": "affected"}]
+    assert not affected["tails"] and read()[0] == first
+    with usage_store.hold(serving.root) as txn:
+        txn.conn.execute("UPDATE attempts SET extra='{}' WHERE attempt_id='lost-send'")
+        epoch, revision = txn.marker()
+        txn.set_meta("publication_marker", [epoch, revision + 1])
+    after, body, affected = read()
+    assert after != first and body["works_complete"] and body["works_gaps"] == []
+    assert [t["ids"] for t in affected["tails"] if t["kind"] == "model"] == [["known-send", "lost-send"]]
+
+
+def _sent_to_payer(payer, task_id):
+    from ouroboros import usage_accounting as ua
+
+    reservation = ua.reserve_attempt(ua.AttemptRequest(
+        model="test", provider="openai", drive_root=payer, task_id=task_id, root_task_id=task_id,
+        source="test", reservation_usd=0.01, global_limit_usd=10.0, allow_live_fetch=False))
+    ua.mark_dispatched(reservation)
+    return reservation
+
+
+def test_paused_model_send_follows_a_payer_named_only_in_queue_metadata(serving, monkeypatch):
+    """A write in the payer's ledger alone invalidates the visible model tail, never the pause controls."""
+    from ouroboros import usage_accounting as ua
+    from tests._budget_pause_exact_helpers import _parked
+
+    _ready_boot(serving, monkeypatch)
+    payer, task_id = serving.root / "payer", "metadata-payer"
+    (payer / "state").mkdir(parents=True)
+    with store.open_store(payer, write=True) as txn:
+        _task(txn, task_id, root_task_id=task_id)  # model receiver census; the pause stays in the serving root
+    reservation = _sent_to_payer(payer, task_id)
+    _parked(serving.root, monkeypatch, task_id=task_id,
+            extra={"chat_id": 1, "metadata": {"budget_drive_root": str(payer)}})
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        work, = body["works"]
+        assert body["works_complete"] and body["works_gaps"] == []
+        assert work["work_id"] == task_id and work["activity"] == "paused"
+        _assert_paused_controls(work, task_id)
+        tails = [attempt for tail in work["tails"] if tail["kind"] == "model" for attempt in tail["ids"]]
+        return response.headers[publication.GENERATION_HEADER], tails, work["controls"]
+
+    assert read()[1] == [reservation.attempt_id]
+    before = read()  # warm the key including the newly observed payer
+    assert str(payer) in serving.app.state.state_publication.held.roots
+    assert read() == before, "an unchanged payer should reuse the publication"
+    ua.settle_attempt(reservation, {}, cost_usd=0.01, cost_final=True)
+    after = read()
+    assert after[0] != before[0] and after[1:] == ([], before[2])
+
+
+def test_an_owned_payers_store_in_its_import_window_is_refused_passively_and_recovers(serving, monkeypatch):
+    """The paused work's payer has its current store imported: the display neither waits for that store nor
+    prepares its handoff. The custody of the sent attempt is then a typed gap the next GET reads again; the closed
+    window is found at the same store and ledger revisions, and the recovered publication is reused."""
+    from tests._budget_pause_exact_helpers import _parked
+
+    payer, task_id = serving.root / "payer", "importing-payer"
+    (payer / "state").mkdir(parents=True)
+    with store.open_store(payer, write=True) as txn:
+        _task(txn, task_id, root_task_id=task_id)
+    reservation = _sent_to_payer(payer, task_id)
+    _parked(serving.root, monkeypatch, task_id=task_id,
+            extra={"chat_id": 1, "metadata": {"budget_drive_root": str(payer)}})
+    revisions = publication._store_revision(str(payer)), publication._usage_revision(str(payer))
+    handoffs = _counting(monkeypatch, store, "prepare_handoff")
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        _assert_paused_controls(work, task_id)
+        return (response.headers[publication.GENERATION_HEADER], body["works_complete"], body["works_gaps"],
+                [tail["ids"] for tail in work["tails"] if tail["kind"] == "model"])
+
+    with store.importing(payer):
+        refused = read()
+        repeated = read()
+    assert refused[1:] == (False, [{"reason": "attempt_custody_unreadable", "task_id": task_id}], [])
+    assert repeated[0] != refused[0] and repeated[1:] == refused[1:], "a refused read is read again, never reused"
+    assert serving.app.state.state_publication.held.census_reusable is False
+    assert ("stores", None) in serving.app.state.state_publication.held.key, "the payer's own revision was refused"
+    assert handoffs == [], "a display read prepares no handoff"
+    recovered = read()
+    assert recovered[1:] == (True, [], [[reservation.attempt_id]])
+    assert (publication._store_revision(str(payer)), publication._usage_revision(str(payer))) == revisions
+    assert read()[0] == recovered[0], "an unchanged recovered revision reuses its publication"
+
+
+def _failed_marker_probe(monkeypatch, marker, payer):
+    probe_name, transaction, field = (("_usage_revision", usage_store.Txn, "marker") if marker == "usage"
+                                      else ("_store_revision", store.Txn, "revision"))
+    probe, probing = getattr(publication, probe_name), False
+
+    def probing_marker(root):
+        nonlocal probing
+        probing = True
+        try:
+            return probe(root)
+        finally:
+            probing = False
+
+    monkeypatch.setattr(publication, probe_name, probing_marker)
+    payer_identity = payer.resolve()
+    return _fails_until_healed(monkeypatch, transaction, field,
+                              lambda txn: probing and txn.root.resolve() == payer_identity)
+
+
+def test_equal_usage_probe_failures_do_not_keep_a_successfully_read_pre_settlement_body(serving, monkeypatch):
+    """The first failed marker still produces a valid body; a second failure cannot confirm it."""
+    from ouroboros import usage_accounting as ua
+    from tests._budget_pause_exact_helpers import _parked
+
+    _ready_boot(serving, monkeypatch)
+    payer, task_id = serving.root / "payer", "paused-send"
+    with store.open_store(payer, write=True) as txn:
+        _task(txn, task_id, root_task_id=task_id)
+    reservation = _sent_to_payer(payer, task_id)
+    _parked(serving.root, monkeypatch, task_id=task_id,
+            extra={"chat_id": 1, "metadata": {"budget_drive_root": str(payer)}})
+    _get(serving.app)  # register the auxiliary payer's dependency
+    publisher = serving.app.state.state_publication
+    heal = _failed_marker_probe(monkeypatch, "usage", payer)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        assert body["works_complete"]
+        [work] = body["works"]
+        _assert_paused_controls(work, task_id)
+        return response.headers[publication.GENERATION_HEADER], work["tails"]
+
+    before, tails = read()
+    assert [t["ids"] for t in tails if t["kind"] == "model"] == [[reservation.attempt_id]]
+    key = publisher.held.key
+    ua.settle_attempt(reservation, {}, cost_usd=0.01, cost_final=True)
+    after, tails = read()  # same failed observation, different body
+    assert publisher.held.key == key and after != before and not tails
+    heal()
+    healthy = read()
+    assert healthy[0] != after and healthy[1] == [] and read() == healthy
+
+
+def test_equal_current_probe_failures_do_not_keep_the_old_episode_name(serving, monkeypatch):
+    _ready_boot(serving, monkeypatch)
+    task_id, heal_result = _paused_direct_episode(serving, monkeypatch)
+    heal_result()  # Only the revision read fails; both body reads still succeed.
+    _failed_marker_probe(monkeypatch, "current", serving.root)
+    old = _get(serving.app)
+    publisher = serving.app.state.state_publication
+    key = publisher.held.key
+    assert _payload(old)["works"][0]["name"] == "Stored work name"
+    with store.open_store(serving.root, write=True) as txn:
+        _task(txn, task_id, title="Renamed while paused", chat_id=1)
+    fresh = _get(serving.app)
+    assert publisher.held.key == key
+    assert fresh.headers[publication.GENERATION_HEADER] != old.headers[publication.GENERATION_HEADER]
+    assert _payload(fresh)["works"][0]["name"] == "Renamed while paused"
+
+
+def test_paused_payer_aliases_share_reads_without_changing_acquisition_paths(serving, monkeypatch):
+    from ouroboros.store_access import bounded_wait, published_usage_reads
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from supervisor import continuation_admission
+    from tests._budget_pause_exact_helpers import _parked
+
+    payer = serving.root / "payer"
+    for drive in (serving.root, payer):
+        (drive / "alias").mkdir(parents=True)
+    primary_alias, payer_alias = (drive / "alias" / ".." for drive in (serving.root, payer))
+    serving.app.state.drive_root = primary_alias
+    assigned = [("primary", serving.root), ("aux-first", payer_alias), ("aux-second", payer)]
+    for task_id, drive in assigned:
+        _parked(serving.root, monkeypatch, task_id=task_id,
+                extra={"chat_id": 1, "metadata": {"budget_drive_root": str(drive)}})
+    with store.open_store(payer_alias, write=True) as txn:
+        _task(txn, "aux-first", root_task_id="aux-first")
+    reservation = _sent_to_payer(payer_alias, "aux-first")
+
+    batches = _counting(monkeypatch, continuation_admission, "trees_model_handoffs")
+    stores = _counting(monkeypatch, publication, "_store_revision")
+    snapshot, usage, probes = gateway_state._state_snapshot, publication._usage_revision, []
+
+    def note_usage(root):
+        probes.append((str(root), published_usage_reads(), bounded_wait(10)))
+        return usage(root)
+
+    def with_result_dependencies(request, **observed):
+        body = snapshot(request, **observed)
+        return {**body, "roots": [*body["roots"], str(serving.root), str(payer)]}
+
+    monkeypatch.setattr(publication, "_usage_revision", note_usage)
+    monkeypatch.setattr(gateway_state, "_state_snapshot", with_result_dependencies)
+    _get(serving.app)
+    warmed = _get(serving.app)
+    response = _get(serving.app)
+    assert response.headers[publication.GENERATION_HEADER] == warmed.headers[publication.GENERATION_HEADER]
+    body = _payload(response)
+    assert body["works_complete"] and body["works_gaps"] == []
+    works = {work["work_id"]: work for work in body["works"]}
+    assert [t["ids"] for t in works["aux-first"]["tails"] if t["kind"] == "model"] == [[reservation.attempt_id]]
+    assert [(str(drive), roots) for drive, roots in batches] == [
+        (str(primary_alias), ["primary"]), (str(payer_alias), ["aux-first", "aux-second"])] * 2
+    assert [str(call[0]) for call in stores] == [str(primary_alias), str(primary_alias), str(payer_alias),
+                                                str(primary_alias), str(payer_alias)]
+    assert [root for root, _, _ in probes] == [str(call[0]) for call in stores]
+    assert all(passive and 0 <= wait <= USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+               for root, passive, wait in probes if root == str(payer_alias))
+
+
+@pytest.mark.parametrize("as_payer", [True, False], ids=["paused-payer", "result-dependency"])
+def test_auxiliary_reads_never_create_a_missing_usage_store(serving, monkeypatch, as_payer):
+    from tests._budget_pause_exact_helpers import _parked
+
+    _ready_boot(serving, monkeypatch)
+    child, task_id = serving.root / "child-drive", "held-task"
+    with store.open_store(child, write=True) as txn:
+        _task(txn, task_id, root_task_id=task_id)
+    _parked(serving.root, monkeypatch, task_id=task_id, extra={"chat_id": 1, **(
+        {"metadata": {"budget_drive_root": str(child)}} if as_payer else {})})
+    snapshot = gateway_state._state_snapshot
+
+    def with_result_dependency(request, **observed):
+        body = snapshot(request, **observed)
+        return {**body, "roots": [*body["roots"], str(child)]}
+
+    if not as_payer:
+        monkeypatch.setattr(gateway_state, "_state_snapshot", with_result_dependency)
+    _get(serving.app)
+    response = _get(serving.app)
+    assert not (child / usage_store.STORE_REL).exists()
+    body = _payload(response)
+    assert body["works_complete"] is not as_payer
+    if as_payer:
+        assert body["works_gaps"] == [{"reason": "attempt_custody_unreadable", "task_id": task_id}]
+    else:
+        assert _get(serving.app).headers[publication.GENERATION_HEADER] == response.headers[publication.GENERATION_HEADER]
+
+
+def test_failed_dependency_registration_cannot_hide_the_next_change(serving, monkeypatch):
+    """A split store was observed but could not be registered. Its next change is invisible to the primary key."""
+    from ouroboros import install_identity
+
+    payer = str(serving.root / "payer")
+    publisher = publication.Publisher(str(serving.root))
+    heal = _fails_until_healed(monkeypatch, install_identity, "check_store_root",
+                              lambda root, **_: str(root) == payer)
+
+    def produce(*_):
+        return {"fields": {}, "task_bindings": {}, "roots": [payer]}
+
+    first = publisher.refresh(produce)
+    assert not first.roots
+    heal()
+    second = publisher.refresh(produce)
+    assert second is not first and second.roots == {payer}
+
+
+def test_foreign_metadata_payer_is_not_read_registered_or_probed(serving, monkeypatch):
+    from dataclasses import replace
+
+    from ouroboros import install_identity
+    from supervisor import continuation_admission
+    from tests._budget_pause_exact_helpers import _parked
+
+    foreign, task_id = serving.root.parent / "foreign", "copied-payer"
+    with install_identity.acting_as(foreign):
+        install_identity.initialize_install()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(serving.root))
+    _parked(serving.root, monkeypatch, task_id=task_id,
+            extra={"chat_id": 1, "metadata": {"budget_drive_root": str(foreign)}})
+    batches = _counting(monkeypatch, continuation_admission, "trees_model_handoffs")
+    usage_probes = _counting(monkeypatch, publication, "_usage_revision")
+    store_probes = _counting(monkeypatch, publication, "_store_revision")
+    snapshot = gateway_state._state_snapshot
+
+    def with_dependency(request, **observed):
+        body = snapshot(request, **observed)
+        # Even if another observation nominates the same pointer, registration must refuse.
+        return {**body, "roots": [*body["roots"], str(foreign)]}
+
+    monkeypatch.setattr(gateway_state, "_state_snapshot", with_dependency)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        _assert_paused_controls(work, task_id)
+        assert not body["works_complete"] and body["works_gaps"] == [
+            {"reason": "attempt_custody_unreadable", "task_id": task_id}]
+        assert "gaps" not in work and not work["tails"]
+        assert str(foreign) not in serving.app.state.state_publication.held.roots
+        return response.headers[publication.GENERATION_HEADER]
+
+    first = read()
+    assert read() == first, "unchanged foreign ownership is a disclosed gap, not a transient read"
+    # Recheck a dependency that was already recorded by an earlier publication.
+    publisher = serving.app.state.state_publication
+    publisher.held = replace(publisher.held, roots=frozenset({str(foreign)}))
+    assert read() != first
+    assert all(pathlib.Path(call[0]) != foreign for call in batches + usage_probes + store_probes)
+
+
+def _paused_direct_episode(serving, monkeypatch):
+    from ouroboros import task_results
+
+    task_id = "direct-with-payer"
+    with store.open_store(serving.root, write=True) as txn:
+        _task(txn, task_id, title="Stored work name", chat_id=1)
+    # As supplied by the direct registry: the queue overlay adds execution metadata only.
+    monkeypatch.setattr(publication, "_direct_turns_source", lambda: ([{
+        "activity_id": task_id, "chat_id": 1, "kind": "direct_chat", "phase": "budget_paused"}], True))
+    serving.workers.RUNNING[task_id] = {
+        "task": {"id": task_id, "metadata": {"budget_drive_root": str(serving.root)}}}
+    return task_id, _fails_until_healed(monkeypatch, task_results, "load_task_result",
+                                       lambda _root, tid, **kw: tid == task_id and not kw.get("strict"))
+
+
+def test_the_running_direct_rows_stored_identity_recovers_without_a_revision_change(serving, monkeypatch):
+    _ready_boot(serving, monkeypatch)
+    task_id, heal = _paused_direct_episode(serving, monkeypatch)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert work["episode"] == {"task_id": task_id, "live": True}
+        return response.headers[publication.GENERATION_HEADER], body, work
+
+    old, body, work = read()
+    assert not body["works_complete"] and not work["confirmed"] and work["gaps"] == [
+        {"reason": "episode_record_unavailable", "task_id": task_id}]
+    key = serving.app.state.state_publication.held.key
+    heal()
+    fresh, body, work = read()
+    assert body["works_complete"] and work["confirmed"] and work["name"] == "Stored work name"
+    assert fresh != old and serving.app.state.state_publication.held.key == key and read()[0] == fresh
+
+
+def test_a_failed_episode_read_suppresses_conversion_and_an_absent_record_does_not(serving, monkeypatch):
+    """The stored identity of a running direct episode could not be read: nothing it failed to show converts, and its
+    ``episode_record_unavailable`` gap stays the one gap (no conversion read was asked for). A turn that has simply
+    not written its first record yet is not a failed read: it converts as any direct work does."""
+    _ready_boot(serving, monkeypatch)
+    task_id, heal = _paused_direct_episode(serving, monkeypatch)
+    fresh = "direct-before-its-first-write"
+    rows = [*publication._direct_turns_source()[0],
+            {"activity_id": fresh, "chat_id": 1, "kind": "direct_chat", "phase": "working"}]
+    monkeypatch.setattr(publication, "_direct_turns_source", lambda: (rows, True))
+    serving.workers.RUNNING[fresh] = {"task": {"id": fresh, "chat_id": 1}}
+
+    def works():
+        body = _payload(_get(serving.app))
+        return {work["work_id"]: work for work in body["works"]}, body
+
+    failed, body = works()
+    assert failed[task_id]["convertible_to_project"] is False
+    assert failed[task_id]["gaps"] == [{"reason": "episode_record_unavailable", "task_id": task_id}]
+    assert "conversion_rooms_unavailable" not in json.dumps(body)
+    assert failed[fresh]["convertible_to_project"] is True and not failed[fresh].get("gaps")
+    heal()
+    recovered, body = works()
+    assert body["works_complete"] and body["works_gaps"] == []
+    assert {work["convertible_to_project"] for work in recovered.values()} == {True}
+    assert recovered[task_id]["name"] == "Stored work name"
+
+
+@pytest.mark.parametrize("refusal", ["raised", "handled-by-effective-reader", "capture-rows-refused"])
+def test_a_finalizing_episode_whose_effective_read_failed_is_read_again(serving, monkeypatch, refusal):
+    """Until copy-back, failing to read either a replica or its selection evidence must let the next poll try again."""
+    from ouroboros.install_identity import StoreForeign
+
+    task_id = "finalizing-direct"
+    child = serving.root / "state" / "headless_tasks" / task_id / "data"
+    rows_refused = refusal == "capture-rows-refused"
+    refused_replica = refusal == "handled-by-effective-reader"
+    with store.open_store(child, write=True) as txn:
+        _task(txn, task_id, chat_id=1, status="completed")
+    with store.open_store(serving.root, write=True) as txn:
+        _task(txn, task_id, chat_id=1, child_drive_root=str(child))
+    monkeypatch.setattr(publication, "_direct_turns_source", lambda: (
+        [{"activity_id": task_id, "chat_id": 1, "kind": "direct_chat", "phase": "finalizing"}], True))
+    serving.workers.RUNNING[task_id] = {"task": {"id": task_id, "chat_id": 1}}
+    failures, manifest_reads = [True], []
+    documents = task_store.display_documents
+    manifest_rows_at = task_store.manifest_rows_at
+
+    def read_documents(root, ids, *args, **kwargs):
+        if pathlib.Path(root) == child and task_id in ids and failures and not rows_refused:
+            if refused_replica:  # TaskReads marks the failure; effective_task_result catches the refusal.
+                raise StoreForeign(child, serving.root / "other-install")
+            raise OSError("replica read failed")
+        return documents(root, ids, *args, **kwargs)
+
+    def read_manifest_rows(root, pins, *args, **kwargs):
+        if task_id in pins and pathlib.Path(root) == serving.root:
+            manifest_reads.append(1)
+            if failures and rows_refused:
+                raise OSError("manifest rows refused")
+        return manifest_rows_at(root, pins, *args, **kwargs)
+
+    monkeypatch.setattr(task_store, "display_documents", read_documents)
+    monkeypatch.setattr(task_store, "manifest_rows_at", read_manifest_rows)
+
+    def read():
+        response = _get(serving.app)
+        [work] = _payload(response)["works"]
+        assert work["episode"] == {"task_id": task_id, "live": True}
+        assert work["transition"] == "finalizing"
+        return serving.app.state.state_publication.held, work.get("outcome")
+
+    first, outcome = read()
+    assert outcome is None and not first.census_reusable
+    assert len(manifest_reads) == int(rows_refused)
+    retry, outcome = read()  # now the probe also includes the replica's already-discovered root
+    assert retry.generation != first.generation and outcome is None and not retry.census_reusable
+    failures.clear()
+    answered, outcome = read()
+    assert answered.key == retry.key and answered.generation != retry.generation
+    assert outcome == "completed" and answered.census_reusable
+    assert len(manifest_reads) == (3 if rows_refused else 1)
+    assert read() == (answered, "completed")
+    assert len(manifest_reads) == (3 if rows_refused else 1)
+
+
+def test_finalizing_replica_capture_history_needs_fresh_address_evidence(serving, monkeypatch):
+    from ouroboros import workspace_capture_result
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    task_id = "finalizing-with-capture-history"
+    child = serving.root / "state" / "headless_tasks" / task_id / "data"
+    manifest = task_artifact_dir_path(child, task_id) / "workspace_patch.json"
+    with store.open_store(child, write=True) as txn:
+        _task(txn, task_id, chat_id=1, status="completed", artifacts=[
+            {"kind": "workspace_patch_manifest", "path": str(manifest)}])
+    with store.open_store(serving.root, write=True) as txn:
+        _task(txn, task_id, chat_id=1, child_drive_root=str(child), artifact_status="finalizing", artifacts=[
+            {"kind": "workspace_capture_history", "path": str(manifest.with_name("WORKSPACE_PATCH.JSON"))}])
+    monkeypatch.setattr(publication, "_direct_turns_source", lambda: (
+        [{"activity_id": task_id, "chat_id": 1, "kind": "direct_chat", "phase": "finalizing"}], True))
+    serving.workers.RUNNING[task_id] = {"task": {"id": task_id, "chat_id": 1}}
+    unavailable, probes = True, []
+
+    def compare_addresses(_root, _scope, old, new):
+        assert old == ["WORKSPACE_PATCH.JSON"] and new == ["workspace_patch.json"]
+        probes.append(unavailable)
+        if unavailable:
+            raise OSError("capture address temporarily unreadable")
+        return False  # Observed distinct names, independent of the test volume's case behavior.
+
+    monkeypatch.setattr(workspace_capture_result, "_possible_alias", compare_addresses)
+
+    def read():
+        [work] = _payload(_get(serving.app))["works"]
+        assert work["transition"] == "finalizing"
+        return serving.app.state.state_publication.held, work.get("outcome")
+
+    assert read()[1] is None  # Discover the replica dependency for the next probe.
+    refused, outcome = read()
+    assert outcome is None
+    unavailable = False
+    fresh, outcome = read()
+    assert fresh.key == refused.key and fresh.generation != refused.generation
+    assert outcome == "completed" and probes == [True, True, False]
+    assert not refused.census_reusable and not fresh.census_reusable
+
+
 def test_a_presence_turn_between_the_key_and_the_body_never_outlives_itself(serving, monkeypatch):
     """#4788: the key and the body read one observation of the live Presence authors. A turn that starts after it and
     ends before Retry without a write (a bind that unwinds) moves no store, so a body that read the authors apart from
@@ -469,7 +1101,7 @@ def test_an_expired_panic_holds_confirmed_blocker_is_no_doubt_and_is_reused(serv
 
 
 @pytest.mark.parametrize("heals", [True, False], ids=["recovered", "persistent"])
-@pytest.mark.parametrize("failure", ["census", "saved-queue"])
+@pytest.mark.parametrize("failure", ["census", "saved-queue", "work-conversion", "work-identity"])
 def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(serving, monkeypatch, failure, heals):
     """Retry pressed while another reader's flight is already reading: its failed read (a census read, or the saved
     queue's, which its key holds) may predate the press, so the readers who joined it after its reads began get one
@@ -480,6 +1112,10 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
 
         heal = _fails_until_healed(monkeypatch, queue_snapshot, "saved_queue_unowned",
                                    lambda *args, **kwargs: kwargs.get("require_readable"))
+    elif failure == "work-conversion":
+        heal = _failed_work_observation(serving, monkeypatch, "conversion_rooms_unavailable")
+    elif failure == "work-identity":
+        _task_id, heal = _paused_direct_episode(serving, monkeypatch)
     else:
         heal, _hidden = _census_world(serving, monkeypatch, "presence-row")
     checks = _counting(monkeypatch, publication.Publisher, "refresh")
@@ -511,11 +1147,16 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
         return answered
 
     before, after = asyncio.run(scenario())
-    assert _payload(before)["panic_recovery_reason"] == "read_failed"
+    work_only = failure in {"work-conversion", "work-identity"}
+    assert _payload(before)["panic_recovery_reason"] == (None if work_only else "read_failed")
     assert len(checks) == 2, "the late readers share one later check, never one each or a loop"
     # A failed census read proves nothing of the next; the queue's is in the key, which a persistent one keeps.
     assert len(productions) == (1 if failure == "saved-queue" and not heals else 2)
-    assert {_payload(response)["panic_recovery_reason"] for response in after} == {None if heals else "read_failed"}
+    assert {_payload(response)["panic_recovery_reason"] for response in after} == {
+        None if heals or work_only else "read_failed"}
+    if work_only:
+        assert _payload(before)["works_complete"] is False
+        assert {_payload(response)["works_complete"] for response in after} == {heals}
     assert {response.headers[publication.GENERATION_HEADER] for response in after} == {str(len(productions))}
 
 
@@ -1146,3 +1787,211 @@ def test_a_saved_queue_whose_restore_raised_is_a_failed_read(serving, monkeypatc
     payload = _payload(_get(serving.app))
     assert payload["panic_recovery_reason"] != "read_failed" and key not in queue_snapshot._RESTORE_FAILED, payload
     assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (True, None), "restored: in custody"
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-family", "unproved-single-episode"])
+def test_continue_refused_by_readable_records_does_not_leave_a_conversion_gap(serving, monkeypatch, legacy):
+    """A readable refusal is reusable; an exception from the same proof's strict read is not."""
+    from ouroboros import task_results
+    from ouroboros.owner_continue import binding_sha
+    from tests._budget_pause_exact_helpers import _parked
+
+    first, current = "first-episode", "current-episode"
+    task_results.write_task_result(serving.root, first, "completed", chat_id=1, title="Read the deployment notes")
+    identity = {"chat_id": 1, "title": "Read the deployment notes again", "delegation_role": "root"}
+    if legacy:
+        identity["metadata"] = {"continuation": {"predecessor_task_id": first}}
+    else:
+        # With no identity hint the census presents one episode. Its receipt alone, without the predecessor's
+        # matching claim, still cannot authorize conversion via the strict card reader.
+        binding = {"predecessor_task_id": first, "successor_task_id": current, "action_nonce": "press"}
+        identity["continuation_admission"] = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    task_results.write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert work["work_id"] == (first if legacy else current)
+        _assert_paused_controls(work, current)
+        assert work["convertible_to_project"] is False and "gaps" not in work
+        return (serving.app.state.state_publication.held.key, response.headers[publication.GENERATION_HEADER],
+                body["works_complete"], body["works_gaps"])
+
+    real = task_results.load_task_result
+
+    def fail_strict_predecessor(root, task_id, **kwargs):
+        if task_id == first and kwargs.get("strict"):
+            raise ValueError("strict predecessor read temporarily unavailable")
+        return real(root, task_id, **kwargs)
+
+    gap = {"reason": "conversion_rooms_unavailable", "task_id": current}
+    with monkeypatch.context() as blocked:
+        blocked.setattr(task_results, "load_task_result", fail_strict_predecessor)
+        key, failed, complete, gaps = read()
+        assert complete is False and gaps == [gap]
+        retry_key, retried, complete, gaps = read()
+        assert retry_key == key and retried != failed and complete is False and gaps == [gap]
+    healed_key, healed, complete, gaps = read()
+    assert healed_key == key and healed != retried and complete is True and gaps == []
+    assert read() == (healed_key, healed, True, [])
+
+
+def test_continue_queue_publication_pending_is_not_an_invalid_snapshot(serving, monkeypatch):
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    first, current = "first-episode", "current-episode"
+    binding = {"predecessor_task_id": first, "successor_task_id": current, "action_nonce": "press"}
+    admission = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    claim = {**admission, "state": "admitted", "successor_task_id": current, "action_nonce": "press"}
+    write_task_result(serving.root, first, "completed", chat_id=1, title="Read the notes", continued_by=claim)
+    identity = {"chat_id": 1, "title": "Continue: Read the notes", "delegation_role": "root",
+                "metadata": {"continuation": {"predecessor_task_id": first}},
+                "continuation_admission": admission}
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+
+    def read(convertible, complete, gaps):
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert work["work_id"] == first and work["convertible_to_project"] is convertible
+        _assert_paused_controls(work, current)
+        assert body["works_complete"] is complete and body["works_gaps"] == gaps
+        return serving.app.state.state_publication.held.key, response.headers[publication.GENERATION_HEADER]
+
+    # Change only the published snapshot, after the in-memory queue and task rows have settled.
+    snapshot = serving.queue.QUEUE_SNAPSHOT_PATH
+    document = {"pending": [{"id": current, "task": {"id": current, "_continuation_prepared": True}}], "running": []}
+    snapshot.write_text(json.dumps(document), encoding="utf-8")
+    key, pending = read(False, True, [])
+    snapshot.write_text("{not json", encoding="utf-8")
+    bad_key, invalid = read(False, False, [{"reason": "conversion_rooms_unavailable", "task_id": current}])
+    assert bad_key == key and invalid != pending
+    document["pending"][0]["task"].pop("_continuation_prepared")
+    snapshot.write_text(json.dumps(document), encoding="utf-8")
+    good_key, confirmed = read(True, True, [])
+    assert good_key == key and confirmed != invalid
+    assert read(True, True, []) == (good_key, confirmed)
+
+
+def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, monkeypatch):
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from supervisor import continuation_admission
+    from tests._budget_pause_exact_helpers import _parked
+
+    first, current = "first-episode", "current-episode"
+    binding = {"predecessor_task_id": first, "successor_task_id": current, "action_nonce": "press"}
+    admission = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    claim = {**admission, "state": "admitted", "successor_task_id": current, "action_nonce": "press"}
+    write_task_result(serving.root, first, "completed", chat_id=1, title="Read the notes", continued_by=claim)
+    identity = {"chat_id": 1, "title": "Continue: Read the notes", "delegation_role": "root",
+                "metadata": {"continuation": {"predecessor_task_id": first}}}
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, continuation_admission=admission,
+                      **identity)
+    serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({"pending": [], "running": []}), encoding="utf-8")
+
+    def convertible():
+        [work] = _payload(_get(serving.app))["works"]
+        assert (work["work_id"], work["episode"]["task_id"]) == (first, current)
+        _assert_paused_controls(work, current)
+        return work["convertible_to_project"]
+
+    assert convertible() is True  # warm the previous proof and result memo
+    heal = _fails_until_healed(monkeypatch, continuation_admission, "_stored_result", lambda _root, tid: tid == current)
+    write_task_result(serving.root, current, "scheduled", continuation_admission={**admission, "binding_sha256": "bad"})
+    assert convertible() is False
+    assert not serving.app.state.state_publication.held.census_reusable
+    heal()
+    assert convertible() is False
+
+
+@pytest.mark.parametrize("in_project", [False, True], ids=["main", "project"])
+def test_continue_retries_a_failed_name_read_without_losing_controls(serving, monkeypatch, in_project):
+    """Start cold. Both rooms retry the name at the same revision; only Main needs conversion proof."""
+    from ouroboros import task_results
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    first, current = "first-episode", "current-episode"
+    binding = {"verb": "continue", "predecessor_task_id": first, "successor_task_id": current, "action_nonce": "press"}
+    admission = {"binding": binding, "binding_sha256": binding_sha(binding)}
+    claim = {**admission, "state": "admitted", "successor_task_id": current, "action_nonce": "press"}
+    write_task_result(serving.root, first, "completed", chat_id=1, title="Read the notes", continued_by=claim)
+    identity = {"chat_id": 1, "title": "Continue: Read the notes", "delegation_role": "root",
+                "continuation_admission": admission,
+                "metadata": {"continuation": {"predecessor_task_id": first, "work_id": first, "work_name": "Notes"}}}
+    if in_project:
+        identity.update(chat_id=32001234, project_id="notes")
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+    serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({"pending": [], "running": []}), encoding="utf-8")
+
+    def read(*, unavailable):
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert (work["work_id"], work["episode"]["task_id"]) == (first, current), work
+        _assert_paused_controls(work, current)
+        assert not work.get("gaps") and bool(work["project_id"]) is in_project, work
+        assert work["name"] == ("Notes" if unavailable else "Read the notes")
+        assert work["convertible_to_project"] is (not in_project and not unavailable)
+        gap = {"reason": "conversion_rooms_unavailable", "task_id": current}
+        expected = [gap] if unavailable and not in_project else []
+        assert body["works_complete"] is (not expected) and body["works_gaps"] == expected
+        held = serving.app.state.state_publication.held
+        assert held.census_reusable is (not unavailable)
+        return held.key, response.headers[publication.GENERATION_HEADER]
+
+    heal = _fails_until_healed(monkeypatch, task_results, "load_task_result", lambda _root, tid, **kw: tid == first)
+    key, failed = read(unavailable=True)
+    retry_key, retry = read(unavailable=True)
+    assert retry_key == key and retry != failed
+    heal()
+    healed_key, fresh = read(unavailable=False)
+    assert healed_key == key and fresh != retry and read(unavailable=False) == (key, fresh)
+
+
+@pytest.mark.parametrize("source", ["api-hint", "legacy-hint", "admission-predecessor", "claim-successor"])
+def test_unsupported_continue_address_never_makes_state_poll_retry(serving, monkeypatch, source):
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    current, unsupported = "current-episode", "old task"
+    convertible = source == "api-hint"
+    identity = {"chat_id": 1, "delegation_role": "root"}
+    if source.endswith("-hint"):
+        # The association is already known; exercise conversion proof, not grouping's predecessor lookup.
+        identity["metadata"] = {"continuation": {"work_id": current, "predecessor_task_id": unsupported}}
+        if convertible:
+            identity["api_admission"] = {"status": "accepted", "token": "api-press"}
+    else:
+        first, last = (unsupported, current) if source == "admission-predecessor" else (current, unsupported)
+        binding = {"predecessor_task_id": first, "successor_task_id": last, "action_nonce": "press"}
+        receipt = {"binding": binding, "binding_sha256": binding_sha(binding)}
+        if source == "admission-predecessor":
+            identity["continuation_admission"] = receipt
+        else:
+            identity["continued_by"] = {**receipt, "successor_task_id": last, "action_nonce": "press", "state": "bound"}
+    _parked(serving.root, monkeypatch, task_id=current, extra=identity)
+    write_task_result(serving.root, current, "scheduled", root_task_id=current, **identity)
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+
+    def read():
+        response = _get(serving.app)
+        body = _payload(response)
+        [work] = body["works"]
+        assert work["work_id"] == current and work["convertible_to_project"] is convertible
+        _assert_paused_controls(work, current)
+        assert body["works_complete"] is True and body["works_gaps"] == [] and not work.get("gaps")
+        return response.headers[publication.GENERATION_HEADER]
+
+    generation = read()
+    assert read() == generation and len(productions) == 1

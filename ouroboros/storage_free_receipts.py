@@ -1,7 +1,7 @@
 """Recent, request-addressed Free replies and the Dashboard's last-request maintenance job.
 
-An admission-only refusal never replaces that job. The bounded index is not history:
-eviction or a read gap proves nothing about an operation or permission to repeat it.
+Pages have their own bounded lane and never replace that job or evict effect replies.
+Admission-only refusals leave the job intact. These are recent replies, not a replay fence.
 """
 from __future__ import annotations
 
@@ -21,10 +21,12 @@ RECEIPT_UNREADABLE = "receipt_unreadable"
 INVALID_REQUEST = "invalid_request"
 _JOB_KEY = maintenance_jobs.PREFIX + REQUEST_JOB
 _EFFECT = "storage-free/effect/"
+_PAGE = "storage-free/page/"
 _RETAINED_REPLIES = 128
 _PUBLISHERS = threading.BoundedSemaphore(4)
 _PUBLISH_LOCK = threading.Lock()
 _PENDING_EFFECTS: deque = deque()  # final answers only, never operations
+_PENDING_PAGES: deque = deque()
 _WRITING_EFFECTS: Counter = Counter()  # the at most four answers publishers have taken off the queue
 
 
@@ -44,13 +46,16 @@ def read_receipt(root, request_id, *, wait_sec=0):
     if not valid_request_id(request_id):
         raise ValueError("invalid Free request id")
     with store.open_store(root, write=False, wait_sec=wait_sec) as txn:
-        record = txn.meta(_EFFECT + request_id)
-        if record is None:
-            record = _legacy_effect(txn, request_id)
-        if record is not None and (not isinstance(record, dict) or record.get("request_id") != request_id
-                                   or record.get("state") not in ("done", "failed")):
-            raise ValueError("unreadable Free request receipt")
-        return record
+        for prefix in (_EFFECT, _PAGE, _JOB_KEY):
+            record = _legacy_effect(txn, request_id) if prefix == _JOB_KEY else txn.meta(prefix + request_id)
+            if record is None:
+                continue
+            if (not isinstance(record, dict) or record.get("request_id") != request_id
+                    or record.get("state") not in ("done", "failed") or prefix == _PAGE and
+                    (record.get("page_only") is not True or record["state"] == "done" and not isinstance(record.get("page"), dict))):
+                raise ValueError("unreadable Free request receipt")
+            return record
+    return None
 
 
 def effect_answered(root, request_id) -> bool | None:
@@ -67,12 +72,13 @@ def effect_answered(root, request_id) -> bool | None:
         return None
 
 
-def queue_receipt(root, receipt):
+def queue_receipt(root, receipt, *, page_only=False):
     """Keep bounded replies off the supervisor tick while SQLite is busy; never queue an action."""
+    lane = _PENDING_PAGES if page_only else _PENDING_EFFECTS
     with _PUBLISH_LOCK:
-        if len(_PENDING_EFFECTS) == _RETAINED_REPLIES:
-            log.warning("Free receipt backlog expired %s", _PENDING_EFFECTS.popleft()[1]["request_id"])
-        _PENDING_EFFECTS.append((Path(root), receipt))
+        if len(lane) == _RETAINED_REPLIES:
+            log.warning("Free receipt backlog expired %s", lane.popleft()[1]["request_id"])
+        lane.append((Path(root), receipt))
         if _PUBLISHERS.acquire(blocking=False):
             try:
                 threading.Thread(target=_publish_pending, name="storage-free-receipt", daemon=True).start()
@@ -84,21 +90,24 @@ def queue_receipt(root, receipt):
 def _publish_pending():
     while True:
         with _PUBLISH_LOCK:
-            if not _PENDING_EFFECTS:
+            if not (_PENDING_EFFECTS or _PENDING_PAGES):
                 _PUBLISHERS.release()  # transfer writer duty atomically with checking the queues
                 return
-            root, receipt = _PENDING_EFFECTS.popleft()
+            page_only = not _PENDING_EFFECTS
+            root, receipt = (_PENDING_PAGES if page_only else _PENDING_EFFECTS).popleft()
             key = (root, receipt["request_id"])
-            _WRITING_EFFECTS[key] += 1
+            if not page_only:
+                _WRITING_EFFECTS[key] += 1
         try:
-            if write_receipt(root, receipt) == "busy":
-                if write_receipt(root, receipt) == "busy":
-                    log.warning("Free receipt %s not recorded: its store is busy", receipt["request_id"])
+            if (write_receipt(root, receipt, page_only=page_only) == "busy"
+                    and write_receipt(root, receipt, page_only=page_only) == "busy"):
+                log.warning("Free receipt %s not recorded: its store is busy", receipt["request_id"])
         finally:
-            with _PUBLISH_LOCK:
-                _WRITING_EFFECTS[key] -= 1
-                if not _WRITING_EFFECTS[key]:
-                    del _WRITING_EFFECTS[key]
+            if not page_only:
+                with _PUBLISH_LOCK:
+                    _WRITING_EFFECTS[key] -= 1
+                    if not _WRITING_EFFECTS[key]:
+                        del _WRITING_EFFECTS[key]
 
 
 def finish_receipt(root, receipt, notify):
@@ -118,19 +127,22 @@ def _admission_only(receipt):
     return isinstance(receipt, dict) and receipt.get("refusal") in (RECEIPT_UNREADABLE, INVALID_REQUEST)
 
 
-def write_receipt(root, receipt):
+def write_receipt(root, receipt, *, page_only=False):
     """A malformed or unverifiable delivery did not enter Free; an existing or late result wins."""
     request_id = receipt["request_id"]
     if not valid_request_id(request_id):
         return
-    key = _EFFECT + request_id
+    prefix = _PAGE if page_only else _EFFECT
+    key = prefix + request_id
     admission_only = _admission_only(receipt)
     try:
         with store.open_store(root, write=True) as txn:
             existing = txn.meta(key)
-            if existing is not None and (admission_only or not _admission_only(existing)):
+            if existing is not None and (page_only or admission_only or not _admission_only(existing)):
                 return
-            if (legacy := _legacy_effect(txn, request_id)) is not None:
+            if page_only:
+                receipt = {**receipt, "page_only": True}
+            elif (legacy := _legacy_effect(txn, request_id)) is not None:
                 receipt = legacy  # give the existing result an address before another job replaces it
             elif not admission_only:
                 txn.set_meta(_JOB_KEY, {**receipt, "updated_at": utc_now_iso()})
@@ -138,7 +150,7 @@ def write_receipt(root, receipt):
             # Range over the bounded reply keys, not across unrelated metadata or bodies.
             txn.conn.execute("DELETE FROM meta WHERE key IN (SELECT key FROM meta WHERE key >= ? AND key < ? "
                              "ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
-                             (_EFFECT, _EFFECT[:-1] + "0", _RETAINED_REPLIES))
+                             (prefix, prefix[:-1] + "0", _RETAINED_REPLIES))
     except store.StoreBusy:
         return "busy"
     except Exception:

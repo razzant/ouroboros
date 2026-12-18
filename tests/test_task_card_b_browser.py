@@ -147,6 +147,14 @@ ASKED = {task_id: {"origin_message_ref": build_owner_message_ref(
     chat_id=1, client_message_id=f"ask-{task_id}", ts=_at("22:41"), text="Посмотри, пожалуйста, эти записи.")}
     for task_id in ("q1", "w-root")}
 
+
+def _stored_running(asked):
+    """`card_room`'s `reads` for these running roots: each one's stored record (task_results), with the owner's message it
+    answers. A live root with its record is one whose model its owner may change, so the server's own rule offers its
+    `model` control (work_projection; CLIENT_CONTRACT §5) on every `/api/state` and every pushed state alike."""
+    return {"results": {task_id: {"task_id": task_id, "status": "running", **fact} for task_id, fact in asked.items()}}
+
+
 # The work root's Team door (task_map.js teamDoor): the first of its commands, named by its accessible name.
 TEAM_2 = "Team, 2 subagents"
 
@@ -168,11 +176,13 @@ ROOT_FACTS = """id => {
     const inner = card.getBoundingClientRect();
     const kids = [...card.querySelectorAll(':scope > .chat-subagents > .chat-live-card.subagent')];
     const parts = [...card.children].map((el) => el.className.split(' ')[0] || el.getAttribute('data-live-reviews-host') !== null && 'reviews-host');
-    // The root's subagent map (task_map.js) stands right under its foot, beside its words on a wide card; its Team door
-    // is the first of the root's commands.
-    const map = card.querySelector(':scope > .task-map'), door = card.querySelector(`[data-team="${id}"]`);
-    const beside = card.dataset.taskMap === 'fork' && Boolean(map?.getClientRects().length)
-        && map.getBoundingClientRect().left >= headBox.right - 1;
+    // The root's subagent map (task_map.js): on a wide card its open fork stands in the head beside the status row, the
+    // words flowing around it, else under the foot; its Team door is the first of the root's commands. Its band stands
+    // beside the fork as the words' column (`footBeside`) where the fork overhangs the head by more than that door.
+    const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
+    const door = card.querySelector(`[data-team="${id}"]`), row = head.querySelector(':scope > .chat-live-summary').getBoundingClientRect();
+    const beside = card.dataset.taskMap === 'fork' && Boolean(map?.getClientRects().length) && map.parentElement === head
+        && map.getBoundingClientRect().left >= row.right - 1;
     return {
         chip: own('[data-live-phase]').textContent.trim(), chipBox: box(own('[data-live-phase]')),
         when: when && !when.hidden ? when.textContent : '', whenBox: box(when),
@@ -197,7 +207,8 @@ ROOT_FACTS = """id => {
         // A door drawn as a glyph (the Team door's count aside) is named by its accessible name, also its tooltip.
         buttons: buttons.map((el) => ({name: el.dataset.team || el.classList.contains('btn-glyph') ? el.getAttribute('aria-label')
             : el.textContent.trim(), tip: el.title, cls: el.className, ...box(el)})),
-        card: box(card), beside,
+        card: box(card), beside, rowRight: row.right, mapBox: box(map), headBox: box(head), doorBox: box(door),
+        footBeside: card.dataset.band === 'beside',
         contentRight: headBox.right - parseFloat(getComputedStyle(head).paddingRight), contentLeft: headBox.left + parseFloat(getComputedStyle(head).paddingLeft),
         hscroll: card.scrollWidth > card.clientWidth + 1, order: parts,
         map: map ? {state: card.dataset.taskMap || '', open: Boolean(map.querySelector(':scope > .task-map-page:not([hidden])')?.getClientRects().length),
@@ -325,9 +336,9 @@ ONE_ROW = 29 * 16   # style.css: from 29rem the band over an open map stands on 
 
 
 def _band_form(facts):
-    """How a root's foot stands over its map, by its card's own width (never the window's): `beside` the wide fork's column,
-    `band` one row (the facts a column at its start, the commands at its end), `rows` the A2's two."""
-    return "beside" if facts["beside"] else "band" if facts["card"]["w"] >= ONE_ROW else "rows"
+    """How a root's foot stands while its map is open, by its card's own width (never the window's): `beside` the wide
+    fork's words' column, `band` one row (the facts a column at its start, the commands at its end), `rows` the A2's two."""
+    return "beside" if facts["footBeside"] else "band" if facts["card"]["w"] >= ONE_ROW else "rows"
 
 
 def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
@@ -335,9 +346,9 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
     chip, title, line = facts["chipBox"], facts["titleBox"], facts["lineBox"]
     details = facts["detailsBox"]
     # Head: the chip, its clock and the doors share one row; the doors stand at its right end, the last door's
-    # chevron on the card's content edge (each door pays its padding back), beside an open map the root column's.
+    # chevron on the card's content edge (each door pays its padding back), beside an open fork the status row's.
     assert details and abs((details["t"] + details["b"]) / 2 - (chip["t"] + chip["b"]) / 2) <= 2, facts
-    assert abs(facts["chevronBox"]["r"] - facts["contentRight"]) <= 2, facts
+    assert abs(facts["chevronBox"]["r"] - (facts["rowRight"] if facts["beside"] else facts["contentRight"])) <= 2, facts
     if clock is not None:
         assert facts["when"] == clock, facts
         if clock:
@@ -361,19 +372,32 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
     if facts["line"]:
         assert facts["lineFont"] == "14px" and facts["lineClamp"] in ("none", None, "") and not facts["lineCut"], facts
         assert not facts["line"].endswith("…") and 2 <= line["t"] - title["b"] <= 6, facts
-    # The foot: one band, facts left and the host's commands right, never a fact under a button. Beside an open map
-    # (DESIGN §5 "The subagent map") the root's column reads down: its facts, then its commands from the column's start.
+    # The foot: one band, facts left and the host's commands right, never a fact under a button; beside an open fork
+    # (DESIGN §5 "The subagent map") it closes the card under the words and the fork, whichever ends lower, unless the
+    # fork overhangs the head by more than the Team door: then it is the words' column beside the fork, which closes the
+    # card on its own inset, no hole under either. A column stands while the fork overhangs the head at all.
     names = [button["name"] for button in facts["buttons"]]
     assert names == list(buttons), facts
+    if facts["beside"] and facts["doorBox"]:
+        overhang = facts["mapBox"]["b"] - facts["headBox"]["b"] - facts["doorBox"]["h"]
+        assert overhang > -facts["doorBox"]["h"] - 1 if facts["footBeside"] else overhang < 1, \
+            ("the band's form by the overhang", facts)
+    else:
+        assert not facts["footBeside"], facts
     if facts["footShown"]:
-        last = facts["lineBox"] or facts["titleBox"] or chip
-        assert 10 <= facts["footBox"]["t"] - last["b"] <= 14, facts
-        if not facts["kids"] and not facts["expanded"]:
-            assert abs(facts["cardInnerBottom"] - facts["footInnerBottom"] - 16) <= 1.5, facts
+        words = (facts["lineBox"] or facts["titleBox"] or chip)["b"]
+        last = words if facts["footBeside"] else max(words, facts["mapBox"]["b"] if facts["beside"] else 0)
+        assert 10 <= facts["footBox"]["t"] - last <= 14, facts
+        if facts["footBeside"]:
+            assert facts["footBox"]["r"] <= facts["mapBox"]["l"] + 0.5, ("the column beside the fork", facts)
+        alone = not facts["expanded"] and not any(kid["place"] == "plate" for kid in facts["kids"])
+        if alone and (facts["footBeside"] or not facts["kids"]):
+            closes = max(facts["footInnerBottom"], facts["mapBox"]["b"] if facts["footBeside"] else 0) + 16
+            assert abs(facts["cardInnerBottom"] - closes) <= 1.5, ("the card closes on its lower side's inset", facts)
     # Over an open map, its model shown, the band stands on one row from 29rem (the facts a column at its start, the model
     # over its telemetry line, the commands at its end) and under it on the A2's two rows: `Team N` ends the model's row,
     # the other commands the telemetry line's under it. No fact stands under a command either way.
-    over = bool(facts["map"] and facts["map"]["state"] in ("fork", "team") and not facts["beside"] and facts["modelBox"]
+    over = bool(facts["map"] and facts["map"]["state"] in ("fork", "team") and not facts["footBeside"] and facts["modelBox"]
                 and facts["buttons"] and facts["buttons"][0]["name"].startswith("Team"))
     a2, band = over and _band_form(facts) == "rows", over and _band_form(facts) == "band"
     # In a shared band a wrapping fact can be taller than a button. Check the two columns directly below.
@@ -402,9 +426,10 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
             ("a fact beside them", facts)
         column = (model["t"], max([model["b"], *(part["b"] for part in parts)]))
         assert abs((row[0]["t"] + row[0]["b"]) / 2 - sum(column) / 2) <= 2, ("the commands centred on the facts", facts)
-    elif facts["buttons"] and facts["beside"]:
-        assert abs(facts["buttons"][0]["l"] - facts["contentLeft"]) <= 1, facts
-        assert all(button["t"] >= part["b"] - 1 for button in facts["buttons"] for part in facts["metaParts"]), facts
+    elif facts["buttons"] and facts["footBeside"]:
+        assert abs(facts["buttons"][0]["l"] - facts["contentLeft"]) <= 1, ("the commands from the column's start", facts)
+        assert all(button["t"] >= part["b"] - 1 for button in facts["buttons"]
+                   for part in [facts["modelBox"], *facts["metaParts"]] if part), ("a command beside a fact", facts)
     elif facts["buttons"]:
         assert facts["buttons"][-1]["r"] >= facts["contentRight"] - 1, facts
     assert not facts["hscroll"], facts
@@ -497,8 +522,9 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
                 reviewsBottom: r(':scope > [data-live-reviews-host]')?.bottom, notesBottom: r(':scope > .chat-live-timeline')?.bottom,
                 cost: [...card.querySelectorAll(':scope > .chat-live-details [data-live-facts] > .chat-live-fact')]
                     .find((fact) => fact.querySelector('dt')?.textContent === 'Cost')?.querySelector('dd')?.textContent || '',
+                // A fork standing in the head paints its own rows and curves.
                 kept: [...card.querySelectorAll(':scope > .chat-live-summary-button *, :scope > .chat-live-foot *')]
-                    .every((node) => node.__b !== undefined)}; }""")
+                    .every((node) => node.__b !== undefined || node.closest('.task-map'))}; }""")
         assert opened["reviews"] >= opened["foot"] - 1 and opened["details"] >= opened["reviewsBottom"] - 1, opened
         assert opened["kids"] >= opened["notesBottom"] - 1 and opened["kept"] and opened["cost"] == "Tracked: $0.42", opened
         assert card.locator(":scope > .chat-live-summary-button [data-live-review-summary]").get_attribute("aria-expanded") == "true"
@@ -530,11 +556,121 @@ def test_a_narrow_root_over_its_map_keeps_its_two_rows_before_any_telemetry():
             page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
 
 
-# Every finger target of one card's head and foot (ui.css .ui-hit-area: centred, at least the touch minimum each way).
+@pytest.mark.parametrize("engine,theme", [("webkit", "dark"), ("chromium", "light")])
+def test_a_wide_root_beside_its_fork_keeps_its_commands_in_reach_before_any_telemetry(engine, theme):
+    """On a wide card whose fork overhangs its few words, the band stands beside the fork as their column: the model the
+    owner may change (a real control on every state the page reads) over the commands, with no telemetry line between
+    them. The column stays beside the fork, and under a finger the model's reach and Team's never overlap: the model
+    alone on its row, then with the owner's long choice waiting for the next step on its own line under it, each at the
+    window's width, at the card's 620px (the feed's measure over a range of windows) and at 564px (its inside just over
+    the 561px from which the column stands beside the fork). Both engines: the column sizes the model to its own width,
+    never to its one-line width past the fork."""
+    playwright = _skip_without_smoke()
+    bravo = {"model": "claudexor::codex=model-bravo-5.5", "use_local": False}
+    leads = ({**bravo, "basis": "main"},
+             {**bravo, "basis": "owner", "pending": {"model": "moonshotai/kimi-k3-thinking-preview", "use_local": False}})
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True,
+             "active_chat_activities": [{**CENSUS[-1], "lead": leads[0]}]}
+    asked = {"w-root": ASKED["w-root"]}
+    frames = [_say("w-root", "Сверяю остатки.", _at("22:47"), suggested_name="Остатки", model="model-bravo-5.5", cancelable=True),
+              *WORK[3:], *(_child(f"w-kid-{i}", f"Проверка склада {i}", "running", "Сверяю один склад.", _at(f"22:47:5{i}"),
+                                  model="model-delta") for i in range(2))]
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 844, coarse=True, state=state,
+                                                      raw=asked, reads=_stored_running(asked)) as room:
+        page = room["page"]
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        room["emit"](frames)
+        for lead in leads:
+            # The census row publishes the lead, so the page's own reads of /api/state carry it too.
+            state["active_chat_activities"][0]["lead"] = lead
+            page.evaluate("giveState", with_work_fields(state, asked, **room["reads"]))
+            for width in (None, 620, 564):
+                if width is None:
+                    page.set_viewport_size({"width": 1100, "height": 844})
+                    _settle(page)
+                else:
+                    assert abs(_size_card(page, "w-root", width) - width) <= 1, (width, page.viewport_size)
+                card.scroll_into_view_if_needed()
+                _settle(page)
+                facts, where = room["facts"]("w-root"), (lead["basis"], width)
+                model, fork, pending = facts["modelBox"], facts["mapBox"], page.evaluate(PENDING, "w-root")
+                assert _band_form(facts) == "beside" and model and facts["meta"] == "" and facts["map"]["open"], (where, facts)
+                assert card.locator(":scope > .chat-live-foot .card-model-fact.btn").count() == 1, where
+                assert ("kimi-k3-thinking-preview" in pending["text"]) == ("pending" in lead), (where, pending)
+                assert model["r"] <= fork["l"] + 0.5 and model["t"] < fork["b"] and not facts["hscroll"], (where, model, fork)
+                assert pending["r"] is None or pending["r"] <= fork["l"] + 0.5, (where, pending, fork)
+                hits = page.evaluate(FINGER_TARGETS, "w-root")
+                assert hits["coarse"] and hits["overlaps"] == [] and len(hits["names"]) >= 3, (where, hits)
+                # Chromium's element capture resets the touch emulation: there only the last state is shot.
+                last = lead is leads[-1] and width == 564
+                if (engine == "webkit" or last) and (shot := _evidence(
+                        f"work-no-telemetry-{engine}-{theme}-{width or 1100}-{lead['basis']}-coarse.png")):
+                    card.screenshot(path=shot)
+
+
+@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
+def test_a_remote_sessions_check_keeps_its_reach_from_the_commands_under_it_over_an_open_map(engine, theme):
+    """A wide card whose words outgrow its fork keeps its band under both, the facts and the commands side by side, as it
+    does over the Team's list. A helper session on another computer that stopped answering says so on its own line right
+    above them: under a finger its Check status and the commands never share a point, over the fork or the list."""
+    playwright = _skip_without_smoke()
+    root = {**CENSUS[-1], "lead": {"model": "claudexor::codex=model-bravo-5.5", "use_local": False, "basis": "main"}}
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": [root]}
+    listing = {"stop_ledger_read": True, "this_computer": "This Mac", "connections": [], "panic": [], "places": [],
+               "sessions": [{"run_id": "run-1", "invocation_id": "inv-1", "computer": "vps", "policy": "stop",
+                             "confirmed": False, "unreachable_since": _epoch("22:50"), "files_waiting": []}]}
+    run = {"run_id": "run-1", "after_seq": 0, "through_seq": 2, "source": {"kind": "run_events", "read_through": 2},
+           "parts": [], "technical": {"count": 2, "labels": [["Read", 2]], "seqs": [[1, 2]]}, "gaps": []}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 844, coarse=True, state=state,
+                                                      raw=ASKED) as room:
+        page = room["page"]
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        page.route("**/api/engine-connections*",
+                   lambda route: route.fulfill(content_type="application/json", body=json.dumps(listing)))
+        room["load"]()  # the page asks for its sessions as its first room opens
+        room["emit"]([_say("w-root", Q2, _at("22:47"), suggested_name=WORK_TITLE, model="model-bravo-5.5", cancelable=True),
+                      *WORK[3:], _say("w-root", "Read 2 files.", _at("22:48"), narration=False, delegated_activity=run)])
+        page.evaluate("giveState", with_work_fields(state, ASKED))
+        card.locator("[data-remote-check]").wait_for()
+        for form in ("fork", "team"):
+            if form == "team":
+                card.locator('[data-team="w-root"]').click()
+            card.scroll_into_view_if_needed()
+            _settle(page)
+            facts, hits = room["facts"]("w-root"), page.evaluate(FINGER_TARGETS, "w-root")
+            assert facts["map"]["state"] == form and _band_form(facts) == "band" and facts["modelBox"], (form, facts)
+            assert hits["coarse"] and "Check status" in hits["names"] and hits["overlaps"] == [], (form, hits)
+            # Chromium's element capture resets the touch emulation: there only the last form is shot.
+            if (engine == "webkit" or form == "team") and (shot := _evidence(f"work-check-status-{engine}-{form}-coarse.png")):
+                card.screenshot(path=shot)
+
+
+# A root card's border box width (style.css --feed-measure sizes it), and its model's waiting choice: its words, its end.
+CARD_WIDTH = """id => document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`).getBoundingClientRect().width"""
+PENDING = """id => { const p = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"] > .chat-live-foot .card-model-pending`);
+    const shown = Boolean(p && !p.hidden && p.getClientRects().length);
+    return {text: shown ? p.textContent : '', r: shown ? p.getBoundingClientRect().right : null}; }"""
+
+
+def _size_card(page, task_id, width):
+    """Sizes the window until the card stands `width` wide (the measure holds 620px over a range of windows, so a step
+    can take several); returns the width it reached."""
+    for _ in range(12):
+        step = round(width - page.evaluate(CARD_WIDTH, task_id))
+        if not step:
+            break
+        size = page.viewport_size
+        page.set_viewport_size({"width": size["width"] + step, "height": size["height"]})
+        _settle(page)
+    return page.evaluate(CARD_WIDTH, task_id)
+
+
+# Every finger target of one card's head and foot (ui.css Touch reach: .ui-hit-area and .btn, centred, at least the
+# touch minimum each way).
 FINGER_TARGETS = """id => {
     const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
     const min = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'));
-    const hits = [...card.querySelectorAll(':scope > .chat-live-summary-button .ui-hit-area, :scope > .chat-live-foot .ui-hit-area')]
+    const hits = [...card.querySelectorAll(':scope > .chat-live-summary-button :is(.ui-hit-area, .btn), :scope > .chat-live-foot :is(.ui-hit-area, .btn)')]
         .filter((el) => el.getClientRects().length).map((el) => { const r = el.getBoundingClientRect();
             const dx = Math.max(0, (min - r.width) / 2), dy = Math.max(0, (min - r.height) / 2);
             return {name: el.textContent.trim(), l: r.left - dx, t: r.top - dy, r: r.right + dx, b: r.bottom + dy}; });
@@ -1109,8 +1245,7 @@ def _read_receipt(room, task_id, report):
 
 
 def _assert_receipt_line(facts, text):
-    """The receipt stands first in the foot on a full-width line of its own (beside an open map, the root column's
-    width); no fact and no command shares that line."""
+    """The receipt stands first in the foot on a full-width line of its own; no fact and no command shares that line."""
     receipt = facts["receipt"]
     assert receipt and facts["receiptFirst"] and facts["receiptText"] == text, facts
     assert abs(receipt["w"] - facts["footWidth"]) <= 1, facts
@@ -1146,9 +1281,11 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
                 "chevronBox", "detailsBox", "contentRight", "footWidth", "footBox", "buttons", "metaBox", "beside")}
         _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
         _assert_receipt_line(facts, text)
-        if width > 600:  # beside its open map the root's column: the facts, then the commands from its start
+        if width > 600:  # its words flow around its open fork; the band, under both or beside it, keeps its parts apart
             button, meta = facts["buttons"][0], facts["metaBox"]
-            assert facts["beside"] and button["t"] >= meta["b"] - 1 and abs(button["l"] - meta["l"]) <= 1, facts
+            apart = button["t"] >= meta["b"] - 1 if facts["footBeside"] else (
+                button["l"] >= meta["r"] and facts["buttons"][-1]["r"] >= facts["contentRight"] - 1)
+            assert facts["beside"] and apart, facts
         if shot:
             room["page"].locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
         expected_unasked = [button["name"] for button in facts["buttons"]]

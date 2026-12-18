@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { isLivePage } from '../modules/live_pages.js';
 import { isDoorId } from '../modules/settings_pages.js';
@@ -37,7 +38,8 @@ const [TOTAL, PER_TASK, ALLOWANCE, ROUNDS] = ['TOTAL_BUDGET', 'OUROBOROS_PER_TAS
 
 const EFFECTS = { TOTAL_BUDGET: 'now', OUROBOROS_PER_TASK_COST_USD: 'next_task', OUROBOROS_CONSCIOUSNESS_DAILY_USD: 'next_wake',
     OUROBOROS_MAX_ROUNDS: 'next_task', OUROBOROS_TASK_ABS_CEILING_SEC: 'next_task', T_SWITCH: 'now', T_REVIEW: 'next_task',
-    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
+    T_SECRET: 'next_task', T_ACCESS: 'restart', OUROBOROS_MODEL_SAFETY: 'next_call', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task_engine',
+    [WAKE_MIN]: 'next_wake', [WAKE_MAX]: 'next_wake' };
 
 function fakeServer(routes, values = {}) {
     const server = { log: [], posts: [], answers: [], version: 0, values: { TOTAL_BUDGET: 200, OUROBOROS_PER_TASK_COST_USD: 50,
@@ -420,6 +422,58 @@ test('an unknown outcome says "Not confirmed yet", reads again before anything e
     assert.equal(view.line(ALLOWANCE), 'Saved', 'a later read that shows the value says it saved, without a receipt');
 });
 
+test('Images for models settles once from the full reconnect read that overtakes its recovery GET', async (t) => {
+    const key = 'OUROBOROS_IMAGE_INPUT_MODE', row = rowById(key);
+    const { routes, server, view, window } = await start(t, [row], { values: { [key]: 'auto' } });
+    const saved = [];
+    window.addEventListener('ouro:settings-updated', ({ detail }) => saved.push(detail));
+    const route = routes.get('/api/settings'), recovery = deferred();
+    routes.set('/api/settings', (url, init = {}) => {
+        if (init.method) return route(url, init);
+        routes.set('/api/settings', route);
+        server.log.push('GET');
+        return recovery.promise;
+    });
+    server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await view.type(row, 'caption');
+    const older = server.document();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET']);
+    server.save(server.posts[0]);  // the original request reaches disk while its readback waits
+    await readSettings();
+    assert.deepEqual(saved, [], 'the row is still busy while the older readback is out');
+    recovery.resolve(response(older));
+    await settle();
+    assert.deepEqual(server.log, ['GET', 'POST', 'GET', 'GET']);
+    assert.deepEqual([view.field(row).value, view.line(row), view.undo()], ['caption', 'Saved', null]);
+    assert.deepEqual(saved.map(({ row, keys }) => [row, keys]), [[key, [key]]]);
+});
+
+test('defaults from an unreadable document cannot confirm a lost Safety clear or replace the accepted read', async (t) => {
+    const { routes, server, view } = await start(t, [CHECKER]);
+    const key = CHECKER.id, accepted = settingsSnapshot(), posts = [];
+    const endpoint = routes.get('/api/settings');
+    const defaults = server.document();
+    defaults[key] = '';
+    defaults._meta.unreadable = true;
+    routes.set('/api/settings', () => response(defaults));
+    routes.set('/api/owner/safety-model', (_url, init) => {
+        posts.push(JSON.parse(init.body).settings);
+        return response({ saved: null, error: 'reply lost' }, 502);
+    });
+
+    await view.type(CHECKER, '');
+    assert.equal(view.line(CHECKER), 'Not confirmed yet');
+    assert.equal(view.field(CHECKER).value, '', 'the unsaved clear stays in the editor');
+    assert.equal(settingsSnapshot(), accepted, 'the defaults never become the accepted document');
+    await assert.rejects(readSettings(), { unreadable: true });
+
+    server.values[key] = '';  // The original request did land, as the now-readable file proves.
+    routes.set('/api/settings', endpoint);
+    await readSettings();
+    assert.equal(view.line(CHECKER), 'Saved');
+    assert.deepEqual(posts, [{ [key]: '' }], 'recovery only reads');
+});
+
 test('an unknown outcome of a list or a map is judged field by field: an entry that did not land is never called saved', async (t) => {
     const LIST = testRow('T_LIST', { kind: 'custom' });
     const MAP = testRow('T_MAP', { kind: 'custom' });
@@ -582,12 +636,40 @@ test('a checker key goes through the owner\'s checker transaction; a roster with
 test('the Extra CA receipt keeps a previous path in raw Details and Undo, not in its translatable words', () => {
     const row = rowById('OUROBOROS_EXTRA_CA_BUNDLE');
     const old = '/tmp/My Bundle.pem';
-    const line = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
-    assert.equal(line.text, 'Saved · applies to new tasks');
+    const line = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old, token: 't' });
+    const taskOnly = outcomeLine(row, { state: 'saved', effect: 'next_task', old, token: 't' });
+    for (const result of [line, taskOnly]) assert.match(result.text, /new tasks/i);
+    assert.match(line.text, /Restart Claudexor/);
+    assert.doesNotMatch(taskOnly.text, /Claudexor/);
+    assert.doesNotMatch(line.text, /My Bundle|\/tmp\//, 'the previous path stays out of the translatable words');
     assert.equal(line.details, old);
     assert.equal(line.undo, true);
-    assert.equal(outcomeLine(row, { state: 'saved', effect: 'next_task', old: '', token: 't' }).text,
-        'Saved · applies to new tasks · was none');
+    const first = outcomeLine(row, { state: 'saved', effect: 'next_task_engine', old: '', token: 't' });
+    assert.equal(first.text, `${line.text} · was none`);
+    assert.deepEqual([first.details, first.undo], ['', true]);
+});
+
+test('Extra CA keeps the engine-start timing for a confirmed save with no receipt or a confirmed readback', async (t) => {
+    const key = 'OUROBOROS_EXTRA_CA_BUNDLE';
+    const row = rowById(key);
+    const { server } = await start(t, [], { values: { [key]: '' } });
+    for (const [observed, path] of [[false, '/tmp/first.pem'], [true, '/tmp/second.pem']]) {
+        server.answers.push((body) => {
+            server.save(body);
+            return observed ? response({ error: 'Save did not answer', saved: null }, 503)
+                : response({ status: 'saved', receipt: 'unavailable' });
+        });
+        const outcome = await commitSetting(row, path);
+        assert.equal(outcome.state, 'saved');
+        assert.equal(Boolean(outcome.observed), observed);
+        assert.equal(outcome.old, undefined);
+        const line = outcomeLine(row, outcome);
+        assert.match(line.text, /^Saved · applies to new tasks and .*Restart Claudexor/);
+        assert.equal(line.undo, false);
+        assert.equal(line.details, '');
+    }
+    assert.deepEqual(server.posts, [{ [key]: '/tmp/first.pem' }, { [key]: '/tmp/second.pem' }]);
+    assert.deepEqual(server.log, ['GET', 'POST', 'POST', 'GET']);
 });
 
 test('writeEntry changes one entry of a fresh read with its token, and a stale list is refused, never retried', async (t) => {
@@ -845,4 +927,31 @@ test('a first read that fails says so and keeps the rows inert until a read star
     gates[3].resolve(500);
     await later;
     assert.deepEqual([...said(), field.checked], ['T_SWITCH meta', false, true]);
+});
+
+test('a shared cold Settings read whose body stalls expires and permits one new read', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const server = fakeServer(env.routes, { T_SWITCH: true }), answer = env.routes.get('/api/settings');
+    const held = deferred();
+    let requests = 0, signal;
+    env.routes.set('/api/settings', (url, init) => {
+        if (++requests > 1) return answer(url, init);
+        signal = init.signal;
+        return { ok: true, status: 200, json: () => held.promise }; // headers arrived; body ignores abort
+    });
+    const failures = [];
+    const joined = Array.from({ length: 2 }, () => readSettings({ join: true }).catch(error => failures.push(error.reason)));
+    await settle();
+    assert.deepEqual([requests, settingsReadMessage()], [1, 'Reading…']);
+    t.mock.timers.tick(STATE_READ_LIFETIME_MS);
+    await settle();
+    assert.deepEqual([failures, signal.aborted, settingsReadMessage()], [['expired', 'expired'], true, 'Could not be read']);
+    await Promise.all(joined);
+    await readSettings({ join: true });
+    held.resolve({ T_SWITCH: false });
+    await settle();
+    assert.deepEqual([requests, settingsSnapshot().T_SWITCH, settingsReadMessage()], [2, true, '']);
+    assert.deepEqual(server.posts, []);
 });

@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros.loop_messages import _initialize_owner_directives, _record_owner_directive
 from ouroboros.owner_words import FIELD, governing_words_for_schedule, merged_corpus
+from tests._schedule_inputs import _gateway, _owner_root
 
 OLD, NEW = "Check the staging deployment.", "Use the production deployment, but never restart it."
 
@@ -18,7 +19,6 @@ OLD, NEW = "Check the staging deployment.", "Use the production deployment, but 
 def _scheduled(tmp_path):
     from ouroboros.tools.followup import _handle_schedule_followup
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path)
     _record_owner_directive(ctx, source="owner_mailbox", content=OLD, msg_id="old")
@@ -105,7 +105,6 @@ def test_an_edited_schedule_hands_only_current_door_words_to_a_distinct_follow_u
     reissue the old door's words as its authorization."""
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "registration"}})
     _own_install(monkeypatch, ctx.drive_root)
@@ -226,8 +225,6 @@ def test_two_reports_requested_in_one_message(tmp_path, monkeypatch, initial_cit
     from ouroboros.owner_words import carried_owner_corpus
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_consciousness_schedule_gateway import _gateway
-    from tests.test_owner_words_carried import _owner_root
     from tests.test_schedule_text_supplier import _run
 
     ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "reports"}})
@@ -277,7 +274,6 @@ def test_equal_report_excerpts_are_not_separate():
 def test_tool_replaces_the_assignment_but_keeps_the_previous_source_as_context(tmp_path, monkeypatch):
     from ouroboros.tools.followup import _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "registration"}})
     record, quote, rule = _cited_schedule(ctx, monkeypatch)
@@ -357,7 +353,6 @@ def test_replacement_keeps_unidentified_equal_text_as_history():
 def test_a_replacement_preserves_the_first_recorded_source_snapshot(tmp_path, monkeypatch):
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "report-note"}})
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(ctx.drive_root))
@@ -395,8 +390,6 @@ def test_an_addressed_reply_keeps_its_condition_in_the_recipient_room(tmp_path, 
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from ouroboros.work_reply import route_work_reply
     from supervisor import queue as schedules
-    from tests.test_consciousness_schedule_gateway import _gateway
-    from tests.test_owner_words_carried import _owner_root
     from tests.test_schedule_text_supplier import _post, _run
 
     ctx = _owner_root(tmp_path)
@@ -515,7 +508,6 @@ def test_a_confirmed_place_cite_keeps_its_provenance_only_for_this_turns_event(t
     from ouroboros.owner_words import PLACE_CONFIRMED, SCHEDULE_FIELD, cited_owner_basis
     from supervisor.schedule_lifecycle import (
         _replace_assignment_words, materialize_assignment_history, schedule_source_facts)
-    from tests.test_owner_words_carried import _owner_root
 
     words = "Post the digest here every Friday."
     event = {"conversation_id": "-1009", "message_id": "55", "ts": "2026-12-01T10:00:00+00:00"}
@@ -547,7 +539,6 @@ def test_a_reminder_keeps_its_room_for_a_second_request_in_the_same_message(tmp_
     from ouroboros.projects_registry import create_project
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {})
     root = ctx.drive_root
@@ -623,6 +614,33 @@ def test_earlier_sources_answer_to_the_project_the_occurrence_resolved(tmp_path,
     [item] = task["metadata"][SCHEDULE_FIELD]
     assert (MESSAGE in item["content"]) is visible
     assert [row["content"] for row in task["metadata"].get("owner_corpus", [])] == ([second] if visible else [])
+
+
+@pytest.mark.parametrize("project", ["proj-a", "proj-b"])
+def test_an_occurrence_keeps_the_retired_answers_restrictions_only_in_its_original_audience(tmp_path, monkeypatch, project):
+    from ouroboros.answer_facts import AFTER_ANSWER, late_quiz_input
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD
+    from supervisor.schedule_lifecycle import materialize_assignment_history
+
+    card = {"quiz_id": "q1", "state": "answered", "question": "Publish the draft?", "answered_index": 0, "options": ["Yes"]}
+    withdrawal = {"source": AFTER_ANSWER, "content": "Keep the earlier report in draft.", "source_task_id": "asker",
+                  "after_quiz": "q1", "msg_id": "row:7@2026-12-16T10:02:00Z#aaaaaaaaaaaa",
+                  "ts": "2026-12-16T10:02:00Z", "row_sha256": "a" * 64}
+    source = {**late_quiz_input({"task_id": "asker", "quiz_id": "q1"}, card, "owner_press"),
+              "chat_id": "7", "client_message_id": "answer", "source_install_id": "install-1",
+              AFTER_ANSWER: [withdrawal, {**withdrawal, "after_quiz": "another", "content": "Unrelated restriction."}]}
+    corpus = [{"source": PRIOR_ASSIGNMENT_SOURCE, "prior_index": 0, "destination": ["7", "proj-a"]}]
+    record = _stored({"task": {"chat_id": 7, "project_id": "proj-a", "text": "Find working examples",
+                              "metadata": {"owner_corpus": corpus}}, "prior_owner_corpus": [source]})
+    _installed(monkeypatch)
+    task = {"chat_id": 7, "project_id": project, "metadata": {"schedule_id": "s", "owner_corpus": copy.deepcopy(corpus)}}
+    materialize_assignment_history(record, task, drive_root=tmp_path)
+
+    [item] = task["metadata"][SCHEDULE_FIELD]
+    contents = item["content"]
+    assert (withdrawal["content"] in contents) is (project == "proj-a")
+    assert ("The earlier choice is not an assignment or permission" in contents) is (project == "proj-a")
+    assert "Unrelated restriction." not in contents and not task["metadata"].get("owner_corpus")
 
 
 @pytest.mark.parametrize("resolved", ["proj-a", "proj-b"])
@@ -752,7 +770,6 @@ def test_agent_schedule_get_and_edit_show_only_the_recipients_excerpt(tmp_path, 
     from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE
     from ouroboros.tools.followup import _manage_schedules
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {})
     ctx.current_chat_id = 1
@@ -956,7 +973,6 @@ def test_words_belong_to_a_definitions_text_only_by_a_recorded_fact():
 def test_a_rephrased_reminder_keeps_its_known_source_and_shows_only_its_text(tmp_path, monkeypatch):
     from ouroboros.tools.followup import _handle_schedule_followup
     from supervisor import queue as schedules
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {})
     install = _own_install(monkeypatch, ctx.drive_root)
@@ -1065,7 +1081,6 @@ def test_a_parents_schedule_text_stays_a_condition_for_its_recipient(tmp_path, m
 def test_a_runs_own_schedule_text_records_the_installation_that_held_it(tmp_path, monkeypatch):
     from ouroboros.owner_words import schedule_items
     from supervisor.schedule_lifecycle import schedule_source_facts
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {})
     install = _own_install(monkeypatch, ctx.drive_root)
@@ -1085,7 +1100,6 @@ def test_a_follow_up_keeps_the_recipient_its_sources_were_given_to(tmp_path, mon
     from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue as schedules
     from supervisor.schedule_lifecycle import materialize_assignment_history
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path, {"origin_message_ref": {"chat_id": 1, "client_message_id": "reports"}})
     install = _own_install(monkeypatch, ctx.drive_root)
@@ -1160,7 +1174,6 @@ def test_a_run_admitted_before_the_update_keeps_its_condition_for_the_recipient_
     from supervisor import schedule_occurrence as occurrences
     from supervisor.schedule_lifecycle import materialize_assignment_history
     from supervisor.schedule_view import schedule_display_definition
-    from tests.test_owner_words_carried import _owner_root
 
     ctx = _owner_root(tmp_path)
     install = _own_install(monkeypatch, ctx.drive_root)
@@ -1216,3 +1229,185 @@ def test_a_run_admitted_before_the_update_keeps_its_condition_for_the_recipient_
                 assert "still governs where applicable" in read
             if not shown:
                 assert "applicable limits still stand" in read
+
+
+def test_a_bare_citation_merged_before_its_enriched_copy_keeps_the_answers_restriction():
+    """A schedule edit cites a deferred press (the bare basis) and also carries its enriched corpus copy. Dedup by
+    identity must keep that answer's waiting-period withdrawal on the survivor in either merge order, and never move
+    it onto a different press (the next occurrence would otherwise release the exact send unread)."""
+    from ouroboros.answer_facts import AFTER_ANSWER
+    from ouroboros.owner_words import OWNER_PRESS
+
+    def restriction(quiz, digest):
+        return {"source": AFTER_ANSWER, "content": "Don't send the draft.", "ts": "2026-12-16T08:05:00Z",
+                "msg_id": f"row:1@2026-12-16T08:05:00Z#{digest[:12]}", "after_quiz": quiz,
+                "source_task_id": "asker", "row_sha256": digest}
+
+    reply = {"address": "quiz q1 of task asker", "author": "Ouroboros, task asker", "text": "Send the draft?"}
+    bare = {"source": OWNER_PRESS, "content": "1. Send", "msg_id": "quiz_answer:asker:q1", "source_task_id": "asker",
+            "quiz_id": "q1", "reply_to": dict(reply), "basis": "cited", "cited": "Send", "carried": True}
+    enriched = {"source": OWNER_PRESS, "content": "1. Send", "msg_id": "quiz_answer:asker:q1", "source_task_id": "asker",
+                "quiz_id": "q1", "reply_to": dict(reply), AFTER_ANSWER: [restriction("q1", "b" * 64)]}
+    for kept, added in (([bare], [enriched]), ([enriched], [bare])):
+        [row] = merged_corpus(kept, added)
+        assert row[AFTER_ANSWER][0]["content"] == "Don't send the draft."
+        assert row["basis"] == "cited" and row["cited"] == "Send"
+    other = {"source": OWNER_PRESS, "content": "1. Hold", "msg_id": "quiz_answer:asker:q2", "source_task_id": "asker",
+             "quiz_id": "q2", "reply_to": {"address": "quiz q2 of task asker", "text": "Hold?"}}
+    rows = merged_corpus([bare], [enriched, other])
+    assert len(rows) == 2
+    assert rows[0][AFTER_ANSWER][0]["after_quiz"] == "q1" and AFTER_ANSWER not in rows[1]
+
+
+@pytest.mark.parametrize("answer_text,source,label", [("1. Send", "owner_press", "Send"),
+                                                       ("Send after dusk.", "owner_quiz_answer", "Send after dusk."),
+                                                       ("Send after dusk.", "initial_user", "Send after dusk.")],
+                         ids=["pressed-label", "typed-answer", "typed-opening"])
+def test_drafted_root_reciting_answer_into_schedule_keeps_only_its_limit(tmp_path, answer_text, source, label):
+    from ouroboros.answer_facts import AFTER_ANSWER, ANSWER_ACCEPTED_AT, answered_card_reply, late_quiz_input
+    from ouroboros.owner_words import cited_owner_basis
+    from ouroboros.tools.control_routing import _attach_drafted_objective
+    from ouroboros.tools.followup import _manage_schedules
+    from supervisor import queue as schedules
+
+    ctx, record = _scheduled(tmp_path)
+    opening = {"chat_id": 1, "client_message_id": "quiz_late_answer:asker:q1"}
+    card = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True, "question": "Send the draft?",
+            "answered_at": "2026-12-16T08:03:00Z",
+            "options": ["Send"], **({"answered_index": 0} if source == "owner_press" else {"comment": answer_text})}
+    late = {"task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": card}}
+    ctx.task_metadata = {"origin_message_ref": opening, "late_answer": {**late, AFTER_ANSWER: [
+        {"chat_id": 1, "ts": "2026-12-16T08:05:00Z", "row_sha256": "b" * 64, "text": "Don't send the draft."}]}}
+    answer = {**late_quiz_input(late, card, source), "msg_id": opening["client_message_id"],
+              "ts": "2026-12-16T08:04:00Z"}
+    assert answer["source"] == source and answer["content"] == answer_text
+    another = {**answer, "quiz_id": "q2", "msg_id": "quiz_answer:asker:q2", "content": "No other copies.",
+               "source": "owner_quiz_answer" if source == "initial_user" else source,
+               "reply_to": answered_card_reply({**card, "quiz_id": "q2"}, "asker")}
+    ctx._owner_directives = [answer, another]
+    draft = {}
+    basis, error = cited_owner_basis(ctx, label)
+    assert not error and basis
+    assert basis[ANSWER_ACCEPTED_AT] == card["answered_at"]
+    _attach_drafted_objective(ctx, draft, owner_basis=basis)
+    # In the new root, the quote's restrictions are held by value, not in its active corpus row's own fields.
+    ctx.task_metadata = {"objective_author": draft["objective_author"], "owner_corpus": draft["owner_corpus"],
+                         "origin_message_absent": True}
+    ctx._owner_directives = []
+    _initialize_owner_directives(ctx, [{"role": "user", "content": "A drafted task."}])
+    edited = json.loads(_manage_schedules(ctx, action="update", schedule_id=record["id"],
+                                         reason="Amend the comparison.", objective="Check the draft tomorrow.",
+                                         owner_words=label))
+    assert edited["ok"], edited
+    [updated] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    corpus = updated["task"]["metadata"]["owner_corpus"]
+    [basis] = [row for row in corpus if row.get("quiz_id") == "q1"]
+    assert basis["basis"] == "cited" and basis["cited"] == label
+    assert basis[ANSWER_ACCEPTED_AT] == card["answered_at"] and basis["ts"] == answer["ts"]
+    assert [(row["after_quiz"], row["content"]) for row in basis[AFTER_ANSWER]] == [("q1", "Don't send the draft.")]
+    assert not any(row.get(AFTER_ANSWER) for row in corpus if row.get("quiz_id") == "q2")
+
+
+def test_late_typed_opening_keeps_verified_schedule_history_on_replacement(tmp_path, monkeypatch):
+    from ouroboros.answer_facts import AFTER_ANSWER, ANSWER_ACCEPTED_AT
+    from ouroboros.safety_evidence import checked_call_evidence
+    from ouroboros.tools.followup import _handle_schedule_followup
+    from supervisor import queue as schedules
+    from supervisor.schedule_lifecycle import materialize_assignment_history
+
+    ctx = _owner_root(tmp_path)
+    _own_install(monkeypatch, ctx.drive_root)
+    text, limit = "Send the orchard draft after dusk.", "Do not send the draft even after dusk."
+    card = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True, "question": "Send the draft?",
+            "options": ["Send"], "comment": text, "answered_at": "2026-12-16T08:03:00Z"}
+    opening = {"chat_id": 1, "client_message_id": "quiz_late_answer:asker:q1", "ts": "2026-12-16T08:04:00Z",
+               "row_sha256": "a" * 64}
+    ctx.current_chat_id = 1
+    ctx.task_metadata = {"origin_message_ref": opening, "late_answer": {"task_id": "asker", "quiz_id": "q1",
+        "answer_snapshot": {"task_id": "asker", "quiz": card}, AFTER_ANSWER: [
+            {"chat_id": 1, "ts": "2026-12-16T08:05:00Z", "row_sha256": "b" * 64, "text": limit}]}}
+    _initialize_owner_directives(ctx, [{"role": "user", "content": "Host display"}])
+    [answer] = ctx._owner_directives
+    assert answer["source"] == "initial_user" and answer["content"] == text
+    assert _handle_schedule_followup(ctx, relation="independent", objective="Send the draft.", owner_words=text,
+                                     run_at="2030-01-01T00:00:00+00:00").startswith("FOLLOWUP_SCHEDULED")
+    [definition] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    corpus = [row for row in definition["task"]["metadata"]["owner_corpus"] if row.get("quiz_id") == "q1"]
+    assert {row.get("basis") for row in corpus} == {"cited", None}
+    for row in corpus:
+        assert row["row_sha256"] == opening["row_sha256"] and row["ts"] == opening["ts"]
+        assert row[ANSWER_ACCEPTED_AT] == card["answered_at"] and row[AFTER_ANSWER][0]["content"] == limit
+
+    request = {"id": definition["id"], "trigger": definition["trigger"], "task": {"chat_id": 1, "text": "Count trees."}}
+    with _gateway(ctx.drive_root) as client:
+        response = client.post("/api/schedules", json=request)
+    assert response.status_code == 200 and response.json()["ok"], response.text
+    [updated] = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
+    [prior] = [row for row in updated["prior_owner_corpus"] if row.get("quiz_id") == "q1"]
+    assert prior["basis"] == "cited" and prior[ANSWER_ACCEPTED_AT] == card["answered_at"]
+    assert prior["row_sha256"] == opening["row_sha256"] and prior[AFTER_ANSWER][0]["content"] == limit
+
+    for room, project in ((1, ""), (7, "orchard")):
+        fired = schedules._task_from_schedule(updated, task_id="scheduled-reader")
+        fired.update(chat_id=room, project_id=project)
+        materialize_assignment_history(updated, fired, drive_root=ctx.drive_root)
+        live = SimpleNamespace(task_id=fired["id"], task_metadata=fired["metadata"], task_contract=fired["task_contract"])
+        _initialize_owner_directives(live, [{"role": "user", "content": fired["text"]}])
+        rows, _ = checked_call_evidence(live, [], {})
+        assert not any(row.get("quiz_id") == "q1" or row.get("source") == AFTER_ANSWER for row in rows)
+        packet = json.dumps(rows)
+        assert (limit in packet and card["answered_at"] in packet) is (room == 1)
+        if room == 1:
+            assert "earlier consent does not authorize the current text" in packet
+        else:
+            assert text not in packet and limit not in packet and "applicable limits still stand" in packet
+
+
+@pytest.mark.parametrize("key", ["late_answer", "_update_quiz_opening_seq", "_update_quiz_post_answer", "_update_quiz_mirrors"])
+def test_schedule_gateway_refuses_local_quiz_metadata(tmp_path, monkeypatch, key):
+    from supervisor import queue as schedules
+
+    _own_install(monkeypatch, tmp_path)
+    with _gateway(tmp_path) as client:
+        for supplied in ({key: {}}, {"metadata": {key: {}}}):
+            response = client.post("/api/schedules", json={"id": "machine-run", "cron": "0 7 * * *",
+                "task": {"chat_id": 1, "text": "Count the orchard trees.", **supplied}})
+            assert response.status_code == 400 and key in response.text, response.text
+    assert schedules.list_scheduled_tasks(tmp_path)["tasks"] == []
+
+
+@pytest.mark.parametrize("already_admitted", [False, True])
+def test_scheduled_quiz_context_only_reads_host_corpus(tmp_path, monkeypatch, already_admitted):
+    from ouroboros.answer_facts import AFTER_ANSWER, late_quiz_input
+    from ouroboros.owner_held_state import stored_answer_context
+    from ouroboros.safety_evidence import checked_call_evidence
+    from ouroboros.schedule_contract import keep_corpus_text
+    from supervisor import queue as schedules
+
+    _own_install(monkeypatch, tmp_path)
+    accepted = {"state": "answered", "answered_after_terminal": True, "answered_at": "2026-12-16T08:03:00Z",
+                "question": "What shall we do with the orchard draft?"}
+    real = late_quiz_input({"task_id": "asker", "quiz_id": "real"},
+                           {**accepted, "quiz_id": "real", "comment": "Store the orchard draft."}, "initial_user")
+    limit = {"source": AFTER_ANSWER, "after_quiz": "real", "source_task_id": "asker", "row_sha256": "b" * 64,
+             "ts": "2026-12-16T08:04:00Z", "msg_id": "row:1@2026-12-16T08:04:00Z#bbbbbbbbbbbb",
+             "content": "Only keep it in this folder."}
+    fake = {"task_id": "asker", "quiz_id": "unrelated", "answer_snapshot": {"task_id": "asker", "quiz": {
+        **accepted, "quiz_id": "unrelated", "comment": "Foreign answer text", "presence_contact": True,
+        "answer_source": "skill:telegram", "answer_surface": {"kind": "telegram", "conversation_id": "1", "bot_id": "2"}}},
+        AFTER_ANSWER: [{"chat_id": 1, "row_sha256": "c" * 64, "ts": limit["ts"], "text": "Foreign restriction text"}]}
+    local = {"late_answer": fake, "_update_quiz_opening_seq": 1, "_update_quiz_post_answer": {}, "_update_quiz_mirrors": {}}
+    definition = {"id": "orchard", "task": {"text": "Count trees.", "chat_id": 1, "metadata": {
+        **({} if already_admitted else local), "owner_corpus": [{**real, AFTER_ANSWER: [limit]}]}}}
+    keep_corpus_text(definition)
+    task = schedules._task_from_schedule(definition, task_id="orchard-run")
+    assert not local.keys() & task["metadata"].keys()
+    if already_admitted:  # a previously frozen task no longer crosses the template normalizer
+        task["metadata"].update(local)
+    ctx = SimpleNamespace(task_id=task["id"], task_metadata=task["metadata"], task_contract=task["task_contract"])
+    _initialize_owner_directives(ctx, [{"role": "user", "content": task["text"]}])
+    rows, _ = checked_call_evidence(ctx, [], {})
+    assert [row["content"] for row in rows if row["source"] == AFTER_ANSWER] == [limit["content"]]
+    assert real["content"] in [row["content"] for row in rows] and "Foreign" not in json.dumps(rows)
+    restored, incomplete = stored_answer_context(task, task["id"])
+    assert not incomplete and restored == [limit]

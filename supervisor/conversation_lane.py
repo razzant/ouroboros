@@ -427,21 +427,12 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     pass in the barrier window hands it to none.
     A standalone Host keeps source custody in its own store, not a supervisor snapshot.
     """
-    from ouroboros.task_status import execution_owner_record
     from supervisor.queue_publication import mark_dirty_locked
 
     pool = _pool()
-    now = time.time()
     task_id = str(task["id"])
-    task.setdefault("root_task_id", task_id)
-    origin = "presence" if task.get("_presence_turn") else "direct"
-    task["_execution_owner"] = {**execution_owner_record(task.get("drive_root") or pool.DRIVE_ROOT, task, origin),
-                                "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
-    task[PREPARE_KEY] = {
-        "admitted_at": now, "quiet": bool(quiet), "reply_expected": bool(reply_expected),
-        "client_message_id": str(client_message_id or ""),
-        "census": {"direct_turns_at_entry": live_turn_count()},
-    }
+    stamp_conversation_seed(task, client_message_id, quiet=quiet, reply_expected=reply_expected,
+                            census={"direct_turns_at_entry": live_turn_count()})
     # The host-only fresh-identity mark rides the dispatched copy, never the published row.
     row_task = {key: value for key, value in task.items() if key != "_fresh_identity"}
     meta = _awaiting_row(row_task, attempt=1, client_message_id=client_message_id, reply_expected=reply_expected,
@@ -454,6 +445,19 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     if not standalone_host:
         mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
     return meta
+
+
+def stamp_conversation_seed(task: dict, client_message_id: str, *, quiet: bool, reply_expected: bool,
+                            census: dict) -> None:
+    """The same first-step seed for a new carrier and for a proven-unstarted turn queued during Apply."""
+    from ouroboros.task_status import execution_owner_record
+
+    task.setdefault("root_task_id", str(task["id"]))
+    origin = "presence" if task.get("_presence_turn") else "direct"
+    task["_execution_owner"] = {**execution_owner_record(task.get("drive_root") or _pool().DRIVE_ROOT, task, origin),
+                                "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
+    task[PREPARE_KEY] = {"admitted_at": time.time(), "quiet": bool(quiet), "reply_expected": bool(reply_expected),
+                         "client_message_id": str(client_message_id or ""), "census": census}
 
 
 def _awaiting_row(task: Dict[str, Any], *, attempt: int, client_message_id: Any, reply_expected: Any,

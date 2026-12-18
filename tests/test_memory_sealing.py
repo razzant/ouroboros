@@ -24,6 +24,16 @@ def _own_rows(root, status="failed"):
     return store, rows
 
 
+def test_reading_a_single_room_page_does_not_build_the_room_labeler(tmp_path, monkeypatch):
+    _store, rows = _own_rows(tmp_path)
+    ctx = ctx_for(tmp_path, "failed01")
+    page = write(ctx, kind="page", text="One room only.", covers={"from": addr(rows[0]), "to": addr(rows[0])})
+    assert page["ok"], page
+    monkeypatch.setattr(mv, "room_labeler", lambda _root: pytest.fail("One room needs no label registries"))
+    document = _memory_read(ctx, node_id=page["node_id"])
+    assert "One room only." in document and "Rooms this page covers" not in document
+
+
 @pytest.mark.parametrize("status", ["failed", "completed", "running"])
 def test_consciousness_on_writes_nothing_even_after_unsealed_failures(tmp_path, monkeypatch, status):
     light_route(monkeypatch)
@@ -123,10 +133,18 @@ class _CountedReads:
 
     def _counted(self, read):
         def counted(*args, **kwargs):
-            rows = list(read(*args, **kwargs))
-            self.rows += len(rows)
-            return rows
+            rows = read(*args, **kwargs)  # called now: an unresolved bound still raises in the caller's try
+            if iter(rows) is not rows:  # a list (dialogue_store.task_rows) stays the list it returned
+                self.rows += len(rows)
+                return rows
+            return self._each(rows)
         return counted
+
+    def _each(self, rows):
+        """Each row counted before it is handed out: a caller that stops early (``next``) counts what it read."""
+        for row in rows:
+            self.rows += 1
+            yield row
 
     def __getattr__(self, name):
         return getattr(self._module, name)

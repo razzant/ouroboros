@@ -464,14 +464,29 @@ def _label(value: Any) -> str:
 
 def named_delivery_receipt(ctx: Any, evt: Dict[str, Any], mode: str, noun: str, material: Any = ()) -> str:
     """The frame's actual local destination and queue acceptance, never proof of display; a frame carrying produced
-    ``material`` (``shown_material``) adds the host's record of that show (``show_record``)."""
+    ``material`` (``shown_material``) adds the host's record of that show (``show_record``), and an accepted file
+    with a stored copy ends with that copy's link (``_stored_file_link``)."""
     receipt = _named_receipt(ctx, evt, mode, noun)
     try:
         show = show_record(ctx, mode, material)
     except Exception:
         log.debug("Optional show record unavailable for task %s", evt.get("task_id"), exc_info=True)
-        return receipt
-    return f"{receipt}\n{show}" if show else receipt
+        show = ""
+    link = _stored_file_link(evt) if mode in ("live", "deferred") else ""
+    return "\n".join(part for part in (receipt, show, link) if part)
+
+
+def _stored_file_link(evt: Dict[str, Any]) -> str:
+    """A Markdown link to the frame's stored copy at the exact address the frame carries (the chat opens it in any
+    room); empty for a frame without a stored copy. Its label is the file's name when chat markup reads that name as
+    plain words, else ``Download``: a bracket or backslash could end the label or open math, and a few other marks
+    would format it."""
+    url = str(evt.get("download_url") or "")
+    if not (url and evt.get("file_ref")):
+        return ""
+    name = str(evt.get("filename") or "")
+    plain = name == path_for_prose(name) and not any(mark in name for mark in "[]\\`*<>$")
+    return f"Link to it, for a message read in the app: [{name if name and plain else 'Download'}]({url})"
 
 
 def shown_material(name: Any, data: Any = None, *, b64: str = "") -> Dict[str, Any]:

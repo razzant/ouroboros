@@ -1,7 +1,7 @@
 """One window contract from the runner's current load to the plan a Main turn reuses.
 
 The transport is synthetic (``httpx.MockTransport``): no server, model or socket, so nothing here claims a real
-runner. Each scenario keeps ONE plan and ONE usage alive and reads them as a round does (``main_input_anchor``,
+runner. Each scenario keeps ONE conversation and reads its plan and usage as a round does (``main_input_anchor``,
 then ``measure_main_fit``); none rebuilds the plan from a fresh probe to learn the new fact. The ``_Chats``
 scenarios at the end are the exception by design: each owner Chat there is a new conversation with its own plan. What an answer cost
 is counted the same whatever its load statement binds: the totals below are the server's own counts.
@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from tests._first_contact import ANSWER, _episode, _run
-from tests._ollama import TARGET, OllamaHTTP, _compatible_target, chat, completed, install_http as install_http
+from tests._ollama import MESSAGES, TARGET, OllamaHTTP, _compatible_target, chat, completed, install_http as install_http
 
 TOTALS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens")
 BODIES = Path(__file__).parent / "fixtures/size_refusals/bodies"
@@ -49,7 +49,7 @@ def _runner(monkeypatch, tmp_path, install_http, server, **windows):
                                          route_resolver=cf.resolve_context_fit_route)
 
     from ouroboros.llm_ollama import _identity
-    return SimpleNamespace(target=target, settings=settings, plan=plan,
+    return SimpleNamespace(target=target, settings=settings, plan=plan, drive_root=tmp_path,
                            scope=_identity(dict(target)).removeprefix("ollama:"))
 
 
@@ -64,7 +64,7 @@ def _accepted(runner):
 
 
 class _Turn:
-    """One conversation: one plan and one usage, measured and settled the way ``loop_model_call`` does it."""
+    """One conversation measured and settled from its own receipts, as in ``loop_model_call``."""
 
     def __init__(self, runner, plan):
         self.runner, self.plan, self.usage, self.round = runner, plan, {"_model_substitutions": []}, 0
@@ -77,7 +77,7 @@ class _Turn:
         return measure_main_fit(self.plan, self.plan.messages_for("max"), [], profile="owner_max", rendered_mode="max",
                                 round_id=f"r{self.round}", anchor=anchor, accepted_input_tokens=floor).measurement
 
-    def settle(self, usage):
+    def settle(self, usage, candidate):
         """An answered send becomes this conversation's fact, as after ``call_llm_with_retry``."""
         from ouroboros.context_anchor import record_input_anchor
         from ouroboros.llm_pricing import add_usage
@@ -89,17 +89,53 @@ class _Turn:
                                   model=TARGET["resolved_model"], provider=TARGET["provider"])
         estimate = usage["prompt_tokens"] - 2_000
         self.usage["_context_raw_input_tokens"] = estimate
-        record_input_anchor(self.usage, self.plan, round_idx=self.round, estimate_tokens=estimate)
+        self.plan = record_input_anchor(self.usage, self.plan, round_idx=self.round,
+                                       estimate_tokens=estimate, candidate=candidate)
         return usage
 
-    def send(self):
+    def send(self, *, asynchronous=False):
         """This plan's own native send: the load its physical context carries (``llm_routing.configured_window``)."""
-        message, usage = chat(target=dict(self.runner.target), window=self.plan.requested_load_window)
+        from ouroboros.llm_ollama import chat_ollama, chat_ollama_async
+        from ouroboros.usage_accounting import UsageScope, last_physical_attempt_capture, usage_scope
+
+        options = dict(target=dict(self.runner.target), messages=list(MESSAGES), tools=None, reasoning_effort="high",
+                       max_tokens=2048, tool_choice="auto", no_proxy=True, window=self.plan.requested_load_window)
+
+        async def sent():
+            result = await chat_ollama_async(**options)
+            return result, last_physical_attempt_capture()
+
+        with usage_scope(UsageScope(drive_root=self.runner.drive_root, task_id="native-turn", root_task_id="native-turn")):
+            if asynchronous:
+                (message, usage), candidate = asyncio.run(sent())
+            else:
+                message, usage = chat_ollama(**options)
+                candidate = last_physical_attempt_capture()
         assert message["content"] == "391"
-        return self.settle(usage)
+        assert candidate.state == "settled"
+        return self.settle(usage, candidate)
 
     def totals(self):
         return {key: self.usage[key] for key in TOTALS}
+
+
+class _SelectedOllama(OllamaHTTP):
+    """A local chat model whose tag and running digest can change together or independently of capacity."""
+
+    manifest = "sha256:tag-a"
+
+    def __call__(self, request):
+        response = super().__call__(request)
+        if request.url.path == "/api/show":
+            doc = response.json()
+            doc["model_info"]["general.architecture"] = "qwen35"
+            doc["manifests"] = [{"digest": self.manifest, "selected": True}]
+        elif request.url.path == "/api/ps" and self.loaded:
+            doc = response.json()
+            doc["models"][0]["digest"] = self.manifest
+        else:
+            return response
+        return httpx.Response(200, json=doc)
 
 
 def _replaceable_runner(monkeypatch, tmp_path, install_http, maximum, **windows):
@@ -239,10 +275,10 @@ def test_manual_plan_overtaking_the_closing_read_keeps_its_window(
         cw.record_refusal(first.usage, first.plan)
         assert not any(row.get("refused") for row in _frontier(runner).get("observations", ()))
     else:
-        message, usage = send()
-        assert message["content"] == "391" and usage["prompt_tokens"] == 23_000
+        usage = first.send(asynchronous=asynchronous)
+        assert usage["prompt_tokens"] == 23_000
         assert usage["ollama_context"]["loaded"] == sent
-        assert first.settle(usage)["ollama_load_statement"] == [runner.scope, None]
+        assert usage["ollama_load_statement"] == [runner.scope, None]
     [plan] = following
     assert len(server.posts) == 2 and plan.fit().window["tokens"] == next_window
     assert _frontier(runner)["reads"][0]["sequence"] == initial[1]
@@ -470,6 +506,69 @@ def test_a_running_turn_reads_the_runners_current_load_in_its_next_round(tmp_pat
                                       "posts": len(server.posts), "prompt_tokens": usage["prompt_tokens"]})
 
 
+@pytest.mark.parametrize("replace_tag", [False, True], ids=["steady", "replacement"])
+def test_a_running_turn_fits_the_third_round_with_its_answering_tokenizer(tmp_path, monkeypatch, install_http, replace_tag):
+    """The real loop sees the same configured name and same-size load. Only the prepared native sends read the tag."""
+    from ouroboros import capability_evidence as ce, context, context_fit
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_ollama import _identity
+    from ouroboros.llm_routing import resolve_target
+
+    main, measured, probes = [], [], []
+    paths = [tmp_path / "repo" / f"native-proof-{index}.txt" for index in (1, 2)]
+
+    def answer(body):
+        if not body.get("tools"):
+            return completed(message={"role": "assistant", "content": "ok"}, prompt_eval_count=500, eval_count=2)
+        main.append(body)
+        turn = len(main)
+        if turn == 1 and replace_tag:
+            server.manifest = "sha256:tag-b"
+        if turn <= 2:
+            return completed(message={"role": "assistant", "content": "", "tool_calls": [{"function": {
+                "name": "read_file", "arguments": {"path": str(paths[turn - 1])}}}]},
+                prompt_eval_count=40_000 if turn == 1 else 25_000, eval_count=7)
+        return completed(message={"role": "assistant", "content": ANSWER}, prompt_eval_count=31_000, eval_count=9)
+
+    server = install_http(_SelectedOllama(answer, window=120_000))
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "data")
+    episode = _episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET["base_url"]))
+    for proof in paths:
+        proof.write_text(proof.stem, encoding="utf-8")
+    plan = episode.plan
+    sample = (plan.route_fp, plan.view_kind, 40_000, 1.01, plan.start_reasoning_effort)
+    episode.plan = episode.tools._ctx.context_fit_plan = plan = replace(plan, cold_sample=sample)
+    assert plan.density_scope and plan.requested_load_window == 0
+
+    measure, route = context_fit.measure_main_fit, context._context_fit_route
+
+    def measuring(plan, *args, **kwargs):
+        disposition = measure(plan, *args, **kwargs)
+        measured.append((len(main), plan, disposition.measurement))
+        return disposition
+
+    monkeypatch.setattr(context_fit, "measure_main_fit", measuring)
+    monkeypatch.setattr(context, "_context_fit_route", lambda *a, **kw: probes.append(a) or route(*a, **kw))
+    before = server.gets.count("/api/ps")
+    text, usage, _ = _run(episode)
+
+    assert ANSWER in str(text) and len(main) == 3 and not probes
+    assert server.gets.count("/api/ps") - before == 2 * len(server.posts)
+    target = resolve_target(plan.model)
+    record = ce._read(ce.canonical_evidence_root())["native_protocols"][_identity(target)]
+    answering_scope = target_scope({**target, "ollama_record": record})
+    assert answering_scope and (answering_scope != plan.density_scope) is replace_tag
+    assert episode.tools._ctx.context_fit_plan.density_scope == answering_scope
+    third = [(acting, fit) for sent, acting, fit in measured if sent == 2]
+    assert third
+    for acting, fit in third:
+        assert (acting.density_scope, acting.cold_sample) == (answering_scope, None if replace_tag else sample)
+        assert (fit.anchor_input_tokens, fit.accepted_input_tokens, fit.window["tokens"]) == (
+            25_000, 25_000 if replace_tag else 40_000, 120_000)
+    assert {key: usage[key] for key in TOTALS} == {"prompt_tokens": 96_000, "completion_tokens": 23,
+                                                   "cached_tokens": 0, "cache_write_tokens": 0}
+
+
 def test_one_plan_meets_each_reload_and_a_late_answer_lifts_nothing(tmp_path, monkeypatch, install_http):
     """64k, 32k, 64k on one plan, Auto. The first answer was dispatched under 64k and settles after another sender
     published the 32k reload: it keeps its words, its counts, its density and this conversation's anchor, and is no
@@ -481,7 +580,7 @@ def test_one_plan_meets_each_reload_and_a_late_answer_lifts_nothing(tmp_path, mo
     density, witness = [], ce.record_token_density
     monkeypatch.setattr(ce, "record_token_density",
                         lambda *args, **kw: density.append(kw["prompt_tokens"]) or witness(*args, **kw))
-    server = OllamaHTTP(window=64_000)
+    server = _SelectedOllama(window=64_000)
     runner = _runner(monkeypatch, tmp_path, install_http, server)
     turn = _Turn(runner, runner.plan())
     plan = turn.plan
@@ -571,7 +670,7 @@ def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypa
     went out under: its 42 tokens of runner padding are no capacity, and nothing it accepted floors the new load.
     The 120k observation is kept, so the next round of the same plan meets it. Steady, the same answer is current
     and is the 80k load's acceptance (the control)."""
-    server = OllamaHTTP(window=80_000)
+    server = _SelectedOllama(window=80_000)
     runner, turn, dispatched = _auto_turn_at_80k(monkeypatch, tmp_path, install_http, server)
 
     def reloaded_while_answering(_body):
@@ -579,9 +678,8 @@ def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypa
         return completed(prompt_eval_count=80_042, eval_count=6)
 
     server.reply = reloaded_while_answering
-    message, usage = chat(asynchronous=asynchronous, target=dict(runner.target), window=0)
-    turn.settle(usage)
-    assert message["content"] == "391" and (usage["prompt_tokens"], usage["completion_tokens"]) == (80_042, 6)
+    usage = turn.send(asynchronous=asynchronous)
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (80_042, 6)
     assert usage["ollama_load_statement"] == [runner.scope, dispatched]
     assert (usage["ollama_context"]["loaded"], usage["capacity_input_tokens"]) == (80_000, 80_000)
     [read], fit = _frontier(runner)["reads"], turn.fit()
@@ -694,7 +792,7 @@ def test_an_unloaded_or_unread_runner_is_no_capacity(tmp_path, monkeypatch, inst
     """Auto. A send whose read finds the model unloaded retires the statement before it goes out, so the plan's
     next round reads the buffer that send's own answer discovered. An answer whose closing read failed states no
     load: it is paid and anchored, and neither published nor accepted as capacity."""
-    server = OllamaHTTP(completed(prompt_eval_count=3_000, eval_count=4), window=64_000)
+    server = _SelectedOllama(completed(prompt_eval_count=3_000, eval_count=4), window=64_000)
     runner = _runner(monkeypatch, tmp_path, install_http, server)
     turn = _Turn(runner, runner.plan())
     assert turn.fit().window["tokens"] == 64_000

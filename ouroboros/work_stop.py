@@ -256,6 +256,11 @@ def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
             and saved_warm_sleep(pause) and not continuation_refusal(task))
 
 
+def retains_direct_wait(reason: str | None) -> bool:
+    """Which existing stop can travel with a verified warm direct wait across a restart."""
+    return reason in {"saved_sleep_recovery", "owner_restart_hold", "panic_hold"}
+
+
 def deadline_yields_to_pause(stop: dict) -> bool:
     """A pending expiry yields to a Pause or its lifted fence, never to a member still under the fence."""
     return stop.get("cause") == "pause" or stop.get("reason") == "root_fence_lifted_pending_selection"

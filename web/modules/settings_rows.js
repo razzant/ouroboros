@@ -71,7 +71,7 @@ export const ROWS = [
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'permissions:second-check', keys: [], page: 'permissions', fold: false,
         name: 'Second check', meta: '', more: '',
-        control: { kind: 'door', to: 'agents' }, aliases: ['re-check', 'recheck', 'flagged actions'],
+        control: { kind: 'door', to: 'permissions/second-check' }, aliases: ['re-check', 'recheck', 'rechecks_flags', 'flagged actions', 'second reader'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_TASK_REVIEW_MODE', keys: ['OUROBOROS_TASK_REVIEW_MODE'], page: 'permissions', fold: false,
         name: 'Results of your tasks', meta: 'Whether a finished task gets a second look.',
@@ -105,6 +105,12 @@ export const ROWS = [
     { id: 'OUROBOROS_SAFETY_OWNER_RULES', keys: ['OUROBOROS_SAFETY_OWNER_RULES'], page: 'rules', fold: false,
         name: 'Your rules', meta: 'Standing rules in your own words.', more: '',
         control: { kind: 'custom' }, aliases: ['rules', 'never', 'always', 'forbid'], writer: 'safetyRules', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_MODEL_SAFETY_RECHECK',
+        keys: ['OUROBOROS_MODEL_SAFETY_RECHECK', 'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT', 'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING'],
+        page: 'permissions/second-check', fold: false,
+        name: 'Second check', meta: 'Optional blind second model run only when the Safety Supervisor flags an action.', more: '',
+        control: { kind: 'custom' }, aliases: ['re-check', 'recheck', 'rechecks_flags', 'flagged actions', 'second reader'],
+        writer: 'checker', codec: '', confirm: '', hiddenWhen: '' },
 
     // Appearance: theme and size are this device's (theme.js, interface_size.js); the language is the install's and
     // writes through its own endpoint (settings_language.js).
@@ -201,11 +207,12 @@ export const ROWS = [
         control: { kind: 'text', empty: 'the built-in interface' }, aliases: ['Interface directory', 'Main Interface', 'OUROBOROS_UI_DIR', 'Serving now'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_EXTRA_CA_BUNDLE', keys: ['OUROBOROS_EXTRA_CA_BUNDLE'], page: 'computer/advanced', fold: false,
-        name: 'Extra certificate bundle', meta: 'A PEM file on this computer, for a network with its own authority.',
-        more: 'Only for a network whose certificates the default bundle does not trust: a proxy that inspects TLS, or an endpoint '
-            + 'behind a national authority. Model providers and HTTPS MCP servers, including their sign-in, use it. Leave empty unless '
-            + 'one of them fails with a certificate error. In Settings, Test and sign-in use a saved path immediately. Running tasks '
-            + 'keep the path they started with.',
+        name: 'Extra certificate bundle', meta: 'Leave empty unless your network or provider needs an extra CA. Use only certificates from an organization you trust.',
+        more: 'Enter the full path to a regular PEM file with only CERTIFICATE blocks, and keep it in place. '
+            + 'Affected clients can trust certificates from this CA for any HTTPS host. This covers model providers, HTTPS MCP, the app’s pinned Node and Claudexor downloads, '
+            + 'and the local Claudexor engine, its Node programs (including installers), and Codex. '
+            + 'Codex sign-in and clean Codex sessions receive the file only when the running engine forwards it; older engines do not. '
+            + 'To apply the change to the local engine, use Restart Claudexor on a provider page under Subscriptions.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Extra CA bundle', 'Extra CA Certificates', 'PEM', 'certificate'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'computer:reset', keys: [], page: 'computer/about', fold: true, name: 'Reset all data',
@@ -345,7 +352,7 @@ export const ROWS = [
         aliases: ['Refresh all', 'Refresh catalog'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Settings › Models (model_roles.js): the rows around the roles, then the fold; how images reach a model stands
+    // Settings › Models (settings_models.js): the rows around the roles, then the fold; how images reach a model stands
     // under Vision model among the roles. The roles themselves are lines the page draws (HAND_WRITTEN). Context is
     // the room's: the door shows the install's value and opens Main.
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,

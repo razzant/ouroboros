@@ -71,7 +71,8 @@ def _model_facts(route: str, facts: Mapping[str, Any], status: str) -> dict:
 
 
 def _seat_receipts(facts: Mapping[str, Any]) -> Dict[str, Any]:
-    return {k: facts[k] for k in ("profile_continuity_receipt", "auth_route_receipt", "room_read_coverage", "host_file_read_attestation")
+    return {k: facts[k] for k in ("profile_continuity_receipt", "auth_route_receipt", "room_read_coverage",
+                                  "host_file_read_attestation", "prompt_paged")
             if facts.get(k)}
 
 
@@ -374,6 +375,7 @@ def recorded_refusal_facts(participant: Mapping[str, Any], row: Mapping[str, Any
     return {"operation_id": str(row.get("operation_id") or ""), "operation_state": "not_dispatched",
             "status": "not_dispatched", "dispatched": False, "late_result_pending": False, "unresolved": False,
             "error": error, "not_dispatched_reason": error, "cost": row.get("usd"),
+            **({"prompt_paged": True} if (row.get("receipts") or {}).get("prompt_paged") is True else {}),
             **{key: row[key] for key in ("failure_code", "reported_cause", "failure_details") if key in row},
             **{key: intention[key] for key in ("transport_status", "reset_at", "http_status") if key in intention},
             **{f"{role}_ref": refs[f"observability_{role}"] for role in ("prompt", "response")

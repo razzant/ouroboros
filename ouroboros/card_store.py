@@ -15,7 +15,7 @@ import json
 import pathlib
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso, write_bytes_atomic
 
@@ -222,7 +222,8 @@ def owner_press_text(label: str, values: Optional[Dict[str, Any]]) -> str:
 
 
 def press_snapshot(submission: Dict[str, Any]) -> Dict[str, Any]:
-    """The fields of the accepted submission that a reader needs after the card is replaced or pruned."""
+    """The fields of the accepted submission that a reader needs after the card is replaced or pruned, with when the
+    store accepted it (``at``): the press's own time, apart from when any delivery brought it (``safety_records._older``)."""
     values = submission.get("values")
     entered = submission.get("entered")
     revision = submission.get("revision")
@@ -238,7 +239,8 @@ def press_snapshot(submission: Dict[str, Any]) -> Dict[str, Any]:
             **({"form": form} if form is not None else {}),
             **({"revision": revision} if type(revision) is int and revision > 0 else {}),
             # Which fields were independently entered ([] included); a missing list stays absent.
-            **({"entered": [str(name) for name in entered]} if isinstance(entered, list) else {})}
+            **({"entered": [str(name) for name in entered]} if isinstance(entered, list) else {}),
+            **({"at": submission["at"]} if isinstance(submission.get("at"), str) and submission["at"] else {})}
 
 
 def _press_data(snapshot: Dict[str, Any]) -> str:
@@ -248,8 +250,7 @@ def _press_data(snapshot: Dict[str, Any]) -> str:
 
 
 def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any]]:
-    """Read one accepted press: use its embedded snapshot, filling a missing kind or caption only from its exact store
-    row (the same data, ``_press_data``, and no other recorded revision or kind)."""
+    """Fill a missing kind, caption or acceptance time from the exact store row (same data, revision and kind)."""
     exact = press_snapshot(stored) if stored else None
     if embedded is None:
         return exact
@@ -257,7 +258,7 @@ def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any
             exact.get(k) is not None and embedded.get(k) is not None and exact[k] != embedded[k]
             for k in ("revision", "form")):
         return embedded
-    return {**embedded, **{k: exact[k] for k in ("form", "title", "form_title")
+    return {**embedded, **{k: exact[k] for k in ("form", "title", "form_title", "at")
                            if k in exact and (k not in embedded or k == "title" and not embedded[k])}}
 
 
@@ -284,6 +285,31 @@ def card_press_name(root: Any, ref: Any) -> Optional[str]:
     record = load_card(root, press["card_id"]) or {}
     row = find_submission(record, press["request_id"])
     return str(row.get("title", record.get("title")) or "") if row else ""
+
+
+def living_submission(row: Any, root: Any):
+    """The card, author, frozen submission and exact request id. Legacy incomplete mail reads only that request."""
+    if not isinstance(row, Mapping):
+        return None
+    ref = late_press_ref(row.get("card_press")) or {}
+    delivery = row.get("card_delivery") or {}
+    if not ref and row.get("kind") != "card_input":
+        return None
+    card_id = ref.get("card_id") or delivery.get("card_id")
+    request = ref.get("request_id") or delivery.get("request_id")
+    if not card_id:  # a live pre-snapshot mailbox id is card_input:<card_id>:<request_id>
+        _, _, rest = str(row.get("msg_id") or "").partition("card_input:")
+        card_id, _, request = rest.partition(":")
+    snap, asker = ref.get("submission"), ref.get("task_id")
+    # A complete snapshot costs no read. Older carriers may lack the kind or the acceptance time.
+    if (snap is None or not {"form", "at"} <= snap.keys()) and request and (drive := delivery.get("canonical_root") or root) and valid_card_id(card_id):
+        stored = find_submission(load_card(drive, card_id) or {}, request)
+        if stored and asker and stored.get("task_id") not in (None, "", asker):
+            stored = None
+        if snap is None and stored:
+            asker = stored.get("task_id") or asker
+        snap = resolve_press_snapshot(snap, stored)
+    return card_id, asker, snap, request
 
 
 def press_wait(row: Dict[str, Any]) -> str:

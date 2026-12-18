@@ -621,9 +621,13 @@ def materialize_inherited_attachment_manifest(
             if not source.is_file():
                 raise FileNotFoundError(f"inherited attachment {index} is unavailable")
             target_dir.mkdir(parents=True, exist_ok=True)
-            target = target_dir / _safe_attachment_name(
-                pathlib.Path(str(row.get("relpath") or source.name)).name
-            )
+            relpath = row.get("relpath")
+            name = pathlib.Path(str(relpath or source.name)).name
+            # Staging can add a dotfile prefix or a collision suffix after truncating the raw name.
+            # A safe name in the manifest is already the file's identity.
+            if not relpath or not re.fullmatch(r"[\w-][\w.-]*", name):
+                name = _safe_attachment_name(name)
+            target = target_dir / name
             if target.is_symlink():
                 raise OSError(f"inherited attachment collision at {target.name}")
             if not target.exists():

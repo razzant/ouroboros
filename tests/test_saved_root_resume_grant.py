@@ -952,7 +952,7 @@ def test_a_failed_resume_write_keeps_no_refusal_and_a_retry_records_it(tmp_path,
     q = system.queue
     paused, basis = _pause(q, tmp_path, ROOT)
     before = copy.deepcopy(rows)
-    real_snapshot, real_fence = q.persist_queue_snapshot, owner_pause.set_fence_state
+    real_snapshot, real_fence = q.publish_queue_snapshot, owner_pause.set_fence_state
 
     def snapshot(*args, **kwargs):
         return False if kwargs.get("reason") == "owner_pause_root_resumed" else real_snapshot(*args, **kwargs)
@@ -963,7 +963,7 @@ def test_a_failed_resume_write_keeps_no_refusal_and_a_retry_records_it(tmp_path,
         return real_fence(*args, **kwargs)
 
     with monkeypatch.context() as fault:
-        fault.setattr(*((q, "persist_queue_snapshot", snapshot) if failure == "snapshot"
+        fault.setattr(*((q, "publish_queue_snapshot", snapshot) if failure == "snapshot"
                         else (owner_pause, "set_fence_state", fence)))
         refused = q.resume_budget_paused_task(ROOT)
     assert refused["ok"] is False and refused["error"] == {

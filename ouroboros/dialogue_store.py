@@ -31,9 +31,10 @@ import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
-from ouroboros.store_capture import capture
+from ouroboros.store_capture import can_split_capture, capture
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -416,9 +417,8 @@ def _planned(conn: sqlite3.Connection, root: Any) -> bool:
 def facts(row: Dict[str, Any]) -> Dict[str, Any]:
     """The columns a row is addressed by, read from the body as every chain reader read them
     (an absent or empty key is ``None``: the partial indexes hold only rows that carry the fact)."""
-    chat_id: Optional[int]
     try:
-        chat_id = int(row["chat_id"]) if row.get("chat_id") not in (None, "") else None
+        chat_id: Optional[int] = int(row["chat_id"]) if row.get("chat_id") not in (None, "") else None
     except (TypeError, ValueError):
         chat_id = None
 
@@ -426,9 +426,8 @@ def facts(row: Dict[str, Any]) -> Dict[str, Any]:
         value = row.get(key)
         return "" if value is None or isinstance(value, (dict, list)) else str(value)
 
-    return {"ts": text("ts"), "chat_id": chat_id, "task_id": text("task_id") or None,
-            "parent_task_id": text("parent_task_id") or None, "root_task_id": text("root_task_id") or None,
-            "subagent_task_id": text("subagent_task_id") or None, "direction": text("direction"),
+    return {"ts": text("ts"), "chat_id": chat_id,
+            **{key: text(key) or None for key in _TASK_KEYS}, "direction": text("direction"),
             "kind": text("type") or None, "client_message_id": text("client_message_id") or None,
             "origin": origin_key(row.get("origin_message_ref")) or None}
 
@@ -582,10 +581,9 @@ def _by_reference(row: Dict[str, Any], body: str) -> Tuple[str, Dict[str, str]]:
         return body, {}
     skeleton = {**row, "transport": {**row["transport"], "conversation": json.loads(thread.skeleton)}}
     try:
-        exact = shared_values.splice(_encoded(skeleton), thread.parts) == body.encode("utf-8")
+        if shared_values.splice(_encoded(skeleton), thread.parts) != body.encode("utf-8"):
+            return body, {}
     except shared_values.SharedValueMissing:  # a value shaped as a reference elsewhere in the row
-        exact = False
-    if not exact:
         return body, {}
     from ouroboros.chat_chain import source_row_id
 
@@ -762,12 +760,10 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             conn.executemany("INSERT OR IGNORE INTO room_appearances (key, stream, seq) VALUES (?, ?, ?)",
                              [(key, stream, seq) for key in keys])
         if stream == "chat" and appearances is not None:
-            for key in (APPEARANCES_MARK, APPEARANCES_COVERED):
+            markers = (APPEARANCES_MARK, APPEARANCES_COVERED)
+            for key in markers if message is None else (*markers, room_messages.THROUGH_KEY):
                 conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
                              (json.dumps(seq + length), key, json.dumps(seq)))
-            if message is not None:
-                conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
-                             (json.dumps(seq + length), room_messages.THROUGH_KEY, json.dumps(seq)))
         conn.execute("UPDATE streams SET next_seq=?, next_ordinal=next_ordinal+1, next_pos=next_pos+? WHERE stream=?",
                      (seq + length, int(counted), stream))
     if stream == "progress" and emit_live:
@@ -907,14 +903,13 @@ def note_dispatched(root: Any, chat_id: Optional[int], client_message_id: str, *
 def defer_dispatch(root: Any, chat_id: int, client_message_id: str, *, dispatcher: str, process: str, claim: str) -> bool:
     """The same dispatcher proves it had no effect: return only its own claim, keeping the accepted input."""
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='pending', "
             "dispatch_input=json_remove(dispatch_input, '$.process', '$.claim') "
             "WHERE stream='chat' AND client_message_id=? AND chat_id=? AND direction='in' AND dispatch='dispatched' "
             "AND json_extract(dispatch_input, '$.dispatcher')=? AND json_extract(dispatch_input, '$.process')=? "
             "AND json_extract(dispatch_input, '$.claim')=?",
-            (client_message_id, chat_id, dispatcher, process, claim))
-        return cursor.rowcount == 1
+            (client_message_id, chat_id, dispatcher, process, claim)).rowcount == 1
 
 
 def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, *, delivery: str = "", claim: str = "") -> bool:
@@ -924,7 +919,7 @@ def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str,
     if not client_message_id or not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='completed', dispatch_input=json_patch("
             "json_object('dispatcher', json_extract(dispatch_input, '$.dispatcher'), "
             "'process', json_extract(dispatch_input, '$.process')), "
@@ -933,8 +928,7 @@ def complete_dispatch(root: Any, chat_id: Optional[int], client_message_id: str,
             "'claim', json_extract(dispatch_input, '$.claim'))) "
             "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='dispatched' "
             "AND (?='' OR json_extract(dispatch_input, '$.claim')=?)",
-            (delivery, client_message_id, chat_id, claim, claim))
-        return cursor.rowcount == 1
+            (delivery, client_message_id, chat_id, claim, claim)).rowcount == 1
 
 
 def refuse_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, cause: str) -> bool:
@@ -944,11 +938,10 @@ def refuse_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, c
     if not client_message_id or not cause or not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch_input=json_set(coalesce(dispatch_input, '{}'), "
             "'$.refused', ?) WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' "
-            "AND dispatch IN ('dispatched', 'completed')", (cause, client_message_id, chat_id))
-        return cursor.rowcount >= 1
+            "AND dispatch IN ('dispatched', 'completed')", (cause, client_message_id, chat_id)).rowcount >= 1
 
 
 def abandon_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, reason: str) -> bool:
@@ -956,12 +949,11 @@ def abandon_dispatch(root: Any, chat_id: Optional[int], client_message_id: str, 
     if not present(root):
         return False
     with transaction(root, write=True) as conn:
-        cursor = conn.execute(
+        return conn.execute(
             "UPDATE dialogue INDEXED BY dialogue_named SET dispatch='abandoned', "
             "dispatch_input=json_set(coalesce(dispatch_input, '{}'), '$.abandoned', ?) "
             "WHERE stream='chat' AND client_message_id=? AND chat_id IS ? AND direction='in' AND dispatch='pending'",
-            (reason, client_message_id, chat_id))
-        return cursor.rowcount == 1
+            (reason, client_message_id, chat_id)).rowcount == 1
 
 
 def pending_dispatches(root: Any) -> List[Tuple[Row, Dict[str, Any]]]:
@@ -981,35 +973,49 @@ def row_at(root: Any, stream: str, seq: int) -> Optional[Row]:
     return rows_at(root, stream, [seq]).get(int(seq))
 
 
-_PAGE = ("SELECT json_group_array(json_object('stream',stream,'seq',seq,'body',CASE WHEN typeof(body)='text' THEN body "
-         "END,'body_hex',CASE WHEN typeof(body)='blob' THEN hex(body) END,'dispatch',dispatch,'dispatch_input',"
-         "dispatch_input,'length',length)) FROM (SELECT stream,seq,body,dispatch,dispatch_input,length FROM dialogue ")
+_PAGE = ("SELECT CAST(json_group_array(json_object('stream',stream,'seq',seq,'body',CASE WHEN typeof(body)='text' THEN "
+         "body END,'body_hex',CASE WHEN typeof(body)='blob' THEN hex(body) END,'dispatch',dispatch,'dispatch_input',"
+         "dispatch_input,'length',length)) AS BLOB) FROM (SELECT stream,seq,body,dispatch,dispatch_input,length FROM dialogue ")
 
 
-def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> str:
-    """The rows ``where`` selects in ONE step, as one text (``_decoded`` after the transaction closed): every
-    ``sqlite3_step`` releases the GIL, so beside busy threads a page re-queues once, not once per row."""
-    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or "[]"
+def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> bytes:
+    """The rows ``where`` selects in ONE step, as its bytes (a text is as wide as its widest character; ``_decoded``
+    after the transaction closed): every ``sqlite3_step`` releases the GIL, so a page re-queues once, not once per row."""
+    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or b"[]"
 
 
-def _decoded(*pages: str) -> List[Dict[str, Any]]:
+def _decoded(*pages: bytes) -> List[Dict[str, Any]]:
     """The records of captured pages by coordinate (``_row`` takes them as it takes ``sqlite3.Row``)."""
     return sorted((record for page in pages for record in json.loads(page)), key=lambda record: record["seq"])
 
 
-def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[str]:
-    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: one statement, and ONE step, per ``size``
-    coordinates (``size`` + 1 parameters each)."""
-    return [_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
-            for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size))]
+def _records(pages: List[bytes]) -> Iterator[Dict[str, Any]]:
+    """Captured pages' records once their read closed, page by page by coordinate, each page let go before the next."""
+    pages.reverse()  # taken from the end, so linear in the pages
+    while pages:
+        yield from _decoded(pages.pop())
+
+
+def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[bytes]:
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter).
+    A page past SQLite's length limit is taken again in halves in the same read; one row past it fails the read."""
+    pages: List[bytes] = []
+    for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size)):
+        try:
+            pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
+        except sqlite3.DataError as exc:
+            if len(chunk) == 1 or not can_split_capture(conn, exc):
+                raise  # the store types it: never an answer without that row, nor from a second snapshot
+            pages += _pages_at(conn, stream, chunk, (len(chunk) + 1) // 2)
+    return pages
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
-    """The rows at many coordinates in one read (a statement per 500): each row found, by coordinate."""
+    """The rows found at many coordinates, in one read (a statement per 500; each page parsed, then let go)."""
     wanted = sorted({int(seq) for seq in seqs})
     with transaction(root, write=False) as conn:
         pages = _pages_at(conn, stream, wanted)
-    return {record["seq"]: _row(record) for record in _decoded(*pages)}
+    return {record["seq"]: _row(record) for record in _records(pages)}
 
 
 def rows_after(root: Any, stream: str, seq: int, *, limit: int = 1000) -> List[Row]:
@@ -1043,6 +1049,19 @@ def last_inbound(root: Any, chat_id: Optional[int], *, before: Optional[int] = N
         record = conn.execute(f"{_SELECT} INDEXED BY dialogue_inbound WHERE stream='chat' AND chat_id IS ? AND direction='in' "
                               "AND seq<? ORDER BY seq DESC LIMIT 1", (chat_id, _bound(before))).fetchone()
     return None if record is None else _row(record)
+
+
+def inbound_since(root: Any, chats: Iterable[int], start: int) -> List[Row]:
+    """Named inputs in the selected chats, in one snapshot from the shared cursor."""
+    chats = set(chats)
+    query = (f"{_SELECT} INDEXED BY dialogue_inbound WHERE stream='chat' AND chat_id=? "
+             "AND direction='in' AND seq>=? AND dispatch IS NOT NULL ORDER BY seq")
+    with transaction(root, write=False) as conn:
+        _raise_unimported(_unimported(conn, root, "chat", start, _bound(None)))
+        if _gaps(conn, "chat", start, _bound(None)):
+            raise StoreError("the accepted input interval has unreadable rows")
+        rows = [row for chat in chats for row in conn.execute(query, (chat, start)).fetchall()]
+    return [_row(row) for row in (sorted(rows, key=lambda row: row["seq"]) if len(chats) > 1 else rows)]
 
 
 def newest_owner_candidates(root: Any, *, before: int, limit: int) -> List[Row]:
@@ -1149,60 +1168,59 @@ def _bound(before: Optional[int]) -> int:
 
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
-               max_bytes: Optional[int] = None, existing_only: bool = False) -> List[Row]:
-    """The union of the ``(column, value)`` keys' rows in ``[lower, before)``, newest first, at
-    most ``limit`` rows: the candidate rows of a room or a task tree. One statement per column reads
-    at most ``limit`` coordinates through its index; only the union's winning rows fetch bodies in
-    that snapshot (with ``max_bytes``, only those up to the one whose stored lengths reach it,
-    ``within_bytes``); JSON decoding follows release. ``("chat_id", None)`` probes NULL chats."""
+               max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
+               seqs: Iterable[int] = ()) -> List[Row]:
+    """Up to ``limit`` rows in ``[lower, before)`` matching a key or an exact ``seq`` in ``seqs``.
+
+    ``("chat_id", None)`` probes NULL chats; ``existing_only`` requires a store on disk.
+    A ``ReadBudget`` charges current bodies in the same snapshot; a plain integer still
+    bounds allocated spans. Both include the crossing row. Decoding follows release.
+    """
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
-                        max_bytes=max_bytes)
+                        max_bytes=max_bytes, seqs=seqs)
     return _probed(*probed)
 
 
-def within_bytes(conn: sqlite3.Connection, stream: str, seqs: List[int], max_bytes: int) -> List[int]:
-    """The first of ``seqs``, in their order, until their stored lengths reach ``max_bytes``, the row crossing it
-    included: a read of the rows' lengths, never of their bodies."""
-    lengths: Dict[int, int] = {}
-    for start in range(0, len(seqs), 900):  # within SQLite's parameter floor
-        batch = seqs[start:start + 900]
-        lengths.update(conn.execute(f"SELECT seq, length FROM dialogue WHERE stream=? AND seq IN "
-                                    f"({','.join('?' * len(batch))})", (stream, *batch)).fetchall())
-    total = 0
-    for index, seq in enumerate(seqs, 1):
-        total += lengths.get(seq, 0)
-        if total >= max_bytes:
-            return seqs[:index]
-    return seqs
+def has_probe_rows(root, stream, keys, *, lower, before, seqs=()) -> bool:
+    """Whether the same bounded union has an older candidate, without reading its body."""
+    with transaction(root, write=False) as conn:
+        return bool(_probe_seqs(conn, stream, keys, lower=lower, before=before, limit=1, seqs=seqs))
 
 
-def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
-    """``_probe``'s winning rows, decoded after the transaction closed, in its order."""
-    records = {record["seq"]: record for record in _decoded(*pages)}
-    return [_row(records[seq]) for seq in chosen]
+def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
+    """``_probe``'s winning rows in its order once its read closed: a record waits for its turn beside its page only."""
+    records, held, rows = _records(pages), {}, []
+    for seq in chosen:  # in its pages' order; a winner without its row: KeyError after the rows before it, as before
+        while seq not in held and (record := next(records, None)) is not None:
+            held[record["seq"]] = record
+        rows.append(_row(held.pop(seq)))
+    return rows
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None) -> Tuple[List[int], List[str]]:
+           lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
+           seqs: Iterable[int] = ()) -> Tuple[List[int], List[bytes]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
     One statement per column selects, through that column's index, the first ``limit`` coordinates
     matching any of its values (one JSON list), so Python receives at most columns x ``limit``
     integers however many keys a room has: a row among the union's first ``limit`` is among its own
     column's first ``limit``, so the first ``limit`` of these is the union's."""
-    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first)
+    found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first, seqs=seqs)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
-    if max_bytes is not None:
+    if isinstance(max_bytes, ReadBudget):
+        chosen = max_bytes.take(conn, stream, chosen)
+    elif max_bytes is not None:
         chosen = within_bytes(conn, stream, chosen, max_bytes)
-    # Python 3.10 has no getlimit; 999 is the default variable limit at our SQLite 3.24 floor.
+    # 500 coordinates a page at most, as every addressed read (Python 3.10 has no getlimit: 999, our SQLite floor's).
     variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
-    return chosen, _pages_at(conn, stream, chosen, variables - 1)
+    return chosen, _pages_at(conn, stream, chosen, min(500, variables - 1))
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
                 lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None) -> set:
+                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = ()) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
@@ -1243,6 +1261,10 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
             found.update(json.loads(conn.execute(
                 select + "IN (SELECT +value FROM json_each(?))" + tail,  # unary + keeps the column's affinity
                 (stream, json.dumps([value for value in listed if value is not None]), *bounds)).fetchone()[0]))
+    if seqs and (limit is None or limit > 0):
+        found.update(json.loads(conn.execute(
+            "SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue WHERE stream=? AND seq IN "
+            "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(list(seqs)), *bounds)).fetchone()[0]))
     return found
 
 
@@ -1298,9 +1320,7 @@ def rows_by_client_id(root: Any, client_message_id: str, *, stream: str = "chat"
     when given (``None`` for rows without one)."""
     if not client_message_id:
         return []
-    where, params = "", ()
-    if chat_id != -1:
-        where, params = " AND chat_id IS ?", (chat_id,)
+    where, params = (" AND chat_id IS ?", (chat_id,)) if chat_id != -1 else ("", ())
     with transaction(root, write=False) as conn:
         records = conn.execute(f"{_SELECT} INDEXED BY dialogue_named WHERE stream=? AND client_message_id=?{where} "
                                "ORDER BY seq DESC LIMIT ?", (stream, client_message_id, *params, limit)).fetchall()
@@ -1381,15 +1401,8 @@ def legacy_candidates_of(root: Any, pairs: Iterable[Tuple[str, int]]) -> Dict[Tu
             for gen, line, seq in json.loads(listed or "[]"):
                 seqs.setdefault((gen, line), []).append(seq)
         pages = _pages_at(conn, "chat", sorted({seq for listed in seqs.values() for seq in listed}))
-    rows = {record["seq"]: _row(record) for record in _decoded(*pages)}
+    rows = {record["seq"]: _row(record) for record in _records(pages)}
     return {pair: [rows[seq] for seq in sorted(seqs.get(pair, ())) if seq in rows] for pair in wanted}
-
-
-def resolve_legacy(root: Any, gen: str, line: int) -> Optional[Row]:
-    """The first chat row (chain order) a legacy ``(gen, line)`` address names; ``legacy_candidates``
-    lists every alias when the generation signature repeats."""
-    candidates = legacy_candidates(root, gen, line)
-    return candidates[0] if candidates else None
 
 
 def legacy_address(root: Any, seq: int) -> Optional[Tuple[str, int]]:
@@ -1583,5 +1596,3 @@ def last_legacy_generation(root: Any, *, gen: str = "", name: str = "") -> Optio
         record = conn.execute(f"SELECT * FROM import_ledger WHERE stream='chat' AND {column}=? "
                               "AND state='done' ORDER BY base DESC LIMIT 1", (value,)).fetchone()
     return None if record is None else dict(record)
-
-

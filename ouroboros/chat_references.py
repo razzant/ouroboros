@@ -415,7 +415,9 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
         preview = ""
     if shown is None and row.get("type") == "quiz" and not body:
         shown = drawn_words(preview)  # its card draws Markdown
+    quiz = row.get("quiz") if row.get("type") in {"quiz", "quiz_answer"} else None
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
+            **({"quiz_id": str(quiz["quiz_id"])} if isinstance(quiz, dict) and quiz.get("quiz_id") else {}),
             **({"program_source": program} if program else {}),
             **({"project_notice": True} if project_notice else {}),
             **({"quote_role": "user"} if chose else {}),
@@ -727,61 +729,68 @@ def _origin_bindings(bindings, ts, client_id="", chat_id=None):
     return candidates
 
 
-def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_row=None):
+def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_row=None, visibility=None):
     """Main can quote its owner's local Project original. Other rooms need membership or a permitted copy.
 
-    A saved reply is a preview of the addressed row. Its words alone cannot establish room membership.
+    The preview's words cannot prove membership. History may lend its ``visibility`` cache for reservations only.
     """
-    from ouroboros.chat_chain import _row_chat_id, parse_address
+    from ouroboros.chat_chain import _row_chat_id
     from ouroboros.owner_relay import quotable_owner_row
     from ouroboros.project_dialogue import (owner_message_ref_is_valid, project_origin_rows,
                                             resolve_owner_message_source, source_refs_for_project)
-    from ouroboros.projects_registry import RoomResolver, reserved_project_chat_ids
+    from ouroboros.projects_registry import RoomResolver
     from ouroboros.room_membership import binding_origin_allowed, room_membership, row_rooms
 
     if row is None and not ref and not (isinstance(reply, dict) and reply.get("address")):
         return {}
+    supplied_row = row is not None
+
+    def read(rooms, projects):
+        try:
+            source = row
+            # A shared live frame has one preview for all its appearances.
+            destinations = {chat_id}
+            if display_row is not None:
+                destinations.update(row_rooms(chat_id, display_row, projects, rooms))
+            if source is not None:
+                written = _row_chat_id(source)
+                for room in destinations - row_rooms(written, source, projects, rooms):
+                    if room == 1 and supplied_row:
+                        # A carried quote alone cannot establish a home in this store.
+                        source, _ = resolve_row(root, row_address(source))
+                        if source is None:
+                            return {}
+                    if not binding_origin_allowed(written, source):
+                        return {}
+                    if (room == 1 and (written == 1 or written in projects) and quotable_owner_row(source)
+                            and history_row_destination(root, source, 1, projects, [], rooms)["state"] == "moved"):
+                        continue
+                    if room not in projects:
+                        return {}
+                    bindings = _origin_bindings(rooms.bindings, source.get("ts"),
+                                                str(source.get("client_message_id") or ""), written)
+                    refs = source_refs_for_project(root, room, bindings=bindings)
+                    if not room_membership(room, projects, refs, rooms)(written, source):
+                        return {}
+                return reference_from_row(source, root)
+            if isinstance(reply, dict) and destinations <= projects:
+                # A verified copy from another drive is visible only where its binding projects it.
+                candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
+                bindings = [b for b in candidates.values()
+                            if owner_message_ref_is_valid(ref_row := b.get("source_ref")) and ref_row.get("row_sha256")
+                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")]
+                if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
+                    return dict(reply)
+        except (OSError, ValueError, StoreError):
+            pass  # an unknown room or source cannot attest its visibility
+        return {}
+
     try:
-        supplied_row = row is not None
         if row is None:
             row = resolve_owner_message_source(root, ref) if ref else resolve_row(root, reply["address"])[0]
-        rooms = RoomResolver(root, strict=True)
-        projects = reserved_project_chat_ids(root, strict=True)
-        # A shared live frame has one preview for all its appearances.
-        destinations = {chat_id}
-        if display_row is not None:
-            destinations.update(row_rooms(chat_id, display_row, projects, rooms))
-        if row is not None:
-            written = _row_chat_id(row)
-            for room in destinations - row_rooms(written, row, projects, rooms):
-                if room == 1 and supplied_row:
-                    # A carried quote alone cannot establish a home in this store.
-                    row, _ = resolve_row(root, row_address(row))
-                    if row is None:
-                        return {}
-                if not binding_origin_allowed(written, row):
-                    return {}
-                if (room == 1 and (written == 1 or written in projects) and quotable_owner_row(row)
-                        and history_row_destination(root, row, 1, projects, [], rooms)["state"] == "moved"):
-                    continue
-                if room not in projects:
-                    return {}
-                bindings = _origin_bindings(rooms.bindings, row.get("ts"), str(row.get("client_message_id") or ""), written)
-                refs = source_refs_for_project(root, room, bindings=bindings)
-                if not room_membership(room, projects, refs, rooms)(written, row):
-                    return {}
-            return reference_from_row(row, root)
-        if isinstance(reply, dict) and destinations <= projects:
-            # A verified copy from another drive is visible only where its binding projects it.
-            candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
-            bindings = [b for b in candidates.values()
-                        if owner_message_ref_is_valid(source := b.get("source_ref")) and source.get("row_sha256")
-                        and (not ref or source == ref) and format_address(source) == reply.get("address")]
-            if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
-                return dict(reply)
+        return RoomResolver.read_source_reply(root, visibility, read)
     except (OSError, ValueError, StoreError):
-        pass  # an unknown room or source cannot attest its visibility
-    return {}
+        return {}
 
 
 def shown_reply_fields(root, chat_id, row, fields, *, visibility=None):
@@ -819,11 +828,11 @@ def projected_reply_fields(root, chat_id, row, fields, *, visibility=None):
                and (reply.get("quote_role") or reply.get("role")) == "user"))
     if origin:
         cache = visibility if visibility is not None else {}
-        address = reply["address"]
-        if address not in cache:
-            cache[address] = visible_source_reply(root, None, chat_id, reply=reply)
-        if cache[address]:
-            fields["reply_to"] = cache[address]
+        key = ("source_reply", str(root), chat_id, reply["address"])
+        if key not in cache:
+            cache[key] = visible_source_reply(root, None, chat_id, reply=reply, visibility=visibility)
+        if cache[key]:
+            fields["reply_to"] = cache[key]
         else:
             fields.pop("reply_to")
     return fields
@@ -1122,19 +1131,15 @@ def late_answer_surface(root, late) -> dict:
     """The Telegram bot and chat the owner's late answer came from, as its question's record keeps it
     (``answer_surface``, written with the answer the bundled bridge relayed), marked ``reply``, without an anchor;
     ``{}`` for an answer from anywhere else, and for one recorded before the record kept its surface."""
-    from ouroboros.owner_quiz import late_answer_ref, resolved_late_quiz
+    from ouroboros.owner_quiz import accepted_telegram_surface, late_answer_ref, resolved_late_quiz
 
     ref = late_answer_ref(late)
     try:
         block = resolved_late_quiz(root, ref) if ref else {}
     except (OSError, ValueError, TypeError, StoreError):
         return {}
-    surface = block.get("answer_surface") if block.get("answer_source") == TELEGRAM_SOURCE else None
-    if not (isinstance(surface, dict) and surface.get("kind") == "telegram"
-            and str(surface.get("bot_id") or "").isdigit() and str(surface.get("conversation_id") or "")):
-        return {}
-    return {"kind": "telegram", "conversation_id": str(surface["conversation_id"]), "bot_id": str(surface["bot_id"]),
-            ADDRESS: REPLY_ADDRESS}
+    surface = accepted_telegram_surface(block)
+    return {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
 
 
 def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
@@ -1457,22 +1462,18 @@ def history_row_destination(root, row, thread_id, project_ids, source_refs, room
     def belongs(chat, refs):
         return room_membership(chat, project_ids, refs, rooms)(written, row)
 
-    if thread_id in {1, *project_ids} and belongs(thread_id, source_refs):
+    if (thread_id == 1 or thread_id in project_ids) and belongs(thread_id, source_refs):
         home = thread_id
     else:
         work = bound_room_chat(rooms, row)
-        candidates = {1, written, work} & {1, *project_ids}
-        homes = [chat for chat in candidates if belongs(chat, [])]
+        homes = [chat for chat in {1, written, work} if (chat == 1 or chat in project_ids) and belongs(chat, [])]
         if len(homes) > 1 and work in homes:  # work speech shown where it was written too: its work's room is home,
             homes = [1 if private_main_row(dict(row)) else work]  # private contact's is Main, its address
         if len(homes) != 1:
             return {"state": "ambiguous" if homes else "unavailable"}
         home = homes[0]
-    # Every room's identity, then only the home's routing: a malformed unrelated room blocks nothing. A strict
-    # resolver lent one read's registry (``reserved``) checks the home in it.
-    lent = getattr(rooms, "reserved", None)
-    if home != 1 and reserved_project_for_chat(root, home, rows=None if lent is None else list(lent.values())).get(
-            "lifecycle") != "active":
+    # Every room's identity, then only the home's routing. Reuse a lent read where available.
+    if home != 1 and reserved_project_for_chat(root, home, rows=rooms.home_reservations(home)).get("lifecycle") != "active":
         return {"state": "unavailable"}
     return {"state": "found" if home == thread_id else "moved", "chat_id": home}
 

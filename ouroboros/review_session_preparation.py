@@ -10,6 +10,8 @@ import json
 import hashlib
 import logging
 import math
+import subprocess
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from fractions import Fraction
@@ -42,6 +44,44 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
         contract + "\nThis contract governs the unwrapped substantive deliverable; emit any host-required transport metadata outside it exactly as separately instructed.",
         f"Slot: {slot.slot_id}",
     ))
+
+
+# Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
+# declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
+# busy rooms; too low sends more of the discussion by file.
+ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
+# What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
+_POST_OPTIONS_BYTES = 64 * 1024
+# A writable seat's instructions are written at dispatch from its own copy (``review_checking.session_checking``), so
+# a layout made earlier keeps room for them: about 6,000 characters on a frozen tree of this repository
+# (2026-12-17), and some 200 more for each attached exhibit.
+_WRITABLE_INSTRUCTION_CHARS = 16_000
+
+
+def session_instruction_chars(slot: Any) -> int:
+    """The share of a session seat's turn text its instructions take, known before dispatch: the read-only text's
+    own length, or the room kept for a writable seat's."""
+    from ouroboros.review_checking import writable_seat
+
+    return _kept_instruction_chars(writable_seat(slot))
+
+
+def _kept_instruction_chars(writable: bool) -> int:
+    from ouroboros.review_execution import _REVIEW_SESSION_INSTRUCTIONS
+
+    return _WRITABLE_INSTRUCTION_CHARS if writable else len(_REVIEW_SESSION_INSTRUCTIONS)
+
+
+def _post_body(body: Dict[str, Any]) -> bytes:
+    """The JSON body exactly as the gateway's client encodes it; encoded only, never sent."""
+    import httpx
+
+    return httpx.Request("POST", "http://localhost/", json=body).content
+
+
+def session_post_bytes(prompt: str, instruction_chars: int) -> int:
+    """Layout estimate only. Dispatch measures the final body, including the actual instructions and options."""
+    return len(_post_body({"prompt": prompt})) + instruction_chars + _POST_OPTIONS_BYTES
 
 
 def session_material(surface: str, contract: str, schema: Any, accesses: Any) -> list:
@@ -301,34 +341,63 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         facts["first_send_basis"] = "remote_body_unobserved"
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
-    if type(budget) is int and budget >= 0:
+    bounded = type(budget) is int and budget >= 0
+    if bounded:
         facts["input_limit"] = dict(limit)
         if remote:
             run_request["_ordinary_ask_input"] = {"budget": budget, "review_result": True}
             for key in ("prompt_chars", "fits"):
                 facts["input_limit"].pop(key, None)
-        else:
-            if _turn_chars(run_request) > budget:
-                for key in _page_order(run_request):
-                    run_request[key], source, _ = _page_turn_part(run_request, key, invocation.task_id or "review",
-                                                                  str(source_root or facts.get("data_root") or ""))
-                    facts.setdefault("turn_sources", {})[key] = source
-                    if _turn_chars(run_request) <= budget:
-                        break
-                if _turn_chars(run_request) > budget:
-                    raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
-                                                 code="input_too_large")
-                facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+    def set_clock():
+        # Charge preparation (including any paging) before measuring the final fresh body.
+        seconds = first_start_seconds()
+        if seconds is None:
+            seconds = invocation.timeout_sec
+        if seconds is not None:  # no logical window: the engine's run clock stays off
+            run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
+
+    if remote:
+        set_clock()
+    else:
+        # A plan seat's room layout (``plan_dialogue.dialogue_slot_inputs``) inlined only the newest rows its turn held
+        # beside the room kept for the instructions, read from the engine this seat runs on, so under that bound and
+        # option margin the prompt overflows here only with no row inline. A prompt within that layout keeps its rows:
+        # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
+        # store at an absolute path, read there or, managed, from its copy (``plan_work_copy``): nothing is written
+        # into the project or the seat's copy.
+        plan = getattr(invocation, "surface", None) == "plan_review"
+
+        def fits():
+            if bounded and _turn_chars(run_request) > budget:
+                return False
+            set_clock()
+            if plan:
+                from ouroboros.review_thread_continuity import thread_turn_request
+                body = _post_body(thread_turn_request(run_request) if use_thread else run_request)
+                facts.update(first_send_chars=len(body.decode("utf-8")), first_send_bytes=len(body))
+                return len(body) <= ENGINE_POST_BODY_BYTES
+            return True
+
+        if not fits():
+            task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
+            kept = _kept_instruction_chars(shape.access != "readonly")
+            laid_out = ((not bounded or len(prompt) + kept <= budget)
+                        and session_post_bytes(prompt, kept) <= ENGINE_POST_BODY_BYTES)
+            first = plan and (len(run_request["instructions"]) > kept or laid_out)
+            for key in ("instructions", "prompt") if first else _page_order(run_request):
+                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan)
+                facts.setdefault("turn_sources", {})[key] = source
+                if fits():
+                    break
+            else:
+                raise ReviewRouteUnavailable("Review source pointers exceed the transport limit", code="input_too_large")
+            facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        if bounded:
             facts["input_limit"].update(prompt_chars=_turn_chars(run_request), fits=True)
-    # Charge preparation on the slot's clock before sizing and recording this fresh body.
-    seconds = first_start_seconds()
-    if seconds is None:
-        seconds = invocation.timeout_sec
-    if seconds is not None:  # no logical window: the engine's run clock stays off
-        run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
-    if not remote:
-        serialized = json.dumps(run_request, ensure_ascii=False)
-        facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+        if not plan:
+            serialized = json.dumps(run_request, ensure_ascii=False)
+            facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
 
 
@@ -341,22 +410,84 @@ def _page_order(request: Dict[str, Any]) -> list[str]:
     return sorted(("prompt", "instructions"), key=lambda key: len(request[key]), reverse=True)
 
 
-def _page_turn_part(request, key, task_id, drive, *, store=None):
+def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
+    """Page one turn part into exact task custody: a project view, else a loose task file read at the remote ``store``'s
+    mapped path or, ``local``, at its absolute path on this computer, as sessions read the room snapshot (managed: at
+    its copy where the work engine reads, ``plan_work_copy``, refused before any send when it cannot be placed)."""
+    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
 
     workspace = (request.get("execution") or {}).get("workspaceRoot")
-    original, delegated = request[key], store is None
+    original, delegated = request[key], store is None and not local
+    raw = original.encode("utf-8")
     source = _store_review_source(Path(workspace or request["scope"]["root"]),
-        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), original.encode("utf-8"),
+        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), raw,
         f"review-turn-{key}", private=bool(workspace), loose=not delegated)
     if not source.get("path"):
         raise ReviewRouteUnavailable(
             f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
             code="degraded_source_unreachable")
-    mapped_path = str(Path(store) / source["path"]) if not delegated else ""
-    pointer = paged_review_text(original, source, label=f"review {key}", delegated=delegated, mapped_path=mapped_path)
-    return pointer, source, mapped_path
+    if delegated:
+        return paged_review_text(original, source, label=f"review {key}", delegated=True), source, ""
+    path = str((Path(store) if store else task_artifact_dir_path(source["data_root"], task_id)) / source["path"])
+    if local:
+        name = Path(path).name
+        try:
+            placed = plan_work_copy(source["data_root"], task_id, workspace or request["scope"]["root"],
+                                    {name: raw}).get(name)
+        except PLAN_WORK_COPY_ERRORS as exc:
+            raise ReviewRouteUnavailable(f"Oversized review {key} could not be placed where the work engine reads it: "
+                                         f"{type(exc).__name__}: {exc}", code="degraded_source_unreachable") from exc
+        if placed:
+            path, source = placed, {**source, "work_copy": placed}
+    reader = {"mapped_path": path} if store else {"file_path": path}
+    return paged_review_text(original, source, label=f"review {key}", delegated=False, **reader), source, path
+
+
+# The task-held session scratch (``session_scratch_owners/plan-sources``) that carries a Plan's sources into a managed
+# deployment's work domain, beside a delegate's ``inputs-<invocation>`` (``delegate_readonly_inputs._work_delivery``).
+PLAN_SOURCES_KEY = "plan-sources"
+# What ``plan_work_copy`` raises when its bytes cannot be placed (``work_domain`` refusals, the executor's own refused
+# start among them, unsettled or timed-out placements, a task id no drive holds); a Stop is not one of them.
+PLAN_WORK_COPY_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+
+
+def plan_work_copy(data_root: Any, task_id: str, execution: Any, members: Dict[str, bytes]) -> Dict[str, str]:
+    """Under a managed deployment (``work_domain``), where a Plan session seat runs on the work engine and never
+    reaches this computer's task store: each of ``members`` (file name to bytes) in one new folder inside the task's
+    ``plan-sources`` session scratch under ``staging_root``, sent in one import, and each name's path there. ``{}``
+    unmanaged: the session reads the task's own file. The scratch is the one a delegate's managed inputs use: made
+    apart from ``execution`` (the seat's scope), held by the task's drive, retired with the task by the custody pass.
+    A copy is never rewritten under a reader, and nothing goes into a project or a seat's copy. A start the executor
+    refused before it ran (an unproven ``network: none`` among them) is ``WorkDomainRefused``; a Stop
+    (``CommandAdmissionClosed``) and any other error pass as they are."""
+    from ouroboros import work_domain
+
+    if not members or not work_domain.managed():
+        return {}
+    from ouroboros.task_results import validate_task_id
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
+    from ouroboros.workspace_preflight import (
+        SESSION_SCRATCH_DIRNAME,
+        _note_open_scratch,
+        _owned_directory,
+        _session_scratch,
+    )
+
+    task_id = validate_task_id(task_id)  # before any folder or note names it
+    try:
+        execution = work_domain.settle(execution)
+        owner = _owned_directory(data_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, PLAN_SOURCES_KEY), execution)
+        folder = _session_scratch(owner, execution)
+        _note_open_scratch(data_root, task_id, PLAN_SOURCES_KEY, owner)
+        stem = uuid.uuid4().hex[:16]
+        work_domain.import_tree(folder, [(f"{stem}/{name}", data, 0o644) for name, data in members.items()])
+    except RuntimeError as exc:
+        if isinstance(exc, CommandAdmissionClosed) or getattr(exc, "process_not_started", None) is not True:
+            raise
+        raise work_domain.WorkDomainRefused(f"the work engine refused the copy before starting it: {exc}") from exc
+    return {name: str(folder / stem / name) for name in members}
 
 
 def _fit_remote_result_turn(request, original, render, facts):
@@ -414,9 +545,7 @@ def prepare_review_transfer(gateway, request, invocation_id, facts):
 
 def measure_first_send(facts: Dict[str, Any], body: Dict[str, Any]) -> None:
     """Measure the mapped JSON body by the same encoder as the gateway, not a claimed provider limit."""
-    import httpx
-
-    wire = httpx.Request("POST", "http://localhost/", json=body).content  # encode only; no I/O
+    wire = _post_body(body)
     facts.update(first_send_chars=len(wire.decode("utf-8")), first_send_bytes=len(wire), first_send_basis="remote_http_body")
     limit = facts.get("input_limit")
     if isinstance(limit, dict) and type(limit.get("prompt_budget")) is int:

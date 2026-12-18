@@ -60,6 +60,7 @@ import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
+from ouroboros.schedule_contract import PLACE_CAPTURE_SHA, place_capture_sha, task_followup_row
 from ouroboros.utils import utc_now_iso
 from supervisor.task_ownership import TaskOwnershipRead, BUSY, CHANGED
 
@@ -119,6 +120,8 @@ def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -
     body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
     if record.get("assignment_writer_recorded") is True:
         body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
+    if record.get(PLACE_CAPTURE_SHA):
+        body[PLACE_CAPTURE_SHA] = record[PLACE_CAPTURE_SHA]
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
@@ -535,6 +538,9 @@ def _prepare(claimed: Dict[str, Any]) -> Dict[str, Any]:
         "schedule_id": claimed["schedule_id"], "token": occ["token"],
         "due_at": str(occ.get("due_at") or ""), "claimed_at": str(occ.get("claimed_at") or ""),
     }
+    if ((capture := record.get(PLACE_CAPTURE_SHA)) and task_followup_row(record)
+            and capture == place_capture_sha(task["metadata"].get("presence"))):
+        task["metadata"]["schedule_occurrence"][PLACE_CAPTURE_SHA] = capture
     previous_id = str(record.get("last_task_id") or "")
     if previous_id:
         from supervisor.schedule_view import visible_last_outcome

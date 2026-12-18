@@ -1142,3 +1142,109 @@ def test_a_checkout_registration_in_a_work_repository_is_read_confined_by_its_ow
         assert _discard_checkout(str(repo), new.parent, new) == ""
     assert not seen and not new.parent.exists(), seen
     assert attached(docker, "worktree add") and attached(docker, "read-tree") and attached(docker, "worktree remove")
+
+
+def _finished_work_copies(env, monkeypatch, *, linked=False):
+    """A managed work repository and a maker of finished plain copies of it. ``linked``: the administrator's mapping
+    names a folder that is a link on this host; the container knows only that name, so its Git writes it."""
+    from ouroboros import subagent_worktrees as trees
+    from tests._store_shared import seed_result
+    from tests.test_store import document
+
+    work = env.work
+    if linked:
+        work = env.root / "mapped"
+        work.symlink_to(env.work, target_is_directory=True)
+    _managed(env, monkeypatch, staging_root=str(work / "staging"), executor={
+        **section(env)["executor"], "path_mappings": [{"host_path": str(work), "backend_path": str(work)}]})
+    data = env.root / "service-data"
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(env.root / "service-copies"))
+    repo = _work_repo(work / "app", {"a.txt": "base\n", "still.txt": "untouched\n"})
+
+    def finished(task):
+        # ``provision_worktree`` resolves its source, which a linked mapping refuses: the inner maker keeps the spelling.
+        copy = pathlib.Path(trees._provision_git_copy(target_root=repo, task_id=task, snapshot_id=f"task_{task}",
+                                                      data_dir=data, task_copy=True).path)
+        seed_result(data, task, document(task, "completed"))
+        assert copy.parent == work / "staging" / "copies"
+        for link in (copy / ".git", repo / ".git" / "worktrees" / copy.name / "gitdir"):
+            link.write_text(link.read_text(encoding="utf-8").replace(str(env.work), str(work)), encoding="utf-8")
+        return copy
+
+    return data, finished
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["plain_root", "linked_root"])
+def test_a_finished_copy_in_the_work_container_is_held_saved_and_retried_like_any_other(env, monkeypatch, linked):
+    """One copy, one root: the check and the removal both use the staging root a work copy lives under, so the
+    automatic pass holds it by name, saves it before the first unlink and finishes an interrupted removal from that
+    save, and the owner's discard reaches what no save can take."""
+    from ouroboros import subagent_worktrees as trees, task_source_store as tss, workspace_residual as residual
+    from tests.test_body_candidate_retention import owe
+
+    data, finished = _finished_work_copies(env, monkeypatch, linked=linked)
+
+    def sweep():
+        reasons = {}
+        return trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False,
+                                   reasons=reasons)["removed"], reasons
+
+    def saved():
+        return {row["path"]: tss.get_source_bytes(data, "child", row["path"])
+                for row in tss.list_sources(data, "child", category="workspace_residual")}
+
+    copy = finished("child")
+    (copy / "a.txt").write_text("the helper's edit\n", encoding="utf-8")
+    (copy / "new.txt").write_text("the helper's file\n", encoding="utf-8")
+    debt = owe(data, "another", copy)
+    assert sweep() == (0, {str(copy): "kept_service_capture_owed"}) and (copy / "new.txt").is_file() and not saved()
+    debt.unlink()
+
+    def cut(path, **_options):  # the removal ends after one file and Git's own link
+        (path / "a.txt").unlink()
+        (path / ".git").unlink()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(work_domain, "remove_tree", lambda path, **options: cut(path) if path == copy else None)
+        with pytest.raises(KeyboardInterrupt):
+            sweep()
+    first = saved()
+    assert trees._record_at(copy, data)["retiring"] and {b"the helper's edit\n", b"the helper's file\n"} <= set(first.values())
+    assert sweep() == (1, {}) and not copy.exists() and saved() == first
+
+    nested = finished("nested")
+    _work_repo(nested / "vendored", {"kept.txt": "a repository no save can take\n"})
+    assert sweep() == (0, {str(nested): "capture_unproven"}) and nested.is_dir()
+    row = trees._record_at(nested, data)
+    offer = residual.discard_offer(row, data, lambda _task: False, trees._resolve_root(None, nested))
+    assert residual.discard_unsaved_copy(row, offer["signature"], data_dir=data, live=lambda _task: False,
+                                         nested=offer["nested"]) and not nested.exists()
+
+
+def test_a_work_copy_reached_through_a_planted_link_is_never_measured_on_the_service(env, monkeypatch):
+    """The work owns its folders and may make one of them a link. The service measures a copy by the confined descent,
+    so a checkout of its own behind such a link is neither marked nor removed; the copy itself still retires."""
+    from ouroboros import subagent_worktrees as trees, worktree_removal
+
+    data, finished = _finished_work_copies(env, monkeypatch)
+    copy = finished("child")
+    row, aside = trees._record_at(copy, data), copy.parent.with_name("aside")
+    assert worktree_removal.candidate_subject(row, copy)["checkout"][4].endswith("/worktrees/child")
+    copy.parent.rename(aside)
+    service = env.root / "service-folder"
+    subprocess.run(["cp", "-Rp", str(aside), str(service)], check=True)
+    copy.parent.symlink_to(service, target_is_directory=True)
+    with service_effects_on(service) as seen:
+        with pytest.raises((OSError, ValueError)):
+            worktree_removal.checkout_identity(copy, pathlib.Path(row["git_dir"]))
+    assert seen == []
+    reasons = {}
+    assert trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False, reasons=reasons)["removed"] == 0
+    assert reasons == {str(copy): "changed"} and (service / "child" / "a.txt").is_file()
+    copy.parent.unlink()
+    aside.rename(copy.parent)
+    assert trees._record_at(copy, data) == row
+    assert trees.prune_orphans(data_dir=data, retention_days=0, live=lambda _task: False)["removed"] == 1 and not copy.exists()

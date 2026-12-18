@@ -463,7 +463,9 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
     const previous = globalThis.ResizeObserver;
     globalThis.ResizeObserver = class { constructor(fn) { observers.push(this); this.fn = fn; this.seen = []; } observe(box) { this.seen.push(box); } disconnect() {} };
     t.after(() => { globalThis.ResizeObserver = previous; });
-    const controls = initSettings({ state, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    let leave;
+    const controls = initSettings({ state, ws: { on() {} }, showPage, openDashboardTab() {},
+        setBeforePageLeave(fn) { leave = fn; } });
     const wide = { on: true };
     layout(t, controls, content, wide);
     await controls.open('');
@@ -490,9 +492,23 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
         await settle();
     }
     assert.equal(home.scrollTop, 320, 'showing the section again is not another choice of its overview row');
+    // Leave before the next scroll event, then lose the hidden box's native position.
+    home.scrollTop = 307;
+    leave({ from: 'settings' });
+    wide.on = false;
+    await showPage('dashboard');
+    home.scrollTop = 0;
+    resize.fn([]);
+    await settle();
+    assert.equal(shell.dataset.settingsView, 'page', 'hiding the overview keeps its two-pane layout');
+    wide.on = true;
+    await showPage('settings');
+    resize.fn([]);
+    await settle();
+    assert.equal(home.scrollTop, 307, 'the last visible position wins over the previous scroll event');
     await home.fire('click', { target: row });
     await settle();
-    assert.ok(home.scrollTop < 320 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
+    assert.ok(home.scrollTop < 307 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
 });
 
 test('one column: a row pressed before the list\'s last scroll was said leaves the list where it stood, and what the hidden list says afterwards is no place', async (t) => {

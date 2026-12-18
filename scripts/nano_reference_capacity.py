@@ -476,6 +476,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
     from ouroboros.agent import Env
     from ouroboros.agent_dispatch import _initial_effort_for
     from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.density_identity import owned_scope
     from ouroboros.nano_budget_reference import web_reference_ingress
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import (
@@ -527,6 +528,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
     identity = "nano-reference:" + model  # this oracle pins its tokenizer and template together
     serving = {"context_window": WINDOW, "confirmed": True, "process_id": PID, "port": PORT,
                "calibration_identity": identity,
+               "density_binding": {"pid": PID, "port": PORT, "host": "127.0.0.1", "fingerprint": {"start_time": identity}},
                "source": "published_server_arguments"}
     counted, sent = [], []
 
@@ -570,7 +572,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
     manager = SimpleNamespace(serving_context_evidence=lambda **_kw: serving, measure_prepared_input=measure_input,
                               count_text_tokens=count_texts)
     evidence = SimpleNamespace(route_fp="nano-reference", status="confirmed", stale=False, window_tokens=WINDOW,
-                               source="published_server_arguments", window_instance_id=str(PID), provider="local")
+                               source="published_server_arguments", window_instance_id=str(PID), provider="local",
+                               density_scope=owned_scope(serving))
     route = {"model": "local-model", "provider": "local", "use_local": True, "model_role": "main"}
     observed, projections = {"marks": set()}, {}
     capture = context_fit.capture_system_projection

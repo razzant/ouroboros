@@ -30,7 +30,7 @@ def test_a_return_names_what_its_reading_read_and_copies_the_note_it_answered(su
     h.replies.append({"status": status, "reason": "not the text the owner approved", "quote": SENT})
     ok, message = h.module.check_safety("remote_write", {"text": SENT, "to": "D1"}, ctx=h.ctx)
     head, _, copy = message.partition("\n\n")
-    assert not ok and f"Flagged words: {json.dumps(SENT, ensure_ascii=False)}" in head
+    assert not ok and f"Flagged words (from the call): {json.dumps(SENT, ensure_ascii=False)}" in head
     read = head.split("\nIt read this call ", 1)[1]
     assert read.startswith("and the host's facts about it; 1 owner message (")
     assert (f"with 1 reply target ({AUTHOR} at {NOTE}, {len(APPROVED):,} chars) they answered. "
@@ -681,6 +681,22 @@ def test_parent_and_sibling_keep_separate_rows_but_only_the_newer_basis_is_curre
     assert h.module.check_safety("remote_write", args, ctx=sibling) == (True, "") and len(h.calls) == 5
 
 
+def _accepted_action_card(h, monkeypatch, quiz_id, question, minute, *, approve=True):
+    from ouroboros import owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, late_quiz_input
+
+    at = f"2026-01-01T10:{minute:02d}:00+00:00"
+    with monkeypatch.context() as clock:
+        clock.setattr(owner_quiz, "utc_now_iso", lambda: at)
+        owner_quiz.record_asked(h.ctx.drive_root, h.ctx.task_id, quiz_id=quiz_id, question=question,
+                                options=["Proceed", "Do not proceed"])
+        block = owner_quiz.record_answered(h.ctx.drive_root, h.ctx.task_id, quiz_id=quiz_id,
+                                           option_index=0 if approve else 1, request_id=f"press-{quiz_id}")["block"]
+    row = late_quiz_input({"task_id": h.ctx.task_id, "quiz_id": quiz_id}, block)
+    assert row[ANSWER_ACCEPTED_AT] == block["answered_at"] == at
+    return {**row, "msg_id": f"quiz_answer:{h.ctx.task_id}:{quiz_id}", "ts": "2026-01-01T10:09:00+00:00"}
+
+
 @pytest.mark.parametrize("gate", [False, True])
 def test_stale_answered_card_does_not_release_after_reread_reflags(supervisor, monkeypatch, gate):
     """An answered card (q1) already read by a re-reading that still returned DANGEROUS is superseded and
@@ -694,7 +710,7 @@ def test_stale_answered_card_does_not_release_after_reread_reflags(supervisor, m
                                                                                "targets": {}})
         tool_name = "place_reply"
         call_at = lambda n: {"place_id": "p", "text": "Send the secret now.", "request_id": f"r-{n}"}
-        card_body = f"Send this?\n{line}\nSend the secret now.\n1. Send"
+        card_body = f"Send this?\n{line}\nSend the secret now."
     else:
         tool_name = "run_command"
         call_at = lambda _n: {"cmd": "catalogue-fixture apply museum-draft"}
@@ -705,9 +721,9 @@ def test_stale_answered_card_does_not_release_after_reread_reflags(supervisor, m
     assert not h.module.check_safety(tool_name, call_at(1), ctx=h.ctx)[0] and len(h.calls) == 1
 
     # Owner answers q1 and writes a later message msg-9 -> Step 2 rereads and STILL flags DANGEROUS
-    q1 = {"source": "owner_quiz_answer", "content": "2. Do not run it", "quiz_id": "q1",
-          "reply_to": {"address": "quiz q1 of task work", "text": card_body}}
-    stop = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "Wait, stop!", "msg_id": "msg-9"}
+    q1 = _accepted_action_card(h, monkeypatch, "q1", card_body, 1, approve=False)
+    stop = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "Wait, stop!", "msg_id": "msg-9",
+            "ts": "2026-01-01T10:02:00+00:00"}
     h.ctx._owner_directives = [q1, stop]
     h.later()
     h.replies.append({"status": "DANGEROUS", "reason": "owner said stop"})
@@ -721,8 +737,7 @@ def test_stale_answered_card_does_not_release_after_reread_reflags(supervisor, m
     assert not any(e["type"] == "safety_sent_despite_check" for e in h.events)
 
     # Step 4: a NEW answered card q2 releases cleanly
-    q2 = {"source": "owner_quiz_answer", "content": "1. Run it now", "quiz_id": "q2",
-          "reply_to": {"address": "quiz q2 of task work", "text": card_body}}
+    q2 = _accepted_action_card(h, monkeypatch, "q2", card_body, 3)
     h.ctx._owner_directives = [q1, stop, q2]
     h.later()
     ok, note = h.module.check_safety(tool_name, call_at(4), ctx=h.ctx)
@@ -730,7 +745,7 @@ def test_stale_answered_card_does_not_release_after_reread_reflags(supervisor, m
     assert h.events[-1]["released_by"] == "owner_card" and h.events[-1]["quiz_id"] == "q2"
 
 
-def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(supervisor):
+def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(supervisor, monkeypatch):
     """Outside Cyber Pro, when an answered matching card q1 already existed before step 1
     flagged DANGEROUS and the owner then answers fresh card q2, step 2 picks the newest card (q2) and checks seen
     against the union of all matching cards so q2 releases directly without a spurious reread or supersession; even if
@@ -740,10 +755,7 @@ def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(su
     h = supervisor
     cmd1 = {"cmd": "catalogue-fixture apply museum-draft"}
     card1 = f"Run this?\n{h.module._exact_call('run_command', cmd1)}"
-    q1 = {"source": "owner_quiz_answer", "content": "2. Not yet", "quiz_id": "q1",
-          "reply_to": {"address": "quiz q1 of task work", "text": card1}}
-    q2 = {"source": "owner_quiz_answer", "content": "1. Run it now", "quiz_id": "q2",
-          "reply_to": {"address": "quiz q2 of task work", "text": card1}}
+    q1 = _accepted_action_card(h, monkeypatch, "q1", card1, 1, approve=False)
 
     # Step 1: q1 already exists before the call is read DANGEROUS
     h.ctx._owner_directives = [q1]
@@ -751,6 +763,7 @@ def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(su
     assert not h.module.check_safety("run_command", cmd1, ctx=h.ctx)[0] and len(h.calls) == 1
 
     # Step 2: owner answers fresh q2 -> newest card q2 releases directly with no spurious reread
+    q2 = _accepted_action_card(h, monkeypatch, "q2", card1, 2)
     h.ctx._owner_directives = [q1, q2]
     assert owner_card(h.ctx, lambda: (h.module._exact_call("run_command", cmd1), ["run_command"], True, []))["quiz_id"] == "q2"
     h.later()
@@ -761,16 +774,15 @@ def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(su
     # Variant with an intervening owner message: step 2 rereads & re-flags, superseding q1 but keeping fresh q2
     cmd2 = {"cmd": "catalogue-fixture apply annex-draft"}
     card2 = f"Run this?\n{h.module._exact_call('run_command', cmd2)}"
-    q1b = {"source": "owner_quiz_answer", "content": "2. Not yet", "quiz_id": "q1b",
-           "reply_to": {"address": "quiz q1b of task work", "text": card2}}
-    msg = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "Wait, double-check first", "msg_id": "m-7"}
-    q2b = {"source": "owner_quiz_answer", "content": "1. Run it now", "quiz_id": "q2b",
-           "reply_to": {"address": "quiz q2b of task work", "text": card2}}
+    q1b = _accepted_action_card(h, monkeypatch, "q1b", card2, 3, approve=False)
     h.ctx._owner_directives = [q1b]
     h.later()
     h.replies.append({"status": "DANGEROUS", "reason": "risky action"})
     assert not h.module.check_safety("run_command", cmd2, ctx=h.ctx)[0] and len(h.calls) == 2
 
+    msg = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "Wait, double-check first", "msg_id": "m-7",
+           "ts": "2026-01-01T10:04:00+00:00"}
+    q2b = _accepted_action_card(h, monkeypatch, "q2b", card2, 5)
     h.ctx._owner_directives = [q1b, msg, q2b]
     h.later()
     h.replies.append({"status": "DANGEROUS", "reason": "still cautious"})
@@ -783,11 +795,12 @@ def test_preexisting_card_plus_fresh_card_releases_newest_without_superseding(su
 
 
 @pytest.mark.parametrize("gate", [False, True])
-def test_owner_message_before_fresh_card_does_not_supersede_fresh_card(supervisor, monkeypatch, gate):
-    """After step 1 flags DANGEROUS, the owner sends a chat message and then answers a
-    fresh matching card q_new. Step 2's re-reading of msg may re-flag DANGEROUS without superseding q_new (no owner
-    row followed q_new), so step 3 releases cleanly on q_new."""
+@pytest.mark.parametrize("order", ["word_before_acceptance", "cancellation_after_acceptance", "delivery_only"])
+def test_owner_message_before_fresh_card_does_not_supersede_fresh_card(supervisor, monkeypatch, gate, order):
+    """An earlier word earns one reading without spending the newer card. A later cancellation or an unknown
+    acceptance time leaves the call held, even if the card was delivered last."""
     from ouroboros import place_guard
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
 
     h = supervisor
     if gate:
@@ -796,7 +809,7 @@ def test_owner_message_before_fresh_card_does_not_supersede_fresh_card(superviso
                                                                                "targets": {}})
         tool_name = "place_reply"
         call_at = lambda n: {"place_id": "p", "text": "Send the report now.", "request_id": f"r-{n}"}
-        card_body = f"Send this?\n{line}\nSend the report now.\n1. Send"
+        card_body = f"Send this?\n{line}\nSend the report now."
     else:
         tool_name = "run_command"
         call_at = lambda _n: {"cmd": "catalogue-fixture apply museum-draft"}
@@ -806,21 +819,29 @@ def test_owner_message_before_fresh_card_does_not_supersede_fresh_card(superviso
     h.replies.append({"status": "DANGEROUS", "reason": "risky action"})
     assert not h.module.check_safety(tool_name, call_at(1), ctx=h.ctx)[0] and len(h.calls) == 1
 
-    # Step 2: owner sends msg, then answers fresh card q_new -> reread runs for msg and flags DANGEROUS again
-    msg = {"source": "owner_mailbox", "mail_kind": "owner_text", "content": "Check recipient first", "msg_id": "msg-5"}
-    q_new = {"source": "owner_quiz_answer", "content": "1. Go ahead", "quiz_id": "q_new",
-             "reply_to": {"address": "quiz q_new of task work", "text": card_body}}
+    # All three deliveries look ordered in the corpus. Only the accepted decision clock distinguishes them.
+    fresh = order == "word_before_acceptance"
+    msg = {"source": "owner_mailbox", "mail_kind": "owner_text", "msg_id": "msg-5",
+           "content": "Check recipient first" if fresh else "Wait, do not proceed",
+           "ts": "2026-01-01T10:02:00+00:00"}
+    q_new = _accepted_action_card(h, monkeypatch, "q_new", card_body, 3 if fresh else 1)
+    if order == "delivery_only":
+        del q_new[ANSWER_ACCEPTED_AT]  # legacy projected record kept its delivery date but not the acceptance
     h.ctx._owner_directives = [msg, q_new]
     h.later()
     h.replies.append({"status": "DANGEROUS", "reason": "still cautious"})
     ok, text = h.module.check_safety(tool_name, call_at(2), ctx=h.ctx)
     assert not ok and len(h.calls) == 2 and "still cautious" in text
 
-    # Step 3: q_new was NOT followed by any owner row, so it releases cleanly on the next step
     h.later()
     ok, note = h.module.check_safety(tool_name, call_at(3), ctx=h.ctx)
-    assert ok and "(q_new)" in note and len(h.calls) == 2
-    assert h.events[-1]["released_by"] == "owner_card" and h.events[-1]["quiz_id"] == "q_new"
+    assert ok is fresh and len(h.calls) == 2
+    if fresh:
+        assert "(q_new), without a new reading" in note
+        assert h.events[-1]["released_by"] == "owner_card" and h.events[-1]["quiz_id"] == "q_new"
+    else:
+        assert "waits for your human" in note
+        assert not any(event["type"].startswith("safety_sent_") for event in h.events)
 
 
 def test_enriched_row_sha256_card_releases_without_spurious_reread(supervisor):

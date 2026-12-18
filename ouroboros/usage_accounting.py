@@ -251,8 +251,8 @@ class AttemptRequest:
     candidate_context_size_bytes: Optional[int] = None
     candidate_measurement_kind: Literal["canonical_json_v1", "opaque"] = "opaque"
     physical_context: Optional[PhysicalAttemptContext] = None
-    # Route-locality fact (additive): base_url host is localhost/127.0.0.1/::1 (loopback OpenAI-compatible installs — Ollama / LM Studio / vLLM).
-    route_is_loopback: bool = False
+    route_is_loopback: bool = False  # base_url reaches localhost/127.0.0.1/::1
+    density_scope: Optional[str] = None  # sealed tokenizer route, "" if unknown
     # Density uses a bounded image proxy. Reservation uses the raw-base64 estimate above.
     prompt_tokens_bounded_estimate: int = 0
     global_limit_source: str = ""
@@ -347,6 +347,7 @@ class PhysicalAttemptCapture:
     api_surface: str = ""  # the dispatched request's receipt binding, not the fit plan
     settled_price: Optional[Dict[str, Any]] = None  # the amount a pinned tariff settled (``pinned_reply_price``)
     connection_revision: InitVar[str] = ""  # live refusal attribution even without a fit; never serialized
+    density_scope: Optional[str] = None  # the answer's observed scope, never its prepared target
 
     def __post_init__(self, connection_revision: str) -> None:
         object.__setattr__(self, "connection_revision", connection_revision)
@@ -526,7 +527,7 @@ def usage_breakdown(
     Amount-only admission and pacing never read custody."""
     root = _drive_root(drive_root)
     from ouroboros._usage_rows import breakdown_read
-    from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, with_cost_coverage
+    from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, project_cost_breakdown
     custody = (cost_snapshot(root, task_id=task_id, root_task_id=root_task_id,
                              custody_root=custody_root, allow_stale=allow_stale)
                if include_custody and (task_id or root_task_id) else None)
@@ -535,13 +536,7 @@ def usage_breakdown(
         marker, joined = txn.marker(), (cost_coverage(custody, txn, root) if custody is not None else None)
     result = render(usage_store.integrity_degraded(root))
     result["_ledger_high_water_seq"] = marker
-    if joined is not None:
-        result = with_cost_coverage(result, joined)
-        result["by_task"] = {tid: with_cost_coverage(bucket, joined, task_id=tid)
-                             for tid, bucket in result["by_task"].items()}
-        result["by_root"] = {rid: with_cost_coverage(bucket, joined, root_task_id=rid)
-                             for rid, bucket in result["by_root"].items()}
-    return result
+    return project_cost_breakdown(result, joined) if joined is not None else result
 
 
 def usage_writer_snapshot(
@@ -1272,12 +1267,6 @@ def record_received_attempt(request: AttemptRequest, usage: Dict[str, Any], *, c
     return reservation
 
 
-def _observe_token_density(request: AttemptRequest, usage: Optional[Dict[str, Any]]) -> None:
-    from ouroboros.capability_evidence import observe_token_density
-
-    observe_token_density(request, usage, drive_root_resolver=_drive_root)
-
-
 def _return_physical_claim(attempt_id: str) -> None:
     """Return exactly this actor's proven-unsent claim; paid stamps are separate."""
     state = _PHYSICAL_LIMIT.get()
@@ -1369,6 +1358,7 @@ def _record_attempt_capture(
     candidate_manifest_ref: Optional[Dict[str, Any]] = None,
     exc: Optional[BaseException] = None, response_payload: Any = None,
     settled_price: Optional[Dict[str, Any]] = None,
+    density_scope: Optional[str] = None,
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
     capture = PhysicalAttemptCapture(
@@ -1399,7 +1389,9 @@ def _record_attempt_capture(
         processing_basis=copy.deepcopy(request.processing_basis),
         effort=copy.deepcopy(request.effort),
         prompt_tokens_bounded_estimate=0 if request.prompt_tokens_exact is not None else max(0, int(request.prompt_tokens_bounded_estimate or 0)),
-        prompt_tokens_exact=request.prompt_tokens_exact, context_window_tokens_exact=request.context_window_tokens_exact,
+        density_scope=density_scope,
+        prompt_tokens_exact=request.prompt_tokens_exact,
+        context_window_tokens_exact=request.context_window_tokens_exact,
     )
     _LAST_PHYSICAL_ATTEMPT.set(capture)
     _PHYSICAL_DRIVE_ROOT.set((reservation.attempt_id, reservation.drive_root))
@@ -1493,7 +1485,7 @@ def execute_physical_attempt(
 def _account_response(reservation, request, response, extractor, manifest_ref):
     """Complete received-response accounting once, preserving its open bound on failure."""
     payload = _retain_physical_failure(reservation, response=response, request=request)
-    terminal_state, settled = "settled", None
+    terminal_state, settled, density_scope = "settled", None, None
     try:
         if receipt := chat_usage_receipt(response):
             receipt.tiers.every_frame = receipt.attempt_id == reservation.attempt_id and (
@@ -1512,7 +1504,8 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
             terminal_state = "unresolved"
         else:
             settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response)
-            _observe_token_density(request, usage)
+            from ouroboros.capability_evidence import observe_token_density
+            density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
     except Exception as exc:
         # Preserve a paid/useful response; accounting failure leaves an open bound.
         log.exception("Failed to account paid provider response: %s", reservation.attempt_id)
@@ -1524,6 +1517,7 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
             log.exception("Failed to mark post-response accounting failure unresolved")
     _record_attempt_capture(
         reservation, request, terminal_state, candidate_manifest_ref=manifest_ref, response_payload=payload,
+        density_scope=density_scope,
         settled_price=_usage_settlement.pinned_reply_price(settled))  # the reply shows the row, read no more
     return response
 

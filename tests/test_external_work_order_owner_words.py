@@ -1020,15 +1020,15 @@ def test_independent_run_does_not_consume_scheduled_notes(tmp_path, monkeypatch,
     assert len(engine.requests) == len(before) + 2 and "## Named knowledge notes" not in engine.requests[-1]["instructions"]
 
 
-@pytest.mark.parametrize("saved, explicit, probes", [
-    pytest.param([NAMED[0]], {}, 1, id="initial-selection-unknown"),
-    pytest.param(None, {}, 0, id="ordinary-start-no-selection"),
-    pytest.param([], {}, 1, id="empty-saved-selection"),
-    pytest.param([NAMED[0]], {"knowledge_notes": []}, 0, id="explicit-empty"),
-    pytest.param([NAMED[0]], {"knowledge_notes": [NAMED[1]]}, 0, id="fresh-selection"),
+@pytest.mark.parametrize("saved, explicit", [
+    pytest.param([NAMED[0]], {}, id="initial-selection-unknown"),
+    pytest.param(None, {}, id="ordinary-start-no-selection"),
+    pytest.param([], {}, id="empty-saved-selection"),
+    pytest.param([NAMED[0]], {"knowledge_notes": []}, id="explicit-empty"),
+    pytest.param([NAMED[0]], {"knowledge_notes": [NAMED[1]]}, id="fresh-selection"),
 ])
 def test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody(
-        tmp_path, monkeypatch, named_session, saved, explicit, probes):
+        tmp_path, monkeypatch, named_session, saved, explicit):
     from ouroboros import delegate_bootstrap_identity
     from ouroboros.subagent_runtime import delegate_start_entry
 
@@ -1045,7 +1045,7 @@ def test_only_a_start_that_depends_on_saved_notes_needs_readable_initial_custody
     with monkeypatch.context() as fault:
         fault.setattr(delegate_bootstrap_identity, "initial_receipt", unreadable)
         result = json.loads(delegate_start_entry(nanny, **explicit).text)
-    assert len(reads) == probes
+    assert reads == ["initial custody"]
     if saved and not explicit:
         assert result["status"] == "refused" and result["reason"] == "initial_invocation_unknown"
         assert not result.get("definitely_unrun") and not engine.requests, result

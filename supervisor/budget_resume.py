@@ -47,7 +47,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     to stop (``request_stop``); an owner Pause or a retained sleep/authority park observes without cancelling.
     Money, Stop and the explicit choice about an unconfirmed start are decided on this observation by the grant.
     """
-    from ouroboros.budget_pause import observe_task_runs, saved_budget_pause
+    from ouroboros.budget_pause import saved_budget_pause
     from ouroboros.control_actor import child_request_dispatch
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.sleep_custody import RETAINED_REASONS
@@ -55,6 +55,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     from ouroboros.usage_admission import global_limit_refusals
     from supervisor.continuation_admission import action_writers
     from supervisor.budget_resume_unstarted import observe_app_stop_resume
+    from supervisor.owner_pause_resume import observe_resume_task_runs
     from supervisor.events_budget import _root_resume_grants, _root_resume_state
 
     tree = str(task.get("root_task_id") or task_id)
@@ -72,8 +73,8 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
-    external = observe_task_runs(result_root, task_id, reason="budget_resume_uncovered_cost",
-                                 request_stop=not (owner_paused or reason in RETAINED_REASONS))
+    external = observe_resume_task_runs(result_root, task_id, tree=tree, fence=fence,
+        reason="budget_resume_uncovered_cost", request_stop=not (owner_paused or reason in RETAINED_REASONS))
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
     if source is not None:
@@ -100,8 +101,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
                                   owner_pause_fence_id=fence_id if closed else "")
     except Exception as exc:
         return None, {"ok": False, "error": "owner_pause_custody_unreadable", "detail": type(exc).__name__}
-    # A global checkpoint can also hold an ordinary start. Its decision spends
-    # the tree's authority just as a root-scoped Resume does.
+    # Deciding an ordinary start held by a global checkpoint spends tree authority as in a root-scoped Resume.
     if (any(isinstance(run, dict) and run.get("ordinary_start") for run in external.get("runs") or ())
             or (closed and any(b.get("ordinary_start") for b in blockers))):
         external["start_money_refusal"] = _root_money_refusal(result_root, task, tree)
@@ -517,7 +517,7 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
     from ouroboros.model_wait import execution_elapsed_seconds
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
     from supervisor import queue as q
-    from supervisor.continuation_admission import action_writers
+    from supervisor.owner_pause_resume import resume_writers
     from supervisor.events_budget import (
         _root_resume_state, hold_root_resume_descendants,
     )
@@ -564,8 +564,8 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
             return {"ok": False, "error": "root_still_paused", "root_task_id": root_task_id,
                     "action": "resume_root_first"}
     try:
-        blockers = _owner_pause_blockers(action_writers(
-            q, root_task_id, drive_root=result_root, owner_pause_fence_id=fence_id, gaps=gaps))
+        blockers = _owner_pause_blockers(resume_writers(
+            q, root_task_id, drive_root=result_root, owner_pause_fence_id=fence_id, gaps=gaps, selected=task_id))
     except Exception as exc:
         return {"ok": False, "error": "owner_pause_custody_unreadable", "detail": str(exc)[:200]}
     refusal = (_global_money_refusal(q, budget_remaining, [task], result_root)
@@ -1497,7 +1497,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
     """The exact Resume's own refusals for an answered root's late work; nothing is consumed."""
     from ouroboros.cancel_intents import has_active_intent
     from ouroboros.deadline_utils import task_deadline, utc_now
-    from supervisor.continuation_admission import action_writers
+    from supervisor.owner_pause_resume import resume_writers
     from supervisor.events_budget import budget_hold_fact
     from supervisor.state import budget_remaining
 
@@ -1520,7 +1520,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
     # The whole tree's sent work must have settled, exactly as for a paused loop's Resume.
     # Reviewers already launched finish separately; Resume does not wait for them.
     blockers = [{"kind": "continuation_successor", "task_id": tid} for tid in successors] + _owner_pause_blockers(
-        action_writers(q, task_id, drive_root=root, owner_pause_fence_id=str(fence.get("fence_id") or ""), gaps=gaps))
+        resume_writers(q, task_id, drive_root=root, owner_pause_fence_id=str(fence.get("fence_id") or ""), gaps=gaps))
     deadline = task_deadline(row, late_phase=True)
     if deadline is not None and deadline <= utc_now():
         return {"ok": False, "error": "deadline_passed"}

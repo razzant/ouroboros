@@ -14,6 +14,8 @@ import logging
 import pathlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from ouroboros.answer_facts import accepted_answer_stamp
+from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
     append_chat_annotation, chat_annotation_receipt, latest_chat_annotations, scoped_chat_annotations,
@@ -31,7 +33,7 @@ log = logging.getLogger(__name__)
 # The closed lifecycle vocabulary of a Project question, shared with
 # web/modules/question_presentation.js: one leading word answers "is there an
 # unanswered question for me?", the rest is context. Both sides are pinned on the
-# rows this module actually emits by web/tests/fixtures/question_presentation_parity.json.
+# emitted rows in web/tests/fixtures/question_presentation_parity.json.
 QUESTION_STATUS = {
     "waiting": "Waiting for your answer",
     "open": "Unanswered",
@@ -255,7 +257,6 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     visibility with an exact address reads no chat. The room's rows come with their copies by the room index
     (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
     from ouroboros.answer_facts import form_reading_adds_facts, has_living_card
-
     from ouroboros.chat_chain import source_row_id
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
@@ -303,7 +304,9 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
                 if (form_reading_adds_facts(old, typed) if form else (
                         typed.get("source") not in (None, "owner_card_input") and (
                             old.get("source") in (None, "owner_card_input") or "content" not in old and "content" in typed))):
-                    seen[identity]["source_input"] = typed
+                    seen[identity]["source_input"] = {**(accepted_answer_stamp(old, retained=True) if same_answer_submission(old, typed, bound=True) else {}), **typed}
+                elif same_answer_submission(old, typed, bound=True):
+                    seen[identity]["source_input"] = {**accepted_answer_stamp(typed, retained=True), **old}
             continue
         media = row.get("source_attachments")
         rows.append(seen.setdefault(identity, {"ref": dict(ref), "text": text, "origin_id": project_origin_identity(ref),
@@ -315,11 +318,9 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
 
 
 def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = None) -> Dict[str, Any]:
-    """A bound physical row's card fact beside its display text; ``retained`` must name that same opening.
-    A complete accepted fact survives an unavailable submission; neither a label nor a bubble supplies form words."""
+    """A bound opening's card fact, not its display text; ``retained`` must name that same opening."""
     from copy import deepcopy
-    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input, retained_reads_more,
-                                        unrecorded_entry_input)
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input, retained_reads_more, unrecorded_entry_input
 
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
@@ -331,24 +332,24 @@ def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = N
             saved["entered_fields"] = list(retained["entered_fields"])
         if "form" in retained and (retained["form"] is None or type(retained["form"]) is bool):
             saved["form"] = retained["form"]
-        # A form saved as words before its typed fields were kept (#3769) reads as data whose authorship is unknown.
-        saved = unrecorded_entry_input(saved)
+        saved = unrecorded_entry_input({**saved, **accepted_answer_stamp(retained, retained=True)})  # #3769: untyped forms are data of unknown authorship
     item = retained_card_input(row, row.get("_owner_source_root") or root) if row is not None else {}
     if not item:
         return saved
-    if retained_reads_more(item, saved):
-        return saved
+    same = same_answer_submission(item, saved, bound=True)  # retained is bound to this opening, not a card address
+    if same and retained_reads_more(item, saved):
+        return {**accepted_answer_stamp(item, retained=True), **saved}
     reply = item.get("reply_to") if isinstance(item.get("reply_to"), dict) else {}
     return {"source": item["source"], "source_task_id": str(item.get("source_task_id") or ""), "content": item["content"],
+            **(accepted_answer_stamp(saved, retained=True) if same else {}),
+            **accepted_answer_stamp(item, retained=True),
             **{key: value for key, value in (("quiz_id", item.get("quiz_id")), ("card_id", reply.get("card_id")),
                                           ("pressed", item.get("pressed") or reply.get("pressed_label"))) if value},
             **{key: reply[key] for key in ("submitted_values", "entered_fields", "form") if key in reply}}
 
 
 def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
-    """One ``project_origin_rows`` row as the corpus item a words reader renders (``owner_words._words_rows``):
-    its time, digest and files beside the original words or the card fact. On old living-form projections the display
-    bubble is not a substitute for missing values. The recorded option rides beside words as the asker's label."""
+    """A project's opening words or card fact, with delivery time, digest and files; no inference from a form's bubble."""
     from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, pressed_option_record, unavailable_submission,
                                         unrecorded_entry_input)
 
@@ -366,7 +367,7 @@ def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
     item = {"source": source, "ts": str(ref.get("ts") or ""), "content": content,
             **({"row_sha256": ref["row_sha256"]} if ref.get("row_sha256") else {}),
             **({"attachments": origin["attachments"]} if origin.get("attachments") else {}),
-            **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id") if typed.get(key)},
+            **accepted_answer_stamp(typed, retained=True), **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id") if typed.get(key)},
             **{key: typed[key] for key in ("submitted_values", "entered_fields", "form") if key in typed}}
     asker, card = typed.get("source_task_id"), typed.get("quiz_id") or typed.get("card_id")
     living = bool(typed.get("card_id"))

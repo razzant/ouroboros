@@ -191,8 +191,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
 
 ## How to build a screen
 
-A screen is the shared parts in one order. Each step names the rule that owns it, so building a screen and reviewing
-one walk the same path; its quantities are records in the style sheets (below), never numbers in this book.
+A screen is the shared parts in one order. Each step names the rule that owns it, so building and reviewing a screen
+take the same steps; its quantities follow.
 
 1. **Header.** The one header (`web/modules/page_header.js`, §10 "Page header"): Back named by where it leads, the
    place's name and status, its actions at the end, all on the band's line (in the macOS window, the lights' row). A
@@ -200,17 +200,18 @@ one walk the same path; its quantities are records in the style sheets (below), 
 2. **Body.** A place with pages is one section list (§10 "A section with pages"). Every control comes from the register
    of parts in `web/ui.css` (principle 8); a part that cannot do the job changes there, every consumer named.
 3. **First row and edges.** The first row starts under the band (in the macOS window under the lights' row, §10 "Page
-   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits (§10
-   "One edge"), except the Widgets board, crisp, and a room's feed, unmasked; a long description folds on the shared
-   edge, its door outside the fold (principle 9).
+   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits, a long
+   description folding on it, its door outside (principle 9, §10 "One edge").
 4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
-   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
+   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7). Parts
+   growing apart (a work's words, its team) are checked together: smallest non-empty against longest, then swapped, on
+   both sides of each breakpoint.
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
    the channel table beside the notices rule); what may cover what is in §10 "Layers and dismissal".
-6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
-   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the scale and
-   what a notice, a floating command, a menu or a sheet lies on, on the finished screen; it judges nothing and blocks
-   nothing.
+6. **Frames.** A visible change is looked at before, through and after on the flows it touches (CONTRIBUTING's
+   evidence); a frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the
+   scale and what a notice, a floating command, a menu or a sheet lies on, on the finished screen; it judges and
+   blocks nothing.
 
 ### Quantities
 
@@ -1319,7 +1320,7 @@ holding the owner's `notify_owner` grant speaks the same way in its own name: a
 per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
 reading or a flag marked as an act the owner would stop, a `safety_notice` System row
 signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's reason and
-quote, the work and the owner's brakes, and claims no delivery. An external program's note
+quote with its host-verified source, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
 never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the
@@ -1535,17 +1536,17 @@ preference when it opens and on every reconnect; there is no file watcher.
   row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
-- **The subagent map** (`task_map.js`). Beside the root's words (below on narrow cards), thin curves link a team's centre token to at most four
-  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows the executor's logo, state mark,
+- **The subagent map** (`task_map.js`). The root's words flow around it (under them on narrow cards); thin curves link a team's centre token to at most four
+  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows executor logo, state mark,
   name, status (omit a plain Done) and model (`req. …` for a request); a lead adds its team's buds and count; namesakes get numbers. `Team N`,
   marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
-  direct members and `All` at a lead. It shows states, known settled spend, search from five members and Last/Top on long lists. Rows only select;
-  the card below holds that member's Details, Reviews, Reply and controls. The root keeps its own. The fork and door name helpers, telemetry counts
+  direct members and `All` at a lead. It shows states, known settled spend, search from five members, Last/Top on long lists. Rows only select;
+  the card below holds that member's Details, Reviews, Reply and controls; the root its own. Fork and door name helpers; telemetry counts
   external runs the chip confirms. The named Projects glyph converts the root. A lead heads its fork; a leaf stays among siblings.
   Back restores the list's query, scroll and focus, or focuses Team on a fold. Root and parent lead up. Only a gesture (a pick, the door, a quote,
-  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A settled tree
-  under a closed root folds behind its door unless a pick holds it open; a working grandchild keeps its branch (the exception to "a state change
-  never moves a neighbour").
+  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A press or popup holds
+  only helpers' paint, height and count. A settled tree under a closed root folds behind its door unless a pick holds it open; a working grandchild
+  keeps its branch (principle 6's exception).
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the
@@ -2848,8 +2849,8 @@ roots and direct turns the same card: a coined name or narration headline
 host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
 later rows like `move_to_project`. The foot holds metadata and one action row:
-`Team N` when present, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
-(owner 30.10, B); beside a fork it starts below the facts, and over an open map on a card under 29rem `Team N` ends the
+`Team N` if any, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
+(owner 30.10, B); beside a taller fork, under the facts; under 29rem `Team N` ends the
 model's row, the rest the telemetry's. Nested children stay inside their root, carry
 no root control, and convert with it. Attention-only blocks and workless non-Done endings have
 status and wait controls but no title or conversion until the first work row
@@ -2906,7 +2907,7 @@ published fact carries one.
 uncontrolled) and reads `fallback from Settings claude-opus-5.5 since 02:14`; what it left (`left gpt-6-astra`) and
 any non-Standard tier follow outside it, parted by gaps, wrapping, never clipped. Its popover says when it left
 and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
-`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, else the
+`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, a refusal in words, else the
 server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
 paid calls until it answers — omitted when the control sets `can_wait: false`, e.g. Presence turns that cannot park on
 a wait card) and **Keep** (the fallback becomes the work's own choice). Amber ends when the server's fact says so,
@@ -3535,14 +3536,12 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** A switch (an entry's too), a strip and a choice act when pressed; a typed
-value is written when its field is left, and its line says `Saved`, the value it replaced and `Undo` (a
-secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
-call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
-values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on, updating the local runtime past the version Ouroboros is verified with and a
-removal ask first. An editor of several fields and the owner's rules
-keep their own Save.
+**No page-wide Save, no page draft.** Switches (including entries'), strips and choices write on press; typed
+values write on leaving the field. The line shows `Saved`, the prior value and `Undo` (secrets: `Saved` only).
+It names delays from the server: next model call or wake, new tasks (and the next owned Claudexor start), app or
+local model restart. Pending restart shows both values. A refusal keeps the typed text and says why. Raising
+Access, lowering a Safety level, opening to the network, turning automatic grants on, updating the local runtime
+past the verified version and removal ask first. Multi-field editors and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this

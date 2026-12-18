@@ -32,7 +32,7 @@ import re
 import secrets
 import stat
 import time
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 log = logging.getLogger(__name__)
 
@@ -285,8 +285,13 @@ def _held_token(facts: Mapping[str, Any]) -> str:
         return ""
 
 
+def attachment_allowed(attach: bool | Callable[[], bool]) -> bool:
+    """A background caller can carry live admission to the SSH effect, not just to gateway construction."""
+    return attach() if callable(attach) else attach
+
+
 def handshaken(row: Mapping[str, Any], facts: Mapping[str, Any], timeout_sec: Optional[float] = None,
-               renew: bool = False) -> Any:
+               renew: bool | Callable[[], bool] = False) -> Any:
     """A gateway on the tunnel ``facts`` names (``remote_engines.RemoteEngineGateway``), its handshake done. With
     ``renew`` (an attaching caller), a handshake that got no answer or a refused token asks ``renew_forward`` once,
     which changes something only when the descriptor or token read again through the same live session rotated; the
@@ -302,12 +307,15 @@ def handshaken(row: Mapping[str, Any], facts: Mapping[str, Any], timeout_sec: Op
             return client
         except BaseException as exc:
             client.close()
-            if not renew or not _maybe_rotated(exc) or not (facts := renew_forward(row, facts, end)):
+            if not _maybe_rotated(exc) or not attachment_allowed(renew):
+                raise
+            if not (facts := renew_forward(row, facts, end, **({"admitted": renew} if callable(renew) else {}))):
                 raise
             renew = False
 
 
-def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Optional[float] = None) -> Optional[dict]:
+def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Optional[float] = None, *,
+                  admitted: bool | Callable[[], bool] = True) -> Optional[dict]:
     """Renew the forward of the generation ``failed`` only when the descriptor read again through that same live
     session (its control socket and verified host key; never a new session) proves the engine rotated its address,
     port or token: the principal is checked first, and an unreadable local token proves nothing. Under the
@@ -321,10 +329,11 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
     and token are disposed); another generation answering is returned as it is; another principal or store refuses
     (``remote_engine_changed``) and moves nothing."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, DaemonEndpoint
+    from ouroboros.execution_domain import bound_store_refusal
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.remote_deadline import _panicked
     from ouroboros.remote_engines import (_descriptor, _free_port, _token, _tunnel_dir, _unavailable, _write_private,
-                                          published, run_tracked)
+                                          published, remote_ref, run_tracked)
     from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
@@ -346,12 +355,12 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
                         "until Disconnect", which, name, spec, exc.code)
 
     try:
-        if _panicked():
+        if not attachment_allowed(admitted) or _panicked():
             return None
         held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=step(),
                                            stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
         now = published(name) if held is not None else None
-        if not _serves(now, row) or not now.get("host_key"):
+        if not _serves(now, row) or not now.get("host_key") or not attachment_allowed(admitted):
             return None
         if not same_generation(now, failed):
             return now  # another caller renewed or replaced it meanwhile: that generation answers
@@ -365,6 +374,8 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
         if not moved and (not known or token == known):
             return None  # nothing proven rotated there: the session and its forward stay as they are
         local = _free_port()
+        if not attachment_allowed(admitted):
+            return None
         ask("forward", added := forward_spec(local, facts))
         probe = ClaudexorGateway(DaemonEndpoint(host="127.0.0.1", port=local, token=token))
         try:
@@ -372,15 +383,18 @@ def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Option
         finally:
             probe.close()
         if probe._store_identity != now.get("store"):
-            raise _unavailable("remote_engine_changed", f"The engine behind {name} restarted with another store "
-                               "than its tunnel proved; nothing was moved or sent. Disconnect it and check it again "
-                               "before trusting the engine there.")
-        if _panicked() or not _serves(current := published(name), row) or not same_generation(current, now):
+            raise bound_store_refusal("remote_engine_changed", f"The engine behind {name} restarted with another store "
+                                      "than its tunnel proved; nothing was moved or sent. Disconnect it and check it "
+                                      "again before trusting the engine there.", remote_ref(now))
+        if (_panicked() or not _serves(current := published(name), row) or not same_generation(current, now)
+                or not attachment_allowed(admitted)):
             return None
         _write_private(provisional := folder / f"token-{local}", token.encode("utf-8"))
         renewed = {**now, **{key: value for key, value in facts.items() if key != "remote_token_path"}, "port": local,
                    "tokenPath": str(provisional), "engine_version": probe.engine_version,
                    "engine_build_sha": probe.engine_build_sha, "renewed_at": utc_now_iso()}
+        if not attachment_allowed(admitted):
+            return None
         atomic_write_json(folder / "control-api.json", renewed)
         added, provisional = "", None  # committed: what follows only retires the earlier generation
         try:

@@ -1,6 +1,6 @@
 # 1.1 Module Directory
 
-I group selected modules and file groups by tree in my hand-kept directory, with purpose and owning section. Other modules and pages exist. `query_code`'s `module_map` projects the same addresses live with each file's lead.
+I maintain this directory of selected modules and file groups by tree, purpose and owning section. `query_code`'s `module_map` projects the same addresses live with each file's lead.
 
 ```
 User → launcher.py (desktop/native) — lifecycle over packaged seed or managed checkout (Runtime topology; §2)
@@ -34,7 +34,8 @@ web/ — build-free ES-module SPA (§3, plus unlisted modules/pages)
     task_checkpoints.js, cancel_presentation.js, dashboard.js, live_pages.js, logs.js, worker_sha_presentation.js, costs.js, cost_project_days.js, costs_widgets.js, files.js — checkpoints/stop causes, Dashboard, the pages Settings shows too, Logs, worker SHA, Costs (spend, room days, widget placements), Files (§3)
     extensions.js, section_levels.js, skills.js, skill_*.js — Extensions, Skills views/cards/publish (§3 Extensions and Widgets)
     widgets.js, widget_*.js, masonry.js — Widgets host/renderer/framed mounts/chrome/masonry (§3)
-    settings_ui.js, settings_home.js, settings_rows.js, settings_provider_cards.js, settings_catalog.js, settings_controls.js, settings_policy.js, settings_secrets.js, settings_github_origin.js, settings_connections.js, *_preset.js, connection_*.js, settings_local_model.js, local_model_status.js, settings_autostart.js, settings_win_hosting.js, settings_win_hosting_passkeys.js, mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js — Settings: catalog, binders, policy, secrets, keys, local models (local_model_status.js: the status words Settings and onboarding share), MCP (§3)
+    settings_ui.js, settings_home.js, settings_rows.js, settings_provider_cards.js, settings_catalog.js, settings_controls.js, settings_policy.js, settings_secrets.js, settings_github_origin.js, settings_connections.js, *_preset.js, connection_*.js, settings_local_model.js, local_model_status.js, settings_autostart.js, settings_win_hosting.js, settings_win_hosting_passkeys.js, mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js — Settings: catalog, binders, policy, secrets, keys, local models (status shared with setup), MCP (§3)
+    settings_models.js — Models, roles and Web search pages (§3)
     model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)
     subagents_settings.js, subagent_status_primitives.js, route_editor_primitives.js, harness_account*.js, account_resources.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js — Agents & accounts (§3)
     onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js — first-run steps, connection card (QR) (§2)
@@ -50,7 +51,7 @@ supervisor/ — background thread inside server.py (§5)
   message_bus.py — Web/transport-skill bus; re-exports ingress names (§10.3)
   message_ingress.py — one accepted row per message id, durable dispatch (§4)
   workers.py — pool: forkserver Linux, spawn elsewhere, never fork (why: its comment)
-  worker_assignment.py, dispatch_choice.py, worker_chat_lane.py, worker_health.py, worker_pool_lifecycle.py, worker_process.py, worker_promotion.py — pool leaves, one concern each as named (§5; §6 Owner routing verbs)
+  worker_assignment.py, dispatch_choice.py, worker_chat_lane.py, update_quiz_turn.py, worker_health.py, worker_pool_lifecycle.py, worker_process.py, worker_promotion.py — pool leaves, one concern each as named (§5; §6 Owner routing verbs)
   worker_owner_wait.py — required owner wait lends active slot; task stays RUNNING, custodied (§5)
   conversation_lane.py — lane slots, admission, spare, census (§5 Conversation lane)
   inline_carrier.py — the two inline executors (§5 Conversation lane)
@@ -133,7 +134,7 @@ ouroboros/ — agent core and shared runtime (§6)
   maintenance.py, maintenance_jobs.py, maintenance_retirement.py, plan_collection_job.py, record_compression.py, saved_state_retirement.py, temp_sweep.py — `job:<name>` maintenance children (§5)
   task_finalization.py, swarm_rollup.py, swarm_receipt.py, swarm_receipt_sources.py, swarm_wait_facts.py — delivery finalization, fan-out facts, tree receipts (§6)
   mutation_attribution.py — root baseline, predecessor adoption, committed delta (§6 Git and commit review)
-  post_task_checkpoint.py — root phase/cost, saved late-work Pause (§6)
+  post_task_checkpoint.py — root phase/cost, legacy Pause, replica overlay, owner words (§6)
   terminal_projection.py, terminal_time.py — cognition-free settled-result/Main projection (§3); per-attempt end time
   dialogue_provenance.py — exact transport-provenance rendering (§6)
   dialogue_words.py, dialogue_recall.py, dialogue_word_index.py — word predicate, `chat_history(words=…)`, disposable postings (§6)
@@ -207,7 +208,7 @@ ouroboros/ — agent core and shared runtime (§6)
   cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00) (§6 Budget tracking)
   synthesis_cost_text.py — task_summary cost fields
   store.py, store_access.py, store_connections.py, store_capture.py, store_checkpoint.py, store_empty.py, store_journal.py, store_task_cards.py, store_bindings.py, store_timing.py, store_import.py, store_switch.py, install_identity.py — `state/current.sqlite` (atomic `meta.commit_seq`), SQLite leases and acquisition policy, task-to-Project bindings, import/export/cutover (§2; §6 Project registry and lease; §9; PERSISTENCE.md; USAGE_STORE.md)
-  dialogue_store.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
+  dialogue_store.py, dialogue_read_budget.py, dialogue_history_evidence.py, dialogue_retry.py, dialogue_import.py, dialogue_unpack.py, dialogue_positions.py — `state/dialog.sqlite` `append`, ordinals, read-byte bounds, cutover/export, offline unpack, first-Project evidence (§3; PERSISTENCE.md)
   storage.py, storage_deleted.py, storage_free.py, storage_free_view.py, storage_free_receipts.py, storage_removers.py, payload_release.py, payload_release_state.py — counts, Free plans/replies, release (§3; PERSISTENCE)
   llm.py — multi-provider LLM facade (function-shaped conversations; exact-route adaptation in request-wire leaves; §7)
   llm_routing.py, llm_route_options.py, openrouter_routing.py, openrouter_serving_fit.py, serving_preferences.py, route_health.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, compatible_profiles.py, qwencloud.py, kimi_code.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, claudexor_model_recovery.py, llm_substitution.py — `llm.py` leaves: routes, prefs, connection health, attempt/cache, shaping, recovery, prices, wire (Go/QwenCloud/Kimi Code via compatible Chat), substitution (§6 Caller-owned subscription model calls)
@@ -273,7 +274,7 @@ ouroboros/ — agent core and shared runtime (§6)
   ouroboros/gateway/completion_gist.py — short UI projections of whole gists (§6)
   memory_floor.py, memory_forms.py, return_facts.py, memory_form_facts.py, memory_fold_receipt.py — distance-ordered fit, facts at human's word, form receipts/sources holding room, fold receipts (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
-  capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
+  capability_evidence.py, response_limits.py, density_identity.py, density_probe.py — window/density/reply evidence, tokenizer scope and cold calibration (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
   local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by a control call, leaves its value out of the text render and shows it in the object render (a call without arguments stays text); the Gemma 4 reader's calls as objects), a request's template arguments, child env
   local_model_checkpoints.py — the built-in hybrid model's saved partial states: a chat call reads again only what changed (§6 Streams and transport waits)
@@ -291,7 +292,8 @@ ouroboros/ — agent core and shared runtime (§6)
   coop_checkpoint.py — quiescent checkpoint commits from mutative child's `write_root` (root mid merge/rebase/cherry-pick/revert skipped; §5)
   delegate_custody.py, delegate_custody_reconcile.py, delegate_collection.py, delegate_state_sweep.py, delegate_custody_usage.py, delegate_capture_attempt.py, delegate_capture_job.py, delegate_named_evidence.py — run custody, collection, capture, usage (OWNED/FOREIGN/UNKNOWN) (§6 Nanny, transport and custody)
   delegate_custody_current.py — SQLite custody: run rows, pending invocations, outbox, importer fold
-  delegate_start_claims.py — serializes custody recheck/`START_REQUESTED` outside waits (retries never hold root/store locks)
+  delegate_start_claims.py — serializes custody recheck/`START_REQUESTED`, releasing root/store locks before waits (§6.3)
+  delegate_engine_claims.py — binds the Claudexor claim, one create, sender-return proof and recovery (§6.3)
   delegate_hold.py — unknown-provider nanny hold (§6 Context fitting)
   delegate_source_coverage.py — oversized work-order custody; incomplete source blocks PASS/apply
   delegate_evidence.py — read-side execution evidence (§11.1)
@@ -467,7 +469,7 @@ ouroboros/ — agent core and shared runtime (§6)
   claudexor_runtime.py, claudexor_runtime_retention.py, claudexor_node_seed.py — reviewed next-spawn `data/state/cx` pin (seed/fetch, verify/probe, atomic promote; no mutable current, §6); unpinned non-serving copy retirement (§5); Node generations apart from tree identity, `reviewed_node`/`planned_node` seeds (§6)
   claudexor_exit_facts.py — saved exits, live/capacity/route-health facts (no lifecycle policy) (§9)
   claudexor_served_runtime.py — the release that served this engine data (`claudexor/ouroboros-served-engine.json`, forward only); the cold start's runtime selection, a pin below it starting that kept build, and its CLI (§9)
-  claudexor_daemon.py — owned `data/claudexor`: lazy start, auth attach, `stop_outcome`, latch (§9)
+  claudexor_daemon.py, claudexor_ca.py — owned `data/claudexor`: lazy start (extra CA), auth attach, `stop_outcome`, latch (§9)
   claudexor_startup_failure.py — stdlib `ExitFact` (labels diagnostic-only) (§9)
   claudexor_restart.py — owner Restart Claudexor (§3)
   harness_maintenance.py — vendor maintenance, Connect install (§6)
@@ -493,7 +495,7 @@ ouroboros/ — agent core and shared runtime (§6)
     search_api.py — `web_search` wire
     claudexor.py, claudexor_uploads.py, claudexor_threads.py, claudexor_identity.py — `discover_daemon_at` (`daemon/control-api.json`)/handshake/runs/quota; uploads; threads/export/retirement; final-attempt proof, the submitted `--model` member of an Antigravity/Cursor attempt (§6)
     claudexor_metadata.py — handshake/catalog cache (`storeId`); the operation catalog's declarations (account view, resources, failure evidence, `model_families_declaration` gating `family/<key>`)
-    claudexor_run_events.py, claudexor_observation.py — run-journal SSE/durable seq cursors (no polling owner); run observation adapter (§6 Delegated subagents)
+    claudexor_run_events.py, claudexor_observation.py, claudexor_start_claims.py — journal SSE/cursors (no poller), run observation, exact claim wire (§6.3)
     claudexor_routing.py — passive account/model marks (§3)
     claudexor_route_health.py — passive route failure shares (§9)
     claudexor_live_runs.py — passive live runs (§3)
@@ -563,7 +565,7 @@ ouroboros/ — agent core and shared runtime (§6)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
     core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
-    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox
+    core_task_mail.py — `forward_to_worker`'s handler: a task's message written to another task's mailbox; `ended_work_facts`: an ended recipient's room and recorded Continue or retry in its and `tell_task`'s refusals
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
     shell_guards.py — process-path inspection/extractors (registry_guard_process.py admits) (§6)
@@ -590,7 +592,7 @@ ouroboros/ — agent core and shared runtime (§6)
     memory_tools.py — `registry.md` tools
     health.py — codebase health tool
     compact_context.py — context compaction tool (§6 Context fitting)
-    project_journal.py — journal/workpad (foreign writes refused), `update_focus`, `mirror_tree_coordination_to_journal`
+    project_journal.py, project_journal_reader.py — journal/workpad (foreign writes refused), `update_focus`, tree mirror
     presence.py — `configure_presence`, `presence_cancel_work` (§12)
     peer_delegate.py, peer_letter.py — `delegate_to_ouroboros`, `message_ouroboros`, `ask_sender` (§6, §12)
     task_tree.py — `tree_note`/`tree_read`
@@ -602,7 +604,7 @@ ouroboros/ — agent core and shared runtime (§6)
     tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
     arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
-    owner_delivery.py — live/sticky `pending_events`, room-naming receipts
+    owner_delivery.py — live/sticky `pending_events`, room-naming receipts, a stored file's link
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
     edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse

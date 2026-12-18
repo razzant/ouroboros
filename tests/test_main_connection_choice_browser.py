@@ -239,6 +239,61 @@ def test_saved_and_edited_lanes_stay_exactly_as_the_owner_left_them(real_setting
     assert _follows(_read(ui)["OUROBOROS_MODEL_FALLBACKS"])
 
 
+def test_consciousness_uses_main_after_saving_and_leaving_for_chat(real_settings):
+    from playwright.sync_api import expect
+
+    from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS, MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.route_choice import following_route, live_route_scope
+    from tests.settings_section_helpers import show_page
+    from tests.settings_browser_helpers import HOLD_ROLE_SAVE
+
+    ui = real_settings
+    key = "OUROBOROS_MODEL_CONSCIOUSNESS"
+    old = "openai@work::gpt-wake-old"
+    tab = "models/role/consciousness"
+    _seed(ui, {CONNECTIONS_KEY: [WORK, HOME], "OUROBOROS_MODEL": CHOSEN, key: old,
+               "OUROBOROS_MODEL_LIGHT": "openai@home::owner-light", "OUROBOROS_MODEL_SAFETY": SAFETY})
+    page = _open(ui, tab)
+    editor = page.locator('[data-model-role="consciousness"]')
+    source = editor.locator("select[data-model-role-source]")
+    expect(editor.locator("[data-model-role-model]")).to_have_value("gpt-wake-old")
+    with live_route_scope():
+        assert following_route("consciousness") == (old, False)
+
+    before = _disk(ui)
+    start = len(ui["exchanges"])
+    source.select_option(label="Uses Main")
+    expect(source).to_have_value("inherit")
+    save = editor.locator("[data-editor-save]")
+    # Hold the first Save request, including a comparison GET on older clients.
+    save.evaluate(HOLD_ROLE_SAVE, False)
+    save.click()
+    page.wait_for_function("() => Boolean(window.roleSaveGate.first)")
+    show_page(page, "chat")
+    expect(editor).to_be_hidden()
+    assert _disk(ui) == before
+    assert not any(m == "POST" for m, *_ in ui["exchanges"][start:])
+
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url == f"{ui['url']}/api/settings"
+    ) as reply:
+        page.evaluate("() => window.roleSaveGate.releaseFirst()")
+    assert reply.value.status == 200 and reply.value.json()["status"] == "saved"
+    expect(page.locator("#page-chat.active")).to_be_visible()
+
+    disk = _disk(ui)
+    assert disk.get(key, "") == ""  # Do not replace the override with a fixed copy of Main.
+    role_keys = {*MODEL_ROLE_SETTINGS.values(), *MODEL_ROLE_OPTION_KEYS,
+                 *(model_role_local_key(role) for role in MODEL_ROLE_SETTINGS)} - {key}
+    assert {k: disk[k] for k in role_keys if k in disk} == {k: before[k] for k in role_keys if k in before}
+    with live_route_scope():  # A new route read, not the browser's just-saved draft.
+        assert following_route("consciousness") == (CHOSEN, False)
+    _open(ui, tab)
+    expect(source).to_have_value("inherit")
+    posts = [(path, status) for m, path, _, status, _ in ui["exchanges"][start:] if m == "POST"]
+    assert posts == [("/api/settings", 200)]
+
+
 @pytest.mark.parametrize("connections", [[WORK], [WORK, HOME]], ids=["sole-named", "two-named"])
 def test_an_unrelated_save_authors_no_model_lane(real_settings, connections):
     ui = real_settings
@@ -357,6 +412,48 @@ def test_the_box_leaves_a_written_chain_as_written(real_settings, chain):
         assert _lanes(ui) == {"OUROBOROS_MODEL": LOCAL_READY["OUROBOROS_MODEL"], FALLBACKS: chain}, _disk(ui)
         assert _disk(ui)["USE_LOCAL_FALLBACK"] is checked, _disk(ui)
         assert _read(ui)[FALLBACKS] == chain
+
+
+@pytest.mark.parametrize("authorship", ["absent", "saved-blank-with-local-only", "literal"])
+def test_one_save_cannot_put_a_window_on_the_fallback_that_clearing_local_removes(real_settings, authorship):
+    from playwright.sync_api import expect
+
+    ui = real_settings
+    label, lane, window = "claudexor::codex=gpt-test (local)", "USE_LOCAL_FALLBACK", "OUROBOROS_MODEL_CONTEXT_WINDOWS"
+    seed = {**LOCAL_READY, lane: True}
+    if authorship == "literal":
+        seed[FALLBACKS] = label
+    elif authorship == "saved-blank-with-local-only":
+        seed.update({FALLBACKS: "", ONLY: True})
+    _seed(ui, seed)
+    assert _read(ui)[FALLBACKS] == label
+    page, row = _fallback_page(ui, 1, add=False)
+    row.locator("[data-model-local]").uncheck()
+    row.locator(".model-role-details summary").click()
+    field, save = row.locator("[data-model-role-context]"), row.locator("[data-editor-save]")
+    field.fill("48000")
+    if authorship == "literal":
+        sent = _sent(ui)
+        assert (sent[lane], sent[window], FALLBACKS in sent) == (False, {"fallback": [48000]}, False)
+        assert _disk(ui)[FALLBACKS] == label
+        assert json.loads(_read(ui)[window])["fallback"] == [48000]
+        return
+
+    before = (ui["data_dir"] / "settings.json").read_bytes()
+    for _attempt in range(2):
+        exchanges = len(ui["exchanges"])
+        with page.expect_response(lambda res: res.request.method == "POST" and res.url.endswith("/api/settings")):
+            save.click()
+        expect(row.locator("[data-editor-result]")).to_contain_text("Choose a fallback model before saving its options")
+        expect(save).to_be_enabled()
+        posts = [entry for entry in ui["exchanges"][exchanges:] if entry[0] == "POST"]
+        assert len(posts) == 1
+        _, _, sent, status, reply = posts[0]
+        assert (status, reply["saved"], sent[lane], sent[window]) == (400, False, False, {"fallback": [48000]})
+        assert FALLBACKS not in sent
+        assert (ui["data_dir"] / "settings.json").read_bytes() == before
+        expect(row.locator("[data-model-local]")).not_to_be_checked()
+        expect(field).to_have_value("48000")
 
 
 @pytest.mark.parametrize("case", ["unticked", "behind-a-saved-fallback", "saved-fallback-erased"])

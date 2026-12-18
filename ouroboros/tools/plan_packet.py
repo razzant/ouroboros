@@ -6,9 +6,10 @@ What one participant receives for one ask, in this order (DESIGN §3):
    council, the Plan Review Checklist section verbatim (the one home of what an
    objection is and what may hold), the reply contract, and — for a body plan — the
    constitutional pack (BIBLE.md and ARCHITECTURE.md inline for a packet seat,
-   mandatory full reads for a retrieving seat) plus the DESIGN navigation map. A
+   mandatory full reads for a retrieving seat, of their copies for a session on a managed
+   work engine: ``work_engine_prompt``) plus the DESIGN navigation map. A
    non-body plan carries no Ouroboros governance and no navigation maps (owner 4.3=A);
-2. the PARTICIPANT part (``build_participant_content``, the user content): the task
+2. the PARTICIPANT part (``participant_layout``, the user content): the task
    objective with its author (``owner_words.objective_author_line``), the owner's
    verbatim words, then the own room's conversation the delivery layer fits per seat —
    the cache-stable prefix (``plan_user_stable_len``) — then the plan:
@@ -30,6 +31,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from itertools import accumulate
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 
@@ -81,9 +83,11 @@ _ROLE = (
     "world. Before any plan exists, Ouroboros may ask how you read the request. "
     "Ouroboros authors the plan and asks you; it keeps its own judgment and answers you on the "
     "record. Judge the plan against ITS OWN domain with the evidence in front of you; say when the "
-    "direction itself is wrong and what the simpler path to the owner-chosen outcome is. You speak "
-    "for yourself: the host never aggregates the council's replies into a verdict and nobody votes. "
-    "Other participants' answers reach you on later asks; the first ask is blind by construction."
+    "direction itself is wrong and what the strongest other path to the intended outcome is, with "
+    "its consequence. You speak for yourself: the host never aggregates the council's replies into a "
+    "verdict and nobody votes. No answer to the current ask is shown to you: others' answers to "
+    "earlier asks come under THE COUNCIL SO FAR, and earlier opinions may also appear in the "
+    "objective, a Reply or the room."
 )
 
 # The user content's cache-stable prefix ends where the plan begins: the objective, the
@@ -95,8 +99,10 @@ _PLAN_MARKER = "## THE PLAN"
 
 def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], str]) -> dict:
     """A body plan's pack sources from ONE capture, for packet and retrieving seats alike: BIBLE, the
-    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map.
-    A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or entrypoint-only pack."""
+    composed Architecture with the paths of the very chapters it composed, and the DESIGN heading map with the
+    text it indexes (``design_text``: a managed work engine's copy, ``work_engine_books``; ``build_stable_prompt``
+    takes the rest). A book that cannot be assembled is a typed ``PlanPacketError``, never an empty or
+    entrypoint-only pack."""
     from ouroboros.context_layout import design_navigation
     from ouroboros.reference_books import compose_book, load_reference_book
 
@@ -106,13 +112,13 @@ def body_governance(system_root: Any, read_text: Callable[[pathlib.Path, str], s
     except (OSError, ValueError, KeyError) as exc:
         raise PlanPacketError(f"a body plan's pack requires ARCHITECTURE.md; its book could not be assembled ({exc})"
                               ) from exc
+    design = read_text(root, "docs/DESIGN.md") or None
     return {"bible_text": read_text(root, "BIBLE.md") or None, "architecture_text": compose_book(book) or None,
             "bible_locator": str(root / "BIBLE.md"), "architecture_locator": str(root / "docs" / "ARCHITECTURE.md"),
             # The reader's own path form: native separators, so a Windows seat is handed a path it can open.
             "architecture_chapter_locators": tuple(str(root.joinpath(*chapter.source_path.split("/")))
                                                    for chapter in book.chapters),
-            "design_nav_map": design_navigation(read_text(root, "docs/DESIGN.md") or None,
-                                                source=str(root / "docs/DESIGN.md"))}
+            "design_nav_map": design_navigation(design, source=str(root / "docs/DESIGN.md")), "design_text": design}
 
 
 def build_stable_prompt(
@@ -125,6 +131,7 @@ def build_stable_prompt(
     architecture_locator: str = "docs/ARCHITECTURE.md",
     architecture_chapter_locators: Sequence[str] = (),
     governance_by_retrieval: bool = False,
+    managed_session: bool = False,
     design_nav_map: Optional[str] = None,
 ) -> str:
     """The byte-stable part of every delivery of one plan (role, checklist, reply
@@ -143,7 +150,7 @@ def build_stable_prompt(
             raise PlanPacketError("a body plan's pack requires BIBLE.md; none supplied")
         if not architecture_text:
             raise PlanPacketError("a body plan's pack requires ARCHITECTURE.md; none supplied")
-        if governance_by_retrieval:
+        if governance_by_retrieval and not managed_session:
             # The entrypoint of a chaptered book is its map and membership list; the book is its chapters.
             chapters = "".join(f"- `{locator}`\n" for locator in architecture_chapter_locators)
             parts.append(
@@ -163,11 +170,42 @@ def build_stable_prompt(
         if design_nav_map:
             parts.append("\n" + design_nav_map + "\n")
             parts.append(
+                "The work engine cannot read the serving checkout. Use attached DESIGN sections and name any gaps.\n"
+                if managed_session else
                 "Read relevant original DESIGN sections with your own tools.\n" if governance_by_retrieval else
                 "This participant has no repository tools: relevant DESIGN text must be attached as evidence; "
                 "a heading map is not those excerpts.\n"
             )
     return "\n".join(parts)
+
+
+# A managed work engine never reads the serving checkout: a body plan's session seat there reads these copies of the
+# ask's own capture, placed with its other sources (``plan_dialogue.session_copies``).
+WORK_ENGINE_BOOKS = {"bible_text": "BIBLE.md", "architecture_text": "ARCHITECTURE.md", "design_text": "DESIGN.md"}
+
+
+def work_engine_books(capture: Mapping[str, Any]) -> dict:
+    """The capture's BIBLE, composed Architecture and DESIGN text, by the name of the file the work engine reads."""
+    return {name: str(capture[key]).encode("utf-8") for key, name in WORK_ENGINE_BOOKS.items() if capture.get(key)}
+
+
+def work_engine_prompt(capture: Mapping[str, Any], placed: Mapping[str, str]) -> str:
+    """A managed session seat's stable part from the ask's one capture (``plan_ask.stable_prompts``): a retrieving
+    seat's, naming the copies ``placed`` maps (``work_engine_books``'s names to where the engine reads them), whose
+    DESIGN map indexes its copy. While any book is unplaced (a preview, a failed copy), the books stay inline, which its
+    transport pages, and DESIGN is navigation only: no file of the serving checkout is named for reading."""
+    from ouroboros.context_layout import design_navigation
+
+    design, books = capture.get("design_text"), work_engine_books(capture)
+    fields = {key: value for key, value in capture.items() if key != "design_text"}
+    if books and all(placed.get(name) for name in books):
+        return build_stable_prompt(
+            **{**fields, "bible_locator": placed.get("BIBLE.md"), "architecture_locator": placed.get("ARCHITECTURE.md"),
+               "architecture_chapter_locators": (),
+               "design_nav_map": design_navigation(design, source=placed.get("DESIGN.md") or "docs/DESIGN.md")},
+            body=True, governance_by_retrieval=True)
+    navigation = design_navigation(design, source="docs/DESIGN.md", disclosure="Navigation only.")
+    return build_stable_prompt(**{**fields, "design_nav_map": navigation}, body=True, managed_session=True)
 
 
 def _cell(value: Any) -> str:
@@ -197,8 +235,8 @@ def omission_hint(omissions: Sequence[Mapping[str, Any]]) -> str:
     return DENIED_ATTACH_HINT if any(o.get("reason") == "denied_path" for o in omissions) else ""
 
 
-def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") -> str:
-    """The attached evidence, each item labelled with whose words it carries, every absence named."""
+def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet", managed_preview: bool = False) -> str:
+    """Label evidence by whose words it carries and name gaps or pending managed placement."""
     declared = list(manifest.get("declared") or [])
     if not declared and not manifest.get("omissions"):
         return "(nothing attached)\n"
@@ -213,7 +251,13 @@ def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") ->
             if exact is None else "They hold CR, which read_file shows as LF: read their exact view with read_file("
             f"root='artifact_store', path='{exact.get('path')}'), one JSON string literal per line (view line N is "
             "retained line N); the decoded literals, joined, are the retained bytes.",
-            "session": f"Read `{item.get('file')}` if reachable in your session; otherwise report the gap.",
+            # A managed session reads its work-engine copy; the dry run has not placed it yet.
+            "session": f"Not in your session ({item['session_gap']}): ask for ranges of it in the next ask (offsets "
+                       "relative to these retained bytes)." if item.get("session_gap") else
+                       "Work-engine copy pending (preview before source placement)."
+                       if managed_preview and not item.get("session_file") else
+                       f"Read `{item.get('session_file') or item.get('file')}` if reachable in your session; otherwise "
+                       "report the gap.",
             "checking": "Use the retained attachment address in your checking instructions, not the original locator.",
             "packet": f"No file tools: ask for ranges of `{item.get('file')}` in the next ask "
                       "(offsets relative to these retained bytes).",
@@ -397,7 +441,7 @@ def render_own_objections(objections: Sequence[Mapping[str, Any]], *, reading: b
     return "\n".join(lines) + "\n"
 
 
-def build_participant_content(
+def participant_layout(
     *,
     objective: str,
     owner_words: str,
@@ -411,8 +455,11 @@ def build_participant_content(
     first_time: bool,
     objective_author: str = "",
     snapshot_section: str = "",
-) -> str:
-    """One participant's user content for one ask (see the module docstring for the order).
+) -> tuple[str, tuple[int, int]]:
+    """One participant's user content for one ask (see the module docstring for the order) and its room seams:
+    the offsets where this assembly put ``dialogue_section`` and the section after the plan (``snapshot_section``).
+    A seat's fit fills the room at those seams (``plan_dialogue.fit_dialogue_view``), so an objective, a plan or
+    evidence that quotes an earlier brief's room sections stays as quoted.
     ``objective_author`` is static per task, so it rides the cache-stable prefix; a reading
     (``revision=None``) says so after the plan marker, where everything changes per ask, and
     so does ``snapshot_section`` (``plan_dialogue.render_dialogue``: what each capture changes)."""
@@ -421,22 +468,24 @@ def build_participant_content(
     else:
         plan = ("You see this plan for the first time; it follows whole.\n\n" if first_time or not delta or delta.get("first")
                 else _render_delta(delta) + "\nThe current text follows whole.\n\n") + render_revision(revision)
+    head = ["## TASK OBJECTIVE\n\n" + (objective or "(none declared)")
+            + (f"\n\nThe objective above: {objective_author}." if objective_author else "") + "\n",
+            *([owner_words + "\n"] if str(owner_words or "").strip() else [])]
     sections = [
-        "## TASK OBJECTIVE\n\n" + (objective or "(none declared)")
-        + (f"\n\nThe objective above: {objective_author}." if objective_author else "") + "\n",
-        *([owner_words + "\n"] if str(owner_words or "").strip() else []),
+        *head,
         dialogue_section,
         _PLAN_MARKER + "\n\n" + plan,
         *([snapshot_section] if snapshot_section else []),
         "## THE COUNCIL SO FAR (since the ask you last answered in)\n\n"
-        + (cross_talk if cross_talk else (f"Nothing yet: this is the first ask{' on this plan' if revision is not None else ''} "
-                                          "and every first answer is blind.\n" if first_time else "Nothing was said since your last answer.\n")),
+        + (cross_talk if cross_talk else (f"Nothing yet: this is the first ask{' on this plan' if revision is not None else ''}.\n"
+                                          if first_time else "Nothing was said since your last answer.\n")),
         "## YOUR OPEN OBJECTIONS\n\n" + render_own_objections(own_objections, reading=revision is None),
         "## WHAT OUROBOROS ASKS YOU NOW\n\n"
         + (str(message or "").strip() or f"(no message beyond the {'plan' if revision is not None else 'request'} itself)") + "\n",
         "## ATTACHED EVIDENCE\n\n" + evidence_section,
     ]
-    return "\n".join(sections)
+    starts = [0, *accumulate(len(section) + 1 for section in sections)]  # each section's offset in the joined text
+    return "\n".join(sections), (starts[len(head)], starts[len(head) + 2])
 
 
 def plan_user_stable_len(user_content: str) -> int:

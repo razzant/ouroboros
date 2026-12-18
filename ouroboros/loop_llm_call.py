@@ -35,6 +35,7 @@ from ouroboros.llm_claudexor import (
 from ouroboros.llm_substitution import (
     request_parameter_refusal, same_route_refusal, stamp_parameter_refusal, stamp_substitutions,
 )
+from ouroboros.loop_routes import declined_in_round, send_refused
 from ouroboros.model_slots import send_binding_options
 from ouroboros.model_wait import (
     RoundQuotaAttempt, OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
@@ -987,7 +988,7 @@ def _empty_response_wall_spent(is_provider_glitch: bool, permanent_body_error: b
 
 
 def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhausted: bool, *,
-                            compare_output_limit: bool = False) -> Tuple[str, bool]:
+                            compare_output_limit: bool = False, recap_round: Any = None) -> Tuple[str, bool]:
     """The provider-unavailable rail's no-call decision → (typed source, wall_spent).
     Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes one more forced
     call a second full retry window; the deadline_local rail keeps its grace call, so ``deadline_exhausted``
@@ -1005,7 +1006,7 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     if (same_route_refusal(accumulated_usage, compare_output_limit=compare_output_limit)
             or acting.get("stream_403_display_kind") == "content_filter"
             or (acting.get("failure_code") == "content_filter" and 403 in (acting.get("status_code"), acting.get("provider_body_status_code")))
-            or str(accumulated_usage.get("_last_llm_error_kind") or "") == CODEX_CONTENT_POLICY_DENIED):
+            or declined_in_round(accumulated_usage, recap_round)):
         return "same_route_refusal_no_resend", False  # a salvage call is another send of the refused request
     if TIMEOUT_REPEAT_KEY in accumulated_usage: return "timeout_repeat_spent_no_resend", True  # its repeat answered nothing
     if not deadline_exhausted and bool(accumulated_usage.get(RETRY_WALL_EXHAUSTED_KEY)):
@@ -1369,11 +1370,9 @@ def call_llm_with_retry(
         quota, request_ref = None, {}
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") if letter else None) or send_options["model_account_override"]
-        for stale in ("_last_llm_failure", "_acting_route_failure"): accumulated_usage.pop(stale, None)  # a pre-send refusal cannot borrow the previous attempt
-        if _deadline_not_dispatched(
-            deadline_ts, accumulated_usage, drive_logs,
-            task_id=task_id, model=model, round_idx=round_idx, round_id=round_id, reserve_sec=transport_reserve_sec,
-        ):
+        if send_refused(accumulated_usage, model, use_local, model_role, owner, round_idx, lambda: _deadline_not_dispatched(
+                deadline_ts, accumulated_usage, drive_logs, task_id=task_id, model=model, round_idx=round_idx,
+                round_id=round_id, reserve_sec=transport_reserve_sec)):
             return None, None
         llm_call_id = new_call_id("llm")
         call_identity = (task_id, activity_attempt, llm_call_id, execution_id, round_id, attempt + 1)

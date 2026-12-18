@@ -1,6 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bindDocumentSelectionDismissal, ordinaryPress, writeTextInPlace } from '../modules/selection_lifecycle.js';
+import { bindDocumentSelectionDismissal, heldWithin, keepSelection, ordinaryPress, restoreSelection, writeTextInPlace } from '../modules/selection_lifecycle.js';
+
+test('a history write checks every timeline without rereading the document selection', () => {
+    const first = {}, second = {};
+    const range = { collapsed: false, intersectsNode: node => node === first };
+    const selection = { rangeCount: 1, getRangeAt: () => range };
+    const saved = keepSelection({ getSelection: () => selection });
+    for (const field of ['isCollapsed', 'rangeCount', 'getRangeAt']) {
+        Object.defineProperty(selection, field, { get: () => assert.fail('selection read between card writes') });
+    }
+    assert.equal(heldWithin(first, saved)(first), true);
+    assert.equal(heldWithin(second, saved), null);
+    range.collapsed = true;
+    assert.equal(heldWithin(first, saved), null, 'a collapsed range no longer holds a line');
+});
+
+test('a second timeline draw holds the restored selection after a move', () => {
+    const line = { isConnected: true };
+    const scope = {};
+    const makeRange = () => ({ startContainer: line, endContainer: line, startOffset: 0, endOffset: 2,
+        collapsed: false, intersectsNode: node => node === line || node === scope });
+    let current = makeRange();
+    const selection = { anchorNode: line, anchorOffset: 2, focusNode: line, focusOffset: 0,
+        rangeCount: 1, getRangeAt: () => current, setBaseAndExtent: () => { current = makeRange(); } };
+    const doc = { getSelection: () => selection };
+    const saved = keepSelection(doc);
+    current.collapsed = true; // detaching the selected line collapses the old native range
+    restoreSelection(doc, scope, saved, true);
+    assert.equal(heldWithin(scope, saved)?.(line), true);
+});
 
 function fixture({ target = {}, activeElement = null, rects = [] } = {}) {
     const listeners = new Map();

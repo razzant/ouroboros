@@ -35,6 +35,7 @@ import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
 import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.js';
 import { openSkillsFor } from './place_sheet.js';
+import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
 import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
 import { policyValueLabel } from './settings_policy.js';
@@ -224,7 +225,7 @@ export function homeAnswers(facts = {}) {
         const answer = fact === null ? fmt(NOT_CHECKED) : words(fact);
         if (answer !== undefined) out[to] = typeof answer === 'string' ? { text: answer, owner: false } : answer;
     };
-    say('models', settings, modelsAnswer);
+    say('models', facts.modelSettings ?? settings, modelsAnswer);
     say('agents', settings, agentsWords);
     say('consciousness', state, (s) => {
         const snapshot = normalizeConsciousness(s.bg_consciousness_state || {}, { enabled: s.bg_consciousness_enabled });
@@ -365,11 +366,8 @@ function mainSourceMark({ value, local, modelSources }) {
 
 /** The glyphs that say a fact: Main's source (its own mark — program or provider — else the cube) and the theme. */
 function liveGlyphs({ settings, device = {}, modelSources = [] } = {}) {
-    const out = {};
-    if (settings) {
-        out.models = mainSourceMark({ value: String(settings.OUROBOROS_MODEL || ''), local: truthy(settings.USE_LOCAL_MAIN),
-            modelSources }) || glyphHtml('cube');
-    }
+    const mark = settings && mainSourceMark({ value: String(settings.OUROBOROS_MODEL || ''), local: truthy(settings.USE_LOCAL_MAIN), modelSources });
+    const out = { models: mark || glyphHtml('cube') };
     if (device.theme) out.appearance = glyphHtml(device.theme === 'light' ? 'sun' : 'moon');
     return out;
 }
@@ -519,22 +517,30 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         glyph.dataset.glyph = mark;
         glyph.innerHTML = mark;
     };
+    function modelView() {
+        if (modelNeedsRead('models/role/main')) return { modelSettings: null, mainWaiting: settingsReadMessage(true) };
+        // A usable write receipt can update Main before a full read refreshes Access and Restart.
+        return { modelSettings: settingsSnapshot() ?? facts.settings, mainWaiting: '' };
+    }
     // Only the rows' glyph slots, for a fact that changed without any row's answer: a descriptor adopted late.
     function paintMarks() {
         if (shownQuery) return;
-        const glyphs = liveGlyphs(facts);
+        const glyphs = liveGlyphs({ ...facts, settings: modelView().modelSettings });
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => paintRowMark(row, glyphs));
     }
     function paintRows() {
         if (shownQuery) return;
-        const answers = homeAnswers(facts);
-        const glyphs = liveGlyphs(facts);
+        const { modelSettings, mainWaiting } = modelView();
+        const answers = homeAnswers({ ...facts, modelSettings });
+        const glyphs = liveGlyphs({ ...facts, settings: modelSettings });
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
             // A row whose fact is not read yet keeps what it shows. Extensions alone says nothing then: its last
             // page-module case can go before its own reads settle, and its count must go with it. The row of a page on
             // screen beside it says what that page says, as its Dashboard row does (live_pages.js).
-            const answer = liveAnswer(to, answers[to]) || (to === 'page:skills' ? { text: '', owner: false } : null);
+            const waiting = !facts.settings && to === 'models' ? settingsReadMessage() : '';
+            const answer = to === 'models' && mainWaiting ? { text: fmt(mainWaiting), owner: false }
+                : liveAnswer(to, answers[to]) || (waiting || to === 'page:skills' ? { text: fmt(waiting), owner: false } : null);
             const words = answer && row.querySelector('[data-settings-answer]');
             const said = words && (answer.say ? answer.say(words) : answer.text);
             if (words) writeTextInPlace(words, said ?? '');  // in place: a selection keeps the words it held (dashboard.js paintAnswers)
@@ -569,7 +575,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
                 kind: view.everSettled ? refreshActionKind(view.snapshot) : 'refresh' };
     };
     const READS = {
-        settings: () => ctx.readSettings(),
+        settings: async () => ctx.readSettings?.({ join: true, acceptedOnly: true }),
         tools: () => refreshStatus({ join: true }),
         skills: (signal) => readSkills({ signal }),
         places: (signal) => fetchJson('/api/places', { cache: 'no-store', signal }),
@@ -617,11 +623,19 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (globalThis.requestAnimationFrame) requestAnimationFrame(run); else queueMicrotask(run);
     };
     const flushPaint = () => { if (frame) { frame = null; paint(); } };
+    // A failed refresh retires Access and Restart, but not the model held by the shared reader.
+    const adoptSettings = (data) => {
+        facts.settings = data;
+        if (!hidden) paintSoon();
+    };
+    const offSettings = onSettingsRead(adoptSettings, () => adoptSettings(null));
     // One read of a source at a time: asked again while it runs, it runs once more after it. Its answer is painted
     // unless its own request was dropped (the list left the screen, or is gone).
     function read(name) {
         // The shared MCP reader publishes the current answer, including failure, in request order to both sections.
         if (name === 'tools') return READS.tools();
+        // The shared reader publishes both the accepted answer and the latest failure, whoever requested it.
+        if (name === 'settings') return READS.settings().catch(() => {});
         const flight = flights.get(name);
         if (flight) { flight.again = true; return flight.done; }
         const mine = { controller: new AbortController(), again: false };
@@ -648,6 +662,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         facts.state = ctx.stateSnapshots?.latest?.() || facts.state;
         facts.tools = mcpStatusSeen();  // the shared read may have settled while this list was put away
         facts.modelSources = heldModelSources();
+        if (facts.settings === undefined && settingsReadSnapshot()) facts.settings = settingsReadSnapshot();
         readAccounts();
         paint();
         return Promise.all(names.map(read)).finally(flushPaint);
@@ -719,6 +734,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (channelRowSaved(event.detail)) { facts.update &&= afterChannelSave(facts.update); updateTicket = updateReadTicket(); }
         renew(['settings', ...(rowAt(page ?? [...ROWS, ...HAND_WRITTEN].find((each) => each.id === row)?.page)?.reads || [])]);
     };
+    // A model comparison can invalidate the displayed choice without a saved-event or a fresh document.
+    const onModelDraft = () => { if (!hidden) paintSoon(); };
     // Where the owner is in Settings. A door leaves Settings before its destination is shown, so its source is not
     // read from here; the destination owns its own read.
     let at = '';
@@ -774,6 +791,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     cardEl?.addEventListener('click', onClick);
     searchEl.addEventListener('input', onType);
     globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
+    globalThis.window?.addEventListener?.('ouro:model-draft-changed', onModelDraft);
     globalThis.window?.addEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
     globalThis.window?.addEventListener?.('ouro:update-status-read', onUpdateRead);
     globalThis.window?.addEventListener?.('ouro:mcp-status-updated', onTools);
@@ -807,6 +825,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         dispose() {
             hide();
             offStore();
+            offSettings();
             offModules?.();
             offLive.forEach((off) => off());
             offCatalog();
@@ -815,6 +834,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             cardEl?.removeEventListener('click', onClick);
             searchEl.removeEventListener('input', onType);
             globalThis.window?.removeEventListener?.('ouro:settings-updated', onSaved);
+            globalThis.window?.removeEventListener?.('ouro:model-draft-changed', onModelDraft);
             globalThis.window?.removeEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
             globalThis.window?.removeEventListener?.('ouro:update-status-read', onUpdateRead);
             globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);

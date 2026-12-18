@@ -1010,9 +1010,9 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
         else:
             page = sorted(json.loads(conn.execute(sql["newest"], (upper, size)).fetchone()[0]))
         page = page[:max(0, len(page) - skip)]
-        pages = [ds._page(conn, f"WHERE stream='chat' AND seq IN ({','.join('?' * len(chunk))})", tuple(chunk))
-                 for chunk in (page[start:start + 500] for start in range(0, len(page), 500))]
-    rows = {record["seq"]: ds._row(record).row for record in ds._decoded(*pages)}
+        coordinates = sorted(page)  # by coordinate: a page decodes at a time, its rows in the order they always did
+        pages = ds._pages_at(conn, "chat", coordinates)
+    rows = {record["seq"]: ds._row(record).row for record in ds._records(pages)}
     return [rows[seq] for seq in page], total
 
 

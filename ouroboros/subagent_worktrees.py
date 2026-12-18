@@ -47,16 +47,6 @@ from ouroboros import git_observation, owner_keep, work_domain, worktree_removal
 
 log = logging.getLogger(__name__)
 
-
-def __getattr__(name: str) -> Any:
-    """The two genesis names this module used to own; ``genesis_project`` owns them and imports this module."""
-    if name in ("provision_genesis_project", "remove_genesis_project"):
-        from ouroboros import genesis_project
-
-        return getattr(genesis_project, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 _RECORDS_NAME = "private_copies"
 _LEGACY_REGISTRY_NAME = "subagent_worktrees.json"
 _LOCK_TIMEOUT_SEC = 120.0
@@ -225,6 +215,8 @@ def _put_record(row: Dict[str, Any], data_dir: Optional[Any] = None, fsync: bool
     file = _record_file(row["path"], data_dir)
     file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(file, row, trailing_newline=True, fsync=fsync)
+    if fsync:
+        fsync_folder(file.parent)  # its name too, before anything it explains is deleted
 
 
 def _drop_record(path: Any, data_dir: Optional[Any] = None) -> None:
@@ -542,7 +534,7 @@ class ExecutionSnapshotHandle:
     provisioning_sec: float = 0.0
     git_dir: str = ""  # Stable shared Git metadata survives deletion of a source worktree.
     copy_root: str = ""  # Set when the run starts below the root of this prepared copy.
-
+    clean_dispatch: bool = False
 
 def _git_env_index(index_path: Path) -> Dict[str, str]:
     return _host_env(GIT_INDEX_FILE=str(index_path))
@@ -588,7 +580,7 @@ _SNAPSHOT_IDENTITY = {"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ourob
 def snapshot_commit(source: Path, *, message: str, parent: str = "",
                     held_out: str = "", held_keep: frozenset = frozenset(), plan_reading: bool = False,
                     keep_out: Optional[Callable[[str], bool]] = None, run: Optional[Callable[..., Any]] = None,
-                    ) -> Tuple[str, str, str, List[Dict[str, Any]]]:
+                    source_preimages: Optional[dict] = None) -> Tuple[str, str, str, List[Dict[str, Any]]]:
     """Commit ``source``'s current files without touching its index, HEAD or files.
 
     A private index copied from the source's real index (its stat cache makes an
@@ -603,9 +595,9 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     ``held_out`` names a folder (a run's ``.review-evidence/``) whose files stay out
     of the commit unless listed in ``held_keep`` (what the baseline already holds):
     named evidence is retained beside the capture, never hashed into the source's
-    object database. ``plan_reading`` keeps a resolved gitlink's recorded reference and an unmerged one's stage-2
-    row at stage 0 (named ``unmerged_gitlink`` with its rows); ``keep_out`` leaves out the untracked paths it accepts
-    (its caller names them); ``run`` stands for ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
+    object database. ``plan_reading`` keeps recorded gitlinks (stage 2 for unmerged links, naming their stages);
+    ``keep_out`` leaves out untracked paths for its caller to name. ``source_preimages`` receives native
+    file-return observations. ``run`` replaces ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
     head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False, run=run)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
     located = Path(_git(source, "rev-parse", "--git-path", "index", run=run).stdout.strip())
@@ -621,9 +613,9 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             work_domain.copy_file(real_index, index)
         else:
             _git_env(source, "read-tree", "--empty", env=env, run=run)
-        absent = git_observation.unhide_live_entries(
-            lambda *args, stdin=b"": _git_env(source, *args, env=env, input_bytes=stdin, run=run).stdout,
-            lambda rel: work_domain.lexists(source / rel))
+        def git(*args: str, stdin: bytes = b"") -> bytes:
+            return _git_env(source, *args, env=env, input_bytes=stdin, run=run).stdout
+        absent = git_observation.unhide_live_entries(git, lambda rel: work_domain.lexists(source / rel))
         stage: List[str] = []
         dropped: List[str] = []
         ours: List[bytes] = []  # an unmerged gitlink's stage-2 row at stage 0, written to this private index only
@@ -633,7 +625,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             return bool(prefix) and (rel == prefix.rstrip("/") or rel.startswith(prefix)) and rel not in held_keep
 
         rows: Dict[str, tuple] = {}  # every stage's "mode object stage": a conflict may name a gitlink in any of them
-        for item in _git_env(source, "ls-files", "-s", "-z", env=env, run=run).stdout.split(b"\0"):
+        for item in git("ls-files", "-s", "-z").split(b"\0"):
             meta, _, raw = item.partition(b"\t")
             if raw:
                 rows.setdefault(raw.decode("utf-8", errors="surrogateescape"), (raw, []))[1].append(meta)
@@ -679,16 +671,17 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
         if prefix:
             excluded.append({"path": prefix.rstrip("/"), "reason": "named_evidence"})
         if dropped:
-            _git_env(source, "update-index", "-z", "--force-remove", "--stdin", env=env,
-                     input_bytes=_nul_input(dropped), run=run)
+            git("update-index", "-z", "--force-remove", "--stdin", stdin=_nul_input(dropped))
         if ours:  # after that removal: the conflicted link's own side, as one stage-0 entry
-            _git_env(source, "update-index", "-z", "--index-info", env=env, input_bytes=b"".join(ours), run=run)
-        if stage:
-            # Each named path's CURRENT bytes (an absent one leaves the index), and nothing else.
-            _git_env(source, "update-index", "-z", "--add", "--remove", "--stdin", env=env,
-                     input_bytes=_nul_input(stage), run=run)
-        tree = _git_env(source, "write-tree", env=env, run=run).stdout.decode("utf-8").strip()
+            git("update-index", "-z", "--index-info", stdin=b"".join(ours))
         base = parent or head
+        unchanged = git_observation.raw_unchanged_paths(git, lambda rel: work_domain.lstat(source / rel), base, stage, whole_tree=True)
+        if source_preimages is not None:
+            from ouroboros.workspace_file_outputs import observe_native_preimages
+            source_preimages["native"] = observe_native_preimages(source, git, head, stage, unchanged)
+        if stage := [rel for rel in stage if rel not in unchanged]:
+            git("update-index", "-z", "--add", "--remove", "--stdin", stdin=_nul_input(stage))
+        tree = git("write-tree").decode("utf-8").strip()
         commit = _git_env(source, "commit-tree", tree, *(["-p", base] if base else []), "-m", message,
                           env=_host_env(**_SNAPSHOT_IDENTITY), run=run).stdout.decode("utf-8").strip()
     finally:
@@ -700,8 +693,7 @@ def provision_execution_snapshot(
     *, target_root: Any, task_id: Any, snapshot_id: str,
     worktree_root: Optional[Any] = None, data_dir: Optional[Any] = None,
 ) -> ExecutionSnapshotHandle:
-    """Provision a run-owned current-tree snapshot; custody owns its lifetime.
-    Writers and evidence-only investigations get the same linked worktree."""
+    """Provision a run-owned current-tree snapshot; custody owns its lifetime."""
     return _provision_git_copy(
         target_root=target_root, task_id=task_id, snapshot_id=snapshot_id,
         worktree_root=worktree_root, data_dir=data_dir,
@@ -732,14 +724,11 @@ def _provision_git_copy(
     parent_task_id: str = "",
     source_is_system_repo: bool = True,
 ) -> ExecutionSnapshotHandle | WorktreeHandle:
-    """Snapshot ``target_root``'s REAL current tree into a private linked worktree.
+    """Pin the real current tree and publish custody before creating the linked checkout.
 
-    The snapshot commit is pinned (``refs/ouroboros/delegated/<snap>``, or the
-    task copy's ``subagent/<task>`` branch) and the copy's record is written
-    BEFORE the worktree exists, so a crash at any later point leaves a copy that
-    custody GC can name. A failure undoes everything it made and raises with
-    git's own words.
+    The pin is the delegated baseline ref or native child branch. Failure unwinds its own claim and checkout.
     """
+    from ouroboros.workspace_file_outputs import finish_native_preimages
     target = work_domain.settle(target_root, identical=True)  # a work repository's copy: Git names folders as here
     if not work_domain.exists(target / ".git"):
         raise ValueError(f"delegated execution snapshot target {target} is not a git working tree")
@@ -766,15 +755,13 @@ def _provision_git_copy(
     # its admin dir and pin are replaced below.
     if _deletable(wt_path, root) and work_domain.exists(wt_path):
         work_domain.remove_tree(wt_path, local=_force_rmtree)
+    observations, preimages = {}, {"received_git_preimages": {}}
     baseline_sha, tree_sha, target_head, excluded = snapshot_commit(
-        target, message=f"ouroboros: delegated-run baseline {snap}")
+        target, message=f"ouroboros: delegated-run baseline {snap}", source_preimages=observations if task_copy else None)
     manifest_raw = _git_env(target, "ls-tree", "-r", "-z", tree_sha, env=_host_env()).stdout
-    if task_copy and target_head and tree_sha == _git(target, "rev-parse", f"{target_head}^{{tree}}").stdout.strip():
+    at_head, source_index_clean = git_observation.dispatch_basis(target, target_head, tree_sha, manifest_raw, _git)
+    if task_copy and target_head and at_head:
         baseline_sha = target_head
-    source_index_clean = bool(target_head and _git(
-        target, "diff-index", "--cached", "--quiet", target_head, "--", check=False).returncode == 0)
-    manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
-    entry_count = sum(1 for chunk in manifest_raw.split(b"\0") if chunk)
 
     def recorded(provisioning_sec: float) -> Tuple[Any, Dict[str, Any]]:
         if task_copy:
@@ -783,13 +770,13 @@ def _provision_git_copy(
                 repo_dir=str(target), created_at=time.time(), parent_task_id=parent_task_id,
                 source_is_system_repo=source_is_system_repo, target_head=target_head,
                 source_index_clean=source_index_clean, git_dir=git_dir)
-            return owned, asdict(owned)
+            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean, **preimages}
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap, task_id=task, path=str(wt_path), target_root=str(target),
             baseline_ref=baseline_ref, baseline_sha=baseline_sha, baseline_tree=tree_sha,
-            manifest_digest=manifest_digest, target_head=target_head, created_at=time.time(),
-            entry_count=entry_count, excluded_untracked=tuple(excluded),
-            provisioning_sec=provisioning_sec, git_dir=git_dir)
+            manifest_digest=hashlib.sha256(manifest_raw).hexdigest(), target_head=target_head, created_at=time.time(),
+            entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded),
+            provisioning_sec=provisioning_sec, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
         return handle, {**asdict(handle), "kind": _KIND_DELEGATED_EXEC}
 
     _, row = recorded(0.0)
@@ -799,6 +786,8 @@ def _provision_git_copy(
         claimed = True
         _git(target, "update-ref", baseline_ref, baseline_sha)
         _check_out(target, wt_path, baseline_sha, branch=branch)
+        if observations:
+            preimages = finish_native_preimages(target, wt_path, manifest_raw, observations["native"])
         handle, row = recorded(round(time.monotonic() - started, 3))
         _put_record(row, data_dir)
     except Exception:
@@ -1261,8 +1250,6 @@ def provision_payload_snapshot(
         baseline_sha = _git(wt_path, "rev-parse", "HEAD", env=env).stdout.strip()
         baseline_tree = _git(wt_path, "rev-parse", "HEAD^{tree}", env=env).stdout.strip()
         manifest_raw = _git(wt_path, "ls-tree", "-r", "-z", baseline_tree, env=env).stdout
-        import hashlib
-
         manifest_digest = hashlib.sha256(
             manifest_raw.encode("utf-8", errors="surrogateescape")).hexdigest()
         if payload_content_hash(target) != source_hash:
@@ -1431,7 +1418,7 @@ def remove_worktree(
         if (task_id and entry.get("task_id") == str(task_id)) or (want_path and entry.get("path") == want_path):
             match = entry
             break
-    root = _resolve_root(worktree_root, want_path)
+    root = _resolve_root(worktree_root, match["path"] if match else want_path)
     if match is None:
         # Unrecorded path: best-effort directory removal, but ONLY inside the
         # configured worktree root (never an arbitrary path supplied by a caller).
@@ -1445,14 +1432,12 @@ def remove_worktree(
 def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: str,
                      lock_wait_sec: Optional[float] = None, holds: Optional[Callable[[Dict[str, Any], str], Optional[str]]] = None,
                      reasons: Optional[Dict[str, str]] = None, verdict: Optional[Dict[str, Any]] = None) -> bool:
-    """Recheck the row and branch under the record and Keep gates."""
+    """Recheck the row and branch under the gates; mark the verdict's ``retirement`` before any unlink. ``root``: this copy's own."""
     from ouroboros.work_domain_commands import checkpoint
     if worktree_removal.unchanged(match):
         return False
     reasons = {} if reasons is None else reasons
     wt_path = Path(match.get("path") or "")
-    if work_domain.is_work(wt_path):
-        root = _resolve_root(root, wt_path)
     with _record_lock(wt_path, data_dir, op="remove_worktree", task_id=str(match.get("task_id") or ""),
                       timeout_sec=lock_wait_sec):
         if _record_at(wt_path, data_dir, op="remove_worktree") != match:
@@ -1463,29 +1448,31 @@ def _retire_worktree(match: Dict[str, Any], root: Path, data_dir: Any, branch: s
                 reasons[str(wt_path)] = why
                 return False
             branch = holds(match, branch) if holds else branch
-            if branch is None:
-                return False
-            remove = _deletable(wt_path, root) and work_domain.exists(wt_path)
+            remove = branch is not None and _deletable(wt_path, root) and work_domain.exists(wt_path)
             checkpoint()  # holds and the path proof may finish after Stop
-            marking = remove and match.get("kind") == _KIND_BODY_CANDIDATE and not match.get("retiring")
+            proof = (verdict or {}).get("retirement")  # none: an explicit teardown or discard, which saved nothing
+            if branch is None or (remove and verdict is not None and not proof and match.get("kind") != _KIND_BODY_CANDIDATE):
+                reasons.setdefault(str(wt_path), "changed")  # its check saw no folder to save, and one stands here now
+                return False
+            marking = remove and not match.get("retiring") and (proof or match.get("kind") == _KIND_BODY_CANDIDATE)
             if marking:
-                _put_record({**match, "retiring": True, "retirement": (verdict or {}).get("retirement")}, data_dir, fsync=True)
+                _put_record({**match, "retiring": True, "retirement": proof}, data_dir, fsync=True)
             try:
                 checkpoint()
             except BaseException:
                 if marking:  # only this checkpoint precedes all deletion; a partial tree is not resumable
                     _put_record(match, data_dir, fsync=True)
                 raise
+            reasons[str(wt_path)] = "other"
             if remove:
-                reasons[str(wt_path)] = "other"
                 work_domain.remove_tree(wt_path, local=_force_rmtree)
                 checkpoint()  # Stop inside the attempt, before touching the sibling or returning a refusal.
-            from ouroboros import body_candidate
-            body_candidate.discard_scratch(match)  # an own-body copy's sibling process environment, unless retained
             if not _remove_paths(Path(match.get("git_dir") or match.get("repo_dir") or "."), wt_path,
                                  branch, allowed_root=root):
-                _mark_removal_failed(match, data_dir)  # the directory survived: record and pin stay
+                _mark_removal_failed(match, data_dir)  # the directory survived: record, pin and environment stay
                 return False
+            from ouroboros import body_candidate
+            body_candidate.discard_scratch(match)  # the gone copy's sibling process environment, unless retained
             _drop_record(wt_path, data_dir)
     worktree_removal.retired(match, _data_dir(data_dir))
     reasons.pop(str(wt_path), None)
@@ -1501,10 +1488,12 @@ def prune_orphans(
     only: Optional[Any] = None,
     only_rows: Optional[Dict[str, Dict[str, Any]]] = None,
     reasons: Optional[Dict[str, str]] = None,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile worktrees on the custody cadence and the owner's free action.
+    """Reconcile worktrees on the custody cadence and the owner's free action; ``stop`` ends the pass between copies.
 
-    A plain copy missing or past retention goes only with proof its task is over: its record is terminal, ``live(task_id)``
+    A plain copy missing, past retention or released early (``worktree_removal.early_release``, read again under its
+    custody) goes only with proof its task is over: its record is terminal, ``live(task_id)``
     (the supervisor's probe: True live, False proven not live, None unknown) answers False, no lineage process lives, and
     its unique work is proven saved (``workspace_residual``). Without a probe or with an unknown answer, age alone deletes
     nothing. ``only`` restricts the pass to those task ids (the free action's previewed rows), leaving every other copy
@@ -1515,16 +1504,16 @@ def prune_orphans(
     reasons = {} if reasons is None else reasons
     retention = retention_days if retention_days is not None else get_gc_retention_days()
     cutoff = age_cutoff(retention)
-    root = _resolve_root(worktree_root)
     chosen = None if only is None else {str(task_id) for task_id in only}
     entries = _records(data_dir, op="prune_orphans")
-    selected = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
-                and (chosen is None or str(entry.get("task_id") or "") in chosen)
-                and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)
-                and not worktree_removal.unchanged(entry)]
+    scope = [entry for entry in entries if entry.get("kind") != _KIND_DELEGATED_EXEC
+             and (chosen is None or str(entry.get("task_id") or "") in chosen)
+             and (only_rows is None or only_rows.get(str(entry.get("path") or "")) == entry)]
+    selected = [entry for entry in scope if not worktree_removal.unchanged(entry)]
+    reasons.update((str(entry["path"]), "other") for entry in scope  # a failed removal not tried again here is still held
+                   if only_rows is None and worktree_removal.unchanged(entry))
     for entry in entries:
-        previewed = (only_rows or {}).get(str(entry.get("path") or ""))
-        if previewed is not None and previewed != entry:
+        if (only_rows or {}).get(str(entry.get("path") or ""), entry) != entry:  # previewed, and another record now
             reasons[str(entry["path"])] = "changed"
     if not selected:
         return {"removed": 0, "kept": len(entries)}
@@ -1549,10 +1538,12 @@ def prune_orphans(
         reasons[str(match.get("path") or "")] = verdict.get("refusal", "changed")
         return None
 
+    members: Dict[str, str] = {}  # each parent line's one judgment in this pass (``session_scratch.line_hold``)
     removed = 0
     for preview in selected:
-        path = str(preview.get("path") or "")
-        branch = str(preview.get("branch") or "")
+        if stop is not None and stop():
+            break  # Stop or restart: the next pass goes on
+        path, released = str(preview.get("path") or ""), ()
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):
                 entry = _record_at(path, data_dir, op="prune_orphans")
@@ -1563,27 +1554,28 @@ def prune_orphans(
                     if not verdicts[path]["remove"]:
                         reasons[path] = verdicts[path]["reason"]
                         continue
-                else:
-                    if float(entry.get("created_at") or 0) >= cutoff and work_domain.exists(Path(path)):
-                        continue  # the retention term's wait: no hold
-                    if not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
-                        reasons[path] = "not_proven_over"
-                        continue
-        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:
+                elif float(entry.get("created_at") or 0) >= cutoff and work_domain.exists(Path(path)) and not (
+                        released := worktree_removal.early_release(entry, data_dir, live, members=members)):
+                    continue  # the retention term's wait, which a decided result or a closed line ends: no hold
+                elif not _task_proven_over(str(entry.get("task_id") or ""), data_dir, live):
+                    reasons[path] = "not_proven_over"
+                    continue
+            # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
+            if entry.get("kind") != _KIND_BODY_CANDIDATE:
+                try:
+                    answer = live(str(entry.get("task_id") or ""))
+                except Exception:
+                    answer = None  # unknown queue ownership still retains the copy
+                if answer is not False:
+                    reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
+                    continue
+            root, verdict = _resolve_root(worktree_root, path), verdicts.get(path, {"released": released})  # filled by its check
+            holds = partial(body_branch, verdict) if path in verdicts else partial(
+                plain_copy_branch, verdict, root=root, data_dir=data_dir, live=lambda _: False, reasons=reasons)
+            removed += bool(_retire_worktree(entry, root, data_dir, str(entry.get("branch") or ""), holds=holds,
+                                             reasons=reasons, verdict=verdict))
+        except (WorktreeOpsLockBusy, SubagentWorktreeRegistryCorrupt) as exc:  # at either look; the next pass decides
             reasons[path] = "record_busy" if isinstance(exc, WorktreeOpsLockBusy) else "record_unreadable"
-            continue  # busy or unreadable: the next pass decides
-        # Refresh the queue probe before custody; recorded terminal/process and capture facts are rechecked inside.
-        if entry.get("kind") != _KIND_BODY_CANDIDATE:
-            try:
-                answer = live(str(entry.get("task_id") or ""))
-            except Exception:
-                answer = None  # unknown queue ownership still retains the copy
-            if answer is not False:
-                reasons[path] = "liveness_unknown" if answer is None else str(getattr(answer, "cause", "task_live"))
-                continue
-        removed += bool(_retire_worktree(entry, root, data_dir, branch, reasons=reasons, verdict=verdicts.get(path),
-                                       holds=partial(body_branch, verdicts[path]) if path in verdicts else partial(
-                                           plain_copy_branch, root=root, data_dir=data_dir, live=lambda _: False)))
     return {"removed": removed, "kept": len(_records(data_dir, op="prune_orphans"))}
 
 

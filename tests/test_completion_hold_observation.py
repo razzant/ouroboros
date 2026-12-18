@@ -728,9 +728,11 @@ def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_
     assert text == "Answer" and len(turn.calls) == len(script), "every scripted round ran, and the last one delivered"
     assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [("finalization_nudge", cause) for cause in held]
     reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
-    said = sum(text.count("the last recorded check did not pass") for text in reminders)  # the door's own statement
+    said = sum(text.count("The last recorded check did not pass, and no recorded check has passed since.")
+               for text in reminders)  # the door's own statement
+    in_record = sum(text.count("the last recorded check did not pass (") for text in reminders)
     in_record_line = case in {"red_then_write", "missing_after_write", "red_notice_then_write"}
-    assert said == ("red_check_notice" in held) + in_record_line, reminders
+    assert (said, in_record) == ("red_check_notice" in held, in_record_line), reminders
     if case == "red_check":  # the cause, and the sentence the owner's details will carry
         assert "exit code 1), and none" not in reminders[0] and "The last recorded check did not pass (exit code 1)" in reminders[0]
     if case == "missing_after_write":  # the host's own words for a check that ran no command, never dressed as one
@@ -798,7 +800,7 @@ def test_finish_distinguishes_unknown_primary_from_check_verdict(turn, monkeypat
     if unexamined:
         reminder = next(row["content"] for row in turn.calls[-1]
                         if str(row.get("content") or "").startswith("[SYSTEM REMINDER]"))
-        assert "no confirmed check run" in reminder and "check completion not confirmed" in reminder
+        assert "No confirmed check run" in reminder and "check completion not confirmed" in reminder
         assert "path set(s) confirmed to exist" in reminder
 
 
@@ -874,7 +876,7 @@ def test_a_root_under_required_is_told_its_red_last_check_before_the_review(tmp_
 
     assert _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0] == "", "the unexamined result is the review's"
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, red)[0]
-    assert "the last recorded check did not pass" in notice and "`pytest -q` — exit code 1" in notice
+    assert "The last recorded check did not pass, and" in notice and "`pytest -q` — exit code 1" in notice
     assert "has examined this result" not in notice and "review_change" not in notice
 
 
@@ -1014,7 +1016,7 @@ def test_a_zero_refused_result_review_does_not_count_as_an_examination(turn, mon
     assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
         ("finalization_nudge", "pre_delivery_notice")], "the finish door warned again"
     reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
-    assert "no confirmed check run or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
+    assert "No confirmed check run or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
     outcome = derive_loop_outcome(text, usage, trace)
     apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
     assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), "the record keeps the fact"
@@ -1051,7 +1053,7 @@ def test_the_notice_shown_before_a_continuation_is_not_shown_again_after_it(tmp_
     saved = json.loads(json.dumps(owner_wait.continuation_state(early, limit.messages, {}, {}, 3, [], set()), default=str))
     later, _ = _loop_ctx(tmp_path, "t")
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=later), saved, [], {}, {}, set())
-    assert "the last recorded check did not pass" in _claim_pre_delivery_notice(SimpleNamespace(_ctx=later), tmp_path, "t", trace, red)
+    assert "The last recorded check did not pass, and" in _claim_pre_delivery_notice(SimpleNamespace(_ctx=later), tmp_path, "t", trace, red)
     assert later._completion_hold_cause == "red_check_notice" and later._red_check_noticed
     assert _claim_pre_delivery_notice(SimpleNamespace(_ctx=later), tmp_path, "t", trace, red) == "", "and once"
 
@@ -1068,10 +1070,24 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    assert notice.startswith("Before delivery: no confirmed check run or result review followed the last tracked change.")
+    assert notice.startswith("Before delivery:\nThe ask this answer must meet, as given:")
+    assert "\nNo confirmed check run or result review followed the last tracked change.\nChanged:" in notice
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
     assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice
+
+
+def _word_row(text, source="owner_mailbox", carrier="", minute=0, **extra):
+    return {"text": text, "source": source, "task_id": "t", "carrier": carrier or source, "ts": f"2026-12-15T22:{minute:02d}:00Z",
+            "ref": f"row:1@2026-12-15T22:{minute:02d}:00Z#{minute:012d}", **extra}
+
+
+def _owner_rows(monkeypatch, tree, merged=None, gaps=()):
+    """This work's tree rows and the merged list ``owner_words.work_words`` returns (the tree first, in place)."""
+    import ouroboros.owner_words as owner_words
+
+    monkeypatch.setattr(owner_words, "_tree_words", lambda ctx, *, read=False, also=(): (list(tree), None, {}))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (list(tree if merged is None else merged), "", list(gaps)))
 
 
 def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(tmp_path, monkeypatch):
@@ -1086,8 +1102,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
+    _owner_rows(monkeypatch, [_word_row("keep the CLI flags")])
     monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
 
     # 1) Headless unstamped initial_text (+ separate expected_output, even as substring or over >15K opening).
@@ -1097,9 +1112,9 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     tools._ctx._owner_directives = [{"source": "initial_text", "content": assignment}]
     notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     lines = notice.split("\n")
-    assert lines[1] == "The ask this answer must meet, as given:" and assignment in notice
-    assert "Expected output:\nCSV" in notice
-    assert notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
+    assert lines[:2] == ["Before delivery:", "The ask this answer must meet, as given:"] and assignment in notice
+    assert "Expected output:\nCSV" in notice and notice.count("Before delivery") == 1
+    assert notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("No confirmed check run")
     ways = next(line for line in lines if line.startswith("Ways forward"))
     assert ways.startswith("Ways forward, in no order: deliver your complete answer now citing")
     assert "run a discriminating check (verify_and_record)" in ways
@@ -1156,13 +1171,10 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): exact zero-gap seam with memory_read(owner_words=true, start=N)!
     page = DEFAULT_TOOL_RESULT_LIMIT
-    real_words = owner_words.render_owner_words(
-        [{"source": "initial_user", "text": " ".join(f"tok{i:04d}" for i in range(2600)), "ts": "2026-12-10T00:00:00Z", "ref": "row:1"}],
-        [], audience="reviewer", root_task_id="task-h",
-    )
-    assert len(real_words) > page
+    _owner_rows(monkeypatch, [_word_row(" ".join(f"tok{i:04d}" for i in range(2600)), "initial_user")])
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (page + 1)}]
-    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": real_words if audience == "reviewer" else "WRONG_AUDIENCE")
+    real_words = owner_words.work_words_text(tools._ctx)  # the document memory_read(owner_words=true) pages
+    assert len(real_words) > page
     long_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "opening of this conversation" in long_notice and "x" * (page + 1) not in long_notice
     import re
@@ -1174,8 +1186,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
 
     # 8) Store failure reading owner words keeps the in-memory assignment intact.
     tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": (_ for _ in ()).throw(OSError("store")))
+    monkeypatch.setattr(owner_words, "work_words", lambda ctx: (_ for _ in ()).throw(OSError("store")))
     degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
     assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
 
@@ -1191,8 +1202,7 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
     # Now new same-turn owner steering (both owner_mailbox and second place_confirmed) changes digest -> fresh ask!
     tools._ctx._red_check_noticed = False
-    monkeypatch.setattr(owner_words, "work_words_text",
-                        lambda ctx, *, audience="reviewer": "## My human's words\nAlso include row totals.")
+    _owner_rows(monkeypatch, [_word_row("Also include row totals.")])
     steered_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
     assert "Also include row totals." in steered_claim
     tools._ctx._red_check_noticed = False
@@ -1204,6 +1214,159 @@ def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(
     assert "First place message" in place2_claim and "Second place steering" in place2_claim
     _reset_turn_state(tools._ctx)
     assert tools._ctx._pre_delivery_ask_shown == ""
+
+
+def test_the_works_a_task_started_ride_a_due_notice_and_never_return_an_answer_alone(tmp_path, monkeypatch):
+    """The notice names every independent work the published queue lists as started by this task (one read: a
+    scheduled work by its recorded origin, whoever edited its text since; any other by its objective's author), by id,
+    title and queue state, beside facts that are due anyway, at either door; they alone neither return an answer nor
+    latch a part. A work from the same owner row started by another task, this task's own child and this task itself
+    are not named."""
+    from ouroboros.loop_nudges import _claim_pre_delivery_notice, _pre_delivery_facts
+
+    tools, trace, content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    _owner_rows(monkeypatch, [])
+    origin = {"origin_message_ref": "msg-1"}
+
+    def row(task_id, author, title, origin_task_id="", schedule_id="", **task):
+        meta = {**origin, **({"objective_author": {"kind": "task", "task_id": author}} if author else {}),
+                **({"origin_task_id": origin_task_id} if origin_task_id else {}),
+                **({"schedule_id": schedule_id} if schedule_id else {})}
+        return {"id": task_id, "task": {"id": task_id, "title": title, "metadata": meta, **task}}
+
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps({
+        "running": [row("t", "", "this task", chat_id=1), row("r-own", "t", "Sound pass", project_id="p1"),
+                    row("r-peer", "x", "Peer work", chat_id=1), row("c-child", "t", "Child", parent_task_id="t")],
+        "pending": [row("r-queued", "t", "Next scene", chat_id=1),
+                    row("f-mine", "x", "Check deploy", origin_task_id="t"),  # A's follow-up whose text B edited
+                    row("f-theirs", "t", "Their check", origin_task_id="x"),  # B's follow-up whose text A edited
+                    row("s-owner", "t", "Daily page", schedule_id="sched-1"),  # the owner's schedule, text edited here
+                    *(row(f"r-{i:02d}", "t", f"Batch {i}") for i in range(11))],
+    }), encoding="utf-8")
+
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
+    started = next(line for line in notice.split("\n") if line.startswith("Works this task started"))
+    assert started.index('r-own "Sound pass" (running)') < started.index('r-queued "Next scene" (scheduled)')
+    assert 'f-mine "Check deploy" (scheduled)' in started and "f-theirs" not in started and "s-owner" not in started
+    assert all(f"r-{i:02d}" in started for i in range(11)) and "more" not in started and "p1" not in started
+    assert "r-peer" not in notice and "c-child" not in notice and '"this task"' not in notice
+    assert notice.index(started) > notice.index("Ways forward"), "after the facts, before the closing line"
+
+    quiet = {"reasoning_notes": [], "tool_calls": []}  # a root that only started works and is finishing
+    assert _pre_delivery_facts(tools, tmp_path, "t", quiet, []) == ("", False, False, "")
+    assert _claim_pre_delivery_notice(tools, tmp_path, "t", quiet, receipt_rows=[]) == ""
+    assert not getattr(tools._ctx, "_pre_delivery_noticed", False), "no part latched"
+    assert loop._maybe_inject_finalization_nudges(tools, tmp_path, "t", quiet, content, [], lambda *_: None) is False
+
+    red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
+    red_notice, facts, red_due, _digest = _pre_delivery_facts(tools, tmp_path, "t", quiet, red)
+    assert red_due and not facts, "the works ride the red check without making the facts part due"
+    assert "r-own" in red_notice and "r-queued" in red_notice and "r-peer" not in red_notice
+
+
+def test_the_notice_names_who_set_the_work_and_never_claims_a_reader(tmp_path, monkeypatch):
+    """Who set the work, as the host records it (``objective_author_text``), is its own line just before the ask,
+    outside the ask's page allowance: the ask keeps its heading and is shown whole at the same size as without that
+    line. A place turn names its correspondent, not the wake that admitted it. An unreadable author prints no line and
+    the ask is still shown. No line claims who reads the answer: the host records no reader of a root's answer."""
+    import ouroboros.owner_words as owner_words
+    from ouroboros.loop_nudges import _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    _owner_rows(monkeypatch, [])
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+    tools._ctx.task_id, tools._ctx._owner_directives = "t", [{"source": "initial_text", "content": "Tidy the notes"}]
+    opening = "The work's opening text (verbatim; not recorded as my human's words):\nTidy the notes"
+
+    def notice(metadata, receipts=(), steps=trace):
+        tools._ctx.task_metadata = metadata
+        return _pre_delivery_facts(tools, tmp_path, "t", steps, list(receipts))[0]
+
+    woken = notice({"initiator": "consciousness", "is_root_task": True})
+    assert f"Who set this work, as the host records it: started by my consciousness.\n{opening}" in woken
+    assert "read by" not in woken
+    owner = notice({"origin_message_ref": {"chat_id": 1, "message_id": 7}, "is_root_task": True})
+    assert ("Who set this work, as the host records it: my human's message started this run; the host does not attest "
+            f"this text as their exact words.\n{opening}") in owner and "read by" not in owner
+    tools._ctx.current_task_type = "presence"
+    place = notice({"initiator": "consciousness", "is_root_task": True,
+                    "presence": {"event": {"actor": {"display_name": "Mira"}}}})
+    assert f"Who set this work, as the host records it: what Mira wrote or changed in a connected place.\n{opening}" in place
+    assert "started by my consciousness" not in place
+    tools._ctx.current_task_type = "task"
+    child_heading = "This child task's assignment (not my human's words):"
+    whole = "A" * (DEFAULT_TOOL_RESULT_LIMIT - len(child_heading) - 1)  # the longest assignment its page shows whole
+    tools._ctx.task_contract = {"objective": whole}
+    child = notice({"parent_task_id": "root-1", "is_root_task": False, "delegation_role": "subagent"})
+    assert ("Who set this work, as the host records it: the assignment parent task root-1 wrote for this helper — "
+            f"Ouroboros's account, not my human's words.\n{child_heading}\n{whole}") in child and "read by" not in child
+    tools._ctx.task_contract = {}
+    red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
+    red_notice = notice({"initiator": "consciousness"}, red, {"reasoning_notes": [], "tool_calls": []})
+    assert "\nIf you finish now, a clean ending's details will say: \"" in red_notice and "read by" not in red_notice
+
+    def unreadable(ctx):
+        raise RuntimeError("origin store")
+    monkeypatch.setattr(owner_words, "objective_author_text", unreadable)
+    unread = notice({"initiator": "consciousness"})
+    assert f"The ask this answer must meet, as given:\n{opening}" in unread and "Who set this work" not in unread
+
+
+def test_the_notice_shows_this_works_own_words_and_names_the_whole_document(tmp_path, monkeypatch):
+    """The ask shows the rows of this work's tree and no other row: the room, marked and context rows are named by the
+    reader of the whole document with its count and size, also when the tree has no rows, when the merge into that
+    document drops or moves a row, and at any length. Store gaps are shown as they are; own words longer than a page go
+    on in that document, where they lead it."""
+    import re
+
+    import ouroboros.owner_words as owner_words
+    from ouroboros.loop_nudges import _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+    tools._ctx.task_id, tools._ctx._owner_directives = "t", []
+
+    def ask(tree, merged=None, gaps=()):
+        _owner_rows(monkeypatch, tree, merged, gaps)
+        return owner_words.work_words_text(tools._ctx), _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
+
+    tree = [_word_row("keep the budget under 800", "owner_mailbox", "went to t-parent", minute=5),
+            _word_row("pick up every stopped Cursor task", "origin_message", minute=10),
+            _word_row("I am going to sleep, finish it", minute=59)]
+    marked = [_word_row(f"an October standing note {i}", "marked_message", "marked", minute=20 + i) for i in range(5)]
+    words, notice = ask(tree, tree + marked)
+    assert all(row["text"] in notice for row in tree) and "standing note" not in notice
+    assert f"memory_read(owner_words=true), 8 row(s), {len(words):,} chars" in notice
+    assert notice.index("finish it") < notice.index("All rows in force") < notice.index("No confirmed check run")
+    words, notice = ask(tree, [tree[0], marked[0], *tree[1:]])  # a merge that moves a row ahead of the tree's own
+    assert all(row["text"] in notice for row in tree) and "standing note" not in notice
+    _words, notice = ask([], marked)
+    assert "standing note" not in notice and "memory_read(owner_words=true), 5 row(s)" in notice, "only this work's words"
+
+    gap = "Room rows could not be read now (OSError)."
+    for merged in (tree, tree + marked):
+        _words, notice = ask(tree, merged, [gap])
+        assert gap in notice and "finish it" in notice and "standing note" not in notice
+    words, notice = ask(tree)
+    assert words in notice and "All rows in force" not in notice
+
+    def long(size):
+        return [_word_row("w" * size, minute=30)]
+    frame = len(owner_words.render_owner_words(long(1), audience="reviewer", root_task_id="t")) - 1
+    _words, notice = ask(long(DEFAULT_TOOL_RESULT_LIMIT - frame), long(DEFAULT_TOOL_RESULT_LIMIT - frame) + marked)
+    assert "standing note" not in notice and "memory_read(owner_words=true), 6 row(s)" in notice, "a full page is whole"
+    for size in (DEFAULT_TOOL_RESULT_LIMIT - frame + 1, DEFAULT_TOOL_RESULT_LIMIT * 2):
+        for merged in (long(size) + marked, marked + long(size)):  # this work's words lead the document, or do not
+            words, notice = ask(long(size), merged, [gap])
+            start = int(re.search(r"memory_read\(owner_words=true, start=(\d+)\)", notice).group(1))
+            assert "chars 0–" in notice and gap in notice and "standing note" not in notice
+            assert start == 0 if merged[0] is marked[0] else words[:start] in notice and start > 10_000
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])

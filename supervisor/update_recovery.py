@@ -1,19 +1,33 @@
-"""Exact owner Restore/promotion and the projections of an observed update recovery."""
+"""Git proofs for boot recovery, exact Restore/promotion and recovery projections.
+
+Besides clean same-HEAD bootstrap, two boot operations may keep the history reader:
+a rescued local reset at the same HEAD and stash restore at healthy Update finalization.
+Only inert untracked root files may change: the child can import from the checkout.
+On failed apply, record cleanup_pending and confirm retirement before reset/clean.
+An interrupted apply or cleanup is preserved, never replayed on boot.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
+import stat
+import unicodedata
 from contextvars import ContextVar
 from dataclasses import dataclass
+from importlib.machinery import all_suffixes
 from pathlib import Path
 import subprocess
 from threading import Event
 from time import monotonic
 from typing import Any, Callable, Dict, Literal, Optional, Tuple
 
-from ouroboros.git_observation import local_git_objects, merge_head_record
+from ouroboros.confined_files import native_name
+from ouroboros.git_observation import git_output_line, local_git_objects, merge_head_record
+from ouroboros.git_selection import BOOT_CHECKOUT_TIMEOUT_SEC
+from ouroboros.platform_layer import IS_WINDOWS
 
 
 ABANDON_INTENT_CLEANUP = "replace_abandon_intent_cleanup_failed"
@@ -51,6 +65,7 @@ class AssistedAdmission:
     body_stop: Event | None
     pid: int
     proof: tuple[str, str, str] | None = None
+    quiz_wait: tuple[tuple[str, str, str], str] | None = None  # queue-only, not resolver admission
 
 
 @dataclass
@@ -63,10 +78,26 @@ class AssistedBoot:
     expected: tuple[str, str, str] | None = None
     needs_slot: bool = False
     slot_deadline: float | None = None
+    quiz_proof: tuple[AssistedAdmission, tuple[tuple[str, str, str], str]] | None = None
 
-    def defer(self, tx: dict, *, needs_slot: bool = False) -> dict:
+    def defer(self, tx: dict, *, needs_slot: bool = False, quiz_admission: AssistedAdmission | None = None) -> dict:
         self.expected, self.needs_slot = assisted_hold_identity(tx), needs_slot
+        # Only the locked caller that verified MERGE_HEAD and owner control can supply this proof.
+        if (quiz_admission is not None and quiz_admission.body_stop is self.body_stop
+                and self.expected[1] and tx.get("task_id") and not self.stopping()):
+            window = (self.expected, tx["phase"])
+            self.quiz_proof = (quiz_admission, window)
+            quiz_admission.quiz_wait = window
+        else:
+            self.clear_quiz_wait()  # a renewed wait after an unverified control read grants nothing
         return {"finalized": False, "reason": ASSISTED_AWAITS_DISPATCH}
+
+    def clear_quiz_wait(self, *, suspend: bool = False) -> None:
+        """Withdraw intake; only an inconclusive poll keeps the locked proof for revalidation."""
+        if self.quiz_proof is not None:  # touch only the generation this finalizer published to
+            self.quiz_proof[0].quiz_wait = None
+            if not suspend:
+                self.quiz_proof = None
 
     def matches(self, tx: dict) -> bool:
         from supervisor.update_merge import _ASSISTED_PHASES
@@ -141,11 +172,22 @@ def deferred_resolver_changed(boot: AssistedBoot) -> bool:
 
     try:
         status, tx = recovery.read_update_tx_strict()
-        if status == "absent" or (status == "valid" and not boot.matches(tx)):
-            return True
-        return status == "valid" and assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or "")) == "stop"
+        changed = status == "absent" or (status == "valid" and (not boot.matches(tx)
+                    or assisted_owner_control(_g.DRIVE_ROOT, str(tx.get("task_id") or "")) == "stop"))
     except (OSError, ValueError, RuntimeError):
+        boot.clear_quiz_wait(suspend=True)
         return False  # unknown may not turn a wait into a new attempt or a rollback
+    if changed:
+        boot.clear_quiz_wait()
+    elif status != "valid":
+        boot.clear_quiz_wait(suspend=True)
+    elif boot.quiz_proof is not None:
+        admission, window = boot.quiz_proof
+        if window != (boot.expected, tx["phase"]) or admission is not recovery._server_assisted_authority:
+            boot.clear_quiz_wait()
+        elif admission.quiz_wait is None and not boot.stopping():
+            admission.quiz_wait = window  # resume only the locked proof, never create one from a poll
+    return changed
 
 
 class ProjectionInventoryUnavailable(ValueError):
@@ -170,6 +212,165 @@ def observed(tx: Dict[str, Any], outcome: str) -> Dict[str, Any]:
     commit = tx.get("merge_commit") if outcome == "applied" else tx.get("pre_update_sha")
     return {"observed": {"outcome": outcome, "attempt_id": str(tx.get("attempt_id") or ""),
                          "commit": str(commit or "")}}
+
+
+_OID = rb"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+_IMPORT_SUFFIXES = (*all_suffixes(), ".pyw", ".pth", ".so", ".pyd", ".dll", ".dylib",
+                    ".exe", ".com", ".bat", ".cmd", ".egg-info")
+
+
+def _reader_git(git, *args: str, input_data: bytes | None = None) -> bytes:
+    rc, raw, error = git(["git", "-c", "core.fsmonitor=false", *args], text=False,
+                         timeout=BOOT_CHECKOUT_TIMEOUT_SEC, require_settled=True, input_data=input_data)
+    if rc or error or not isinstance(raw, bytes):
+        raise ValueError("Git did not complete the reader's checkout observation")
+    return raw
+
+
+def _nul_git_rows(raw: bytes) -> list[bytes]:
+    if not raw:
+        return []
+    rows = raw[:-1].split(b"\0")
+    if not raw.endswith(b"\0") or b"" in rows:
+        raise ValueError("incomplete Git path inventory")
+    return rows
+
+
+def _inert_root_names(paths: list[bytes]) -> list[str]:
+    """Use the actual path for I/O; reject aliases rather than normalizing a name to use it."""
+    names, spellings = [], set()
+    for raw in paths:
+        name = raw.decode("utf-8")  # An undecodable Git name cannot prove reader retention.
+        spelling = unicodedata.normalize("NFC", name).casefold().rstrip(" .")
+        if (not native_name(name) or os.fsencode(name) != raw or "\\" in name or ":" in name
+                or not spelling or spelling.startswith(".") or spelling.endswith(_IMPORT_SUFFIXES)
+                or re.search(r"~[0-9]+(?:\.|$)", spelling) or spelling in spellings):
+            raise ValueError("the path is not a proven inert root name")
+        names.append(name)
+        spellings.add(spelling)
+    return names
+
+
+def _reader_untracked_paths(git) -> list[bytes]:
+    # Hidden index changes and gitlinks can invalidate a reset proof.
+    # A tracked symlink can make a restored note importable.
+    for row in _nul_git_rows(_reader_git(git, "ls-files", "--stage", "-v", "-z")):
+        header, _, path = row.partition(b"\t")
+        if not path or not re.fullmatch(rb"H 100(?:644|755) " + _OID + rb" 0", header):
+            raise ValueError("the index has entries not proved ordinary")
+    rows = _nul_git_rows(_reader_git(
+        git, "-c", "core.ignoreStat=false", "-c", "core.checkStat=default", "-c", "core.trustctime=true",
+        "-c", f"core.filemode={'false' if IS_WINDOWS else 'true'}", "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--ignore-submodules=none", "--no-renames"))
+    if any(not row.startswith(b"?? ") for row in rows):
+        raise ValueError("the working tree has tracked changes")
+    return [row[3:] for row in rows]
+
+
+def _absent(path: Path) -> bool:
+    try:
+        path.lstat()  # A broken link or reparse point is still a collision.
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _reader_git_idle(git, repo: Path, *, own_marker: str = "") -> bool:
+    from supervisor import git_ops as _g
+
+    git_dir = Path(git_output_line(_reader_git(git, "rev-parse", "--absolute-git-dir")))
+    if not git_dir.is_absolute() or any(not _absent(git_dir / name) for name in
+                                       (*_g._bootstrap_git_markers(), "index.lock") if name != own_marker):
+        return False
+    # A locally configured hook can change files even when the Git tree itself would not.
+    hooks = repo / git_output_line(_reader_git(git, "rev-parse", "--git-path", "hooks"))
+    # Git for Windows can also resolve the .exe variant; check both spellings portably.
+    return all(_absent(hooks / (name + suffix))
+               for name in ("post-checkout", "post-index-change", "reference-transaction") for suffix in ("", ".exe"))
+
+
+@local_git_objects()
+def inert_bootstrap_checkout(git, repo: Path, branch: str, before_head: str) -> bool:
+    """After rescue admission, the ordinary same-local-HEAD reset would remove only inert files."""
+    from ouroboros.body_adoption import holds_checkout
+    from supervisor import git_ops as _g
+
+    try:
+        if holds_checkout(_g.current_drive_root(), repo) or not _reader_git_idle(git, repo):
+            return False
+        paths = _reader_untracked_paths(git)
+        # Unlike status, this inventory shows directory entries clean -fd could remove, even empty ones.
+        cleanable = _nul_git_rows(_reader_git(git, "ls-files", "--others", "--exclude-standard", "--directory", "-z"))
+        if not paths or sorted(paths) != sorted(cleanable):
+            return False
+        for name in _inert_root_names(paths):
+            info = (repo / name).lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return False
+        local = _reader_git(git, "show-ref", "--verify", "--hash", f"refs/heads/{branch}")
+        return git_output_line(local) == before_head == git_output_line(_reader_git(git, "rev-parse", "--verify", "HEAD"))
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+@local_git_objects()
+def inert_boot_stash(git, repo: Path, stash: str, landed: str | None) -> bool:
+    """An exact healthy update's clean index/tree and the stash's immutable untracked additions."""
+    from supervisor.git_ops_updates import UPDATE_TX_MARKER_NAME
+
+    if not re.fullmatch(_OID, stash.encode("utf-8", "surrogatepass")) or not landed:
+        return False
+    try:
+        # Equal worktree/base/index trees prove no tracked restore; ^@ also proves the parent count.
+        rows = _reader_git(git, "rev-parse", f"{stash}^{{tree}}", f"{stash}^1^{{tree}}",
+                           f"{stash}^2^{{tree}}", f"{stash}^@").splitlines()
+        trees, parents = rows[:3], rows[3:]
+        if len(parents) != 3 or len(set(trees)) != 1 or not all(re.fullmatch(_OID, oid) for oid in rows):
+            return False
+        paths, blobs = [], []
+        for row in _nul_git_rows(_reader_git(git, "ls-tree", "-z", f"{stash}^3")):
+            header, _, path = row.partition(b"\t")
+            match = re.fullmatch(rb"100644 blob (" + _OID + rb")", header)
+            if not path or not match:
+                return False
+            paths.append(path)
+            blobs.append(match[1])
+        names = _inert_root_names(paths)
+        if (not names or not _reader_git_idle(git, repo, own_marker=UPDATE_TX_MARKER_NAME)
+                or _reader_untracked_paths(git) or not all(_absent(repo / name) for name in names)):
+            return False
+        # An explicit filter may be a smudge driver, even if its name reads "unspecified" or "unset".
+        attrs = _reader_git(git, "check-attr", "--all", "-z", "--stdin",
+                            input_data=b"\0".join(paths) + b"\0").split(b"\0")
+        if attrs.pop() or len(attrs) % 3:
+            return False
+        requested = set(paths)
+        for i in range(0, len(attrs), 3):
+            path, attr, _ = attrs[i:i + 3]
+            if path not in requested or attr in (b"", b"filter"):
+                return False
+        types = _reader_git(git, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                            input_data=b"\n".join(blobs) + b"\n").splitlines()
+        return (types == [blob + b" blob" for blob in blobs]
+                and git_output_line(_reader_git(git, "rev-parse", "--verify", "HEAD")) == landed)
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def stash_recovery_command(stash_sha: str) -> str:
+    """The exact command that puts a kept update stash back (Q1=C): the owner's instruction."""
+    return f"git stash apply {stash_sha}"
+
+
+def stash_recovery_note(stash_sha: str) -> str:
+    return (f"the original local changes remain in stash {stash_sha[:12]} "
+            "and current files should be inspected before "
+            f"recovering with `{stash_recovery_command(stash_sha)}`")
 
 
 def rollback_incomplete(tx: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:

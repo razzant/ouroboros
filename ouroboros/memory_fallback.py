@@ -142,13 +142,14 @@ def _light_fit(binding: Mapping[str, Any]) -> Tuple[Optional[int], Callable[[str
         from ouroboros.context_window import resolve_window
         from ouroboros.context_fit import (_route_calibration_ratio, estimate_context_prompt_tokens,
                                            resolve_context_fit_route)
+        from ouroboros.density_identity import route_scope
         from ouroboros.provider_models import provider_for_model
 
         task = {"model": binding["model"], "use_local_model": binding["use_local"], "model_role": "light",
                 "credential_profile_id": binding.get("model_account_override"), "model_route": None}
         route, evidence = resolve_context_fit_route(
             task, allow_fetch=provider_for_model(binding["model"], use_local=bool(binding["use_local"])) in ("local", "claudexor"))
-        density = _route_calibration_ratio(None, evidence.route_fp, route["model"])
+        density = _route_calibration_ratio(None, evidence.route_fp, route["model"], tokenizer=route_scope(route, evidence))
         from ouroboros.response_limits import ResponseLimit
         reserve = ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(ANSWER_RESERVE_TOKENS)
         if binding["use_local"]:

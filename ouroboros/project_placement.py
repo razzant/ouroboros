@@ -181,7 +181,7 @@ def is_main_room_record(
 
 def convertible_to_project(
     record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
-    check_binding: bool = True,
+    check_binding: bool = True, strict: bool = False,
 ) -> bool:
     """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
 
@@ -189,6 +189,7 @@ def convertible_to_project(
     wake, or scheduled run, AND positively holds a 1-click naming source matching ``_prepare_conversion``
     (explicit ``title``, matched ``model_coined_name``, valid ``origin_message_ref``, or API admission;
     for a verified Continue successor when ``drive_root`` is supplied, Episode 1's naming authority).
+    A strict display read propagates proof failures so they cannot be retained as a negative observation.
     """
     from collections.abc import Mapping
 
@@ -232,17 +233,19 @@ def convertible_to_project(
             if is_continuation or record.get("continued_by"):
                 from supervisor.continuation_admission import verified_work_episodes
 
-                episodes = verified_work_episodes(drive_root, task_id)
+                episodes = verified_work_episodes(drive_root, task_id, strict=strict)
                 if len(episodes) > 1 and _work_binding(drive_root, task_id, episodes).get("project_id"):
                     return False
                 if episodes and episodes[0] != task_id:
                     from ouroboros.task_results import load_task_result
 
-                    first_rec = load_task_result(drive_root, episodes[0], strict=False)
+                    first_rec = load_task_result(drive_root, episodes[0], strict=strict)
                     if isinstance(first_rec, Mapping):
                         return convertible_to_project(first_rec, main_room=main_room, bound=bound)
                     return False
         except Exception:
+            if strict:
+                raise
             return False
     title = record.get("title")
     if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX

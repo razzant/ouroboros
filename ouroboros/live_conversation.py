@@ -418,6 +418,9 @@ class ConversationHost:
         self.executor = StatefulToolExecutor()
         self.tool_jobs = set()
         self.executed, self.captioned, self.requested = {}, {}, {}
+        self._call_input_seen = self._call_input_boundary = self._call_speech_index = 0
+        self._active_call_observations, self._earlier_call_observations = {}, None
+        ctx._call_observations = ()  # one published snapshot for Safety, never owner directives
         self.wire_path = task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=True) / "conversation-wire.jsonl"
         self.wire = WireJournal(self.wire_path)
         from ouroboros.live_usage import ConnectionLedger
@@ -819,7 +822,8 @@ class ConversationHost:
                 and type(text) is int and text > 0):
             record_token_density(self.ctx.drive_root, normalize_model_identity(self.turn.model),
                 prompt_chars=estimate * 4, prompt_tokens=text, source="live_text_usage",
-                route_fp=self.plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=self.plan.view_kind)
+                route_fp=self.plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=self.plan.view_kind,
+                tokenizer=getattr(self.plan, "density_scope", ""))
 
     def _context_changed(self):
         self._history_version += 1
@@ -913,8 +917,33 @@ class ConversationHost:
         from ouroboros.live_tool_lane import tool_batch
         return await tool_batch(self, calls)
 
+    async def positioned_caption(self, index, **caption):
+        """The driver binds input to its call-wide ordinal, independent of transcript arrival order."""
+        await self.caption(**caption, _speech_index=index)
+
+    def advance_call_observations(self, *, through=0):
+        """The driver saw a newer exchange. Keep the old request until a newer input is retained, even if its
+        recognition lags generation. A range reports omitted context, not an answer, a verdict or permission."""
+        active = self._active_call_observations
+        through = self._call_input_boundary = max(through, self._call_input_boundary)
+        if self._call_speech_index < through < self._call_input_seen:
+            self._call_speech_index = through
+            for key, (index, seq, row) in tuple(active.items()):
+                if index > through:
+                    continue
+                del active[key]
+                caption = self.captioned[key]
+                start, end = (caption["first_seq"], caption["first"]), (seq, row["address"])
+                first, last = self._earlier_call_observations or (start, end)
+                self._earlier_call_observations = min(first, start), max(last, end)
+        earlier = self._earlier_call_observations
+        gap = ({"source": "call_observation_range", "first": earlier[0][1], "last": earlier[1][1],
+                "content_status": "Earlier participant speech or recognition corrections are not in this view. "
+                                  "These addresses bound the omitted part of the call transcript."},) if earlier else ()
+        self.ctx._call_observations = (*gap, *(row for _, _, row in active.values()))
+
     async def caption(self, speaker, text, item_id, *, heard=False, played_ms=0, interrupted=False, completed=False,
-                      replace=False, speaker_label="", played_by="", played_peer=""):
+                      replace=False, speaker_label="", played_by="", played_peer="", _speech_index=0):
         """Final words only; meeting input is never minted as the owner's message. A written row never changes: a later
         version is a row of its own, ``version_of`` the first (address, number), never a new owner message, directive or
         wake; a replacement keeps whose words and proof the first had, my same words add only proof that rises."""
@@ -1016,11 +1045,32 @@ class ConversationHost:
                            **({HOST_CONTEXT_KIND_KEY: kind} if kind else {})}
                 self.messages.append(message)
                 self.captioned[key] = dict(text=text, message=message, prefix=prefix, proof=proof, seq=retained["seq"],
-                                           first=retained["address"], version=1, by=(heard, speaker_label))
+                                           first=retained["address"], first_seq=retained["seq"], version=1, by=(heard, speaker_label))
             self._context_changed()
+            if speaker != "ouroboros" and not previous:
+                self._call_input_seen = max(self._call_input_seen, _speech_index)
             if not previous and speaker == "owner" and not heard and not presence:
                 from ouroboros.loop import _record_owner_directive
                 _record_owner_directive(self.ctx, source="live_call", content=text, msg_id=item_id)
+            elif speaker != "ouroboros":
+                row = {
+                    "source": "call_participant" if heard or presence else "call_transcript_revision",
+                    "content": text, "msg_id": item_id, "speaker_label": speaker_label,
+                    "address": retained["address"], **({"version_of": version} if version else {})}
+                if not heard and not presence:
+                    # A governing owner row outlives the exchange. Keep its latest recognition beside it, not as
+                    # another directive, and never leave its old recognition standing as the only version again.
+                    for index, directive in enumerate(self.ctx._owner_directives):
+                        if directive["source"] == "live_call" and directive["msg_id"] == item_id:
+                            self.ctx._owner_directives[index] = {**directive, "recognition_revision": {
+                                **row, "author": "later recognition of the same live_call item, not a new owner message"}}
+                            break
+                else:
+                    # A late version is evidence received now, not a fresh utterance or a reason to retire one.
+                    index = max(self._call_input_seen if previous else _speech_index, self._call_speech_index + 1)
+                    self._active_call_observations[key] = index, retained["seq"], row
+            if speaker != "ouroboros":
+                self.advance_call_observations()
             self._caption_dirty = True
             if cancelled is not None:
                 raise cancelled

@@ -277,10 +277,15 @@ def _admit_start(root, task_id, iid):
         yield
 
 
-def checked_start(root, task_id, iid, submit):
+def checked_start(root, task_id, iid, submit, *, first=False, claimed=False, history=None,
+                  defer_review_arm=False, ordinary=None):
+    """``first`` (the caller's own new start, ``False`` for a replay) routes a claim-mode start's create through its
+    start claim (``delegate_engine_claims.armed``, ``history`` riding its closure)."""
     from ouroboros.owner_pause import CheckedSubmission
+    from ouroboros.delegate_engine_claims import armed
 
-    return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid))
+    submit = armed(root, iid, task_id, submit, first=first, required=claimed, history=history, ordinary=ordinary)
+    return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid), defer_review_arm=defer_review_arm)
 
 
 def close_unsent_start(root, member, iid, reason):
@@ -992,13 +997,12 @@ def stop_read_run(gateway, run_id):
 
 
 def recovered_cancel_store(gateway, entry, *, for_stop=False):
-    from ouroboros.execution_domain import is_peer_ref, recorded_ref, same_engine
+    from ouroboros.execution_domain import is_peer_ref, recorded_ref, run_store_matches
 
     ref = recorded_ref(entry)
     if is_peer_ref(ref):
         return _recovered_peer_binding(gateway, entry, ref, for_stop=for_stop)
-    return (same_engine(gateway, entry) and bool(entry.daemon_store_id)
-            and entry.daemon_store_id == getattr(gateway, "store_identity", ""))
+    return run_store_matches(gateway, entry)
 
 
 def recovered_cancel_detail(gateway, entry, detail, *, for_stop=False):

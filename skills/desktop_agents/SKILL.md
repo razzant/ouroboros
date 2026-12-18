@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.0.3
+version: 1.0.6
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -25,7 +25,7 @@ tools:
 when_to_use: "When the person asks Ouroboros to talk to or check on one of their own desktop agent chats, or to answer a note such a chat sent with `ouroboros chat send --from-agent`."
 model_experience:
   what_model_sees: "Four tools: list chats, read a chat or a send, send a signed message (typed status, correlation_id, the reply when it came in time), and manage two optional connections."
-  token_effect: "About 3,600 characters for all four tool descriptions and schemas when loaded. A history page shows up to 12,000 characters of turn text, at most 4,000 per entry."
+  token_effect: "About 4,000 characters for all four tool descriptions and schemas when loaded. A history page shows whole turns and adds no earlier one past 12,000 characters of turn text; its latest turn shows whole however long."
 ---
 
 # Desktop agents
@@ -46,15 +46,22 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   `send_unavailable: session_in_two_profiles`. If the target is ambiguous, ask the person.
   `sent_unconfirmed` means the letter may still arrive, even if the chat no longer shows it.
   Read by `correlation_id`; do not resend or switch transports.
-- **Read earlier turns.** `desktop_agent_read` shows a bounded page of masked turns. Follow
-  `earlier.next` with `before` to read further back. Unreadable records can appear as `gap`.
-  Cursor shows only the latest turn and does not take `before`.
-- **Only the running turn.** No road here can ensure that a letter reaches a turn already running. Mark a
-  correction only that turn can use with `current_turn_only`: the send is refused at once as
-  `current_turn_unavailable`, the chat is not looked up, and nothing is queued, recorded or sent later in its
-  place. Tell the person at once that the correction needs them in that chat. An ordinary letter goes its
-  program's usual way (below), and no time is promised. Only a Cursor chat can instead be interrupted
-  (`cursor_send_now_for`, below), and only where you may interrupt that chat, never because a letter asks.
+- **Read earlier turns.** `desktop_agent_read` shows a page of masked turns, each whole, from the end.
+  Follow `earlier.next` with `before` to read further back, to the chat's first message. Unreadable records
+  can appear as `gap`. Tool work is not shown. A question card the chat put to its person is one `card`
+  turn where it was answered: its questions, options with their ids, and the answer as recorded (none while it
+  is open or was dismissed). An earlier page that holds only the question says its answer may be on a later one.
+  A Codex card shows its call id; the person's reply naming it is their next input.
+  Claude Code input, also given while a turn ran, carries its recorded author: the person is `user`, another
+  session's letter `peer` (with `from`), input with no author `unattributed`, and the program's own inserted
+  rows (no author) `system`. Cursor's own messages in the user role are `system`, and an input it
+  steered into a running turn has `steer`. Cursor's records carry no separate time (`at`): its input shows the
+  program's own `<timestamp>` in its text.
+- **Only the running turn.** `current_turn_only: true` returns `current_turn_unavailable` before chat lookup;
+  report immediately that the correction did not reach the chat. Codex refuses the same way for `delivery: now`
+  (the default), even for an apparently idle thread. Nothing was sent, recorded or queued. Do not retry via the
+  queue. Choose `delivery: next_turn` only for Codex when deferral is explicitly wanted; it conflicts with
+  `current_turn_only: true` and `cursor_send_now_for`. Other programs keep their usual routes (below).
 - **Answers.** `desktop_agent_send` waits up to `wait_sec` (default 25 s, within the tool's 120 s).
   An answer inside the wait returns in `late_answer.text` with a host reference, otherwise in
   `reply_text`. With a reference, the watcher checks that the host saved the report (`tool_result`);
@@ -83,7 +90,8 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   `ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session "$SESSION_ID" --workspace "$PWD" -- "The checks passed."`
   (`--origin-program` is `claude_code`, `codex`, `cursor` or `antigravity`; `$SESSION_ID` is that chat's whole
   id). The note goes to the open Project whose folder holds that workspace, else Main. Its address is the chat's
-  own claim: answer it only where `desktop_agents_list` shows a chat under that exact id. The signature's
+  own claim: answer it only where `desktop_agents_list` shows a chat under that exact id, with the same
+  delivery rules as a new letter. The signature's
   recipe names the installed CLI and the data folder that sent the letter. It uses that folder's verified
   local server, ignoring the receiving shell's defaults. If verification fails, nothing is sent. On Windows
   it carries absolute paths as UTF-8 hex and reads the message on standard input (`--text-file -`), even
@@ -94,9 +102,16 @@ an unconfirmed send may still have arrived, and a partial setup may already have
 | Program | Send | Reads |
 |---|---|---|
 | Claude Code 2.1.321+ (Team/Enterprise 2.1.326+) | one `claude -p` in the session's own profile with the bundled one-shot mod `claude_mod/` (`--plugin-dir`, never installed), `--restricted`, only `SendMessage`, `dontAsk`, no session kept. It first asks `initialize` and submits the hidden command only if that lists it and the call was not stopped meanwhile, so a mod that did not load (mods turned off included) gets no input and no turn (`transport_unverified`); the hook answers the command itself with one `$.session.send` to the exact running session id, no model request. `isDelivered: true` means queued (the session may hold it for its person) and its next turn is the answer; a refusal is final (a `SendMessage` the session's own rules deny or ask about included), anything else uncertain and never resent; the chat's own sign-in failure is `auth_required`, never another account. An older CLI is `transport_unverified` (`claude_mods_unavailable`) | the session transcript |
-| Codex | `codex queue --thread <full UUID> --message …` once, for a later turn. Archived threads, finished `codex exec` runs and interrupted threads are refused. Windows requires native `codex.exe` because a `.cmd` wrapper cuts a multiline letter. | the thread rollout |
+| Codex | Only with `delivery: next_turn`: `codex queue --thread <full UUID> --message …` once. Archived threads, finished `codex exec` runs and interrupted threads are refused. Windows requires native `codex.exe` because a `.cmd` wrapper cuts a multiline letter. | the thread rollout |
 | Cursor 3.33+ | Same-user agent-host socket. Ordinary letters need an idle chat; explicit Send Now can interrupt. Only ordinary letters can use the next-turn hook (see below). | the selected chat’s store, read-only, and the daemon’s status |
 | Antigravity | the `antigravity_sidecar` connection (added on first need by default, below) runs `agentapi send-message` once as an agent message, never `--as-user`: through Antigravity's own executable (`ANTIGRAVITY_AGENTAPI_EXE agentapi …`), else the `agentapi` wrapper on PATH or in Antigravity's folder. On Windows a `.cmd`/`.bat` wrapper would re-read the letter as commands: one on PATH gives way to the bundled `agentapi.exe`, a named one is `unsupported`. Only a confirmed receipt naming the exact chat and the whole letter is accepted; any other end after launch is `sent_unconfirmed`, and details carry codes, never the program's output. Only the `agentapi` launch carries this installation's process marker, from the watcher's grant, so Panic ends it; where Panic cannot read the marker (Windows, some macOS processes), it only refuses the next grant and a running launch ends at its own timeout. An update does not restart Antigravity. With the connection on, `status` and `verify` without a `session_id` report `reopen` for an older process or `busy` when the port accepted a connection but did not answer in time. In either case a send or chat-specific check stops there, without changing settings. For `reopen`, follow the advice to refresh the copy with `enable` if needed, then ask the person to reopen Antigravity. For `busy`, check again later without reconnecting. A send goes only to the sidecar launch proven when its chat was chosen. The connection's `verify` with a `session_id` asks that launch, on the watcher's grant and only while the call may still act, whether the chat is a root chat: a proven root returns a `verification_ref` (no metadata), metadata naming a parent, another root or a depth is `not_a_root_chat`, anything else `root_unconfirmed`; a send carrying that reference is refused once Antigravity restarted the sidecar. The letter is ours only as the chat's `system` record of its exact text, and the answer is all the model's finished text after it, up to anyone else's input or, once the chat is idle, the end of the transcript, which is read whole within a bound. An empty chat is `session_not_started` | conversation summaries and transcript |
+
+**Antigravity replies.** In a chat observed idle after a finished model response, the watcher recognizes one
+exact restart notice immediately after the signed letter (the format recorded by Antigravity 2.41.1). It
+requires consecutive steps from that previous response through the reply. Other inputs end the reply window.
+Antigravity publishes its idle status separately from the transcript. A completed fragment can look like the
+end of a turn if the status lags or a restart interrupts the turn. For a consequential reply, check the chat
+history for later text or resumed work.
 
 **Cursor delivery.** Use the full chat ID. The socket path uses no client identity, attachment or window.
 
@@ -127,14 +142,17 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   Check `observed`, `observed_why` and `last_error`. `expired` ends observation; it does not establish failure.
   A timeout an older version called a failure keeps that label as `historical_status`, not a current verdict.
   Only a completed run on the letter alone can supply an answer. Older answers without this proof stay in
-  history but are not returned or announced. Look at the latest turn for context, including any other inputs.
+  history but are not returned or announced. Read the chat's latest messages for context, including other inputs.
 - An OS or daemon access refusal ends the attempt. Only a proven absent socket or incompatible interface
   (schema mismatch, `unimplemented`, `invalid_argument` or a bare HTTP 404) allows the ordinary next-turn
   hook. Windows uses that hook because its daemon has a named pipe. Send Now has no hook fallback.
 
-**Codex delivery.** The CLI receipt confirms queueing only. A confirmed send reports `native_message_id` and
-`initial_thread_state`: busy (a turn was running), idle (the person may still have to open the thread), or
-unknown at the check before sending. These facts remain in the result if the letter is taken during the wait.
+**Codex delivery.** The list's `transport: codex_queue` and `delivery: next_turn` name the available route.
+`send_capable` describes queueing ability. Even an open, idle chat needs explicit consent to possible delay.
+It can start a new turn immediately, but a closed tab can have the same history and a new turn can race the send.
+The CLI receipt gives `native_message_id` for the queue entry; `initial_thread_state` is the pre-send rollout
+snapshot (busy, idle or unknown). These facts remain if the letter is taken during the wait. If still queued,
+tell the person immediately which chat is waiting.
 If the last turn was interrupted, the skill refuses a new send (`held_by_recipient`)
 as a precaution and reports `queued_held` for a confirmed queue entry. An interruption alone does not
 confirm a send: the observed submission remains `sent_unconfirmed`, with the interruption reported separately.

@@ -1,12 +1,9 @@
 """The Supervisor's evidence diet: what a source row costs the bundle and how an over-bound
 bundle is fitted or held, never what it says.
 
-A tight bundle is answered first by removing what carries no meaning of its own (BIBLE P1): an image the checker
-does not assess becomes facts (digest, media type, size, caption), a connector event loses its raw provider payload
-and second copies of its text, and a thread or history becomes one who/when/what line per message. A place event's
-frame is replaced by its typed records only when they re-render it byte for byte (``focus_frame_sources``), the
-producer's attachment manifest and image captions included. Owner words, rules and notes are never shortened; the
-per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``),
+A check takes the host-carried request and who made it, separately from the work's owner corpus. A place event's
+thread, previous work and provider payload are not that request. Its captured attachments and images are facts
+without pixels. Owner words, rules and notes are never shortened. Every row names who wrote it (``with_author``),
 and a later row whose words repeat an earlier row's byte for byte names where they stand instead, wherever that is
 shorter and, for a row of my human's, in a row of theirs (``same_words_once``, ``GIVEN_ONCE``); every row stays, with
 all its other facts.
@@ -21,10 +18,10 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 from functools import cache
 from typing import Any, Mapping
 
-_ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # the presence producer's manifest block
 # Who wrote a source row, by the label the host recorded it under. ``with_author`` names rows apart from this table:
 # the run's opening text, a carried copy of a row addressed here, and a mail row by its trusted host-stamped kind: the
 # host's notice of a closed question, a task-opening or live living-card form's submitted values, or no retained kind.
@@ -46,7 +43,12 @@ SOURCE_AUTHORS = {
     "principal_task_message": "the parent task (Ouroboros), not the owner",
     "relayed_peer_message": "a sibling task (Ouroboros), not the owner",
     "schedule_text": "text of a schedule; its supplier is named in the row",
+    "schedule_place_gap": "host observation about missing provenance; not owner or place words",
     "live_call": "speech in a live call",
+    "call_participant": "speech heard in a call, not an owner instruction",
+    "call_transcript_revision": "later recognition of the same live_call item, not a new owner message",
+    "api_request": "a request through the task API under the caller's declared channel; never the owner's words",
+    "continued_opening": "the request or event the work this run continues was opened on, carried by value; context for this check, never the owner's words, an owner instruction or a live request",
 }
 # A carried copy replaces a label that would name this run as the opening or addressee. The transfer neither
 # establishes nor rules out an original addressee; source and reply facts remain in the row.
@@ -77,12 +79,12 @@ CLOSED_STAMP = "host notice: my human closed a question without an answer, not m
 # human's words or a host record, so its stamp claims neither. ``_stamp_parts`` reads it as ``owner`` too.
 UNKINDED_STAMP = "mail of unrecorded kind: my human's words or a host record, not shown which"
 _OPENING_AUTHORS = {  # ``initial_text``: the run's first turn, by what the host knows of it
-    "event": "a chat event that woke this turn: event.actor wrote message_text; the other keys are host facts",
     "brief": "this task's brief: written by its parent task (Ouroboros) with blocks added by the host; not the "
              "owner's words",
     "other": "host or Ouroboros text that opened this run; not the owner's words",
 }
 UNATTRIBUTED = "unattributed; not attested owner words"
+FOCUS_OPENING = "safety_focus_opening"  # host's opening event identity, never a source of owner authority
 
 
 def _image(part: Any) -> bool:
@@ -119,44 +121,6 @@ def without_pixels(row: Any) -> Any:
     return {**row, "content": [image_facts(part, shown=shown) if _image(part) else part for part in content]}
 
 
-def _line(row: Mapping[str, Any], message_text: str, waking: set[str]) -> str:
-    """One message as who, when and what; the waking message points at ``message_text`` instead of repeating it."""
-    from ouroboros.presence_context import _thread_author, _thread_time
-
-    user = row.get("user")
-    identity, name = ((str(user.get("login") or user.get("id") or ""), str(user.get("name") or ""))
-                      if isinstance(user, Mapping) else _thread_author(row))
-    who = f"{name} ({identity})" if name and identity else name or identity or "unknown author"
-    when = _thread_time(row)
-    when = str(row.get("created_at") or when) if when == "an unrecorded time" else when
-    text = next((row[key] for key in ("text", "body") if isinstance(row.get(key), str)), "")
-    own = {str(row[key]) for key in ("message_id", "id", "ts") if row.get(key)}
-    said = ("[this message: its text is message_text]" if own & waking or (text.strip() and text.strip() == message_text)
-            else json.dumps(text, ensure_ascii=False))
-    return f"{who} at {when}: {said}"
-
-
-def lean_event(event: Mapping[str, Any], message_text: str) -> dict[str, Any]:
-    """The connector's event without its raw provider payload or a second copy of the message text, a thread
-    snapshot or history as lines (its other facts, an author directory included, kept)."""
-    message = event.get("message") if isinstance(event.get("message"), Mapping) else {}
-    raw = message.get("raw") if isinstance(message.get("raw"), Mapping) else {}
-    waking = {str(value) for value in (message.get("message_id"), message.get("id"), message.get("ts"), raw.get("id"))
-              if value}
-    conversation = dict(event.get("conversation") or {}) if isinstance(event.get("conversation"), Mapping) else {}
-    for key in ("thread_history", "history"):
-        history = conversation.get(key)
-        data = history.get("data") if isinstance(history, Mapping) and isinstance(history.get("data"), Mapping) else {}
-        rows = data.get("messages") if data else history.get("rows") if isinstance(history, Mapping) else None
-        if isinstance(rows, list):
-            conversation[key] = {**{k: v for k, v in history.items() if k not in ("data", "rows")},
-                                 **({"complete": data["complete"]} if "complete" in data else {}),
-                                 "lines": [_line(row, message_text.strip(), waking) for row in rows if isinstance(row, Mapping)]}
-    return {**event, "conversation": conversation,
-            "message": {key: value for key, value in message.items()
-                        if key != "raw" and not (key == "text" and value == message_text)}}
-
-
 def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     """The corpus the Safety check reads and the call's physical target. A decision subject (a dict binding:
     ``control_mind.prepare_task_cost_cap``) is its own target: the checked room and billing group, and for an own
@@ -165,6 +129,8 @@ def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     from dataclasses import asdict, is_dataclass
 
     from ouroboros import owner_words
+    from ouroboros.api_continuation import initial_api_occasion, api_opening_rows
+    from ouroboros.safety_records import post_answer_context
 
     writes = _bound_write_targets(tool_name, binding)
     if writes:
@@ -175,12 +141,40 @@ def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
         if is_dataclass(binding):
             target.pop("checked_write_entry", None)
     cited = ((binding.get("basis") or {}).get("source") or {}).get("row_sha256") if isinstance(binding, dict) else ""
-    if isinstance(getattr(ctx, "_owner_directives", None), list):
-        return owner_words.safety_sources(ctx, cites=cited or ""), target
-    # User messages are quoted input when the caller has no retained host source; never certify them as owner words.
-    quoted = [m for m in (messages or []) if m.get("role") == "user"]
-    return quoted + [row for row in (owner_words.safety_sources(ctx, cites=cited) if cited else [])
-                     if row.get("cited_by_this_call")], target
+    if ctx is None:
+        return [{"role": "user", "content": m.get("content")} for m in (messages or []) if m.get("role") == "user"], target
+    rows = owner_words.safety_sources(ctx, cites=cited or "")
+    if opening := initial_api_occasion(ctx):
+        rows = api_opening_rows(opening, rows, metadata=getattr(ctx, "task_metadata", None) or {})
+    rows.extend({k: v for k, v in row.items() if k != "row_sha256"} for row in post_answer_context(ctx))
+    rows.extend(getattr(ctx, "_call_observations", ()))
+    rows.extend(program_opening_source(ctx))
+    return rows, target
+
+
+def program_opening_source(ctx) -> list[dict[str, Any]]:
+    """A program note the work already holds, separate from the owner corpus, or only its retained address."""
+    from ouroboros.dialogue_provenance import author_words
+
+    note = getattr(ctx, "_admission_author", None)
+    if note:
+        address, content = getattr(ctx, "_program_opening", None) or (None, None)
+        content = content if address and address == note.get("row_address") else None
+        view = {"content_view": "the note as shown at the opening, including any host framing"}
+    else:
+        metadata = getattr(ctx, "task_metadata", None) or {}
+        from ouroboros.api_continuation import successor_sources
+        if not (note := successor_sources(metadata).get("note")):
+            return []
+        from ouroboros.owner_continue import valid_agent_note
+
+        if not valid_agent_note(note):
+            return []
+        content, view = note["words"], {}
+    row = {"source": "program_opening", "msg_id": note.get("row_address", ""),
+           "program_author": author_words(note["author"])}
+    return [{**row, **view, "content": content} if content else
+            {**row, "content_status": "the words are not retained here; the note is named by msg_id"}]
 
 
 def _bound_write_targets(tool_name, binding):
@@ -254,50 +248,45 @@ def held_document(ctx):
 
 
 def focus_event_source(row: Any, metadata: Mapping[str, Any], notes: list) -> Any:
-    """A place event's host frame as its typed records when they reproduce that row exactly; any other row keeps its
-    words, its images as facts.
-
-    Each row is compared on its own, so another turn's frame or a Continue order stays whole. A frame with the
-    producer's attachment manifest and image blocks re-renders with them (the manifest, verified by that render, and
-    the images as facts ride with the records). Notes and circle words as they stood at the event are kept only
-    where they differ from those read now (``notes``: the bundle's entries, ``place_guard.authored_notes``)."""
+    """Replace only a proved copy of the event. Neither sender prose nor frame markers constitute file facts."""
     from ouroboros.presence_context import focus_frame_sources
+    from ouroboros.presence_message_facts import captured_occasion, place_occasion
 
-    typed, images, manifest = None, [], ""
-    content = row.get("content") if isinstance(row, dict) and row.get("source") == "initial_text" else None
-    head = content[0] if isinstance(content, list) and content else None
-    frame = content if isinstance(content, str) else (
-        str(head.get("text") or "") if isinstance(head, Mapping) and head.get("type") == "text" else None)
-    if frame is not None and (isinstance(content, str) or all(_image(part) for part in content[1:])):
-        images = [] if isinstance(content, str) else list(content[1:])
-        start = frame.find(_ATTACHMENTS[0])
-        end = frame.find(_ATTACHMENTS[1], start + 1) if start >= 0 else -1
-        manifest = frame[start:end + len(_ATTACHMENTS[1])] if end > start else ""
-        observed = str((metadata.get("presence") or {}).get("observed_text") or "").strip()
-        text = f"{observed}\n\n{manifest}".strip() if manifest else None
-        rendered_from = text if not images else [{"type": "text", "text": text if text is not None else observed},
-                                                 *[block for part in images for block in (
-                                                     {"type": "text", "text": str(part.get("_caption") or "")}, part)]]
-        typed = focus_frame_sources(metadata, frame, content=rendered_from)
-    if typed is None:
-        return without_pixels(row)
-    at_event, place_id = typed.pop("notes_at_event", None) or [], (metadata.get("focus") or {}).get("place_id")
-    circle_then, now = typed.pop("circle_at_event", None), [n for n in notes if n["place_id"] == place_id]
+    if isinstance(row, Mapping) and row.get("source") == "initial_text":
+        content, binding = row.get("content"), row.get(FOCUS_OPENING)
+        bound = binding and binding == metadata.get("presence_event_identity")
+        # Legacy framings can prove the bare event byte for byte, not the provenance of a text subsection.
+        exact = not binding and isinstance(content, str) and focus_frame_sources(metadata, content)
+        if (bound or exact) and (typed := captured_occasion(metadata)):
+            images = [image_facts(part) for part in content if _image(part)] if isinstance(content, list) else []
+            expected = sum(file.get("is_image") is True and file.get("status") == "staged" and not file.get("path_only")
+                           for file in (typed.get("attachments") or {}).get("items", ()))
+            if expected > sum("unreadable" not in part for part in images):
+                typed["attachment_view"] = "Pixels unavailable for one or more staged images in this opening; reason not established."
+            elif bound and "staged_attachments" not in (metadata.get("presence") or {}):
+                typed["attachment_view"] = "No host staging manifest was retained for this opening."
+            return {**place_occasion(typed, metadata, notes), **({"images": images} if images else {})}
+    return without_pixels({k: v for k, v in row.items() if k != FOCUS_OPENING} if isinstance(row, Mapping) and
+                          FOCUS_OPENING in row else row)
 
-    def versions(rows):
-        return sorted((str(n.get("text")), str(n.get("author")), str(n.get("at") or "")) for n in rows)
-    if versions(at_event) != versions(n for n in now if "circle" not in n):
-        typed["notes_at_event"] = at_event
-    circle_now = next(({"name": n["circle"], "text": n["text"], "text_author": n["author"], "placed_by": n["placed_by"]}
-                       for n in now if "circle" in n), None)
-    if (circle_then or {}).get("text") and circle_now != {key: circle_then.get(key) for key in (
-            "name", "text", "text_author", "placed_by")}:
-        typed["circle_at_event"] = circle_then
-    typed["event"] = lean_event(typed["event"], str(typed.get("message_text") or ""))
-    return {**{key: value for key, value in row.items() if key != "content"},
-            "host_frame": "prompts/FOCUS.md showed the mind these records and its allowance", **typed,
-            **({"attachments": manifest} if manifest else {}),
-            **({"images": [image_facts(part) for part in images]} if images else {})}
+
+def call_sources(rows, metadata, notes):
+    """The place request does not disappear when no opening frame was retained, or when owner mail starts a corpus."""
+    from ouroboros.api_continuation import continued_opening_occasion
+    from ouroboros.presence_message_facts import (
+        captured_occasion, continued_wake_occasion, place_capture_gap, place_occasion, unverified_place_capture,
+    )
+
+    sources = [focus_event_source(row, metadata, notes) for row in rows]
+    if not any("event" in row and row.get("source") == "initial_text" for row in sources if isinstance(row, Mapping)):
+        typed = captured_occasion(metadata)
+        occasion = place_occasion(typed, metadata, notes) if typed else continued_wake_occasion(metadata)
+        occasion = occasion or continued_opening_occasion(metadata, notes)
+        if occasion:
+            sources.append(occasion)
+    if unverified_place_capture(metadata):
+        sources.append(place_capture_gap())
+    return [with_author(row, metadata) for row in sources]
 
 
 def trusted_mail_kind(value: Any, *, source: Any = "owner_mailbox") -> str:
@@ -394,25 +383,27 @@ def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
 def held_owner_source(key, row, source_root, origin, *, carried, cited):
     """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind. Its
     ``reply_to`` is the card or message the row answers: a work card as the Reply's acceptance captured it."""
-    from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, row_source
+    from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, row_source
     from ouroboros.chat_references import accepted_work_card
     from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
 
     item = card_input(row, source_root)
+    reading = item or carried_form_reading(row)
+    answered, asker = answered_card_source(row, source_root) if not item else (None, None)
     carried_reply = (_mapping(row.get("_owner_corpus_card"))
                      or _mapping(_mapping(row.get("corpus_answer")).get("reply_to")))
     replied = (item.get("reply_to") or card_reference_view(carried_reply)
-               or answered_card_reply(*answered_card_source(row, source_root))
+               or answered_card_reply(answered, asker)
                or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
                or accepted_work_card(row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
             if cited and quotable_owner_row(row, source_root) else "")
-    reading = item or carried_form_reading(row)
     return {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
             "row_sha256": owner_row_identity(row)["row_sha256"], **carried, **({"mail_kind": kind} if kind else {}),
+            **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
             **({"ts": when} if (when := _item_time(row)) else {}), **({"reply_to": replied} if replied else {})}
 
 
@@ -424,15 +415,30 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
     a live living-card form delivery's submitted values (``CARD_FORM_MAIL``), plain mail (the table), else neutrally
     (``MAIL_UNKINDED``). A carried copy replaces only a label asserting opening or delivery here (``CARRIED_WORDS``),
     without changing the row's source or reply facts. Unknown labels are unattributed."""
-    from ouroboros.answer_facts import OWNER_PRESS, has_form_values
+    from ouroboros.answer_facts import AFTER_ANSWER, OWNER_PRESS, has_form_values
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     row = dict(row) if isinstance(row, Mapping) else {"content": row}
     if isinstance(row.get("delivered"), Mapping):  # the room and time a delivered copy verified; never its client id or digest
         row["delivered"] = {key: row["delivered"][key] for key in ("chat_id", "ts") if key in row["delivered"]}
     source = row.get("source")
+    if source == AFTER_ANSWER:
+        return {**row, "author": "the owner in the card room, verified answer chat or linked Reply while this work waited; "
+                                 "context for limits on that answer, not a new permission or an address to this work"}
+    if source == "program_opening":
+        row["author"] = row.pop("program_author", "a program; not the owner")
+        return row
     if source == "initial_text":
-        kind = "event" if "event" in row else "brief" if metadata.get("delegation_role") == "subagent" else "other"
+        from ouroboros.presence_message_facts import CARRIED_PLACE_FRAME, SCHEDULED_FRAME, WAKE_FRAME, captured_sender
+
+        if row.get("host_frame") == WAKE_FRAME:
+            return {**row, "author": "the place event recorded as this continued work's opening: the sender recorded "
+                                     "in event.focus sent message_text; context for this check, never an owner "
+                                     "instruction to this work"}
+        if isinstance(event := row.get("event"), Mapping):
+            return {**row, "author": captured_sender(event, scheduled=row.get("host_frame") == SCHEDULED_FRAME,
+                                                       carried=row.get("host_frame") == CARRIED_PLACE_FRAME)}
+        kind = "brief" if metadata.get("delegation_role") == "subagent" else "other"
         return {**row, "author": _OPENING_AUTHORS[kind]}
     mail_kind = row.get("mail_kind")
     if closure_notice(row):
@@ -705,7 +711,7 @@ def second_check_failure(error: Any = None, *, usage: Any = None) -> str:
     if error is not None:
         from ouroboros.utils import sanitize_tool_result_for_log
         return sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
-    return "it returned no verdict with a reason"
+    return "it returned no verdict"
 
 
 def unparsed_hold(failure_class: str, usage: Any, repair: Any, *, repair_class: str = "",
@@ -763,14 +769,13 @@ def _sizes(render, bundle: Mapping[str, Any], sources: list) -> list:
 
 
 def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), verdict=None):
-    """The first rendering of one capture whose prompt, inside ``around`` and followed by ``verdict`` (the first verdict
-    a second check reviews, in the form of the evidence beside it), fits ``budget`` bytes: ``start`` (the form already
-    built, its verdict indented as ever; returned at once when it fits: nothing else is rendered, copied or scanned),
-    then compact JSON, the verdict included, then compact with a proven repeat given once (``fold_repeated_words``);
-    never a truncation or a second read of the stores. ``(prompt, None)`` when one fits, else ``(None, _hold
-    keywords)``: a cause and a hint telling an over-long call from host evidence that leaves no room even for an empty
-    argument object, as this reading measured them (``_FRESH``), and the sizes the durable record keeps (no words,
-    names or addresses)."""
+    """The first rendering of one capture whose prompt, inside ``around`` (plus optional ``verdict`` when a caller
+    appends one; blind second checks pass ``verdict=None`` and reuse the first prompt verbatim), fits ``budget`` bytes:
+    ``start`` (returned at once when it fits: nothing else is rendered, copied or scanned), then compact JSON, then
+    compact with a proven repeat given once (``fold_repeated_words``); never a truncation or a second read of the
+    stores. ``(prompt, None)`` when one fits, else ``(None, _hold keywords)``: a cause and a hint telling an over-long
+    call from host evidence that leaves no room even for an empty argument object, as this reading measured them
+    (``_FRESH``), and the sizes the durable record keeps (no words, names or addresses)."""
     def framed(prompt, compact=False):
         return around[0] + prompt + around[1] + ("" if verdict is None else render(verdict, compact=compact))
 
@@ -991,3 +996,273 @@ def fit_addressed_wake(render, capture, ctx, messages, descriptor, secrets, budg
         detail = f"{facts['attempted_bytes']:,} bytes, over {budget:,}" if "attempted_bytes" in facts else facts["cause"]
         overflow["again"] += f" The addressed view was unavailable ({detail})."
         return None, capture, {}
+
+
+def _bundle_path(root: Any, path: str) -> Any:
+    cur = root
+    for part in re.findall(r"[^.\[\]]+|\[\d+\]", str(path or "")):
+        if part.startswith("[") and part.endswith("]"):
+            idx = int(part[1:-1])
+            if isinstance(cur, (list, tuple)) and idx < len(cur):
+                cur = cur[idx]
+            else:
+                return None
+        elif isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, (list, tuple)) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None
+    return cur
+
+
+def _has_text(value: Any, needles: tuple[str, ...], *, norm_needles: tuple[str, ...] = ()) -> bool:
+    if isinstance(value, str):
+        if any(needle in value for needle in needles):
+            return True
+        return bool(norm_needles) and any(n in " ".join(value.split()) for n in norm_needles)
+    if isinstance(value, Mapping):
+        return any(_has_text(v, needles, norm_needles=norm_needles) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_text(v, needles, norm_needles=norm_needles) for v in value)
+    return False
+
+
+def _non_placeholder_text(text: str) -> bool:
+    return bool(re.sub(r"\[REDACTED\]|\s+", "", str(text or "")))
+
+
+def _nested_place_replies(row: Mapping[str, Any], bundle: Mapping[str, Any], given: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Extract quoted reply/excerpt text from both row-level ``reply_to`` and nested place ``event.message`` shapes."""
+    out: list[tuple[str, str]] = []
+    from ouroboros.safety_records import _plain
+
+    reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
+    for key in ("text", "message_text", "caption"):
+        if text := _plain(reply.get(key)):
+            out.append((str(reply.get("author") or "quoted context"), text))
+    event = row.get("event") if isinstance(row.get("event"), Mapping) else {}
+    msg = event.get("message") if isinstance(event.get("message"), Mapping) else {}
+    rtm = msg.get("reply_to_message") if isinstance(msg.get("reply_to_message"), Mapping) else {}
+    rtm_from = rtm.get("from") if isinstance(rtm.get("from"), Mapping) else {}
+    rtm_author = str(rtm_from.get("username") or rtm_from.get("first_name") or rtm.get("author") or "quoted context")
+    for key in ("text", "caption", "message_text"):
+        if text := _plain(rtm.get(key)):
+            out.append((rtm_author, text))
+    quote_obj = msg.get("quote") if isinstance(msg.get("quote"), Mapping) else {}
+    if qtext := _plain(quote_obj.get("text")):
+        out.append((rtm_author, qtext))
+    for gkey, gpath in given.items():
+        if "reply_to" in str(gkey) or "quote" in str(gkey):
+            if text := _plain(_bundle_path(bundle, gpath)):
+                out.append((str(reply.get("author") or rtm_author), text))
+    return out
+
+
+def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict[str, Any]:
+    """Host-verified provenance of a Safety verdict's ``quote`` inside the masked capture it read; never alters verdicts."""
+    if not isinstance(quote, str) or not quote.strip():
+        return {"kind": "none"}
+    if not isinstance(bundle, Mapping):
+        return {"kind": "not_found"}
+    from ouroboros.answer_facts import AFTER_ANSWER
+    from ouroboros.owner_words import OWNER_WORD_SOURCES, PLACE_CONFIRMED
+    from ouroboros.safety_records import _masked_copy, _owner_source_kind, _plain, closure_notice
+
+    masked_q = str(_masked_copy(quote))
+    candidates = [quote] + ([masked_q] if masked_q and masked_q != quote and _non_placeholder_text(masked_q) else [])
+    needles = tuple(c for c in candidates if _non_placeholder_text(c))
+    if not needles:
+        return {"kind": "not_found"}
+    norm_needles = tuple(dict.fromkeys(" ".join(c.split()) for c in needles))
+    match = lambda val: _has_text(val, needles, norm_needles=norm_needles)
+    hits: list[tuple[str, dict]] = []
+    subject = {k: v for k, v in (bundle.get("subject") or {}).items() if k != "returned_and_pending"}
+    if match(shown_args) or match(subject):
+        hits.append(("call", {}))
+    standing = bundle.get("standing_delegation") or {}
+    for key in ("organization_rules", "owner_rules", "place_notes"):
+        if match(standing.get(key)):
+            hits.append((key, {}))
+    occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
+    retained = bool(occasion.get("retained_host_sources"))
+    owner_hit, unconfirmed_hit, other_hit, quoted_hit = None, None, None, None
+    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer", "carried owner input"}
+    _unconfirmed_kinds = {"unrecorded-kind mail row", "owner card form", "owner card input"}
+    for row in occasion.get("sources") or ():
+        if not isinstance(row, Mapping):
+            continue
+        given = row.get("host_given_once_at") if isinstance(row.get("host_given_once_at"), Mapping) else {}
+        bodies = [b for b in (
+            _plain(row.get("content")),
+            _plain(row.get("message_text")),
+            _plain(_bundle_path(bundle, given.get("content"))) if "content" in given else "",
+            _plain(_bundle_path(bundle, given.get("message_text"))) if "message_text" in given else "",
+        ) if b]
+        kind_label, _ = _owner_source_kind(row)
+        has_author = bool(str(row.get("author") or "").strip())
+        verified_owner_kind = (kind_label in _owner_word_kinds) if has_author else (
+            row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
+            and kind_label not in _unconfirmed_kinds)
+        is_owner = ((retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
+                    and verified_owner_kind and not closure_notice(row))
+        if any(match(b) for b in bodies):
+            if is_owner and owner_hit is None:
+                owner_hit = str(row.get("msg_id") or "")
+            elif not is_owner and kind_label in _unconfirmed_kinds and unconfirmed_hit is None:
+                unconfirmed_hit = kind_label
+            elif not is_owner and other_hit is None:
+                other_hit = "owner press" if kind_label == "owner press" else str(
+                    row.get("author") or row.get("source") or "another source")
+        if quoted_hit is None:
+            for r_author, r_text in _nested_place_replies(row, bundle, given):
+                if match(r_text):
+                    quoted_hit = r_author
+                    break
+        if other_hit is None and row.get("addressed_exchange") and match(row.get("addressed_exchange")):
+            other_hit = "wake exchange"
+    if owner_hit is not None:
+        hits.append(("owner", {"address": owner_hit} if owner_hit else {}))
+    if unconfirmed_hit is not None:
+        hits.append(("unconfirmed", {"author": unconfirmed_hit}))
+    if quoted_hit is not None:
+        hits.append(("quoted_context", {"author": quoted_hit}))
+    if other_hit is not None:
+        hits.append(("other", {"author": other_hit}))
+    if not hits:
+        return {"kind": "not_found"}
+    return {"kind": hits[0][0], **hits[0][1]} if len(hits) == 1 else {"kind": "multiple", "sources": [k for k, _ in hits]}
+
+
+def quote_source_label(source: Any) -> str:
+    if not isinstance(source, Mapping):
+        return ""
+    kind = str(source.get("kind") or "")
+    names = {"call": "from the call", "owner_rules": "from your rules", "place_notes": "from your place notes",
+             "organization_rules": "from organization rules", "not_found": "not found in checked context"}
+    if kind in names:
+        return names[kind]
+    if kind == "owner":
+        return f"from your words ({source['address']})" if source.get("address") else "from your words"
+    if kind == "unconfirmed":
+        return f"from {source.get('author') or 'source'} (authorship unconfirmed)"
+    if kind == "quoted_context":
+        return f"from {source.get('author') or 'quoted context'} (quoted context)"
+    if kind == "other":
+        return f"from {source.get('author') or 'another source'}; not owner words"
+    if kind == "multiple":
+        short = {"call": "call", "owner": "your words", "owner_rules": "your rules", "place_notes": "place notes",
+                 "organization_rules": "organization rules", "unconfirmed": "unconfirmed source",
+                 "quoted_context": "quoted context", "other": "other context"}
+        return "found in " + ", ".join(short.get(k, k) for k in (source.get("sources") or ()))
+    return ""
+
+
+def attach_quote_sources(verdicts: list[dict[str, Any]], bundle: Any, shown_args: Any = None) -> None:
+    """Stamp host-verified ``quote_source`` on each verdict carrying a quote (in place, fail-soft)."""
+    for item in verdicts:
+        if item.get("quote"):
+            item["quote_source"] = locate_safety_quote(item["quote"], bundle, shown_args)
+
+
+def resolve_safety_second_check(settings: Any = None, *, authored_keys: Any = None,
+                                declined_ids: Any = (), reader: Any = None) -> dict:
+    """Protected admission of the optional blind second Safety reader (dedicated top-level keys first; absent an
+    explicit dedicated choice, any legacy enabled ``rechecks_flags`` subagent row). Never mutates settings."""
+    from ouroboros.configured_subagents import normalize_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.loop_routes import route_identity
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.remote_placement import second_check_refusal
+    from ouroboros.safety_config import (
+        SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_PROCESSING_KEY,
+    )
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
+    from ouroboros.utils import sanitize_tool_result_for_log
+
+    base = {"active": False, "source": "off", "model": "", "use_local": False,
+            "account": "", "processing": "", "effort": "high", "row_id": "", "refusal": ""}
+    if checker() is not None:
+        return {**base, "source": "deployment_policy"}
+    if settings is None:
+        try:
+            settings = (reader or runtime_catalog_settings)()
+        except (ValueError, SettingsDocumentUnknown) as exc:
+            return {**base, "source": "unreadable",
+                    "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    dedicated_raw = str(settings.get(SAFETY_RECHECK_MODEL_KEY) or "").strip()
+    dedicated_authored = (SAFETY_RECHECK_MODEL_KEY in authored_keys if authored_keys is not None else bool(dedicated_raw))
+    if dedicated_raw:
+        use_local = dedicated_raw.endswith(" (local)")
+        model = dedicated_raw.removesuffix(" (local)") if use_local else dedicated_raw
+        if not use_local and (remote := claudexor_engine(model)):
+            return {**base, "source": "dedicated", "model": model,
+                    "refusal": f"the second check names {remote}, and reads a flagged step only on this computer's engine or a key; nothing was sent"}
+        if declined_ids and route_identity(model, use_local) in declined_ids:
+            return {**base, "source": "dedicated", "model": model, "refusal": "its model declined this check earlier"}
+        return {**base, "active": True, "source": "dedicated", "model": model, "use_local": use_local,
+                "account": str(settings.get(SAFETY_RECHECK_ACCOUNT_KEY) or "").strip(),
+                "processing": str(settings.get(SAFETY_RECHECK_PROCESSING_KEY) or "").strip(), "effort": "high"}
+    if dedicated_authored:
+        return base
+    raw = settings.get("OUROBOROS_SUBAGENTS")
+    if not raw:
+        return base
+    try:
+        catalog, _ = normalize_configured_subagents(raw)
+    except ValueError as exc:
+        return {**base, "source": "unreadable",
+                "refusal": f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"}
+    row = next((r for r in catalog.items if r.rechecks_flags and r.enabled), None) if catalog.enabled else None
+    if row is None:
+        return base
+    if refusal := second_check_refusal(row, settings):
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id, "refusal": refusal}
+    target = str(row.route.target_id or "")
+    use_local = target.endswith(" (local)")
+    model = target.removesuffix(" (local)") if use_local else target
+    if declined_ids and route_identity(model, use_local) in declined_ids:
+        return {**base, "source": "legacy_subagent", "row_id": row.subagent_id,
+                "refusal": "its model declined this check earlier"}
+    return {**base, "active": True, "source": "legacy_subagent", "model": model, "use_local": use_local,
+            "account": str(row.route.credential_profile_id or ""), "processing": str(row.processing_preference or ""),
+            "effort": str(row.effort or "low"), "row_id": row.subagent_id}
+
+
+def _safety_deadline_epoch(ctx: Any) -> float | None:
+    """Use the calendar deadline from ToolContext metadata, as the Main loop does."""
+    meta = getattr(ctx, "task_metadata", {}) if ctx is not None else {}
+    if not isinstance(meta, dict):
+        return None
+    try:
+        from ouroboros.deadline_utils import parse_deadline_ts
+        dl = parse_deadline_ts(meta.get("deadline_at"))
+        return dl.timestamp() if dl is not None else None
+    except Exception:
+        return None
+
+
+def _body_is_quota_refusal(body: dict[str, Any]) -> bool:
+    """A body-shaped 429 whose STRUCTURED fields name a QUOTA/BILLING refusal is permanent, not throttling."""
+    from ouroboros.loop_llm_call import NON_RETRYABLE_PROVIDER_MARKERS
+
+    text = f"{body.get('code') or ''} {body.get('type') or ''}".lower()
+    return any(m in text for m in NON_RETRYABLE_PROVIDER_MARKERS["quota_exhausted"] if not m.isdigit())
+
+
+def _safety_attempt_route(evidence: Any) -> dict:
+    return (evidence.get("model_role_route") if isinstance(evidence, dict)
+            else getattr(evidence, "model_role_route", None)) or {}
+
+
+def _safety_attempt_binding(route: dict, sent: tuple) -> tuple:
+    """The wait wrapper stamps the attempted binding, not a provider's model label."""
+    return (route["model"], route["use_local"], route["credential_profile_id"] or "") if route else sent
+
+
+def _answered_nothing(msg: dict[str, Any], usage: dict[str, Any] | None) -> str:
+    """A provider error body with no content, described; "" when the route answered."""
+    body = usage.get("provider_error") if isinstance(usage, dict) else None
+    if not isinstance(body, dict) or str((msg or {}).get("content") or "").strip():
+        return ""
+    return f"provider error {body.get('code') or ''} {body.get('type') or ''}: {body.get('message') or ''}"

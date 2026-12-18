@@ -117,7 +117,7 @@ export function reconcilePortalNotes(feed, scope = feed) {
 
 /** A root's Turn into project door in its form: its words, or beside its card's standing subagent map (task_map.js)
  *  the shared Projects glyph alone, named by those words, which are also its tooltip (ui.css .btn-glyph), so the root's
- *  commands keep one row beside the fork. A conversion in flight says so in either. */
+ *  commands keep one row at the end of its band. A conversion in flight says so in either. */
 export function paintConvertDoor(record) {
     const btn = record?.turnProjectBtn;
     if (!btn) return false;

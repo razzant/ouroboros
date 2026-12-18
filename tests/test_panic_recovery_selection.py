@@ -782,7 +782,6 @@ def test_late_close_census_keeps_the_continued_work_and_both_stop_targets(recove
 
     # This second late Pause vouches for the predecessor, but its deadline fact does not carry identity.
     late_pause(original)
-    clock[0] = edge + 60
     store_read, identity_reads = task_results.load_task_result, []
 
     def read_record(root, task_id, **kwargs):
@@ -793,13 +792,18 @@ def test_late_close_census_keeps_the_continued_work_and_both_stop_targets(recove
 
     monkeypatch.delitem(work_projection._RESULTS, str(gateway.root.resolve()), raising=False)
     monkeypatch.setattr(task_results, "load_task_result", read_record)
-    state = read_state(gateway)
-    assert identity_reads
-    assert {row["activity_id"] for row in state["active_chat_activities"]} == {original, answered}
-    work = read_work(state)
-    assert work["members"]["states"][original]["because"][0]["code"] == "deadline_expired"
-    assert not state["works_complete"] and not work["confirmed"]
-    assert work["gaps"] == [{"reason": "episode_record_unavailable", "task_id": original}]
+    # Only the reason changes at expiry. Let the second poll retry the failed read itself.
+    for offset, expired in ((59, False), (60, True)):
+        clock[0] = edge + offset
+        identity_reads.clear()
+        state = read_state(gateway)
+        assert identity_reads
+        assert {row["activity_id"] for row in state["active_chat_activities"]} == {original, answered}
+        work = read_work(state)
+        reason = work["members"]["states"][original]["because"][0]["code"]
+        assert (reason == "deadline_expired") is expired
+        assert not state["works_complete"] and not work["confirmed"]
+        assert work["gaps"] == [{"reason": "episode_record_unavailable", "task_id": original}]
 
 
 @pytest.mark.parametrize("middle_bound", [False, True], ids=["unbound", "middle-bound"])

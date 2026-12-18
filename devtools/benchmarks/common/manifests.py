@@ -52,6 +52,11 @@ CAMPAIGN_FATAL_PROVENANCE_REASONS = frozenset({
     "seed_head_unreadable",
 })
 
+# The optional Second check is disk-authored. Keep this module usable without the runtime package.
+SAFETY_RECHECK_MODEL = "OUROBOROS_MODEL_SAFETY_RECHECK"
+SAFETY_RECHECK_OPTIONS = ("OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING")
+SAFETY_RECHECK_KEYS = (SAFETY_RECHECK_MODEL, *SAFETY_RECHECK_OPTIONS)
+
 # Non-secret role routing/options, not model IDs. Keep these in the manifest
 # vocabulary without parsing their JSON values as comma-separated model lists.
 MODEL_ROUTE_OPTION_KEYS = (
@@ -59,6 +64,7 @@ MODEL_ROUTE_OPTION_KEYS = (
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+    *SAFETY_RECHECK_OPTIONS,
 )
 
 # Active projection used by every NEW run manifest and preflight. Heavy is not an
@@ -67,6 +73,7 @@ ACTIVE_MODEL_SLOT_KEYS = (
     "OUROBOROS_MODEL",
     "OUROBOROS_MODEL_LIGHT",
     "OUROBOROS_MODEL_SAFETY",
+    SAFETY_RECHECK_MODEL,
     "OUROBOROS_MODEL_VISION",
     "OUROBOROS_MODEL_CONSCIOUSNESS",
     "OUROBOROS_MODEL_FALLBACKS",
@@ -465,7 +472,7 @@ def model_slot_snapshot(settings_path: pathlib.Path | None = None, *,
             settings = {}
     slots: dict[str, str] = {}
     for key in ACTIVE_MODEL_SLOT_KEYS:
-        value = os.environ.get(key) if env_overrides else None
+        value = os.environ.get(key) if env_overrides and key not in SAFETY_RECHECK_KEYS else None
         if value is None:
             value = settings.get(key)
         if value not in (None, ""):

@@ -13,7 +13,8 @@ import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/mode
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
-import { STALE_DISCARD, forgetSettingRows, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
+import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
+import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
 import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from '../modules/local_model_status.js';
 import { applyPayload, EXCLUDE_SELECTOR, flushMisses, pendingMisses } from '../modules/i18n.js';
@@ -68,6 +69,12 @@ function fakeServer(routes, values = {}) {
             const structure = typeof value === 'object' && value !== null;
             changes[key] = structure ? { withheld: 'structure', token: token(key) } : { old: server.values[key], new: value, token: token(key) };
             server.values[key] = structuredClone(role && maps.includes(key) ? { ...server.values[key], ...value } : value);
+            // config.retained_tier_fact reads the new scoped entry before filling other roles from the old tier.
+            const retained = server.meta?.retained_tier;
+            if (retained && role && key === MODEL_PROCESSING_PREFERENCES_KEY) {
+                server.meta = { ...server.meta, retained_tier: { ...retained, launch: { ...retained.launch, ...value },
+                    chosen: [...new Set([...(retained.chosen || []), role])] } };
+            }
         }
         return response({ ok: true, status: 'saved', changes });
     };
@@ -928,9 +935,15 @@ test('a role\'s Save sends one guarded request through its owner or generic writ
             assert.deepEqual(precondition, Object.fromEntries(Object.keys(settings).map(key => [key, before._meta.tokens[key]])), slot);
         }
     }
-    // Every key of the checker has a role that writes it here (the roster is the Agents page's).
+    // Every key of the checker has a role that writes it here (the roster is the Agents page's,
+    // and Second check has its own page under Permissions and checks › Second check).
     const written = ['main', 'light', 'safety'].flatMap((slot) => Object.keys(roleBody(VALUES, entryOf(slot))));
-    assert.deepEqual(SAFETY_MODEL_KEYS.filter((key) => !written.includes(key)), ['OUROBOROS_SUBAGENTS']);
+    assert.deepEqual(SAFETY_MODEL_KEYS.filter((key) => !written.includes(key)), [
+        'OUROBOROS_MODEL_SAFETY_RECHECK',
+        'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT',
+        'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING',
+        'OUROBOROS_SUBAGENTS',
+    ]);
     // A map whose change reaches another role's entry is the checker's, whatever its fallbacks' entry does.
     const read = { [MODEL_CONTEXT_KEY]: { light: 64000, fallback: [0, 128000] } };
     assert.deepEqual([{ light: 64000, fallback: [128000, 0] }, { light: 0, fallback: [128000, 0] }, { light: 64000 }]
@@ -943,7 +956,7 @@ test('a role\'s Save sends one guarded request through its owner or generic writ
         assert.ok(row.keys.every((key) => SAFETY_MODEL_KEYS.includes(key)), `${row.id}: checker keys stand in rows of their own`);
         assert.equal(row.writer, 'checker', row.id);
     }
-    const source = readFileSync(new URL('../modules/model_roles.js', import.meta.url), 'utf8');
+    const source = readFileSync(new URL('../modules/settings_models.js', import.meta.url), 'utf8');
     assert.doesNotMatch(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''), /saveSettings\(|saveCheckerSettings\(|\/api\/owner\//);
     assert.match(source, /writeModelKeys\(path, body, fresh/, 'the queue belongs to the mounted editor path');
 });
@@ -1151,6 +1164,25 @@ test('Web search retains a routed draft that no longer fits the source saved els
         ['auto', 'anthropic::claude-new', false], 'Auto can use the explicitly routed model; only Model lands');
 });
 
+test('Web search saves a later Source change without respelling the just-saved Anthropic model', async (t) => {
+    const backend = 'OUROBOROS_WEBSEARCH_BACKEND', modelKey = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [backend]: 'anthropic' } });
+    const [source, model, save] = ['#s-websearch-source', '#s-websearch-model', '[data-editor-save]'].map(selector => page.container.querySelector(selector));
+    model.value = 'claude-new';
+    await model.fire('input', { target: model });
+    const reply = holdNext(page, 'POST');
+    const first = page.press(save);
+    await settle();
+    source.value = 'auto';
+    await source.fire('change', { target: source });
+    reply.resolve();
+    await first;
+    assert.equal(page.handle.unsaved(), true);
+    await page.press(save);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [modelKey]: 'anthropic::claude-new' }, { [backend]: 'auto' }]);
+    assert.equal(page.server.values[modelKey], 'anthropic::claude-new');
+});
+
 test('Web search retains a new Source if the model saved elsewhere needs a different source', async (t) => {
     const backend = 'OUROBOROS_WEBSEARCH_BACKEND', selected = 'OUROBOROS_WEBSEARCH_MODEL';
     const page = await open(t, 'models/role/websearch');
@@ -1178,6 +1210,25 @@ test('Web search does not turn the built-in DeepSeek Key choice into a model cle
     await page.press(page.container.querySelector('[data-editor-save]'));
     assert.deepEqual(page.server.posts, []);
     assert.deepEqual([key.value, page.server.values[selected], page.handle.unsaved()], ['api:deepseek', 'deepseek@team::', true]);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /Not saved.*another device/);
+});
+
+test('an Auto model clear cannot settle a lost DeepSeek key Save, including on a comparison-equal retry', async (t) => {
+    const backend = 'OUROBOROS_WEBSEARCH_BACKEND', model = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [backend]: 'deepseek', [model]: 'deepseek@team::', DEEPSEEK_API_KEY: 'test-key' } });
+    const key = page.container.querySelector('#s-websearch-key');
+    key.value = 'api:deepseek';
+    await key.fire('change', { target: key });
+    page.server.answers.push(() => {
+        Object.assign(page.server.values, { [backend]: 'auto', [model]: '' });
+        Object.assign(page.server.tokens, { [backend]: 1, [model]: 1 });
+        return response({ error: 'reply lost' }, 502);
+    });
+    const save = () => page.press(page.container.querySelector('[data-editor-save]'));
+    await save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    await save();
+    assert.deepEqual([page.server.posts.length, key.value, page.handle.unsaved()], [1, 'api:deepseek', true]);
     assert.match(page.container.querySelector('[data-editor-result]').textContent, /Not saved.*another device/);
 });
 
@@ -1365,15 +1416,16 @@ test('Web search opened cold follows the first read that lands, whoever made it,
     t.after(() => handle.unmount());
     await settle();
     const [source, model, save] = ['#s-websearch-source', '#s-websearch-model', '[data-editor-save]'].map((selector) => container.querySelector(selector));
-    const preview = container.querySelector('[data-websearch-preview]');
+    const [status, retry] = container.querySelector('[data-models-reading]').children;
     const facts = () => [source.value || '', model.value || '', source.disabled, model.disabled, save.disabled];
-    assert.equal(reads.count(), 2, 'the page made its own read after the neighbour\'s');
-    await reads.answer(1, false);
-    assert.deepEqual([...facts(), preview.textContent], ['', '', true, true, true, 'Could not be read'], 'its own read failed and nothing was read');
-    await reads.answer(0);
+    assert.equal(reads.count(), 1, 'the page joined the neighbour’s read');
+    assert.equal(status.textContent, 'Reading…');
+    await reads.answer(0, false);
     await neighbour;
-    await settle();
-    assert.deepEqual(facts(), ['openai', 'gpt-5.2', false, false, false], 'the open form takes the read that landed and unlocks');
+    assert.deepEqual([...facts(), status.textContent, retry.hidden], ['', '', true, true, true, 'Could not be read', false]);
+    await retry.fire('click', { target: retry });
+    await reads.answer(1);
+    assert.deepEqual(facts(), ['openai', 'gpt-5.2', false, false, false], 'Retry takes a fresh read and unlocks the form');
     // The person types; a later read with another stored model leaves the typed choice as it is.
     model.value = 'gpt-6';
     await model.fire('input', { target: model });
@@ -2603,7 +2655,8 @@ test('two windows: a new Main model saved here never takes a tier set elsewhere 
     await page.type('gpt-next');
     page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { consciousness: 'economy', main: 'ultrafast' });
     await page.save();
-    assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'nothing is sent on a binding this page did not show');
+    assert.equal(page.server.checker.length, 1, 'the first conditional write is refused, without retry on the new tier');
+    assert.equal(page.server.checker[0].precondition[MODEL_PROCESSING_PREFERENCES_KEY], `${MODEL_PROCESSING_PREFERENCES_KEY}@0`);
     assert.match(page.result(), /^Not saved\. Main's processing is Ultrafast now, set on another device\./);
     assert.equal(page.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-main');
     // Another window saved an unrelated setting: the model is written, standing on Main's whole binding.
@@ -2614,6 +2667,53 @@ test('two windows: a new Main model saved here never takes a tier set elsewhere 
     const sent = [...other.server.checker, ...other.server.posts].find((post) => 'OUROBOROS_MODEL' in post.settings);
     assert.deepEqual(Object.keys(sent.precondition).sort(), ['OUROBOROS_MODEL', MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, 'USE_LOCAL_MAIN'].sort());
     assert.equal(other.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-next');
+});
+
+test('Main’s guarded POST goes immediately, then merges a compatible sibling edit after one definite conflict', async (t) => {
+    const main = 'OUROBOROS_MODEL', path = '/api/owner/safety-model';
+    const page = await mainPage(t);
+    await page.type('gpt-next');
+    const reads = gatedReads(page.routes), locked = page.routes.get(path);
+    page.routes.set(path, (url, init) => {
+        if (!page.server.checker.length) page.elsewhere(MODEL_ACCOUNTS_KEY, { ...VALUES[MODEL_ACCOUNTS_KEY], vision: 'new-vision-pin' });
+        return locked(url, init);
+    });
+    await page.save();
+    assert.equal(page.server.checker.length, 1, 'Main sends while the comparison GET is still held');
+    assert.equal(page.server.checker[0].precondition[MODEL_ACCOUNTS_KEY], `${MODEL_ACCOUNTS_KEY}@0`);
+    assert.equal(page.server.values[main], VALUES[main]);
+    assert.equal(reads.count(), 1, 'one comparison after a proven no-write conflict');
+    await page.type('gpt-typed-later');
+    await reads.answer(0);
+    assert.equal(page.server.checker.length, 2);
+    assert.equal(page.server.checker[1].precondition[MODEL_ACCOUNTS_KEY], `${MODEL_ACCOUNTS_KEY}@1`);
+    assert.deepEqual(page.server.checker[1].settings, { [main]: 'claudexor::codex=gpt-next' });
+    assert.deepEqual(page.server.values[MODEL_ACCOUNTS_KEY], { ...VALUES[MODEL_ACCOUNTS_KEY], vision: 'new-vision-pin' });
+    assert.match(page.result(), /^Saved.*Changes made since are not saved yet/);
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'gpt-typed-later');
+    await reads.answer(1);
+});
+
+test('Main can reverse a choice its comparison found already saved before the display reads back', async (t) => {
+    const main = 'OUROBOROS_MODEL';
+    const page = await mainPage(t);
+    await page.type('gpt-other');
+    page.elsewhere(main, 'claudexor::codex=gpt-other');
+    const reads = gatedReads(page.routes);
+    await page.save();
+    await reads.answer(0);
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(page.server.checker.length, 1, 'its original token refused, and fresh comparison proved the choice already present');
+    assert.equal(settingsReadSnapshot()[main], VALUES[main]);
+    await page.type('gpt-main');
+    await page.save();
+    assert.equal(reads.count(), 3, 'the displayed original value is not accepted as a no-op');
+    await reads.answer(2);
+    assert.equal(page.server.checker.length, 2);
+    assert.equal(page.server.checker[1].precondition[main], `${main}@1`);
+    assert.equal(page.server.values[main], VALUES[main]);
+    await reads.answer(1);
+    await reads.answer(3);
 });
 
 /* Beside a kept old tier (a document with the retired global tier and no role map of its own: its reader fills that tier
@@ -2637,7 +2737,7 @@ const lightPost = (page) => [...page.server.checker, ...page.server.posts].find(
 test('typing during Light Save follows the retained-tier write receipt, never another tab’s GET (#3345)', async (t) => {
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT';
     const endpoint = '/api/owner/safety-model';
-    for (const edge of ['second model', 'saved empty model', 'explicit Default', 'missing token', 'another tab']) {
+    for (const edge of ['second model', 'after receipt', 'saved empty model', 'explicit Default', 'missing token', 'another tab']) {
         const clearing = edge === 'saved empty model';
         const page = await retainedLight(t, clearing ? 'claudexor::codex=gpt-old' : '');
         const model = page.container.querySelector('[data-model-role-model]');
@@ -2665,7 +2765,7 @@ test('typing during Light Save follows the retained-tier write receipt, never an
         const savedFirst = first ? `claudexor::codex=${first}` : '';
         assert.deepEqual(page.server.checker[0].settings, { [light]: savedFirst }, 'no tier map was sent');
         assert.equal(page.server.values[light], savedFirst, edge);
-        await page.type('gpt-second');
+        if (edge !== 'after receipt') await page.type('gpt-second');
         if (edge === 'explicit Default') await pickTier(page, '');
         if (edge === 'another tab') {
             const route = page.routes.get('/api/settings');
@@ -2683,11 +2783,18 @@ test('typing during Light Save follows the retained-tier write receipt, never an
             await late;
             assert.notEqual(settingsSnapshot()._meta.tokens[tiers], token, 'the late GET did not displace the newer read');
         }
+        const restore = edge === 'after receipt' ? failReads(page) : null;
         reply.resolve();
         await settle();
+        if (restore) {
+            assert.match(page.result(), /^Saved/);
+            assert.equal(settingsReadSnapshot()._meta.tokens[tiers], `${tiers}@0`, 'no full read has returned yet');
+            await page.type('gpt-second');
+            restore();
+        }
         assert.strictEqual(page.container.querySelector('[data-model-role-model]'), model, edge);
         assert.deepEqual([model.value, page.handle.unsaved()], ['gpt-second', true], edge);
-        assert.match(page.result(), /Changes made since are not saved yet/);
+        assert.match(page.result(), restore ? /^Not saved yet/ : /Changes made since are not saved yet/);
         await page.save();
         if (edge === 'missing token' || edge === 'another tab') {
             assert.match(page.result(), /^Not saved\. Processing tiers changed on another device\./, edge);
@@ -2787,6 +2894,7 @@ test('Main changes model and explicitly picks Default in one save, including fro
         await page.type('gpt-next');
         await page.save();
         assert.match(page.result(), /^Saved/);
+        assert.equal(shownTier(page)[0], '', 'the fresh read still shows the chosen Default');
         assert.deepEqual(page.server.posts, []);
         assert.equal(page.server.wire[0].role_options, 'main');
         assert.deepEqual(page.server.checker.map(({ settings }) => settings),
@@ -2813,7 +2921,29 @@ test('a lost combined Main save is not confirmed from a read matching only its m
     assert.equal(requests.length, 1);
     assert.equal(requests[0].role_options, 'main');
     assert.deepEqual(requests[0].settings, { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } });
-    assert.match(page.result(), /^Not confirmed/);
+    assert.match(page.result(), /^Save not confirmed/);
+});
+
+test('a lost Main route Save can include an already-stored tier without moving its map token', async (t) => {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, path = '/api/owner/safety-model';
+    const page = await mainPage(t, { [tiers]: { main: 'standard' } });
+    const write = page.routes.get(path);
+    page.routes.set(path, async (url, init) => {
+        assert.equal((await write(url, init)).ok, true);
+        // The real writer leaves a saved Standard's token and receipt untouched on Standard → Standard.
+        page.server.tokens[tiers] = 0;
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.type('gpt-next');
+    await pickTier(page, '');
+    await pickTier(page, 'standard');
+    await page.save();
+    assert.deepEqual(page.server.checker.map(({ settings }) => settings), [
+        { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [tiers]: { main: 'standard' } },
+    ]);
+    assert.equal(settingsReadSnapshot()._meta.tokens[tiers], `${tiers}@0`);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.equal(page.handle.unsaved(), false);
 });
 
 test('choosing the launch tier again still authors the map while the legacy global tier is kept', async (t) => {
@@ -2859,7 +2989,7 @@ test('a kept old tier: a lost equal tier save requires positive storage evidence
         assert.equal(attempts.length, 1);
         assert.deepEqual([attempts[0].role_options, attempts[0].settings, attempts[0].if_unchanged[key]],
             ['main', { [key]: { main: 'standard' } }, `${key}@0`], mode);
-        assert.match(page.result(), mode === 'saved' ? /^Saved/ : /^Not confirmed/, mode);
+        assert.match(page.result(), mode === 'saved' ? /^Saved/ : /^Save not confirmed/, mode);
     }
 });
 
@@ -2885,6 +3015,59 @@ test('a kept old tier: a role shows the tier its new route takes before Save, bo
     assert.equal(emptied.settings.OUROBOROS_MODEL_LIGHT, '');
     assert.ok(!(MODEL_PROCESSING_PREFERENCES_KEY in emptied.settings));
     assert.ok(MODEL_PROCESSING_PREFERENCES_KEY in emptied.precondition);
+});
+
+test('retained-tier receipts leave a coherent last read on reopen and Discard until the next full document', async (t) => {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, light = 'OUROBOROS_MODEL_LIGHT', path = 'models/role/light';
+    for (const tierEdit of [false, true]) await t.test(tierEdit ? 'scoped tier write' : 'route moves the fill', async (t) => {
+        const page = await retainedLight(t, '');
+        const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+        let restore;
+        page.routes.set(endpoint, async (url, init) => {
+            const receipt = await write(url, init);
+            if (page.server.checker.length !== 1) return receipt;
+            const saved = { main: 'standard', light: tierEdit ? '' : 'fast' };
+            page.elsewhere(tiers, saved);
+            const body = await receipt.json();
+            body.changes[tiers] = { withheld: 'structure', token: page.server.document()._meta.tokens[tiers] };
+            if (tierEdit) page.server.meta = { retained_tier: { tier: 'fast', launch: saved, chosen: ['light'] } };
+            restore = failReads(page);
+            return response(body);
+        });
+        await page.type('gpt-owned');
+        if (tierEdit) await pickTier(page, '');
+        await page.save();
+        assert.match(page.result(), /^Saved/);
+        await page.type('gpt-discard');
+        await page.press(page.container.querySelector('[data-editor-discard]'));
+        const modelIn = root => {
+            const model = root.querySelector('[data-model-role-model]');
+            return model.value ?? model.getAttribute('value');
+        };
+        assert.equal(modelIn(page.container), '');
+        page.handle.unmount();
+        page.container.remove();
+        const other = new NodeStub();
+        page.document.body.appendChild(other);
+        const handle = settingsPageFor(path).mount(other, { path, ctx: page.ctx });
+        t.after(() => handle.unmount());
+        await settle();
+        assert.deepEqual([modelIn(other), settingsSnapshot()[light], settingsSnapshot()[tiers]],
+            ['', '', { main: 'standard' }], 'the new form does not see the new model with an old tier');
+        assert.match(other.querySelector('[data-models-reading]').textContent, /Could not be read/);
+        restore();
+        await readSettings();
+        assert.equal(modelIn(other), 'gpt-owned');
+        const field = other.querySelector('[data-model-role-model]');
+        field.disabled = true; field.value = 'gpt-next';
+        await field.fire('input', { target: field });
+        await other.fire('click', { target: other.querySelector('[data-editor-save]') });
+        await settle();
+        const second = page.server.wire.slice(1);
+        assert.deepEqual([second.length, second[0]?.if_unchanged[tiers], page.server.values[light]],
+            [1, `${tiers}@${tierEdit ? 2 : 1}`, 'claudexor::codex=gpt-next'], JSON.stringify({ second,
+                result: other.querySelector('[data-editor-result]').textContent }));
+    });
 });
 
 test('a kept old tier: Default picked on a role is written, also where the role\'s own tier was already blank', async (t) => {
@@ -2990,6 +3173,12 @@ test('the local model ticked on the only, new fallback saves the box and that ch
     // (server_runtime.local_fallback_only), and the saved blank stays the chain, so an operator's variable never fills it.
     const key = 'OUROBOROS_MODEL_FALLBACKS';
     const page = await mainPage(t, { [key]: '' }, { path: 'models/role/fallback/1' });
+    const document = page.server.document;
+    page.server.document = () => {
+        const read = document();
+        if (read[LOCAL_ONLY]) read[key] = `${read.OUROBOROS_MODEL} (local)`;
+        return read;
+    };
     await page.save();
     assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'unticked, the empty fallback is a choice still to make');
     const box = page.container.querySelector('[data-model-local]');
@@ -3002,6 +3191,32 @@ test('the local model ticked on the only, new fallback saves the box and that ch
     assert.deepEqual(page.server.checker, []);
     assert.equal(page.server.values[key], '', 'the blank it read is still the chain');
     assert.match(page.result(), /applies from the next model call/, 'the choice moves the chain at the next call, as the box does');
+});
+
+test('lost local-only fallback Save reads the exact derived choice for a blank or absent chain', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', lane = 'USE_LOCAL_FALLBACK';
+    for (const mode of ['saved blank', 'absent', 'authored route']) await t.test(mode, async (t) => {
+        const page = await mainPage(t, { [chain]: '' }, { path: 'models/role/fallback/1' });
+        const doc = page.server.document;
+        page.server.document = () => {
+            const read = doc();
+            if (read[lane] && mode !== 'authored route') read[chain] = `${read.OUROBOROS_MODEL} (local)`;
+            return read;
+        };
+        page.server.answers.push(() => {
+            page.elsewhere(lane, true);
+            page.elsewhere(chain, mode === 'authored route' ? 'openai::other (local)' : '');
+            if (mode === 'saved blank') page.elsewhere(LOCAL_ONLY, true);
+            return response({ error: 'reply lost' }, 502);
+        });
+        const box = page.container.querySelector('[data-model-local]');
+        box.checked = true;
+        await box.fire('change', { target: box });
+        await page.save();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true }]);
+        assert.equal(page.handle.unsaved(), mode === 'authored route');
+        assert.match(page.result(), mode === 'authored route' ? /^Save not confirmed/ : /^Current choice confirmed/);
+    });
 });
 
 test('a typed fallback never saves over the local-only choice, even when the displayed model and lane are unchanged', async (t) => {
@@ -3121,6 +3336,32 @@ test('a fallback\'s page saves onto the fallbacks it was read with: a twin\'s wi
     }
 });
 
+test('recovering a fallback lane does not rebase a later window edit onto another fallback', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', lane = 'USE_LOCAL_FALLBACK';
+    const page = await mainPage(t, PAIR, { path: 'models/role/fallback/1' });
+    let restore;
+    page.server.answers.push(() => {
+        page.elsewhere(lane, true);
+        restore = failReads(page);
+        return response({ error: 'reply lost' }, 502);
+    });
+    const box = page.container.querySelector('[data-model-local]');
+    box.checked = true;
+    await box.fire('change', { target: box });
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    await typeWindow(page, '48000');
+    page.elsewhere(chain, 'openai::gpt-b, openai::gpt-a');
+    page.elsewhere(MODEL_CONTEXT_KEY, { fallback: [128000, 0] });
+    restore();
+    await readSettings();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true }]);
+    assert.equal(page.container.querySelector('[data-model-role-context]').value, '48000');
+    assert.match(page.result(), /fallbacks changed on another device/);
+});
+
 test('a fallback typed past a list shortened elsewhere keeps its place, its typing and why it cannot save, until Discard', async (t) => {
     const page = await mainPage(t, {}, { path: 'models/role/fallback/3' });
     const node = (selector) => page.container.querySelector(selector);
@@ -3165,6 +3406,30 @@ test('a fallback\'s order and its options are one write: they land together, and
         ['moonshotai/kimi, openai::gpt-b', { fallback: ['', 'acct-b'] }, { light: 64000, fallback: [0, 128000] }]);
 });
 
+test('fallback order and its account labels stay together while a compound receipt waits for a read', async (t) => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', accounts = MODEL_ACCOUNTS_KEY;
+    const a = 'claudexor::codex=gpt-a', b = 'claudexor::codex=gpt-b';
+    const page = await open(t, 'models', { values: { [chain]: `${a}, ${b}`, [accounts]: { fallback: ['a-pin', 'b-pin'] } } });
+    page.server.values[accounts].light = 'other-light';
+    page.server.tokens[accounts] = 1;
+    const write = page.routes.get('/api/settings');
+    let restore;
+    page.routes.set('/api/settings', async (url, init) => {
+        const reply = await write(url, init);
+        if (init?.method === 'POST') restore = failReads(page);
+        return reply;
+    });
+    await page.press(inside(head(page.container, 'fallback/1'), '[data-fallback-move="1"]'));
+    assert.equal(page.server.values[chain], `${b}, ${a}`);
+    const pairs = () => fallbackEntries(settingsSnapshot()).map(({ value, account }) => [value, account]);
+    assert.deepEqual(pairs(), [[a, 'a-pin'], [b, 'b-pin']]);
+    assert.match(page.container.querySelector('[data-models-reading]').textContent, /Could not be read/);
+    restore();
+    await readSettings();
+    assert.deepEqual(pairs(), [[b, 'b-pin'], [a, 'a-pin']]);
+    assert.equal(settingsSnapshot()[accounts].light, 'other-light');
+});
+
 // The next settings read waits for `resolve()`: a Save's own fresh read, so typing can come while that Save is out.
 function holdRead(page) { return holdNext(page); }
 // The next request of `method` to `path` waits for `resolve()` and is answered as the server stands then: a read, or a Save's own write.
@@ -3185,6 +3450,1115 @@ const typeWindow = async (page, value) => {
     await field.fire('input', { target: field });
     await settle();
 };
+
+test('an open role draws the accepted model before the next settings or catalogue request answers', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    fakeServer(env.routes, { OUROBOROS_MODEL_CONSCIOUSNESS: 'openai::wake-before' });
+    await readSettings();
+    const reads = gatedReads(env.routes), catalog = deferred();
+    t.after(() => catalog.resolve(response({ items: [] })));
+    env.routes.set('/api/model-catalog', () => catalog.promise);
+    const path = 'models/role/consciousness', container = new NodeStub();
+    env.mount.appendChild(container);
+    const page = settingsPageFor(path).mount(container, { path, ctx: { readSettings } });
+    t.after(() => page.unmount());
+    assert.equal(container.querySelector('[data-model-role-model]')?.getAttribute('value'), 'wake-before');
+    assert.equal(container.querySelector('[data-models-reading]').hidden, true);
+    assert.equal(reads.count(), 1);
+    await reads.answer(0);
+});
+
+test('an explicit Consciousness model can go straight back to Uses Main on its full displayed binding', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    await page.type('');
+    const reads = gatedReads(page.routes);
+    await page.save();
+    assert.equal(reads.count(), 1, 'only the post-commit display GET is out');
+    assert.deepEqual(page.server.posts, [{ settings: { [key]: '' },
+        precondition: { [key]: `${key}@0`, USE_LOCAL_CONSCIOUSNESS: 'USE_LOCAL_CONSCIOUSNESS@0',
+            OUROBOROS_MODEL: 'OUROBOROS_MODEL@0', USE_LOCAL_MAIN: 'USE_LOCAL_MAIN@0',
+            [MODEL_ACCOUNTS_KEY]: `${MODEL_ACCOUNTS_KEY}@0`, [MODEL_CONTEXT_KEY]: `${MODEL_CONTEXT_KEY}@0`,
+            [MODEL_PROCESSING_PREFERENCES_KEY]: `${MODEL_PROCESSING_PREFERENCES_KEY}@0` } }]);
+    assert.equal(page.server.values[key], '');
+    assert.match(page.result(), /^Saved/);
+    await reads.answer(0);
+});
+
+test('a changed Consciousness model goes straight to its guarded POST and confirms before the display GET answers', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    await page.type('wake-after');
+    const reads = gatedReads(page.routes);
+    const reply = holdNext(page, 'POST');
+    await page.save();
+    assert.equal(reads.count(), 0, 'no comparison GET for this scalar');
+    assert.equal(page.handle.saveStatus(), 'Saving…');
+    const navigation = readSettings();
+    await settle();
+    reply.resolve();
+    await settle();
+    assert.deepEqual(page.server.posts, [{ settings: { [key]: 'openai::wake-after' },
+        precondition: { [key]: `${key}@0`, USE_LOCAL_CONSCIOUSNESS: 'USE_LOCAL_CONSCIOUSNESS@0' } }]);
+    assert.match(page.result(), /^Saved/);
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(page.handle.saveStatus(), '');
+    assert.equal(settingsReadSnapshot()[key], 'openai::wake-before', 'the receipt did not pretend to be a full GET');
+    assert.equal(reads.count(), 2, 'the already-out navigation read is not the post-commit read');
+    await reads.answer(0);
+    await navigation;
+    await reads.answer(1);
+    assert.equal(settingsReadSnapshot()[key], 'openai::wake-after');
+});
+
+test('a compound role Save settles its own comparison while the Back read remains in flight', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION', path = 'models/role/vision';
+    const page = await mainPage(t, { [key]: 'openai::seen' }, { path });
+    await page.type('anthropic::draft');
+    await typeWindow(page, '64000');
+    const reads = gatedReads(page.routes);
+    await page.save();
+    assert.equal(reads.count(), 1, 'the paired source and window use a comparison GET');
+    const navigation = readSettings();
+    await settle();
+    assert.equal(reads.count(), 2);
+    await reads.answer(0);
+    assert.deepEqual(page.server.checker.map(({ settings }) => settings), [{ [key]: 'anthropic::draft', [MODEL_CONTEXT_KEY]: { vision: 64000 } }]);
+    assert.match(page.result(), /^Saved/, 'the location of a presentation read does not own the Save response');
+    await reads.answer(1);
+    await navigation;
+    await reads.answer(2);
+});
+
+test('an unresolved model write gets one fresh guarded attempt on a deliberate Save, after a successful comparison', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    await page.type('wake-after');
+    page.server.answers.push(() => response({ error: 'answer lost' }, 502));
+    await page.save();
+    assert.deepEqual([page.server.posts.length, page.handle.saveStatus(), page.handle.unsaved()], [1, 'Save not confirmed', true]);
+    const restore = failReads(page);
+    await page.save();
+    assert.deepEqual([page.server.posts.length, page.server.values[key], page.handle.saveStatus()], [1, 'openai::wake-before', 'Save not confirmed']);
+    assert.match(page.result(), /^This Save was not sent\. The earlier Save is still unconfirmed\..*Save again\./);
+    restore();
+    const reads = page.server.reads;
+    await page.save();
+    assert.deepEqual(page.server.posts.map(({ settings, precondition }) => [settings[key], precondition[key]]),
+        [['openai::wake-after', `${key}@0`], ['openai::wake-after', `${key}@0`]]);
+    assert.ok(page.server.reads > reads);
+    assert.equal(page.server.values[key], 'openai::wake-after');
+    assert.match(page.result(), /^Saved/);
+});
+
+test('Safety retries an unreadable confirmation without repeating the Save', async t => {
+    const key = 'OUROBOROS_MODEL_SAFETY', endpoint = '/api/owner/safety-model';
+    const page = await mainPage(t, { [key]: 'openai::checker-before' }, { path: 'models/role/safety' });
+    const before = page.server.document(), write = page.routes.get(endpoint), read = page.routes.get('/api/settings');
+    let mode = 'full', probes = 0;
+    page.routes.set(endpoint, async (url, init) => {
+        assert.equal((await write(url, init)).ok, true);
+        mode = 'unreadable';
+        return response({ error: 'reply lost' }, 502);
+    });
+    page.routes.set('/api/settings', (url, init = {}) => {
+        if (init.method === 'POST') return read(url, init);
+        probes += 1;
+        if (mode === 'older') return response(before);
+        if (mode === 'unreadable') {
+            const doc = page.server.document();  // looks like proof, but was obtained from an unreadable document
+            return response({ ...doc, _meta: { ...doc._meta, unreadable: true } });
+        }
+        return read(url, init);
+    });
+    const status = page.container.querySelector('[data-models-reading]'), [line, retry] = status.children;
+    const model = page.container.querySelector('[data-model-role-model]');
+    const readAgain = async () => { await retry.fire('click', { target: retry }); await settle(); };
+
+    await page.type(''); await page.save();
+    assert.deepEqual(page.server.checker.map(write => write.settings), [{ [key]: '' }]);
+    assert.equal(settingsReadSnapshot()[key], before[key]);
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    assert.equal(status.hidden, false);
+    assert.equal(retry.hidden, false);
+    assert.equal(line.textContent, 'Could not be read');
+
+    mode = 'older';
+    const issued = probes;
+    await readAgain();
+    assert.equal(probes, issued + 1);
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    assert.equal(status.hidden, true, 'a readable document without proof does not keep Reading… on screen');
+
+    await page.type('checker-later');
+    mode = 'unreadable';
+    await assert.rejects(readSettings(), /Settings could not be read/);
+    assert.equal(retry.hidden, false);
+    mode = 'full';
+    await readAgain();
+    assert.equal(probes, issued + 3);
+    assert.equal(settingsReadSnapshot()[key], '');
+    assert.equal(model.value, 'checker-later');
+    assert.equal(page.handle.unsaved(), true);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost. Changes made since are not saved yet.');
+    assert.equal(status.hidden, true);
+    assert.equal(page.server.wire.length, 1, 'Retry only reads');
+});
+
+test('a failed comparison identifies the unsent new choice and still observes the earlier Save', async t => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS', path = 'models/role/consciousness';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path });
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.type('wake-after'); await page.save();
+    await page.type('wake-new');
+    const restore = failReads(page);
+    page.ctx.onScreen = () => false;
+    await page.save();
+    const message = 'This Save was not sent. The earlier Save is still unconfirmed. Settings could not be read. Save again.';
+    assert.equal(page.container.querySelector('[data-editor-result]')._text, message);
+    assert.deepEqual(page.toasts(), [`Consciousness: ${message}`]);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: 'openai::wake-after' }]);
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'wake-new');
+
+    restore(); page.elsewhere(key, 'openai::wake-after'); await readSettings();
+    assert.match(page.result(), /^Current choice confirmed\..*Changes made since are not saved yet/);
+    assert.equal(page.handle.unsaved(), true);
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'wake-new');
+    await page.save();
+    assert.equal(page.server.posts[1].precondition[key], `${key}@1`);
+    assert.equal(page.server.values[key], 'openai::wake-new');
+});
+
+test('a lost model Save with a matching new launch default confirms only the current value and keeps newer typing', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    const document = page.server.document;
+    let launch = 'openai::wake-before';
+    page.server.values[key] = undefined;  // the initial value shown above came from launch, too
+    page.server.document = () => {
+        const read = document();
+        read[key] ??= launch;
+        return read;
+    };
+    const savedEvents = [];
+    page.window.addEventListener('ouro:settings-updated', ({ detail }) => savedEvents.push(detail));
+    const lostReply = deferred();
+    page.server.answers.push(async () => {
+        await lostReply.promise;
+        launch = 'openai::wake-after';
+        page.server.tokens[key] = 1;  // a restart changed the effective value and its token, not the stored key
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.type('wake-after');
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Saving…');
+    await page.type('wake-later');
+    lostReply.resolve();
+    await settle();
+    assert.deepEqual([page.server.posts.length, page.server.values[key], settingsReadSnapshot()[key]], [1, undefined, 'openai::wake-after']);
+    assert.deepEqual(savedEvents, []);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost. Changes made since are not saved yet.');
+    assert.equal(page.handle.saveStatus(), 'Not saved yet');
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'wake-later');
+    assert.equal(page.container.querySelector('[data-editor-save]').disabled, false);
+    await page.save();
+    assert.deepEqual(page.server.posts.map(({ settings, precondition }) => [settings[key], precondition[key]]),
+        [['openai::wake-after', `${key}@0`], ['openai::wake-later', `${key}@1`]]);
+    assert.equal(page.server.values[key], 'openai::wake-later');
+    assert.match(page.result(), /^Saved/);
+});
+
+test('a late accepted recovery read settles a role that went Back even while a newer Save compares', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const path = 'models/role/consciousness';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path });
+    await page.type('wake-after');
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    page.elsewhere(key, 'openai::wake-after');
+    const compare = holdRead(page);
+    await page.save();
+    Object.defineProperty(page.container, 'isConnected', { value: false, configurable: true });
+    await readSettings();
+    assert.equal(page.handle.saveStatus(), 'Saving…', 'readback of the first Save cannot repaint a newer Save');
+    compare.resolve();
+    await settle();
+    assert.equal(page.server.posts.length, 1, 'the first choice is already stored');
+    assert.equal(page.handle.saveStatus(), '');
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    Object.defineProperty(page.container, 'isConnected', { value: true, configurable: true });
+    page.elsewhere(key, 'openai::wake-later');
+    await readSettings();
+    assert.equal(page.result(), '', 'a different model must not inherit this press’s observation');
+});
+
+test('a stale comparison cannot consume a reversal pressed while reconnect confirms the earlier Save', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS', path = 'models/role/consciousness';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path });
+    await page.type('wake-after');
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.save();
+    const compare = deferred(), snapshot = page.server.document(), original = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', () => {
+        page.routes.set('/api/settings', original);
+        return compare.promise.then(() => response(snapshot));
+    });
+    await page.type('wake-before');
+    await page.save();
+    page.elsewhere(key, 'openai::wake-after');
+    await readSettings();
+    await page.type('wake-typed-later');
+    compare.resolve();
+    await settle();
+    assert.deepEqual(page.server.posts.map(({ settings, precondition }) => [settings[key], precondition[key]]),
+        [['openai::wake-after', `${key}@0`], ['openai::wake-before', `${key}@1`]]);
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'wake-typed-later');
+    assert.match(page.result(), /^Saved.*Changes made since are not saved yet/);
+});
+
+test('a detached role finishes an unknown Save on the next accepted GET without another press', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    await page.type('wake-after');
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    Object.defineProperty(page.container, 'isConnected', { value: false, configurable: true });
+    await page.save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    assert.deepEqual(page.toasts(), ['Consciousness: Save not confirmed']);
+    const other = showToast('Another notice', 'warn');
+    t.after(() => other.dispose());
+    page.elsewhere(key, 'openai::wake-after');
+    await readSettings();
+    assert.equal(page.handle.saveStatus(), '');
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.deepEqual(page.toasts(), ['Another notice'], 'the confirming GET retires only this form’s earlier toast');
+    assert.equal(page.server.posts.length, 1);
+});
+
+test('a comparison never substitutes an older display request that answers during Save', async t => {
+    const path = 'models/role/websearch', key = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, path);
+    const get = selector => page.container.querySelector(selector);
+    const model = get('#s-websearch-model');
+    model.value = 'gpt-search'; await model.fire('input', { target: model });
+    const display = deferred(), comparison = deferred(), original = page.routes.get('/api/settings');
+    const prior = page.server.document();
+    const reads = [() => display.promise.then(() => response({ ...prior, [key]: 'gpt-search' })),
+        () => comparison.promise.then(() => response(prior))];
+    page.routes.set('/api/settings', (url, init = {}) => !init.method && reads.length ? reads.shift()() : original(url, init));
+    const showing = readSettings();
+    const saved = page.press(get('[data-editor-save]'));
+    await settle(); display.resolve(); await showing;
+    comparison.resolve(); await saved;
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: 'gpt-search' }], 'the older equal display could not consume the press');
+    assert.equal(page.server.values[key], 'gpt-search');
+});
+
+test('an older display cannot consume a retry or its later typing after a lost model Save', async t => {
+    for (const search of [false, true]) for (const laterTyping of [false, true]) {
+        await t.test(`${search ? 'Web search' : 'Consciousness'}; later typing: ${laterTyping}`, async t => {
+            const path = `models/role/${search ? 'websearch' : 'consciousness'}`;
+            const key = search ? 'OUROBOROS_WEBSEARCH_MODEL' : 'OUROBOROS_MODEL_CONSCIOUSNESS';
+            const wire = name => search ? name : `openai::${name}`;
+            const values = { [key]: wire('model-before') };
+            const page = search ? await open(t, path, { values }) : await mainPage(t, values, { path });
+            const get = selector => page.container.querySelector(selector);
+            const model = get(search ? '#s-websearch-model' : '[data-model-role-model]');
+            const type = search ? async name => {
+                assert.equal(model.disabled, false);
+                model.value = name; await model.fire('input', { target: model }); await settle();
+            } : page.type;
+            const save = () => page.press(get('[data-editor-save]'));
+            page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+            await type('model-after'); await save();
+            assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+
+            // The display caught the first write before another window restored the original value and provenance.
+            page.server.values[key] = wire('model-after'); page.server.tokens[key] = 1;
+            const old = page.server.document(), display = deferred(), compare = deferred();
+            const original = page.routes.get('/api/settings');
+            const reads = [() => display.promise.then(() => response(old)), () => compare.promise.then(() => original('/api/settings'))];
+            page.routes.set('/api/settings', (url, init = {}) => !init.method && reads.length ? reads.shift()() : original(url, init));
+            const showing = readSettings(); await settle();
+            page.server.values[key] = wire('model-before'); page.server.tokens[key] = 0;
+            const saved = save(); await settle();
+            assert.equal(reads.length, 0, 'both GETs are in flight');
+            if (laterTyping) await type('model-later');
+            display.resolve(); await showing;
+            assert.equal(page.handle.saveStatus(), 'Saving…');
+            assert.equal(page.server.posts.length, 1);
+            compare.resolve(); await saved; await settle();
+            assert.deepEqual(page.server.posts.map(post => [post.settings[key], post.precondition[key]]),
+                [[wire('model-after'), `${key}@0`], [wire('model-after'), `${key}@0`]]);
+            assert.equal(page.server.values[key], wire('model-after'));
+            assert.equal(page.handle.unsaved(), laterTyping);
+            if (laterTyping) {
+                assert.equal(model.value, 'model-later');
+                assert.match(get('[data-editor-result]').textContent, /^Saved.*Changes made since are not saved yet/);
+            }
+        });
+    }
+});
+
+test('an unchanged retry reports the Save it confirmed in either model editor', async t => {
+    for (const search of [false, true]) for (const laterTyping of [false, true]) {
+        await t.test(`${search ? 'Web search' : 'Consciousness'}; later typing: ${laterTyping}`, async t => {
+            const path = `models/role/${search ? 'websearch' : 'consciousness'}`;
+            const key = search ? 'OUROBOROS_WEBSEARCH_MODEL' : 'OUROBOROS_MODEL_CONSCIOUSNESS';
+            const wire = name => search ? name : `openai::${name}`;
+            const values = { [key]: wire('model-before') };
+            const page = search ? await open(t, path, { values }) : await mainPage(t, values, { path });
+            const get = selector => page.container.querySelector(selector);
+            const model = get(search ? '#s-websearch-model' : '[data-model-role-model]');
+            const save = () => page.press(get('[data-editor-save]'));
+            const type = search ? async name => {
+                model.value = name; await model.fire('input', { target: model }); await settle();
+            } : page.type;
+
+            page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+            await type('model-after'); await save();
+            assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+            // Before a retry the server can attest the first choice. The same press must never resend it.
+            page.server.values[key] = wire('model-after'); page.server.tokens[key] = 1;
+            if (!laterTyping) { await type('model-scratch'); await type('model-after'); }
+            const comparison = holdRead(page);
+            const pressed = save(); await settle();
+            assert.equal(page.handle.saveStatus(), 'Saving…');
+            if (laterTyping) await type('model-later');
+            comparison.resolve(); await pressed; await settle();
+
+            assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: wire('model-after') }]);
+            assert.equal(page.handle.unsaved(), laterTyping);
+            assert.equal(model.value, laterTyping ? 'model-later' : 'model-after');
+            assert.equal(get('[data-editor-result]').textContent, 'Current choice confirmed. The Save reply was lost.'
+                + (laterTyping ? ' Changes made since are not saved yet.' : ''));
+        });
+    }
+});
+
+test('a compatible Web search write keeps its input until the complete pair is read', async t => {
+    const path = 'models/role/websearch', sourceKey = 'OUROBOROS_WEBSEARCH_BACKEND', modelKey = 'OUROBOROS_WEBSEARCH_MODEL';
+    for (const peer of ['source', 'model']) await t.test(peer, async t => {
+        const page = await open(t, path, { values: peer === 'source' ? {} : { [sourceKey]: 'openai', [modelKey]: 'openai::gpt-5.2' } });
+        const get = selector => page.container.querySelector(selector);
+        const source = get('#s-websearch-source'), model = get('#s-websearch-model'), save = get('[data-editor-save]');
+        if (peer === 'source') {
+            model.value = 'gpt-search'; await model.fire('input', { target: model });
+            page.server.values[sourceKey] = 'openrouter'; page.server.tokens[sourceKey] = 1;
+        } else {
+            source.value = 'anthropic'; await source.fire('change', { target: source });
+            page.server.values[modelKey] = ''; page.server.tokens[modelKey] = 1;
+        }
+        const wire = peer === 'source' ? { [modelKey]: 'gpt-search' } : { [sourceKey]: 'anthropic' };
+        const original = page.routes.get('/api/settings'), reply = deferred();
+        let offline = true;
+        page.routes.set('/api/settings', (url, init = {}) => !init.method && offline && page.server.posts.length
+            ? reply.promise.then(() => response({ error: 'follow-up offline' }, 500)) : original(url, init));
+        await page.press(save);
+        assert.deepEqual(page.server.posts.map(post => post.settings), [wire]);
+        assert.equal(modelNeedsRead('models:websearch'), true);
+        const shown = () => page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
+        shown(); await settle(); await page.press(save);
+        assert.equal(page.server.posts.length, 1);
+        assert.equal(save.disabled, true);
+        assert.deepEqual([source.value, model.value], peer === 'source' ? ['auto', 'gpt-search'] : ['anthropic', 'openai::gpt-5.2']);
+        reply.resolve(); await settle();
+        assert.match(get('[data-models-reading]').textContent, /Could not be read/);
+        assert.equal(save.disabled, true);
+        offline = false; shown(); await settle();
+        assert.deepEqual([source.value, model.value], peer === 'source' ? ['openrouter', 'gpt-search'] : ['anthropic', '']);
+        assert.equal(save.disabled, false);
+        assert.match(get('[data-editor-result]').textContent, /^Saved/);
+    });
+});
+
+test('a lost Web search reply shows the observed pair even when the display refresh fails', async t => {
+    const sourceKey = 'OUROBOROS_WEBSEARCH_BACKEND', modelKey = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [modelKey]: 'search-before' } });
+    const node = selector => page.container.querySelector(selector);
+    const model = node('#s-websearch-model'), source = node('#s-websearch-source');
+    const route = page.routes.get('/api/settings');
+    let recoveryReads = 0;
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') {
+            assert.equal((await route(url, init)).ok, true);
+            return response({ error: 'reply lost' }, 502);
+        }
+        if (page.server.posts.length && ++recoveryReads > 1) return response({ error: 'offline' }, 500);
+        return route(url, init);
+    });
+    model.value = 'search-after'; await model.fire('input', { target: model });
+    page.server.values[sourceKey] = 'openrouter'; page.server.tokens[sourceKey] = 1;
+    await page.press(node('[data-editor-save]'));
+    assert.deepEqual([source.value, model.value, page.handle.unsaved()], ['openrouter', 'search-after', false]);
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [modelKey]: 'search-after' }]);
+    assert.equal(recoveryReads, 2, 'one recovery GET and the already scheduled display GET');
+    assert.match(node('[data-editor-result]').textContent, /^Current choice confirmed/);
+});
+
+test('Web search can deliberately restore the previous model after a retry saved with needsRead', async t => {
+    const sourceKey = 'OUROBOROS_WEBSEARCH_BACKEND', modelKey = 'OUROBOROS_WEBSEARCH_MODEL';
+    const page = await open(t, 'models/role/websearch', { values: { [modelKey]: 'search-before' } });
+    const node = selector => page.container.querySelector(selector);
+    const model = node('#s-websearch-model'), save = () => page.press(node('[data-editor-save]'));
+    const type = async value => { model.value = value; await model.fire('input', { target: model }); };
+    let restore;
+    page.server.answers.push(() => { restore = failReads(page); return response({ error: 'reply lost' }, 502); });
+    await type('search-after'); await save();
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+
+    restore(); page.server.values[sourceKey] = 'openrouter'; page.server.tokens[sourceKey] = 1;
+    const route = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        const result = await route(url, init);
+        if (init.method === 'POST') restore = failReads(page);
+        return result;
+    });
+    await save();
+    assert.equal(modelNeedsRead('models:websearch'), true);
+    assert.equal(node('[data-editor-save]').disabled, true);
+    assert.equal(model.value, 'search-after', 'the receipt is the baseline of later typing while its peer is unread');
+    assert.match(node('[data-models-reading]').textContent, /Could not be read/);
+
+    restore(); page.routes.set('/api/settings', route);
+    await type('search-before'); await save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [
+        { [modelKey]: 'search-after' }, { [modelKey]: 'search-after' }, { [modelKey]: 'search-before' },
+    ]);
+    assert.deepEqual(page.server.posts[2].precondition, { [modelKey]: `${modelKey}@1`, [sourceKey]: `${sourceKey}@1` });
+    assert.deepEqual([page.server.values[modelKey], page.server.values[sourceKey]], ['search-before', 'openrouter']);
+});
+
+test('equal Vision window proves its own stored entry despite a sibling edit', async t => {
+    const key = 'OUROBOROS_MODEL_VISION', win = MODEL_CONTEXT_KEY;
+    for (const mode of ['stored sibling', 'lost storage', 'different window']) await t.test(mode, async t => {
+        const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+        let restore;
+        page.server.answers.push(settings => {
+            page.elsewhere(key, settings[key]);
+            restore = failReads(page);
+            return response({ error: 'reply lost' }, 502);
+        });
+        await page.type('vision-after'); await typeWindow(page, '64000');
+        page.elsewhere(win, { ...page.server.values[win], vision: 64000 });
+        await page.save();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: 'openai::vision-after' }]);
+        assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+        page.elsewhere(win, { ...page.server.values[win], light: 80000, vision: mode === 'different window' ? 72000 : 64000 });
+        if (mode === 'lost storage') page.server.meta = { role_options_saved: { [win]: ['light'] } };
+        restore(); await readSettings();
+        assert.equal(page.handle.unsaved(), mode !== 'stored sibling');
+        assert.match(page.result(), mode === 'stored sibling' ? /^Current choice confirmed/ : /^Save not confirmed/);
+        assert.equal(page.server.wire.length, 1);
+    });
+});
+
+test('Main receipt publishes the pinned checker or waits for withheld companion options', async t => {
+    const main = 'OUROBOROS_MODEL', safety = 'OUROBOROS_MODEL_SAFETY', accounts = MODEL_ACCOUNTS_KEY;
+    for (const withheld of ['', 'other map', 'same map']) await t.test(withheld || 'only model pin', async t => {
+        const page = await mainPage(t, { [safety]: '', [accounts]: {} });
+        const endpoint = '/api/owner/safety-model', original = page.routes.get(endpoint);
+        page.routes.set(endpoint, async (url, init) => {
+            const data = await (await original(url, init)).json();
+            page.elsewhere(safety, VALUES.OUROBOROS_MODEL);
+            data.changes[safety] = { old: '', new: VALUES.OUROBOROS_MODEL, token: `${safety}@1` };
+            if (withheld === 'other map') {
+                page.elsewhere(accounts, { safety: 'checker-pin' });
+                data.changes[accounts] = { withheld: 'structure', token: `${accounts}@1` };
+            } else if (withheld === 'same map') {
+                page.elsewhere(MODEL_CONTEXT_KEY, { ...page.server.values[MODEL_CONTEXT_KEY], safety: 64000 });
+                data.changes[MODEL_CONTEXT_KEY] = { withheld: 'structure', token: `${MODEL_CONTEXT_KEY}@2` };
+            }
+            failReads(page);
+            return response(data);
+        });
+        await page.type('gpt-next');
+        if (withheld === 'same map') await typeWindow(page, '32000');
+        await page.save();
+        assert.equal(settingsReadSnapshot()[safety], '');
+        assert.deepEqual([settingsSnapshot()[main], settingsSnapshot()[safety], modelNeedsRead('models/role/main')], withheld
+            ? [VALUES[main], '', true] : ['claudexor::codex=gpt-next', VALUES[main], false]);
+    });
+});
+
+test('a direct Main Save between named keys waits for the full effective proposal pair', async t => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', chain = 'OUROBOROS_MODEL_FALLBACKS';
+    const work = 'openai@work::', home = 'openai@home::', endpoint = '/api/owner/safety-model';
+    for (const asking of [false, true]) await t.test(asking ? 'choose first key' : 'switch an existing key', async t => {
+        const before = asking ? 'openai::' : home;
+        const page = await mainPage(t, { [main]: `${before}gpt-before`, [light]: `${before}gpt-light`, [chain]: `${before}gpt-fallback`,
+            [MODEL_ACCOUNTS_KEY]: {}, OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'work', api_key: 'test-w' },
+                { kind: 'openai', name: 'home', api_key: 'test-h' }] },
+        { meta: { main_connection_choice: asking ? ['openai@work', 'openai@home'] : [] } });
+        const write = page.routes.get(endpoint);
+        page.routes.set(endpoint, async (url, init) => {
+            const receipt = await write(url, init);
+            assert.equal(receipt.ok, true);
+            page.server.meta.main_connection_choice = [];
+            page.elsewhere(light, `${work}gpt-light`);
+            page.elsewhere(chain, `${work}gpt-fallback`);
+            return receipt;  // proposed companions are not listed in changes
+        });
+        await page.type(`${work}gpt-after`);
+        const reads = gatedReads(page.routes);
+        await page.save();
+        assert.deepEqual(page.server.checker.map(post => post.settings), [{ [main]: `${work}gpt-after` }]);
+        assert.equal(reads.count(), 1, 'the ordinary POST did not wait for a comparison; this is its display GET');
+        assert.equal(modelNeedsRead('models/role/main'), true);
+        assert.deepEqual([main, light, chain].map(key => settingsSnapshot()[key]),
+            [`${before}gpt-before`, `${before}gpt-light`, `${before}gpt-fallback`]);
+        await reads.answer(0, false);
+        assert.equal(modelNeedsRead('models/role/main'), true);
+        assert.match(page.container.querySelector('[data-models-reading]').textContent, /Could not be read/);
+        const read = readSettings(); await settle(); await reads.answer(1); await read;
+        assert.deepEqual([main, light, chain].map(key => settingsSnapshot()[key]),
+            [`${work}gpt-after`, `${work}gpt-light`, `${work}gpt-fallback`]);
+        assert.equal(modelNeedsRead('models/role/main'), false);
+    });
+});
+
+test('a retained map with Main already on Standard can prove a lost combined reply without a new tier token', async t => {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, main = 'OUROBOROS_MODEL', endpoint = '/api/owner/safety-model';
+    const page = await mainPage(t, { [tiers]: { main: 'standard' }, OUROBOROS_MODEL_LIGHT: '' },
+        { meta: { retained_tier: { ...RETAINED_TIER, chosen: ['main'] } } });
+    const write = page.routes.get(endpoint);
+    page.routes.set(endpoint, async (url, init) => {
+        assert.equal((await write(url, init)).ok, true);
+        page.server.tokens[tiers] = 0;  // the retained fact and the role map both stayed the same
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.type('gpt-next'); await page.save();
+    assert.deepEqual(page.server.checker.map(post => post.settings), [{ [main]: 'claudexor::codex=gpt-next', [tiers]: { main: 'standard' } }]);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.equal(page.handle.unsaved(), false);
+});
+
+test('a successful local-only Save rebases later typing against the observed chain, with no marker invented', async t => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', lane = 'USE_LOCAL_FALLBACK', path = 'models/role/fallback/1';
+    const page = await mainPage(t, { [chain]: '' }, { path });
+    const doc = page.server.document;
+    page.server.document = () => {
+        const read = doc();
+        if (read[lane] && !read[chain]) read[chain] = `${read.OUROBOROS_MODEL} (local)`;
+        return read;
+    };
+    const release = deferred();
+    page.server.answers.push(async () => {
+        await release.promise;
+        page.elsewhere(lane, true); page.server.tokens[chain] = 1;  // proposal, no stored marker or chain receipt
+        return response({ status: 'saved', changes: { [lane]: { old: false, new: true, token: `${lane}@1` } } });
+    });
+    const box = page.container.querySelector('[data-model-local]');
+    box.checked = true; await box.fire('change', { target: box });
+    await page.save(); await page.type('openai::gpt-replacement');
+    release.resolve(); await settle();
+    assert.equal(page.handle.unsaved(), true);
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: true, [LOCAL_ONLY]: true }, { [chain]: 'openai::gpt-replacement' }]);
+    assert.equal(page.server.posts[1].precondition[chain], `${chain}@1`);
+});
+
+test('a lost reply clearing Local observes an empty proposal or the unchanged identical literal', async t => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', lane = 'USE_LOCAL_FALLBACK', label = `${VALUES.OUROBOROS_MODEL} (local)`;
+    for (const authored of [false, true]) await t.test(String(authored), async t => {
+        const page = await mainPage(t, { [chain]: label, [lane]: true }, { path: 'models/role/fallback/1' });
+        page.server.answers.push(() => {
+            page.elsewhere(lane, false);
+            if (!authored) page.elsewhere(chain, '');
+            return response({ error: 'reply lost' }, 502);
+        });
+        const box = page.container.querySelector('[data-model-local]');
+        box.checked = false; await box.fire('change', { target: box });
+        await page.save();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: false }]);
+        assert.equal(settingsReadSnapshot()[chain], authored ? label : '');
+        assert.match(page.result(), /^Current choice confirmed/);
+        assert.equal(page.handle.unsaved(), false);
+    });
+});
+
+test('options typed during Local clear require an entry in the resulting list or a replacement model', async t => {
+    const chain = 'OUROBOROS_MODEL_FALLBACKS', lane = 'USE_LOCAL_FALLBACK', label = `${VALUES.OUROBOROS_MODEL} (local)`;
+    for (const authored of [false, true]) await t.test(authored ? 'literal' : 'proposal', async t => {
+        const page = await mainPage(t, { [chain]: label, [lane]: true, [MODEL_CONTEXT_KEY]: {} }, { path: 'models/role/fallback/1' });
+        const box = page.container.querySelector('[data-model-local]');
+        const route = page.routes.get('/api/settings'), release = deferred();
+        page.routes.set('/api/settings', async (url, init = {}) => {
+            const receipt = await route(url, init);
+            if (init.method === 'POST' && page.server.posts.length === 1) {
+                await release.promise;
+                if (!authored) page.elsewhere(chain, '');  // regenerated projection, omitted from the write receipt
+            }
+            return receipt;
+        });
+        box.checked = false; await box.fire('change', { target: box });
+        await page.save(); await typeWindow(page, '48000');
+        release.resolve(); await settle();
+        assert.deepEqual(page.server.posts.map(post => post.settings), [{ [lane]: false }]);
+        assert.equal(settingsReadSnapshot()[chain], authored ? label : '');
+        assert.equal(page.handle.unsaved(), true);
+        await page.save();
+        if (authored) {
+            assert.deepEqual(page.server.posts[1].settings, { [MODEL_CONTEXT_KEY]: { fallback: [48000] } });
+            assert.equal(page.server.values[chain], label);
+        } else {
+            assert.equal(page.server.posts.length, 1, 'no orphaned role-map entry is sent');
+            assert.match(page.result(), /fallback is no longer in the list.*Choose a model/);
+            assert.equal(page.container.querySelector('[data-model-role-context]').value, '48000');
+            assert.equal(page.handle.unsaved(), true);
+            await page.type('openai::replacement'); await typeWindow(page, '48000'); await page.save();
+            assert.deepEqual(page.server.posts[1].settings, { [chain]: 'openai::replacement', [MODEL_CONTEXT_KEY]: { fallback: [48000] } });
+        }
+        assert.equal(page.handle.unsaved(), false);
+    });
+});
+
+test('a clean late confirmation replaces the refusal of a second press', async t => {
+    for (const search of [false, true]) await t.test(search ? 'Web search' : 'Consciousness', async t => {
+        const path = `models/role/${search ? 'websearch' : 'consciousness'}`;
+        const key = search ? 'OUROBOROS_WEBSEARCH_MODEL' : 'OUROBOROS_MODEL_CONSCIOUSNESS';
+        const page = search ? await open(t, path) : await mainPage(t, { [key]: 'openai::wake-before' }, { path });
+        const get = selector => page.container.querySelector(selector);
+        const save = () => page.press(get('[data-editor-save]'));
+        const model = get(search ? '#s-websearch-model' : '[data-model-role-model]');
+        if (search) { model.value = 'gpt-next'; await model.fire('input', { target: model }); }
+        else await page.type('wake-next');
+        page.server.answers.push(() => response({ saved: null, error: 'response unavailable' }, 503),
+            () => response({ saved: false, code: 'settings_busy', error: 'Settings are busy. Save again.' }, 503));
+        await save(); await save();
+        assert.match(get('[data-editor-result]').textContent, /^Not saved/);
+        page.server.values[key] = search ? 'gpt-next' : 'openai::wake-next'; page.server.tokens[key] = 1;
+        await readSettings();
+        assert.equal(get('[data-editor-result]').textContent, 'Current choice confirmed. The Save reply was lost.');
+        assert.equal(page.handle.unsaved(), false);
+        assert.equal(page.server.posts.length, 2);
+    });
+});
+
+test('an unsent comparison names the retry and puts the raw failure under Details', async t => {
+    const path = 'models/role/websearch';
+    const page = await open(t, path);
+    const model = page.container.querySelector('#s-websearch-model');
+    model.value = 'gpt-next'; await model.fire('input', { target: model });
+    page.routes.set('/api/settings', () => response({ error: 'synthetic read details' }, 503));
+    await page.press(page.container.querySelector('[data-editor-save]'));
+    const result = page.container.querySelector('[data-editor-result]');
+    assert.equal(result._text, 'Not saved. Settings could not be read. Save again.');
+    assert.equal(result.querySelector('.ui-result-details').textContent, 'synthetic read details');
+    assert.equal(model.value, 'gpt-next');
+    assert.equal(page.server.wire.length, 0);
+});
+
+test('a coupled role Save re-compares once after a known no-write map conflict', async t => {
+    const key = MODEL_CONTEXT_KEY, role = 'OUROBOROS_MODEL_VISION', path = 'models/role/vision', endpoint = '/api/owner/safety-model';
+    for (const moved of ['light', 'vision']) await t.test(moved, async t => {
+        const page = await mainPage(t, { [role]: 'openai::vision-before' }, { path });
+        const write = page.routes.get(endpoint);
+        page.routes.set(endpoint, (url, init) => {
+            if (!page.server.checker.length) page.elsewhere(key, { ...page.server.values[key], [moved]: 80000 });
+            return write(url, init);
+        });
+        await typeWindow(page, '32000'); await page.save();
+        assert.equal(page.server.checker.length, moved === 'light' ? 2 : 1);
+        assert.equal(page.server.values[key][moved], 80000);
+        assert.equal(page.server.values[key].vision, moved === 'light' ? 32000 : 80000);
+        assert.equal(page.handle.unsaved(), moved === 'vision');
+    });
+});
+
+test('a different role window retires its Saved acknowledgement on the same model', async t => {
+    const path = 'models/role/vision', role = 'OUROBOROS_MODEL_VISION', key = MODEL_CONTEXT_KEY;
+    const page = await mainPage(t, { [role]: 'openai::vision-current' }, { path });
+    await typeWindow(page, '48000'); await page.save();
+    assert.match(page.result(), /^Saved/);
+    page.elsewhere(key, { ...page.server.values[key], light: 32000 }); await readSettings();
+    assert.match(page.result(), /^Saved/, 'a sibling’s window does not retire the acknowledgement');
+    page.elsewhere(key, { ...page.server.values[key], vision: 64000 }); await readSettings();
+    assert.equal(page.result(), '');
+    assert.equal(page.server.values[role], 'openai::vision-current');
+});
+
+test('Discard retires only the notice for that form', async t => {
+    for (const search of [false, true]) await t.test(search ? 'Web search' : 'Consciousness', async t => {
+        const path = `models/role/${search ? 'websearch' : 'consciousness'}`;
+        const page = search ? await open(t, path) : await mainPage(t, { OUROBOROS_MODEL_CONSCIOUSNESS: 'openai::wake-before' }, { path });
+        const get = selector => page.container.querySelector(selector);
+        page.ctx.onScreen = () => false;
+        if (search) {
+            const model = get('#s-websearch-model'); model.value = 'gpt-next'; await model.fire('input', { target: model });
+        } else await page.type('wake-next');
+        page.server.answers.push(() => response({ saved: false, error: 'Choose a different model.' }, 400));
+        await page.press(get('[data-editor-save]'));
+        const other = showToast('Another notice', 'warn'); t.after(() => other.dispose());
+        assert.equal(page.toasts().length, 2);
+        page.ctx.onScreen = () => true;
+        await page.press(get('[data-editor-discard]'));
+        assert.deepEqual(page.toasts(), ['Another notice']);
+        assert.equal(get('[data-editor-result]').textContent, '');
+    });
+});
+
+test('a reconnect GET showing the current model can overtake its failed recovery GET', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path: 'models/role/consciousness' });
+    await page.type('wake-after');
+    const reads = gatedReads(page.routes);
+    page.server.answers.push(() => {
+        page.elsewhere(key, 'openai::wake-after');
+        return response({ error: 'reply lost' }, 502);
+    });
+    await page.save();
+    assert.equal(reads.count(), 1);
+    const reconnect = readSettings();
+    await settle();
+    await reads.answer(1);
+    await reconnect;
+    await reads.answer(0, false);
+    assert.equal(page.result(), 'Current choice confirmed. The Save reply was lost.');
+    assert.equal(page.handle.unsaved(), false);
+    assert.equal(page.server.posts.length, 1);
+});
+
+test('a lost tier reply settles on its scoped saved entry even if a sibling changes, without taking later typing', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY, endpoint = '/api/owner/safety-model';
+    const page = await mainPage(t, { [key]: { main: 'standard', light: 'fast' } });
+    const write = page.routes.get(endpoint);
+    let back;
+    page.routes.set(endpoint, async (url, init) => {
+        const reply = await write(url, init);
+        if (page.server.checker.length !== 1) return reply;
+        assert.equal(reply.ok, true);
+        back = failReads(page);
+        return response({ error: 'reply lost' }, 502);
+    });
+    await pickTier(page, '');
+    await page.save();
+    assert.deepEqual(page.server.values[key], { main: '', light: 'fast' });
+    assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+    await page.type('gpt-later');
+    page.elsewhere(key, { main: '', light: 'economy' });
+    back();
+    await readSettings();
+    assert.equal(page.handle.saveStatus(), 'Not saved yet');
+    assert.match(page.result(), /^Saved.*Changes made since are not saved yet/);
+    assert.equal(page.container.querySelector('[data-model-role-model]').value, 'gpt-later');
+    await page.save();
+    assert.deepEqual(page.server.checker.map(({ settings }) => settings),
+        [{ [key]: { main: '' } }, { OUROBOROS_MODEL: 'claudexor::codex=gpt-later' }]);
+    assert.deepEqual(page.server.values[key], { main: '', light: 'economy' });
+});
+
+test('a saved Main tier on another model, lane or subscription account cannot settle this press', async (t) => {
+    const tiers = MODEL_PROCESSING_PREFERENCES_KEY, endpoint = '/api/owner/safety-model';
+    const moves = { OUROBOROS_MODEL: 'claudexor::codex=gpt-rival', USE_LOCAL_MAIN: true,
+        [MODEL_ACCOUNTS_KEY]: { ...VALUES[MODEL_ACCOUNTS_KEY], main: 'rival-pin' } };
+    for (const [key, value] of Object.entries(moves)) await t.test(key, async (t) => {
+        const page = await mainPage(t, { [tiers]: { main: 'standard' } });
+        page.routes.set(endpoint, async () => {
+            page.elsewhere(key, value);
+            page.elsewhere(tiers, { main: '' });
+            return response({ error: 'reply lost' }, 502);
+        });
+        await pickTier(page, '');
+        await page.save();
+        assert.equal(page.handle.unsaved(), true);
+        assert.match(page.result(), /^Save not confirmed/);
+    });
+});
+
+test('delayed Vision recovery keeps the comparison-equal route so an explicit reversal is another write', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION', endpoint = '/api/owner/safety-model';
+    for (const moved of [false, true]) await t.test(moved ? 'a moved equal token cannot settle the draft' : 'same match rebases the draft', async (t) => {
+        const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+        const write = page.routes.get(endpoint);
+        let restore;
+        page.routes.set(endpoint, async (url, init) => {
+            const receipt = await write(url, init);
+            assert.equal(receipt.ok, true);
+            restore = failReads(page);
+            return response({ error: 'reply lost' }, 502);
+        });
+        await page.type('vision-after');
+        await typeWindow(page, '64000');
+        page.elsewhere(key, 'openai::vision-after');
+        await page.save();
+        assert.deepEqual(page.server.checker.map(({ settings, precondition }) => [settings, precondition[key]]),
+            [[{ [MODEL_CONTEXT_KEY]: { vision: 64000 } }, `${key}@1`]], 'comparison found the route already set');
+        assert.equal(page.handle.saveStatus(), 'Save not confirmed');
+        await page.type('vision-before');
+        if (moved) page.elsewhere(key, 'openai::vision-later');
+        restore();
+        await readSettings();
+        assert.equal(page.handle.unsaved(), true);
+        assert.equal(page.container.querySelector('[data-model-role-model]').value, 'vision-before');
+        assert.equal(page.server.posts.length, 0);
+        if (moved) { assert.equal(page.handle.saveStatus(), 'Save not confirmed'); return; }
+        assert.match(page.result(), /^Saved.*Changes made since are not saved yet/);
+        await page.save();
+        assert.deepEqual(page.server.posts.map(({ settings, precondition }) => [settings, precondition[key]]),
+            [[{ [key]: 'openai::vision-before' }, `${key}@1`]]);
+        assert.equal(page.server.values[key], 'openai::vision-before');
+        assert.equal(page.server.values[MODEL_CONTEXT_KEY].vision, 64000);
+    });
+});
+
+test('a lost Vision option reply needs the saved entry on its source and lane, despite unrelated Light edits', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION', endpoint = '/api/owner/safety-model';
+    for (const [kind, route] of [['same route', ''], ['new provider', 'anthropic::vision-other'], ['local lane', 'openai::vision-before (local)']]) {
+        await t.test(kind, async (t) => {
+            const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+            const write = page.routes.get(endpoint);
+            let rules;
+            page.routes.set(endpoint, async (url, init) => {
+                rules = JSON.parse(init.body);
+                if (route) page.elsewhere(key, route); // another device won; this request did not write
+                else assert.equal((await write(url, init)).ok, true);
+                page.elsewhere(MODEL_CONTEXT_KEY, { ...page.server.values[MODEL_CONTEXT_KEY], light: 80000, vision: 64000 });
+                return response({ error: 'reply lost' }, 502);
+            });
+            await typeWindow(page, '64000');
+            await page.save();
+            assert.deepEqual([rules.settings, rules.if_unchanged[key]], [{ [MODEL_CONTEXT_KEY]: { vision: 64000 } }, `${key}@0`]);
+            assert.equal(page.handle.unsaved(), Boolean(route));
+            assert.match(page.result(), route ? /^Save not confirmed/ : /^Saved/);
+            assert.equal(settingsReadSnapshot()[MODEL_CONTEXT_KEY].vision, 64000);
+            assert.equal(settingsReadSnapshot()[MODEL_CONTEXT_KEY].light, 80000);
+            assert.equal(settingsReadSnapshot()[key], route || 'openai::vision-before');
+        });
+    }
+});
+
+test('Models shows the editor status next to actions without replacing the source or adding a separator', async (t) => {
+    const page = await open(t, 'models');
+    const status = id => head(page.container, id).querySelector('[data-model-save-state]');
+    let main = 'Not saved yet';
+    const repaint = () => page.window.dispatchEvent({ type: 'ouro:model-draft-changed' });
+    const meta = head(page.container, 'fallback/1').querySelector('.ui-row-meta');
+    page.ctx.pageHandle = path => ({ saveStatus: () => path.endsWith('/main') ? main : 'Save not confirmed' });
+    repaint();
+    for (const id of ['main', 'fallback/1', 'consciousness']) {
+        const note = status(id);
+        assert.equal(note.closest('.ui-row-actions')?.closest('[data-entry-id]'), head(page.container, id));
+        assert.equal(note.textContent, id === 'main' ? main : 'Save not confirmed');
+        assert.equal(note.dataset.tone, 'warn');
+    }
+    main = 'Saving…';
+    repaint();
+    assert.deepEqual([status('main').textContent, status('main').dataset.tone], [main, 'neutral']);
+    assert.equal(status('fallback/1').dataset.tone, 'warn');
+    assert.equal(head(page.container, 'fallback/1').querySelector('.ui-row-meta'), meta);
+    main = '';
+    repaint();
+    assert.equal(status('main')?.textContent || '', '');
+});
+
+test('a fallback conflict on comparison or on POST refreshes the list without claiming the old order is current', async (t) => {
+    const page = await open(t, 'models', { values: PAIR });
+    const move = () => inside(head(page.container, 'fallback/1'), '[data-fallback-move="1"]');
+    const result = () => page.container.querySelector('[data-entry-result]').textContent;
+    const reads = page.server.reads;
+    page.server.values.OUROBOROS_MODEL_FALLBACKS = 'openai::gpt-b, openai::gpt-a';
+    await page.press(move());
+    assert.deepEqual([page.server.posts.length, page.server.reads - reads], [0, 2]);
+    assert.match(result(), /Check the fallback list/);
+    assert.equal(inside(head(page.container, 'fallback/1'), '.ui-row-title').textContent, 'gpt-b');
+    page.server.answers.push(() => response({ saved: false, code: 'settings_changed_elsewhere', error: 'changed' }, 409));
+    await page.press(move());
+    assert.equal(page.server.posts.length, 1);
+    assert.match(result(), /Check the fallback list/);
+});
+
+test('leaving Models during a fallback comparison keeps the press but drops the display refresh', async (t) => {
+    const page = await open(t, 'models', { values: PAIR });
+    const gate = holdNext(page), reads = page.server.reads;
+    const moving = page.press(inside(head(page.container, 'fallback/1'), '[data-fallback-move="1"]'));
+    await settle();
+    assert.equal(page.server.posts.length, 0);
+    page.handle.unmount();
+    gate.resolve();
+    await moving;
+    await settle();
+    assert.deepEqual([page.server.posts.length, page.server.reads - reads], [1, 1]);
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'openai::gpt-b, openai::gpt-a');
+});
+
+test('an explicit fallback Move after a lost reply compares the list before sending the same guarded choice', async (t) => {
+    const page = await open(t, 'models', { values: { OUROBOROS_MODEL_FALLBACKS: 'openai::one, openai::two, openai::three' } });
+    const move = (n) => inside(head(page.container, `fallback/${n}`), '[data-fallback-move="1"]');
+    page.server.answers.push(() => response({ error: 'answer lost' }, 502));
+    await page.press(move(1));
+    assert.equal(page.server.posts.length, 1);
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'openai::one, openai::two, openai::three');
+    await page.press(move(1));
+    assert.equal(page.server.posts.length, 2);
+    assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'openai::two, openai::one, openai::three');
+    assert.equal(page.server.posts[1].precondition.OUROBOROS_MODEL_FALLBACKS, 'OUROBOROS_MODEL_FALLBACKS@0');
+});
+
+test('a compound model and window receipt draws on Models before reread; reversing the choice is another save', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION';
+    const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+    const container = new NodeStub();
+    page.document.body.appendChild(container);
+    const models = settingsPageFor('models').mount(container, { path: 'models', ctx: page.ctx });
+    t.after(() => models.unmount());
+    await settle();
+    const host = page.routes.get('/api/owner/safety-model');
+    let back;
+    page.routes.set('/api/owner/safety-model', async (url, init) => {
+        const receipt = await host(url, init);
+        if (page.server.checker.length === 1) back = failReads(page);
+        return receipt;
+    });
+    await page.type('vision-after');
+    await typeWindow(page, '64000');
+    await page.save();
+    assert.match(page.result(), /^Saved/);
+    assert.equal(page.container.querySelector('[data-editor-save]').disabled, false);
+    assert.match(inside(container.querySelector('[data-setting-row="models:vision"]'), '[data-row-value]').textContent, /vision-after/);
+    assert.equal(settingsReadSnapshot()[key], 'openai::vision-before');
+    assert.deepEqual(settingsSnapshot()[MODEL_CONTEXT_KEY], { ...VALUES[MODEL_CONTEXT_KEY], vision: 64000 });
+    const input = page.container.querySelector('[data-model-role-model]');
+    input.disabled = true; input.value = 'vision-before'; await input.fire('input', { target: input });
+    await typeWindow(page, '');
+    back();
+    await page.save();
+    assert.deepEqual(page.server.checker.map(({ settings }) => settings), [
+        { [key]: 'openai::vision-after', [MODEL_CONTEXT_KEY]: { vision: 64000 } },
+        { [key]: 'openai::vision-before', [MODEL_CONTEXT_KEY]: { vision: 0 } },
+    ]);
+});
+
+test('a Vision option applies on a compatible comparison model without projecting it onto the old model', async t => {
+    const role = 'OUROBOROS_MODEL_VISION', tiers = MODEL_PROCESSING_PREFERENCES_KEY, path = 'models/role/vision';
+    const page = await mainPage(t, { [role]: 'openai::vision-before', [tiers]: { vision: 'standard' } }, { path });
+    await pickTier(page, 'fast');
+    page.elsewhere(role, 'openai::vision-after');  // the comparison GET is the first to see it
+    const endpoint = '/api/owner/safety-model', write = page.routes.get(endpoint);
+    let restore;
+    page.routes.set(endpoint, async (url, init) => {
+        const receipt = await write(url, init);
+        restore = failReads(page);
+        return receipt;
+    });
+    await page.save();
+    assert.deepEqual(page.server.checker.map(post => [post.settings, post.precondition[role]]),
+        [[{ [tiers]: { vision: 'fast' } }, `${role}@1`]]);
+    assert.equal(page.server.values[role], 'openai::vision-after');
+    assert.deepEqual([settingsSnapshot()[role], settingsSnapshot()[tiers].vision, modelNeedsRead(path)],
+        ['openai::vision-before', 'standard', true]);
+    assert.equal(page.container.querySelector('[data-models-reading]').querySelector('button').hidden, false);
+    restore(); await readSettings();
+    assert.deepEqual([settingsSnapshot()[role], settingsSnapshot()[tiers].vision, modelNeedsRead(path)],
+        ['openai::vision-after', 'fast', false]);
+});
+
+test('a compound Vision receipt does not publish a route paired with a stale map after Back', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION';
+    const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+    let back = false;
+    page.ctx.onScreen = path => path !== 'models' || back;
+    const list = new NodeStub();
+    page.document.body.appendChild(list);
+    const models = settingsPageFor('models').mount(list, { path: 'models', ctx: page.ctx });
+    t.after(() => models.unmount());
+    page.elsewhere(MODEL_CONTEXT_KEY, { ...VALUES[MODEL_CONTEXT_KEY], light: 80000 });
+    const path = '/api/owner/safety-model', locked = page.routes.get(path);
+    let restore;
+    page.routes.set(path, async (url, init) => {
+        const receipt = await locked(url, init);
+        if (page.server.checker.length === 1) restore = failReads(page);
+        return receipt;
+    });
+    await page.type('vision-after');
+    await typeWindow(page, '48000');
+    await page.save();
+    assert.equal(settingsReadSnapshot()[key], 'openai::vision-before', 'the receipt is not a full read');
+    assert.equal(settingsSnapshot()[key], 'openai::vision-before');
+    assert.deepEqual(settingsSnapshot()[MODEL_CONTEXT_KEY], VALUES[MODEL_CONTEXT_KEY], 'no inferred map was mixed with a different token');
+    assert.equal(page.server.values[key], 'openai::vision-after');
+    assert.match(page.result(), /^Saved/);
+    back = true;
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.match(inside(list.querySelector('[data-setting-row="models:vision"]'), '[data-row-value]').textContent, /vision-before/);
+    assert.match(list.querySelector('[data-models-reading]').textContent, /Could not be read/);
+    restore();
+    await page.type('vision-before');
+    await page.save();
+    assert.deepEqual(page.server.posts.map(post => post.settings), [{ [key]: 'openai::vision-before' }]);
+    assert.equal(page.server.values[key], 'openai::vision-before');
+    assert.equal(page.server.values[MODEL_CONTEXT_KEY].vision, 48000);
+});
+
+test('a late Vision receipt leaves a different model and a Light option already read in place', async (t) => {
+    const key = 'OUROBOROS_MODEL_VISION', endpoint = '/api/owner/safety-model';
+    const page = await mainPage(t, { [key]: 'openai::vision-before' }, { path: 'models/role/vision' });
+    const write = page.routes.get(endpoint), held = deferred();
+    page.routes.set(endpoint, async (url, init) => {
+        const receipt = await write(url, init);
+        await held.promise;
+        return receipt;
+    });
+    await page.type('vision-after');
+    await typeWindow(page, '48000');
+    await page.save();
+    assert.equal(page.server.values[key], 'openai::vision-after');
+    page.elsewhere(key, 'openai::vision-later');
+    page.elsewhere(MODEL_CONTEXT_KEY, { ...page.server.values[MODEL_CONTEXT_KEY], light: 80000 });
+    await readSettings();
+    const restore = failReads(page);
+    page.ctx.onScreen = () => false;
+    held.resolve();
+    await settle();
+    assert.match(page.result(), /^Saved/);
+    assert.equal(settingsSnapshot()[key], 'openai::vision-later');
+    assert.equal(settingsSnapshot()[MODEL_CONTEXT_KEY].light, 80000);
+    const input = page.container.querySelector('[data-model-role-model]');
+    assert.equal(input.value ?? input.getAttribute('value'), 'vision-later');
+    const wording = 'Saved. Settings now show a different choice. Check it in Settings.';
+    assert.equal(page.result(), wording);
+    assert.deepEqual(page.toasts(), [`Vision model: ${wording}`]);
+    restore();
+});
+
+test('Models names the Main draft beside Not chosen yet without changing the read connection choice', async (t) => {
+    const page = await mainPage(t, { OUROBOROS_MODEL: 'openai::before',
+        OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'work', api_key: 'sk-w' }, { kind: 'openai', name: 'home', api_key: 'sk-h' }] },
+        { meta: { main_connection_choice: ['openai@work', 'openai@home'] } });
+    const container = new NodeStub();
+    page.document.body.appendChild(container);
+    page.ctx.pageHandle = (path) => path === 'models/role/main' ? page.handle : null;
+    const models = settingsPageFor('models').mount(container, { path: 'models', ctx: page.ctx });
+    t.after(() => models.unmount());
+    await settle();
+    await page.type('openai@work::after');
+    const row = head(container, 'main');
+    assert.equal(inside(row, '.models-main-name').textContent, 'Not chosen yet');
+    assert.match(inside(row, '[data-model-save-state]').textContent, /Not saved yet/);
+    assert.equal(settingsReadSnapshot().OUROBOROS_MODEL, 'openai::before');
+    assert.equal(page.server.wire.length, 0);
+});
+
+test('a refused Save stays visible after leaving a model editor and does not replace its saved route', async (t) => {
+    const key = 'OUROBOROS_MODEL_CONSCIOUSNESS', path = 'models/role/consciousness';
+    const page = await mainPage(t, { [key]: 'openai::wake-before' }, { path });
+    await page.type('wake-draft');
+    assert.match(page.result(), /^Not saved yet.*Save/);
+    const reply = holdNext(page, 'POST');
+    page.server.answers.push(() => response({ saved: false, error: 'Choose a different model.' }, 400));
+    await page.save();
+    page.ctx.onScreen = () => false;  // beneath another level or left for chat
+    reply.resolve();
+    await settle();
+    assert.deepEqual(page.toasts(), ['Consciousness: Not saved. Choose a different model.']);
+    assert.deepEqual([page.handle.saveStatus(), page.handle.unsaved(), settingsReadSnapshot()[key], page.server.posts.length],
+        ['Not saved yet', true, 'openai::wake-before', 1]);
+});
+
 test('three fallback editors get their own writes while the first receipt is still out', async (t) => {
     const chain = 'OUROBOROS_MODEL_FALLBACKS', endpoint = '/api/settings';
     const page = await mainPage(t, { [chain]: 'openai::gpt-a, openai::gpt-b, openai::gpt-c' }, { path: 'models/role/fallback/1' });
@@ -3318,7 +4692,7 @@ test('a fallback window saved alone stands in the document as the map it is: typ
     }
 });
 
-test('a role\'s typing during its Save\'s own reread is said unsaved; a draft refused for a change elsewhere stays unsaved while its reread fails or is overtaken (#3345)', async (t) => {
+test('a role\'s typing after its Save confirms is said unsaved; a draft refused for a change elsewhere stays unsaved while its reread fails or is overtaken (#3345)', async (t) => {
     const page = await mainPage(t, PAIR, { path: 'models/role/fallback/2' });
     await page.type('gpt-c');
     const write = holdNext(page, 'POST');
@@ -3331,21 +4705,21 @@ test('a role\'s typing during its Save\'s own reread is said unsaved; a draft re
     await settle();
     assert.equal(page.server.posts.length, 1);
     assert.notDeepEqual(page.server.values[MODEL_CONTEXT_KEY].fallback, [0, 64000], 'the window typed since is not sent');
-    assert.match(page.result(), /\. Changes made since are not saved yet\.$/);
+    assert.match(page.result(), /^Not saved yet.*Save/);
     assert.deepEqual([page.container.querySelector('[data-model-role-context]').value, page.handle.unsaved(),
         page.container.querySelector('[data-editor-discard]').hasAttribute('hidden')], ['64000', true, false]);
-    for (const reread of ['fails', 'is overtaken']) {  // a refusal before any write: no 409, the page's own binding moved
+    for (const reread of ['fails', 'is overtaken']) {  // the direct POST refuses before writing; the comparison explains the changed tier
         const main = await mainPage(t);
         await main.type('gpt-next');
         main.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { consciousness: 'economy', main: 'ultrafast' });
         const reads = gatedReads(main.routes);
         await main.save();
-        await reads.answer(0);  // the Save's own read shows the change: nothing is sent
+        await reads.answer(0);
         const neighbour = reread === 'fails' ? null : readSettings();  // another page's read, out after the read that follows the refusal
         await settle();
         assert.equal(reads.count(), reread === 'fails' ? 2 : 3);
         await reads.answer(1, reread !== 'fails');  // that read fails, or answers 200 unaccepted
-        assert.deepEqual([main.server.posts, main.server.checker], [[], []], reread);
+        assert.deepEqual([main.server.posts.length, main.server.checker.length, main.server.values.OUROBOROS_MODEL], [0, 1, VALUES.OUROBOROS_MODEL], reread);
         assert.match(main.result(), /^Not saved\. Main's processing is Ultrafast now/);
         assert.deepEqual([main.container.querySelector('[data-model-role-model]').value, main.handle.unsaved(),
             main.container.querySelector('[data-editor-discard]').hasAttribute('hidden')], ['gpt-next', true, false], 'the draft stays, never called saved or current');
@@ -3370,8 +4744,8 @@ test('every single-role editor keeps a refused draft even without further typing
         write.resolve();
         await settle();
         assert.equal(page.container.querySelector('[data-model-role-model]'), model, slot);
-        assert.deepEqual([model.value, page.handle.unsaved(), page.result()], ['gpt-mine', true,
-            'Not saved. It changed on another device. Discard changes to see it.'], slot);
+        assert.deepEqual([model.value, page.handle.unsaved()], ['gpt-mine', true], slot);
+        assert.match(page.result(), /^Not saved\..* changed on another device\./, slot);
         await page.save();
         assert.equal(page.server.posts.length + page.server.checker.length, 1, slot);
         assert.equal(page.server.values[key], 'openai::gpt-theirs', slot);
@@ -3447,7 +4821,7 @@ test('a role\'s Discard says its reread failed only while the form is the one it
         }
         const said = page.result();
         await reads.answer(0, false);
-        assert.deepEqual([shown(), page.result()], { nothing: ['gpt-main', STALE_DISCARD.text], typing: ['gpt-after', ''],
+        assert.deepEqual([shown(), page.result()], { nothing: ['gpt-main', STALE_DISCARD.text], typing: ['gpt-after', 'Not saved yet. Use Save to apply your changes.'],
             'a Save': ['gpt-main', said], 'a newer read': ['gpt-newer', ''] }[since], since);
         if (since === 'a Save') assert.match(said, /^Not saved\./);
         if (since !== 'nothing') continue;
@@ -3498,7 +4872,7 @@ test('Web search\'s Discard shows the choice as last read at once: a Save before
     assert.deepEqual([...facts(), result()], ['gpt-theirs', true, false, ''], 'its reread shows what is stored now');
 });
 
-test('Web search\'s draft refused by a 409 stays unsaved, never called current, while every read after the refusal is overtaken unaccepted: the writer\'s own and the form\'s (#3345)', async (t) => {
+test('Web search’s draft refused by a 409 stays unsaved while its background reread is overtaken (#3345)', async (t) => {
     const page = await open(t, 'models/role/websearch');
     const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
     const result = () => page.container.querySelector('[data-editor-result]').textContent;
@@ -3513,30 +4887,25 @@ test('Web search\'s draft refused by a 409 stays unsaved, never called current, 
     const reads = gatedReads(page.routes);
     const pressing = page.press(page.container.querySelector('[data-editor-save]'));
     await settle();
-    await reads.answer(0);  // the Save's own read; its write is refused, and the writer reads again
-    assert.equal(reads.count(), 2, 'the writer\'s own reread is out');
-    const first = readSettings().catch(() => null);  // another page's read, out after the writer's
+    await reads.answer(0);  // comparison GET; the write is refused, and one display reread starts
+    assert.equal(reads.count(), 2, 'one background reread, not one for the writer and another for the form');
+    const neighbour = readSettings();
     await settle();
     assert.equal(reads.count(), 3);
-    await reads.answer(1);  // the writer's reread answers 200, overtaken: not accepted
-    assert.equal(reads.count(), 4, 'the form\'s own reread is out');
-    const second = readSettings();  // and another, out after the form's
-    await settle();
-    await reads.answer(3);  // the form's reread answers 200, overtaken too
     await pressing;
     assert.deepEqual([model.value, discard.hidden, page.handle.unsaved(), result(), page.server.posts.length],
         ['gpt-mine', false, true, 'Not saved. It changed on another device. Discard changes to see it.', 1]);
-    await reads.answer(2, false);
-    await reads.answer(4);  // a read out after the refusal is accepted
-    await Promise.all([first, second]);
+    await reads.answer(1);  // overtaken: not accepted
+    await reads.answer(2);  // a later read is accepted
+    await neighbour;
     assert.deepEqual([model.value, page.handle.unsaved()], ['gpt-mine', true], 'the draft is never taken back by a read');
     await page.press(discard);
     assert.equal(model.value, 'gpt-theirs', 'Discard shows the document accepted since, at once');
-    await reads.answer(5);
+    await reads.answer(3);
     assert.deepEqual([model.value, discard.hidden, page.handle.unsaved(), result()], ['gpt-theirs', true, false, '']);
 });
 
-test('Web search\'s typing during its Save\'s final read, after the write landed, stays and is said unsaved (#3345)', async (t) => {
+test('Web search\'s typing after Save confirms, while the background read is out, stays and is said unsaved (#3345)', async (t) => {
     const page = await open(t, 'models/role/websearch');
     const [model, discard] = ['#s-websearch-model', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
     const type = async (text) => { model.value = text; await model.fire('input', { target: model }); await settle(); };
@@ -3551,7 +4920,7 @@ test('Web search\'s typing during its Save\'s final read, after the write landed
     await pressing;
     assert.deepEqual([page.server.posts.map((post) => post.settings), model.value, page.handle.unsaved(), discard.hidden],
         [[{ OUROBOROS_WEBSEARCH_MODEL: 'gpt-search' }], 'gpt-search-2', true, false]);
-    assert.match(page.container.querySelector('[data-editor-result]').textContent, /\. Changes made since are not saved yet\.$/);
+    assert.match(page.container.querySelector('[data-editor-result]').textContent, /^Not saved yet.*Save/);
 });
 
 test('Web search\'s Discard says its reread failed only while the form is the one it drew, and no longer once a newer read is accepted (#3345)', async (t) => {
@@ -3581,7 +4950,7 @@ test('Web search\'s Discard says its reread failed only while the form is the on
         if (since === 'a newer read') await acceptNewer();
         const said = result();
         await reads.answer(0, false);
-        assert.deepEqual([model.value, page.handle.unsaved(), result()], { nothing: ['', false, STALE_DISCARD.text], typing: ['gpt-after', true, ''],
+        assert.deepEqual([model.value, page.handle.unsaved(), result()], { nothing: ['', false, STALE_DISCARD.text], typing: ['gpt-after', true, 'Not saved yet. Use Save to apply your changes.'],
             'a Save': ['', false, said], 'a newer read': ['gpt-newer', false, ''] }[since], since);
         if (since === 'a Save') assert.match(said, /^Not saved\./);
         if (since !== 'nothing') continue;
@@ -3679,7 +5048,8 @@ test('typing done while a role\'s Save is refused for another device\'s change s
     await settle();
     assert.equal(page.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-theirs', 'nothing of this page landed');
     assert.deepEqual(['[data-model-role-model]', '[data-model-role-context]'].map((selector) => page.container.querySelector(selector).value), ['gpt-next', '64000'], 'the typing stays');
-    assert.deepEqual([page.result(), page.handle.unsaved()], ['Not saved. It changed on another device. Discard changes to see it.', true]);
+    assert.match(page.result(), /^Not saved\..* changed on another device\./);
+    assert.equal(page.handle.unsaved(), true);
     await page.save();
     assert.equal(page.server.checker.length, 1, 'a new press cannot rebase either field over the other model');
 });

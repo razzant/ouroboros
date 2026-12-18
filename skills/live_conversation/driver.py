@@ -107,7 +107,7 @@ class _Call:
         # played_samples: per item, the most of its audio each peer ((role, opaque id)) itself reported, never joined
         self.played, self.played_by, self.played_samples, self.audio_ms, self.pending_spoken = {}, {}, {}, {}, {}
         self.latest_spoken = {}  # each item's latest caption row: a stronger proof after it follows once (raises)
-        self.interrupted, self.started_responses, self.active_responses, self.tool_responses = set(), set(), set(), set()
+        self.interrupted, self.active_responses, self.tool_responses = set(), set(), set()
         self.receipts, self.ended_answers = {}, {}  # ended: a response's terminal receipt (no continues) -> its status
         self.response_open = self.tools_running = self.input_open = False
         self.playing_item = ""
@@ -164,9 +164,7 @@ class _Call:
         # request that crossed new speech stay owed, and a transcript landing after the answer finds nothing to owe.
         # A fresh fit holds recognised words, so a fresh switch owes them as room words; other words stay the gap fact's.
         self.spoken_answers, self.spoken_known = None, False
-        # An answer waits in spoken_rows for the words begun before its response (answer_words). Owner rows never wait.
-        # A final closes its named item or the oldest unnamed words. A batch with no pending speech closes them all.
-        # These counters order append-only history. InputSources keeps a recording until its own caption arrives.
+        # Input ordinals order the append-only captions and bound the current Safety exchange independently of playback.
         self.words_begun = self.words_closed = 0
         self.word_items, self.words_shut = {}, set()  # item -> its utterance; utterances closed ahead of an older one
         self.answer_words, self.item_answer, self.spoken_rows, self.answering = {}, {}, [], ""
@@ -930,9 +928,8 @@ class _Call:
             await self.write_spoken(self.words_closed)
 
     async def write_spoken(self, closed):
-        """Queue every held answer whose words have closed, in the order they finished, once the first ``closed``
-        utterances have closed; one still waiting holds back no other. Only an owner caption, the end of a converted
-        batch and the connection's end close words; a played receipt never decides it."""
+        """Queue ready captions in finish order, without waiting on other replies. Input captions, converted batches
+        and connection endings settle their input positions; playback never closes input words."""
         self.words_closed = max(self.words_closed, closed)
         while self.words_closed + 1 in self.words_shut:
             self.words_closed += 1
@@ -940,7 +937,7 @@ class _Call:
         ready = [row for need, row in self.spoken_rows if need <= self.words_closed]
         self.spoken_rows = [(need, row) for need, row in self.spoken_rows if need > self.words_closed]
         for row in ready:
-            await self.rows.put(row)
+            await self.rows.put(dict(row))  # freeze this proof before any later playback report
 
     async def caption(self, data):
         speaker, item = data["speaker"], data["item_id"]
@@ -960,9 +957,8 @@ class _Call:
                 else:
                     await self.spoken_played(item)
             else:
-                untracked = item not in self.word_items
                 words = self.word_items.get(item)
-                if words is None:  # an item never named: the oldest words still open that no item names, if any
+                if (untracked := words is None):  # an item never named: the oldest still open that no item names, if any
                     named = set(self.word_items.values())
                     words = next((number for number in range(self.words_closed + 1, self.words_begun + 1)
                                   if number not in self.words_shut and number not in named), 0)
@@ -972,7 +968,7 @@ class _Call:
                     item, untracked=untracked, begun=self.words_begun, complete=not data.get("incomplete"),
                     audio_ms=data.get("audio_ms"))
                 if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
-                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
+                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard, _speech_index=words,
                         **({"speaker_label": label} if label else {}),
                         **({"replace": True} if data.get("replace") else {})))  # a later recognition of these words
                 if words > self.words_closed:
@@ -983,12 +979,15 @@ class _Call:
         while True:
             row = await self.rows.get()
             try:
-                if "tool_request" in row:  # ordered with the captions that led to it
+                if through := row.get("call_input_through"):
+                    self.host.advance_call_observations(through=through)
+                elif "tool_request" in row:  # ordered with the captions that led to it
                     requested = getattr(self.host, "tool_requested", None)
                     if requested is not None:
                         await requested(row["tool_request"])
                 else:
-                    await self.host.caption(**row)
+                    index, positioned = row.pop("_speech_index", 0), getattr(self.host, "positioned_caption", None)
+                    await (positioned(index, **row) if positioned is not None else self.host.caption(**row))
             finally:
                 self.rows.task_done()
 
@@ -1146,11 +1145,11 @@ class _Call:
             await self.finish_spoken(item, interrupted=True)
 
     async def input_frames(self):
-        frames = await self.attention.deliver(self.session)
-        if frames:
+        if frames := await self.attention.deliver(self.session):
             await self.context_update(frames)
 
     async def provider(self):
+        late_boundary = 0  # prior exchange's input frontier, never advanced by continuations or tool results
         while not (self.hub.closed or self.hub.ended_by_owner):
             refusal = None
             try:
@@ -1195,10 +1194,8 @@ class _Call:
                     if data["rate"] != self.output_rate:
                         raise RealtimeSetupError("audio_rate", "provider changed its output rate")
                     item = data["item_id"]
-                    # Some engines cannot make a function result silent. The
-                    # goodbye already queued is the last playback of this call.
                     if item in self.interrupted or self.hub.ended_by_ouroboros:
-                        continue
+                        continue  # even an unsilenceable tool result must not play after our queued goodbye
                     if self.playing_item != item:
                         self.hub.send_caption("ouroboros", "", False, item)
                         self.playing_item = item
@@ -1218,24 +1215,31 @@ class _Call:
                     self.inputs.start(data.get("item_id"), data.get("audio_ms"))
                     if data.get("item_id"):  # the item its transcript will name
                         self.word_items[data["item_id"]] = self.words_begun
-                    if data.get("response_id"):  # begun already for these words: its spoken rows follow them
-                        self.answer_words[data["response_id"]] = self.words_begun
+                    if (response := data.get("response_id")) in self.answer_words:  # bind only a response already begun
+                        self.answer_words[response] = self.words_begun
+                        if late_boundary and self.active_responses == {response}:
+                            await self.rows.put({"call_input_through": late_boundary})
+                    late_boundary = 0 if response or self.active_responses else late_boundary
                     await self.reader_wrote(self.input_frames())
                 elif event.kind == "input_done":
                     self.input_open = False
                     self.inputs.end(data.get("audio_ms"))
                 elif event.kind == "response_started":
                     response = data["response_id"]
-                    if response not in self.started_responses:
+                    if response not in self.answer_words:
                         try:
                             self.host.response_started(response)
                         except RealtimeSetupError as exc:
-                            # This received batch may already contain the bill
-                            # and final transcript. Keep those receipts while
-                            # admitting no more playback or tool work.
+                            # Take any usage and final transcript in this batch, but no new playback or tool work.
                             refusal = exc
                             continue
-                        self.started_responses.add(response)
+                        if self.active_responses:
+                            late_boundary = 0  # overlapping answers cannot establish whose input this is
+                        elif self.answering in self.ended_answers and not (self.issued or self.answer_due or self.tools_running):
+                            late_boundary = self.answer_words.get(self.answering, 0) if hasattr(self.host, "advance_call_observations") else 0
+                        if 0 < late_boundary < self.words_begun:
+                            await self.rows.put({"call_input_through": late_boundary})
+                            late_boundary = 0
                         self.answer_words[response] = self.words_begun
                         for due in settles:
                             if due is self.answer_due or due is self.room_due:
@@ -1249,25 +1253,25 @@ class _Call:
                     self.hub.send_turn(cp.TURN_ANSWERING)
                 elif event.kind == "response_done":
                     response = data["response_id"]
-                    if not data.get('continues'):
+                    if not (continues := data.get('continues')):
                         self.ended_answers[response] = data['status']
                     if data['status'] in {'completed', 'interrupted'}:
                         self.unproven_resumes = 0
-                        if not data.get('continues'):
+                        if not continues:
                             self.answered(response)
                             if data['status'] == 'completed' and response in (self.spoken_answers or ()):
                                 self.spoken_answers, self.spoken_known = None, False
-                    receipt = {key: data[key] for key in ("usage", "raw_usage", "status")}
-                    if self.receipts.get(response) != receipt:
+                    if self.receipts.get(response) != (receipt := {k: data[k] for k in ("usage", "raw_usage", "status")}):
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
                         await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
-                    self.response_open = bool(self.active_responses) or bool(data.get("continues"))
+                    self.response_open = bool(self.active_responses or continues)
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
                     for item in [item for item, answer in self.item_answer.items() if answer == response]:
                         await self.spoken_played(item)  # played before its receipt, captioned or written
                 elif event.kind == "tool_call":
+                    # An adapter may close the tool turn before the transcript or before delivering this call.
                     self.tool_responses.update(self.active_responses)
                     call = {"id": data["call_id"], "type": "function", "function": {
                         "name": data["name"], "arguments": data["arguments"]}}
@@ -1286,8 +1290,7 @@ class _Call:
                         raise RealtimeSetupError("provider_closed", data.get("detail") or "provider ended the live connection")
                     self.lost_connection(resuming=resumable and self.resume_allowed())
                     return
-            # Every input fact this batch moved is applied: words no longer said or awaited have closed, including a
-            # failed recognition that its adapter reports with no caption.
+            # Close settled input positions after the whole batch, including failed recognitions without a caption.
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal

@@ -1,10 +1,14 @@
 """Resolved Safety Supervisor settings authority and one-time upgrade persistence."""
 
 import os
-from typing import Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
 OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
+SAFETY_RECHECK_MODEL_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK"
+SAFETY_RECHECK_ACCOUNT_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT"
+SAFETY_RECHECK_PROCESSING_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"
+SAFETY_RECHECK_KEYS = (SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY)
 SUPERVISOR_AXES = {OWNER_COVERAGE_KEY: "supervisor", OWN_LIFE_COVERAGE_KEY: "consciousness_supervisor"}
 
 
@@ -29,8 +33,6 @@ def safety_configuration(settings: dict) -> tuple:
 
 
 def _resolved_safety_configuration(values: dict) -> tuple:
-    from ouroboros.configured_subagents import parse_configured_subagents
-    from ouroboros.deployment_policy import checker
     from ouroboros.settings_scales import normalize_safety_mode
     from ouroboros.model_slots import (model_role_option, normalize_model_role_options, safety_route,
                                       MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
@@ -47,21 +49,41 @@ def _resolved_safety_configuration(values: dict) -> tuple:
         saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
         account = saved_accounts.get("safety", "")
     options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
-    raw = values.get("OUROBOROS_SUBAGENTS")
-    recheck = ()
-    if (managed := checker()) is not None:
-        recheck = ("deployment_policy", managed.routes())
-    elif raw:
-        try:
-            catalog = parse_configured_subagents(raw)
-            recheck = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
-                             row.enabled, catalog.enabled) for row in catalog.items if row.rechecks_flags)
-        except ValueError:
-            recheck = ("invalid", str(raw))
+    recheck = _resolved_recheck_signature(values)
     return (model, local, options, recheck,
             normalize_safety_mode(values["OUROBOROS_SAFETY_MODE"]),
             normalize_safety_mode(values["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]),
             str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""))
+
+
+def _resolved_recheck_signature(values: Mapping) -> tuple:
+    """Stable signature of the resolved optional second checker for owner-write comparison, covering deployment policy,
+    dedicated top-level Safety recheck keys, and any legacy subagent mark with its effective placement eligibility."""
+    from ouroboros.configured_subagents import parse_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.remote_placement import second_check_refusal
+
+    if (managed := checker()) is not None:
+        return ("deployment_policy", managed.routes())
+    dedicated = tuple(str(values.get(key) or "").strip() for key in SAFETY_RECHECK_KEYS)
+    legacy = ()
+    if raw := values.get("OUROBOROS_SUBAGENTS"):
+        try:
+            catalog = parse_configured_subagents(raw)
+            legacy = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
+                            row.enabled, catalog.enabled, second_check_refusal(row, values))
+                           for row in catalog.items if row.rechecks_flags)
+        except ValueError:
+            legacy = ("invalid", str(raw))
+    return ("dedicated", dedicated, legacy) if any(dedicated) else legacy
+
+
+def resolve_safety_second_check(settings: Optional[Mapping] = None, *, authored_keys: Optional[Sequence[str]] = None,
+                                declined_ids: Any = (), reader: Any = None) -> dict:
+    """Re-exported from protected ``ouroboros.safety_evidence`` so second-check admission stays on the protected side."""
+    from ouroboros.safety_evidence import resolve_safety_second_check as _resolve
+
+    return _resolve(settings, authored_keys=authored_keys, declined_ids=declined_ids, reader=reader)
 
 
 def safety_configuration_requires_owner(previous: dict, settings: dict, *, before: dict | None = None,

@@ -158,6 +158,8 @@ def test_platform_gate_runs_the_toolchain_witness_on_windows_pull_requests():
     for event in ("push", "pull_request"):
         assert {"scripts/claudexor_toolchain_smoke.py", "ouroboros/harness_maintenance.py",
                 "ouroboros/harness_program_facts.py",
+                # The owner's extra CA for a new engine's environment and the runtime's own downloads.
+                "ouroboros/claudexor_ca.py",
                 # The managed Node's other owners: a change limited to one of them still runs the three-OS gate.
                 "ouroboros/claudexor_node_seed.py", "ouroboros/claudexor_runtime_retention.py",
                 "ouroboros/node_runtime.py", "scripts/download_node_standalone*"} <= set(triggers[event]["paths"])

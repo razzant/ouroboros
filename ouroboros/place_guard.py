@@ -11,9 +11,9 @@ asks ``dispatch_refusal`` once per call, the way it asks
   target cannot be attributed is refused while any of that connector's places
   is Silent or Paused, and the reason says so. An explicit account outside all
   applicable place scopes is attributable without becoming a place.
-* One author per conversation: a send into a conversation another turn is
-  authoring is refused with that author's task id (hand the intent over with
-  ``tell_task``).
+* One author per conversation: a competing send is refused before dispatch.
+  The refusal identifies the author and asks the caller to reconsider the
+  reply in light of the conversation after release.
 
 A call reaches places through its declared target and its declared groups
 (``tool_effects.touched_addresses``), resolved once here (``_call_destinations``)
@@ -355,7 +355,7 @@ def dispatch_refusal(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
 def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallReach) -> str:
     """One author per conversation for words: another live turn's conversation names its author; this run's own
     sends there are noted (``_note_response_call``). Only where the words land holds an author: a group's write or
-    read beside them takes none."""
+    read beside them takes none. A lease names the author; it says nothing about a reachable note target."""
     keys = []
     for reach in call.reaches.values():
         for key in reach.keys:
@@ -363,7 +363,8 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
             if author and author != getattr(ctx, "task_id", None):
                 place = reach.place
                 return (_PREFIX + f"Task {author} is authoring this conversation in {place.label or place.place_id}. "
-                        f"Hand the intent to it with tell_task(task_id={author!r}, note=...).")
+                        "This call sent nothing. You cannot send here until that turn releases the conversation. "
+                        "Then reread it and, if a reply is still needed, write it for the latest messages.")
             keys.append(key)
     _note_response_call(ctx, name, args, keys, call.effect)
     return ""
@@ -648,9 +649,11 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
                              **({"match": address.match} if address.match != places.MATCH_SCOPE else {}),
                              **({"place_id": call.touched[address]} if address in call.touched else {})}
                             for address in call.touches]
-    own = str(((_metadata(ctx).get("presence") or {}).get("event") or {}).get("conversation_key") or "")
+    event = (_metadata(ctx).get("presence") or {}).get("event") or {}
+    own = event.get("conversation_key")
     # Speech into this turn's own conversation is judged with what the turn already said there.
-    if effect.effect == EFFECT_MESSAGE and own and any(own in row["conversation_keys"] for row in rows):
+    if effect.effect == EFFECT_MESSAGE and own and any(
+            tuple(event.get(key) for key in _DELIVERY_TARGET_FIELDS) in reach.routes for reach in call.reaches.values()):
         facts["this_turn_sends"] = this_turn_sends(ctx, own)
     return facts
 
@@ -978,19 +981,19 @@ def owner_dm_condition(ctx: Any) -> dict[str, Any] | None:
 
 
 def safety_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None, witnesses=None) -> dict[str, Any]:
+    resolve = partial(call_place_facts, ctx, name, ext_tool=ext_tool, routes=True, witnesses=witnesses)
     slot = _OWNER_DM_CALL.get()
     if slot is None or slot.ctx is not ctx or slot.descriptor is not ext_tool or slot.name != name or not slot.wire:
-        return call_place_facts(ctx, name, args, ext_tool=ext_tool, **({"witnesses": witnesses} if witnesses is not None else {}))
+        return resolve(args)
     condition = json.loads(slot.wire)
     target = {key: condition[key] for key in _DELIVERY_TARGET_FIELDS}
     # Resolve only the Safety projection with the proved account; leave tool arguments and authority checks alone.
-    facts = call_place_facts(ctx, name, {**args, "account_id": target["account_id"]}, ext_tool=ext_tool)
+    facts = resolve({**args, "account_id": target["account_id"]})
     rows = facts.get("places", ())
     if (facts.get("effect") == EFFECT_MESSAGE and facts.get("declared") is True
             and facts.get("attributable") is True and len(rows) == 1
             and rows[0].get("place_id") == condition["delivery_place"]["place_id"]
-            and rows[0].get("account_id") == target["account_id"]
-            and rows[0].get("conversation_keys") == [conversation_key(**target)]):
+            and rows[0].get("routes") == [target]):
         facts["owner_dm"] = {"audience": "owner_only", "condition": "same_confirmed_recipient_at_delivery", **target}
         return facts
-    return call_place_facts(ctx, name, args, ext_tool=ext_tool)
+    return resolve(args)

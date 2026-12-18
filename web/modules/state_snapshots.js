@@ -1,25 +1,29 @@
 import { readState } from './api_client.js';
 import { carryOpenQuestions } from './question_presentation.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
 
 /**
  * The page's state reads: one request/apply clock for every /api/state consumer
  * (app.js navigation, each chat's header, Evolution) and the reader they share.
  *
  * Responses may finish in either order; once generation N applies, an older
- * generation can no longer mutate any projection. requestedAt stays tied to
- * request start and is the barrier for the CARD scan (`lastLiveObservedAt`)
- * only — activity hydration is a plain projection of the census and has no
- * barrier.
+ * generation can no longer mutate any projection. requestedAt stays the
+ * wall-clock stamp of admission for existing live-observation barriers.
+ * Main orders question evidence, including unavailable reads, by actual dispatch
+ * against its look and other question sources, not by admission or arrival time.
  *
- * `gate(force)` is the page-wide single-flight admission for the readers: it
+ * `gate(force, openEvent)` is the page-wide single-flight admission for readers: it
  * resolves to a request when the caller may read now. A periodic tick that
  * lands while a read is in flight is never queued: it resolves to null once
  * that read settles, so a caller that only needs some fresh read to have
  * landed (the boot prefetch before the socket opens) may await it. A forced
- * caller that lands mid-flight is coalesced with every other forced caller
- * into ONE follow-up read that starts when the in-flight read settles — the
+ * caller shares ONE follow-up starting when the in-flight read settles — the
  * first forced caller receives that request, the others resolve to null once
- * the follow-up has applied or failed. Gated requests settle via `apply`/`fail` even if a callback throws.
+ * the follow-up has applied or failed. Only listeners of the actual socket open can also join
+ * an undispatched read of the current generation. `readForOpen()` observes that flight's wire outcome;
+ * its waiters (including joiners) all receive the outcome, or null if the flight is retired.
+ * `readForRecovery(signal, socketOpen)` neither joins nor holds the gate; only its successful
+ * body can publish. The offered read and its retries publish only while their socket is still open.
  * Only `fail` fans out `onUnavailable`; socket changes and confirmed mutations `retire()` older bodies.
  * A reader outside the apply callback that follows `latest()` (Settings' card) `watch`es it: it is told after every
  * change, an applied body, a failed read or a retire, each watcher on its own.
@@ -46,6 +50,8 @@ import { carryOpenQuestions } from './question_presentation.js';
 const heldFeed = (prior, data) => (data?.project_listable_count === null && Array.isArray(data.projects)
     && !data.projects.length && Array.isArray(prior?.projects) ? { ...data, projects: prior.projects,
         project_messages_revision: prior.project_messages_revision ?? null } : data);
+// Transport custody stays off the public request. Only the actual reader can mark it dispatched.
+const reads = new WeakMap();
 
 export function createStateSnapshotSequencer(onApply, now = () => Date.now(), onUnavailable = () => {}) {
     let requestedGeneration = 0;
@@ -58,8 +64,6 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     // across a failed read or a retire too, as Main's pill keeps it.
     let asked = null;
     let inflight = null;
-    let cancelInflight = null;  // aborts the signal of the read in flight
-    let settled = null;
     let followUp = null;
     // Told after `latest()` changed; a watcher that throws neither skips another nor fails the read that changed it,
     // and says so in the console (as ws.js does for a message handler).
@@ -82,36 +86,57 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
         return data.task_bindings_revision === '' ? { ...data, task_bindings: null } : data;
     };
     const open = () => {
-        const reading = new AbortController();
-        settled = deferred();
-        cancelInflight = () => reading.abort();
-        inflight = { ...begin(), signal: reading.signal };
+        const controller = new AbortController();
+        const request = { ...begin(), signal: controller.signal };
+        inflight = { request, controller, done: deferred(), dispatched: false, discard: () => settle(request) };
+        reads.set(request, inflight);
         return inflight;
     };
-    const settle = (request) => {
-        if (!inflight || request !== inflight) return;
-        const done = settled;
+    const settle = (request, wire = null) => {
+        if (!inflight || request !== inflight.request) return;
+        const done = inflight.done;
         const next = followUp;
-        inflight = settled = followUp = cancelInflight = null;
-        if (next) next.resolve({ request: open(), done: settled.promise });
-        done.resolve();
+        inflight = followUp = null;
+        reads.delete(request);
+        if (next) next.resolve(open());
+        done.resolve(wire);
     };
-    return {
+    const admit = (force, opening) => {
+        if (!inflight) return { flight: open(), owns: true };
+        if (!force || (opening && !inflight.dispatched && inflight.request.generation === requestedGeneration)) {
+            return { flight: inflight, owns: false };
+        }
+        const owns = !followUp;
+        followUp ||= deferred();
+        return { flight: followUp.promise, owns };
+    };
+    const snapshots = {
         begin,
         retire() {
             appliedGeneration = begin().generation; latest = null;
-            const cancel = cancelInflight;
-            settle(inflight);
-            cancel?.();
+            const previous = inflight;
+            settle(previous?.request);
+            previous?.controller.abort();
             tell();
         },
-        gate(force = false) {
-            if (!inflight) return Promise.resolve(open());
-            if (!force) return settled.promise.then(() => null);
-            if (!followUp) { followUp = deferred(); return followUp.promise.then((f) => f.request); }
-            return followUp.promise.then((f) => f.done).then(() => null);
+        gate(force = false, openEvent) {
+            // WS removes its offer before a held or resumed room can replay the open.
+            const { flight, owns } = admit(force, typeof openEvent?.offerStateRead === 'function');
+            if (owns && flight.request) return Promise.resolve(flight.request);
+            return Promise.resolve(flight).then(({ request, done }) => owns ? request : done.promise.then(() => null));
         },
-        apply(request, data) {
+        async readForOpen(socketOpen) {
+            const { flight, owns } = admit(true, true);
+            const reading = await flight;
+            if (socketOpen) reading.socketOpen = socketOpen;
+            const { request, done } = reading;
+            if (owns) void readStateSnapshot(snapshots, request);
+            return done.promise;
+        },
+        readForRecovery(signal, socketOpen) {
+            return readStateSnapshot(snapshots, { ...begin(), signal }, { publishFailure: false, socketOpen });
+        },
+        apply(request, data, wire, dispatchOrder) {
             let changed = false;
             try {
                 const generation = Number(request?.generation) || 0;
@@ -125,17 +150,17 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                     asked = { rooms: data.rooms, projects: fed ? data.projects : asked?.projects,
                         project_messages_revision: fed ? data.project_messages_revision : asked?.project_messages_revision };
                 }
-                onApply(data, request.requestedAt, generation, Array.isArray(own?.projects) ? own.projects : []);
+                onApply(data, request.requestedAt, generation, Array.isArray(own?.projects) ? own.projects : [], dispatchOrder);
                 return true;
             } finally {
-                settle(request);
+                settle(request, wire);
                 if (changed) tell();  // a consumer that threw while painting does not keep the watchers on the old body
             }
         },
         isCurrent(request) {
             return (Number(request?.generation) || 0) > appliedGeneration;
         },
-        fail(request) {
+        fail(request, wire, dispatchOrder) {
             let changed = false;
             try {
                 const generation = Number(request?.generation) || 0;
@@ -143,10 +168,10 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 appliedGeneration = generation;
                 latest = null;
                 changed = true;
-                onUnavailable(request.requestedAt, generation);
+                onUnavailable(request.requestedAt, generation, dispatchOrder);
                 return true;
             } finally {
-                settle(request);
+                settle(request, wire);
                 if (changed) tell();
             }
         },
@@ -156,6 +181,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             return () => { watchers.delete(watcher); };
         },
     };
+    return snapshots;
 }
 
 /**
@@ -175,17 +201,30 @@ export function heldProjectChatIds(data, page) {
 /**
  * Answer one admitted request: read the state within its lifetime, then apply
  * the body or fail the read. A non-OK answer, a body that does not parse and an
- * expired or unreachable read fail it; a retired request's failure is inert, and
- * a consumer that throws while painting is swallowed as before. Readers keep
- * their own `gate()` call, so the request (and its stack) stays theirs.
+ * expired or unreachable ordinary read fail it; a retired request is inert.
+ * Keep the wire facts before any projection, even when its consumer throws;
+ * `publishFailure: false` lets socket recovery offer only a successful census.
  */
-export async function readStateSnapshot(snapshots, request) {
+export async function readStateSnapshot(snapshots, request, { publishFailure = true, socketOpen } = {}) {
+    const reading = reads.get(request);
+    if (reading) reading.dispatched = true;
+    const dispatchOrder = nextRevisionOrder();
+    let result;
     try {
-        const { response, state } = await readState(request.path || '/api/state', { signal: request.signal });
-        if (response.ok && state !== undefined) {
-            snapshots.apply(request, state);
-            return;
-        }
-    } catch { /* no answer: fail the read below */ }
-    snapshots.fail?.(request);
+        result = await readState(request.path || '/api/state', { signal: request.signal });
+    } catch { result = { response: null }; }
+    // CLOSING can precede onclose and its abort. Check at publication and let the page's waiters go
+    // even if the socket has not emitted an end yet. An ordinary page read has no socket predicate.
+    if (request.signal?.aborted || (reading?.socketOpen ?? socketOpen)?.() === false) {
+        reading?.discard();
+        return null;
+    }
+    const { response, state } = result;
+    const wire = { response, state: state && { sha: state.sha,
+        served_ui: state.served_ui && { ...state.served_ui } } };
+    try {
+        if (response?.ok && state !== undefined) snapshots.apply(request, state, wire, dispatchOrder);
+        else if (publishFailure) snapshots.fail?.(request, wire, dispatchOrder);
+    } catch { /* a painter's exception is not a second transport outcome */ }
+    return wire;
 }

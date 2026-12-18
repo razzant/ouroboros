@@ -99,16 +99,24 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     route = _resolver_route(model)
     provider, resolved_model = route.kind, route.model.strip()
     if provider == "claudexor" and route.valid:
+        engine_scope = ""
         if route.connection:  # a remote engine is refused here as an unknown or disabled API connection is
+            from ouroboros.density_identity import remote_engine_scope
+            from ouroboros.gateways.claudexor import ClaudexorUnavailable
             from ouroboros.provider_connections import unavailable
-            from ouroboros.remote_engines import engine_connection, engine_connection_rows
+            from ouroboros.remote_engines import engine_connection
 
-            if require_configured:
-                engine_connection(route.connection, settings)
-            else:
-                row = next((item for item in engine_connection_rows(settings) if item.get("name") == route.connection), None)
-                if row is None or row.get("enabled", True) is False:
-                    raise unavailable(route, "missing" if row is None else "disabled")
+            try:
+                row = engine_connection(route.connection, settings, new_work=require_configured)
+            except ClaudexorUnavailable as exc:
+                if require_configured or exc.code != "remote_engine_unconfigured":
+                    raise
+                raise unavailable(route, "missing") from exc
+            if not row["enabled"]:
+                raise unavailable(route, "disabled")
+            engine_scope = remote_engine_scope({"kind": "remote", "connection": route.connection,
+                "ssh_host": row["ssh_host"], "engine_home": row["engine_home"],
+                "store": row["trusted_store"], "principal": row["trusted_principal"]})
         source, native_model = parse_claudexor_model(model)
         return {
             "capability_route": {"provider": provider, "model": model, "base_url": "",
@@ -120,6 +128,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
             # ``connection`` names the remote engine (``remote_engines``), "" the owned one.
             "base_url": "http://127.0.0.1", "supports_openrouter_extensions": False,
             "supports_generation_cost": False, "connection": route.connection,
+            **({"_density_engine": engine_scope} if engine_scope else {}),
         }
     # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
     overridden = explicit_settings or api_key_override is not None

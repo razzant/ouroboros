@@ -306,8 +306,12 @@ def _codex_chat(skill, monkeypatch, *, progress=None, send=None) -> list:
     c, sent = skill.common, []
     row = {"cwd": "/example/project", "name": "Example chat", "watermark": {"offset": 7, "thread": SID}}
     monkeypatch.setattr(skill.codex, "target", lambda session_id: (row, "", ""))
-    monkeypatch.setattr(skill.codex, "send",
-                        send or (lambda row, text: sent.append(text) or (c.DELIVERED_WAITING, "accepted by the chat")))
+
+    def submit(row, text, *, delivery):
+        assert delivery == "next_turn"
+        return send(row, text) if send else (sent.append(text) or (c.DELIVERED_WAITING, "accepted by the chat"))
+
+    monkeypatch.setattr(skill.codex, "send", submit)
     if progress:
         monkeypatch.setattr(skill.codex, "progress", progress)
     monkeypatch.setattr(skill.service.time, "sleep", lambda seconds: None)
@@ -398,7 +402,7 @@ def test_a_stop_or_an_off_that_arrives_during_the_lookup_ends_the_letter_unsent(
 
     sent = _codex_chat(skill, monkeypatch)
     monkeypatch.setattr(skill.codex, "target", target)
-    out = service.send(_ctx(), "codex", SID, ASK, 0)
+    out = service.send(_ctx(), "codex", SID, ASK, 0, delivery="next_turn")
     corr_id = out["correlation_id"]
     assert out == {"status": c.FAILED, "detail": f"{said} before sending; nothing was sent",
                    "correlation_id": corr_id}
@@ -442,7 +446,7 @@ def test_a_send_whose_letter_ended_meanwhile_reports_that_end_and_no_delivery(sk
         return c.DELIVERED_WAITING, "accepted by the chat"
 
     _codex_chat(skill, monkeypatch, send=send)
-    out = service.send(_ctx(), "codex", SID, ASK, 0)
+    out = service.send(_ctx(), "codex", SID, ASK, 0, delivery="next_turn")
     assert out == {"status": c.FAILED, "detail": "withdrawn: Panic", "correlation_id": out["correlation_id"]}
     assert service.outbox.get(out["correlation_id"])["state"] == store.EXPIRED
 
@@ -458,7 +462,7 @@ def test_a_waiting_send_asks_stop_each_second_and_the_skills_admission_only_at_i
         return ("replied", ANSWER, mark) if len(looks) == 3 else ("running", None, mark)
 
     sent = _codex_chat(skill, monkeypatch, progress=progress)
-    out = service.send(_ctx(), "codex", SID, ASK, 30)
+    out = service.send(_ctx(), "codex", SID, ASK, 30, delivery="next_turn")
     assert out["status"] == skill.common.DELIVERED_REPLIED and len(looks) == 3 and len(sent) == 1
     assert controls.asked["admitted"] == 2  # before the lookup and immediately before the transport
     assert controls.asked["stop"] == 2 + 3  # those two, then once for each second of the wait
@@ -476,7 +480,7 @@ def test_a_stop_while_the_send_waits_ends_the_wait_and_leaves_the_letter_to_the_
         return "running", None, mark
 
     sent = _codex_chat(skill, monkeypatch, progress=progress)
-    out = service.send(_ctx(), "codex", SID, ASK, 30)
+    out = service.send(_ctx(), "codex", SID, ASK, 30, delivery="next_turn")
     record = service.outbox.get(out["correlation_id"])
     assert len(looks) == 1 and len(sent) == 1 and out["status"] == c.DELIVERED_WAITING
     assert (record["state"], record["carrier"]) == (skill.store.WAITING, "watcher")
@@ -504,7 +508,7 @@ def test_only_the_hook_and_the_sidecar_need_the_watchers_epoch(skill, seam, mask
                    "detail": "the skill's watcher in the running Ouroboros does not grant sends now (stopped, Panic "
                              "or off); nothing sent"}
     sent = _codex_chat(skill, monkeypatch)
-    assert service.send(_ctx(), "codex", SID, ASK, 0)["status"] == c.DELIVERED_WAITING and len(sent) == 1
+    assert service.send(_ctx(), "codex", SID, ASK, 0, delivery="next_turn")["status"] == c.DELIVERED_WAITING and len(sent) == 1
 
 
 # -- a connection: admitted, disabled, enabled, granted ------------------------------------------------------
@@ -1758,7 +1762,7 @@ def test_an_answer_that_arrives_while_the_send_waits_returns_in_that_calls_resul
     c, store = skill.common, skill.store
     sent = _codex_chat(skill, monkeypatch,
                        progress=lambda mark, corr_id, *_: ("replied", f"{ANSWER} hunter2-example", mark))
-    out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5)
+    out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5, delivery="next_turn")
     corr_id = out["correlation_id"]
     assert out == {"status": c.DELIVERED_REPLIED, "detail": "accepted by the chat", "correlation_id": corr_id,
                    "late_answer": {"report_id": corr_id, "text": f"{ANSWER} [masked]",  # the answer's words, once
@@ -1768,7 +1772,7 @@ def test_an_answer_that_arrives_while_the_send_waits_returns_in_that_calls_resul
     assert (record["state"], record["delivered_by"], record["call_ref"]) == (store.REPLIED, "inline",
                                                                              "ref-example-1")
     assert "hunter2-example" not in json.dumps(record) and not service.outbox.flag.exists()
-    plain = service.send(_ctx(), "codex", SID, ASK, 5)  # no reference: the answer itself, and no receipt
+    plain = service.send(_ctx(), "codex", SID, ASK, 5, delivery="next_turn")  # no reference: the answer itself, and no receipt
     assert plain["reply_text"] == f"{ANSWER} [masked]" and "late_answer" not in plain
 
 
@@ -1791,7 +1795,7 @@ def test_an_answer_inside_the_wait_stays_owed_until_the_host_confirms_the_result
     monkeypatch.setattr(skill.codex, "read", lambda session_id, last_n: {"turns": []})
 
     def answered(ref):
-        out = service.send(_ctx(call_ref=ref), "codex", SID, ASK, 5)
+        out = service.send(_ctx(call_ref=ref), "codex", SID, ASK, 5, delivery="next_turn")
         record = service.outbox.get(out["correlation_id"])
         report = {"report_id": record["corr_id"], "text": ANSWER,
                   "label": f"Codex chat {c.short_id(SID)}, answering Ouroboros letter {record['corr_id']}"}
@@ -1835,7 +1839,7 @@ def test_the_hosts_receipt_is_the_answers_one_report_and_null_only_when_no_answe
     c, limit = skill.common, skill.service.LATE_TEXT_MAX
     long = "".join(str(n % 10) for n in range(limit + 500))
     _codex_chat(skill, monkeypatch, progress=lambda mark, corr_id, *_: ("replied", long, mark))
-    out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5)
+    out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5, delivery="next_turn")
     corr_id, late = out["correlation_id"], out["late_answer"]
     head, mark, _ = late["text"].partition("\n[cut: ")
     # A long answer is never a null receipt (null says no answer came): it is the same bounded report a later answer
@@ -1847,14 +1851,14 @@ def test_the_hosts_receipt_is_the_answers_one_report_and_null_only_when_no_answe
     assert len(skill.plugin._answer(out)) < limit + 1000
     rest = service.read(correlation_id=corr_id, ctx=_ctx(), reply_offset=len(head))["correlation"]
     assert head + rest["reply_text"] == long  # the whole answer stays kept and is read on from the cut
-    assert "late_answer" not in service.send(_ctx(), "codex", SID, ASK, 5)
+    assert "late_answer" not in service.send(_ctx(), "codex", SID, ASK, 5, delivery="next_turn")
 
-    waits = service.send(_ctx(call_ref="ref-example-2"), "codex", SID, ASK, 0)  # returned without an answer
+    waits = service.send(_ctx(call_ref="ref-example-2"), "codex", SID, ASK, 0, delivery="next_turn")  # returned without an answer
     corr_id = waits["correlation_id"]
     assert waits["status"] == c.DELIVERED_WAITING and waits["late_answer"] is None
     assert waits["note"] == ("A later answer comes back to this work through the host, if it still reads (else to a "
                              f"local reply turn in this room); {READ}(correlation_id='{corr_id}') shows it.")
-    kept = service.send(_ctx(), "codex", SID, ASK, 0)
+    kept = service.send(_ctx(), "codex", SID, ASK, 0, delivery="next_turn")
     assert "late_answer" not in kept and kept["note"] == (
         f"A later answer is kept for this room; {READ}(correlation_id='{kept['correlation_id']}') shows it.")
     assert service.outbox.get(corr_id)["carrier"] == "watcher"
@@ -2180,7 +2184,8 @@ def test_a_closed_project_refuses_before_discovery_connection_or_send(skill, sea
     service = _service(skill, room=lambda task_id: {"unavailable": "project_closed"})
     _no_lookups(skill, monkeypatch)
     for program in skill.common.PROGRAMS:
-        refused = service.send(_ctx(project_id="p1", call_ref="ref-example-1"), program, SID, ASK, wait_sec=0)
+        refused = service.send(_ctx(project_id="p1", call_ref="ref-example-1"), program, SID, ASK, wait_sec=0,
+                               delivery="next_turn" if program == "codex" else "now")
         assert refused["status"] == skill.common.FAILED and refused["late_answer"] is None
         assert "project_closed" in refused["detail"] and "correlation_id" not in refused
     assert service.outbox.pending() == [] and not seam.calls

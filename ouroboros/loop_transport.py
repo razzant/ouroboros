@@ -66,6 +66,7 @@ from ouroboros.llm_claudexor import (
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
+from ouroboros import loop_routes  # its round's route rules: ``denial_terminal``, ``refusal_intro``
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
@@ -335,8 +336,8 @@ def fallback_chain_allowed(
     its outcome takes that kind's recovery (lost again or undelivered walks at once; a cut
     reply keeps its ladder), as does another acting route's unknown outcome. A declared
     wait on the primary (``switch_model(primary="wait")``) keeps its refusals and
-    outages on the primary's own wait instead of paid alternatives; after its content filter's
-    stop nothing is there to wait for, so this run ends as interrupted (owner, 12.11). A context overflow
+    outages on the primary's own wait instead of paid alternatives; after its content filter's stop or typed
+    Codex denial nothing is there to wait for, so this run ends as interrupted (owner, 12.11). A context overflow
     reaches the configured routes only after the primary's own recovery ladder
     (``loop_model_call._recover_context_overflow``) left the round unanswered: the
     candidates inherit the compacted view (owner decision 7A, rung f). A send that found
@@ -351,17 +352,16 @@ def fallback_chain_allowed(
     if bool(getattr(ctx, "exact_model_route", False)):
         return False
     if isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
-        # The restored round still holds unresolved work: no paid candidate may dial over
-        # it, whatever the last kind says.
+        # The restored round still holds unresolved work: no paid candidate may dial over it.
         return False
-    if last_error_kind == CODEX_CONTENT_POLICY_DENIED:
-        return False
+    if last_error_kind == CODEX_CONTENT_POLICY_DENIED and loop_routes.denial_terminal(ctx):
+        return False  # a place's work keeps its denial terminal; the owner's work walks on (owner, 15.12)
     if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
     if str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
         return False  # the host withheld its own stale request after a queue wait: no model failed
     if getattr(ctx, "route_wait_on_primary", False) and (
-            last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter")
+            last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter", CODEX_CONTENT_POLICY_DENIED)
             or last_error_kind in PRIMARY_ACCESS_WAIT_REASONS or usage.get("_last_llm_resource_refusal")):
         return False
     if last_error_kind == "provider_outcome_unknown":
@@ -564,11 +564,8 @@ def reconcile_transport_wait(
         error_kind not in ("transport_unavailable", "deadline_exhausted")
         and not (error_kind == "provider_outcome_unknown" and episode.wait_cause == "provider_outcome_unknown")
     ):
-        detail = "vendor_retry_after_failed" if episode.vendor_paced else f"error_kind_changed:{error_kind}"
-        emit_network_wait_event(
-            drive_logs, task_id=task_id, phase="ended", elapsed_sec=elapsed,
-            redials=episode.redials, model=model, detail=detail,
-        )
+        end_episode_budget(episode, drive_logs, task_id, model, detail="vendor_retry_after_failed" if episode.vendor_paced
+                           else f"error_kind_changed:{error_kind}")  # its one durable ``ended`` row
         if episode.interactive:  # a managed task keeps its durable row and ordinary progress
             emit_progress(
                 (f"🌐 Retry after vendor Retry-After wait ({elapsed / 60.0:.1f} min) failed as {error_kind}; "
@@ -821,8 +818,11 @@ def end_episode_budget(
     A free redial spends $0 itself, but a concurrent consumer (a child, another
     root) can exhaust the shared budget between redials, or the billing authority
     can stop reading; that rail then owns the exit and the episode must not be
-    left without its durable ``ended`` row, which names the rail.
+    left without its durable ``ended`` row, which names the rail. One row an episode.
     """
+    if getattr(episode, "ended_detail", ""):
+        return
+    episode.ended_detail = detail
     emit_network_wait_event(
         drive_logs, task_id=task_id, phase="ended",
         elapsed_sec=time.monotonic() - episode.started_monotonic,
@@ -1054,7 +1054,7 @@ def _provider_terminal_text(
     return (
         ("⚠️ The model request did not start generation." if released else
          "⚠️ The model request ended without a usable response." if (not failure and not unscoped) or unknown else
-         "⚠️ The model provider returned no usable response.")
+         loop_routes.refusal_intro(failure))
         + f"{_unknown_wait_note(unknown, waited_sec, interactive)}"
         f"{hint}{recovery}"
         f"{UNKNOWN_ATTEMPT_COST_NOTE if unknown else ''} "

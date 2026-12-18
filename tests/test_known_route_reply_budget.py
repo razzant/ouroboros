@@ -110,11 +110,13 @@ def test_unbound_helper_uses_known_window_and_its_own_accepted_density(tmp_path,
             first, _ = client.chat([{"role": "user", "content": "a" * 40_000}], MOCK_SLUG, max_tokens=65_536)
             assert ANSWER in str(first)
             density, basis = ce.resolve_main_token_density(ce.canonical_evidence_root(), episode.plan.route_fp,
-                                                           MOCK_SLUG, estimate_tokens=18_100, view_kind="helper")
+                                                           MOCK_SLUG, estimate_tokens=18_100, view_kind="helper",
+                                                           tokenizer=episode.plan.density_scope)
             assert basis == "fresh_route_usage" and density > 1.5
             # A helper observation cannot calibrate a consciousness or ordinary memory view.
             assert ce.resolve_main_token_density(ce.canonical_evidence_root(), episode.plan.route_fp,
-                                                 MOCK_SLUG, estimate_tokens=18_100, view_kind="own_wake")[1] == "cold_estimate"
+                                                 MOCK_SLUG, estimate_tokens=18_100, view_kind="own_wake",
+                                                 tokenizer=episode.plan.density_scope)[1] == "cold_estimate"
             second, _ = client.chat([{"role": "user", "content": "a" * 72_000}], MOCK_SLUG, max_tokens=65_536)
             assert ANSWER in str(second)
     assert not fetched, "helper finalization must not fetch metadata"
@@ -327,7 +329,8 @@ def _measured_density(plan):
 
     for size in (plan.max_projection.estimated_tokens * 2 ** step for step in range(10)):
         record_token_density(canonical_evidence_root(), normalize_model_identity(plan.model), prompt_chars=size * 4,
-                             prompt_tokens=size, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=plan.view_kind)
+                             prompt_tokens=size, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=plan.view_kind,
+                             tokenizer=plan.density_scope)
 
 
 def test_vllm_reply_alone_over_window_changes_the_next_real_request(tmp_path, monkeypatch):

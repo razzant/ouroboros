@@ -152,8 +152,8 @@ def test_delivery_history_survives_later_refusal_or_unconfirmed_send(
 @pytest.mark.parametrize("evict", [True, False])
 def test_eviction_gap_is_stable_across_later_sends(tmp_path, screenshot, monkeypatch, evict):
     monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: True)
-    monkeypatch.setattr("ouroboros.context_budget.LIVE_IMAGE_BLOCKS_HIGH_WATER", 2 if evict else 10)
-    monkeypatch.setattr("ouroboros.context_budget.MAX_LIVE_IMAGE_BLOCKS", 1 if evict else 10)
+    monkeypatch.setattr("ouroboros.context_budget.MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER", 2 if evict else 25)
+    monkeypatch.setattr("ouroboros.context_budget.MAX_MODE_LIVE_IMAGE_BLOCKS", 1 if evict else 25)
     path = _shot(tmp_path, screenshot)
     llm = _ScriptedLLM([
         _signed({"tool_calls": [_tool_call("view_image", {"path": str(path)}, f"p{i}") for i in range(3)]}, "one"),

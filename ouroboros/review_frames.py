@@ -444,19 +444,32 @@ def frames_for_send(executor: Any) -> list:
     if not frames or last is None:
         return messages
     gap, blocks, notes = getattr(executor, "_frames_refused", "") or route_image_gap(slot), [], []
+    packet_images = sum(
+        1 for message in messages if isinstance(message.get("content"), list)
+        for block in message["content"] if _is_image(block)
+    )
+    loaded_frames: list[tuple[dict[str, Any], bytes | None, str]] = []
     for frame in frames:
-        reason, parts = gap, []
+        reason = gap
+        raw_bytes: bytes | None = None
         if not reason:
             try:
-                raw = read_actor_source_bytes(exhibit["data_root"], exhibit["task_id"], frame["ref"])
+                raw_bytes = read_actor_source_bytes(exhibit["data_root"], exhibit["task_id"], frame["ref"])
             except (OSError, ValueError) as exc:
                 reason = f"the frozen copy could not be read ({type(exc).__name__})"
-            else:
-                image = {"type": "image_url", "image_url": {"url": f"data:{frame['media_type']};base64,"
-                                                                   + base64.b64encode(raw).decode("ascii")}}
-                parts = prepare_route_images([{"role": "user", "content": [image]}], slot.model)[0]["content"]
-                if not any(_is_image(part) for part in parts):  # the preparation left its reason in the image's place
-                    reason = " ".join(str(part.get("text") or "") for part in parts) or "the route's image preparation left no image"
+        loaded_frames.append((frame, raw_bytes, reason))
+    readable_count = sum(1 for _, rb, rsn in loaded_frames if rb is not None and not rsn)
+    combined_many = (packet_images + readable_count) > 20
+    for frame, raw, reason in loaded_frames:
+        parts = []
+        if not reason and raw is not None:
+            image = {"type": "image_url", "image_url": {"url": f"data:{frame['media_type']};base64,"
+                                                               + base64.b64encode(raw).decode("ascii")}}
+            parts = prepare_route_images(
+                [{"role": "user", "content": [image]}], slot.model, many_images_override=combined_many,
+            )[0]["content"]
+            if not any(_is_image(part) for part in parts):  # the preparation left its reason in the image's place
+                reason = " ".join(str(part.get("text") or "") for part in parts) or "the route's image preparation left no image"
         if reason:
             notes.append(WORDING["sent_gap"].format(label=_label(frame), reason=reason))
             continue
@@ -467,7 +480,7 @@ def frames_for_send(executor: Any) -> list:
     if notes:
         tail += [WORDING["sent_gaps"], *notes]
     if executor._frames_sent:
-        messages = prepare_route_images(messages, slot.model)
+        messages = prepare_route_images(messages, slot.model, many_images_override=(packet_images + sent) > 20)
     content = messages[last].get("content")
     head = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
     return [*messages[:last], {**messages[last], "content": [*head, {"type": "text", "text": "\n".join(tail)}, *blocks]},

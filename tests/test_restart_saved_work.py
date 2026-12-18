@@ -19,6 +19,7 @@ from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED, load_task_r
 from ouroboros.work_stop import INTERRUPTED_SELECTION, continuation_refusal, interrupted_selection
 from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
+from tests._restart_saved_work_helpers import _ack, _stop_and_boot
 from tests._worker_recovery_helpers import _crash, _pool_events, _queued
 from tests.worker_pool_support import affirm_ready
 
@@ -37,26 +38,6 @@ def _plain_run(root, workers, task_id):
     write_task_result(root, task_id, STATUS_RUNNING, chat_id=0)
     workers.RUNNING[task_id] = {"task": {"id": task_id, "type": "task", "chat_id": 0, "root_task_id": task_id},
                                 "worker_id": 9, "attempt": 1}
-
-
-def _stop_and_boot(queue, workers, *, age_sec=0):
-    """The application stops (its teardown kill), then the next generation boots."""
-    workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
-                         stop_source="server_shutdown", retain_saved_work=True)
-    snap = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    if age_sec:
-        snap["ts"] = "2000-01-01T00:00:00+00:00"
-    queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps(snap), encoding="utf-8")
-    workers.PENDING[:] = []
-    workers.RUNNING.clear()
-    return queue.restore_pending_from_snapshot()
-
-
-def _ack(root, transaction_id):
-    from ouroboros import delegate_recovery as dr
-
-    row = dr._read_restart_transaction(root, transaction_id)
-    dr._write_restart_transaction(root, {**row, "status": "normal_exit_acknowledged", "exit_code": 42})
 
 
 @pytest.mark.parametrize("promised", ["task_ids", "return_ids", "none"])

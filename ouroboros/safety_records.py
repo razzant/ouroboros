@@ -58,8 +58,11 @@ def parse_safety_response(text: str) -> Optional[Dict[str, Any]]:
     with no other key: that string is decoded once, never searched. Otherwise
     None: the caller fails closed.
     """
-    clean = text.replace("```json", "").replace("```", "").strip()
-    candidates = [clean]
+    raw = text.strip()
+    clean = re.sub(r"(?m)^\s*```(?:json)?\s*$", "", raw).strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean).strip()
+    candidates = ([raw] if raw != clean else []) + [clean]
     depth = 0
     start = -1
     in_string = False
@@ -118,7 +121,10 @@ def parse_safety_response(text: str) -> Optional[Dict[str, Any]]:
 def coalesce_verdicts(previous, incoming):
     """Retain distinct evidence in order; repeats carry a count instead of another row."""
     def identity(verdict):
-        return tuple(verdict.get(key) for key in ("stage", "status", "reason"))
+        qs = verdict.get("quote_source")
+        row_key = verdict.get("row_id") if verdict.get("stage") == "second" else None
+        return (*(verdict.get(k) for k in ("stage", "status", "reason", "quote", "owner", "owner_unconfirmed", "model")),
+                row_key, json.dumps(qs, sort_keys=True, ensure_ascii=False) if isinstance(qs, Mapping) else qs)
 
     rows = {identity(verdict): dict(verdict) for verdict in previous}
     for verdict in incoming:
@@ -160,7 +166,6 @@ def subject_digest(tool_name, arguments) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-CORPUS_AT = "safety_corpus_at"  # a listed corpus row's place in the corpus: arrival order, for ids only, never shown
 
 
 class OwnerView:
@@ -179,20 +184,18 @@ class OwnerView:
                                   if isinstance(directives, list) else directives)
         self._held_owner_messages = ({key: dict(row) if isinstance(row, Mapping) else row for key, row in held.items()}
                                      if isinstance(held, Mapping) else held)
+        self._post_answer_context = post_answer_context(ctx)
 
     def __getattr__(self, name):
         if name.startswith("__") or name == "_ctx":
             raise AttributeError(name)
         return getattr(self.__dict__.get("_ctx"), name)
 
-    def ordered(self):
-        """The same rows, each corpus row marked with its place in the corpus (``CORPUS_AT``)."""
-        view = OwnerView.__new__(OwnerView)
-        view.__dict__.update(self.__dict__)
-        if isinstance(self._owner_directives, list):
-            view._owner_directives = [{**row, CORPUS_AT: at} if isinstance(row, Mapping) else row
-                                      for at, row in enumerate(self._owner_directives)]
-        return view
+
+def post_answer_context(ctx):
+    from ouroboros.owner_held_state import post_answer_context as held
+
+    return ctx._post_answer_context if isinstance(ctx, OwnerView) else held(ctx)
 
 
 def owner_rows_with_ids(ctx):
@@ -200,11 +203,13 @@ def owner_rows_with_ids(ctx):
     ``OwnerView``, else from the context now), each paired with short digests of the identities
     ``owner_words.safety_owner_ids`` names, never their words. A host notice that a question closed unanswered
     (``closure_notice``) is no row of theirs here: it earns no reading and releases nothing."""
+    from ouroboros.answer_facts import AFTER_ANSWER
     from ouroboros.owner_words import safety_owner_ids
 
-    view = (ctx if isinstance(ctx, OwnerView) else OwnerView(ctx)).ordered()
-    return [(row, {subject_digest("owner_words", ident)[:12] for ident in ids})
-            for row, ids in safety_owner_ids(view, with_rows=True) if not closure_notice(row)]
+    view = ctx if isinstance(ctx, OwnerView) else OwnerView(ctx)
+    return ([(row, {subject_digest("owner_words", ident)[:12] for ident in ids})
+             for row, ids in safety_owner_ids(view, with_rows=True) if not closure_notice(row)]
+            + [(row, {subject_digest(AFTER_ANSWER, row["row_sha256"])[:12]}) for row in post_answer_context(view)])
 
 
 def owner_seen(kept, listed=()):
@@ -222,7 +227,7 @@ def superseded_cards(kept):
 _CARD_AUDIENCE = "Audience: "
 
 
-def owner_card_matches(ctx, subject, *, rows=None, exclude=()):
+def owner_card_matches(ctx, subject, *, rows=None, exclude=(), fresh=False):
     """My human's answered cards in this work (from the listing ``owner_rows_with_ids`` reads) that hold what
     ``subject()`` resolves (``_card_holds``) and whose ids do not meet ``exclude``, as ``(row, ids)``.
     Unanswered card closures (``closure_notice``) and unavailable card submissions (``OWNER_CARD_INPUT``) never count."""
@@ -237,7 +242,9 @@ def owner_card_matches(ctx, subject, *, rows=None, exclude=()):
     words, destinations, exact, _ = subject() if cards else ("", [], True, [])
     if any(isinstance(place, UnboundAudience) for place in destinations):  # no card answers for it (``card_audiences``)
         return []
-    return [(row, ids) for row, ids, card in cards if _card_holds(card, words, destinations, exact)]
+    matches = [(row, ids) for row, ids, card in cards if _card_holds(card, words, destinations, exact)]
+    stale = _superseded_matches(matches, pairs, frozenset()) if fresh else ()
+    return [(row, ids) for row, ids in matches if ids.isdisjoint(stale)] if stale else matches
 
 
 def _card_holds(card, words, destinations, exact) -> bool:
@@ -308,19 +315,27 @@ def card_recipient(value, account_id="", thread_id="", connector="") -> str:
     return _typed_address(_CARD_AUDIENCE, "recipient", value, account_id, thread_id, connector)
 
 
-def owner_card(ctx, subject, *, rows=None, exclude=()):
+def owner_card(ctx, subject, *, rows=None, exclude=(), with_stale=False):
+    """The unread release shortcut needs the exact card and no later or unordered owner word."""
+    rows = owner_rows_with_ids(ctx) if rows is None else rows
     matches = owner_card_matches(ctx, subject, rows=rows, exclude=exclude)
-    return matches[-1][0] if matches else None
+    stale = _superseded_matches(matches, rows, frozenset())
+    answer = next((row for row, ids in reversed(matches) if not ids & stale), None)
+    return (answer, bool(stale) and answer is None) if with_stale else answer
 
 
 def _older(row, card) -> bool:
-    """Whether ``row`` provably came before ``card``: both in the corpus, by their places there (``CORPUS_AT``), else
-    by recorded times that both parse. The listing's own order is its carriers', never time."""
+    """Compare intake of ordinary words to acceptance of a decision, not its delivery or corpus position.
+    A delayed copy, a guessed drain date, or a tied clock cannot prove a restriction older than the card."""
+    from ouroboros.answer_facts import AFTER_ANSWER, ANSWER_ACCEPTED_AT, answer_limits, is_answered_card, is_card_input_row
     from ouroboros.deadline_utils import parse_deadline_ts
 
-    if isinstance(row.get(CORPUS_AT), int) and isinstance(card.get(CORPUS_AT), int):
-        return row[CORPUS_AT] < card[CORPUS_AT]
-    before, after = parse_deadline_ts(row.get("ts")), parse_deadline_ts(card.get("ts"))
+    if row.get("source") == AFTER_ANSWER and answer_limits([row], card):
+        return False
+
+    decision = is_card_input_row(row) or is_answered_card(row.get("reply_to"))
+    before = parse_deadline_ts(row.get(ANSWER_ACCEPTED_AT if decision else "ts"))
+    after = parse_deadline_ts(card.get(ANSWER_ACCEPTED_AT))
     return before is not None and after is not None and before < after
 
 
@@ -329,6 +344,12 @@ def cards_to_supersede(ctx, subject, *, rows, prior_seen):
     earlier reading already saw (``prior_seen``), or one any unseen non-matching owner row is not proven older than
     (``_older``): a later word of theirs, or one whose order is unknown, needs a fresh answer."""
     matches = owner_card_matches(ctx, subject, rows=rows) if rows else []
+    return _superseded_matches(matches, rows, prior_seen)
+
+
+def _superseded_matches(matches, rows, prior_seen):
+    if not matches:
+        return set()
     matched = {id(row) for row, _ in matches}
     others = [row for row, ids in rows or () if id(row) not in matched and not (ids & prior_seen)]
     stale: set[str] = set()
@@ -861,15 +882,18 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
             label = masked(task_presentation_snapshot(root, work, fallback="").get("target_label"))
         except Exception:
             label = ""  # the row outranks its label
+        from ouroboros.safety_evidence import quote_source_label
         quote = masked(final.get("quote"))
+        qsrc = quote_source_label(final.get("quote_source"))
+        qhead = f"Quoted ({qsrc}):" if qsrc else "Quoted:"
         text = "\n".join([
             "Safety Supervisor · not Ouroboros's words",
             call,
             f"Flag ({level}): {masked(final.get('reason'))}",
-            *([f"Quoted: «{quote[:300]}{'…' if len(quote) > 300 else ''}»"] if quote else []),
+            *([f"{qhead} «{quote[:300]}{'…' if len(quote) > 300 else ''}»"] if quote else []),
             f"Work: {label} ({work})" if label else f"Work: {work}",
             *([masked(_mcp_target_line(tool_name))] if exact and tool_name.startswith("mcp_") else []),
-            "Ouroboros re-issued this after the flag and the host admitted the attempt; "
+            "The work repeated this call after a warning; the host admitted the attempt; "
             "delivery is not confirmed here.",
             "Your brakes: /bg stop or /panic in Telegram; "
             "in the app, Stop or Pause the work and set its place Paused."])
@@ -1094,7 +1118,7 @@ CARD_CHECK = ("The host checks only that they answered that card, not what they 
               "again only if they said yes.")
 LATER_WORD = ("A later message or card answer of your human in this work (speech in a call is neither) earns it one "
               "new reading")  # under every deployment policy
-# True in both corpora ``checked_call_evidence`` reads: the retained owner rows, or the context's user-role messages.
+# True of an ordinary check: its bounded sources are not the acting mind's tool results.
 NOT_READ = "It did not read your tool results."
 _COPY_EACH, _COPY_TOTAL, _COPY_HEAD, _COPY_TAIL = 4096, 6144, 1024, 2048  # chars of the owner's sources one return copies
 
@@ -1108,13 +1132,18 @@ def returned_head(level, verdicts, destination="", *, read="", words=False, proc
     """How a returned call opens: nothing ran, the reading (``words``: of these words to this destination, given to
     another call), the words the verdict's own stage flagged, where they would land and what the reading read
     (``read``, from ``returned_sources``); ``process``: how to supply a local source it lacked."""
+    from ouroboros.safety_evidence import quote_source_label
     from ouroboros.safety_gates import LOCAL_SOURCE_REQUEST
 
-    quote = (verdicts[-1].get("quote") if verdicts else "") or ""
+    final = verdicts[-1] if verdicts else {}
+    quote = final.get("quote") or ""
+    qsrc = quote_source_label(final.get("quote_source"))
+    qline = f"\nFlagged words ({qsrc}): {json.dumps(quote, ensure_ascii=False)}" if (quote and qsrc) else (
+        f"\nFlagged words: {json.dumps(quote, ensure_ascii=False)}" if quote else "")
     said = (f"These words to this destination were read {level} in this work" if words
             else f"The Safety Supervisor read this call as {level}")
     return (f"⚠️ SAFETY_RETURNED: not run; nothing was sent or changed. {said}:\n" + reasons(verdicts)
-            + (f"\nFlagged words: {json.dumps(quote, ensure_ascii=False)}" if quote else "")
+            + qline
             + (f"\n{destination}" if destination else "")
             + f"\nIt read {'the call that carried them' if words else 'this call'} "
             + (read or f"and the host's facts about it. {NOT_READ}") + (f" {LOCAL_SOURCE_REQUEST}" if process else ""))
@@ -1127,7 +1156,7 @@ def lent(row, task_id, level) -> list:
     """A kept reading as the checking task may be shown it: its own task's verdicts whole, another task's as its level
     alone; that reading's reasons, quote and sources stay with the task it was read for."""
     if row.get("task_id", task_id) == task_id:
-        return row.get("verdicts") or []
+        return row.get("effective") or row.get("verdicts") or []
     return [{"stage": "another task of this work", "status": row.get("flagged") or level,
              "reason": "its reasons and sources stay with that task"}]
 
@@ -1285,7 +1314,7 @@ def _counted(items: list, noun: str, limit: int = 3) -> str:
 
 # The kinds ``_owner_source_kind`` gives my human's own words: their newest is what a return keeps room for; a press,
 # a card form's values or mail of no recorded kind (a host record, maybe) never takes it.
-_THEIR_WORDS = frozenset({"owner message", "owner message in a place", "carried owner input"})
+_THEIR_WORDS = frozenset({"owner message", "owner message in a place", "carried owner input", "owner context after answer"})
 
 
 def _owner_source_kind(row: Mapping[str, Any]) -> tuple[str, str]:
@@ -1294,11 +1323,14 @@ def _owner_source_kind(row: Mapping[str, Any]) -> tuple[str, str]:
     confirmed place row is their words where others hear them, no approval of a call. A living-card form's submitted
     values, mail of no retained kind and a carried copy keep that qualification: a carried row by its typed mail kind,
     never as plain words of my human's."""
+    from ouroboros.answer_facts import AFTER_ANSWER
     from ouroboros.owner_mailbox import KIND_CARD_INPUT
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS, OWNER_WORD_SOURCES, PLACE_CONFIRMED
     from ouroboros.safety_evidence import OPENING_CARD_INPUT, trusted_mail_kind
 
     source, author = row.get("source"), str(row.get("author") or "")
+    if source == AFTER_ANSWER:
+        return "owner context after answer", "said in the source room while waiting; not a new permission"
     carried, kind = author == CARRIED_WORDS, trusted_mail_kind(row.get("mail_kind"), source=source)
     also = "; carried into this run" if carried else ""
     if author in (CARD_FORM_MAIL, OPENING_CARD_FORM) or carried and kind in (KIND_CARD_INPUT, OPENING_CARD_INPUT):
@@ -1358,7 +1390,7 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     may call that shows it (``_readers``, ``ctx``'s grant), else that none does. Without retained host sources only a
     row this call cites is theirs. ``safety._remember`` keeps ``read`` and ``refs`` beside the verdict for the task it
     was returned to (``returned_elsewhere`` for another); none of it reaches a reading."""
-    from ouroboros.answer_facts import is_answered_card
+    from ouroboros.answer_facts import AFTER_ANSWER, is_answered_card
     from ouroboros.chat_references import accepted_work_card
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
@@ -1369,8 +1401,8 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     standing = bundle.get("standing_delegation") or {}
     rows = [row for row in occasion.get("sources") or () if isinstance(row, Mapping)]
     retained = bool(occasion.get("retained_host_sources"))
-    theirs = [row for row in rows if (retained or row.get("cited_by_this_call"))
-              and row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED} and not closure_notice(row)]
+    theirs = [row for row in rows if (retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
+              and row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER} and not closure_notice(row)]
     listed, room_of = {id(row) for row in theirs}, []
 
     def own_room():  # this work's own room, read once and only for a chat row's read
@@ -1476,13 +1508,14 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
              + (" in this work" if retained else " this call cites,") + " as the host keeps them"
              + (f", with {_counted(targets, 'reply target', 2)} they answered" if targets else "")
              + (f" and {_count(passages, 'passage')} of it they selected" if passages else "")) if theirs else ""
-    if not retained:  # the context's own user-role rows (``checked_call_evidence``), never attested as the owner's
-        quoted = sum(id(row) not in listed for row in rows)
+    quoted = sum(row.get("role") == "user" or row.get("source") == "user" for row in rows if id(row) not in listed)
+    if not retained and quoted:  # explicitly supplied, context-free quoted input; never attested as the owner's
         owner = (f"{_count(quoted, 'user-role message')} of your context as quoted input, not as the owner's words"
                  + (f"; {words}" if words else ""))
     else:
-        owner = words or "no owner message in this work"
-    others = list(dict.fromkeys(_short_author(row) for row in rows if id(row) not in listed)) if retained else []
+        owner = words or ("no owner message in this work" if retained else "no attested owner message in this reading")
+    others = list(dict.fromkeys(_short_author(row) for row in rows if id(row) not in listed and
+                                row.get("role") != "user" and row.get("source") != "user"))
     notes = standing.get("place_notes") or []
     held = [label for label, present in (("the owner's standing rules", standing.get("owner_rules")),
                                          (_count(len(notes), "place note"), notes),

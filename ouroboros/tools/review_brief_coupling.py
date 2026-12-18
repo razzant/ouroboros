@@ -162,6 +162,7 @@ class BriefInputs:
     # The subject's own checkout (``frozen.spec.root``): the prior-rounds section's "own checkout", never the
     # disposable checking directory ``repo_dir`` the frozen trees are read in (Astra RA2).
     history_root: Any = None
+    subagent_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -177,17 +178,19 @@ def first_send_bound(brief: BriefInputs) -> int:
     governance tiers take their inline share against the same hint.
     """
     from ouroboros.review_native_episode import review_native_transcript_bound
-    from ouroboros.reviewer_window import window_scaled_reserves
+    from ouroboros.reviewer_window import (
+        REVIEWER_FULL_WINDOW, resolve_reviewer_window, reviewer_window_binding, window_scaled_reserves,
+    )
     from ouroboros.tools.review_multi_model import _review_output_budget
-    from ouroboros.tools.scope_window import SCOPE_SIZING_FALLBACK_WINDOW, scope_window
+    from ouroboros.tools.scope_window import SCOPE_SIZING_FALLBACK_WINDOW, is_designated_default_reviewer
 
-    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
-               "credential_profile_id": brief.session_profile or None,
-               "use_local": brief.use_local}
-    window = scope_window(brief.model, **binding).sizing_window(SCOPE_SIZING_FALLBACK_WINDOW)
+    binding = {"session": brief.delegated, **reviewer_window_binding(brief, session=brief.delegated)}
+    resolved = resolve_reviewer_window(brief.model, **binding)
+    reserve_fallback = REVIEWER_FULL_WINDOW if is_designated_default_reviewer(brief.model) else SCOPE_SIZING_FALLBACK_WINDOW
     output_reserve, _margin = window_scaled_reserves(
-        window, output_reserve=_review_output_budget(), tokenizer_margin=50_000)
-    return review_native_transcript_bound(brief.model, output_reserve=output_reserve, **binding)
+        resolved.sizing_window(reserve_fallback), output_reserve=_review_output_budget(), tokenizer_margin=50_000)
+    return review_native_transcript_bound(brief.model, output_reserve=output_reserve,
+                                          sized=resolved.sizing_window(), **binding)
 
 
 def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
@@ -280,13 +283,12 @@ def _usable_input(brief: BriefInputs) -> Optional[int]:
     """This seat's usable input in estimated tokens, read through the canonical resolver the seat is sized with
     (``scope_window``, a delegated route's own acknowledgment included; ``reviewer_input_limit`` charges the reply
     reserve to a total window only); ``None`` only where no number exists (BIBLE P1: absent evidence is unknown)."""
-    from ouroboros.reviewer_window import reviewer_input_limit, window_scaled_reserves
+    from ouroboros.reviewer_window import reviewer_input_limit, reviewer_window_binding, window_scaled_reserves
     from ouroboros.tools.review_multi_model import _review_output_budget
     from ouroboros.tools.scope_window import scope_window
 
-    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
-               "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local}
-    sized = scope_window(brief.model, session=brief.delegated, **binding).sizing_window(0)
+    binding = reviewer_window_binding(brief, session=brief.delegated)
+    sized = scope_window(brief.model, **binding).sizing_window(0)
     if not int(sized):
         return None
     # The typed window and the route binding keep a route-confirmed reply maximum in the reserve (Astra RA6D D12).
@@ -446,13 +448,16 @@ def _paged_diff_pointer(brief: BriefInputs, body: str, source: Dict[str, Any]) -
     )
 
 
-def paged_review_text(text: str, source: dict, *, label: str, delegated: bool, mapped_path: str = "") -> str:
-    """Disclose an exact, readable source in place of an oversized inline part."""
+def paged_review_text(text: str, source: dict, *, label: str, delegated: bool, mapped_path: str = "",
+                      file_path: str = "") -> str:
+    """Disclose an exact, readable source in place of an oversized inline part (``file_path``: its absolute path)."""
     path = source.get("session_relative_path") if delegated else source["path"]
     reader = (f"Read project-relative file `{path}` with your file tools" if delegated else
               f'Read with read_file(root="artifact_store", path="{path}")')
     if mapped_path:
         reader = f"Read the file mapped from `{mapped_path}` in HOST PATH MAP with your file tools"
+    elif file_path:
+        reader = f"Read the file `{file_path}` with your file tools"
     return (f"The complete {label} is not inlined because of the initial delivery size. "
             f"Nothing was truncated: {len(text)} characters, sha256 `{source['sha256']}`.\n"
             f"{reader}, in ranges (start_line/max_lines or start_char for long lines), "

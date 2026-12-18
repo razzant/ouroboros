@@ -412,19 +412,48 @@ def model_handoffs(custody_root, predecessor, *, member_results=None, for_contin
 def trees_model_handoffs(custody_root: Any, roots: Any) -> Dict[str, List[Dict[str, Any]]]:
     """``model_handoffs`` of many trees over ONE read of their dispatched/unresolved attempts, the only states
     it names: the display reader's seam over every paused root. Only a tree with such an attempt touches its
-    members, from the memo. An unreadable attempt store answers each tree as unreadable, as a single read
-    would: unknown, never none."""
-    from ouroboros.owner_pause import trees_model_requests
+    members, from the memo. A selective data or capture-size failure splits the read within the same display
+    acquisition deadline, which every nested member read also keeps. An outage leaves unobserved trees unknown
+    and keeps completed answers. Admission still reads its own census."""
+    from ouroboros.owner_pause import ModelHandoffDataError, trees_model_requests
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store import acquisition_deadline
+    from ouroboros.store_access import acquisition_until
 
-    roots = [str(root) for root in roots]
+    roots = list(dict.fromkeys(map(str, roots)))
     if not roots:
         return {}
+    answers: Dict[str, List[Dict[str, Any]]] = {}
+    deadline = acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)
+
+    def unreadable(exc: Exception, proved: bool = False) -> List[Dict[str, Any]]:
+        # ``revision_covered`` (internal, consumed by the display): the read proved the failure is this one
+        # root's stored rows, so the answer of the same revision cannot change; a busy or lost read has no flag.
+        return [{"kind": "attempt_custody_unreadable", "detail": str(exc)[:200],
+                 **({"revision_covered": True} if proved else {})}]
+
+    def observe(selected: List[str]) -> None:
+        try:
+            attempts = trees_model_requests(custody_root, selected, allow_stale=True)
+        except ModelHandoffDataError as exc:
+            if len(selected) == 1:
+                answers[selected[0]] = unreadable(exc, exc.revision_covered)
+                return
+            middle = len(selected) // 2
+            observe(selected[:middle])
+            observe(selected[middle:])
+        else:
+            for root in selected:
+                # The members' custody of a dispatched send is part of this same display read: the one
+                # deadline bounds it too.
+                answers[root] = model_handoffs(custody_root, root, attempts=attempts.get(root) or [])
+
     try:
-        attempts = trees_model_requests(custody_root, roots)
+        with acquisition_until(deadline):
+            observe(roots)
     except Exception as exc:
-        unreadable = {"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]}
-        return {root: [dict(unreadable)] for root in roots}
-    return {root: model_handoffs(custody_root, root, attempts=attempts.get(root) or []) for root in roots}
+        answers.update((root, unreadable(exc)) for root in roots if root not in answers)
+    return answers
 
 
 _RUNNING_KINDS = frozenset({"running_member", "dispatchable_member", "late_phase_running", "owned_process"})

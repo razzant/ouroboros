@@ -106,10 +106,11 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
-    """Accept only the whole-pool wire shape, plus the actual task transports' routing stamps."""
+    """Two disjoint wire forms. An older supervisor drops the plan event instead of running the whole pool."""
     from ouroboros import storage_free
     from ouroboros.config import REPO_DIR
     from ouroboros.storage_free_receipts import INVALID_REQUEST, queue_receipt, valid_request_id
+    from ouroboros.storage_free_view import REQUEST_PAGE_SIZE, plan_request_refusal
     from supervisor.log_addressing import TASK_LINEAGE_FIELDS
 
     task_id = str(evt.get("task_id") or "").strip()
@@ -117,11 +118,25 @@ def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
     if not valid_request_id(request_id):
         return
     actor = f"mind:{task_id}" if task_id else "mind"
-    allowed = {"type", "task_id", "request_id", "dry_run", "ts", "chat_id", "_is_direct_chat", "initiator", "worker_id",
+    # dispatch_event strips whitespace for routing only. An ambiguous type cannot select the whole pool.
+    raw_type = evt.get("type")
+    addressed = raw_type == "free_storage_plan"
+    plan = evt.get("request") if addressed else None
+    paging = isinstance(plan, dict) and plan.get("action") == "page"
+    allowed = {"type", "task_id", "request_id", "ts", "chat_id", "_is_direct_chat", "initiator", "worker_id",
+               "request" if addressed else "dry_run",
                *TASK_LINEAGE_FIELDS}
-    if evt.keys() - allowed or type(evt.get("dry_run")) is not bool:
-        queue_receipt(ctx.DRIVE_ROOT, {"request_id": request_id, "actor": actor, "state": "failed",
-                                     "refusal": INVALID_REQUEST})
+    valid = type(raw_type) is str and not evt.keys() - allowed and (
+        not plan_request_refusal(plan) if addressed else raw_type == "free_storage" and type(evt.get("dry_run")) is bool
+    )
+    invalid = "" if valid else INVALID_REQUEST
+    if invalid or paging:
+        # Only the immutable pool slice is read here; receipt writes stay off the supervisor tick.
+        page = {} if invalid else storage_free.free.items(ctx.DRIVE_ROOT, plan["plan_id"], "pool", plan.get("cursor", 0),
+                                                          plan.get("limit", REQUEST_PAGE_SIZE), plan.get("version"))
+        refusal = invalid or page.get("error")
+        facts = {"state": "failed", "refusal": refusal} if refusal else {"state": "done", "page": page}
+        queue_receipt(ctx.DRIVE_ROOT, {"request_id": request_id, "actor": actor, **facts}, page_only=paging)
         return
 
     def notify(text: str) -> None:
@@ -129,8 +144,9 @@ def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
         if st.get("owner_chat_id"):
             ctx.send_with_budget(int(st["owner_chat_id"]), text, role="system", system_type="storage_free_notice")
 
+    selection = {"exact": plan} if addressed else {"dry_run": evt["dry_run"]}
     storage_free.free.request(ctx.DRIVE_ROOT, REPO_DIR, actor=actor, request_id=request_id,
-                              dry_run=evt["dry_run"], notify=notify, refusal_writer=queue_receipt)
+                              notify=notify, refusal_writer=queue_receipt, **selection)
 
 
 def _handle_cancel_task(evt: Dict[str, Any], ctx: Any) -> None:

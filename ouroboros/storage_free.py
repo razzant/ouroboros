@@ -37,7 +37,7 @@ from ouroboros.storage_free_view import (  # noqa: F401 -- public re-exports
     StorageFree, StorageFreeCancelRequest, StorageFreeEntry, StorageFreeGroup, StorageFreeItem, StorageFreeItemsResponse,
     StorageFreeKept, StorageFreeManual, StorageFreeMeasureRequest, StorageFreePool, StorageFreeRequest, StorageFreeRun, StorageFreeStop, RUN_EVIDENCE, VIEWS,
     counted_plan, group_view, held_offer, loss, manual_ids, needs_count, ordinary_ids, outcomes, page, pool, rank_plan,
-    request_sentence, run_view, version_of,
+    REQUEST_PAGE_SIZE, plan_request_refusal, request_sentence, run_view, version_of,
 )
 from ouroboros.utils import utc_now_iso
 from ouroboros.work_domain_commands import CommandOwner, own_commands
@@ -60,7 +60,7 @@ GROUPS = (GROUP_WORK_FOLDERS, GROUP_WORKING_COPIES, GROUP_REVIEW_EVIDENCE, GROUP
 _KEPT_REASONS = {
     "results_pending": ("child_result_unadopted", "child_refs_pending", "call_inventory_pending", "call_inventory_changed",
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
-                        "raw_evidence_uncustodied", "service_logs_uncustodied", "artifact_source_missing",
+                        "raw_evidence_uncustodied", "service_logs_uncustodied", "kept_service_capture_owed", "artifact_source_missing",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
                         "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed",
                         "owner_receipt_owed"),
@@ -85,6 +85,7 @@ _KEPT_REASONS = {
     "restart": ("generation_closed",),
 }
 _RETIRER_STAMPS = ("scratch_retention", "retiring", "retirement", "removal_failed", "removal_failed_identity")  # no change of ownership
+_WHOLE_POOL = object()
 
 
 class _Stopped(BaseException):
@@ -484,19 +485,20 @@ class FreeSpace:
         return {"started": True, "reason": ""}
 
     def start(self, data_root: Any, repo_dir: Any, plan_id: Any, groups: Any, items: Any = None, manual: Any = None,
-              accept_loss: Any = False, version: Any = None) -> Dict[str, Any]:
+              accept_loss: Any = False, version: Any = None, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Free the previewed objects under PLAN_ID: exact ITEMS of the pool, whole GROUPS, or the exact
         MANUAL discards with ACCEPT_LOSS exactly true, read under VERSION (``_exact_manual``):
         ``{"started": bool, "reason": str}``. Any bad id refuses the whole request before any effect."""
-        if sum(form is not None for form in (items, groups, manual)) > 1:
+        if sum(form is not None for form in (items, groups, manual)) > 1 or (request is not None and items is None):
             return {"started": False, "reason": "selection_conflict"}
         chosen = [str(group) for group in groups] if isinstance(groups, list) else None
         with self._admission() as admitted:
+            if request is not None and self._last_admitted_request == request["request_id"]:
+                return {"started": False, "reason": "duplicate"}
             if not admitted or self._busy_elsewhere():
                 return {"started": False, "reason": "busy"}
             if self._plan is None or self._state != "ready" or str(plan_id or "") != self._plan["id"]:
                 return {"started": False, "reason": "preview_outdated"}
-            known = {group["id"] for group in self._plan["groups"]}
             selected: Optional[set] = None
             if manual is not None:
                 refusal, discards = self._exact_manual(self._plan, manual, accept_loss, version)
@@ -504,16 +506,19 @@ class FreeSpace:
                     return {"started": False, "reason": refusal}
                 return self._launch(len(discards), pathlib.Path(data_root), self._plan, [], None, discards)
             if items is not None:
-                refusal, selected = self._exact(self._plan, items)
+                if request is not None and version is not None and version != version_of(self._plan):
+                    return {"started": False, "reason": "view_changed"}
+                refusal, selected, chosen = self._exact(self._plan, items)
                 if refusal:
                     return {"started": False, "reason": refusal}
-                chosen = [group["id"] for group in self._plan["groups"]
-                          if any(item.ordinary and item.key in selected for item in group["candidates"])]
-            elif not chosen or any(group not in known for group in chosen):
+            elif not chosen or set(chosen) - {group["id"] for group in self._plan["groups"]}:
                 return {"started": False, "reason": "unknown_group" if chosen else "nothing_selected"}
             total = len(selected) if selected is not None else sum(len(group["candidates"])
                                                                    for group in self._plan["groups"] if group["id"] in chosen)
-            return self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected)
+            answer = self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected)
+            if answer["started"] and request is not None:  # the worker cannot publish observations before this lock opens
+                self._request, self._last_admitted_request = request, request["request_id"]
+            return answer
 
     def _launch(self, total: int, *run: Any) -> Dict[str, Any]:
         """Start the run under the admission lock, unless the server stopped or the generation closed while the
@@ -528,17 +533,20 @@ class FreeSpace:
         return {"started": True, "reason": ""}
 
     @staticmethod
-    def _exact(plan: Dict[str, Any], items: Any) -> Tuple[str, set]:
-        """The selection of exact pool ids, or why it is refused; a saved-work group is no ordinary item."""
+    def _exact(plan: Dict[str, Any], items: Any) -> Tuple[str, set, List[str]]:
+        """Exact ordinary pool ids and their groups in plan order, or why selection is refused."""
         if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
-            return "unknown_item", set()
+            return "unknown_item", set(), []
         if not items:
-            return "nothing_selected", set()
+            return "nothing_selected", set(), []
         selected = set(items)
-        found = [(item, lane) for group in plan["groups"] for lane in ("candidates", "excluded") for item in group[lane] if item.key in selected]
-        if len(found) != len(selected) or {item.key for item, _lane in found} != selected:
-            return "unknown_item", set()
-        return ("not_offered", set()) if any(not item.ordinary or lane != "candidates" for item, lane in found) else ("", selected)
+        found = [(item, lane, group["id"]) for group in plan["groups"] for lane in ("candidates", "excluded")
+                 for item in group[lane] if item.key in selected]
+        if len(found) != len(selected) or {item.key for item, _, _ in found} != selected:
+            return "unknown_item", set(), []
+        if any(not item.ordinary or lane != "candidates" for item, lane, _ in found):
+            return "not_offered", set(), []
+        return "", selected, list(dict.fromkeys(group_id for _, _, group_id in found))
 
     @staticmethod
     def _exact_manual(plan: Dict[str, Any], ids: Any, accept_loss: Any, version: Any = None) -> Tuple[str, set]:
@@ -567,9 +575,9 @@ class FreeSpace:
 
     def request(self, data_root: Any, repo_dir: Any, *, actor: str, request_id: str,
                 dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None,
-                refusal_writer: Optional[Callable] = None) -> Dict[str, Any]:
-        """Preview the ordinary pool and, unless dry, run it with the Dashboard's Keep and custody checks.
-        Settle this request's receipt by id; ``notify`` tells Main when an admitted request ends."""
+                refusal_writer: Optional[Callable] = None, exact: Any = _WHOLE_POOL) -> Dict[str, Any]:
+        """List/run the ordinary pool or act on exact ids of the held plan. Both reuse Free's Keep and custody checks.
+        Settle this request by id and notify Main when an admitted request ends."""
         root = pathlib.Path(data_root)
         with self._lock:
             if self._last_admitted_request == request_id:
@@ -579,7 +587,16 @@ class FreeSpace:
             return {"started": False, "reason": "duplicate"}
         request = {"request_id": request_id, "actor": actor, "dry_run": dry_run,
                    "notify": notify, "requested_at": utc_now_iso()}
-        refusal = RECEIPT_UNREADABLE if answered is None else self._begin(root, pathlib.Path(repo_dir), request)
+        if answered is None:
+            refusal = RECEIPT_UNREADABLE
+        elif exact is _WHOLE_POOL:
+            refusal = self._begin(root, pathlib.Path(repo_dir), request)
+        else:
+            refusal = plan_request_refusal(exact) or ("selection_conflict" if dry_run or exact["action"] != "remove" else "")
+            if not refusal:
+                request.update(plan_id=exact["plan_id"], items=exact["items"])
+                refusal = self.start(root, repo_dir, exact["plan_id"], None, items=exact["items"],
+                                     version=exact.get("version"), request=request)["reason"]
         if refusal and refusal != "duplicate":
             writer = refusal_writer or (queue_receipt if refusal == RECEIPT_UNREADABLE else write_receipt)
             writer(root, {"request_id": request_id, "actor": actor, "state": "failed",
@@ -598,7 +615,8 @@ class FreeSpace:
             return
         summary = {"pool": pool(plan), "groups": [group_view(group) for group in plan["groups"]]}
         if request["dry_run"]:
-            self._finish_request(root, {"state": "done", "preview": summary})
+            self._finish_request(root, {"state": "done", "preview": summary,
+                                        "page": page(plan, "pool", None, 0, REQUEST_PAGE_SIZE)})
             return
         items = sorted(ordinary_ids(plan))
         with self._lock:
@@ -797,9 +815,10 @@ class FreeSpace:
                     continue
                 item = _Candidate(GROUP_WORKING_COPIES, f"{kind or 'plain'}:{_record_name(path)}", path, kind or "plain",
                                   task=task_id, row=row)
-                item.eligible_after = _eligible_after(max(float(row.get("created_at") or 0), float(row.get("used_at") or 0)), days)
+                made = max(float(row.get("created_at") or 0), float(row.get("used_at") or 0))  # the pass's term, early or not:
+                item.eligible_after = _eligible_after(made, 0 if made + days * 86400 > time.time() and worktree_removal.early_release(row, root, live) else days)
                 over = body_candidate._recorded_terminal(task_id, root) and not body_candidate.live_lineage_processes(
-                    root, task_id) and not body_candidate._capture_owed(row, root, owed)
+                    root, task_id) and not (kind == "body_candidate" and body_candidate._capture_owed(row, root, owed))
                 reason, verdict = "", {}
                 if over and kind == "body_candidate":
                     if body_candidate._retained_scratch(row, classify=True, record_witness=False):
@@ -817,17 +836,16 @@ class FreeSpace:
                             reason = "unproven_excluded_inputs"
                 elif over:
                     over = live(task_id) is False
-                    verdict = plain_copy_verdict(row, root, **inventory) if over else {}
-                    reason = "capture_unproven" if verdict.get("reason") == "capture_unproven" else ""
+                    verdict = plain_copy_verdict(row, root, owed=owed, **inventory) if over else {}
+                    reason = "" if verdict.get("remove", True) else verdict["reason"]
                     item.cause_path = verdict.get("unlistable_directory")
-                reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
-                if reason == "owner_keep":
-                    item.cause_path = None
+                if reason and owner_keep.is_kept(root, task_id):  # the keep is what holds it now
+                    reason, item.cause_path = "owner_keep", None
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
-                if reason == "capture_unproven" and item.cause_path:  # the folder Git could not list is what holds it
-                    item.cause = "unlistable_directory"
-                if reason == "capture_unproven":  # the verdict's Git read, no second listing or size walk (the marker check still walks)
-                    offer = discard_offer(row, root, live, _resolve_root(), work=verdict.get("work"), walk=False, **inventory)
+                if reason == "capture_unproven":
+                    item.cause = verdict.get("cause") or item.cause  # e.g. the folder Git could not list
+                    # The verdict's Git read, no second listing or size walk (the marker check still walks)
+                    offer = discard_offer(row, root, live, _resolve_root(None, path), work=verdict.get("work"), walk=False, **inventory)
                     item.manual = None if offer["refusal"] else held_offer(offer)  # for the plan's life: the largest paths only
             groups.append(group)
         self._phase("other_folders")
@@ -887,12 +905,14 @@ class FreeSpace:
                     declared = str((scratch_owner(entry) or {}).get("task_id") or "")
                     owner = declared or _copy_owner(entry.name[:-len(".env")])
                     item = _Candidate(GROUP_SERVICE_FOLDERS, f"env:{_record_name(entry)}", entry, "env", owner=owner, task=declared)
-                    why = environment_verdict(entry, root, live)
+                    owes = owed_output_hold(root, entry, owed=owed)
+                    why = owes or environment_verdict(entry, root, live)
                     item.ordinary = not why
                     if not why:
                         item.kind = "environment"
                         item.eligible_after = _eligible_after((entry / SCRATCH_MARKER).stat().st_mtime, days)
-                    _sorted_into(root, group, "in_use" if live(owner) is not False else "offer", item, why if why == "in_use" else "")
+                    _sorted_into(root, group, "in_use" if owes or live(owner) is not False else "offer", item,
+                                 why if owes or why == "in_use" else "")
             for runs in (folder / ".test-evidence" for folder in folders):  # runs inside copies without a task drive
                 for run in self._checked(sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else ()):
                     if run.is_dir() and not run.is_symlink():
@@ -1436,10 +1456,9 @@ class FreeSpace:
     @staticmethod
     def _copy_stays(root: pathlib.Path, item: _Candidate, task_id: str, live: Callable[[str], Optional[bool]], named: str = "") -> str:
         """Why a copy the retirer left stays: the owner kept it, its record changed beyond the retirer's own
-        stamps, the retirer named a reason (``named``), else its proof read fresh: in use, its work unproven.
-        ``other``, a failed removal, only when every proof still holds."""
+        stamps, the retirer named a reason (``named``, as it does for every refusal of a plain copy), else in use.
+        ``other``: a removal that failed."""
         from ouroboros import delegate_custody
-        from ouroboros.workspace_residual import CAPTURE_UNPROVEN, plain_copy_verdict
         from ouroboros.owner_keep import OWNER_KEEP, is_kept
         from ouroboros.private_copy_read import record_at
         from ouroboros.subagent_worktrees import _task_proven_over, snapshot_released
@@ -1465,8 +1484,6 @@ class FreeSpace:
                 return "unreadable_record"
         if not _task_proven_over(task_id, root, live):
             return "in_use"
-        if item.layout != "body_candidate" and plain_copy_verdict(item.row, root)["reason"] == CAPTURE_UNPROVEN:
-            return CAPTURE_UNPROVEN
         return "other"
 
     def _settle(self, run: Dict[str, Any], item: _Candidate, reason: str, *, moved: bool = False, trash: Optional[Dict[str, str]] = None) -> None:
@@ -1518,6 +1535,7 @@ class FreeSpace:
         from ouroboros.private_copy_read import checkout_registration
         from ouroboros.review_checking import CheckingAreaUnavailable, _remove_checking_area
         from ouroboros.subagent_worktrees import _deletable, _resolve_root
+        from ouroboros.tools.kept_service_outputs import owed_output_hold
 
         live, copies = self._probe(), _resolve_root()
         for item in candidates:
@@ -1543,7 +1561,7 @@ class FreeSpace:
                         with gate(root, item.owner, timeout_sec=0) as why:
                             if not why and not _deletable(path, copies):
                                 raise CheckingAreaUnavailable(f"{path} is not inside the copies' root")
-                            outcomes[str(path)] = why
+                            outcomes[str(path)] = why = why or (owed_output_hold(root, path) if item.layout == "env" else "")
                             if not why:
                                 _remove_checking_area(path)
                     except (CheckingAreaUnavailable, OSError):

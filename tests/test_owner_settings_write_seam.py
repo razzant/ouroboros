@@ -1910,6 +1910,43 @@ def test_owner_only_generic_write_names_its_endpoint_only_outside_cyber(row_clie
     assert json.loads(path.read_text(encoding="utf-8"))[key] == "light"
 
 
+@pytest.mark.parametrize("key,first,second,chosen,peer", [
+    ("OUROBOROS_MODEL_VISION", "openai/vision-a", "openai/vision-b", "openai/vision-c", ""),
+    ("OUROBOROS_MODEL_CONSCIOUSNESS", "openai/wake-a", "openai/wake-b", "openai/wake-c", ""),
+    ("OUROBOROS_WEBSEARCH_MODEL", "openai/search-a", "openai/search-b", "openai/search-c", "OUROBOROS_WEBSEARCH_BACKEND"),
+    ("OUROBOROS_WEBSEARCH_BACKEND", "openrouter", "openai", "ddgs", "OUROBOROS_WEBSEARCH_MODEL"),
+], ids=["vision", "consciousness", "search-model", "search-source"])
+def test_model_editor_tokens_bind_unsaved_launch_values(row_client, monkeypatch, key, first, second, chosen, peer):
+    client, path, _ = row_client
+    url = "/api/settings"
+    before = path.read_bytes()
+    assert key not in json.loads(before)
+
+    def read(expected):
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.json()[key] == expected
+        return response.json()["_meta"]["tokens"]
+
+    monkeypatch.setenv(key, first)
+    held = read(first)
+    monkeypatch.setenv(key, second)  # a new server launch input, with the same settings document
+    fresh = read(second)
+    conditions = {peer: fresh[peer]} if peer else {}  # search refreshes the unedited peer before Save
+    refused = client.post(url, json={key: chosen, "if_unchanged": {**conditions, key: held[key]}})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "settings_changed_elsewhere"
+    assert refused.json()["saved"] is False and path.read_bytes() == before
+
+    saved = client.post(url, json={key: chosen, "if_unchanged": {**conditions, key: fresh[key]}})
+    assert saved.status_code == 200, saved.text
+    assert json.loads(path.read_bytes())[key] == chosen
+    installed = saved.json()["changes"][key]["token"]
+    assert installed == read(chosen)[key]
+    monkeypatch.setenv(key, first)
+    assert installed == read(chosen)[key]  # the pinned setting outranks the changed launch input now
+
+
 def test_main_ultrafast_checks_the_connection_the_generic_save_would_install(row_client):
     from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as roles

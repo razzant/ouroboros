@@ -46,16 +46,20 @@ def confirm_app_stop_resume(task, observation):
 
 def observe_admitted_retry(q, observation, *, gaps):
     """Observe custody and, for a selectable outcome, ordinary Resume authority off the queue lock."""
-    from supervisor.continuation_admission import action_writers
+    from supervisor.owner_pause_resume import resume_writers
 
     authority = observation["authority"]
+    if authority["cancel_pending"] or authority["owner_restart"]:
+        return  # The existing Resume door refuses this observation before using its census.
     task = authority["task"]
     task_id = task["id"]
     tree = task.get("root_task_id") or task_id
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
     try:
-        blockers = action_writers(q, tree, drive_root=root, owner_pause_fence_id=authority["owner_fence"]["fence_id"],
-                                  gaps=gaps)
+        # The caller proved this physical retry is the root actor. Resolve the logical tree's
+        # claims under its fence; the Resume door still issues its grant to the physical row.
+        blockers = resume_writers(q, tree, drive_root=root, owner_pause_fence_id=authority["owner_fence"]["fence_id"],
+                                  gaps=gaps, selected=tree)
     except Exception as exc:
         blockers = [{"kind": "tree_census_unreadable", "detail": str(exc)[:200]}]
     observation["owner_pause_blockers"] = blockers

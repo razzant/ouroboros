@@ -1541,11 +1541,12 @@ def _render_history_response(
     from ouroboros.gateway.place_history import annotate_place_history
     annotate_place_history(messages, selections["chat"][0], data_dir, result_cache[_READS])
 
-    # A visible summary used its source kind for the attempt join. Only a compact receipt carries
-    # that kind on the wire: it supplies replay evidence, not a bubble, quota row or fresh verdict.
+    # Keep only the order override needed to merge portions; ts and send/display facts stay their own.
     roles = live["managed_roles"] if live is not None else None
     for message in messages:
-        message.pop("summary_kind", None)
+        if (reading_at := order(message)) != message.get("ts", ""):
+            message["reading_at"] = reading_at
+        message.pop("summary_kind", None)  # only replay evidence carries the source kind on the wire
         show_requested_executor_route(message)
         if isinstance(waits := message.get("model_waits"), dict):
             if roles is None:

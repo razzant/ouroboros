@@ -302,7 +302,7 @@ def test_project_panel_read_failure_reaches_main_without_overwriting_newer_quest
 
 # While `__refuseSockets` is set, a new socket dials a closed loopback port: a genuine refused
 # connection the app's own reconnect logic handles. Every /api/state read is tagged with its caller
-# so the fixture holds only the shared reader's census, never ws.js's served-page decision.
+# so the fixture holds the shared census, but not standalone recovery probes.
 _REAL_SOCKET_DROP = """(refusedUrl) => {
     const NativeWebSocket = window.WebSocket;
     window.__refuseSockets = false;
@@ -320,7 +320,7 @@ _REAL_SOCKET_DROP = """(refusedUrl) => {
         const raw = typeof input === 'string' ? input : input?.url || '';
         if (new URL(raw, location.href).pathname !== '/api/state') return fetch(input, init);
         const stack = new Error().stack || '';
-        const read = { id: window.__stateReads.length + 1, served: stack.includes('/modules/ws.js'), stack };
+        const read = { id: window.__stateReads.length + 1, served: !stack.includes('/modules/state_snapshots.js') && stack.includes('/modules/ws.js'), stack };
         window.__stateReads.push(read);
         const headers = new Headers(init?.headers || {});
         headers.set('x-fixture-state-read', `${read.id}:${read.served ? 'served' : 'shared'}`);
@@ -547,9 +547,8 @@ def test_genuine_socket_close_withdraws_main_authority_until_a_fresh_census(dire
             stages.append(f"offline read {applied[0]} applied (budget {known_budget}); status "
                           f"{status.inner_text()!r}")
             page.screenshot(path=str(evidence / "offline-body-applied.png"))
-            # Hold the app's next offline poll in flight. With no read in flight, Main's open listener
-            # gates a read before app.js retires older generations in the same open event; that read
-            # can never apply, and only its coalesced follow-up is the post-open census.
+            # Hold the app's next offline poll; the reopen must retire it and read once for both
+            # the served-page decision and the current census.
             offline_reads = [applied[0], offline_read(applied[0])[0]]
 
             page.evaluate("window.__refuseSockets = false")
@@ -580,8 +579,8 @@ def test_genuine_socket_close_withdraws_main_authority_until_a_fresh_census(dire
             stages.append("offline body with its activity's question pointer, reopened socket with census "
                           "held and a read begun before the drop: authority stays withdrawn")
 
-            # A read requested before the reopen belongs to a retired generation; the post-open
-            # census queued behind it starts only when it settles.
+            # A read requested before the reopen belongs to a retired generation. The new census
+            # has already started; the count includes any standalone version read, not just held reads.
             stale = [(read_id, route) for read_id, route in held if read_id <= before_open]
             release(stale, census)
             expect(resume).to_be_disabled()
@@ -590,7 +589,8 @@ def test_genuine_socket_close_withdraws_main_authority_until_a_fresh_census(dire
                 if post_open:
                     break
                 page.wait_for_timeout(20)
-            assert post_open, "the reopened socket requested a fresh census"
+            assert len(post_open) == 1, "the reopened socket requested one fresh census"
+            assert page.evaluate("n => window.__stateReads.length - n", before_open) == 1
             # This frame arrives on the reopened socket after that census was requested: a live
             # frame is current at once, and the older census cannot overwrite it.
             deliver(newer)

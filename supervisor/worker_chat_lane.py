@@ -37,6 +37,7 @@ owner-control path is imported BEFORE conflict markers land in the live tree
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
 import time
 from typing import Any, Callable, Dict, Optional, Tuple, Union
@@ -69,7 +70,7 @@ def _pool():
 _CONVERSATION_ADMITTED_PHASES = frozenset({"assisted_resolution", "committing_assisted"})
 
 
-def conversation_admitted_during_update(gate_reason: str) -> bool:
+def conversation_admitted_during_update(gate_reason: str, marker: tuple[str, dict] | None = None) -> bool:
     """Whether a chat turn may run while ``gate_reason`` closes the repo-writer gate.
 
     True only while the durable update transaction is VALID and held by the
@@ -87,7 +88,7 @@ def conversation_admitted_during_update(gate_reason: str) -> bool:
     if not reason:
         return True
     try:
-        status, tx = read_update_tx_strict()
+        status, tx = marker or read_update_tx_strict()
     except Exception:
         return False
     if status != "valid" or str(tx.get("phase") or "") not in _CONVERSATION_ADMITTED_PHASES:
@@ -104,21 +105,26 @@ def wake_gate_refusal() -> str:
     from ouroboros.server_restart import agent_restart_pending
     if agent_restart_pending():
         return "restart_pending"
-    reason = _pool().repo_writer_admission_closed()
-    return "" if not reason or conversation_admitted_during_update(reason) else "repo_writer_gate_closed"
+    return "" if owner_conversation_gate_open() else "repo_writer_gate_closed"
 
 
-def owner_conversation_gate_open() -> bool:
-    """The repository-writer gate admits an owner chat turn: open, or a resolver-held update. Quiet."""
-    reason = _pool().repo_writer_admission_closed()
-    return not reason or conversation_admitted_during_update(reason)
+def owner_conversation_gate_open(gate: tuple[str, str, dict] | None = None) -> bool:
+    """Admit a turn in a free or resolver-held checkout; boot's staging proof can only queue an answer."""
+    from supervisor import update_merge
+    reason = _pool().repo_writer_admission_closed() if gate is None else gate[0]
+    if not reason or _pool()._repo_writer_boot_quiz_proof or getattr(update_merge._server_assisted_authority, "quiz_wait", None):
+        return not reason
+    return conversation_admitted_during_update(reason) if gate is None else conversation_admitted_during_update(reason, gate[1:])
 
 
-def owner_conversation_admitted(chat_id: int, client_message_id: str = "", local_only: bool = False) -> bool:
+def owner_conversation_admitted(chat_id: int, client_message_id: str = "", local_only: bool = False,
+                                gate: tuple[str, str, dict] | None = None) -> bool:
     """Admit one owner chat turn (``owner_conversation_gate_open``); a refused turn gets the pool's existing
     lock notice (``_repo_writer_turn_allowed``), naming the submission it answers; ``local_only`` as ``_in_app``."""
-    return owner_conversation_gate_open() or bool(
-        _pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only))
+    if gate is None:
+        return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only))
+    return owner_conversation_gate_open(gate) or bool(
+        _pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only, closed_reason=gate[0]))
 
 
 def _in_app(admission_author: Optional[dict]) -> dict:
@@ -305,8 +311,9 @@ def handle_chat_direct(
     registry = get_direct_activity_registry()
     execution = registry.begin_execution(chat_id, client_message_id=client_msg_id)
     try:
-        if not (admission_author or {}).get("late_report_ref") and not owner_conversation_admitted(
-                chat_id, client_msg_id, bool(admission_author)):
+        quiz = realtime_turn is None and not admission_author and _deferred_quiz_source(task_metadata)
+        if (not quiz and not (admission_author or {}).get("late_report_ref")
+                and not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author))):
             return
         if realtime_turn is not None:
             from supervisor.inline_carrier import run_inline_turn
@@ -327,6 +334,42 @@ def _client_message_id(task_metadata: Optional[dict]) -> str:
     if isinstance(ref, dict) and ref.get("client_message_id"):
         return str(ref.get("client_message_id") or "")
     return str(task_metadata.get("client_message_id") or "")
+
+
+def _deferred_quiz_source(metadata: Optional[dict]) -> bool:
+    """Only the quiz door's late answer with a captured input and accepted source can use Apply's queue."""
+    if not metadata or not metadata.get("late_answer") or not metadata.get("origin_message_ref"):
+        return False
+    from ouroboros.owner_quiz import late_answer_ref
+
+    return bool((late_answer_ref(metadata["late_answer"]) or {}).get("answer_snapshot"))
+
+
+def _recovered_assisted_quiz_window(gate: tuple[str, str, dict], restart: dict) -> bool:
+    """Use this generation's verified update proof with the gate read; no Git or minted return ID."""
+    from supervisor import update_merge as update
+
+    reason, status, tx = gate
+    resolver, state = tx.get("task_id"), restart.get("status")
+    if (status != "valid" or not resolver or not tx.get("attempt_id")
+            or state == "ready" or state in ("awaiting", "accepted") and restart.get("task_id") != resolver):
+        return False  # a ready cut has its exact-id door; a different task's request is not Apply
+    authority = update._server_assisted_authority
+    if (authority is None or authority.pid != os.getpid()
+            or (authority.body_stop is not None and authority.body_stop.is_set())):
+        return False
+    identity = update._assisted_hold_identity(tx)
+    proof = _pool()._repo_writer_boot_quiz_proof  # acquired with this gate, not with the resolver's dispatch grant
+    if tx.get("phase") in update._ASSISTED_PHASES:
+        matches = ((proof[0] is authority and proof[1] == identity and reason == update.assisted_writer_gate_reason(tx))
+                   if proof else authority.quiz_wait == (identity, tx["phase"]) and reason in (
+                       f"managed_update_tx:{tx['phase']}", update.assisted_writer_gate_reason(tx)))
+    else:
+        matches = (tx.get("phase") == "pending_boot_smoke" and tx.get("merge_commit")
+                   and tx.get("pre_restart_smoke") in ("pending", "passed") and not update.assisted_recovery_held(tx)
+                   and authority.proof == identity
+                   and reason in ("managed_update_tx:pending_boot_smoke", update.assisted_writer_gate_reason(tx)))
+    return bool(matches and authority is update._server_assisted_authority)
 
 
 def _seed_task(
@@ -432,7 +475,7 @@ def admit_owner_turn(
     barrier and its carrier follow outside that transaction (``dispatch_admitted_turn``).
     """
     from ouroboros.extension_late_result import LateResultWaiting
-    from ouroboros.server_restart import agent_restart_draining, agent_restart_pending, note_started_restart_work
+    from ouroboros.server_restart import agent_restart_draining, agent_restart_pending, agent_restart_snapshot, note_started_restart_work
     from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
     from supervisor import queue
     from supervisor.active_activity import reply_expected
@@ -446,8 +489,10 @@ def admit_owner_turn(
     root = pathlib.Path(str(task.get("drive_root") or "") or _pool().DRIVE_ROOT)
     _stamp_admitted_choice(task, root)
     report_ref = (admission_author or {}).get("late_report_ref")
+    quiz = not admission_author and _deferred_quiz_source(task_metadata)
     intake = open_owner_intake(task, root)  # before its row exists: a carrier only ever replaces the fact
-    meta = None
+    meta, update_return = None, ""
+    closed_quiz_intake = False
     try:
         with queue._queue_lock, _pool()._repo_writer_gate_lock:
             if report_ref:
@@ -461,22 +506,53 @@ def admit_owner_turn(
                     raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
                 deferred = False
             else:
-                if not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author)):
+                gate = None
+                closed_quiz_intake = bool(quiz and queue.RETURNS_NAMED)
+                if quiz and not closed_quiz_intake:
+                    if apply_return := _pool()._repo_writer_return_id:
+                        if agent_restart_draining() or not owner_conversation_gate_open():
+                            update_return = apply_return
+                    else:
+                        from supervisor.update_quiz_turn import assisted_quiz_return, landed_quiz_boot
+
+                        gate = _pool().repo_writer_admission_fact(quiz=True)
+                        restart = agent_restart_snapshot()
+                        if gate[0] == "managed_update_tx:pending_boot_smoke" and landed_quiz_boot(*gate[1:]):
+                            update_return = None  # this boot's queue, never the previous process's receipt
+                        else:
+                            update_return = assisted_quiz_return(*gate[1:], restart)
+                            if not update_return and _recovered_assisted_quiz_window(gate, restart):
+                                update_return = None  # leave it to the eventual cut, without borrowing a return ID
+                if (not closed_quiz_intake and update_return == ""
+                        and not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author), gate)):
                     return None
-                if agent_restart_pending() and queue.RETURNS_NAMED:
+                if not closed_quiz_intake and agent_restart_pending() and queue.RETURNS_NAMED:
                     _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
                         **_host_operation_failure(task_metadata), **_in_app(admission_author),
                         role="system", system_type="task_not_started")
                     return None
-                deferred = agent_restart_draining()
-            meta = None if deferred else admit_turn(
+                deferred = update_return != "" or agent_restart_draining()
+            meta = None if closed_quiz_intake or deferred else admit_turn(
                 task, chat_id=chat_id, client_message_id=client_msg_id, quiet=False,
                 reply_expected=reply_expected({"metadata": task_metadata or {}}),
             )
             if meta is not None:
                 note_started_restart_work(task)
+        if closed_quiz_intake:
+            from supervisor.update_quiz_turn import _notice
+
+            if intake:
+                close_owner_intake(task, root)
+                intake = ""
+            _notice(root, task)  # the answer stands, but this cut has accepted no new work for it
+            return None
         if deferred:
-            _defer_chat_for_restart(task, chat_id, task_metadata)
+            if update_return != "":
+                from supervisor.update_quiz_turn import defer_quiz_turn
+
+                defer_quiz_turn(root, task, update_return)
+            else:
+                _defer_chat_for_restart(task, chat_id, task_metadata)
             return None
         if meta is not None:
             try:
@@ -808,12 +884,15 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     # room basis the turn then carries like queued work, so restore and Resume
     # readmit it on that basis (#2547).
     pid = str(task.get("project_id") or "").strip()
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ
     from ouroboros.project_admission import admitted_folder
 
     # A basis the turn already carries (an earlier attempt's bind, restored with its saved work) is its
     # admission authority: a resumed or retried first step never recaptures it from the room's current
     # row (#2547: a sibling's later folder must not move folderless work). Placement replaces the basis.
-    if pid and admitted_folder(task.get("_project_admission"), pid) is None:
+    basis = task.get("_project_admission")
+    deferred_quiz = WAITING_ANSWER_SEQ in task_metadata
+    if pid and (deferred_quiz or admitted_folder(basis, pid) is None):
         # Only my human's words make or reopen a room: a program's turn binds the open Project it was sent to,
         # or ends here.
         program = bool(task.get("admission_author"))
@@ -821,15 +900,21 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             from ouroboros.project_admission import direct_turn_basis, project_admission_view
             from ouroboros.projects_registry import bind_task_to_project
 
-            basis = project_admission_view(root, pid, frozen=True) if program else direct_turn_basis(root, pid)
+            if deferred_quiz:
+                # Its queue admission already chose the resources, not the carrier picking up the row.
+                if (admitted_folder(basis, pid) is None or basis.get("frozen") is not True
+                        or basis["project"].get("chat_id") != task.get("chat_id")):
+                    raise ValueError("No verified Project basis for the saved answer")
+            else:
+                basis = project_admission_view(root, pid, frozen=True) if program else direct_turn_basis(root, pid)
             bind_task_to_project(
                 root, task["id"], pid, int(task.get("chat_id") or 0),
                 origin=_pool()._origin_from_mapping(task_metadata, absent="mid_task_no_origin"),
-                admission_basis=basis, reopen_closed=not program,
+                admission_basis=basis, reopen_closed="after_admission" if deferred_quiz else not program,
             )
             task["_project_admission"] = basis
             task.pop("_project_scope_none", None)
-            if broadcast is not None:  # the row (snapshot, pooled park, restore) learns the basis by frame
+            if broadcast is not None and not deferred_quiz:  # the queue of an ordinary first turn learns its basis
                 broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
                            "facts": {"_project_admission": basis, "project_id": pid}})
         except Exception as exc:
@@ -839,6 +924,10 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
                 raise ConversationRefusal(
                     "agent_note_room_unavailable",
                     "This Project could not take the agent's note. It was kept without starting a turn.") from exc
+            if deferred_quiz:
+                raise ConversationRefusal("update_quiz_project_unavailable",
+                    "The saved answer could not start in its original Project. Check its folder, then write your "
+                    "current instructions in the chat.") from exc
             _pool()._report_binding_failure(task["id"], pid, exc, path="direct_project_turn")
     if not task.get("text") and not (uploads and failures):
         from ouroboros.chat_uploads import attachment_placeholder
@@ -866,6 +955,13 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         # it, the decided Default and the Main chat's own choice included. A step that carries them admits nothing.
         broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
                    "facts": admitted})
+    if (WAITING_ANSWER_SEQ in task_metadata and isinstance(draft := task.get("task_contract"), dict)
+            and draft.get("source") == "host_draft" and not task.get("_working_recovery")):
+        # The queue's provisional contract predates card rendering and attachment staging.
+        task["task_contract"] = task["metadata"]["task_contract"] = {
+            **draft, "objective": task.get("objective") or task.get("description") or task["text"],
+            "attachment_manifest": task.get("attachments", ()),
+        }
     attach_task_contract(task)
     from ouroboros.tool_access_roots import freeze_tool_profile
     freeze_tool_profile(task)

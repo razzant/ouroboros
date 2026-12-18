@@ -1354,7 +1354,7 @@ def record_native_received_files(root, task_id, target, paths, source):
     """Only addressed successful deliveries; CURRENT union survives concurrent additions.
 
     This is a path selection with an apply reference, not another preimage store.
-    Capture always uses the native copy's original file_baseline or Git base.
+    Capture uses the native copy's admitted preimages or Git base.
     """
     if not paths:
         return
@@ -1373,8 +1373,8 @@ def record_native_capture_effect(root, entry, outcome):
     if not owner or entry.run_id not in owner.get("native_capture_pending", {}):
         return
     proc = outcome.get("proc")
-    effect = ("unmutated" if outcome.get("reverted") or proc is None or proc.returncode != 0 else
-              "unknown" if outcome.get("staging_failure") else "applied")
+    effect = ("unmutated" if outcome.get("reverted") or proc is None else "unknown" if outcome.get("staging_failure")
+              else "unmutated" if proc.returncode else "applied")
     source = {"run_id": entry.run_id, "apply_idempotency_key": entry.patch_apply_key}
     if effect == "applied":
         record_native_received_files(root, entry.task_id, entry.target_root, outcome.get("unindexed") or [], source)
@@ -1388,7 +1388,8 @@ def record_native_capture_effect(root, entry, outcome):
 def _native_capture_blockers(root, row):
     from ouroboros.delegate_custody import invocation_record
     from ouroboros.delegate_custody_current import run
-    blockers = []
+    from ouroboros.workspace_copies import removal_began
+    blockers = [why] if (why := removal_began(_workspace_root_from_task(row), root)) else []
     for rid, source in (row.get("native_capture_pending") or {}).items():
         entry = run(root, rid) if source.get("run_id") else None
         if not source.get("run_id"):
@@ -1479,7 +1480,7 @@ def refresh_in_place_native_capture(root, entry):
             # Output revisions do not create another writer or require the retired checkout.
             try:
                 path = current_workspace_manifest(root, entry.task_id, owner)
-                previous = json.loads(path.read_text())
+                previous = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 if refusal:
                     return refusal  # the cancelled owner has no current manifest to invalidate

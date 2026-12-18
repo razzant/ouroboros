@@ -839,11 +839,13 @@ def test_pending_continuation_recovery_keeps_lineage_and_refuses_predecessor_dis
     assert {key: pending[key] for key in lineage} == lineage
 
     class RecoveryGateway:
+        store_identity = "fixture-store"
+
         def operations(self):
             return [{"method": "POST", "path": "/v2/runs/lookup"}]
         def lookup_run(self, body, *, idempotency_key):
             assert body == request and idempotency_key == invocation
-            return {"status": "found", "storeId": "fixture-store", "handle": {
+            return {"status": "found", "storeId": self.store_identity, "handle": {
                 "jobId": "accepted-next", "runId": "run-next", "state": "running"}}
         def start_run(self, *_a, **_kw):
             pytest.fail("an unknown continuation must be read, not automatically re-POSTed")

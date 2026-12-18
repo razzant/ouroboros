@@ -162,9 +162,14 @@ Money and displays share rows. For a published store, `allow_stale` shares its
 250 ms lock allowance across cold readiness, the metadata read and transaction
 entry, then reports contention as unavailable. `read_usage_records` serves audit/export only;
 `test_bulk_readers_are_called_only_by_the_audit_and_the_export` in
-`tests/test_usage_store.py` pins its call sites. Consciousness selects
-roots by `(category, ts_last)` and window rows by `(root, ts_last)`, never lifetime
-history. The open-set indexes (`_usage_open_sets.py`) distinguish:
+`tests/test_usage_store.py` pins its call sites. Consciousness discovers roots
+by `(category, ts_last_epoch)` and reads their 24-hour rows by `(root_task_id,
+ts_last_epoch)` in bounded groups to reduce statement count. Attribution
+uses the stored binding, else the first root attempt or, failing that, the
+first tree attempt. An oversized capture splits within the same transaction;
+an unreadable single root still fails the read. After release, decode in root
+then sequence order for the same money reduction. The open-set indexes
+(`_usage_open_sets.py`) distinguish:
 
 - Terminal maintenance: recoverable rows and `Txn.dirty_owners()`. The working
   index skips non-attempts, review custody, `system:*` scopes without a task result,
@@ -173,24 +178,33 @@ history. The open-set indexes (`_usage_open_sets.py`) distinguish:
   writers advancing the revision invalidate it. Without a matching hint or the
   index, reads use the recovery record. The hint is not exported and changes
   no amount, late-receipt right or task custody.
-- Root admission: a partial root index seeks possible handoffs (dispatched or
-  unresolved), with the old open index as fallback. Open member links include
-  reserved and abandoned rows tying damaged records to the tree; sleep needs only links.
+- A partial root index seeks possible handoffs (dispatched or unresolved),
+  falling back to the old open index. Paused cards batch sends per owned
+  payer (queue row, else metadata, else local). A display reads only published
+  auxiliary ledgers. The attempt and member reads for one payer share a lock
+  deadline, including splits to isolate bad rows. Keep completed selections
+  and report gaps. Retry transient failures on the next poll; a foreign root
+  or a malformed stored send need not force a rebuild at the same revision.
+  Admission also reads open member links, including reserved and abandoned
+  rows tying damaged records to the tree; sleep needs only links.
 - Receiver repair: addressed by PID at worker exit, by root on Continue, or
   across possible receivers at boot. Abandonment does not retire a bound receiver.
 - Remote stops: both partitions of the same index, without the cost filter or
   upgrade work. Open Claudexor attempts still resolve their manifests after a
   connection is removed.
-Finality/display consumers opt into `usage_breakdown(include_custody=True)`;
-amount-only admission, wave fit and pacing never read custody. The coverage owner
-`delegate_custody_usage` observes addressed custody before money, then joins each
-run's receipt once in the SAME money read as the amounts. Own/tree/sibling scopes
-and split execution/ledger roots retain their identities. Custody roots share one
-display wait allowance; the subsequent money read has its own allowance. Contention
-reports unavailable at debug level. Pending/live/uncollected or unreadable custody
-keeps `cost_custody` open; settled without a receipt means unknown, not open.
-Cleanup holds affect neither. Counts stay ledger-derived; later starts are not atomically fenced. Exact partial cash is confirmed, estimated
-partial cash is estimated; both carry an unpriced remainder and no total bound.
+Display/finality opt into `usage_breakdown(include_custody=True)`; amount-only
+admission, wave fit and pacing skip custody. `delegate_custody_usage` reads
+addressed custody, then joins each receipt once in the money read. Own/tree/sibling
+scopes and split execution/ledger roots stay distinct. Custody roots share one
+display wait; money has its own; contention is unavailable (debug). Pending/live,
+uncollected or unreadable custody stays open. Closed runs without a price receipt
+and exact claim refusals/turn seals (`closed_unpriced_invocation_ids`) leave an
+unknown amount, not pending accounting. Task/tree and skill-wave reads select
+closures by address ([PERSISTENCE](PERSISTENCE.md)) without loading request bodies,
+adding attempts or scheduling collection. Proven empty-slot closure adds no gap.
+Cleanup holds change neither axis. Counts are ledger-derived; this join does not
+fence later starts. Partial cash keeps its confirmed/estimated basis and unpriced
+remainder, with no bound.
 
 Custody changes owe task/root `cost_revision` in the existing `delegated_runs`
 set. No debt means no monetary read/write/emit. Refresh checks ownership at the

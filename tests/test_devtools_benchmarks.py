@@ -276,8 +276,7 @@ def test_executable_devtools_entrypoints_support_direct_help():
 
 
 def test_harness_bench_fast_wrapper_builds_ouroboros_run_command():
-    # Inline CLI shape plus the fixed-model actor, without legacy model slots.
-    # Encoder owns bytes; test checks only the launcher wiring.
+    # Check the CLI wiring and its fixed-model environment. The encoder owns the bytes.
     from devtools.benchmarks.harness_bench_fast import ouroboros_cli_wrapper as w
 
     assert hasattr(w, "main")
@@ -286,7 +285,7 @@ def test_harness_bench_fast_wrapper_builds_ouroboros_run_command():
     ).read_text(encoding="utf-8")
     for token in ('"run",', '"--memory-mode",', '"--quiet",', '"--result-json-out",', '"--actor-id",'):
         assert token in src, token
-    assert "fixed_model_actor_snapshot(args.model, target=env)\n" in src
+    assert "fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)\n" in src
     assert '"OUROBOROS_MODEL_HEAVY": args.model' not in src
     assert "OUROBOROS_MODEL_CODE" not in src
 

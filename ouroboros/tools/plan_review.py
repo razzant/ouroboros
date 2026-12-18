@@ -13,7 +13,8 @@
 * READ: no arguments → the free state: the current revision, every participant's open
   objections (``not_adjudicated`` flagged), who last saw which revision, the latest
   contributions and the pending asks; pending seats whose producer finished while
-  nobody listened are settled at $0 first. Each ask lists, in the read and the ask's result,
+  nobody listened are collected first. This addressed read can resolve the original start
+  after its sender's proven return or exit, without sending it again. Each ask lists
   the evidence it attached (whole or in part) apart from what it did not, each locator with
   every recorded reason (``plan_record.ask_evidence``); an older ask's unrecorded field reads
   as not recorded.
@@ -118,7 +119,7 @@ _SCHEMA = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "goal": {"type": "string", "description": "The outcome the work serves, in your words (what the owner's ask means)."},
+            "goal": {"type": "string", "description": "Your reading of the original aim. What would change for whom?"},
             "done_when": _DONE_WHEN_SCHEMA,
             "affected_paths": {
                 "type": "array", "items": {"type": "string"},
@@ -329,7 +330,8 @@ def _handle_plan_task(ctx: ToolContext, **params) -> str:
         notes.append(_ask_summary(prepared, record, ask_record))
     if effect == "read":
         try:
-            record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id, deferred=deferred)
+            record = plan_ask.collect_pending(ctx, record, state_root=state_root, task_id=task_id,
+                                              deferred=deferred, decide_claim=True)
             legacy = collect_legacy_contributions(ctx, legacy, state_root=state_root, task_id=task_id)
         except Exception:
             log.warning("plan_task read: pending seats could not be collected", exc_info=True)
@@ -580,7 +582,7 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
                 tag = ("pending — outcome unknown" + (f" ({p['error']})" if p.get("error") else "")
                        + "; a reply may still arrive, and a new ask to it may pay twice")
             elif p.get("awaits_dispatch"):
-                tag = "pending — dispatch not confirmed"
+                tag = "pending — dispatch not confirmed" + (f" ({p['error']})" if p.get("error") else "")
             elif p.get("settlement_deferred"):
                 tag = "returned — settlement deferred; plan_task() collects at $0"
             tag += p.get("earlier_report_hint") or ""

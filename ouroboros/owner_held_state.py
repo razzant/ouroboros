@@ -4,13 +4,44 @@ from __future__ import annotations
 import copy
 import logging
 
-from ouroboros.chat_chain import row_address
+from ouroboros.answer_facts import AFTER_ANSWER, waiting_answer_context, with_answer_limits
+from ouroboros.chat_chain import _FULL_DIGEST, row_address
 from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, REPLY_SOURCE_SHA_KEY
 
 log = logging.getLogger(__name__)
 _MAPS = ("held_owner_messages", "open_relays")
 DIRECT = "_owner_direct_delivery"  # this work's own accepted chat input; never follows the quote to another work
 REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped with carried when relaying the row
+ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
+
+
+def post_answer_context(ctx):
+    """Read the accepted answer intervals this work holds by value, without consulting a room."""
+    from ouroboros.owner_words import FIELD
+
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    held = getattr(ctx, "_held_owner_messages", None)
+    return waiting_answer_context(metadata, metadata.get(FIELD), metadata.get("owner_corpus"),
+                                  tuple(held.values()) if isinstance(held, dict) else ())
+
+
+def stored_answer_context(record, task_id):
+    """One persisted projection of restrictive evidence and interval completeness, with no new store read."""
+    from ouroboros.answer_facts import WAITING_ANSWER_SEQ, continued_answer_metadata
+    from ouroboros.owner_words import FIELD
+
+    gaps = []
+    metadata, held = record.get("metadata") or {}, record.get("held_owner_messages") or {}
+    if not (isinstance(metadata, dict) and isinstance(held, dict)):
+        return [], True
+    metadata = continued_answer_metadata(record, task_id, metadata, gaps)
+    local = waiting_answer_context(metadata) if not gaps else []
+    incomplete = bool(gaps or (WAITING_ANSWER_SEQ in metadata and len(local) != len(metadata["late_answer"][AFTER_ANSWER])))
+    if gaps:  # an unverified inline copy is not evidence of the opening's missing interval
+        metadata = {key: value for key, value in metadata.items() if key != "late_answer"}
+    return waiting_answer_context(metadata, record.get(FIELD, metadata.get(FIELD)),
+                                  metadata.get("owner_corpus") or record.get("owner_corpus"),
+                                  tuple(held.values())), incomplete
 
 
 def uncarried(row) -> dict:
@@ -28,12 +59,13 @@ def held_copy(row, root):
 
 def owner_source_row(row) -> dict:
     """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
+    from ouroboros.answer_facts import REBUILT_ANSWER_STAMP
     from ouroboros.place_arrivals import SourceProjection
 
     if isinstance(row, SourceProjection):
         row = row.source_body
     return {key: value for key, value in uncarried(row).items() if key not in {
-        "_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card", "_owner_corpus_copy"}}
+        "_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card", "_owner_corpus_copy", AFTER_ANSWER, REBUILT_ANSWER_STAMP}}
 
 
 def owner_row_identity(row) -> dict:
@@ -191,6 +223,7 @@ def merge_row(old, new):
         return new
     if standing(old) > standing(new):
         old, new = new, old
+    new = with_answer_limits(new, old.get(AFTER_ANSWER))
     prior, current = old.get("carried"), new.get("carried")
     first, latest = _reply_receipt(prior), _reply_receipt(current)
     if (old.get("_owner_source_root") == new.get("_owner_source_root")
@@ -357,6 +390,44 @@ def keep_restored_reply_state(ctx, held: dict) -> bool:
     ctx._held_state_dirty = getattr(ctx, "_held_state_dirty", False) or getattr(ctx, "_held_state_persisted", None) != (
         held, ctx._open_relays)
     return True
+
+
+def schedule_attachment_owner_words(ctx, *, session: bool) -> dict:
+    """Fix the opening/later file boundary before reading owner words or copying files.
+
+    A session still freezes room words for its work order; an API child reads its room at start.
+    Neither read decides which file-bearing rows arrived later.
+    """
+    from ouroboros.held_note_sources import chat_upper
+    from ouroboros.owner_words import governing_words_for_schedule
+    from ouroboros.tool_access import canonical_data_root
+
+    upper = chat_upper(canonical_data_root(ctx))
+    return {**governing_words_for_schedule(ctx, session=session), ATTACHMENT_SELECTION_UPPER: upper}
+
+
+def attachment_after_cut(upper, seq) -> bool:
+    """Compare the first physical occurrence with the exclusive scheduling boundary."""
+    return type(upper) is int and type(seq) is int and 0 <= upper <= seq
+
+
+def attachment_source_after_cut(root, address, upper, *, digest: str) -> bool:
+    """Seek the exact first occurrence by its indexed address; missing evidence never makes it later."""
+    from ouroboros.chat_chain import parse_address, resolve_row
+    from ouroboros.store import StoreError
+
+    if type(upper) is not int or upper < 0 or not isinstance(digest, str) or not _FULL_DIGEST.fullmatch(digest):
+        return False
+    try:
+        if isinstance(address, str):
+            address = parse_address(address)
+        if not isinstance(address, dict) or not isinstance(prefix := address.get("row_sha256"), str) or not digest.startswith(prefix):
+            return False
+        # A hint may name a replay, not the earliest occurrence of the same row.
+        _, found = resolve_row(root, {**address, "row_sha256": digest, "hint": {}})
+    except (OSError, StoreError, ValueError):
+        return False
+    return attachment_after_cut(upper, found.get("seq"))
 
 
 def capture_held_rows(ctx) -> dict:

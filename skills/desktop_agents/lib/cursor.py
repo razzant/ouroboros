@@ -59,6 +59,7 @@ import json
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 import uuid
 from typing import Callable, Optional
@@ -358,11 +359,10 @@ def _store(session_id: str):
         return None
 
 
-def _look(session_id: str, mark: Optional[dict] = None, *, hook: bool = False, words: object = False,
-          prepends: bool = False) -> dict:
+def _look(session_id: str, mark: Optional[dict] = None, *, hook: bool = False, words: object = False) -> dict:
     """One SQLite snapshot of the root, latest turn, held letters and any requested input or answer evidence."""
     look = {"root_id": str(_meta(session_id).get("latestRootBlobIdHex") or ""), "root": b"", "turn": None,
-            "held": None, "error": "", "prepended": []}
+            "held": None, "error": ""}
     folder = _session_dir(session_id)
     try:
         present = bool(folder) and (folder / "session.sqlite").exists()
@@ -389,8 +389,6 @@ def _look(session_id: str, mark: Optional[dict] = None, *, hook: bool = False, w
             look["latest_id"] = head.latest_id
             if head.latest_id:
                 look["turn"] = history.read_turn(conn, head.latest_id, words)
-                if prepends:
-                    look["prepended"] = history.prepended(conn, head, look["turn"])
         except history.Unreadable as exc:
             look["error"] = look["error"] or str(exc)
         if mark is not None and head is not None:
@@ -433,44 +431,33 @@ def _running_alone(row: dict) -> str:
     return str(row.get("runningTurnId") or "") if row.get("status") == BUSY and not _queue(row) else ""
 
 
-def read(session_id: str, last_n: int) -> dict:
-    """The latest turn as Cursor keeps it: every input its run answers in order, the input-only blocks stored right
-    before it first (``cursor_history.prepended``), each masked, then the assistant words with ``answers_inputs`` when
-    they follow more than one input or a steered one (mixed). The last ``last_n`` within ``c.READ_TEXT_CHARS``; ``omitted``
-    counts the entries of this turn left out. Where earlier inputs may be unseen (a gap first) ``inputs_incomplete``
-    says why and ``answers_inputs_at_least`` replaces the count. An archived chat (its daemon row, or without one its
-    exact metadata) is closed: no running turn or queue to name. A running id is named only while its turn runs
-    alone with nothing queued, the one turn ``cursor_send_now_for`` may name: never an idle row's residual id."""
+def read(session_id: str, last_n: int, before: Optional[int] = None) -> dict:
+    """A page of the chat's messages from its own store, read-only in one snapshot (``cursor_history.page``: from the
+    end, or from message number ``before`` back; ``earlier`` is where the next page goes on). An archived chat (its
+    daemon row, or without one its exact metadata) is closed: no running turn or queue to name. A running id is named
+    only while its turn runs alone with nothing queued, the one turn ``cursor_send_now_for`` may name: never an idle
+    row's residual id. A position past the chat's last message raises ValueError."""
     row, reason = session_row(session_id)
-    look = _look(session_id, words=True, prepends=True)
-    turn, entries = look["turn"], []
-    blocks = [*look.get("prepended", []), *([turn] if turn else [])]
-    inputs = [entry for block in blocks if "gap" not in block for entry in history.turn_inputs(block)]
-    for block in blocks:
-        entries += [block] if "gap" in block else [{"role": "user", "text": c.redact(entry.get("text")),
-                                                     **({"steer": True} if entry.get("steer") else {})}
-                                                    for entry in history.turn_inputs(block)]
-    unseen = next((block["gap"] for block in blocks if "gap" in block), "")
-    if turn and turn["assistant"]:
-        mixed = len(inputs) > 1 or any(entry.get("steer") for entry in inputs)
-        entries.append({"role": "assistant", "text": c.redact(turn["assistant"]),
-                        **({"answers_inputs_at_least": len(inputs)} if unseen
-                           else {"answers_inputs": len(inputs)} if mixed else {})})
-    shown, used = [], 0
-    for entry in reversed(entries):
-        if len(shown) >= last_n or shown and used + len(entry.get("text") or "") > c.READ_TEXT_CHARS:
-            break
-        shown.insert(0, entry)
-        used += len(entry.get("text") or "")
+    folder, conn = _session_dir(session_id), _store(session_id)
+    if conn is None:
+        try:
+            gap = "the chat's store cannot be opened" if folder and (folder / "session.sqlite").exists() else (
+                "the chat has no store yet")
+        except OSError as exc:
+            gap = f"the chat's store cannot be looked at: {type(exc).__name__}"
+        shown = {"turns": [{"gap": gap}]}
+    else:
+        try:
+            conn.execute("BEGIN")  # one snapshot for the whole page
+            shown = history.page(conn, last_n, before)
+        except sqlite3.Error as exc:  # a locked or changing store: nothing was read
+            shown = {"turns": [{"gap": f"the chat's store cannot be read: {type(exc).__name__}"}]}
+        finally:
+            conn.close()
     closed = _archived(row) if row else bool(_meta(session_id).get("isArchived"))
     state = "closed" if closed else _STATES.get(str((row or {}).get("status")), "unknown") if row else (
         "unknown" if reason else "closed")
-    out = {"state": state, "turns": shown or ([{"gap": look["error"]}] if look["error"] else []),
-           "note": reason or "Cursor exposes the latest turn only"}
-    if len(shown) < len(entries):
-        out["omitted"] = len(entries) - len(shown)
-    if unseen:
-        out["inputs_incomplete"] = unseen
+    out = {"state": state, **shown, **({"note": reason} if reason else {})}
     if row and not closed and (running := _running_alone(row)):
         out["running_turn_id"] = running
     if row and not closed and _queue(row):

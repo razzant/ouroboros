@@ -309,7 +309,7 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     editor.locator("[data-editor-save]").wait_for(state="visible")
     assert [title.inner_text().strip() for title in editor.locator(".agents-card-title").all()] == [
         "In use", "What it is good at", "Runs on"]
-    assert editor.locator('[data-subagent-field="rechecks_flags"]').count() == 1, "a packet reviewer may take the re-check"
+    assert editor.locator('[data-subagent-field="rechecks_flags"]').count() == 0, "second check now lives on Permissions and checks › Second check"
     assert editor.locator("[data-editor-save]").is_visible() and editor.locator("[data-editor-remove]").count() == 1
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent"))

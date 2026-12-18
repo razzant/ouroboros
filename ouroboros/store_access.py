@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import time
 
 _WAIT_BUDGET = contextvars.ContextVar("current_store_wait_budget", default=None)
 _ADMISSION_NO_WAIT = contextvars.ContextVar("current_store_admission_no_wait", default=False)
 _PUBLISHED_ONLY = contextvars.ContextVar("current_store_published_only", default=False)
 _PUBLISHED_USAGE_ONLY = contextvars.ContextVar("published_usage_only", default=False)
+_SHARED_DEADLINE = contextvars.ContextVar("current_store_wait_deadline", default=None)
 
 
 @contextlib.contextmanager
@@ -22,11 +24,26 @@ def acquisition_budget(seconds: float):
 
 
 def bounded_wait(wait_sec: float) -> float:
-    """The wait one acquisition may spend: none during admission, else narrowed by its budget."""
+    """Admission never waits. Other reads keep their per-acquisition budget and any enclosing deadline."""
     if _ADMISSION_NO_WAIT.get():
         return 0.0
     budget = _WAIT_BUDGET.get()
-    return wait_sec if budget is None else min(wait_sec, budget)
+    wait = wait_sec if budget is None else min(wait_sec, budget)
+    deadline = _SHARED_DEADLINE.get()
+    if deadline is None:
+        return wait
+    return max(0.0, min(wait, deadline - time.monotonic())) if deadline else 0.0
+
+
+@contextlib.contextmanager
+def acquisition_until(deadline: float):
+    """Opt in to a shared monotonic deadline; zero never waits, and a nested scope can only narrow it."""
+    prior = _SHARED_DEADLINE.get()
+    token = _SHARED_DEADLINE.set(min(prior, deadline) if prior is not None else deadline)
+    try:
+        yield
+    finally:
+        _SHARED_DEADLINE.reset(token)
 
 
 @contextlib.contextmanager

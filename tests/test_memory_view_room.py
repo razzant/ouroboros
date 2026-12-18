@@ -1452,7 +1452,7 @@ def test_the_release_call_is_stated_once_and_every_mark_fact_is_recoverable():
         assert line.startswith(f"- [{mark['scope']}; {mark['room']}] {mark['text']} — marked by {mark['by']} on "
                                f"{mark['date']}; target {mark['target']}; ")
         anchor = mark.get("anchor")
-        assert (f"also shown after a task's first call matching {anchor}; " in line) is bool(anchor)
+        assert (f"tied to {anchor}; " in line) is bool(anchor)
         following = lines[at + 1] if at + 1 < len(lines) else ""
         assert (following == f"{mv.INDENT}quote: {mark['quote']}") is bool(mark["quote"])
     same = [line for line in lines if "Check the release notes first." in line]

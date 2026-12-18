@@ -390,30 +390,39 @@ def tree_ledger_rows(
     root_id: str,
     *,
     data_root: pathlib.Path | None = None,
+    strict: bool = False,
 ) -> List[Dict[str, Any]]:
     """Read-only rows cached by (path, st_size, st_mtime_ns): an unchanged file costs one stat.
 
     Physical cache bounds: 32 ledgers and 8 MiB of source bytes in total.
     Larger ledgers are still read whole, but not retained. An append invalidates the cached generation.
+    Reads are fail-soft; ``strict`` raises instead for a malformed root id, an unreadable file or a line
+    that is no JSON object (an absent ledger still has no rows).
     """
     try:
         path = tree_ledger_path(root_id, data_root=data_root)  # raises on malformed root_id
         stat = path.stat()
-    except (ValueError, OSError):
-        return []  # reads are fail-soft: a bad/unknown scope simply has no rows
+    except (ValueError, OSError) as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise
+        return []  # a bad/unknown scope simply has no rows
     identity = (stat.st_size, stat.st_mtime_ns)
     with _ROWS_LOCK:
         cached = _ROWS_CACHE.get(path)
         if cached is not None and cached[0] == identity:
             _ROWS_CACHE.move_to_end(path)
-            return cached[1]
-        rows = [r for r in iter_jsonl_objects(path) if isinstance(r, dict)]
-        _ROWS_CACHE.pop(path, None)
-        if stat.st_size <= 8 * 1024 * 1024:
-            _ROWS_CACHE[path] = (identity, rows)
-            while len(_ROWS_CACHE) > 32 or sum(value[0][0] for value in _ROWS_CACHE.values()) > 8 * 1024 * 1024:
-                _ROWS_CACHE.popitem(last=False)
-        return rows
+            rows, gaps = cached[1], cached[2]
+        else:
+            gaps = set()
+            rows = [r for r in iter_jsonl_objects(path, gap_reasons=gaps) if isinstance(r, dict)]
+            _ROWS_CACHE.pop(path, None)
+            if stat.st_size <= 8 * 1024 * 1024:
+                _ROWS_CACHE[path] = (identity, rows, gaps)
+                while len(_ROWS_CACHE) > 32 or sum(value[0][0] for value in _ROWS_CACHE.values()) > 8 * 1024 * 1024:
+                    _ROWS_CACHE.popitem(last=False)
+    if strict and gaps:
+        raise ValueError(f"task-tree ledger {path} holds lines that cannot be read: {sorted(gaps)}")
+    return rows
 
 
 def tree_ledger_row_id(row: Dict[str, Any]) -> str:
@@ -432,12 +441,15 @@ def child_result_disposition_row(
     child_result_sha256: str,
     *,
     data_root: pathlib.Path | None = None,
+    strict: bool = False,
 ) -> Dict[str, Any]:
     """Fold the ledger to the latest decision for one exact child result.
 
     Rows for older semantic hashes remain audit evidence but never close the
     changed result. A later valid row for the same hash intentionally replaces
     an earlier decision; append order is the deterministic conflict rule.
+    ``strict``: an unreadable ledger, a malformed id, or a decision of this
+    parent naming this child that the fold cannot read raises instead.
     """
 
     try:
@@ -445,22 +457,25 @@ def child_result_disposition_row(
         parent = validate_task_id(parent_task_id)
         child = validate_task_id(child_task_id)
     except ValueError:
+        if strict:
+            raise
         return {}
     expected = str(child_result_sha256 or "").strip().lower()
     if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
         return {}
     current: Dict[str, Any] = {}
-    for row in tree_ledger_rows(rid, data_root=data_root):
+    for row in tree_ledger_rows(rid, data_root=data_root, strict=strict):
         if str(row.get("kind") or "") != "decision":
             continue
         if str(row.get("task_id") or "").strip() != parent:
             continue
         payload = normalize_child_result_disposition_payload(row.get("payload"))
-        if payload is None:
+        if payload is None or not str(row.get("text") or "").strip():
+            named = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            if strict and named.get("child_task_id") == child:
+                raise ValueError(f"a decision on {child} in the ledger of {rid} cannot be read")
             continue
         if payload["child_task_id"] != child or payload["child_result_sha256"] != expected:
-            continue
-        if not str(row.get("text") or "").strip():
             continue
         current = {**row, "payload": payload}
     return current

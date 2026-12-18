@@ -1235,12 +1235,13 @@ def test_a_mixed_batch_does_not_spend_a_density_change_as_body_room(tmp_path, mo
     from tests._context_fit_fixtures import _plan, _projection
 
     frame = replace(_plan(preferred="nano", window=80_000), nano_projection=_projection("nano"),
-                    output_reserve_tokens=8_192, view_kind="owner_turn")
+                    output_reserve_tokens=8_192, view_kind="owner_turn",
+                    density_scope="tokenizer-v1:endpoint:synthetic")
     witness = {"prompt_chars": 120_000, "prompt_tokens": 36_000,
                "route_fp": frame.route_fp, "basis": ce.MAIN_DENSITY_BASIS,
                "view_kind": frame.view_kind, "observed_at": ce.utc_now_iso()}
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
-    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.model: {"pairs": [witness]}}})
+    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.density_scope: {"pairs": [witness]}}})
     if case == "whole":
         prefix, log = 235_000, "b" * 24_000
         text, page = _page("page", "a" * 24_000, where=tmp_path)
@@ -1301,7 +1302,8 @@ def test_growing_a_file_reprices_ordinary_output_on_the_candidate_kept(tmp_path,
     from tests._context_fit_fixtures import _plan, _projection
 
     frame = replace(_plan(preferred="nano", window=80_000), nano_projection=_projection("nano"),
-                    output_reserve_tokens=8_192, view_kind="owner_turn")
+                    output_reserve_tokens=8_192, view_kind="owner_turn",
+                    density_scope="tokenizer-v1:endpoint:synthetic")
     now = datetime.now(timezone.utc)
 
     def witness(raw, tokens, age):
@@ -1315,7 +1317,7 @@ def test_growing_a_file_reprices_ordinary_output_on_the_candidate_kept(tmp_path,
     if case != "one-witness":
         pairs.insert(0, witness(34_000, 42_500, 60))
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
-    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.model: {"pairs": pairs}}})
+    monkeypatch.setattr(ce, "_read", lambda _root: {"token_density": {frame.density_scope: {"pairs": pairs}}})
     tail = 0
     if case == "cut-unsaved-low":
         def no_store(*args, **kwargs):

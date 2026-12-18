@@ -2,7 +2,7 @@
 
 I configure provider routes, model roles, context mode, budgets and paths. Each has one home and default, projected here from `config.SETTINGS_DEFAULTS`. Owner edits commit through `gateway/owner_settings.py`. Environment, defaults and policy normalization determine the effective value from stored settings.
 
-`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10 invariant 3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
+`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock; leaves own defaults and vocabularies (§10 invariant 3). `settings_scales.setting_effect` owns UI timing (§3, outside actor snapshots); `update_channels.py` owns update defaults.
 
 Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/Ouroboros`). A direct server defaults `REPO_DIR` to its checkout; with only `APP_ROOT`, it refuses (`AmbiguousDataRoot`) if `~/Ouroboros/data` may contain memory. `resolve_port_file` relocates only the hosting root's port file. Unset work roots follow the initialization witness basis (`home` = `~/Ouroboros`, `app_root` = `APP_ROOT`); an `unknown` basis refuses (`WorkRootUnavailable`) while the two candidates differ. `settings.json` under the data root requires its lock for writes. `secret_masking.py` repairs only disk-recognized placeholders before env precedence, never real env credentials. Under `OUROBOROS_SETTINGS_SHA256`, `settings_integrity.py` treats the isolated child's seeded snapshot as an owner-authored trust root: reads verify every byte without a sibling lock and all writers refuse.
 
@@ -68,7 +68,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | GIGACHAT_BASE_URL | `https://api.giga.chat/v1` | Base URL |
 | GIGACHAT_VERIFY_SSL_CERTS | `true` | TLS check |
 | GIGACHAT_PROFANITY_CHECK | "" | Profanity passthrough |
-| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM: providers, HTTPS MCP |
+| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM (§6.6, DEPLOYMENT) |
 | ANTHROPIC_API_KEY | "" | Direct-Anthropic key |
 | MINIMAX_API_KEY | "" | MiniMax key |
 | MINIMAX_REGION | "" | Region (empty = `global_en`) |
@@ -93,6 +93,9 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_HEAVY | "" | Migration input only, outside `ACTIVE_MODEL_SETTING_KEYS` |
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
 | OUROBOROS_MODEL_SAFETY | (empty) | Safety checker (empty → Light → Main); outside Cyber Pro only owner writes (Safety endpoints, model-wait card) change it; provider re-proposal of unauthored slot saves (audited); deployment checker replaces |
+| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Optional blind second Safety checker on flags (empty = Off unless an active legacy `rechecks_flags` row in `OUROBOROS_SUBAGENTS` remains unretired; dedicated runs at `high` effort via owner-only `/api/owner/safety-model`, local/key only, replaces first verdict, retires legacy `rechecks_flags` on save; disabled under deployment checker; applies from next task) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Optional managed-account pin for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Optional processing-tier preference for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Role managed-account pins (empty = Auto) |
 | OUROBOROS_PROCESSING_PREFERENCE | (retired) | Fills blank Main and independent roles on read (`model_slots`): in the saved map, else after the launch map until an explicit map write/unset; its env var falls below role inheritance |
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
@@ -103,7 +106,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption ceiling |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
-| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `failure_classification.py`; blank = none) |
+| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage or confirmed provider content denial (unmanaged owner work; not owner-guarded; `failure_classification.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
 | OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |

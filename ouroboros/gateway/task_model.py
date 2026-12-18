@@ -67,7 +67,7 @@ async def api_task_model(request: Request) -> JSONResponse:
         return json_error(str(exc), exc.status, task_id=task_id, reason_code=exc.code)
     except Exception as exc:
         return json_exception(exc, 503)
-    return JSONResponse(result)
+    return JSONResponse({key: value for key, value in result.items() if key != "decided_at"})  # the receipt's own time stays internal
 
 
 def _confirmed(request: Request, task_id: str, body: dict, answer: dict | None) -> tuple[dict | None, tuple[str, bool] | None]:

@@ -14,7 +14,7 @@ import re
 import string
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -160,11 +160,49 @@ def _nodes(root: Any) -> Iterator[Any]:
         pending.extend(reversed(node.named_children))
 
 
-def _destination(node: Any) -> str:
-    value = node.text.decode("utf-8")
+def _destination(value: str) -> str:
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1]
     return _markdown_value(value)
+
+
+# Negative evidence only. A nonempty token separates whitespace runs and cannot
+# consume another marker, even on malformed text with overlapping link starts.
+_LINK_MARKER = re.compile(rb"\][(:]")
+_LINK_TOKEN = rb"[^\x00-\x20\x7f()<>\[\]\\]+"
+_SIMPLE_DESTINATION = rb"(<" + _LINK_TOKEN + rb">|" + _LINK_TOKEN + rb")"
+_INLINE_LINK_TAIL = re.compile(rb"[ \t]*" + _SIMPLE_DESTINATION + rb"[ \t]*\)")
+_REFERENCE_LINK_TAIL = re.compile(rb"[ \t]*" + _SIMPLE_DESTINATION + rb"[ \t]*(?=\r?\n|\Z)")
+
+
+def may_link_to(raw: bytes, matches: Callable[[str], bool]) -> bool:
+    """Only rule out notes whose possible destinations are all ruled out by ``matches``.
+
+    The link nodes we read take their destination after literal `](` or `]:`.
+    Both need an earlier label opener (possibly on another line). Check only
+    a complete one-token tail; multiline destinations, escapes, titles and
+    ambiguous tails go to the grammar. Only the full parser can confirm a link.
+    """
+    if b"\x00" in raw:  # The parser can consume a NUL between `]` and `(`.
+        return True
+    opener = raw.find(b"[")
+    if opener < 0:
+        return False
+    for marker in _LINK_MARKER.finditer(raw, opener):
+        pattern = _INLINE_LINK_TAIL if marker[0] == b"](" else _REFERENCE_LINK_TAIL
+        tail = pattern.match(raw, marker.end())
+        if tail is None:
+            return True
+        try:
+            token = tail[1].decode("utf-8")
+            if token.startswith(("'", '"')) or (not token.isascii() and token.split(maxsplit=1) != [token]):
+                return True  # leave title-like tokens and non-ASCII whitespace to the grammar
+            destination = _destination(token)
+        except ValueError:  # e.g. an outsize numeric entity in a fenced example
+            return True
+        if matches(destination):
+            return True
+    return False
 
 
 def _heading_title(node: Any) -> str:
@@ -238,7 +276,7 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
         children = {child.type: child for child in node.named_children}
         if "link_label" in children and "link_destination" in children:
             definitions.setdefault(_link_label(children["link_label"].text),
-                                   _destination(children["link_destination"]))
+                                   _destination(children["link_destination"].text.decode("utf-8")))
 
     headings: list[MarkdownHeading] = []
     links: list[MarkdownLink] = []
@@ -262,7 +300,7 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
                 text_node = children.get("link_text")
                 label_node = children.get("link_label") or text_node
                 destination = children.get("link_destination")
-                target = (_destination(destination) if destination else
+                target = (_destination(destination.text.decode("utf-8")) if destination else
                           definitions.get(_link_label(label_node.text), "") if label_node else "")
                 if target:
                     links.append(MarkdownLink(

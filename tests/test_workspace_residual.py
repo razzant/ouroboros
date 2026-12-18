@@ -92,6 +92,60 @@ def test_eleven_unadopted_drives_adopt_across_two_passes(tmp_path, monkeypatch):
     assert (load_task_result(canonical, "task-batch-10") or {}).get("result") == "ANS-10"
 
 
+def test_a_drive_whose_adoption_the_pass_never_reached_starts_the_next_pass(tmp_path, monkeypatch):
+    """A budget wider than the backlog once wrapped the carried cursor past every drive the pass's adoption allowance
+    never reached: with the first publishers busy on every pass, later finished helpers waited forever (review, 18.12)."""
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 3)
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(5):
+        tid = f"task-wrap-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+    real = headless.adopt_child_drive
+
+    def busy_publishers(root, drive, task_id, **kwargs):
+        if task_id in {"task-wrap-00", "task-wrap-01", "task-wrap-02"}:
+            raise task_custody.CustodyBusy("another publisher holds the custody lock")
+        return real(root, drive, task_id, **kwargs)
+
+    monkeypatch.setattr(headless, "adopt_child_drive", busy_publishers)
+    after, pruned = "", []
+    for _pass in range(3):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0,
+                                            budget=drive_pruning.DRIVE_SETTLEMENTS_PER_PASS, after=after)
+        after = report["cursor"]
+        pruned += [row["task_id"] for row in report["pruned"]]
+    assert sorted(pruned) == ["task-wrap-03", "task-wrap-04"]
+    assert (load_task_result(canonical, "task-wrap-04") or {}).get("result") == "ANS-4"
+
+
+def test_a_pass_whose_adoption_allowance_ran_out_before_its_first_settlement_still_moves_on(tmp_path, monkeypatch):
+    """The allowance's clock starts with the pass: spent before the first settlement (slow selection, a prefix of
+    holds), the untried first drive must not pin the cursor where the pass began, or a healthy drive beyond one
+    budget never gets its turn (review, 18.12)."""
+    monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # every adoption finds the allowance spent
+    canonical = tmp_path / "data"
+    canonical.mkdir()
+    for i in range(5):
+        tid = f"task-spent-{i:02d}"
+        drive = canonical / "task_drives" / tid
+        drive.mkdir(parents=True)
+        seed_result(canonical, tid, {"id": tid, "task_id": tid, "status": "completed", "result": ""})
+        seed_result(drive, tid, {"id": tid, "task_id": tid, "status": "completed", "result": f"ANS-{i}", "artifacts": []})
+    tail = "task-spent-05"  # its answer is already in the canonical store: it needs no adoption
+    (canonical / "task_drives" / tail).mkdir(parents=True)
+    seed_result(canonical, tail, {"id": tail, "task_id": tail, "status": "completed", "result": "ANS-5"})
+    after, pruned = "", []
+    for _pass in range(6):
+        report = headless.prune_task_drives(canonical, live=lambda _t: False, retention_days=0, budget=3, after=after)
+        after = report["cursor"]
+        pruned += [row["task_id"] for row in report["pruned"]]
+    assert pruned == [tail]
+
+
 def test_maintenance_job_order_and_one_promotion_run_attempts_every_member(tmp_path, monkeypatch):
     # Promotion runs in a lane of its own, never in the ordinary lane's order before retirement.
     assert maintenance.lane_of("child_ref_promotion") == "promotion"
@@ -1026,7 +1080,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     _git(repo, "worktree", "add", "-b", "au-br", str(au_wt), base_sha)
     (au_wt / "tracked.txt").write_text("hidden edit\n", encoding="utf-8")
     _git(au_wt, "update-index", "--assume-unchanged", "tracked.txt")
-    au_row = {"path": str(au_wt), "branch": "au-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-au"}
+    au_row = {"path": str(au_wt), "branch": "au-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"), "task_id": "t-au"}
     assert wr.plain_copy_verdict(au_row, data, prepare=False)["reason"] == "auto_capture_ready"
     v_au = wr.plain_copy_verdict(au_row, data, prepare=True)
     assert v_au["remove"] is True and v_au["reason"] == "auto_captured_residual"
@@ -1040,7 +1094,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     _git(repo, "worktree", "add", "-b", "clean-br", str(clean_wt), base_sha)
     (clean_wt / "tracked.txt").write_text("dirty preview\n", encoding="utf-8")
     seed_result(data, "t-clean", {"id": "t-clean", "task_id": "t-clean", "status": "completed"})
-    clean_row = {"path": str(clean_wt), "branch": "clean-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-clean"}
+    clean_row = {"path": str(clean_wt), "branch": "clean-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"), "task_id": "t-clean"}
     # Hostile .git/config and previews write zero persistent state into data or checkout.
     assert wr.plain_copy_verdict(clean_row, data, prepare=False)["remove"] is True
     offer = wr.discard_offer(clean_row, data, lambda *_a: False, wt_root)
@@ -1058,7 +1112,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
         f'[remote "origin"]\n\tpromisor = true\n\tuploadpack = touch {pwn_marker}\n[core]\n\tfsmonitor = touch {pwn_marker}\n',
         encoding="utf-8",
     )
-    hostile_row = {"path": str(hostile_wt), "branch": "hostile-cfg-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-clean"}
+    hostile_row = {"path": str(hostile_wt), "branch": "hostile-cfg-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"), "task_id": "t-clean"}
     assert wr.plain_copy_verdict(hostile_row, data, prepare=False)["reason"] == "auto_capture_ready"
     assert wr.discard_offer(hostile_row, data, lambda *_a: False, tmp_path)["refusal"] == ""
     assert not pwn_marker.exists()
@@ -1092,7 +1146,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     _git(sub_parent, "worktree", "add", "-b", "sp-br", str(sp_wt), sp_base)
     (sp_wt / "vendor_sub").mkdir(exist_ok=True)
     (sp_wt / "vendor_sub" / "dirty.txt").write_text("sub dirty\n", encoding="utf-8")
-    sp_row = {"path": str(sp_wt), "branch": "sp-br", "base_sha": sp_base, "repo_dir": str(sub_parent), "git_dir": str(sub_parent)}
+    sp_row = {"path": str(sp_wt), "branch": "sp-br", "base_sha": sp_base, "repo_dir": str(sub_parent), "git_dir": str(sub_parent / ".git")}
     sp_verdict = wr.plain_copy_verdict(sp_row, data, prepare=True)
     assert sp_verdict["remove"] is False and sp_verdict["reason"] == wr.CAPTURE_UNPROVEN
 
@@ -1159,7 +1213,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
         (wt_file / "vendor_sub").rmdir()
     (wt_file / "vendor_sub").write_text("replaced gitlink with regular file\n", encoding="utf-8")
     seed_result(data, "t-gl-file", {"id": "t-gl-file", "task_id": "t-gl-file", "status": "completed"})
-    gl_file_row = {"path": str(wt_file), "branch": "gl-file", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
+    gl_file_row = {"path": str(wt_file), "branch": "gl-file", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo / ".git"), "task_id": "t-gl-file"}
     assert wr.plain_copy_verdict(gl_file_row, data, prepare=False)["reason"] == wr.CAPTURE_UNPROVEN
     assert wr.plain_copy_verdict(gl_file_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
     gl_file_offer = wr.discard_offer(gl_file_row, data, lambda *_a: False, tmp_path)
@@ -1171,7 +1225,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
         if (wt_sym / "vendor_sub").is_dir():
             (wt_sym / "vendor_sub").rmdir()
         (wt_sym / "vendor_sub").symlink_to(tmp_path)
-        gl_sym_row = {"path": str(wt_sym), "branch": "gl-sym", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
+        gl_sym_row = {"path": str(wt_sym), "branch": "gl-sym", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo / ".git"), "task_id": "t-gl-file"}
         assert wr.plain_copy_verdict(gl_sym_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
         gl_sym_offer = wr.discard_offer(gl_sym_row, data, lambda *_a: False, tmp_path)
         assert gl_sym_offer["refusal"] == "" and "vendor_sub" in dict(gl_sym_offer["unsaved"])
@@ -1184,7 +1238,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     assert "tracked.txt" in wr.safe_staged_diverging_paths(wt_del)
     seed_result(data, "t-rm-cached", {"id": "t-rm-cached", "task_id": "t-rm-cached", "status": "completed"})
     v_rm = wr.plain_copy_verdict(
-        {"path": str(wt_del), "branch": "rm-cached-br", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-rm-cached"},
+        {"path": str(wt_del), "branch": "rm-cached-br", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo / ".git"), "task_id": "t-rm-cached"},
         data, prepare=True,
     )
     assert v_rm["remove"] is True and v_rm["reason"] == "auto_captured_residual"
@@ -1208,7 +1262,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     with monkeypatch.context() as mp:
         mp.setattr(wr, "_put_verified_bytes", _mutate_during_publish)
         v_post = wr.plain_copy_verdict(
-            {"path": str(wt_post), "branch": "post-edit-br", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-post-edit"},
+            {"path": str(wt_post), "branch": "post-edit-br", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo / ".git"), "task_id": "t-post-edit"},
             data, prepare=True,
         )
     assert flipped == [True] and v_post["remove"] is True and v_post["reason"] == "auto_captured_residual"
@@ -1616,7 +1670,7 @@ def test_nested_repository_under_an_ignored_folder_is_held_and_the_rest_released
         (wt / ".cache").mkdir()
         (wt / ".cache" / "c.bin").write_bytes(b"rebuildable")
         seed_result(data, f"t-{name}", {"id": f"t-{name}", "task_id": f"t-{name}", "status": "completed"})
-        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"),
                     "task_id": f"t-{name}"}
 
     nested_wt, nested_row = copy("cache-clone")
@@ -1652,7 +1706,7 @@ def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
         wt = tmp_path / name
         _git(repo, "worktree", "add", "-q", "-b", name, str(wt), base_sha)
         seed_result(data, f"t-{name}", {"id": f"t-{name}", "task_id": f"t-{name}", "status": "completed"})
-        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"),
                     "task_id": f"t-{name}"}
 
     _clean, clean_row = copy("clean256")
@@ -1738,7 +1792,7 @@ def test_a_result_a_clean_filter_of_the_copy_hides_is_captured_with_its_exact_by
     _git(repo, "worktree", "add", "-q", "-b", "plain", str(tmp_path / "plain"), base_sha)
     seed_result(data, "t-plain", {"id": "t-plain", "task_id": "t-plain", "status": "completed"})
     plain = wr.plain_copy_verdict({"path": str(tmp_path / "plain"), "branch": "plain", "base_sha": base_sha,
-                                   "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-plain"}, data, prepare=True)
+                                   "repo_dir": str(repo), "git_dir": str(repo / ".git"), "task_id": "t-plain"}, data, prepare=True)
     assert plain["remove"] is True and plain["reason"] == "no_unique_work", plain
 
     _git(repo, "config", "filter.strip-output.clean", "sed 's/^output: .*/output: --------/'")
@@ -1748,7 +1802,7 @@ def test_a_result_a_clean_filter_of_the_copy_hides_is_captured_with_its_exact_by
     (filtered / "report.txt").write_bytes(result)
     seed_result(data, "t-filtered", {"id": "t-filtered", "task_id": "t-filtered", "status": "completed"})
     verdict = wr.plain_copy_verdict({"path": str(filtered), "branch": "filtered", "base_sha": base_sha,
-                                     "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-filtered"},
+                                     "repo_dir": str(repo), "git_dir": str(repo / ".git"), "task_id": "t-filtered"},
                                     data, prepare=True)
     assert verdict["remove"] is True and verdict["reason"] == "auto_captured_residual", verdict
     manifest = json.loads(tss.get_source_bytes(data, "t-filtered", verdict["capture"]["manifest"]).decode("utf-8"))
@@ -1767,7 +1821,7 @@ def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_r
     _git(repo, "worktree", "add", "-q", "-b", "owned", str(owned), base_sha)
     (owned / "work.txt").write_bytes(b"work of another owner\n")
     seed_result(data, "t-owned", {"id": "t-owned", "task_id": "t-owned", "status": "completed"})
-    row = {"path": str(owned), "branch": "owned", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+    row = {"path": str(owned), "branch": "owned", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo / ".git"),
            "task_id": "t-owned"}
     with monkeypatch.context() as other_owner:
         other_owner.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")  # Git's own switch: every repository is not ours
@@ -1782,7 +1836,7 @@ def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_r
     (inside / "note.txt").write_text("not the enclosing repository's\n", encoding="utf-8")
     seed_result(data, "t-inside", {"id": "t-inside", "task_id": "t-inside", "status": "completed"})
     held = wr.plain_copy_verdict({"path": str(inside), "branch": "", "base_sha": base_sha, "repo_dir": str(repo),
-                                  "git_dir": str(repo), "task_id": "t-inside"}, data, prepare=True)
+                                  "git_dir": str(repo / ".git"), "task_id": "t-inside"}, data, prepare=True)
     assert held["remove"] is False and held["reason"] == wr.CAPTURE_UNPROVEN
     assert not tss.container_path_for_task(data, "t-inside").exists() and (inside / "note.txt").is_file()
 

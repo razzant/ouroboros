@@ -71,6 +71,8 @@ const MOVED = {
     'modules/chat_row_menu.js': [], 'modules/composer.js': [], 'modules/project_reference.js': [],
     'modules/question_presentation.js': [], 'modules/harness_accounts.js': [], 'modules/harness_maintenance.js': [],
     'modules/place_sheet.js': [], 'modules/model_roles.js': [], 'modules/chat_media.js': [], 'modules/chat_attachments.js': [],
+    // The fallbacks' order arrows (SHELL_ICONS.orderUp, orderDown) moved here with their list, out of model_roles.js.
+    'modules/settings_models.js': [],
     'modules/review_opinions.js': [/svg\.replace\('<svg ', /],  // a class put on the set's svg, not a drawing
     'modules/skill_presentation.js': [],
     // The product's own Subagents network (DESIGN §10 "Icons"), in its one wrapper.
@@ -129,6 +131,8 @@ test('the shell\'s ordinary glyphs are the set\'s, and every name resolves', () 
         ? evolution.replace("const ICON_BACK = fluentIcon('chevron-left', 16, 'regular');",
             'const ICON_BACK = \'<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>\';') : webFile(name));
     assert.equal(handDrawnFaults(extra).length, 1, 'a chart\'s exceptions do not cover a new control glyph');
+    assert.deepEqual(handDrawnFaults(swap('modules/settings_models.js', '${SHELL_ICONS.orderUp}', '↑')).map((f) => f.split(':')[0]),
+        ['modules/settings_models.js']);
     assert.deepEqual(unnamedGlyphs(swap('modules/files.js', 'fileIcon(16)', "fluentIcon('documnet', 16)")),
         ['modules/files.js: documnet-20-filled']);
 });

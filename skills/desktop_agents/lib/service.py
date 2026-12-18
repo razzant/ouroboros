@@ -190,9 +190,6 @@ class Service(Notices, Authority):
         session_id = str(session_id or "").strip()
         if program not in c.PROGRAMS or not session_id:
             return {"status": c.FAILED, "error": "give (program, session_id) or correlation_id"}
-        if earlier is not None and program == "cursor":
-            return {"status": c.FAILED, "error": "Cursor keeps only a chat's latest turn here: there is nothing "
-                                                 "before it to read"}
         if record and not self._same_room(ctx, record):
             # A letter is read in the room that sent it (its work, or that room's later reader); elsewhere only its
             # state, never its answer or the chat's turns by way of the letter's reference.
@@ -285,7 +282,8 @@ class Service(Notices, Authority):
     # -- send ----------------------------------------------------------------------------------------
     def send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int = DEFAULT_WAIT_SEC,
              reply_to_correlation_id: str = "", verification_ref: str = "",
-             current_turn_only: Optional[bool] = False, cursor_send_now_for: Optional[str] = None) -> dict:
+             current_turn_only: Optional[bool] = False, cursor_send_now_for: Optional[str] = None,
+             delivery: str = "now") -> dict:
         started, notices, ref = time.monotonic(), [], _call_ref(ctx)
         late = {"late_answer": None} if ref else {}  # every result: the host tells no inline answer from an absent one
         wait = _whole_number(wait_sec, DEFAULT_WAIT_SEC, 0, MAX_WAIT_SEC)
@@ -299,16 +297,21 @@ class Service(Notices, Authority):
         if current_turn_only is not None and not isinstance(current_turn_only, bool):
             return {**_result(c.FAILED, "current_turn_only must be a boolean; nothing was sent"), **late}
         now_for = cursor_send_now_for  # omitted: an ordinary send; given: exactly the turn it may interrupt
+        if not isinstance(delivery, str) or delivery not in ("now", "next_turn"):
+            return {**_result(c.FAILED, "delivery must be 'now' or 'next_turn'; nothing was sent"), **late}
+        if delivery == "next_turn" and (program != "codex" or current_turn_only is True or now_for not in (None, "")):
+            return {**_result(c.FAILED, "next_turn is only for Codex, without current_turn_only or cursor_send_now_for;"
+                                        " nothing was sent"), **late}
         if now_for not in (None, "") and (why := cursor.now_for_refusal(program, now_for, current_turn_only)):
             return {**_result(c.FAILED, why), **late}
         if not self._may_act():  # before any lookup, connection or setting change
             return {**_result(c.FAILED, f"{self._halt()}; nothing was changed or sent"), **late}
         session_id = str(session_id or "").strip()
-        if current_turn_only is True:
-            result = {**_result(c.CURRENT_TURN_UNAVAILABLE, c.CURRENT_TURN), **late}
-            if reply_to_correlation_id:
-                result["reply_to"] = {"correlation_id": reply_to_correlation_id, "basis": "declared"}
-            return result
+        if current_turn_only is True or (program == "codex" and delivery == "now"):
+            refusal = (codex.current_turn_refusal(session_id) if program == "codex"
+                       else (c.CURRENT_TURN_UNAVAILABLE, c.CURRENT_TURN))
+            reply_to = {"correlation_id": reply_to_correlation_id, "basis": "declared"}
+            return {**_result(*refusal), **late, **({"reply_to": reply_to} if reply_to_correlation_id else {})}
         message = str(message or "")
         if program == "codex" and "\x00" in message:
             return {**_result(c.FAILED, codex.NUL_LETTER), **late}
@@ -322,7 +325,7 @@ class Service(Notices, Authority):
                   if unbound else _result(c.FAILED, "verification_ref goes only with an Antigravity chat; nothing sent")
                   if given and program != "antigravity" else self._send(
                       ctx, program, session_id, message, wait, previous, notices, started, ref, profile,
-                      given, now_for or ""))
+                      given, now_for or "", delivery))
         result = {**late, **result}  # an answer the send itself carries stays
         if reply_to_correlation_id:
             result["reply_to"] = {"correlation_id": reply_to_correlation_id,
@@ -333,7 +336,7 @@ class Service(Notices, Authority):
 
     def _send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int,
               previous: Optional[dict], notices: list, started: float, ref: str, profile: str,
-              verification_ref: str = "", now_for: str = "") -> dict:
+              verification_ref: str = "", now_for: str = "", delivery: str = "now") -> dict:
         if program not in c.PROGRAMS:
             return _result(c.FAILED, f"unknown program {program!r}")
         if not message.strip() or len(message) > c.MAX_MESSAGE_CHARS:
@@ -377,7 +380,7 @@ class Service(Notices, Authority):
             self.outbox.transition(corr_id, states={PENDING_SEND}, state=FAILED, status=c.FAILED,
                                    last_error="stopped before sending")
             return _result(c.FAILED, f"{self._halt()} before sending; nothing was sent", corr_id)
-        sent = self._transport(program, target, text, corr_id, origin, extra, notices, now_for)
+        sent = self._transport(program, target, text, corr_id, origin, extra, notices, now_for, delivery)
         status, detail = sent["status"], sent["detail"]
         native_id, ids = sent.get("native_message_id"), sent.get("ids") or {}
         receipt = ({"native_message_id": native_id, "initial_thread_state": target.get("observed", "unknown")}
@@ -603,12 +606,12 @@ class Service(Notices, Authority):
             return {}
 
     def _transport(self, program: str, target: dict, text: str, corr_id: str, origin: dict, extra: str,
-                   notices: list, now_for: str = "") -> dict:
+                   notices: list, now_for: str = "", delivery: str = "now") -> dict:
         if program == "claude_code":  # its preparation takes up to a minute: Stop is asked again at the true send
             status, detail = claude_code.send(target, text, cwd=str(self.state_dir), may_act=self._may_act)
             return {"status": status, "detail": detail}
         if program == "codex":
-            return codex.deliver(target, text)
+            return codex.deliver(target, text, delivery=delivery)
         if program == "antigravity":
             epoch = str(target["authority_epoch"])
             if refused := self._admit("antigravity_sidecar", corr_id, authority_epoch=epoch):

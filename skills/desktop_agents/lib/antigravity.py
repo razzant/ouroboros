@@ -17,15 +17,19 @@ steps) is ``session_not_started``.
 Our letter in the transcript is only a ``SYSTEM_MESSAGE`` from ``SYSTEM`` carrying exactly the letter sent, bare
 or in the agent-message wrapper with ``sender=system`` (``_ours``); the answer is the model's own finished text after
 it (``_model_answer``), and ends at the next input of anyone else (the person, or another agent's message).
+One exact restart notice can follow the letter in an otherwise clean, idle chat; see ``progress``.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
 import pathlib
 import re
 import sqlite3
+import stat
+from datetime import datetime
 from typing import Callable, Optional
 
 from . import common as c
@@ -44,6 +48,16 @@ _CODE = re.compile(r"[a-z][a-z0-9_]{0,31}")  # a sidecar's code or mode, shown o
 # The wrapper Antigravity records around an agent message: a preamble, then exactly this block (anchored, whole).
 _WRAPPED = re.compile(r"\A.*?<SYSTEM_MESSAGE>\n\[Message\] timestamp=\S+ sender=(?P<sender>\S+) priority=\S+ "
                       r"content=(?P<body>.*)\n</SYSTEM_MESSAGE>\s*\Z", re.DOTALL)
+# Unlike _WRAPPED (also used for older transcripts), do not allow a quote or any unknown preamble to open
+# the restart exception. The notice has no message id linking it to a second source in the transcript.
+_CANONICAL = re.compile(
+    re.escape("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as "
+              "important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=")
+    + r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})Z"
+    + r" sender=system priority=MESSAGE_PRIORITY_(HIGH|LOW) content=(.*)\n</SYSTEM_MESSAGE>", re.DOTALL)
+_RESTART_NOTICE = ("[Notice] All your subagents and background tasks have been stopped due to server restart. "
+                   "If you want a subagent to continue working, it needs to be revived by sending it a new message. "
+                   "If resuming work, please check on status and restart as needed.")
 
 
 def app_dir() -> pathlib.Path:
@@ -96,6 +110,12 @@ def _state(row: dict) -> str:
     if row.get("not_fully_idle") or str(row.get("status") or "").endswith("RUNNING"):
         return "busy"
     return "idle" if str(row.get("status") or "").endswith("IDLE") else "unknown"
+
+
+def _confirmed_idle(row: dict) -> bool:
+    """A restart can mix two turns. Require explicit evidence at both ends of that reply window."""
+    return (row.get("status") in ("IDLE", "CASCADE_RUN_STATUS_IDLE") and row.get("not_fully_idle") == 0
+            and row.get("killed") == 0)
 
 
 def bridge_file(state_dir: pathlib.Path) -> pathlib.Path:
@@ -246,7 +266,7 @@ _ROLES = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant", "SYSTEM_MESSAGE
 
 
 def _turns(rows: list[dict]) -> list[dict]:
-    return [{"role": _ROLES[r["type"]], "at": r.get("created_at", ""), "text": c.redact(r.get("content")),
+    return [{"role": _ROLES[r["type"]], "at": r.get("created_at", ""), "text": c.redact(r.get("content"), None),
              c.OFFSET: r.get(c.OFFSET)}
             for r in rows if r.get("type") in _ROLES and r.get("source") != "SYSTEM_SDK"
             and str(r.get("content") or "").strip()]
@@ -263,13 +283,17 @@ def read(conversation_id: str, last_n: int, before: Optional[int] = None) -> dic
 
 
 def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict], str, str]:
-    """``(row, refusal, held)`` for one choice of the chat, looking at the launch once. ``held`` says why a launch that
-    answers this switched-on registration takes no letter, so connecting would change nothing: an older version's
+    """``(row, refusal, held)`` for one choice of the chat, looking at the launch once. The row carries the transcript's
+    position taken before reading the summary (``_at``), so input during preparation stays in the watched window.
+    ``held`` says why a launch that answers this switched-on registration takes no letter: an older version's
     (reopen Antigravity, its copy brought up to date first when it is older: ``reopen_advice``) or one still answering
     another request (``BUSY``); '' otherwise, and always while no registration of this installation is on
     (connecting adds it)."""
-    row = c.first(_summaries("AND conversation_id = ?", (conversation_id,), 1)) if _ID.fullmatch(
-        str(conversation_id or "")) else None
+    conv = str(conversation_id or "")
+    if not _ID.fullmatch(conv):
+        return None, c.SESSION_NOT_FOUND, ""
+    at = _file(transcript(conv))
+    row = c.first(_summaries("AND conversation_id = ?", (conv,), 1))
     if not row:
         return None, c.SESSION_NOT_FOUND, ""
     if row.get("killed"):
@@ -281,24 +305,29 @@ def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict
         return None, c.ADAPTER_NOT_CONNECTED, ""
     state, launch = _launch_state(state_dir)
     if state == "ready" and launch:
-        return {**row, "_launch": launch}, "", ""
+        return {**row, "_launch": launch, "_at": at}, "", ""
     why = reopen_advice(state_dir) if state == "outdated" else BUSY if state == "busy" else ""
     return None, c.ADAPTER_NOT_CONNECTED, f"{why}; nothing was sent" if why else ""
 
 
 def watermark(row: dict) -> dict:
     path = transcript(str(row["conversation_id"]))
-    seen = _file(path)
-    return {"path": str(path), "offset": seen[2] if seen else 0, **({"file": seen[:2]} if seen else {})}
+    at = row.get("_at")
+    state = _state(row) if at else "unknown"
+    if state == "idle" and not _confirmed_idle(row):
+        state = "unknown"
+    seen = at if state == "idle" else _file(path)
+    return {"path": str(path), "offset": seen[2] if seen else 0, "pre_send_state": state,
+            **({"file": seen[:2]} if seen else {})}
 
 
 def _file(path: pathlib.Path) -> Optional[list]:
-    """``[device, inode, size]`` of the transcript as it is now, ``None`` when it cannot be looked at."""
+    """``[device, inode, size]`` of the transcript, or None if it cannot be observed."""
     try:
         found = path.stat()
     except OSError:
         return None
-    return [found.st_dev, found.st_ino, found.st_size]
+    return [found.st_dev, found.st_ino, found.st_size] if stat.S_ISREG(found.st_mode) else None
 
 
 def send(row: dict, text: str, *, room: str, state_dir: pathlib.Path, corr_id: str, epoch: str,
@@ -390,11 +419,24 @@ def _ours(row: dict, mark: dict) -> bool:
     return bool(wrapped and wrapped.group("sender") == "system" and c.is_our_letter(wrapped.group("body"), mark))
 
 
-def _anothers_input(row: dict, mark: dict) -> bool:
-    """A step that someone else put in the chat: the person's input, or a system message that is not our letter
-    (another agent's message). The model's answer to us ends before it."""
-    return row.get("type") == "USER_INPUT" or (row.get("type") == "SYSTEM_MESSAGE" and row.get("source") == "SYSTEM"
-                                              and not _ours(row, mark))
+def _input(row: dict) -> bool:
+    """The person's input or a message from the system."""
+    return row.get("type") == "USER_INPUT" or (row.get("type") == "SYSTEM_MESSAGE" and row.get("source") == "SYSTEM")
+
+
+def _canonical_body(row: dict, priority: str) -> Optional[str]:
+    """Antigravity's complete system envelope as recorded in 2.41.1, including a valid UTC clock."""
+    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM" or row.get("status") != "DONE":
+        return None
+    content = row.get("content")
+    match = _CANONICAL.fullmatch(content) if isinstance(content, str) else None
+    if match is None or match[2] != priority:
+        return None
+    try:
+        datetime.fromisoformat(match[1])
+    except ValueError:
+        return None
+    return match[3]
 
 
 def _model_answer(row: dict) -> bool:
@@ -404,50 +446,105 @@ def _model_answer(row: dict) -> bool:
         and bool(str(row.get("content") or "").strip())
 
 
+def _follows_reply(path: pathlib.Path, identity: list, start: int, index: int) -> bool:
+    """Idle after a restart can also mean interrupted. Check the last complete step at the original position."""
+    if start <= 0 or index <= 0:
+        return False
+    try:
+        with path.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if [opened.st_dev, opened.st_ino] != identity:
+                return False
+            rows, _ = c.jsonl_window_on(handle, start, c.TAIL_BYTES)
+    except (OSError, ValueError):
+        return False
+    prior = rows[-1] if rows else {}
+    step = prior.get("step_index")
+    return (not c.is_gap(prior) and type(step) is int and step == index - 1
+            and isinstance(prior.get("content"), str) and _model_answer(prior))
+
+
 def progress(mark: dict, corr_id: str, conversation_id: str) -> tuple[str, Optional[str], dict]:
-    """``(state, reply, mark)``: the model's answers after our letter (``_ours``, ``_model_answer``), read forward from
-    ``mark`` (which advances and keeps all that was said, masked), up to the next input of anyone else
-    (``_anothers_input``: the answer ends there, and with nothing said yet it is ``ambiguous``). ``replied`` once that
-    turn ended, or once the chat is idle and nothing of its transcript is left to read: one call reads one bounded
-    window, and a long turn's last words come in a later one. That end is seen, never assumed: the same file (``file``)
-    still there and exactly as long as what was read; a transcript that is gone or unreadable is waited on, and one
-    replaced under our letter is ``ambiguous``."""
+    """Read one bounded window after the mark and keep masked model text until the next input or a complete idle read.
+
+    For a chat observed idle after a finished answer, the first step after our letter can be the restart notice.
+    The mark carries activity before the letter and this one-step window across reads of the same file. Every other
+    input ends the reply window. A gap inside the turn leaves the answer ambiguous.
+    """
     if not mark.get("path"):
         return "queued", None, mark
     previous = mark
     path = pathlib.Path(mark["path"])
-    before = _file(path)
+    before, seen = _file(path), bool(mark.get("seen"))
+    waiting = "running" if seen else "queued"
     if before is None:
-        return ("running" if mark.get("seen") else "queued"), None, mark
-    if mark.get("file") and mark["file"] != before[:2]:
-        if mark.get("seen"):
+        return waiting, None, mark
+    file, idle = mark.get("file"), mark.get("pre_send_state") == "idle"
+    start = int(mark.get("offset") or 0)
+    anchored = idle and bool(file) and not mark.get("mixed")
+    if (file and file != before[:2]) or before[2] < start:
+        if seen:
             return "ambiguous", None, mark
-        mark = {**mark, "offset": 0}  # replaced before our letter showed: read the new file from its start
+        # Rotation before the letter still allows an ordinary answer. Never pass a notice on this new file.
+        start, anchored = 0, False
+    rows, offset = c.jsonl_after(path, start)
+    if anchored and offset != start:
+        observed = _file(path)
+        if observed is None:
+            return waiting, None, previous
+        if observed[:2] != file or offset < start or observed[2] < offset:
+            if not seen and not any(_ours(row, mark) for row in rows):
+                return "queued", None, {**previous, "offset": 0, "mixed": True}
+            return "ambiguous", None, previous
     mark = {**mark, "file": before[:2]}
-    rows, offset = c.jsonl_after(path, int(mark.get("offset") or 0))
-    seen, said, ended = bool(mark.get("seen")), list(mark.get("said") or []), False
+    # A newline alone may have finished the row that was partial at target selection.
+    # Advancing past it must not turn that position into a clean restart anchor.
+    mixed = not anchored or (not seen and not rows and offset != start)
+    said, ended = list(mark.get("said") or []), False
+    # A numbered letter opens exactly one slot. Once used, require consecutive steps through the reply.
+    next_step = mark.get("next_step") if anchored and seen else None
+    passed = bool(mark.get("passed_notice"))
     for row in rows:
-        if c.is_gap(row):  # an unreadable step inside our turn could be anyone's words: never guessed
+        if c.is_gap(row):
             if seen:
                 return "ambiguous", None, {**mark, "offset": offset, "seen": True, "said": said}
+            mixed = True
             continue
+        ours, index = _ours(row, mark), row.get("step_index")
         if not seen:
-            seen = _ours(row, mark)
+            seen = ours
+            if (seen and not mixed and not said and type(index) is int
+                    and c.is_our_letter(_canonical_body(row, "HIGH"), mark)
+                    and _follows_reply(path, file, start, index)):
+                next_step = index + 1
+            mixed = mixed or not seen
             continue
-        if _anothers_input(row, mark):
+        adjacent = type(index) is int and index == next_step
+        if passed:
+            if not adjacent:
+                return "ambiguous", None, mark
+            next_step = index + 1
+        elif next_step is not None:
+            if adjacent and not said and _canonical_body(row, "LOW") == _RESTART_NOTICE:
+                next_step, passed = index + 1, True
+                continue
+            next_step = None
+        if _input(row) and (not ours or passed):
             ended = True
             break
         if _model_answer(row):
             said.append(c.redact(row["content"], None))
     mark = {**mark, "offset": offset, "seen": seen, "said": said}
+    if idle:
+        mark.update(mixed=mixed, next_step=next_step, passed_notice=passed)
     if not seen:
         return "queued", None, mark
     summary = c.first(_summaries("AND conversation_id = ?", (conversation_id,), 1)) or {}
-    if said and (ended or _state(summary) == "idle"):
+    if said and (ended or (_confirmed_idle(summary) if passed else _state(summary) == "idle")):
         observed = _file(path)
         if observed is None:
-            return ("running" if previous.get("seen") else "queued"), None, previous
-        if observed[:2] != mark["file"]:
+            return waiting, None, previous
+        if observed[:2] != mark["file"] or observed[2] < offset:
             return "ambiguous", None, mark
         if ended or observed[2] == offset:
             return "replied", "\n".join(said), mark

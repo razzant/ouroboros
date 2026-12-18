@@ -241,3 +241,47 @@ def press_editor_save(page, *, timeout: float = 10_000, answer=None) -> str:
             && save?.getAttribute('aria-busy') !== 'true');
     }""", arg=before, timeout=timeout)
     return result.inner_text().strip()
+
+
+# Arm on the actual Save gesture of a model-role editor. On a085 the first request is the save's own GET; Back (or a
+# departure to the chat) synchronously starts a competing GET. Let the first JSON reach the client and its continuations
+# run before letting any of the later reads answer. On a direct-POST implementation the same gate holds the POST while
+# the editor is left. `onlyPost` holds only the Save's POST and passes every read through.
+HOLD_ROLE_SAVE = """(button, onlyPost) => {
+    const fetch = window.fetch.bind(window);
+    const gate = window.roleSaveGate = { first: null };
+    const first = new Promise(resolve => { gate.releaseFirst = resolve; });
+    const later = new Promise(resolve => { gate.releaseReads = resolve; });
+    let armed = false;
+    button.addEventListener('click', () => { armed = true; }, { capture: true, once: true });
+    window.fetch = async (input, init) => {
+        const method = (init?.method || input.method || 'GET').toUpperCase();
+        const url = new URL(input.url || input, location.href);
+        if (!armed || url.origin !== location.origin || url.search ||
+            !(url.pathname === '/api/settings' || (method === 'POST' && url.pathname === '/api/owner/safety-model')) ||
+            (onlyPost && method !== 'POST')) return fetch(input, init);
+        if (gate.first) {
+            if (method === 'GET' && gate.first === 'GET') await later;
+            return fetch(input, init);
+        }
+        gate.first = method;
+        await first;
+        const response = await fetch(input, init);
+        if (method === 'GET') {
+            const json = response.json.bind(response);
+            response.json = async () => {
+                const data = await json();
+                // A task boundary, not a sleep: the client's JSON and settings
+                // promise continuations run before this MessageChannel callback.
+                const channel = new MessageChannel();
+                channel.port1.onmessage = () => {
+                    channel.port1.close(); channel.port2.close();
+                    gate.releaseReads();
+                };
+                channel.port2.postMessage(null);
+                return data;
+            };
+        }
+        return response;
+    };
+}"""
