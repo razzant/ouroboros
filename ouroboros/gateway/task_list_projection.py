@@ -1,8 +1,8 @@
 """Compact public projections for ``GET /api/tasks`` list rows and queue snapshots.
 
 Full task envelopes live behind ``GET /api/tasks/{id}`` (``ouroboros tasks show``).
-List rows summarize swarm receipts and skip per-call trace arrays before the public
-deep copy, then compact other evidence and custody. Queue-only reads skip task results.
+List rows summarize swarm receipts and omit trace carriers before the public deep
+copy, then compact other evidence and custody. Queue-only reads skip task results.
 """
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ from typing import Any, Dict
 
 from ouroboros.work_stop_view import refusal_view, stop_view
 
+# Neither carrier feeds a surviving public normalization (loop cost stays inside loop_outcome).
+_TRACE_DETAIL_FIELDS = frozenset({"trace_refs", "loop_outcome"})
+
 # Megabyte evidence/custody fields omitted from GET /api/tasks list rows (kept on GET /api/tasks/{id}).
 # ``result``, ``artifacts`` metadata, and ``swarm_receipt`` summary stay on list rows (pinned by headless/swarm API tests).
 LIST_ROW_DROPPED_FIELDS = frozenset({
-    "loop_outcome",
-    "trace_refs",
+    *_TRACE_DETAIL_FIELDS,
     "verification_ledger",
     "review_evidence",
     "subagent_envelope",
@@ -128,11 +130,11 @@ def _swarm_receipt_summary(receipt: Dict[str, Any], task_id: Any) -> Dict[str, A
     return summary
 
 
-def _compact_swarm_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+def _prepare_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
     receipt, comparison = row.get("swarm_receipt"), row.get("swarm_comparison")
-    if receipt is None and comparison is None and "swarm_comparison_omitted" not in row:
-        return row
     out = dict(row)
+    for key in _TRACE_DETAIL_FIELDS:
+        out.pop(key, None)
     out.pop("swarm_comparison_omitted", None)  # this marker belongs to the projection
     if isinstance(receipt, dict):
         out["swarm_receipt"] = _swarm_receipt_summary(receipt, row.get("task_id"))
@@ -146,13 +148,10 @@ def _compact_swarm_fields(row: Dict[str, Any]) -> Dict[str, Any]:
 
 def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Dict[str, Any]:
     """Compact a task row; on HTTP reads use the shared public adapter before the remaining cuts."""
-    row = _compact_swarm_fields(row)
+    row = _prepare_list_row(row)
     if project_public:
         from ouroboros.outcomes import public_task_result
 
-        if isinstance(refs := row.get("trace_refs"), dict):
-            # Keep facts such as forced_finalization for normalization; only the call arrays are bulk.
-            row = {**row, "trace_refs": {k: v for k, v in refs.items() if k not in {"llm_call_refs", "tool_call_refs"}}}
         row = public_task_result(row)
     out: Dict[str, Any] = {}
     for key, value in row.items():
