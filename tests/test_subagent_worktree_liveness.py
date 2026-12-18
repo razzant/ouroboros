@@ -617,3 +617,30 @@ def test_a_decision_changed_between_the_read_and_the_recheck_under_custody_keeps
     reasons: dict = {}
     assert _prune(world, live=lambda task: task == LEAD, reasons=reasons) == {"removed": 0, "kept": 1}
     assert asked == [(False, ("decided",)), (True, ())] and reasons == {str(path): "changed"} and path.is_dir()
+
+
+@pytest.mark.parametrize("capture", ["none", "older", "current"])
+def test_a_copy_of_uncommitted_work_ends_its_term_on_a_closed_line_only_with_a_capture_that_records_its_base(world, capture):
+    """A copy cut from uncommitted work starts at a commit only its own branch holds. A capture older than the recorded
+    base needs that commit when a later Continue applies it, so the copy keeps its term until then; a current one goes."""
+    from ouroboros.headless import task_artifacts_dir
+    from tests.test_child_scratch_custody import CHILD, LEAD
+
+    repo, data, root = world
+    path, row = _helper(world, lead="completed")
+    _set(data, CHILD, target_head="f" * 40)  # the project's HEAD, which the copy's snapshot base is not
+    row = next(entry for entry in sw._records(data) if entry["task_id"] == CHILD)
+    if capture != "none":
+        manifest = {"status": "ready_with_changes", **({"baseline_entries": {}} if capture == "current" else {})}
+        (task_artifacts_dir(data, CHILD) / "workspace_patch.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert worktree_removal.early_release(row, data, lambda _task: False) == (("line", LEAD) if capture == "current" else ())
+    assert _prune(world, live=lambda _task: False)["removed"] == (capture == "current") and path.exists() is (capture != "current")
+
+
+def test_a_stop_ends_the_pass_between_copies(world):
+    """Stop or restart ends the background pass before its next copy; the next pass takes the rest."""
+    _helper(world, lead="completed")
+    _helper(world, lead="completed", task="child-other")
+    asked: list = []
+    assert _prune(world, live=lambda _task: False, stop=lambda: bool(asked.append(1)) or len(asked) > 1)["removed"] == 1
+    assert _prune(world, live=lambda _task: False)["removed"] == 1 and sw.list_worktrees(world[1]) == []

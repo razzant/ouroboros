@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -519,6 +520,11 @@ def early_release(row: Dict[str, Any], data_root: Any, live, *, members=None, re
         decided = child_result_disposition_row(*lineage, digest, data_root=root, strict=True)
         if decided.get("payload", {}).get("disposition") in ("integrated", "irrelevant"):
             return ("decided", digest)
+        if str(row.get("base_sha") or "") != str(row.get("target_head") or ""):  # a base only the copy's branch holds
+            from ouroboros.headless import current_workspace_manifest
+
+            if "baseline_entries" not in json.loads(current_workspace_manifest(root, task, result).read_text(encoding="utf-8")):
+                return ()  # a capture older than its recorded base: a later Continue applies it against that commit
         basis: List[str] = []
         return () if line_hold(root, parent, live, members=members, basis=basis, check_processes=not recorded) else tuple(basis)
     except Exception:

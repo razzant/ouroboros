@@ -1488,8 +1488,9 @@ def prune_orphans(
     only: Optional[Any] = None,
     only_rows: Optional[Dict[str, Dict[str, Any]]] = None,
     reasons: Optional[Dict[str, str]] = None,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile worktrees on the custody cadence and the owner's free action.
+    """Reconcile worktrees on the custody cadence and the owner's free action; ``stop`` ends the pass between copies.
 
     A plain copy missing, past retention or released early (``worktree_removal.early_release``, read again under its
     custody) goes only with proof its task is over: its record is terminal, ``live(task_id)``
@@ -1540,6 +1541,8 @@ def prune_orphans(
     members: Dict[str, str] = {}  # each parent line's one judgment in this pass (``session_scratch.line_hold``)
     removed = 0
     for preview in selected:
+        if stop is not None and stop():
+            break  # Stop or restart: the next pass goes on
         path, released = str(preview.get("path") or ""), ()
         try:
             with _record_lock(path, data_dir, op="prune", task_id=str(preview.get("task_id") or "")):

@@ -815,8 +815,8 @@ class FreeSpace:
                     continue
                 item = _Candidate(GROUP_WORKING_COPIES, f"{kind or 'plain'}:{_record_name(path)}", path, kind or "plain",
                                   task=task_id, row=row)
-                item.eligible_after = _eligible_after(max(float(row.get("created_at") or 0), float(row.get("used_at") or 0)),
-                                                      0 if worktree_removal.early_release(row, root, live) else days)  # the pass's term
+                made = max(float(row.get("created_at") or 0), float(row.get("used_at") or 0))  # the pass's term, early or not:
+                item.eligible_after = _eligible_after(made, 0 if made + days * 86400 > time.time() and worktree_removal.early_release(row, root, live) else days)
                 over = body_candidate._recorded_terminal(task_id, root) and not body_candidate.live_lineage_processes(
                     root, task_id) and not (kind == "body_candidate" and body_candidate._capture_owed(row, root, owed))
                 reason, verdict = "", {}
