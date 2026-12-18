@@ -530,6 +530,7 @@ def _next_generation_pin():
 
 def _live_running_task_ids(ctx: Any) -> list:
     """Fresh pooled work, pending physical launches, and native owners; scout waits have their own policy."""
+    from ouroboros.deadline_utils import activity_now
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry, is_parked_direct_entry
     from supervisor.events_worker_reports import pending_fresh_heartbeats, pending_heartbeat_rows
@@ -540,7 +541,7 @@ def _live_running_task_ids(ctx: Any) -> list:
         snapshot = dict(ctx.RUNNING or {})
         admitted = [str(task["id"]) for task in queue.PENDING
                     if task.get("_launch_claim") and task.get("admitted_dispatch") == "possible"]
-    fresh = pending_fresh_heartbeats(beats, time.time(), queue.HEARTBEAT_STALE_SEC, snapshot)
+    fresh = pending_fresh_heartbeats(beats, activity_now(time.time), queue.HEARTBEAT_STALE_SEC, snapshot)
     live = []
     for tid, meta in snapshot.items():
         if not isinstance(meta, dict) or presence_turn(meta.get("task"), DATA_DIR):
@@ -549,7 +550,7 @@ def _live_running_task_ids(ctx: Any) -> list:
             hb = float(meta.get("last_heartbeat_at") or 0.0)
         except (TypeError, ValueError):
             hb = 0.0
-        if (hb and 0 <= time.time() - hb < queue.HEARTBEAT_STALE_SEC) or str(tid) in fresh:
+        if (hb and 0 <= activity_now(time.time) - hb < queue.HEARTBEAT_STALE_SEC) or str(tid) in fresh:
             live.append(str(tid))
 
     # A direct turn parked in a durable owner wait is carried by the restart's

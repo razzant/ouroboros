@@ -10,6 +10,7 @@ a worker that stopped sending any.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import time
 from types import SimpleNamespace
 
@@ -266,6 +267,60 @@ def test_the_worker_s_beat_names_the_attempt_of_its_task_at_put(monkeypatch):
 
 def _rows(*rows):
     return SimpleNamespace(pending_heartbeats=lambda: list(rows))
+
+
+@pytest.mark.parametrize("micros", [19, 23], ids=["iso-ahead", "seconds-ahead"])
+def test_one_clock_tick_reaches_the_bus_the_live_frame_and_restart(micros, tmp_path, monkeypatch):
+    from ouroboros import server_restart
+    from ouroboros.deadline_utils import activity_clock
+    from supervisor import event_observation, queue
+
+    # The worker's UTC clock truncates to microseconds. time.time() rounds the nanoseconds
+    # to a double before division. At these two instants the higher reading swaps sides.
+    epoch = 1_797_600_000
+    ns = epoch * 1_000_000_000 + micros * 1000
+    iso = dt.datetime.fromtimestamp(epoch, dt.timezone.utc).replace(microsecond=micros)
+    seconds = float(ns) / 1e9
+    assert iso.timestamp() > seconds if micros == 19 else iso.timestamp() < seconds
+    current = max(iso.timestamp(), seconds)
+    future = math.nextafter(current, math.inf)
+    monkeypatch.setattr(time, "time_ns", lambda: ns)
+    assert activity_clock(time.time) == (seconds, current)  # Hard deadlines keep ordinary seconds.
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(events_worker_reports.LIVE_ROOT_COSTS, "fields", lambda *args: {})
+    bus = event_observation.ObservedEventQueue()
+    frames = []
+    meta = _meta(started_at=epoch - 30, last_heartbeat_at=epoch - 200, worker_id=1)
+    slot = SimpleNamespace()
+    ctx = SimpleNamespace(RUNNING={"t1": meta}, WORKERS={1: slot}, EVENT_Q=bus, DRIVE_ROOT=tmp_path,
+                          bridge=SimpleNamespace(push_log=frames.append))
+    beat = {"type": "task_heartbeat", "task_id": "t1", "task_attempt": 2, "ts": iso.isoformat(),
+            "_carrier_rss": {"rss_bytes": 42, "rss_measure": "peak"}}
+    bus.put_nowait(beat)
+    bus.put_nowait({**beat, "ts": future})
+    assert [row["ts"] for row in bus.pending_heartbeats()] == [beat["ts"]]
+    assert server_restart._live_running_task_ids(ctx) == ["t1"]
+    for event, *_ in bus.drain_telemetry(8):
+        events_worker_reports._handle_task_heartbeat(event, ctx)
+    assert [frame["ts"] for frame in frames] == [beat["ts"]]
+    assert slot.rss["rss_bytes"] == 42 and meta["last_heartbeat_at"] == iso.timestamp()
+    assert server_restart._live_running_task_ids(ctx) == ["t1"]
+    # A newer ISO stamp must not look like a clock rollback when an older frame arrives.
+    events_worker_reports._beat({**beat, "ts": _iso(epoch - 5), "_carrier_rss": {"rss_bytes": 1}}, ctx)
+    assert slot.rss["rss_bytes"] == 42 and meta["last_heartbeat_at"] == iso.timestamp()
+    bus.put_nowait({**beat, "type": "send_message", "is_progress": True})
+    bus.put_nowait({**beat, "type": "send_message", "is_progress": True, "ts": future})
+    assert bus.pending_idle_inputs(max_age=60)[1] == [{"task_id": "t1", "task_attempt": 2, "ts": iso.timestamp()}]
+    assert bus.pending_idle_inputs(now=epoch, max_age=60)[1] == []
+    for stamp, expected in ((beat["ts"], iso.timestamp()), (seconds, seconds)):
+        fresh = _meta()
+        assert note_progress({"ts": stamp}, fresh) == expected
+        saved = fresh["last_progress_at"]
+        assert note_progress({"ts": epoch - 5}, fresh) == saved
+        assert note_progress({"ts": future}, fresh) is None
+        assert note_progress({"ts": (iso + dt.timedelta(microseconds=1)).isoformat()}, fresh) is None
+        assert note_progress({"ts": stamp}, fresh, now=epoch) is None
+        assert note_progress({"ts": stamp}, fresh, clock=lambda: epoch) is None
 
 
 def test_restart_counts_a_worker_whose_fresh_beat_is_still_queued_and_no_one_else():
