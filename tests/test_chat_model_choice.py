@@ -48,10 +48,8 @@ TOOL = {"surface": "tool", "actor": "ouroboros", "actor_task_id": "task"}
 
 @pytest.fixture
 def room(isolated_runtime, monkeypatch):  # noqa: F811 -- the imported fixture, used by name
-    from supervisor import queue, workers
+    from supervisor import workers
 
-    # Restoring the queue references cannot undo admissions into a previous room's list.
-    queue.init_queue_refs([], {}, {"value": 0})
     monkeypatch.setattr(workers, "WORKERS", {0: types.SimpleNamespace()})
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "_worker_pool_execution_state",
