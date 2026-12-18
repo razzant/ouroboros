@@ -43,7 +43,7 @@ def test_existing_id_helper_is_unchanged():
 
 
 def _provision(tmp_path, name, task_id):
-    from ouroboros.subagent_worktrees import provision_genesis_project
+    from ouroboros.genesis_project import provision_genesis_project
 
     (tmp_path / "repo").mkdir(exist_ok=True)
     (tmp_path / "data").mkdir(exist_ok=True)

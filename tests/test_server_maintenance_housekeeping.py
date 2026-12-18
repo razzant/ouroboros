@@ -1174,7 +1174,7 @@ def test_every_custody_pass_prunes_the_working_copies_with_the_supervisor_probe(
 
     custody_pass()
     custody_pass()
-    assert calls == [("worktrees", {"live": probe, "reasons": {}}),
+    assert calls == [("worktrees", {"live": probe, "reasons": {}, "stop": sm._stop_requested}),
                      ("snapshots", {"snapshot-open"})] * 2
 
     calls.clear()

@@ -1,5 +1,5 @@
-"""Exact Git worktree and pin removal; the proofs a retirement and its retry answer to; checkout failure evidence
-with retries on a changed root or process.
+"""Exact Git worktree and pin removal; the proofs a retirement and its retry answer to, and what ends a finished
+plain copy's term early; checkout failure evidence with retries on a changed root or process.
 
 The registry keeps the first failure stamp and root identity. Only this process's
 observed failures suppress another attempt: a deep lock release need not change
@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -490,6 +491,44 @@ def custody_hold(row: Dict[str, Any], data_root: Path, result: Dict[str, Any], r
             return "custody_held"
     owed = owed_declarations(data_root) if owed is None else owed
     return owed_output_hold(data_root, path, owed=owed) or owed_output_hold(data_root, f"{path}.env", owed=owed)
+
+
+def early_release(row: Dict[str, Any], data_root: Any, live, *, members=None, recorded: bool = False) -> Tuple[str, ...]:
+    """What ends a finished plain copy's retention term whatever its age; ``()`` keeps the term. Its own task (never a
+    retry that superseded it) COMPLETED, and either its recorded parent decided ``integrated`` or ``irrelevant`` on that
+    exact result in the root's ledger (``("decided", <sha256>)``) or the parent and every Continue successor are proven
+    over (``("line", parent, *successors)``, ``session_scratch.line_hold``; MEMBERS: its answers for one pass). No
+    parent, another status, a retry's verdict, a body candidate, an unreadable record or a ledger row that cannot be read
+    keeps the term. ``recorded``: the recheck under the copy's custody (``owner_keep`` lock order), where LIVE answers
+    the earlier probe and the line's processes are not counted again."""
+    from ouroboros import subagent_worktrees as sw
+    from ouroboros.session_scratch import line_hold
+    from ouroboros.task_results import STATUS_COMPLETED, load_task_result
+    from ouroboros.task_status import effective_task_result
+    from ouroboros.task_tree_ledger import child_result_disposition_row
+    from ouroboros.tools.join_ledger import _child_disposition_lineage, _child_result_sha256
+
+    task, root = str(row.get("task_id") or ""), sw._data_dir(data_root)
+    try:
+        record = load_task_result(root, task, strict=True) if str(row.get("kind") or "plain") == "plain" else None
+        parent = _child_disposition_lineage(record or {})[1]
+        result = effective_task_result(root, record) if parent and parent != task else {}  # the hash's full view
+        lineage = _child_disposition_lineage(result)
+        if lineage[1:] != (parent, task) or result.get("status") != STATUS_COMPLETED:
+            return ()
+        digest = _child_result_sha256(result)
+        decided = child_result_disposition_row(*lineage, digest, data_root=root, strict=True)
+        if decided.get("payload", {}).get("disposition") in ("integrated", "irrelevant"):
+            return ("decided", digest)
+        if str(row.get("base_sha") or "") != str(row.get("target_head") or ""):  # a base only the copy's branch holds
+            from ouroboros.headless import current_workspace_manifest
+
+            if "baseline_entries" not in json.loads(current_workspace_manifest(root, task, result).read_text(encoding="utf-8")):
+                return ()  # a capture older than its recorded base: a later Continue applies it against that commit
+        basis: List[str] = []
+        return () if line_hold(root, parent, live, members=members, basis=basis, check_processes=not recorded) else tuple(basis)
+    except Exception:
+        return ()
 
 
 def _saved_blob(entry: os.DirEntry, info: os.stat_result, mode: bytes, oid: bytes) -> bool:
