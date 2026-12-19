@@ -1,0 +1,157 @@
+# Temporary QA only: copy to .github/workflows/qual-skill-candidate-5712.yml in a workflow-only commit on top of the product commit. Do not ship in the PR.
+name: Qualify skill candidate replacement (#5712)
+
+on:
+  push:
+    branches: [qual/skill-candidate-5712-2]
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    name: Qualification (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 4 # workflow tip, correction, product, base
+          persist-credentials: false
+      - name: Verify workflow-only tip and record the product base
+        id: subject
+        run: |
+          product=$(git rev-parse --verify HEAD^1)
+          test "$(git rev-parse --verify "$product^1")" = e446d0fead82a4ba9b6662b9658348286988f481
+          base=$(git rev-parse --verify "$product~2")
+          test "$base" = 534063c3b12cd0b0c058d649e4bfd5dc19d1788a
+          changed=$(git diff --no-ext-diff --name-only "$product" HEAD --)
+          if [[ "$changed" != '.github/workflows/qual-skill-candidate-5712.yml' ]]; then
+            echo '::error::Expected this workflow alone in the tip commit, immediately above the product commit.'
+            exit 1
+          fi
+          if [[ -z "$(git diff --no-ext-diff --name-only "$base" "$product" -- ouroboros/skill_candidate.py ouroboros/skill_candidate_activation.py)" ]]; then
+            echo '::error::The parent commit does not carry the #5712 product change.'
+            exit 1
+          fi
+          printf 'Product: %s\nBase: %s\n' "$product" "$base"
+          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Sync locked dependencies without installing the checkout
+        id: deps
+        run: |
+          uv sync --locked --extra browser --group dev --no-install-project \
+            --python "$(python -c 'import sys; sys.stdout.write(sys.executable)')"
+          uv run --no-sync python -c "import sqlite3, sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0], 'SQLite', sqlite3.sqlite_version)"
+      - name: Review and activate exact bytes, preserve live work and recover interrupted replacement
+        timeout-minutes: 14
+        run: |
+          shopt -s nullglob
+          tests=(tests/test_skill_candidate*.py)
+          for required in tests/test_skill_candidate{,_activation,_companion_binding,_delivery,_intake,_live,_mcp,_review,_routes,_startup}.py; do
+            if [[ ! -f "$required" ]]; then
+              echo "::error file=$required::Missing #5712 candidate test module in the checked-out commit."
+              exit 1
+            fi
+          done
+          py=$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')
+          uv run --no-sync python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/qual5712-candidate" -- "$py" -m pytest \
+            -p no:cacheprovider -v -ra --timeout=120 "${tests[@]}"
+      - name: Existing review, permissions, lifecycle and Live consumers
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 23
+        run: |
+          py=$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')
+          uv run --no-sync python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/qual5712-consumers" -- "$py" -m pytest \
+            -p no:cacheprovider -ra --timeout=120 \
+            tests/test_review_reuse_identity.py tests/test_review_contract_completeness.py \
+            tests/test_marketplace_api.py tests/test_marketplace_dependency_order.py \
+            tests/test_skill_update_retention.py tests/test_skill_install_checks.py \
+            tests/test_skill_publication_workflow.py tests/test_live_host_joined.py \
+            tests/test_live_import_lifecycle.py tests/test_skill_review_settlement.py \
+            tests/test_skill_grant_follow.py tests/test_skill_lifecycle_actions.py \
+            tests/test_acceptance_skill_lifecycle.py tests/test_skill_review_packs.py \
+            tests/test_skill_explicit_continuation.py tests/test_skill_review_continuation_api.py \
+            tests/test_skill_always_in_context.py tests/test_skill_peer_inventory_differential.py \
+            tests/test_skill_payload_policy.py tests/test_skill_exec.py tests/test_gateway_contributions.py \
+            tests/test_extension_process_runner.py tests/test_extension_boot_cache.py \
+            tests/test_external_unmetered_dispatch.py tests/test_extension_ws_stream_diagnostics.py \
+            tests/test_extension_ws_diagnostics.py tests/test_extension_companion.py \
+            tests/test_extension_reload_all.py tests/test_extension_dispatch_provenance.py \
+            tests/test_extension_freshness_cross_process.py tests/test_live_skill_permissions.py \
+            tests/test_skill_mcp.py tests/test_skill_mcp_rotation.py tests/test_extension_route_streaming.py \
+            tests/test_tracked_command_publication.py::test_script_payload_lease_follows_tracked_tree \
+            tests/test_work_domain_flows.py::test_managed_script_activation_reports_and_runs_a_ready_replacement \
+            tests/test_work_domain_flows.py::test_managed_script_keeps_a_marketplace_filename_outside_its_install_bucket \
+            tests/test_work_domain_flows.py::test_managed_script_runs_the_layout_of_an_activated_same_release \
+            tests/test_work_domain_flows.py::test_an_installed_script_skill_runs_from_its_verified_work_copy_with_dependencies_built_there \
+            tests/test_extension_reconcile_queue.py \
+            tests/test_live_conversation.py::test_active_call_reload_waits_and_owner_disable_cancels \
+            tests/test_boot_readiness.py::test_the_supervisor_start_waits_for_the_extensions_event_and_the_coordinator_sets_it \
+            tests/test_skill_starter.py::test_startup_classifies_the_data_root_before_the_builtin_startup_work \
+            tests/test_skill_source_tools.py::test_update_keep_records_the_skipped_release \
+            tests/test_skill_source_lifecycle.py::test_update_detection_replace_keep_and_stale_candidates \
+            tests/test_skill_source_lifecycle.py::test_a_failed_landing_restores_the_installed_release
+      - name: Relevant keyless contract floor
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          py=$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')
+          uv run --no-sync python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/qual5712-floor" -- "$py" -m pytest \
+            -p no:cacheprovider -ra --timeout=120 \
+            tests/test_contracts.py tests/test_gateway_parity.py tests/test_safety_policy.py \
+            tests/test_generated_inventories.py tests/test_docs_sync.py tests/test_domain_manifest.py \
+            tests/test_domain_report.py tests/test_architecture_facts.py tests/test_provider_contract_catalog.py
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: '22'
+      - name: Skill details, review warnings and secret forms
+        if: ${{ !cancelled() }}
+        run: node --test web/tests/{review_gate_card,secret_hitl,skill_review_history,skill_card_renderer,skill_findings_lazy,skills_page}.test.js
+      - name: Ruff F
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deps.outcome == 'success' }}
+        run: uv run --no-sync python -m ruff check . --select F
+      - name: Source domains
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deps.outcome == 'success' }}
+        run: uv run --no-sync python scripts/check_domains.py
+      - name: All eleven size checks against the product base
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deps.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ steps.subject.outputs.base }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: |
+          git cat-file -e "${OURO_SIZE_RATCHET_BASE_REF:?missing product base}^{commit}"
+          # The size tests skip four single-change checks on non-ouroboros pushes.
+          # The subject step proves the one-change geometry; select manual semantics for this process only.
+          GITHUB_EVENT_NAME=workflow_dispatch uv run --no-sync python -m pytest -o addopts= -p no:cacheprovider -q -ra -m size_ratchet \
+            --junitxml="$RUNNER_TEMP/qual5712-size.xml" \
+            tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+          uv run --no-sync python -c 'import sys, xml.etree.ElementTree as E; rows = E.parse(sys.argv[1]).findall(".//testcase"); bad = [r.get("name") for r in rows if any(x.tag in ("error", "failure", "skipped") for x in r)]; assert len(rows) == 11 and not bad, ("Expected eleven executed passing size checks", len(rows), bad)' \
+            "$RUNNER_TEMP/qual5712-size.xml"
+      - name: Keyless context gate
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deps.outcome == 'success' }}
+        timeout-minutes: 21
+        run: |
+          uv run --no-sync python scripts/context_gate.py --workers 2 --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/qual5712-context"
