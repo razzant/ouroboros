@@ -137,7 +137,7 @@ def test_twenty_accounts_layout_and_scoped_refresh(resources_ui, width, theme):
         assert panel.locator("[data-refresh-account]").bounding_box()["height"] == pytest.approx(control_h, abs=0.5)
     panel.scroll_into_view_if_needed()
     capture(page, f"resources-{width}-{theme}-expanded")
-    frame_section(panel.locator('.resource-reset-section'))
+    frame_section(panel.locator('.resource-reset-section:has([data-resource-reading="resets"])'))
     capture(page, f"resources-{width}-{theme}-reset-options")
     details = panel.locator('.resource-provenance')
     details.locator('summary').focus()
@@ -1338,6 +1338,9 @@ def test_more_stays_under_pointer_through_poll_and_close(more_ui, initial_budget
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    if not initial_budgets:
+        # Leave room for the credits section in the short panel before the budgets arrive.
+        page.set_viewport_size({"width": 1100, "height": 840})
     budgets(ui, initial_budgets)
     page.goto(ui["url"] + "/")
     for door in ('#primary-sidebar [data-nav-page="settings"]', '[data-settings-home] [data-settings-open="accounts"]',
