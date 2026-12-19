@@ -383,7 +383,7 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
-        "request_id": {"type": "string", "description": "Stable ask retry key, at most 128 characters. Reuse it with identical question fields after uncertain delivery. After its wait ends, use a new request_id to wait again. With a retained Presence source, asks go privately to Main and omitted keys deduplicate identical asks from that work. Other roots mint a new ask when the key is omitted."},
+        "request_id": {"type": "string", "description": "Root cards only, max 128 chars: reuse after uncertain delivery with identical fields; change key to wait again. Retained Presence asks go privately to Main, deduping identical asks from this work when key omitted; elsewhere omission mints a card. Parent mail ignores key: on ESCALATE_UNWRITTEN, check arrival before resending."},
         "action": {"type": "string", "enum": ["ask", "close"], "default": "ask", "description": (
             "ask (default) sends a question; close retires one, with quiz_id and a reason. Closure records "
             "my decision, never my human's approval.")},
@@ -757,7 +757,8 @@ def _escalate(
                 meta={"reason": exc.reason, "path": str(exc.path)},
             ))
         if not written:
-            return f"⚠️ ESCALATE_UNWRITTEN: the escalation to parent {parent_task_id} was not persisted."
+            return (f"⚠️ ESCALATE_UNWRITTEN: the mailbox write for parent {parent_task_id} was not confirmed; "
+                    "a new send may duplicate it. Check with the parent before resending; request_id only deduplicates cards.")
         return (f"OK: escalated to parent task {parent_task_id}; continuing under "
                 f"assumption: {payload['assumption']}"
                 + ("\n" + reply_instruction(reply_to) if reply_to else "")

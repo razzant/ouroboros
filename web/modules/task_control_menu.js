@@ -573,19 +573,25 @@ export async function requestHurry(taskId) {
 /**
  * The COMPLETE "Hurry up" flow both surfaces share (HQ1): submit the typed
  * control, acknowledge via LOCAL toast only — success, idempotent duplicate,
- * or a visible typed refusal (e.g. a pending cancel). Never a chat message.
+ * an unconfirmed acknowledgement, or a typed refusal (e.g. a pending cancel). Never a chat message.
  * @param {string} taskId
  * @returns {Promise<boolean>} whether the control was accepted
  */
-export async function hurryTaskAction(taskId) {
+export async function hurryTaskAction(taskId, { toast = showToast } = {}) {
     try {
         const ack = await requestHurry(taskId);
-        showToast(ack?.duplicate
+        if (ack?.ok !== true) throw new Error('Hurry acknowledgement missing');
+        toast(ack?.duplicate
             ? 'Hurry up: already accepted for this task.'
             : 'Hurry up: accepted — the task will speed up at the next boundary.', 'ok');
         return true;
     } catch (exc) {
-        showToast(`Hurry up: refused — ${exc?.message || exc}`, 'error');
+        const status = Number(exc?.status);
+        if ((status >= 400 && status < 500) || exc?.body?.reason_code === 'hurry_admission_failed') {
+            toast(`Hurry up: refused — ${exc?.message || exc}`, 'error');
+        } else {
+            toast('Hurry up was not confirmed. Choose Hurry up again to retry the same request.', 'warning');
+        }
         return false;
     }
 }

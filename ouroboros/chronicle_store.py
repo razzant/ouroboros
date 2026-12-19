@@ -79,7 +79,7 @@ from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIE
                                         acting_page_text, backfill_page_views, decode_record_page as _decode_record_page,
                                         store_page_view)
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
-                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
+                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, ChronicleWriteUnconfirmed, PublishResult, RecordRules,
                                        is_late_review_mark, mapping, offers, refuse)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
@@ -974,7 +974,7 @@ class ChronicleStore(RecordRules):
             active = self._state(db, "activation")
             if active:
                 return PublishResult(True, "unchanged", self._get(db, active["id"]) or active)
-        prepared, identities = [], {}
+        identities = {}
         for supplied in records:
             record = json.loads(_json(supplied))
             record["id"] = str(record.get("id") or uuid.uuid4().hex)
@@ -987,32 +987,32 @@ class ChronicleStore(RecordRules):
             if old_record is not None and old_record != record:
                 return refuse("invalid", "identity collision: this id already holds a different record",
                               conflict_ids=(record["id"],))
-            if record["id"] not in identities:
-                prepared.append(record)
-                identities[record["id"]] = record
-        new = [r for r in prepared if not db.execute("SELECT 1 FROM records WHERE id=?", (r["id"],)).fetchone()]
+            identities.setdefault(record["id"], record)
+        new = [r for r in identities.values() if not db.execute("SELECT 1 FROM records WHERE id=?", (r["id"],)).fetchone()]
         scan = self._state(db, "scan", {})
-        changed = scan_state is not None and {**scan, **scan_state} != scan
-        last = prepared[-1] if prepared else None
-        if not new and not changed:
+        last = next(reversed(identities.values()), None)
+        if not new and (scan_state is None or {**scan, **scan_state} == scan):
             return PublishResult(True, "unchanged", self._get(db, last["id"]) if last else None)
         if not db.in_transaction:  # lock-free readers drain BEFORE the authority append: busy refuses here, not after it
             db.execute("BEGIN EXCLUSIVE")
-        refusal = pre() if pre is not None and new else None
-        if refusal is None:
-            refusal = self._trial(db, new, quotes_verified)
+        refusal = (pre() if pre is not None and new else None) or self._trial(db, new, quotes_verified)
         if refusal is not None:
             return refusal
-        tx = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}
-        if not append_jsonl(self.log_path, tx, ensure_record_boundary=True, require_lock=True):
-            raise OSError("chronicle transaction append failed")
-        with self.log_path.open("ab") as stream:
-            os.fsync(stream.fileno())
-        self._project(db, tx)
-        self._set_state(db, "offset", self.log_path.stat().st_size)
-        db.commit()
-        saved = self._get(db, last["id"]) if last else None
-        head = self._head(db, saved["room_id"]) if saved and saved["kind"] in HEAD_KINDS else None
+        tx, outcome = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}, {}
+        try:
+            if not append_jsonl(self.log_path, tx, ensure_record_boundary=True, require_lock=True, outcome=outcome):
+                raise OSError("chronicle transaction append failed")
+            with self.log_path.open("ab") as stream:
+                os.fsync(stream.fileno())
+            self._project(db, tx)
+            self._set_state(db, "offset", self.log_path.stat().st_size)
+            db.commit()
+            saved = self._get(db, last["id"]) if last else None
+            head = self._head(db, saved["room_id"]) if saved and saved["kind"] in HEAD_KINDS else None
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            if outcome.get("write_attempted"):
+                raise ChronicleWriteUnconfirmed(new) from exc
+            raise
         revision = saved["id"] if saved and saved["kind"] in CORRECTABLE | {"correction"} else None
         return PublishResult(True, "saved", saved, current_revision=revision, current_head=head)
 

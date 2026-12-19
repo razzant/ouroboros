@@ -821,7 +821,7 @@ def _arm_owner_stop_episode(
         return request_finalization_grace(
             pathlib.Path(task_drive), task_id, REASON_OWNER_REQUESTED_FINALIZATION,
             chat_id=chat_id, stamp=int(_requested_ts(intent) or now),
-            control_msg_id=control_id, control_text=control_text, task=task,
+            control_msg_id=control_id, control_text=control_text, task=task, once=True,
             toast=(f"⏳ {text}", said),
         )
 

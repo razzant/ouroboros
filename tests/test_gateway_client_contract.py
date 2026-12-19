@@ -378,6 +378,8 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
         "role": {"type": "string"}, "tokens": {"type": "integer"}, "limited_by_account": {"type": "boolean"}}
     assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
+    assert set(by_token["POST /api/decisions"]["responses"]["503"]["schemas"]) == {"DecisionResponse", "ErrorResponse"}
+    assert {"decision_id", "state", "error", "reason"} <= document["schemas"]["DecisionResponse"]["properties"].keys()
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
     [schedule_request] = by_token["POST /api/schedules"]["request"]["schemas"]
     schedule = document["schemas"][schedule_request]
@@ -388,6 +390,13 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
         assert fields[field] == {"anyOf": [{"type": kind}, {"type": "null"}]}, field
     for field in ("text", "description"):
         assert fields[field] == {"type": "string"}, field
+    [schedule_conflict] = by_token["POST /api/schedules"]["responses"]["409"]["schemas"]
+    refusal = document["schemas"][schedule_conflict]
+    assert refusal["required"] == ["error"] and refusal["properties"] == {
+        "error": {"type": "string"}, "audit": {"enum": ["unconfirmed", "not_written"]},
+        "operation_id": {"type": "string"}, "adopted": {"type": "boolean"},
+        "adoption_audit": {"type": "string"}, "adoption_operation_id": {"type": "string"},
+    }
     assert by_token["GET /api/extensions/{skill}/module/{entry:path}"]["path_params"] == ["skill", "entry"]
     assert all(entry["typed"] for entry in document["http"]), "every indexed route publishes its shapes"
     assert by_token["GET /api/reset"]["responses"]["200"]["schemas"] == ["ResetResponse"]

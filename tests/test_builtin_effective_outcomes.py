@@ -91,7 +91,7 @@ def test_send_links_actual_validation_and_delivery_boundary(invoke, monkeypatch,
 
 
 @pytest.mark.parametrize("parent_alive", [False, True])
-def test_escalation_dead_end_differs_from_failed_persistence(invoke, monkeypatch, parent_alive):
+def test_escalation_dead_end_differs_from_unconfirmed_write(invoke, monkeypatch, parent_alive):
     invoke.ctx.task_id = "child"
     invoke.ctx.task_metadata = {"parent_task_id": "parent", "delegation_role": "subagent"}
     monkeypatch.setattr("ouroboros.task_status.load_effective_task_result", lambda *a: {"status": "running" if parent_alive else "completed"})
@@ -104,6 +104,34 @@ def test_escalation_dead_end_differs_from_failed_persistence(invoke, monkeypatch
     assert result.code == ("TOOL_ERROR" if parent_alive else "LEGACY_UNAVAILABLE")
     assert len(attempted) == int(parent_alive)
     assert "operation_outcome" not in result.meta
+    if parent_alive:
+        assert result.text.startswith("⚠️ ESCALATE_UNWRITTEN:") and "write" in result.text
+        assert "was not confirmed" in result.text and "a new send may duplicate it" in result.text
+    else:
+        assert result.text.startswith("⚠️ ESCALATE_PARENT_SETTLED:")
+
+
+def test_forward_to_worker_does_not_report_delivery_when_confirmation_is_lost(invoke, monkeypatch):
+    from ouroboros import owner_mailbox
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+
+    invoke.ctx.task_id = "parent"
+    drive = invoke.ctx.drive_root
+    write_task_result(drive, "child", STATUS_RUNNING, parent_task_id="parent", root_task_id="parent", result="running")
+    real_write = owner_mailbox.write_task_message
+
+    def write_without_confirmation(*args, **kwargs):
+        assert real_write(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(owner_mailbox, "write_task_message", write_without_confirmation)
+    result = invoke.registered("forward_to_worker", {"task_id": "child", "message": "one message"})
+    assert (result.status, result.code) == ("error", "TOOL_ERROR")
+    assert result.text.startswith("⚠️ TASK_MESSAGE_UNWRITTEN:")
+    assert "was not confirmed" in result.text and "Check whether it arrived before resending" in result.text
+    assert "a new send may duplicate it" in result.text
+    [row] = owner_mailbox.drain_owner_entries(drive, "child")
+    assert row["text"] == "one message"
 
 
 @pytest.mark.parametrize("executor", [False, True])

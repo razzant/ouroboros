@@ -355,9 +355,13 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "recipient is not confirmed, is refused (409) inside the task document's write before anything changes; "
         "gateway/task_model.py and supervisor/events_mind_controls.py return it to the asker; never a task terminal",
     ),
+    "hurry_admission_failed": (
+        False,
+        "gateway/task_hurry.py: could not establish admission (503); no control attempted, never a task terminal",
+    ),
     "mailbox_write_failed": (
         False,
-        "gateway/task_hurry.py fail-closed hurry ingress refusal (503); never a task terminal",
+        "gateway/task_hurry.py: mailbox delivery unconfirmed (503); the task can still receive the control",
     ),
     # Request-wire reasons describe a physical candidate adjustment inside one
     # LLM call. They are emitted in usage.request_wire, not as the root task's

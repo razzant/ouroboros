@@ -252,6 +252,83 @@ def test_no_speculative_release_and_existing_first_cause_does_not_hide_stop(worl
     assert row(root, registered['id'])['followup_hold']
 
 
+@pytest.mark.parametrize(('action', 'phase', 'fresh_stop', 'attempted', 'changed'), [
+    ('restore', 'intent', False, False, False),
+    ('restore', 'intent', False, True, False),
+    ('hold', 'intent', True, True, False),
+    ('hold', 'outcome', True, True, True),
+    ('restore', 'intent', True, True, True),
+])
+def test_exact_restore_reports_the_failed_audit_and_preserves_the_hold(
+        world, monkeypatch, action, phase, fresh_stop, attempted, changed):
+    from ouroboros import utils
+    from tests._schedule_inputs import _events
+
+    _, root, pending = world
+    sid = register(world)['id']
+    stop(root)
+    queue.check_scheduled_tasks()
+    original = row(root, sid)
+    original_hold = original['followup_hold']['hold_id']
+    path = root / 'state/scheduled_tasks.json'
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    if fresh_stop:
+        # A second Stop changes live authority while Activity still offers the old ID.
+        stop(root)
+    audit = utils.append_jsonl
+    faults = []
+
+    def lose_audit_receipt(target, event, **kwargs):
+        if (event.get('type'), event.get('action'), event.get('phase')) != ('schedule_mutation', action, phase):
+            return audit(target, event, **kwargs)
+        faults.append(event)
+        if attempted:
+            assert audit(target, event, **kwargs)  # A complete row may already be visible.
+        return False
+
+    with _gateway(root) as client:
+        def post(hold_id):
+            response = client.post(f'/api/schedules/{sid}/action', json={
+                'action': 'restore', 'reason': 'Review this hold', 'expected_hold_id': hold_id,
+            })
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(utils, 'append_jsonl', lose_audit_receipt)
+            receipt = post(original_hold)
+        [failed_event] = faults  # No replay of a possibly landed append.
+        assert receipt['status'] == 'audit_unavailable' and receipt['ok'] is False
+        assert receipt['changed'] is changed and 'release was not applied' in receipt['detail']
+        assert receipt['audit'] == ('incomplete' if phase == 'outcome' else 'unconfirmed' if attempted else 'not_written')
+        recorded = [e for e in _events(root) if e.get('operation_id') == failed_event['operation_id']]
+        if attempted:
+            assert receipt['operation_id'] == failed_event['operation_id'] and failed_event in recorded
+        else:
+            assert 'operation_id' not in receipt and recorded == []
+        saved = row(root, sid)
+        assert not saved.get('followup_released') and pending == []
+        assert (saved['followup_hold']['hold_id'] != original_hold) is changed
+        assert receipt['schedule']['followup_hold'] == saved['followup_hold']
+        if changed:
+            assert 'restriction refresh was saved' in receipt['detail']
+        else:
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+        # After the write fault clears, a fresh Activity observation supplies the current hold ID.
+        queue.check_scheduled_tasks()
+        [listed] = client.get('/api/schedules').json()['tasks']
+        assert listed['hold_persisted']
+        restored = post(listed['followup_hold']['hold_id'])
+    assert restored['ok'] and restored['status'] == 'hold_released' and restored['audit'] == 'recorded'
+    assert restored['operation_id'] != failed_event['operation_id']
+    assert [e['phase'] for e in _events(root) if e.get('operation_id') == restored['operation_id']] == ['intent', 'outcome']
+    after = row(root, sid)
+    assert 'followup_hold' not in after
+    for key in ('enabled', 'task', 'followup_origin', 'followup_relation'):
+        assert after[key] == original[key]
+
+
 def test_failed_hold_persistence_and_restore_outcome_audit_are_honest(world, monkeypatch):
     _, root, pending = world
     registered = register(world)
@@ -265,8 +342,14 @@ def test_failed_hold_persistence_and_restore_outcome_audit_are_honest(world, mon
     held = row(root, registered['id'])['followup_hold']['hold_id']
     audit = schedules._audit_schedule_mutation
     monkeypatch.setattr(schedules, '_audit_schedule_mutation', lambda **kw: False if kw['phase'] == 'outcome' else audit(**kw))
-    result = restore(root, registered['id'], held)
+    response = _gateway(root).post(f"/api/schedules/{registered['id']}/action", json={
+        'action': 'restore', 'reason': 'Review this hold', 'expected_hold_id': held,
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
     assert result['changed'] and result['status'] == 'changed_audit_incomplete' and not result['ok']
+    assert result['audit'] == 'incomplete' and result['operation_id']
+    assert 'Exact future hold released' in result['detail'] and 'outcome was not confirmed' in result['detail']
     assert not row(root, registered['id']).get('followup_hold')
 
 

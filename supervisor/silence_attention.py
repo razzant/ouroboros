@@ -178,7 +178,7 @@ def _publish(queue, task_id, meta, key) -> None:
         text = _mail_text(fact)
         if not fact.get("self_delivered"):
             fact["self_delivered"] = write_task_message(queue._task_drive_for_task(task, task_id), text,
-                task_id, source_task_id="", provenance="system", msg_id="silence:" + fact["episode_id"])
+                task_id, source_task_id="", provenance="system", msg_id="silence:" + fact["episode_id"], once=True)
         with queue._queue_lock:
             current = meta.get("silence_attention") or {}
             if queue.RUNNING.get(task_id) is not meta or current.get("episode_id") != fact["episode_id"]:
@@ -196,7 +196,7 @@ def _publish(queue, task_id, meta, key) -> None:
                         parent_id, source_task_id=task_id, provenance="system",
                         work_attention={"kind": "silence", "task_id": task_id,
                                         "waiting_for_task_id": waited_task, "episode_id": fact["episode_id"]},
-                        msg_id="silence-parent:" + fact["episode_id"]):
+                        msg_id="silence-parent:" + fact["episode_id"], once=True):
                     fact["parent_delivered"] = True
         if fact != saved:
             _save(queue, task_id, fact)

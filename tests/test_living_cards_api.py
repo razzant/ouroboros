@@ -297,6 +297,21 @@ def test_a_once_press_that_lost_to_an_owed_winner_says_so(tmp_path, decide):
     assert later.json()["winner"]["request_id"] == "r1"
 
 
+def test_once_loser_can_distinguish_a_pinned_winner_from_an_ordinary_retry(tmp_path, decide):
+    from ouroboros.card_store import pin_mailbox_delivery, record_submission
+
+    card_id = _component_card(tmp_path)["card_id"]
+    record_submission(tmp_path, card_id, request_id="first", action_id="dates", label="Submit",
+                      revision=1, values={"from": "Mon"}, once=True)
+    assert pin_mailbox_delivery(tmp_path, card_id, "first", recipient="task-1", drive=tmp_path)
+    later = decide({"request_id": "second", "revision": 1, "decision_id": f"card:{card_id}:dates"})
+    assert later.status_code == 409
+    winner = later.json()["winner"]
+    assert winner == {"request_id": "first", "at": winner["at"], "delivery": "owed",
+                      "reason_code": "mailbox_write_unconfirmed"}
+    assert not _mail(tmp_path)
+
+
 def test_the_summary_names_each_press_by_its_request(tmp_path, decide):
     from ouroboros.card_store import submissions_summary
 
@@ -366,10 +381,10 @@ def test_a_paused_authors_press_waits_in_its_mailbox_until_it_reads_it(tmp_path,
     [state] = [frame for frame in frames if frame.get("type") == "card_state"]
     assert state["submissions_summary"][0]["delivery"] == "delivered" and "reason_code" not in state["submissions_summary"][0]
     assert "reason_code" not in _post(app, press).json()
-    # The other direction: a press while its author reads mail never waits, and its read needs no receipt.
+    # A press while its author reads mail has no wait. Its read can settle a racing delivery marker too.
     reading = _post(app, {**press, "request_id": "r2"})
     assert reading.status_code == 200 and "reason_code" not in reading.json()
-    assert "card_delivery" not in _mail(tmp_path, "asker")[-1]
+    assert _mail(tmp_path, "asker")[-1]["card_delivery"]["request_id"] == "r2"
 
 
 @pytest.mark.parametrize("hold", ["", "restart_hold", "owner_pause"])
@@ -413,6 +428,43 @@ def test_a_read_before_the_wait_is_recorded_never_brings_the_wait_back(tmp_path,
     assert response.status_code == 200 and response.json()["delivery"] == "delivered", response.text
     assert "reason_code" not in response.json()
     assert "reason_code" not in submissions_summary(load_card(tmp_path, card["card_id"]))[0]
+
+
+def test_concurrent_recovery_cannot_forward_between_mailbox_write_and_card_delivery_mark(tmp_path, monkeypatch, decide):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ouroboros import card_store
+
+    card = _component_card(tmp_path)
+    decision_id = f"card:{card['card_id']}:book"
+    press = {"request_id": "r1", "revision": 1, "decision_id": decision_id}
+    at_mark, release = Event(), Event()
+    mark = card_store.mark_delivery
+
+    def wait_for_recovery(*args, **kwargs):
+        if args[3] == "delivered":
+            at_mark.set()
+            assert release.wait(15)
+        return mark(*args, **kwargs)
+
+    monkeypatch.setattr(card_store, "mark_delivery", wait_for_recovery)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(decide, press)
+        try:
+            assert at_mark.wait(15)
+            decide.state["live"] = False
+            reply = decide({"decision_id": decision_id, "request_id": "r1", "recover": True})
+            assert reply.status_code == 202 and reply.json()["delivery"] == "owed"
+            assert "mailbox_target" not in reply.json() and str(tmp_path) not in reply.text
+            [entry] = card_store.submissions_summary(load_card(tmp_path, card["card_id"]))
+            assert set(entry) == {"action_id", "label", "at", "delivery", "request_id", "reason_code"}
+            assert decide.bridge._inbox.empty() and len(_mail(tmp_path)) == 1
+        finally:
+            release.set()
+        assert first.result(timeout=15).json()["delivery"] == "delivered"
+    assert decide({"decision_id": decision_id, "request_id": "r1", "recover": True}).json()["delivery"] == "delivered"
+    assert decide.bridge._inbox.empty() and len(_mail(tmp_path)) == 1
 
 
 # --- the card_input mailbox kind ---------------------------------------------------------------

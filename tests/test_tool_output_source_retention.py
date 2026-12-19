@@ -535,8 +535,9 @@ def test_a_stopped_check_whose_receipt_cannot_be_written_still_names_its_address
     monkeypatch.setattr(shell, "_tracked_subprocess_run", stopped)
     monkeypatch.setattr(verify, "append_verification_receipt", lambda *_a, **_k: False)
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
-    # No receipt was recorded and the call says so; the source the host already verified is still named, not a rerun offered.
-    assert "TOOL_ERROR (verify_and_record): receipt_custody_failed" in content and "Do not treat this verification as attested" in content
+    # Receipt custody is unconfirmed; the already captured output remains available without rerunning the check.
+    assert "TOOL_ERROR (verify_and_record): receipt_custody_failed" in content
+    assert "receipt write was not confirmed" in content and "check the receipt log" in content
     assert _receipts(registry) == []
     path = re.search(r"path='([^']+)'", content).group(1)
     assert TAIL_LINE in registry.execute("read_file", _reader_args(content, path)) and "again" not in content.split("Observed result:")[0]

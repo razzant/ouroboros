@@ -151,13 +151,35 @@ def test_note_edit_preserves_authorship_and_changes_written_time(root):
 
 def test_audit_failure_blocks_intent_but_discloses_lost_outcome(root, monkeypatch):
     before = (root / "state/scheduled_tasks.json").read_bytes()
-    monkeypatch.setattr(lifecycle, "_audit_schedule_mutation", lambda **kw: False)
-    assert patch(root, {"name": "Changed"})["status"] == "audit_unavailable"
+    monkeypatch.setattr(store, "_audit_schedule_mutation", lambda **kw: False)
+    refused = patch(root, {"name": "Changed"})
+    assert refused["status"] == "audit_unavailable" and refused["audit"] == "not_written"
+    assert "operation_id" not in refused and not refused["changed"]
     assert (root / "state/scheduled_tasks.json").read_bytes() == before
-    monkeypatch.setattr(lifecycle, "_audit_schedule_mutation", lambda **kw: kw["phase"] == "intent")
+    monkeypatch.setattr(store, "_audit_schedule_mutation", lambda **kw: kw["phase"] == "intent")
     reply = patch(root, {"name": "Changed"})
     assert reply["status"] == "updated" and reply["audit"] == "incomplete"
     assert _rows(root)[0]["name"] == "Changed"
+
+
+def test_patch_refusal_names_a_readable_intent_with_an_unconfirmed_receipt(root, monkeypatch):
+    from ouroboros import utils
+
+    path = root / "state/scheduled_tasks.json"
+    before = path.read_bytes()
+    append = utils.append_jsonl
+
+    def lose_receipt(target, row, **kwargs):
+        assert append(target, row, **kwargs)
+        return False
+
+    monkeypatch.setattr(utils, "append_jsonl", lose_receipt)
+    refused = patch(root, {"name": "Changed"})
+    [intent] = _events(root)
+    assert (refused["ok"], refused["changed"], refused["status"], refused["audit"]) == (
+        False, False, "audit_unavailable", "unconfirmed")
+    assert intent["phase"] == "intent" and refused["operation_id"] == intent["operation_id"]
+    assert path.read_bytes() == before
 
 
 def test_corrupt_store_and_lock_timeout_are_typed(root, monkeypatch):

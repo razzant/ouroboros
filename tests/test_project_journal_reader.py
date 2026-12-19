@@ -419,6 +419,35 @@ def test_a_write_that_failed_past_its_row_is_to_be_looked_at_before_it_is_repeat
     assert _rows(_read(actor)) == [0, 1]
 
 
+def test_a_journal_close_error_reports_an_unconfirmed_but_readable_row(actor, monkeypatch):
+    from ouroboros import utils
+
+    path = _append("journal", 0)
+    target_fds, touches = set(), []
+    real_close, real_write = os.close, utils._write_fd_fully
+
+    def record_write(fd, data, target):
+        real_write(fd, data, target)
+        if target == path:
+            target_fds.add(fd)
+
+    def fail_after_close(fd):
+        real_close(fd)
+        if fd in target_fds:
+            target_fds.remove(fd)
+            raise OSError(errno.EIO, "close confirmation lost")
+
+    monkeypatch.setattr("ouroboros.projects_registry.touch_project", lambda _root, project: touches.append(project))
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_write_fd_fully", record_write)
+        patch.setattr(os, "close", fail_after_close)
+        answer = project_journal._journal_write(actor, "note", "row-0001")
+    assert answer.startswith("⚠️ TOOL_ERROR (journal_write): ") and "journal_read(project_id='mine')" in answer
+    assert touches == [] and _rows(_read(actor)) == [0, 1]
+    assert project_journal.append_journal_milestone("mine", "done", "row-0002") is True
+    assert touches == ["mine"] and _rows(_read(actor)) == [0, 1, 2]
+
+
 def test_a_writer_kept_from_the_log_lock_appends_nothing_and_says_so(actor, monkeypatch, caplog):
     """Both writers wait for the log's append lock and append nothing without it, so a writer stalled inside its row
     never gets another row in its middle; the automatic milestone is refused in the log, never by raising."""

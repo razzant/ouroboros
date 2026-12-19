@@ -209,6 +209,22 @@ def recorded_review_slot(request: Any, slot: Any, operation_id: str, binding: An
     return slot
 
 
+def keep_append_facts(actor: Any, *holders: Any) -> Any:
+    """``actor`` keeps what its own operation's saved rows or actors recorded of that operation's
+    ``review_model_error`` append (#1578, #5691), and nothing of another operation. What was recorded
+    while the outcome was still open does not cover a terminal outcome read later: that one is written."""
+    unsettled = ("in_flight", "pending_dispatch", "custody_lost")
+    for held in holders:
+        facts = held if isinstance(held, dict) else vars(held) if held is not None else {}
+        if not actor.operation_id or str(facts.get("operation_id") or "") != actor.operation_id or (
+                facts.get("operation_state") in unsettled and actor.operation_state not in unsettled):
+            continue
+        for key in ("error_event_logged", "error_event_unconfirmed"):
+            if facts.get(key) is True:
+                setattr(actor, key, True)
+    return actor
+
+
 def recorded_invocation_tokens(row: dict) -> set:
     """Every pending invocation token a frozen seat row recorded (row, usage, binding)."""
     return {str(value) for value in (

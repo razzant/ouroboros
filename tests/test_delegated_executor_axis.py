@@ -560,3 +560,26 @@ def test_subscription_window_exhausted_beacon_wakes_the_waiting_parent(tmp_path,
     _record_executor_resolution(child_logs, {"id": "childbeacon2", "parent_task_id": "parentroot1",
                                              "root_task_id": "parentroot1"}, healthy)
     assert len(ledger_mod.tree_ledger_attention_after("parentroot1", "")) == 1
+
+
+@pytest.mark.parametrize("kind", ["note", "delegation_constraint"])
+def test_tree_ledger_writers_separate_a_torn_tail(tmp_path, kind):
+    from ouroboros import task_tree_ledger as ledger
+
+    root_id, child_id = "parentroot1", "childbeacon1"
+    path = ledger.tree_ledger_path(root_id, data_root=tmp_path)
+    path.parent.mkdir(parents=True)
+    prefix = b'{"text":"old"}\n{"text":"torn'
+    path.write_bytes(prefix)
+
+    if kind == "note":
+        assert ledger.tree_ledger_append(root_id, kind, "fresh", task_id=child_id,
+                                         data_root=tmp_path).startswith("OK:")
+    else:
+        assert ledger.record_subscription_window_exhausted(root_id, child_task_id=child_id,
+                                                           data_root=tmp_path)
+
+    raw = path.read_bytes()
+    assert raw.startswith(prefix + b"\n") and raw.endswith(b"\n")
+    row = json.loads(raw[len(prefix) + 1:])
+    assert (row["kind"], row["task_id"]) == (kind, child_id)

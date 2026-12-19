@@ -416,8 +416,8 @@ def _preserve_service_log(owner, path, stamp, *, event_type) -> tuple[pathlib.Pa
     if not append_jsonl(owner / "logs" / "events.jsonl", {
         "ts": utc_now_iso(), "type": event_type, "task_id": path.parent.name,
         "name": name, "launch_id": launch_id, "private_log": measured,
-    }):
-        raise OSError("service log transfer receipt was not recorded")
+    }, ensure_record_boundary=True, require_lock=True, record_integrity=True):
+        raise OSError("service log transfer receipt could not be confirmed")
     return copy, copied
 
 

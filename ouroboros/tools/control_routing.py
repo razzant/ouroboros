@@ -941,6 +941,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
     every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
+    from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
     from ouroboros.memory_coverage import NotShown
     from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
@@ -962,6 +963,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         return f" No page: nothing open in its room was shown to me whole or read.{_left_open(exc.left)}"
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
+    except ChronicleWriteUnconfirmed as exc:
+        return f" The closure stands. {exc} Record ids: {', '.join(exc.record_ids)}."
     except Exception as exc:  # a store refusal path or an unreadable room never undoes the closure
         log.warning("Project closure page not written", exc_info=True)
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."

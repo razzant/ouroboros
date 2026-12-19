@@ -19,7 +19,7 @@ import pathlib
 import re
 import stat
 import time
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional
 
 try:
     from typing import TypedDict
@@ -334,6 +334,14 @@ class KeptServiceStopRequest(TypedDict):
     reason: str
 
 
+class KeptServiceOutputs(TypedDict, total=False):
+    task_id: str
+    state: Literal["captured", "incomplete", "none_declared", "unavailable", "not_attempted"]
+    registered: bool
+    receipt: Literal["recorded", "unconfirmed"]  # output journal, separate from file capture and stop
+    detail: str
+
+
 class KeptServiceStopResponse(TypedDict, total=False):
     """The receipt of one stop of one kept launch. ``outcome``: ``stopped`` (a fresh read after the stop finds none of
     its processes), ``not_confirmed`` (some are still alive or unverified; the stop stays recorded and the next start
@@ -346,9 +354,9 @@ class KeptServiceStopResponse(TypedDict, total=False):
     captured into the starting task's artifact store, never the stopper's: ``state`` ``captured``, ``incomplete``
     (its declaration stays: a later stop of the same id retries the capture), ``none_declared``, ``unavailable`` (no
     declaration was recorded: nothing captured) or ``not_attempted`` (its stop is not confirmed; its declaration
-    stays). A ``not_found`` launch whose declaration is still unconsumed (an earlier capture was incomplete or not
-    attempted, or it ended by itself) has it captured then. ``ok`` is True only when the launch is confirmed ended and
-    its outputs are ``captured`` or ``none_declared``."""
+    stays). A ``not_found`` launch whose declaration still names owed outputs offers another capture. An unconfirmed
+    output receipt keeps the declaration even if the files were captured. ``ok`` requires a confirmed end and either
+    ``none_declared`` or ``captured`` with a recorded receipt."""
 
     ok: bool  # a not_found capture-only retry counts as ended
     outcome: str
@@ -360,7 +368,7 @@ class KeptServiceStopResponse(TypedDict, total=False):
     detail: str
     log_path: str
     stopped_at: str
-    outputs: Dict[str, Any]  # {task_id, state, detail}
+    outputs: KeptServiceOutputs
 
 
 def _kept_row(row: Dict[str, Any]) -> bool:
@@ -769,9 +777,7 @@ def stop_kept_service(drive_root: Any, launch_id: str, *, reason: str, actor: st
         receipt.update(task_id=pending[1], outcome="not_found",
                        outputs=capture_kept_service_outputs(pending[0], pending[1], launch_id, actor=actor,
                                                             reason=reason),
-                       detail="no process of this launch is running; nothing was signalled; no capture had consumed "
-                              "its output declaration, so its declared outputs were captured now (see outputs)")
-        receipt["ok"] = receipt["outputs"]["state"] in ("captured", "none_declared")
+                       detail="no process of this launch is running; nothing was signalled; see the output capture result")
     elif match is None:
         receipt.update(outcome="not_found", detail="no kept service with this launch id is running; nothing was signalled")
     else:
@@ -798,11 +804,16 @@ def stop_kept_service(drive_root: Any, launch_id: str, *, reason: str, actor: st
         else:
             receipt["outputs"] = capture_kept_service_outputs(drive, item["task_id"], launch_id, actor=actor,
                                                               reason=reason)
-            receipt.update(ok=receipt["outputs"]["state"] in ("captured", "none_declared"), outcome="stopped",
-                           detail="no process of this launch is running; its log is kept for retention")
+            receipt.update(outcome="stopped", detail="no process of this launch is running; its log is kept for retention")
+    outputs = receipt.get("outputs", {})
+    receipt["ok"] = outputs.get("state") == "none_declared" or (
+        outputs.get("state") == "captured" and outputs.get("receipt") == "recorded")
     try:
-        append_jsonl(root / "logs" / "events.jsonl", {"ts": receipt["stopped_at"], "type": "kept_service_stop",
-                                                       **{key: value for key, value in receipt.items() if key != "ok"}})
+        append_jsonl(
+            root / "logs" / "events.jsonl", {"ts": receipt["stopped_at"], "type": "kept_service_stop",
+                                              **{key: value for key, value in receipt.items() if key != "ok"}},
+            ensure_record_boundary=True, require_lock=True,
+        )
     except Exception:
         log.warning("kept service stop of %s is not recorded in events", launch_id, exc_info=True)
     return receipt

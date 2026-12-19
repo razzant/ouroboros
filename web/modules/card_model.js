@@ -90,7 +90,7 @@ const REFUSAL_WORDS = Object.freeze({
     model_action_state: 'This work\'s model or fallback changed before your choice landed. Check the current model and try again.',
     model_recents_pending: 'Your choice is saved, but the list of recent models could not be updated yet.',
     model_queue_publish_failed: 'Your choice is saved, but the queue could not be updated yet.',
-    model_wake_failed: 'Your choice is saved, but the work could not be told yet.',
+    model_wake_failed: 'Your choice is saved. Delivery to the work is not confirmed.',
 });
 // How many recent models the sheet offers under Main and the pinned ones.
 const RECENT_ROWS = 3;
@@ -127,7 +127,8 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
-    return { words: known ? tr(`model.refused.${code}`, known) : String(error?.message || error || ''),
+    const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
+    return { words: known ? tr(key, known) : String(error?.message || error || ''),
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {

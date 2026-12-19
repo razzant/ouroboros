@@ -209,7 +209,12 @@ def tree_ledger_append(
     allow_constraint_override: bool = False,
     allow_child_result_disposition: bool = False,
     data_root: pathlib.Path | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> str:
+    """Keep the text ABI; ``outcome['state']`` separates invalid input, no write,
+    an unconfirmed write attempt and a confirmed append."""
+    if outcome is not None:
+        outcome.update(state="invalid", write_attempted=False)
     try:
         rid = validate_task_id(root_id)
     except ValueError:
@@ -307,7 +312,6 @@ def tree_ledger_append(
             )
     except OSError:
         pass
-    path.parent.mkdir(parents=True, exist_ok=True)
     attention = bool(needs_parent_attention) or kind_norm in ATTENTION_KINDS
     row = {
         "ts": utc_now_iso(),
@@ -320,17 +324,21 @@ def tree_ledger_append(
     if payload_out:
         row["payload"] = payload_out
     try:
-        written = append_jsonl(path, row)
+        written = append_jsonl(path, row, ensure_record_boundary=True, require_lock=True, outcome=outcome)
         if written:
             from ouroboros.maintenance_retirement import artifact_changed
             artifact_changed(path.parent.parent.parent)
     except Exception:
         log.warning("Failed to append task-tree ledger row for %s", rid, exc_info=True)
         written = False
+    if outcome is not None:
+        outcome["state"] = "confirmed" if written else (
+            "unconfirmed" if outcome["write_attempted"] else "not_written"
+        )
     if not written:
         return (
-            "⚠️ TREE_LEDGER_WRITE_FAILED: the task-tree ledger row was not "
-            "durably appended; no success acknowledgement was issued."
+            "⚠️ TREE_LEDGER_WRITE_FAILED: the task-tree ledger append was not confirmed. "
+            "Check the ledger before repeating it."
         )
     return f"OK: task-tree ledger[{rid}] += {kind_norm} entry ({len(body)} chars)."
 
@@ -394,7 +402,7 @@ def record_subscription_window_exhausted(
     try:
         path = tree_ledger_path(rid, data_root=data_root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        written = bool(append_jsonl(path, row))
+        written = append_jsonl(path, row, ensure_record_boundary=True, require_lock=True)
         if written:
             from ouroboros.maintenance_retirement import artifact_changed
             artifact_changed(path.parent.parent.parent)

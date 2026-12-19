@@ -138,6 +138,10 @@ class _UnarmedFrames:
     def __init__(self, inner: Any) -> None:
         self._inner = inner
 
+    @property
+    def bus_available(self) -> bool:
+        return self._inner is not None
+
     def put(self, item: Any, *args: Any, **kwargs: Any) -> None:
         kind = item.get("type") if isinstance(item, dict) else None
         if kind in ("presence_turn_initial", "presence_turn_settled"):
@@ -557,24 +561,35 @@ def stop_direct_chat_turn(task_id: str, turn: Dict[str, Any], *, deliver: bool =
     if turn.get("stop_control_msg_id"):
         return DIRECT_TURN_STOP_LIVE if workers.direct_chat_turn(task_id) is not None else DIRECT_TURN_STOP_ENDED
 
+    armed_here = False
+
     def _write_control(live_turn: Dict[str, Any]) -> str:
+        nonlocal armed_here
+        # A second caller may have captured the old record before the first arm.
+        if live_turn.get("stop_control_msg_id"):
+            return ""
         # The canonical drive: an inline turn runs on the main data root, and
         # its loop drains that root's owner mailbox (the same root custody
         # settles the intent on).
         from ouroboros.host_notice import phrase
         text, said = phrase("finalization_grace", "The owner stopped chat turn {task_id}; it ends at its next "
                             "step without further work.", task_id=task_id)
-        return request_finalization_grace(
+        control_id = request_finalization_grace(
             pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
             chat_id=int(live_turn.get("chat_id") or 0), stamp=int(time.time()),
+            control_msg_id=f"inline-stop:{task_id}", once=True,
             toast=(f"⏹ {text}", said),
             quiet=not deliver,
         )
+        armed_here = bool(control_id)
+        return control_id
 
     # Atomic against the turn's own completion (its admission lock): a turn
     # that ended first gets no control and no toast.
     if workers.arm_direct_chat_turn(task_id, _write_control) is None:
         return DIRECT_TURN_STOP_GONE
+    if not armed_here:
+        return DIRECT_TURN_STOP_LIVE  # a custody sweep can observe exit or retry the same arm
     deadline = time.monotonic() + float(get_direct_turn_stop_wait_sec())
     while workers.direct_chat_turn(task_id) is not None and time.monotonic() < deadline:
         time.sleep(0.1)

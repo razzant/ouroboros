@@ -304,6 +304,10 @@ class TurnEventQueue:
     def task_id(self) -> str:
         return self._task_id
 
+    @property
+    def bus_available(self) -> bool:
+        return getattr(self._inner, "bus_available", True)
+
     def end_turn(self) -> None:
         """The task's body ended in this process: drop its hooks (the namer's closure holds the whole task,
         the frame observer its execution). The small immutable late-event address stays, so a late row of

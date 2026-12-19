@@ -111,5 +111,6 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
             meta={"reason_code": reason, "arrival_handed": True}))
     return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
         text=((f"{handed} Its separate note: " if handed else "") + f"TELL_UNCONFIRMED: {target}: {reason} ({mode}); "
-              f"relay_id={relay_id}. The request may still land. Check its receipt before sending the words again."),
-        meta={"reason_code": reason, "relay_id": relay_id, **({"arrival_handed": True} if handed else {})}))
+              f"relay_id={relay_id}. The message may already be in the mailbox. Verify delivery before sending it again."),
+        meta={"reason_code": reason, "relay_id": relay_id, "routing_token": relay_id,
+              **({"arrival_handed": True} if handed else {})}))

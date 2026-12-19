@@ -108,7 +108,7 @@ def test_skill_pool_configuration_failures_are_not_argument_errors(tmp_path, mon
         assert "invalid review pool configuration" not in message
 
 
-@pytest.mark.parametrize("initial_lock", ["available", "refused", "raised"])
+@pytest.mark.parametrize("initial_lock", ["available", "refused", "raised", "lost_receipt"])
 def test_later_adviser_callback_retries_only_an_undelivered_completion(harness, monkeypatch, initial_lock):
     _adviser(harness)
     sub = harness.install({"s1": PENDING, "critic": PENDING})
@@ -131,6 +131,9 @@ def test_later_adviser_callback_retries_only_an_undelivered_completion(harness, 
             results.append("raised")
             raise OSError("completion writer unavailable")
         result = real_write(*args, **kwargs)
+        if initial_lock == "lost_receipt" and len(attempts) == 1:
+            assert result  # simulate loss of the receipt after the complete row lands
+            result = False
         results.append(result)
         return result
 
@@ -141,7 +144,7 @@ def test_later_adviser_callback_retries_only_an_undelivered_completion(harness, 
                                   settled_wave={"s1": "ok", "critic": ""})
     ask = _record(harness)["asks"][0]
     assert bool(ask.get("completion_announced")) is (initial_lock == "available")
-    assert len(_mailbox_entries(harness.drive, ctx.task_id)) == int(initial_lock == "available")
+    assert len(_mailbox_entries(harness.drive, ctx.task_id)) == int(initial_lock in {"available", "lost_receipt"})
     assert [p["status"] for p in ask["participants"]] == ["answered", "pending"]
 
     monkeypatch.setattr(task_custody, "task_mail_lock", real_lock)
@@ -153,7 +156,10 @@ def test_later_adviser_callback_retries_only_an_undelivered_completion(harness, 
     assert all(p["status"] == "answered" and p["reply"]["prose"] == "Looks sound to me." for p in ask["participants"])
     [frame] = _mailbox_entries(harness.drive, ctx.task_id)
     assert frame["msg_id"] == f"plan-complete:{ctx.task_id}:{ask['ask_id']}:{ask['record_id']}"
-    assert results == {"available": [True], "refused": [False, True], "raised": ["raised", True]}[initial_lock]
+    [written] = owner_mailbox.iter_mail_records(owner_mailbox._mailbox_path(harness.drive, ctx.task_id))
+    assert written["msg_id"] == frame["msg_id"]  # the drain alone can hide a physical duplicate
+    assert results == {"available": [True], "refused": [False, True], "raised": ["raised", True],
+                       "lost_receipt": [False, True]}[initial_lock]
     assert attempts == [frame["msg_id"]] * len(results)
 
 

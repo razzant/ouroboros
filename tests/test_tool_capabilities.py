@@ -554,7 +554,7 @@ def test_verify_never_claims_recorded_when_receipt_custody_fails(
     )
 
     assert "receipt_custody_failed" in output
-    assert "no durable receipt was recorded" in output
+    assert "receipt write was not confirmed" in output
     assert "recorded as a receipt" not in output
 
 

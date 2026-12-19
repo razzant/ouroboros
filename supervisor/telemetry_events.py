@@ -2,10 +2,10 @@
 
 The supervisor drops an event whose type is not in EVENT_HANDLERS (it decays
 into a content-free ``unknown_worker_event`` row in supervisor.jsonl), so every
-literal-typed emitter needs a registered sink. The types here share one
-type-agnostic durable passthrough — each row is appended verbatim to
-events.jsonl for typed consumers (budget audits, advisory forensics). They
-are all LOW-RATE by contract: every dispatch is a durable append, so
+literal-typed emitter needs a registered sink. The ordinary passthrough appends
+rows to events.jsonl for typed consumers (budget audits, advisory forensics);
+other carriers declare their path with their handler. They are all LOW-RATE
+by contract: every dispatch attempts a durable append, so
 high-rate narration (live progress, chat frames) must never join this
 registry — it rides the addressed ``send_message``/``log_event`` paths.
 
@@ -16,6 +16,7 @@ ratchet ceiling) the same way ``cognitive_operations`` contributes ``_CEH``.
 from __future__ import annotations
 
 import logging
+import pathlib
 from typing import Any, Dict
 
 from ouroboros.dialogue_provenance import declared_author
@@ -39,6 +40,21 @@ def _handle_typed_telemetry(evt: Dict[str, Any], ctx: Any) -> None:
         )
     except Exception:
         log.debug("Failed to log telemetry event %s", evt.get("type"), exc_info=True)
+
+
+def write_safety_audit_fallback(logs: pathlib.Path, evt: Dict[str, Any]) -> None:
+    """Retain an audit whose canonical events write is unconfirmed, with neither replay nor live publication."""
+    try:
+        if append_jsonl(logs / "supervisor.jsonl", evt, ensure_record_boundary=True, require_lock=True,
+                        lock_timeout_sec=0, live=False):
+            return
+    except OSError:
+        pass  # e.g. the log directory could not be opened; same unconfirmed outcome
+    log.error("Safety audit fallback write unconfirmed (task %s)", evt.get("task_id", ""))
+
+
+def _handle_safety_audit_fallback(evt: Dict[str, Any], ctx: Any) -> None:
+    write_safety_audit_fallback(ctx.DRIVE_ROOT / "logs", evt)
 
 
 def _handle_task_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
@@ -110,6 +126,7 @@ TELEMETRY_EVENT_HANDLERS = {
     "review_wave_billing_authority_unavailable": _handle_typed_telemetry,
     "review_wave_budget_partial_unknown": _handle_typed_telemetry,
     "plan_task_deadline_skip": _handle_typed_telemetry,
+    "safety_audit_fallback": _handle_safety_audit_fallback,
     "task_message_injected": _handle_task_message_injected,
     # #Q-2b: the owner's quiz answer landed in a worker round — a typed
     # telemetry row in events.jsonl, as its task-message sibling writes one.

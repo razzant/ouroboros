@@ -506,6 +506,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "late_result_pending": bool(actor.get("late_result_pending")),
         **({"held_before_send": True} if actor_held_before_send(actor) else {}),
         "error_event_logged": actor.get("error_event_logged") is True,  # #1578 append receipt
+        **({"error_event_unconfirmed": True} if actor.get("error_event_unconfirmed") is True else {}),
         "awaiting_since": str(actor.get("awaiting_since") or ""),
         "pending_invocation_id": str(
             usage.get("pending_invocation_id") or actor.get("pending_invocation_id") or ""

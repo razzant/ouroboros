@@ -639,7 +639,7 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
     _owe_left_review(record)
 
     def notify(unknown: int) -> None:
-        from ouroboros.owner_mailbox import mailbox_drain_ended, write_task_message
+        from ouroboros.owner_mailbox import mailbox_drain_ended
         from ouroboros.merge_receipts import review_settlement_facts
 
         verdict = _settled_aggregate(record)
@@ -669,11 +669,9 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
             return
         msg_id = f"{record['msg_id']}:custody" if unknown else record["msg_id"]
         feedback = {**{k: record[k] for k in ("surface", "task_id", "attempt", "record_id", "retry_key", "unknown_seats", "revision", "review_reference") if k in record}, "msg_id": msg_id, "settled": not unknown}
-        written = write_task_message(drive_root, text, task_id, source_task_id=task_id, provenance="system", msg_id=msg_id, review_feedback=feedback)
-        # Done only once the notice is in the mailbox (a park starting now still wakes on it);
-        # an unwritten notice is carried as ``notice`` for the author's next round instead. Reading it is
-        # no release: the owed duty keeps the outcome for the room once the author's task ended (#1738).
-        wait.update(done=True, noticed=bool(written), unknown_seats=int(unknown), notice=text, msg_id=msg_id if written else record["msg_id"])
+        placed, notice = _place_review_notice(drive_root, task_id, msg_id, text, review_feedback=feedback)
+        # Settlement ends the park. The owed duty still keeps the outcome for the room after the author's task ends.
+        wait.update(done=True, noticed=placed, unknown_seats=int(unknown), notice=notice, msg_id=msg_id)
 
     if on_settlement is not None:
         # The originating job still owns setup. Wake it after the listener's durable write,
@@ -786,6 +784,19 @@ def left_review_custody_note(wait: Dict[str, Any]) -> str:
             f"Selected wake sources: {json.dumps(wait.get('selection') or {})}.")
 
 
+def _place_review_notice(drive_root, task_id, msg_id, text, **fields) -> tuple[bool, str]:
+    from ouroboros.owner_mailbox import MailboxWriteUnconfirmed, write_task_message
+
+    try:
+        placed = write_task_message(drive_root, text, task_id, source_task_id=task_id, provenance="system",
+                                    msg_id=msg_id, require_absent_on_failure=True, **fields)
+    except MailboxWriteUnconfirmed as exc:
+        if exc.row_visible is True:
+            return True, text  # addressable in the mailbox; not a confirmed write or read receipt
+        return False, text + " Mailbox delivery is unconfirmed; this notice may also arrive there."
+    return placed, text
+
+
 def wake_restored_left_review(ctx: Any) -> bool:
     """A cold-restored wait whose left review lived in the ended process: its settlement
     notice can no longer come, so the custody note goes to the author's mailbox, which also
@@ -797,17 +808,13 @@ def wake_restored_left_review(ctx: Any) -> bool:
     if wait.get("done") and wait.get("noticed"):
         wait["owner"] = PROCESS_TOKEN
         return False
-    from ouroboros.owner_mailbox import write_task_message
-
     task_id = str(getattr(ctx, "task_id", "") or "")
     note = left_review_custody_note(wait)
     custody_msg_id = f"{wait.get('msg_id') or 'left-review'}:custody-ended"
-    written = write_task_message(pathlib.Path(ctx.drive_root), note, task_id,
-                                 source_task_id=task_id, provenance="system",
-                                 msg_id=custody_msg_id)
-    wait.update(owner=PROCESS_TOKEN, done=True, noticed=bool(written), notice=note, msg_id=custody_msg_id,
+    placed, notice = _place_review_notice(pathlib.Path(ctx.drive_root), task_id, custody_msg_id, note)
+    wait.update(owner=PROCESS_TOKEN, done=True, noticed=placed, notice=notice, msg_id=custody_msg_id,
                 wake_reason="review_custody_ended")
-    return written
+    return placed
 
 
 # A wave's attempt rows by surface; the commit gate answers under both of its spellings.
