@@ -1111,6 +1111,13 @@
       "acceptance_clause": "Some finished sub-task results carry no recorded decision on how this answer used them."
     },
     {
+      "name": "child decisions that could not be read warn beside a clean delivery",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "child_dispositions_unavailable", "warnings": ["child_dispositions_unavailable"]}, "review": {"status": "skipped"}}},
+      "phase": "warn", "headline": "Done with warnings",
+      "acceptance_clause": "Some decisions about sub-task results could not be read.",
+      "exact_clause": true
+    },
+    {
       "name": "a provider failure says its own sentence",
       "record": {"status": "failed", "reason_code": "provider_failure", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_failure"}}},
       "phase": "error",

@@ -339,7 +339,7 @@ def request(ctx: Any, *, tool: str, task_ids: List[str], mode: str, sleep_mode: 
             {**outcome, "note": outcome["note"] + withdrawn}, ensure_ascii=False)))
     if outcome["reason"] == "ready":  # nothing parked: the wait's current result answers here
         lead = {"reason": "ready", "woke_by": outcome["woke_by"], "slept": False, "sleep_mode": sleep_mode,
-                **({"questions": outcome["questions"]} if outcome.get("questions") else {})}
+                **{key: outcome[key] for key in ("questions", "beacon_read_failed") if outcome.get(key)}}
         text, meta, _facts = envelope(ctx, descriptor, unfinished="returned before terminal", lead=lead, in_batch=True)
         return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text, meta={
             **meta, **({"sleep_question_notice": True} if lead.get("questions") else {})}))
@@ -364,7 +364,11 @@ def _absent_row(task_id: str, row: Mapping[str, Any], why: str) -> Dict[str, Any
         return {"task_id": task_id, "status": "unknown", "unknown_reason": why, "note": (
             "No readable record or queue row proves this selected task's state now. Its state is unknown, not "
             "success; inspect it with get_task_result or change the wait set.")}
+    from ouroboros.cost_projection import cost_projection
+
+    cost = cost_projection(None)  # the queue proves status, not a result or a priced attempt
     return {"task_id": task_id, "status": row.get("status"), "pre_first_result": True,
+            "accounted_upper_bound_usd": cost["accounted_upper_bound_usd"], "cost_final": cost["cost_final"],
             "note": "The queue holds this task; it has no result record yet."}
 
 
@@ -375,7 +379,7 @@ def envelope(ctx: Any, descriptor: Mapping[str, Any], *, unfinished: str, lead: 
     with no effective record is rendered from ``observe`` alone, so one lost source hides neither the
     others' results nor the wake. Returns the text, the hold meta its delivery records (inside a tool
     batch the hold also withdraws, as there) and each waited child's host facts."""
-    from ouroboros.model_sleep import HOLD_NOTICE
+    from ouroboros.model_sleep import HOLD_NOTICE, unshown_holds
     from ouroboros.task_status import wait_for_effective_tasks
     from ouroboros.tools import control_task_results as results
 
@@ -387,10 +391,16 @@ def envelope(ctx: Any, descriptor: Mapping[str, Any], *, unfinished: str, lead: 
     absent = {tid: _absent_row(tid, rows[tid], lost.get(tid, "")) for tid in ids
               if tid in lost or rows[tid].get("pre_first_result")}
     readable = [tid for tid in ids if tid not in absent]
+
+    def holds_only(polled, _terminal):
+        if held := unshown_holds(ctx, polled):
+            return {"reason": "dependency_held", "held": held}
+
+    # An immediate ready answer may follow a failed beacon read. Still report holds without rerunning that read.
+    hook = holds_only if (lead or {}).get("beacon_read_failed") else results._wait_attention_poll(ctx, "", ids, mailbox=False)
     waited = wait_for_effective_tasks(
         results._status_root(ctx), readable, timeout_sec=0, mode=str(descriptor.get("mode") or "all_terminal"),
-        terminal_probe=results._terminal_probe(ctx, readable),
-        on_poll=results._wait_attention_poll(ctx, "", ids, mailbox=False))
+        terminal_probe=results._terminal_probe(ctx, readable), on_poll=hook)
     waited["elapsed_sec"] = max(0.0, time.time() - float(descriptor.get("armed_epoch") or time.time()))
     if absent:
         waited["all_terminal"] = False

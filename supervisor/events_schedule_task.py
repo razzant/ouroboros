@@ -406,11 +406,10 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     actor_id = str(evt.get("actor_id") or "ouroboros")
     delegation_role = str(evt.get("delegation_role") or "subagent")
     from supervisor import workspace_preparation
-    if preparation is None:
-        if workspace_preparation.accept(evt, ctx, {
-                "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role,
-                "parent_id": parent_id, "root_task_id": root_task_id, "role": role}):
-            return
+    admission_identity = dict(tid=tid, chat_id=chat_id, delegation_role=delegation_role,
+                              parent_id=parent_id, root_task_id=root_task_id, role=role)
+    if preparation is None and workspace_preparation.accept(evt, ctx, admission_identity):
+        return
     reject = functools.partial(_reject_schedule_task, preparation=preparation)
     # Idempotency/ownership is checked before parsing for every scheduling role
     # so a malformed replay cannot terminalize an already-owned task id. Fresh
@@ -475,8 +474,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         evt, ctx, preparation, parent_id)
     if project_refusal:
         reject(
-            ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
-            parent_id=parent_id, root_task_id=root_task_id, role=role,
+            ctx, **admission_identity,
             result_fields={"project_id": project_id, "child_drive_root": child_drive_root,
                            "configured_subagent": configured_subagent,
                            "parent_cognitive_route": parent_cognitive_route},
@@ -484,8 +482,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
             extra_fields={"admission_outcome": "never_admitted"})
         return
     executor_ref, exec_ok = _admit_event_executor_ref(evt, ctx, reject, {
-        "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role, "parent_id": parent_id,
-        "root_task_id": root_task_id, "role": role, "result_fields": {
+        **admission_identity, "result_fields": {
             "child_drive_root": child_drive_root, "configured_subagent": configured_subagent,
             "parent_cognitive_route": parent_cognitive_route}})
     if not exec_ok:
@@ -664,48 +661,49 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     required_model_lane = ""
     reconciliation_inputs = None
     if delegation_role == "subagent":
+        refusal = None
         try:
-            from ouroboros.tool_access import subagent_profile_satisfies
-            from ouroboros.tools.control_delegation import effective_delegation_budget
             from ouroboros.task_tree_ledger import open_delegation_constraints
+            from ouroboros.tool_access import subagent_profile_satisfies
+            from ouroboros.tools.control_delegation import effective_delegation_budget, profile_from_task_constraint
 
-            selected_profile = (
-                "acting_subagent"
-                if isinstance(task_constraint, dict)
-                and task_constraint.get("mode") == ACTING_SUBAGENT_MODE
-                and task_constraint.get("surface")
-                else "local_readonly_subagent"
-            )
-            _ok, missing_caps = subagent_profile_satisfies(selected_profile, required_capabilities)
-            constraints_for_tree = open_delegation_constraints(root_task_id)
-            current_inputs = dict(
-                missing_capabilities=missing_caps,
-                unresolved_constraints=constraints_for_tree,
-                write_surface=str((task_constraint or {}).get("surface") or "") if isinstance(task_constraint, dict) else "",
-                role=role,
-                requested_lane=requested_model_lane,
-                intended_lane=intended_subagent_lane(requested_model_lane, parent_model_lane),
-            )
-            decision = effective_delegation_budget(
-                task_contract.get("delegation_budget") if isinstance(task_contract, dict) else {},
-                **current_inputs,
-                active_child_count=_active_subagent_count(root_task_id, getattr(view, "PENDING", []), getattr(view, "RUNNING", {})),
-            )
-            reconciliation_inputs = current_inputs
-            if not decision.ok:
-                detail = f"Subagent rejected: {decision.reason_code}: {decision.detail}"
-                reject(
-                    ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
-                    parent_id=parent_id, root_task_id=root_task_id, role=role,
-                    result_fields=result_fields, detail=detail, reason_code=decision.reason_code,
+            constraint = task_constraint if isinstance(task_constraint, dict) else {}
+            write_surface = str(constraint.get("surface") or "")
+            _, missing_caps = subagent_profile_satisfies(
+                profile_from_task_constraint(constraint), required_capabilities)
+            try:
+                # Missing capabilities already require rejection.
+                constraints_for_tree = [] if missing_caps else open_delegation_constraints(root_task_id)
+            except OSError:
+                unreadable = ("Subagent not scheduled: could not read the ledger to check delegation limits. "
+                              "Retry with a new request.")
+                refusal = dict(reason_code="delegation_constraint_ledger_unreadable", detail=unreadable,
+                               fallback=("Task {task_id} was not scheduled: the delegation-limit check "
+                                         "could not read the coordination ledger.", {"task_id": tid}),
+                               extra_fields={"admission_outcome": "never_admitted"})
+            else:
+                current_inputs = dict(
+                    missing_capabilities=missing_caps, unresolved_constraints=constraints_for_tree,
+                    write_surface=write_surface, role=role, requested_lane=requested_model_lane,
+                    intended_lane=intended_subagent_lane(requested_model_lane, parent_model_lane),
                 )
-                return
-            if isinstance(task_contract, dict) and decision.budget:
-                task_contract = {**task_contract, "delegation_budget": decision.budget}
-                result_fields["task_contract"] = task_contract
-            required_model_lane = str(getattr(decision, "required_lane", "") or "")
+                decision = effective_delegation_budget(
+                    task_contract.get("delegation_budget"), **current_inputs,
+                    active_child_count=_active_subagent_count(root_task_id, getattr(view, "PENDING", []), getattr(view, "RUNNING", {})),
+                )
+                reconciliation_inputs = current_inputs
+                if not decision.ok:
+                    refusal = dict(reason_code=decision.reason_code,
+                                   detail=f"Subagent rejected: {decision.reason_code}: {decision.detail}")
+                elif decision.budget:
+                    task_contract = {**task_contract, "delegation_budget": decision.budget}
+                    result_fields["task_contract"] = task_contract
+                required_model_lane = decision.required_lane
         except Exception:
             log.debug("Delegation reconciliation failed open for %s", tid, exc_info=True)
+        if refusal:
+            reject(ctx, **admission_identity, result_fields=result_fields, **refusal)
+            return
     intent["required_model_lane"] = required_model_lane
     result_fields.update(intent)
 

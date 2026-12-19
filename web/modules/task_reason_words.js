@@ -102,6 +102,7 @@ export const TASK_CAUSE_PHRASES = {
     // The one non-reason-code key: the task-result FIELD terminal_plan_review_open, a standing limitation.
     terminal_plan_review_open: "The plan review was still open when this answer was delivered",
     child_results_deferred: "Some sub-task results were deferred instead of being folded into this answer",
+    child_dispositions_unavailable: "Some decisions about sub-task results could not be read.",
     tool_failure: "A tool this task used failed and nothing recovered it",
     receipt_absent: "No confirmed check run or result review examined the latest result; other checks may have run.",
     verification_red_unreconciled: "A check did not pass and no later run recorded as the same check passed; this record does not say whether other checks passed after it.",

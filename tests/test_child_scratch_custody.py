@@ -928,6 +928,69 @@ def test_a_later_exact_deferral_keeps_a_cancelled_childs_scratch_while_parent_li
     assert release_finished_scratch(data, OVER)["released"]
 
 
+def test_an_unread_decision_never_releases_a_cancelled_childs_scratch(tmp_path, monkeypatch):
+    """A settled cancellation is the child's own recorded state, not its parent's decision: while the exact
+    decision cannot be read, the deferral recorded on that same result must not pass as no decision and let
+    the cancellation release the scratch. The parent line stays live, so nothing else can stand in for it."""
+    from ouroboros import task_status, task_tree_ledger
+
+    data, scratch = _child(tmp_path)  # LEAD's row runs: no proved line behind the child either
+    seed_result(data, CHILD, {"status": "cancelled", "parent_decision": "cancelled", "parent_task_id": LEAD,
+                              "root_task_id": LEAD, "delegation_role": "subagent"})
+    assert session_scratch.parent_hold(data, CHILD, OVER) == ""  # readable, no decision: its cancellation decides
+    _decide(data, "deferred")  # the parent's own decision on the child's current result: still owed
+    assert [row["payload"]["disposition"] for row in task_tree_ledger.tree_ledger_rows(LEAD, data_root=data)] == [
+        "deferred"]  # recorded, and not yet read by any pass below
+    assert _classes(release_finished_scratch(data, OVER)) == [PENDING] and scratch.is_dir()
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("fixture: task-tree read interrupted")
+
+    with monkeypatch.context() as patched:  # task_status projects this failure as child_result_disposition_read_status
+        patched.setattr(task_tree_ledger, "tree_ledger_rows", interrupted)
+        # The pass reads its own projection of the same row: the patch must reach it, or this test proves nothing.
+        assert task_status.load_effective_task_result(data, CHILD)["child_result_disposition_read_status"] == "unavailable"
+        assert session_scratch.parent_hold(data, CHILD, OVER) == PENDING, "an unread decision is not a decision"
+        report = release_finished_scratch(data, OVER)
+        assert _classes(report) == [PENDING] and not report["released"]
+        assert _record(data, CHILD).is_file() and (scratch / "env" / "pyvenv.cfg").is_file()
+
+    assert _classes(release_finished_scratch(data, OVER)) == [PENDING]  # the deferral holds it once it is read
+    _decide(data, "integrated")
+    assert release_finished_scratch(data, OVER)["released"]
+
+
+def test_a_handed_off_scratch_waits_for_a_readable_decision_before_removal(tmp_path, monkeypatch):
+    """The trash pass accepts a cancelled child's deletion only on a decision it can read: the deferral on the
+    handed-off record, unreadable for one pass, must leave the scratch standing, and only the parent's later
+    decision removes it."""
+    from ouroboros import task_status, task_tree_ledger
+
+    data, scratch = _child(tmp_path)
+    seed_result(data, CHILD, {"status": "cancelled", "parent_decision": "cancelled", "parent_task_id": LEAD,
+                              "root_task_id": LEAD, "delegation_role": "subagent"})
+    assert release_finished_scratch(data, OVER)["released"]  # readable, no decision yet: the handoff happens
+    _decide(data, "deferred")  # the parent defers the same, now handed off result
+    assert [row["payload"]["disposition"] for row in task_tree_ledger.tree_ledger_rows(LEAD, data_root=data)] == [
+        "deferred"]  # recorded, and not yet read by the removal pass below
+    _queue(data, running=[LEAD])  # the parent line is live, as the passes below read it
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("fixture: task-tree read interrupted")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(task_tree_ledger, "tree_ledger_rows", interrupted)
+        # The remover reads the same projection: the patch must reach it, or this test proves nothing.
+        assert task_status.load_effective_task_result(data, CHILD)["child_result_disposition_read_status"] == "unavailable"
+        report = task_custody.remove_custody_trash(data)
+        assert report["removed"] == 0 and _classes(report) == [PENDING]
+        assert (scratch / "env" / "pyvenv.cfg").is_file()
+
+    assert _classes(task_custody.remove_custody_trash(data)) == [PENDING] and scratch.is_dir()  # deferred: kept
+    _decide(data, "integrated")
+    assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
+
+
 def _pred_child(tmp_path, monkeypatch):
     """A continuable root PRED (recorded owner opening) whose finished child's scratch is in the trash."""
     from tests._budget_pause_exact_helpers import _install_queue

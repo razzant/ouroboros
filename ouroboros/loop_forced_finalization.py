@@ -77,23 +77,22 @@ def _loop():
 def _direct_child_results(ctx: _RoundLimitContext) -> list[Dict[str, Any]]:
     """Read this node's direct children from the existing task-status authority."""
 
-    try:
-        status_root = ctx.status_drive_root or ctx.drive_root or pathlib.Path(ctx.drive_logs).parent
-        if status_root is None or not ctx.task_id:
-            return []
-        return _loop()._load_direct_child_results(
-            pathlib.Path(status_root),
-            ctx.task_id,
-            str(ctx.root_task_id or ctx.task_id),
-        )
-    except Exception:
+    if not getattr(ctx, "task_id", None):
         return []
+    root = getattr(ctx, "status_drive_root", None) or getattr(ctx, "drive_root", None) or pathlib.Path(ctx.drive_logs).parent
+    return _loop()._load_direct_child_results(pathlib.Path(root), ctx.task_id, str(getattr(ctx, "root_task_id", "") or ctx.task_id))
 
 
 # Child states that need no further author disposition before this task finishes.
 HANDLED_CHILD_DISPOSITIONS = frozenset({
     "integrated", "irrelevant", "deferred", "discarded", "cancelled",
 })
+
+
+def observed_child_disposition(child: dict) -> str | None:
+    """A read gap proves neither no decision nor cancellation-based disposal."""
+    return (None if child.get("child_result_disposition_read_status") == "unavailable"
+            else _loop()._child_disposition_state(child))
 
 
 def _project_child_result_dispositions(
@@ -105,25 +104,32 @@ def _project_child_result_dispositions(
     try:
         from ouroboros.task_status import FINAL_STATUSES
 
-        current, undecided = [], []
+        current, undecided, unavailable = [], [], []
         for child in _loop()._direct_child_results(ctx):
-            disposition = _loop()._child_disposition_state(child)
-            if not disposition and str(child.get("status") or "").strip().lower() in FINAL_STATUSES:
-                undecided.append(str(child.get("task_id") or child.get("id") or ""))  # finished, no decision: a detail
-            if disposition not in {"integrated", "irrelevant", "deferred"}:
-                continue
-            current.append({
-                "child_task_id": str(child.get("task_id") or child.get("id") or ""),
-                "disposition": disposition,
-                "child_result_sha256": _child_result_sha256(child),
-            })
+            task_id, disposition = str(child.get("task_id") or child.get("id") or ""), observed_child_disposition(child)
+            if disposition is None:
+                unavailable.append(task_id)
+            elif not disposition and str(child.get("status") or "").strip().lower() in FINAL_STATUSES:
+                undecided.append(task_id)  # finished, no decision: a detail
+            elif disposition in {"integrated", "irrelevant", "deferred"}:
+                current.append(dict(child_task_id=task_id, disposition=disposition, child_result_sha256=_child_result_sha256(child)))
+        deferred = sum(row["disposition"] == "deferred" for row in current)
         llm_trace["child_result_dispositions"] = {
-            "current": current,
-            "deferred_count": sum(row["disposition"] == "deferred" for row in current),
-            "undecided": undecided[:20],
+            "current": current, "deferred_count": deferred if deferred or not unavailable else None,
+            "undecided": undecided[:20], **({"unavailable": unavailable} if unavailable else {}),
         }
     except Exception:
-        llm_trace["child_result_dispositions"] = {"current": [], "deferred_count": 0}
+        llm_trace["child_result_dispositions"] = {"current": [], "deferred_count": None, "unavailable": True}
+
+
+def child_disposition_notice(trace: dict, task_id: str) -> str:
+    if not (unavailable := trace.get("child_result_dispositions", {}).get("unavailable")):
+        return ""
+    suffix = f": {', '.join(unavailable[:10])}" if isinstance(unavailable, list) else ""
+    if isinstance(unavailable, list) and len(unavailable) > 10:
+        suffix += (f' (+{len(unavailable) - 10} more; query_data(op="json", kind="task_result", '
+                   f'ids=["{task_id}"], select="trace_refs.child_result_dispositions.unavailable"))')
+    return f"⚠️ The host could not verify child result decisions{suffix}."
 
 
 @finalization_child_scope()
@@ -135,16 +141,14 @@ def _record_forced_finalization(
     source: str,
     candidate: Optional[DeliveryCandidate],
 ) -> None:
-    # Forced exits bypass the normal no-tool finalization gate. Project
-    # child dispositions here, after services/evidence and the candidate
-    # refresh, so every forced return exposes the same terminal child-result
-    # truth to the outcome reducer.
-    _loop()._project_child_result_dispositions(ctx, llm_trace)
+    _loop()._project_child_result_dispositions(ctx, llm_trace)  # forced exit bypasses the normal gate; use this pass after refresh.
+    if (gap := child_disposition_notice(llm_trace, ctx.task_id)) and gap not in (notice := str(ctx.accumulated_usage.get("terminal_host_notice") or "")):
+        set_terminal_host_notice(ctx.accumulated_usage, notice, gap)
     # Common terminal recorder = the ONE seam over the LLM-seam forced
     # answer (`_forced_final_answer`) and the no-spend host-fallback fence
     # path (`_handle_budget_exceeded` -> `_forced_fallback_result`).
     ctx.accumulated_usage.setdefault("terminal_origin", TERMINAL_ORIGIN_HOST_NOTICE)
-    for key in ("wake_summary", "wake_summary_own", "fold_read"):  # Only the accepting exit can publish the author's
+    for key in ("wake_summary", "wake_summary_own", "fold_read", "about_work_task_id"):  # Only the accepting exit publishes the author's
         ctx.accumulated_usage.pop(key, None)  # sentence, with the attempt that staged it and what it folds into it.
     # Every rail returns this candidate's bytes. A wake's quiet selection stays
     # internal here too (the pipeline publishes only the host's outcome notice);
@@ -160,8 +164,8 @@ def _record_forced_finalization(
     else:
         ctx.accumulated_usage.pop("wake_silent", None)
     binding = dict(candidate.acceptance_binding or {}) if candidate is not None else {}
-    current_fingerprint = str(getattr(tools_ctx, "_delivery_evidence_fingerprint", "") or "")
     current_revision = int(getattr(tools_ctx, "_delivery_evidence_revision", 0) or 0)
+    published = llm_trace.get("delivery_candidate") or {}
     llm_trace["forced_finalization"] = {
         "reason_code": reason_code,
         "source": source,
@@ -172,8 +176,8 @@ def _record_forced_finalization(
         "current_evidence_revision": current_revision,
         "evidence_current": bool(
             candidate is not None
-            and bool(current_fingerprint) and not binding.get("stale_evidence")
-            and candidate.evidence_fingerprint == current_fingerprint
+            and published.get("evidence_current") is True and not (gap or binding.get("stale_evidence"))
+            and published.get("revision") == candidate.revision
         ),
     }
     # A standing timeout repeat's facts ride every forced terminal, whichever rail ended the round.
@@ -240,35 +244,29 @@ def _timeout_repeat_notice(usage: Dict[str, Any], task_id: str) -> str:
 
 
 def _forced_orphan_note(ctx: _RoundLimitContext, *, include_terminal: bool = True) -> str:
-    """A bounded note listing children the parent did NOT explicitly handle
-    (discard/cancel), appended to a finalization so paid child work is never
-    SILENTLY orphaned (P1; P5 — no prose parsing). On a FORCED finalization
-    (deadline / provider death / finalize_now, ``include_terminal=True``) the
-    parent may not have seen completions: RUNNING and COMPLETED-undecided are
-    both reported. On a NORMAL no-tool finalization
-    (``include_terminal=False``) the agent saw every change, so only
-    STILL-RUNNING undecided children — genuinely orphaned by finalizing
-    mid-flight — are reported. A settled child whose own terminal row already
-    reached THIS reader's chat is left to that row rather than repeated here; a
-    child whose disposition was claimed but did not bind is kept whatever its
-    row said, because the terminal row does not carry that fact. Never
-    raises."""
+    """List possibly orphaned child work from host facts, never inferred from prose.
+
+    Ordinary finalization reports live children; on a forced rail a finished child's
+    output may also have gone unseen. A terminal row already delivered to this chat
+    is not repeated unless a claimed disposition failed to bind. For live children
+    with unread decisions, report liveness and disclose the gap. Never raises."""
     try:
         from ouroboros.project_dialogue import canonical_task_summary_reached_chat
         from ouroboros.task_status import FINAL_STATUSES
 
-        children = _loop()._direct_child_results(ctx)
-        claimed = _loop()._claimed_child_dispositions(ctx)
+        children = [(c, observed_child_disposition(c)) for c in _loop()._direct_child_results(ctx)]
+        claimed = _loop()._claimed_child_dispositions(ctx) if any(state == "" for _, state in children) else {}
         # The chat this note is about to be read in. Every settled task has a
         # receipt, so only the receipt's own chat can say whether THIS reader
         # already saw the child's terminal row; without it the note stays whole.
         tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
         note_chat_id = getattr(tools_ctx, "current_chat_id", None)
 
-        def _undecided(c: Dict[str, Any]) -> bool:
-            if _loop()._child_disposition_state(c) in HANDLED_CHILD_DISPOSITIONS:
-                return False  # explicitly handled, or host attention
-            if (
+        def _include_in_note(c: Dict[str, Any], state: str | None) -> bool:
+            live = str(c.get("status") or "").strip().lower() not in FINAL_STATUSES
+            if state is None:  # disclose observed liveness separately from the missing decision
+                return live
+            if state in HANDLED_CHILD_DISPOSITIONS or (
                 canonical_task_summary_reached_chat(c, note_chat_id)
                 and str(c.get("task_id") or c.get("id") or "") not in claimed
             ):
@@ -279,20 +277,24 @@ def _forced_orphan_note(ctx: _RoundLimitContext, *, include_terminal: bool = Tru
                 # finished, never that the parent's disposition failed to bind.
                 return False
             # completed children were already surfaced via the reminder
-            return include_terminal or str(c.get("status") or "").strip().lower() not in FINAL_STATUSES
+            return include_terminal or live
 
-        undecided = [c for c in children if _undecided(c)]
-        deferred = [c for c in children if _loop()._child_disposition_state(c) == "deferred"]
+        unsettled = [(c, state) for c, state in children if _include_in_note(c, state)]
+        deferred = [(c, state) for c, state in children if state == "deferred"]
 
-        def _label(c: Dict[str, Any]) -> str:
+        def _label(c: Dict[str, Any], state: str | None) -> str:
             tid = str(c.get("task_id") or c.get("id") or "?")
-            st = str(c.get("status") or "?").strip().lower()
-            lifecycle = "running" if st not in FINAL_STATUSES else st
+            st = str(c.get("status") or "unknown").strip().lower()
+            held = st not in FINAL_STATUSES and (c.get("project_admission_hold") or
+                                                (c.get("current_stop") or {}).get("state") == "held")
+            lifecycle = f"{st}, held" if held else st
             # W2: a child whose latest decision row no longer binds the current
             # result was read and decided — say that, not "unread" (the row
             # exists, the binding did not). Only for children left UNDECIDED:
             # a carried disposition is no failed binding.
-            claim = claimed.get(tid) if not _loop()._child_disposition_state(c) else None
+            if state is None:
+                return f"{tid} [{lifecycle}; disposition unavailable]"
+            claim = claimed.get(tid) if state == "" else None
             if claim is not None:
                 disposition, row_sha = claim
                 if _child_result_sha256(c) != row_sha:
@@ -312,26 +314,20 @@ def _forced_orphan_note(ctx: _RoundLimitContext, *, include_terminal: bool = Tru
             return f"{tid} [{lifecycle}]"
 
         notes: list[str] = []
-        if undecided:
-            listed = "; ".join(_label(c) for c in undecided[:10])
-            more = f" (+{len(undecided) - 10} more)" if len(undecided) > 10 else ""
+        if unsettled:
+            listed = "; ".join(_label(c, state) for c, state in unsettled[:10])
+            more = f" (+{len(unsettled) - 10} more)" if len(unsettled) > 10 else ""
             lead = "finalized under a hard limit with" if include_terminal else "finalized with"
-            detail = (
-                # A child that FAILED or was CANCELLED is neither running nor
-                # completed: the two-way clause described it as something it is
-                # not, while its own label already carries the real lifecycle.
-                "running ones may be incomplete, finished ones (completed, failed "
-                "or cancelled) may be UNREAD"
-                if include_terminal else
-                "still-running children not absorbed or discarded"
-            )
+            states = ("with unresolved or unavailable dispositions" if any(state is None for _, state in unsettled)
+                      else "not explicitly absorbed or discarded")
+            detail = ("unfinished children may be incomplete; finished ones (completed, failed or cancelled) may be UNREAD"
+                      if include_terminal else "unfinished at finalization")
             notes.append(
-                f"\n\n⚠️ NOTE: {lead} {len(undecided)} child task(s) not explicitly absorbed or "
-                f"discarded — {detail}: {listed}{more}. Inspect with get_task_result(<id>) / "
-                f"peek_task(<id>)."
+                f"\n\n⚠️ NOTE: {lead} {len(unsettled)} child task(s) {states} — {detail}: {listed}{more}. "
+                "Inspect with get_task_result(<id>) / peek_task(<id>)."
             )
         if deferred:
-            listed = "; ".join(_label(c) for c in deferred[:10])
+            listed = "; ".join(_label(c, state) for c, state in deferred[:10])
             more = f" (+{len(deferred) - 10} more)" if len(deferred) > 10 else ""
             notes.append(
                 f"\n\n⚠️ DEFERRED CHILD RESULTS: {listed}{more}. These exact results were "
@@ -379,24 +375,13 @@ def _claimed_child_dispositions(ctx: _RoundLimitContext) -> Dict[str, tuple]:
         return {}
 
 
-def _undispositioned_children(ctx: _RoundLimitContext) -> list[Dict[str, Any]]:
-    try:
-        return [
-            child for child in _loop()._direct_child_results(ctx)
-            if _loop()._child_disposition_state(child) not in HANDLED_CHILD_DISPOSITIONS
-        ]
-    except Exception:
-        return []
-
-
-def _undecided_children_listing(undecided: list[Dict[str, Any]]) -> str:
-    """Bounded ``id [status] sha256`` listing shared by the absorption
-    reminder and the forced-finalization prompt."""
+def _undecided_children_listing(children: list[Dict[str, Any]], *, whole: bool = False) -> str:
+    """Display child identities; keep an earlier read gap whole in the retained prompt."""
 
     return "; ".join(
         f"{c.get('task_id') or c.get('id') or '?'} [{c.get('status') or 'unknown'}] "
         f"sha256={_child_result_sha256(c)}"
-        for c in undecided[:10]
+        for c in (children if whole else children[:10])
     )
 
 
@@ -468,7 +453,7 @@ def _plan_gate_facts(decision: Dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> str:
+def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any], observed: str = "") -> str:
     """Hand the ONE forced model call the same limitations this rail will record beside
     its answer — as typed facts, not as the owner-facing notice.
 
@@ -481,24 +466,20 @@ def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> s
         decision = (_loop()._plan_gate_decision(tools_ctx, llm_trace) if tools_ctx is not None
                     else projected if isinstance(projected, dict) else {})
         lines = [line for line in (_plan_gate_facts(decision),) if line]
-        undecided = _undispositioned_children(ctx)
-        if undecided:
-            lines.append(
-                f"children_undecided={len(undecided)}: {_undecided_children_listing(undecided)}"
-            )
-        deferred = [
-            child for child in _direct_child_results(ctx)
-            if _child_disposition_state(child) == "deferred"
-        ]
-        if deferred:
-            lines.append(
-                f"children_deferred={len(deferred)}: {_undecided_children_listing(deferred)}"
-            )
+        try:
+            children = [(c, observed_child_disposition(c)) for c in _loop()._direct_child_results(ctx)]
+        except Exception:
+            log.debug("Forced child listing unavailable", exc_info=True)
+            lines.append("children_unavailable=true")
+        else:
+            for state, label in (("", "undecided"), ("deferred", "deferred"), (None, "disposition_unavailable")):
+                if selected := [c for c, observed in children if observed == state]:
+                    lines.append(f"children_{label}={len(selected)}: {_undecided_children_listing(selected, whole=state is None)}")
         candidate = _loop()._live_delivery_candidate(ctx)
-        current = str(getattr(tools_ctx, "_delivery_evidence_fingerprint", "") or "")
+        current = observed or str(getattr(tools_ctx, "_delivery_evidence_fingerprint", "") or "")
         if (candidate is not None and current and candidate.evidence_fingerprint
                 and candidate.evidence_fingerprint != current):
-            lines.append("retained_answer_predates_current_evidence=true")
+            lines.append("retained_answer_differs_from_last_evidence_fingerprint=true")
         if not lines:
             return ""
         return "\n\n[TASK_STATE_FACTS]\n" + _FACTS_LEAD + "\n" + "\n".join(lines)
@@ -563,14 +544,14 @@ def _prepare_forced_prompt(
 ) -> str:
     _bind_forced_route(ctx)
     _loop()._drain_forced_owner_directives(ctx, llm_trace)
-    _loop()._finalize_forced_services(ctx, llm_trace)
+    evidence = _loop()._finalize_forced_services(ctx, llm_trace)
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     # The typed facts sit BEFORE the owner-source observation so that one-shot block
     # stays the tail of the message (the prompt-cache prefix rule).
     from ouroboros.context_view_facts import append_refused_sends
 
     append_refused_sends(ctx.accumulated_usage, ctx.messages)  # price the same host rows the final send keeps
-    head = prompt + _loop()._forced_delegation_note(tools_ctx, llm_trace) + _forced_state_facts(ctx, llm_trace)
+    head = prompt + _loop()._forced_delegation_note(tools_ctx, llm_trace) + _forced_state_facts(ctx, llm_trace, evidence)
     presence = _presence_forced_contract(ctx, tools_ctx)
     return head + presence + _forced_subject_prompt(ctx, llm_trace, presence_armed=bool(presence))
 
@@ -722,12 +703,12 @@ def _forced_subject_prompt(ctx: _RoundLimitContext, llm_trace: Dict[str, Any], *
 def _finalize_forced_services(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
-) -> None:
-    """Finalize services and expose their stable projection before forced synthesis."""
+) -> str:
+    """Finalize services and return the evidence observed for forced synthesis."""
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
-        return
+        return ""
     _loop()._finalize_task_services(_loop()._LoopExitContext(
         tools=tools,
         drive_root=getattr(ctx, "drive_root", None),
@@ -737,8 +718,9 @@ def _finalize_forced_services(
         accumulated_usage=ctx.accumulated_usage,
         llm_trace=llm_trace,
     ))
-    _loop()._delivery_evidence_state(tools, ctx, llm_trace)
+    _, evidence = _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     _loop()._disclose_service_finalization(ctx, llm_trace)
+    return evidence
 
 
 def _service_finalization_projection(
@@ -977,9 +959,9 @@ def _publish_model_forced_candidate(
     full_text: str,
     reason_code: str,
     *,
-    degraded_reason: str = "",
+    degraded_reason: str = "", retained_only: bool = False,
 ) -> Optional[DeliveryCandidate]:
-    """Publish forced model text, retaining an unchanged current answer's binding."""
+    """Publish fresh text or preserve a current binding; a retained selector cannot replace it."""
 
     from ouroboros.delivery_facts import noted, show_replaced_answer
 
@@ -992,6 +974,8 @@ def _publish_model_forced_candidate(
             ctx, llm_trace, current, control=f"forced_preserve:{reason_code}",
             reason_code=degraded_reason or reason_code,
         )
+    if retained_only:
+        return None
     prior = getattr(tools._ctx, "_delivery_candidate", None)  # an answer one-shot facts returned is shown, not lost
     was_noted = noted(prior)
     candidate = _loop()._replace_delivery_candidate(
@@ -1013,35 +997,31 @@ def _publish_model_forced_candidate(
     return candidate
 
 
+def _dispatch_forced_work_replies(
+    tools: ToolRegistry, llm_trace: Dict[str, Any],
+    work_replies: tuple[dict[str, str], list[dict]] | None, *, retained: bool,
+) -> None:
+    """For a retained answer, use the material match from its last publication."""
+    if work_replies and (not retained or llm_trace["delivery_candidate"]["evidence_current"] is True):
+        from ouroboros.tools.control_runtime import commit_forced_work_replies
+
+        tools._ctx._forced_work_replies_pending = work_replies
+        commit_forced_work_replies(tools, llm_trace)
+
+
 def _publish_stale_forced_candidate(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
     stale_candidate: DeliveryCandidate,
     reason_code: str,
     suffix: str,
+    *, work_replies: tuple[dict[str, str], list[dict]] | None = None, degraded_reason: str = "",
 ) -> Optional[DeliveryCandidate]:
-    """Preserve old text."""
+    """Preserve old text; a separately addressed reply still needs matching material evidence."""
 
     tools = getattr(ctx, "tools", None)
     if tools is None:
         return None
-    current_revision, current_fingerprint = _loop()._delivery_evidence_state(
-        tools, ctx, llm_trace,
-    )
-    disclosure = (
-        "\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): The preserved "
-        + ("answer above was produced before newer task evidence reached the loop. "
-           "It has not been regenerated or accepted against that newer evidence and "
-           "does not claim to incorporate it. "
-           if current_fingerprint else
-           # UNKNOWN evidence: the host could not re-read it, so it is not claimed
-           # newer — only unverified. Typed, never a crash or an approval.
-           "answer above rests on task evidence the host could no longer read. "
-           "It has not been re-verified or accepted against the current evidence and "
-           "does not claim to reflect it. ")
-        + "Resume the task to produce and review a complete answer against the latest evidence."
-    )
-    set_terminal_host_notice(ctx.accumulated_usage, suffix, disclosure)
     candidate = _loop()._replace_delivery_candidate(
         tools,
         ctx,
@@ -1049,6 +1029,9 @@ def _publish_stale_forced_candidate(
         stale_candidate.full_text,
         control=f"forced_stale_preserve:{reason_code}",
     )
+    # The early sample explains a change; the final publication checks the original binding.
+    revision, fingerprint = candidate.evidence_revision, candidate.evidence_fingerprint
+    complete = llm_trace["delivery_candidate"]["evidence_current"]
     # A host disclosure cannot make the preserved model text current.
     candidate.evidence_revision = stale_candidate.evidence_revision
     candidate.evidence_fingerprint = stale_candidate.evidence_fingerprint
@@ -1059,16 +1042,28 @@ def _publish_stale_forced_candidate(
     )
     candidate.acceptance_binding.update({
         "evidence_revision": stale_candidate.evidence_revision,
-        "current_evidence_revision": current_revision,
+        "current_evidence_revision": revision,
         "stale_evidence": True,
     })
     candidate.degraded = True
-    candidate.degraded_reason = reason_code
+    candidate.degraded_reason = degraded_reason or reason_code
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
+    published = llm_trace["delivery_candidate"]
+    detail = ("The preserved answer is tied to an earlier completion observation." if published["evidence_current"] else
+              "The current task evidence differs from the record for the preserved answer."
+              if complete and fingerprint != stale_candidate.evidence_fingerprint else
+              "The host could no longer read or verify all of the current task evidence.")
+    set_terminal_host_notice(ctx.accumulated_usage, suffix,
+        f"\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): {detail} The preserved answer has not been "
+        "regenerated or accepted against the current evidence and does not claim to incorporate it. "
+        "Resume the task to produce and review a complete answer against the latest evidence.")
+    if published["owner_source_current"] is False:
+        _dispatch_forced_work_replies(tools, llm_trace, work_replies, retained=True)
     return candidate
 
 
+@finalization_child_scope()
 def _forced_fallback_result(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
@@ -1083,6 +1078,7 @@ def _forced_fallback_result(
     host_words: Optional[bool] = None,
     provider_notice: str = "",
     fresh: bool = False,
+    work_replies: tuple[dict[str, str], list[dict]] | None = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Compose fallback. ``host_words`` is the caller's fact about ``fallback_text`` on the
     provider-death rail: the host's own notice (``host_notice``) or retained model bytes
@@ -1135,6 +1131,8 @@ def _forced_fallback_result(
                 control=retained_control or f"forced_preserve:{reason_code}",
                 reason_code=candidate_reason or reason_code,
             )
+            if fallback_is_retained_model_text:
+                _dispatch_forced_work_replies(ctx.tools, llm_trace, work_replies, retained=True)
         ctx.accumulated_usage["_best_effort_extracted"] = True
         _loop()._record_forced_finalization(
             ctx,
@@ -1157,12 +1155,9 @@ def _forced_fallback_result(
             llm_trace,
             live_candidate,
             reason_code,
-            suffix,
+            suffix, work_replies=work_replies, degraded_reason=candidate_reason,
         )
         if candidate is not None:
-            if candidate_reason:
-                candidate.degraded_reason = candidate_reason
-                _loop()._publish_delivery_candidate(ctx.tools, candidate, llm_trace)
             if provider_terminal or host_words is not None:  # stale retained text is model bytes
                 ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_SALVAGE
             ctx.accumulated_usage["_best_effort_extracted"] = True
@@ -1256,7 +1251,6 @@ def _resolve_forced_delivery_control(
     if native_call is not None and envelope_degraded and not kept and extracted and not requested(extracted):
         resolved = _loop()._resolve_forced_delivery_control_body(extracted, None, armed=armed)[0]
     consumed = consumed and not envelope_degraded  # a rejected envelope leaves the latch and every binding as they were
-    selected = consumed  # the request's own bytes; an acceptance-subject refusal below keeps them
     subject_degraded = False
     subject_blocks_selection = False
     if consumed:
@@ -1280,12 +1274,8 @@ def _resolve_forced_delivery_control(
             return (candidate.full_text if kept else ""), REASON_DELIVERY_CONTROL_DEGRADED, kept, False
         tools_ctx._delivery_control_required = False
     request = (tools_ctx._forced_completion or {}).get("request")
-    if selected and not presence_armed and native_call is None and isinstance(request, dict):
+    if consumed and not presence_armed and native_call is None and isinstance(request, dict):
         tools_ctx._forced_work_replies_pending = extract_forced_work_replies(body)
-    if selected and llm_trace is not None and isinstance(request, dict) and request.get("action") == "stop":
-        # The author's stop travels with its selected bytes, as its silence does (a refused subject degrades the binding).
-        llm_trace["task_completion"] = {"action": "stop", "rationale": request["rationale"],
-            "answer_sha256": hashlib.sha256(resolved.encode("utf-8")).hexdigest(), "source": "forced_completion"}
     degraded = envelope_degraded or subject_degraded
     return resolved, REASON_DELIVERY_CONTROL_DEGRADED if degraded else "", retained, replaced
 
@@ -1505,8 +1495,9 @@ def _forced_final_answer(
     # recovered from a control body must not be discarded as a truncated draft,
     # and a stale-evidence retention keeps its own reason (#447/issue-449).
     from ouroboros.context_window import publish_start_outcome
-    from ouroboros.loop_delivery import carry_forced_selection, forced_completion_call, record_forced_completion
-    from ouroboros.tools.control_runtime import commit_forced_work_replies
+    from ouroboros.loop_delivery import (
+        carry_forced_selection, forced_completion_call, record_forced_completion, record_stopped_completion,
+    )
 
     # An adopted native completion request (a reply complete apart from that one call and a provider length
     # cut) is not a tool request, and its serialized text form reads the response the same way; the actual
@@ -1531,59 +1522,62 @@ def _forced_final_answer(
     stale_selection = retained and current is None
     usable = (extracted or silent) and not preamble  # a late Reply stales the retained answer, never words keyed to it
     keep_reply = usable and not stale_selection
-    if (usable and not stop_now and isinstance(request, dict) and ctx.tools is not None
-            and getattr(tools_ctx, "_forced_work_replies_pending", None)):
-        with finalization_child_scope():  # a forced rail's returns buy no model work (a diagram repair) either
-            commit_forced_work_replies(ctx.tools, llm_trace)
-    elif tools_ctx is not None:
+    pending_replies = getattr(tools_ctx, "_forced_work_replies_pending", None)
+    if tools_ctx is not None:
         tools_ctx._forced_work_replies_pending = None
-    if not stop_now and stale_selection:
-        return _loop()._forced_fallback_result(
-            ctx, llm_trace, extracted, reason_code,
-            source="model_control_retained", candidate_reason=control_degraded, provider_terminal=provider_terminal)
-    if not stop_now and preamble:
+    if not stop_now and preamble and not stale_selection:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, extracted or fallback_text, reason_code,
             source="forced_model_incomplete", candidate_reason=control_degraded, fresh=bool(extracted),
             provider_terminal=provider_terminal, host_words=None if extracted else fallback_host_words)
-    if keep_reply and not stop_now:
-        ctx.accumulated_usage["_best_effort_extracted"] = True
-        plan_suffix = (
-            _loop()._plan_gate_disclosure(tools_ctx, llm_trace, forced_reason=reason_code)
-            if tools_ctx is not None else ""
-        )
-        set_terminal_plan_review_open(ctx.accumulated_usage, plan_suffix)
-        cut = forced_response_cut(response_meta) if isinstance(request, dict) else ""
-        set_terminal_host_notice(ctx.accumulated_usage, plan_suffix, _loop()._forced_orphan_note(ctx), (
-            f"The provider cut this reply at its output limit ({cut}) after its completion request; anything "
-            "the model meant to add after that request is not here.") if cut else "")
-        ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_MODEL_FINAL
-        if isinstance(getattr(tools_ctx, "_presence_forced_pending", None), dict):
-            tools_ctx._presence_forced_declaration = tools_ctx._presence_forced_pending
-    if keep_reply:
-        # Stop can keep the same validated choice on the row, but does not send it.
-        candidate = _publish_model_forced_candidate(
-            ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded)
-        carry_forced_selection(tools_ctx, request, candidate, retained=retained)
-        if candidate is not None and (author := response_meta.get("author_model")) and (
-                request or not (retained or incomplete or control_degraded)):
-            from ouroboros.loop_model_call import observe_authoring_response
-            observe_authoring_response(tools_ctx, author, forced=True)
-            accept_handover_selection(tools_ctx, llm_trace, request or {}, forced_model=author)
-            publish_start_outcome(None if stop_now else response_meta.get("start_answer"))  # this call's reply, accepted
+    if keep_reply or stale_selection:
+        with finalization_child_scope():
+            candidate = (_publish_model_forced_candidate(ctx, llm_trace, extracted, reason_code,
+                         degraded_reason=control_degraded, retained_only=retained) if keep_reply else None)
+            if retained and candidate is None:
+                if request is not None:
+                    llm_trace["forced_completion_request"].update(status="refused", reason="stale_evidence")
+                if not stop_now:
+                    return _loop()._forced_fallback_result(ctx, llm_trace, extracted, reason_code,
+                        source="model_control_retained", candidate_reason=control_degraded, provider_terminal=provider_terminal,
+                        work_replies=pending_replies if usable and request is not None else None)
+                request = None  # a hard Stop can keep the old text, not this selection's authorial flags
+            if not stop_now:
+                if request is not None and candidate is not None:
+                    _dispatch_forced_work_replies(ctx.tools, llm_trace, pending_replies, retained=retained)
+                ctx.accumulated_usage.update(_best_effort_extracted=True, terminal_origin=TERMINAL_ORIGIN_MODEL_FINAL)
+                plan_suffix = (_loop()._plan_gate_disclosure(tools_ctx, llm_trace, forced_reason=reason_code)
+                               if tools_ctx is not None else "")
+                set_terminal_plan_review_open(ctx.accumulated_usage, plan_suffix)
+                cut = forced_response_cut(response_meta) if isinstance(request, dict) else ""
+                set_terminal_host_notice(ctx.accumulated_usage, plan_suffix, _loop()._forced_orphan_note(ctx), (
+                    f"The provider cut this reply at its output limit ({cut}) after its completion request; anything "
+                    "the model meant to add after that request is not here.") if cut else "")
+                if isinstance(getattr(tools_ctx, "_presence_forced_pending", None), dict):
+                    tools_ctx._presence_forced_declaration = tools_ctx._presence_forced_pending
+            carry_forced_selection(tools_ctx, request, candidate, retained=retained)
+            if candidate is not None and (author := response_meta.get("author_model")) and (
+                    request or not (retained or incomplete or control_degraded)):
+                from ouroboros.loop_model_call import observe_authoring_response
+                observe_authoring_response(tools_ctx, author, forced=True)
+                accept_handover_selection(tools_ctx, llm_trace, request or {}, forced_model=author)
+                publish_start_outcome(None if stop_now else response_meta.get("start_answer"))
+            if not stop_now:
+                if control_degraded and request is None and candidate is not None:
+                    llm_trace.setdefault("reasoning_notes", []).append(
+                        "Forced finalization received an invalid delivery-control object; preserved the retained complete answer.")
+                _loop()._record_forced_finalization(ctx, llm_trace, reason_code=reason_code, source="model", candidate=candidate)
     if stop_now:
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
         return _handle_direct_turn_hard_stop(ctx)
     if keep_reply:
-        if control_degraded and request is None and candidate is not None:
-            llm_trace.setdefault("reasoning_notes", []).append(
-                "Forced finalization received an invalid delivery-control object; preserved the retained complete answer.")
-        _loop()._record_forced_finalization(ctx, llm_trace, reason_code=reason_code, source="model", candidate=candidate)
         if isinstance(request, dict):  # this accepting exit publishes the author's sentence and comparison
             # through the ordinary transfer of the selection ``carry_forced_selection`` made: its gist and fold, with
             # this attempt as the writer of a sentence its call wrote, and the confirmed reply target, so a
             # deadline/budget wrap-up that accepted finish_task(about_work=…) never loses the addressee of its answer.
             from ouroboros.delivery_facts import accepted_completion
+            if request.get("action") == "stop" and candidate is not None:
+                record_stopped_completion(llm_trace, {**request, "source": "forced_completion"}, candidate)
             accepted_completion(tools_ctx, ctx.accumulated_usage)
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)

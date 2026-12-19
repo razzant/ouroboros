@@ -588,9 +588,11 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
 
 
 def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entries: Any = (),
-                wake_fact: Dict[str, Any] | None = None, mailbox_read: Dict[str, bool] | None = None) -> str:
+                wake_fact: Dict[str, Any] | None = None, mailbox_read: Dict[str, bool] | None = None,
+                beacon_io: List[OSError] | None = None) -> str:
     """Why the sleep is ready now (``""`` = not yet). Owner input is never filtered. ``mailbox_read``, when given,
-    receives ``complete``: whether the mailbox read was whole (``owner_mailbox.drain_owner_entries``)."""
+    receives ``complete``: whether the mailbox read was whole (``owner_mailbox.drain_owner_entries``).
+    At arming, ``beacon_io`` defers only a beacon I/O fault until the existing dependency hold can be considered."""
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
     from ouroboros.owner_mailbox import (KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED,
                                          KIND_TASK_MESSAGE, passive_mail, place_arrival_wake, tier_only)
@@ -599,14 +601,17 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
     if wake_fact is not None:
         wake_fact.clear()
 
-    def read_source(read, *args, **kwargs):
+    def read_source(read, *args, attention=False, **kwargs):
         # Sources are alternatives, not prerequisites for each other. Retain
         # the original exception for the existing caller if none is ready.
         nonlocal first_error
         try:
             return read(*args, **kwargs)
         except Exception as exc:
-            if first_error is None:
+            if attention and beacon_io is not None and isinstance(exc, OSError):
+                beacon_io.append(exc)
+                log.debug("Child attention ledger unreadable for %s", ctx.task_id, exc_info=True)
+            elif first_error is None:
                 first_error = exc
                 log.debug("Sleep readiness source unreadable for %s", ctx.task_id, exc_info=True)
             return None
@@ -663,7 +668,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
             wake_fact.update(actor_id=ready[0].get("actor_id", ready[0]["id"]))
         return ready[0]["reason"]
     if native:  # a waited child's beacon ends the sleep as it ends an in-slot wait
-        if beacon := read_source(unseen_beacon, ctx, chosen["task_wait"]):
+        if beacon := read_source(unseen_beacon, ctx, chosen["task_wait"], attention=True):
             return beacon
     if isinstance(chosen.get("run_wait"), dict):  # a sleep on runs: a cancel, the deadline, a direct child
         from ouroboros.delegate_supervision import run_wait_reason
@@ -913,7 +918,10 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     if ended and rest:
         seen = [f"task:{row['task_id']}" for row in ended]  # told now: its end wakes no sleep, its letter still does
         armed = {**{key: value for key, value in chosen.items() if key != "senders"}, "tasks": live}
-    ready = wake_reason(ctx, chosen, seen=seen)
+    beacon_io: List[OSError] = []
+    ready = wake_reason(ctx, chosen, seen=seen, beacon_io=beacon_io)
+    if beacon_io:
+        told["beacon_read_failed"] = True
     if ended and not rest and not ready:  # nothing named is left: the end the effective result read answers now
         ready = f"task:{ended[0]['task_id']}:{ended[0]['status']}"
     if ready and (not detach or ready.startswith("control:")):
@@ -926,6 +934,8 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         holds = unshown_holds(ctx, rows)
         if holds:
             return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE, **told}
+    if beacon_io:
+        raise beacon_io[0]  # an unread beacon source alone does not establish that the wait can park
     chosen = armed
     from ouroboros.sleep_custody import custody_project, transferable_pairs
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner, inline_execution

@@ -1039,6 +1039,77 @@ def test_a_note_of_several_paragraphs_is_no_rule(main_call, monkeypatch, tmp_pat
     assert "A NOTE.\n\nIts second paragraph." in _news(work.request(work.returns[0])[3])[0]
 
 
+def _unreadable(monkeypatch, work, after):
+    """From now on every physical read of the tree's ledger breaks off after ``after`` lines, as a disk fault would. The
+    file itself stays whole; the list says how many reads broke."""
+    import pathlib
+
+    from ouroboros.task_tree_ledger import tree_ledger_path
+
+    ledger, opened, broke = tree_ledger_path("tmain", data_root=work.world.env.drive_root).resolve(), pathlib.Path.open, []
+
+    class Faulty:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.handle.__exit__(*exc)
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def __iter__(self):
+            for count, line in enumerate(self.handle):
+                if count == after:
+                    broke.append(count)
+                    raise OSError(5, "Input/output error")
+                yield line
+
+    def path_open(self, mode="r", *args, **kwargs):
+        handle = opened(self, mode, *args, **kwargs)
+        return Faulty(handle) if mode == "rb" and self.resolve() == ledger else handle
+
+    monkeypatch.setattr(pathlib.Path, "open", path_open)
+    return broke
+
+
+@pytest.mark.parametrize("task", [{}, DECLARED], ids=["", "a helper with declared inputs"])
+@pytest.mark.parametrize("case,after", [("a hold put during the sleep", 1), ("a hold lifted during the sleep", 2),
+                                        ("a read that broke at both captures", 1)])
+def test_a_read_of_the_ledger_that_breaks_off_never_keeps_the_start(main_call, monkeypatch, tmp_path, case, after, task):
+    """The ledger is whole, but a read of it stops after its first lines: what lies beyond (a hold, or the entry that
+    lifts it) is not known, so the return captures the start again however the lines before it look. Told in the notes
+    as a gap and not as a note; a helper that is not shown the notes is shown neither, and is bound the same."""
+    from ouroboros.task_tree_ledger import TREE_NOTES_HEADING, tree_ledger_append
+
+    work, heading, broke = Sleeper(main_call, monkeypatch, tmp_path), json.dumps(TREE_NOTES_HEADING)[1:-1], []
+    work.world.task.update(task)
+    for text in ("STALE_FIRST_NOTE", "STALE_SECOND_NOTE")[:2 if case.startswith("a read") else 1]:
+        assert tree_ledger_append("tmain", "fact", text, task_id="child001", data_root=work.world.env.drive_root).startswith("OK")
+    if case == "a hold lifted during the sleep":
+        _hold(work)
+    if case.startswith("a read"):
+        broke = _unreadable(monkeypatch, work, after)
+    work.sleeps()
+    if case.startswith("a hold"):
+        (_lifted if "lifted" in case else _hold)(work)
+        broke = _unreadable(monkeypatch, work, after)
+    work.wakes()
+    row, same = work.returned()
+    assert broke and (row["start_lease"], same) == ("changed: runtime", False)
+    shown = _text(work.sent[work.returns[0]][1][:2])
+    assert "STALE_" not in shown
+    if task:
+        assert heading not in _text(work.sent)
+    else:
+        gap = shown.partition(heading)[2].split("\\n\\n")[0]
+        assert "tree_read" in gap and not re.search(r"- \[\d{4}-", gap)
+
+
 def _captured_on_the_work(monkeypatch, work):
     """Both processes' captures leave on the work's context what a start's own capture does (``agent``)."""
     from ouroboros import context, return_facts

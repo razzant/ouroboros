@@ -1362,7 +1362,6 @@ from ouroboros.loop_forced_finalization import (  # noqa: E402, F401 -- intentio
     _record_forced_finalization,
     _forced_orphan_note,
     _claimed_child_dispositions,
-    _undispositioned_children,
     _undecided_children_listing,
     _enforce_plan_gate,
     _finalize_forced_services,

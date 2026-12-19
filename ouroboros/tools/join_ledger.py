@@ -32,7 +32,6 @@ from ouroboros.tool_access_paths import canonical_data_root as _status_drive_roo
 from ouroboros.task_tree_ledger import (
     CHILD_RESULT_DISPOSITIONS,
     CHILD_RESULT_DISPOSITION_TYPE,
-    child_result_disposition_row,
     child_result_disposition_violations,
     normalize_child_result_disposition_payload,
     tree_ledger_append,
@@ -261,22 +260,20 @@ def _cancelled_result_refusal(ctx: ToolContext, child_task_id: str, result: Dict
     return ""
 
 
-def _record_child_result_disposition(
-    ctx: ToolContext,
-    payload: Dict[str, Any],
-    rationale: str,
-) -> str:
-    """Bind an exact-hash disposition under the physical child's scratch-acceptance lock."""
-    # Aggregated diagnostics (W2): name EVERY violated constraint in ONE reply —
-    # the old one-error-per-round shape cost a live parent 9 paid rounds. The
-    # typed exact-hash authority is unchanged: no truncation on the caller's
-    # behalf, no superset keys accepted, malformed = atomic no-op.
+def _record_child_result_disposition(ctx: ToolContext, payload: Dict[str, Any], rationale: str) -> str:
+    outcome = _child_disposition_outcome(ctx, payload, rationale)
+    return _publish_tool_result(ctx, outcome) if isinstance(outcome, ToolResult) else outcome
+
+
+def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], rationale: str) -> str | ToolResult:
+    """Bind the exact hash under the child custody lock; the outer tool owns publication."""
+    # Return all payload violations together, before attempting any write.
     problems = child_result_disposition_violations(payload)
     reason_text = " ".join(str(rationale or "").split())
     if not reason_text:
         problems.append("tree_note text is required as the rationale")
     if problems:
-        return _publish_tool_result(ctx, ToolResult(
+        return ToolResult(
             status="error", code="TOOL_ARG_ERROR",
             text=("⚠️ CHILD_RESULT_DISPOSITION_INVALID: " + "; ".join(problems) + ". "
             "Correct example: tree_note(kind='decision', text='<why>', "
@@ -284,10 +281,10 @@ def _record_child_result_disposition(
             "'disposition': 'integrated'|'irrelevant'|'deferred', "
             "'child_result_sha256': '<the 64-hex sha from [SUBTASK_OUTCOME]/get_task_result>'})."
             " Nothing was recorded (atomic no-op).")
-        ))
+        )
     normalized = normalize_child_result_disposition_payload(payload)
     if normalized is None:  # unreachable: violations above are the same authority
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ CHILD_RESULT_DISPOSITION_INVALID: payload failed normalization.")))
+        return ToolResult("error", "TOOL_ARG_ERROR", "⚠️ CHILD_RESULT_DISPOSITION_INVALID: payload failed normalization.")
     tid = normalized["child_task_id"]
     disposition = normalized["disposition"]
     expected = normalized["child_result_sha256"]
@@ -299,6 +296,33 @@ def _record_child_result_disposition(
             "no disposition was recorded."
         )
     from ouroboros.task_custody import task_custody_lock
+    from ouroboros.tools.task_tree import tree_root_id
+
+    root_task_id = tree_root_id(ctx)
+    parent_task_id = str(getattr(ctx, "task_id", "") or "").strip()
+    lineage = (root_task_id, parent_task_id, tid)
+
+    def snapshot(after_append: bool = False) -> Dict[str, Any] | ToolResult:
+        try:
+            result = load_effective_task_result(status_drive_root, tid) or {}
+        except OSError:
+            result = None
+        if (result is not None and (result or not after_append)
+                and result.get("child_result_disposition_read_status") != "unavailable"):
+            return result
+        phase = "readback" if after_append else "before_append"
+        detail = ("its decision append was acknowledged, but the exact decision remains unconfirmed. "
+                  "Inspect the ledger before issuing another disposition." if after_append else
+                  "the prior disposition could not be read; no decision append was attempted.")
+        return ToolResult("unavailable", "LEGACY_UNAVAILABLE", f"⚠️ Child {tid}: {detail}",
+                          {"disposition_read_phase": phase,
+                           "operation_outcome": "unknown" if after_append else "completed_no_effect"})
+
+    def recorded(result: Dict[str, Any]) -> bool:
+        return (result.get("child_result_disposition_source") == "task_tree_ledger"
+                and result.get("child_result_disposition_sha256") == expected
+                and result.get("child_result_disposition") == disposition
+                and result.get("child_result_disposition_reason") == reason_text)
 
     with task_custody_lock(status_drive_root, tid, timeout_sec=0) as locked:
         if not locked:
@@ -306,41 +330,24 @@ def _record_child_result_disposition(
                 f"⚠️ CHILD_RESULT_DISPOSITION_BUSY: {tid}'s custody is held (scratch release "
                 "or copy-back); retry the same disposition once it is free. Nothing was recorded."
             )
-        data = load_effective_task_result(status_drive_root, tid) or {}
+        data = snapshot()
+        if isinstance(data, ToolResult):
+            return data
         if not data:
-            return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(f"⚠️ CHILD_RESULT_STALE: {tid} has no current result to bind.")))
+            return ToolResult("unavailable", "LEGACY_UNAVAILABLE", f"⚠️ CHILD_RESULT_STALE: {tid} has no current result to bind.")
         actual = _child_result_sha256(data)
         if actual != expected:
-            return (
-                _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=(f"⚠️ CHILD_RESULT_STALE: {tid} changed (expected {expected[:12]}, current "
-                f"{actual[:12]}); inspect it again and submit the current hash.")))
-            )
+            return ToolResult("blocked", "LEGACY_BLOCKED", (
+                f"⚠️ CHILD_RESULT_STALE: {tid} changed (expected {expected[:12]}, current "
+                f"{actual[:12]}); inspect it again and submit the current hash."))
+        if _child_disposition_lineage(data) != lineage:
+            return (f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} does not carry the exact "
+                    "root/parent lineage required for a tree-ledger disposition.")
+        if recorded(data):
+            return f"OK: child {tid} is already marked {disposition} for result {expected[:12]} (idempotent)."
 
-        from ouroboros.tools.task_tree import tree_root_id
-
-        root_task_id = tree_root_id(ctx)
-        parent_task_id = str(getattr(ctx, "task_id", "") or "").strip()
-        if _child_disposition_lineage(data) != (root_task_id, parent_task_id, tid):
-            return (
-                f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} does not carry the exact "
-                "root/parent lineage required for a tree-ledger disposition."
-            )
-
-        def recorded() -> bool:
-            row = child_result_disposition_row(root_task_id, parent_task_id, tid, expected, data_root=status_drive_root)
-            return bool(row and row.get("payload") == normalized and str(row.get("text") or "") == reason_text)
-
-        if recorded():
-            return (
-                f"OK: child {tid} is already marked {disposition} for result "
-                f"{expected[:12]} (idempotent)."
-            )
-
-        metadata = (
-            getattr(ctx, "task_metadata", {})
-            if isinstance(getattr(ctx, "task_metadata", {}), dict)
-            else {}
-        )
+        metadata = getattr(ctx, "task_metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
         role = str(metadata.get("role") or getattr(ctx, "role", "") or "")
         appended = tree_ledger_append(
             root_task_id,
@@ -358,22 +365,18 @@ def _record_child_result_disposition(
                 f"authoritative task-tree decision for {tid}."
             )
 
-        current = load_effective_task_result(status_drive_root, tid) or {}
+        current = snapshot(after_append=True)
+        if isinstance(current, ToolResult):
+            return current
         if _child_result_sha256(current) != expected:
-            return (
-                _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=(f"⚠️ CHILD_RESULT_STALE: {tid} changed while its disposition was recorded; "
-                "the old row remains audit evidence but does not close the new result.")))
-            )
-        if _child_disposition_lineage(current) != (root_task_id, parent_task_id, tid):
-            return (
-                f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} lineage changed while its "
-                "disposition was recorded."
-            )
-        if not recorded():
-            return (
-                f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: a later decision replaced "
-                f"the disposition for {tid}; this caller did not overwrite it."
-            )
+            return ToolResult("blocked", "LEGACY_BLOCKED", (
+                f"⚠️ CHILD_RESULT_STALE: {tid} changed while its disposition was recorded; "
+                "the old row remains audit evidence but does not close the new result."))
+        if _child_disposition_lineage(current) != lineage:
+            return f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} lineage changed while its disposition was recorded."
+        if not recorded(current):
+            return (f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: the ledger does not show the requested decision "
+                    f"as current for {tid}. Inspect it before issuing another disposition.")
     return f"OK: child {tid} marked {disposition} for result {expected[:12]}."
 
 
@@ -382,24 +385,12 @@ def _record_child_result_disposition_batch(
     payload: Dict[str, Any],
     rationale: str,
 ) -> str:
-    """Record dispositions for MANY children in ONE tree_note call.
-
-    Each ``children`` entry is validated and recorded exactly like the single
-    form (same exact-hash binding, lineage gates, and idempotency — the batch
-    expands into the same individual authoritative ledger rows, so every
-    existing reader is unchanged). Entries are independent: an invalid entry is
-    rejected with a clear per-entry error naming it, while valid entries still
-    record. The shared tree_note text is the rationale for every entry.
-    """
+    """Decide children independently using the single-entry rules and one rationale."""
 
     envelope_extra = sorted(set(payload) - {"type", "children"})
     children = payload.get("children")
     if envelope_extra or not isinstance(children, list) or not children:
-        # An ALL-OR-NOTHING argument error is published exactly like the single
-        # form's (same code, same identifier), so it reads as an argument error
-        # instead of LEGACY_WARNING. The text is byte-identical to the returned
-        # string on purpose: the registry counts a typed publication only while
-        # `published.text == result`, so rewording here silently untypes it.
+        # Publish the entire text; the registry accepts only an exact match.
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=(
                 "⚠️ CHILD_RESULT_DISPOSITION_INVALID: the batch form is exactly "
@@ -409,7 +400,7 @@ def _record_child_result_disposition_batch(
                 + ". Nothing was recorded (atomic no-op)."
             )))
     lines: list[str] = []
-    recorded = 0
+    recorded = unreadable = unconfirmed = 0
     for index, entry in enumerate(children):
         if not isinstance(entry, dict):
             lines.append(f"[entry {index}] ⚠️ CHILD_RESULT_DISPOSITION_INVALID: entry must be a JSON object.")
@@ -417,11 +408,22 @@ def _record_child_result_disposition_batch(
         single = dict(entry)
         single.setdefault("type", CHILD_RESULT_DISPOSITION_TYPE)
         label = str(entry.get("child_task_id") or f"entry {index}")
-        outcome = _record_child_result_disposition(ctx, single, rationale)
-        if outcome.startswith("OK:"):
+        outcome = _child_disposition_outcome(ctx, single, rationale)
+        text = outcome.text if isinstance(outcome, ToolResult) else outcome
+        phase = outcome.meta.get("disposition_read_phase") if isinstance(outcome, ToolResult) else None
+        unreadable += phase == "before_append"
+        unconfirmed += phase == "readback"
+        if text.startswith("OK:"):
             recorded += 1
-        lines.append(f"[{label}] {outcome}")
+        lines.append(f"[{label}] {text}")
     total = len(children)
+    details = "\n" + "\n".join(lines)
+    if unreadable or unconfirmed:
+        code = "LEGACY_WARNING" if recorded else "LEGACY_UNAVAILABLE"
+        header = (f"⚠️ CHILD_RESULT_DISPOSITION_PARTIAL: {recorded}/{total} entries confirmed; "
+                  f"{unreadable} unavailable before append, {unconfirmed} unconfirmed after append.")
+        return _publish_tool_result(ctx, ToolResult("ok" if recorded else "unavailable", code, header + details,
+                                                   {"operation_outcome": "unknown"} if unconfirmed else {}))
     if recorded == total:
         header = f"OK: batch child disposition recorded for {recorded} child(ren)."
     elif recorded:
@@ -430,19 +432,9 @@ def _record_child_result_disposition_batch(
             "the failed entries below were rejected individually and must be corrected."
         )
     else:
-        # Zero recorded is the other all-or-nothing argument error. It publishes
-        # the WHOLE returned string, per-entry lines included: publishing only
-        # the header would break the `published.text == result` equality and drop
-        # this back to LEGACY_WARNING.
-        header = (
-            f"⚠️ CHILD_RESULT_DISPOSITION_INVALID: 0/{total} batch entries were recorded."
-        )
-        return _publish_tool_result(ctx, ToolResult(
-            status="error", code="TOOL_ARG_ERROR", text=header + "\n" + "\n".join(lines)))
-    # The MIXED case stays an untyped warning: its text already names the exact
-    # counts, and a new identifier would need an APPROVED_DELTAS row plus a
-    # sanctioned regeneration of a golden pinned to another SHA.
-    return header + "\n" + "\n".join(lines)
+        header = f"⚠️ CHILD_RESULT_DISPOSITION_INVALID: 0/{total} batch entries were recorded."
+        return _publish_tool_result(ctx, ToolResult("error", "TOOL_ARG_ERROR", header + details))
+    return header + details
 
 
 def _record_current_child_result_disposition(
@@ -618,6 +610,8 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
                         f"  • [{r.get('kind')}] {_clip(r.get('text'), 400)}{detail}"
                     )
     except Exception:
+        if v in ("partials", "summary"):
+            parts.append("  ⚠️ Latest beacons unavailable: the task tree ledger could not be read.")
         log.debug("peek_task ledger read failed for %s", tid, exc_info=True)
     if v in ("tail", "summary"):
         result = str(data.get("result") or "")

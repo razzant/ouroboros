@@ -24,6 +24,7 @@ from ouroboros.delivery_seal import (
     _release_for_owner_followup,
 )
 from ouroboros.loop_delivery import (
+    _PARTIAL_EVIDENCE_PREFIX,
     _current_delivery_candidate,
     _no_tool_final_answer,
     _replace_delivery_candidate,
@@ -308,6 +309,7 @@ def test_changed_material_under_the_same_reply_supersedes_the_bound_result_run(c
     tool_ctx, tools, ctx, trace, candidate, _run = case
     trace["tool_calls"].append({"tool": "write_file", "args": {"path": "report.md"}, "status": "ok"})
     candidate = _replace_delivery_candidate(tools, ctx, trace, candidate.full_text, control="candidate")
+    material = candidate.evidence_revision, candidate.evidence_fingerprint
     subject_sha = delivery_subject_hash(tool_ctx, trace)
     bound = _bind_review_run(trace, {"record_id": "r1", "verdict": {"aggregate": "PASS"},
                                      "subject": {"diff_sha": subject_sha}}, subject_sha, "advisory")
@@ -323,6 +325,7 @@ def test_changed_material_under_the_same_reply_supersedes_the_bound_result_run(c
     ok, error = apply_delivery_subject_decision(tools, ctx, trace, {"owner_source_sha256": observed["owner_source_sha256"]})
     assert ok and not error
     assert bound.get("superseded_by_revision"), "changed material is a new review subject (#3304)"
+    assert (candidate.evidence_revision, candidate.evidence_fingerprint) == material, "ingress alone does not rebind the retained answer"
     assert result_unexamined(trace) is True, "the door's one fact turns unexamined again"
     outcome = {"outcome_axes": {"objective": {"status": "not_evaluated"}, "execution": {"status": EXECUTION_OK}}}
     apply_receipt_absent_flag(outcome, trace, tool_ctx.drive_root, "root")
@@ -378,3 +381,94 @@ def test_renominated_evidence_under_the_same_reply_unexamines_an_already_asked_r
     assert reused is bound and not reused.get("superseded_by_revision"), "the settled record is current again"
     assert result_unexamined(trace) is False and "receipt_absent" not in objective_warnings(), \
         "a genuinely current exact receipt is a positive"
+
+
+def _partial_evidence(monkeypatch, byte: str) -> str:
+    """One provider of other evidence is temporarily unavailable: every observation is partial."""
+    partial = _PARTIAL_EVIDENCE_PREFIX + byte * 64
+    monkeypatch.setattr("ouroboros.loop_delivery.observed_delivery_evidence", lambda *_args, **_kwargs: partial)
+    return partial
+
+
+@pytest.mark.parametrize("nomination", ["indices", "criteria"])
+def test_explicit_nomination_change_supersedes_review_despite_unread_evidence(case, monkeypatch, nomination):
+    """#5690: an explicit change of nominated indices (or criteria) is independently known, so it
+    supersedes the earlier result review even while one evidence provider is down and the material
+    comparison sees only a partial fingerprint. The retained answer keeps its bytes and rebinds to
+    the observation as it is — no invented complete binding."""
+    from ouroboros.outcomes import EXECUTION_OK, apply_receipt_absent_flag, result_unexamined
+    from ouroboros.tools.review_result import _bind_review_run
+
+    tool_ctx, tools, ctx, trace, candidate, _run = case
+    trace["tool_calls"].append({"tool": "read_file", "args": {"path": "report.json"},
+                                "status": "ok", "result": '{"valid": false}'})
+    trace["tool_calls"].append({"tool": "write_file", "args": {"path": "report.md"}, "status": "ok"})
+    candidate = _replace_delivery_candidate(tools, ctx, trace, candidate.full_text, control="candidate")
+    subject_sha = delivery_subject_hash(tool_ctx, trace)
+    bound = _bind_review_run(trace, {"record_id": "r1", "verdict": {"aggregate": "PASS"},
+                                     "subject": {"diff_sha": subject_sha}}, subject_sha, "advisory")
+    assert not bound.get("superseded_by_revision") and result_unexamined(trace) is False
+
+    partial = _partial_evidence(monkeypatch, "d")
+    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    selected = ({"material_tool_indices": [0]} if nomination == "indices"
+                else {"effective_criteria": "Complete report, focused on the schedule."})
+    ok, error = apply_delivery_subject_decision(tools, ctx, trace, {
+        "owner_source_sha256": observed["owner_source_sha256"], **selected})
+    assert ok and not error
+    assert str(bound.get("superseded_by_revision") or "").startswith("subject-"), \
+        "the explicit selector change is a new review subject even under unread evidence"
+    assert result_unexamined(trace) is True, "the superseded run no longer speaks for the answer"
+    outcome = {"outcome_axes": {"objective": {"status": "not_evaluated"}, "execution": {"status": EXECUTION_OK}}}
+    apply_receipt_absent_flag(outcome, trace, tool_ctx.drive_root, "root")
+    assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), \
+        "the record keeps the fact"
+    assert candidate.full_text == "The complete report."
+    if nomination == "indices":
+        assert candidate.material_tool_indices == (0,)
+    else:
+        assert candidate.effective_criteria == selected["effective_criteria"]
+    assert candidate.evidence_fingerprint == partial, "rebound to the partial observation, not a complete invention"
+
+
+def test_repeated_nomination_under_unread_evidence_names_no_change(case, monkeypatch):
+    """#5690: a nomination that repeats the criteria already in force is not a change. With the
+    material comparison unavailable (a partial fingerprint), the earlier bound review stays current."""
+    from ouroboros.tools.review_result import _bind_review_run
+
+    tool_ctx, tools, ctx, trace, candidate, _run = case
+    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    ok, error = apply_delivery_subject_decision(tools, ctx, trace, {
+        "owner_source_sha256": observed["owner_source_sha256"],
+        "effective_criteria": "Complete report, focused on the budget."})
+    assert ok and not error
+    subject_sha = delivery_subject_hash(tool_ctx, trace)
+    bound = _bind_review_run(trace, {"record_id": "r1", "verdict": {"aggregate": "PASS"},
+                                     "subject": {"diff_sha": subject_sha}}, subject_sha, "advisory")
+    _partial_evidence(monkeypatch, "e")
+    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    ok, error = apply_delivery_subject_decision(tools, ctx, trace, {
+        "owner_source_sha256": observed["owner_source_sha256"],
+        "effective_criteria": "Complete report, focused on the budget."})
+    assert ok and not error
+    assert not bound.get("superseded_by_revision"), "an unchanged nomination is not a change"
+
+
+def test_ingress_ack_under_unread_evidence_keeps_material_binding(case, monkeypatch):
+    """#5690: a pure ingress acknowledgement is never a nomination. An unread sample alone names
+    no change, and the retained answer keeps its material binding exactly as it was."""
+    from ouroboros.tools.review_result import _bind_review_run
+
+    tool_ctx, tools, ctx, trace, candidate, _run = case
+    subject_sha = delivery_subject_hash(tool_ctx, trace)
+    bound = _bind_review_run(trace, {"record_id": "r1", "verdict": {"aggregate": "PASS"},
+                                     "subject": {"diff_sha": subject_sha}}, subject_sha, "advisory")
+    _partial_evidence(monkeypatch, "f")
+    observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
+    binding = (candidate.evidence_revision, candidate.evidence_fingerprint)
+    ok, error = apply_delivery_subject_decision(tools, ctx, trace,
+                                                {"owner_source_sha256": observed["owner_source_sha256"]})
+    assert ok and not error
+    assert not bound.get("superseded_by_revision"), "an unread sample alone is not a change"
+    assert (candidate.evidence_revision, candidate.evidence_fingerprint) == binding, \
+        "ingress alone leaves the retained answer's material binding unchanged"
