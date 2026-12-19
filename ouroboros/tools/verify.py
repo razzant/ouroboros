@@ -386,21 +386,27 @@ def _within_readonly_orchestrator_root(ctx: ToolContext, candidate: pathlib.Path
     return False
 
 
-def _confine_artifact_path(ctx: ToolContext, raw: str) -> tuple[pathlib.Path | None, str]:
+def _confine_artifact_path(ctx: ToolContext, raw: str, *, cwd: pathlib.Path | None = None) -> tuple[pathlib.Path | None, str]:
     """SSOT confinement for a declared artifact path. The RESOLVED path (absolute or relative) must stay inside the active
     workspace, OR a read-only orchestrator root (subagent_projects / deliverables — existence observation of a child's
     deliverable), else clear the user_files guards (control-plane/secret and outside-home refused) — so a relative
     `../../etc/passwd` cannot probe arbitrary host files. Returns (candidate, refused_reason): the resolved host path, and
     a non-empty reason when refused; both falsy only for the empty string, because whitespace is part of a name."""
     from ouroboros.tool_access import path_is_relative_to, user_files_path_block_reason
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
 
     text = str(raw or "")
     if not text:
         return None, ""
-    active = pathlib.Path(active_repo_dir_for(ctx)).resolve(strict=False)
     p = pathlib.Path(text)
-    candidate = (p if p.is_absolute() else (active / text)).resolve(strict=False)
-    within_active = candidate == active or path_is_relative_to(candidate, active)
+    try:
+        active = pathlib.Path(active_repo_dir_for(ctx)).resolve(strict=False)
+    except RoomFolderUnavailable as exc:
+        if cwd is None and not p.is_absolute():
+            return None, f"relative artifact path needs an available project folder: {exc}"
+        active = None
+    candidate = (p if p.is_absolute() else (cwd or active) / p).resolve(strict=False)
+    within_active = active is not None and path_is_relative_to(candidate, active)
     if within_active or _within_readonly_orchestrator_root(ctx, candidate):
         return candidate, ""
     if user_files_path_block_reason(ctx, candidate):
@@ -435,7 +441,7 @@ def _observe_artifacts(ctx: ToolContext, artifact_paths: List[str]) -> tuple[str
 
 
 def _bytes_equal_confinement_block(
-    ctx: ToolContext, a_raw: str, b_raw: str, *, use_executor: bool
+    ctx: ToolContext, a_raw: str, b_raw: str, *, work_dir: pathlib.Path, use_executor: bool
 ) -> str:
     """Confinement for the bytes_equal operands (adversarial r1 — the comparison is a
     BYTE-READ oracle: sizes + a hexdump of the first divergence). Both declared paths
@@ -458,7 +464,7 @@ def _bytes_equal_confinement_block(
             _ep = pathlib.PurePosixPath(str(raw).replace("\\", "/"))
             if _ep.is_absolute() or ".." in _ep.parts:
                 return f"bytes_equal refused: executor paths must be workspace-relative (got {raw!r})"
-        candidate, refused = _confine_artifact_path(ctx, raw)
+        candidate, refused = _confine_artifact_path(ctx, raw, cwd=work_dir)
         if refused:
             return f"bytes_equal refused: {refused}"
         if candidate is not None:
@@ -495,7 +501,7 @@ def _compare_files_bytes_equal(
     records that separately from the primary command's process facts."""
     a_raw, b_raw = artifact_paths
     a_name, b_name = path_for_prose(a_raw), path_for_prose(b_raw)
-    refusal = _bytes_equal_confinement_block(ctx, a_raw, b_raw, use_executor=use_executor)
+    refusal = _bytes_equal_confinement_block(ctx, a_raw, b_raw, work_dir=work_dir, use_executor=use_executor)
     if refusal:
         return _ByteComparison(None, refusal)
     if use_executor:

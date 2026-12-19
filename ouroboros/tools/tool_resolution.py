@@ -430,7 +430,7 @@ _VERIFY_RUN_KINDS = frozenset(VERIFY_RUN_KINDS)  # Re-exported by registry.
 
 def _target_binding_operation(name: str, args: dict[str, Any]) -> str | None:
     if name == "review_change" and str(args.get("subject") or "").strip() == "result":
-        return None  # a result review reads this task's own result, never a workspace target
+        return None  # Result review reads this task's frozen result.
     if name == "set_task_cost_cap":
         return "work_cap"  # one work and the decision the call stands on, not a path
     operation = _TARGET_BINDING_OPERATIONS.get(name)
@@ -493,8 +493,6 @@ def _normalize_tool_call_args(entry: "ToolEntry", args: dict[str, Any]) -> None:
     for alias, canonical in aliases.items():
         if alias in args and canonical in accepted and alias not in accepted and canonical not in args:
             args[canonical] = args.pop(alias)
-    if tool_name in _IGNORE_ROOT_ARG_TOOLS and "root" in args and "root" not in accepted:
-        args.pop("root", None)
     if tool_name == "delegate_start" and str(args.get("root") or "").strip() == "active_workspace":
         # #1304: the schema's documented default IS omission (the #882 rule), removed
         # before the configured-session selector check and the payload binder read it.
@@ -587,6 +585,10 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
     operation = _target_binding_operation(name, args)
     if operation is None:
         return None
+    if name == "review_change":
+        from ouroboros.tools.review_change_binding import bind_review_change_dispatch
+
+        return bind_review_change_dispatch(ctx, args, _registry().build_resolved_resource_binding)
     if operation == "work_cap":
         from ouroboros.tools.control_mind import prepare_task_cost_cap
 
@@ -605,15 +607,6 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             ctx,
             operation=operation,
             process_cwd=str(args.get("cwd") or ""),
-            bucket=str(args.get("bucket") or ""),
-            skill_name=str(args.get("skill_name") or ""),
-        )
-    if name == "delegate_start":
-        return _registry().build_resolved_resource_binding(
-            ctx,
-            root=str(args.get("root") or ""),
-            operation="write",
-            path=".",
             bucket=str(args.get("bucket") or ""),
             skill_name=str(args.get("skill_name") or ""),
         )
@@ -680,7 +673,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             for item in args.get("edits") or []
             if isinstance(item, dict)
         )
-    return _one(str(args.get("path") or "."))
+    return _one("." if name == "delegate_start" else str(args.get("path") or "."))
 
 
 def _binding_items(binding: Any) -> tuple[Any, ...]:
@@ -825,6 +818,12 @@ class BindingRefused(Exception):
 def _binding_error_text(name: str, root: str, exc: Exception) -> str | ToolResult:
     if isinstance(exc, BindingRefused):
         return exc.result
+    if name == "review_change":
+        from ouroboros.tools.review_change_binding import ReviewChangeArgumentError
+
+        if isinstance(exc, ReviewChangeArgumentError):
+            return ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+                f"⚠️ TOOL_ARG_ERROR (review_change): {exc}. No reviewer was dispatched."))
     detail = str(exc)
     if detail.startswith("SKILL_REDIRECT_BLOCKED:"):
         return f"⚠️ {detail}"

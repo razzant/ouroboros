@@ -556,9 +556,21 @@ class Memory:
             ),
         )
 
-    def load_dialogue_blocks(self) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _optional_legacy_bytes(path: pathlib.Path, default: bytes) -> bytes:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return default
+
+    def load_dialogue_blocks(self, *, strict: bool = False) -> List[Dict[str, Any]]:
         path = self.drive_root / "memory" / "dialogue_blocks.json"
-        return self._load_json_blocks(path)
+        if not strict:
+            return self._load_json_blocks(path)
+        blocks = json.loads(self._optional_legacy_bytes(path, b"[]"))
+        if not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks):
+            raise ValueError("Legacy dialogue blocks must be a JSON array of objects")
+        return blocks
 
     def _durable_dialogue_gaps(
         self, blocks: Optional[List[Dict[str, Any]]] = None,
@@ -587,9 +599,13 @@ class Memory:
             })
         return gaps, identities
 
-    def load_dialogue_meta(self) -> Dict[str, Any]:
+    def load_dialogue_meta(self, *, strict: bool = False) -> Dict[str, Any]:
         path = self.drive_root / "memory" / "dialogue_meta.json"
-        return read_json_dict(path) or {}
+        if not strict:
+            return read_json_dict(path) or {}
+        from ouroboros.memory_nomination_receipts import parse_meta
+
+        return parse_meta(self._optional_legacy_bytes(path, b"{}"))
 
     def _load_json_blocks(self, path: pathlib.Path) -> List[Dict[str, Any]]:
         if not path.exists():
@@ -746,6 +762,7 @@ class Memory:
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
         stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
+        include_consolidation: bool = True, upper: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
@@ -758,10 +775,12 @@ class Memory:
         (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
         A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
         ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row (not on ``newest``).
+        Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
         from ouroboros import chat_chain, dialogue_store as ds
 
-        upper = ds.stream_end(self.drive_root, "chat")
+        if upper is None:
+            upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
         shown: set = set()  # what a Project read through the appearance index may lack (``room_appearances.read_gaps``)
         tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip)
@@ -784,7 +803,8 @@ class Memory:
         from ouroboros.dialogue_recall import capture_coverage  # the words reader's postings path shares it
 
         coverage = capture_coverage(self, upper=upper, imported=imported,
-                                    matched=len(entries) if tail is None else tail[1], shown=shown)
+                                    matched=len(entries) if tail is None else tail[1], shown=shown,
+                                    include_consolidation=include_consolidation)
         if tail is not None:
             coverage["reading_tail"] = {"total": tail[1]}
         return entries, coverage

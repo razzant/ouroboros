@@ -341,11 +341,15 @@ def admit_selected_path_policy(reader, binding, *, entry=None, read_admitted=Fal
     # effective working folder (``active_repo_dir``'s rule, so a folderless task answers for its task
     # drive) anchors its contract's relative paths exactly as the asked address does.
     from ouroboros.tool_access import folderless_scratch_dir
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.tools.tool_resolution import active_repo_dir_for
     from ouroboros.work_domain import settle
 
-    workspace = settle(folderless_scratch_dir(reader, create=False) or active_repo_dir_for(reader))
-    if workspace != settle(binding.base_path):
+    try:
+        workspace = settle(folderless_scratch_dir(reader, create=False) or active_repo_dir_for(reader))
+    except RoomFolderUnavailable:
+        workspace = None  # The binding still supplies its own policy anchor.
+    if workspace is not None and workspace != settle(binding.base_path):
         policies.append(replace(binding, base_path=workspace))
     for policy in policies:
         for target, is_entry in targets:

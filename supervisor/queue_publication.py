@@ -551,6 +551,18 @@ def _kept_by_memo() -> bool:
     return _STATE["kept"] is not None and _STATE["kept"] == _custody_key()
 
 
+def saved_queue_blocks_absence() -> bool:
+    """Off Q: the live maps cannot prove absence while saved work can still return."""
+    from supervisor.queue_snapshot import saved_queue_decision, saved_return_unconfirmed, snapshot_names_work
+
+    q = _queue()
+    if saved_queue_decision() is True or saved_return_unconfirmed(q.DRIVE_ROOT):
+        return True
+    # Restore decides the live maps before its publication. A failed first write can leave the old rows on disk.
+    path, published = q.QUEUE_SNAPSHOT_PATH, q.QUEUE_PUBLICATION
+    return (published is None or published[0] != path or _STATE["write_failed"]) and snapshot_names_work(path, require_readable=True)
+
+
 def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[str, Any]] = None,
              waits: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
     """Under Q: the thin rows and queue facts of this revision; None when the saved queue is kept. ``pool``,

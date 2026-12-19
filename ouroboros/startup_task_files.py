@@ -99,23 +99,32 @@ def child_drive_absent(root, child, task_id):
         return True
 
 
+def legacy_child_result_present(root, drive, task_id):
+    """A coarse store probe can skip unreadable loose results; check the exact address without adopting it."""
+    from ouroboros.confined_files import confined_directory
+    from ouroboros.task_results import task_result_path
+
+    path = task_result_path(drive, task_id, create=False)
+    # Open the drive itself first: a disappeared drive is not an empty result directory.
+    with confined_directory(root, drive.relative_to(root).parts) as directory:
+        try:
+            with directory.child(path.parent.name) as results:
+                results.identity(path.name)
+        except FileNotFoundError:
+            return False
+    return True
+
+
 def unplaced_capture_has_child_result(root, task_id):
     """Recheck only this task's own layouts under publication custody; a read fault is not absence."""
-    from ouroboros.confined_files import confined_directory
     from ouroboros.task_custody import own_child_drives
     from ouroboros.task_results import load_task_result
 
     for drive in own_child_drives(root, task_id, strict=True):
         if load_task_result(drive, task_id, strict=True) is not None:
             return True
-        # Before SQLite import, the store's coarse legacy probe can skip an unreadable
-        # result directory. Check the exact legacy address without reading or adopting it.
-        try:
-            with confined_directory(root, (*drive.relative_to(root).parts, "task_results")) as results:
-                results.identity(f"{task_id}.json")
-        except FileNotFoundError:
-            continue
-        raise ValueError("unplaced child has a legacy result not established by the strict store read")
+        if legacy_child_result_present(root, drive, task_id):
+            raise ValueError("unplaced child has a legacy result not established by the strict store read")
     return False
 
 
@@ -276,3 +285,39 @@ def recover_terminal_task_files(drive_root, protected):
             report["errors"].append(f"{task_id}: {type(exc).__name__}: {exc}")
     rest.commit()
     return report
+
+
+def recheck_recovery_gaps(drive_root, report, *, log):
+    """Amend the boot report with held obligations after task reconciliation.
+
+    A proven address-only question hold remains unresolved but does not hold
+    the fallback-script sweep. An unreadable census defers destructive pruning.
+    """
+    from ouroboros import obligations
+    from ouroboros.startup_migrations import recheck_question_gaps, settled_question_address_gaps
+
+    try:
+        gaps = obligations.members(drive_root, "unknowns")
+        if gaps:
+            for repair in (obligations.recover_result_gaps, recheck_question_gaps):
+                try:
+                    repair(drive_root, gaps)
+                except Exception:
+                    log.warning("Startup %s deferred; re-reading the held obligations", repair.__name__, exc_info=True)
+            gaps = obligations.members(drive_root, "unknowns")
+        try:
+            address_only = settled_question_address_gaps(drive_root, gaps)
+        except Exception:
+            address_only = set()  # still know the held addresses, but cannot exempt any from the script gate
+            log.warning("Startup question holds could not be classified", exc_info=True)
+        blocking = list(report["unresolved"])
+        for identity, facts in gaps.items():
+            name = facts.get("task_id", identity)
+            report["unresolved"].append(name)
+            if identity not in address_only:
+                blocking.append(name)  # another cause on the same task still blocks
+        report["script_blockers"] = blocking
+    except Exception:
+        report["unresolved"].append("*")
+        report["errors"].append("unknown_obligations_unavailable")
+        log.warning("Startup repair gaps unavailable; destructive pruning remains deferred", exc_info=True)

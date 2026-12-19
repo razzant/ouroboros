@@ -55,6 +55,10 @@ def late_answer_ref(value: Any) -> dict[str, Any] | None:
     return ref
 
 
+def late_answer_message_id(task_id: str, quiz_id: str) -> str:
+    return f"{_LATE_ANSWER_PREFIX}{task_id}:{quiz_id}"
+
+
 def is_late_answer_row(row: Mapping[str, Any]) -> bool:
     """Candidate for display as a late quiz input. An older delivery key alone proves no words or choice."""
     client = row.get("client_message_id")
@@ -74,7 +78,7 @@ def bound_late_answer(row: Mapping[str, Any]) -> dict[str, Any] | None:
     ref = late_answer_ref(row.get("late_answer")) or {}
     quiz = (ref.get("answer_snapshot") or {}).get("quiz")
     if (not quiz or quiz.get("secret_request") or quiz.get("secret_outcome")
-            or row.get("client_message_id") != f"{_LATE_ANSWER_PREFIX}{ref['task_id']}:{ref['quiz_id']}"
+            or row.get("client_message_id") != late_answer_message_id(ref["task_id"], ref["quiz_id"])
             or (room := proven_publication(quiz)) is None or room != row.get("chat_id")
             or not (shown := late_answer_owner_text(quiz)) or row.get("text") != shown):
         return None

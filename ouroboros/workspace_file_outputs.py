@@ -932,14 +932,19 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
     capture records no version for that path without erasing its neighbors.
     """
     from ouroboros.artifacts import copy_file_to_task_artifacts, task_id_for_artifacts
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.tools.tool_resolution import active_repo_dir_for, system_repo_dir_for
     from ouroboros.workspace_admission import has_git_metadata
 
     root = work_domain.settle(workspace_root)  # a work folder by its spelling; its files read by the confined intake
     if (not ((work_domain.kind(root) == "dir") if work_domain.is_work(root) else root.is_dir())
             or task_id_for_artifacts(ctx) == "interactive"
-            or root == system_repo_dir_for(ctx).resolve(strict=False)
-            or root != work_domain.settle(active_repo_dir_for(ctx))):
+            or root == system_repo_dir_for(ctx).resolve(strict=False)):
+        return ""
+    try:
+        if root != work_domain.settle(active_repo_dir_for(ctx)):
+            return ""
+    except RoomFolderUnavailable:  # independent, explicitly addressed output; no workspace to capture for
         return ""
     git_root = has_git_metadata(root)
     if git_root and not (paths := _git_ignored(root, paths)):

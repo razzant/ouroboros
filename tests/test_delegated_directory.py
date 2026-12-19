@@ -110,6 +110,22 @@ def test_start_uses_normal_writing_mode_without_git_or_fake_snapshot(tmp_path, m
     assert not (target / ".git").exists()
 
 
+@pytest.mark.parametrize("mode", ["ask", "agent"])
+def test_refused_room_delegate_start_is_definitely_unrun(tmp_path, monkeypatch, mode):
+    from ouroboros.gateways import claudexor
+
+    ctx, target = context(tmp_path, monkeypatch)
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    engine = DirectoryEngine(target)
+    monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *_a, **_k: engine)
+
+    payload = json.loads(delegate._delegate_start(ctx, "Check files", mode=mode).text)
+    assert payload["reason"] == "workspace_not_active", payload
+    assert payload["definitely_unrun"] is True and payload["workspace_unprepared"] is True
+    assert not engine.posts
+
+
 @pytest.mark.parametrize("options,expected_scope", [
     ({}, None),
     ({"directory_strategy": "direct"}, None),
@@ -378,6 +394,23 @@ def test_discard_is_engine_disposition_not_fake_apply(tmp_path, monkeypatch):
     response = json.loads(integrate_directory_result(ctx, held, "reject", "not selected", engine))
     assert response["status"] == "rejected" and held.patch_disposed == "rejected"
     assert engine.decisions[0][0] == {"action": "discard"}
+    assert not engine.applies and not (target / "out.bin").exists()
+
+
+def test_refused_room_can_reject_a_retained_directory_result_but_cannot_apply(tmp_path, monkeypatch):
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = DirectoryEngine(target), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+
+    refusal = integrate_directory_result(ctx, held, "apply", "accept", engine)
+    assert "INTEGRATE_TARGET_ERROR" in refusal and "No apply was submitted" in refusal
+    assert not engine.applies and not held.patch_disposed
+
+    discarded = json.loads(integrate_directory_result(ctx, held, "reject", "not selected", engine))
+    assert discarded["status"] == "rejected" and held.patch_disposed == "rejected"
+    assert [request for request, _key in engine.decisions] == [{"action": "discard"}]
     assert not engine.applies and not (target / "out.bin").exists()
 
 

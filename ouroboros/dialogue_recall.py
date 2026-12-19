@@ -110,7 +110,7 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
 
 
 def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], matched: int,
-                     shown: Any = ()) -> Dict[str, Any]:
+                     shown: Any = (), include_consolidation: bool = True) -> Dict[str, Any]:
     """The legacy reader's coverage of one capture below ``upper`` (``Memory.read_chat_generations`` and both
     paths of the words reader build it here): skipped intervals, import state, a room's appearance gaps, the
     frozen consolidation cursor and the durable gap blocks."""
@@ -135,15 +135,29 @@ def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], ma
         "snapshot_changed_during_read": False, "snapshot_stable": bool(imported["imported"]),
         "reader": "chat_history(count, offset, search)",
     }
-    if imported["imported"]:
-        _position, missing = chat_chain.generation_cursor(memory.drive_root, memory.load_dialogue_meta())
-        if missing:
+    if include_consolidation:
+        consolidation, durable_gap_ids = consolidation_coverage(memory, imported=imported["imported"])
+        gaps.extend(consolidation)
+        coverage["durable_gap_ids"] = durable_gap_ids
+    return coverage
+
+
+def consolidation_coverage(memory: Any, *, imported: bool, strict: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Non-indexed coverage; a negative proof bypasses lenient readers and their display cache."""
+    from ouroboros import chat_chain
+    from ouroboros.memory_nomination_receipts import MISSING_CURSOR, missing_cursor
+
+    gaps = []
+    blocks = memory.load_dialogue_blocks(strict=True) if strict else None
+    if imported:
+        meta = memory.load_dialogue_meta(strict=True) if strict else memory.load_dialogue_meta()
+        if strict and missing_cursor(meta, has_blocks=bool(blocks)):
+            gaps.append({"kind": "consolidation_cursor_missing", "detail": MISSING_CURSOR})
+        elif chat_chain.generation_cursor(memory.drive_root, meta)[1]:
             gaps.append({"kind": "consolidation_cursor_generation_missing",
                          "detail": "The consolidation cursor names a generation that is no longer readable."})
-    durable_gaps, durable_gap_ids = _durable_gaps(memory)
-    gaps.extend(durable_gaps)
-    coverage["durable_gap_ids"] = durable_gap_ids
-    return coverage
+    durable_gaps, durable_gap_ids = memory._durable_dialogue_gaps(blocks) if strict else _durable_gaps(memory)
+    return gaps + durable_gaps, durable_gap_ids
 
 
 # (path, file identity, gaps, ids) of the frozen ``memory/dialogue_blocks.json`` last derived; a process

@@ -305,7 +305,10 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
                 }
                 root.append(bubble);
             }
-            feed.prepend(root);
+            // A late preview belongs below the history edge, where Retry and its notice clearance stay put.
+            const first = feed.firstElementChild;
+            if (first?.classList.contains('chat-load-older')) first.after(root);
+            else feed.prepend(root);
             return true;
         },
         /** A painted copy stands in the feed: the room has words to come in with (app.js's docked panel). */

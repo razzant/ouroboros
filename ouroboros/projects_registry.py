@@ -992,15 +992,11 @@ def mirrored_answer(result: Any, phase: str) -> Dict[str, str]:
 
 
 def create_project(
-    drive_root: Any,
-    project_id: str,
-    *,
-    name: str = "",
-    working_dir: str = "",
-    origin: str = "owner",
+    drive_root: Any, project_id: str, *, name: str = "", working_dir: str = "", origin: str = "owner",
     admission_basis: Optional[dict] = None,
     initial_choice: Optional[dict] = None,
     settings: Optional[dict] = None,
+    provenance: str = "", clone_url: str = "", trusted_at: str = "",
 ) -> Dict[str, Any]:
     """Register an active room with deterministic chat id and an optional folder; a NEW row never
     names a host-managed temporary copy (``TemporaryCopyRefused``), a replay returns its row as it is.
@@ -1009,7 +1005,8 @@ def create_project(
     ``initial_choice``: the model its start was allowed to name for it, which no existing row takes. A settings
     document that is there but cannot be read refuses only a NEW row (``SettingsDocumentUnknown``): its values are
     unknown, so no default is written in their place; a replay needs none. ``settings``: that one strict read when
-    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it."""
+    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it.
+    Initial source facts describe the prepared folder and are saved with that new row, never on replay."""
     pid = sanitize_project_id(project_id)
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
@@ -1069,6 +1066,8 @@ def create_project(
             "pinned": False,
             "delete_error": "",
         }
+        if provenance or clone_url or trusted_at:
+            entry.update(provenance=provenance, clone_url=clone_url, trusted_at=trusted_at)
         data["projects"].append(entry)
         _save(drive_root, data)
         log.info("Project registered: %s (chat_id=%s)", pid, entry["chat_id"])
@@ -1377,10 +1376,13 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
     """Choose the existing folder, or provision one only while the row names none and no ``no_folder``.
 
     Preparation callers can consume the exact chosen row with return_project;
-    reading again after provisioning would lose an intervening rebind/ABA.
+    reading again after provisioning would lose an intervening rebind/ABA. A
+    refused work-root setting raises ``WorkRootUnavailable`` with the repair.
     """
     entry = create_project(drive_root, project_id, admission_basis=admission_basis)
     if not str(entry.get("working_dir") or "").strip() and "no_folder" not in entry:
+        from ouroboros.launch_roots import WorkRootUnavailable
+
         try:
             from ouroboros.genesis_project import provision_genesis_project
 
@@ -1391,6 +1393,8 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
             entry = update_project(drive_root, entry["id"], working_dir=str(handle.path),
                                    only_if_empty=("working_dir",),
                                    admission_basis=project_admission_basis(entry["id"], entry))
+        except WorkRootUnavailable:
+            raise
         except Exception:
             log.warning("Project workspace provisioning failed for %s", project_id, exc_info=True)
             entry = None

@@ -60,14 +60,13 @@ import functools
 import logging
 import os
 import pathlib
-import subprocess
 import threading
 import uuid
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 
 from ouroboros.task_results import STATUS_REQUESTED, STATUS_SCHEDULED, load_task_result, write_task_result
-from ouroboros.store import StoreBusy
+from ouroboros.store import StoreBusy, acquisition_budget
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
 from ouroboros.utils import append_jsonl, utc_now_iso
 from supervisor.task_admission import WORKSPACE_PREPARATION_FIELD as MARKER
@@ -133,7 +132,6 @@ def _process_owner() -> Dict[str, Any]:
 
 
 COPY_LANE, ADMISSION_LANE = "workspace-preparation", "workspace-preparation-validation"
-VALIDATION_LANE = ADMISSION_LANE  # the admission lane's historical name (existing folders validate there)
 PROJECT_WRITE_LANE = "project-placement"
 # The resolver of these surfaces only validates an existing folder and reads its
 # Git HEAD (``_resolve_subagent_constraint``): no copy, no shared worktree lock.
@@ -163,7 +161,7 @@ class PreparationGeneration:
         self._pauses = 0  # process-ending stops under way, each its own (``pause_admission``)
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
-        self._jobs = {lane: collections.deque() for lane in (COPY_LANE, VALIDATION_LANE, PROJECT_WRITE_LANE)}
+        self._jobs = {lane: collections.deque() for lane in (COPY_LANE, ADMISSION_LANE, PROJECT_WRITE_LANE)}
         self._threads: Dict[str, Optional[threading.Thread]] = dict.fromkeys(self._jobs)
 
     def closed(self) -> bool:
@@ -340,12 +338,6 @@ def _requests_preparation(evt: Dict[str, Any]) -> bool:
     return isinstance(requested, dict) and str(requested.get("mode") or "") == ACTING_SUBAGENT_MODE
 
 
-def _no_store_wait():
-    """The short event-entry refusal never waits under Q."""
-    from ouroboros.store import acquisition_budget
-    return acquisition_budget(0)
-
-
 def accept(evt: Dict[str, Any], ctx: Any, route: Dict[str, Any], *, admission: Optional[Callable] = None) -> bool:
     """Claim a subagent request for this generation's lanes; False keeps the inline path.
 
@@ -393,7 +385,7 @@ def _refuse_at_entry(claim: "PreparationClaim", reason: str) -> None:
     """A request no lane can take: the typed refusal, zero-wait on the event loop; a contended write
     leaves the REQUESTED row to the never-delivered recovery rule (its stamp names this server)."""
     try:
-        with _no_store_wait():
+        with acquisition_budget(0):
             claim.refuse(_DETAILS[reason], reason)
     except Exception:
         log.warning("Entry refusal of %s (%s) was not recorded; recovery settles the request",
@@ -673,7 +665,7 @@ class PreparationClaim:
         if not self.resource:
             return "none"
         resource, self.resource = self.resource, {}
-        outcome = _dispose_resource(self.task_id, resource)
+        outcome = _dispose_resource(self.task_id, resource, data_dir=self.ctx.DRIVE_ROOT)
         try:
             append_jsonl(pathlib.Path(self.ctx.DRIVE_ROOT) / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "workspace_preparation_resource", "task_id": self.task_id,
@@ -723,7 +715,7 @@ class PreparationClaim:
 
         root = str(self.route.get("root_task_id") or self.task_id)
         probe = {"id": self.task_id, "root_task_id": root, "parent_task_id": str(self.route.get("parent_id") or "")}
-        with _no_store_wait(), queue._queue_lock:
+        with acquisition_budget(0), queue._queue_lock:
             closed = queue.apply_budget_root_admission_fence(probe, root)
             fence = queue.ACCEPTANCE_FENCES.get(root)
             if not closed and isinstance(fence, dict) and str(fence.get("status") or "") in {"active", "sealed"}:
@@ -791,7 +783,7 @@ def _row_references(row: Dict[str, Any], resource: Dict[str, Any]) -> bool:
                                    str(copy_binding.get("execution_root") or "")}
 
 
-def _dispose_resource(task_id: str, resource: Dict[str, Any]) -> str:
+def _dispose_resource(task_id: str, resource: Dict[str, Any], *, data_dir: Any = None) -> str:
     """Remove exactly the copy ``resource`` names; a different or unknown holder is kept."""
     from ouroboros import genesis_project, subagent_worktrees
 
@@ -805,11 +797,11 @@ def _dispose_resource(task_id: str, resource: Dict[str, Any]) -> str:
                 return "retained_not_owned"
             return "removed" if subagent_worktrees.remove_worktree(path=path) else "retained_remove_failed"
         if surface == "genesis" and path:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True,
-                                  check=False) if pathlib.Path(path).is_dir() else None
-            if head is None or head.returncode != 0 or head.stdout.strip() != str(resource.get("base_sha") or ""):
+            basis = str(resource.get("base_sha") or "")
+            if not basis or genesis_project.genesis_head(path) != basis:
                 return "retained_not_owned"
-            return "removed" if genesis_project.remove_genesis_project(path, task_id=task_id) else "retained_remove_failed"
+            return ("removed" if genesis_project.remove_genesis_project(path, task_id=task_id, data_dir=data_dir)
+                    else "retained_remove_failed")
     except Exception:
         log.warning("Prepared copy %s of %s was kept: disposal failed", path, task_id, exc_info=True)
         return "retained_remove_failed"
@@ -863,27 +855,25 @@ def recover_interrupted_preparations(drive_root: Any, *, stop: Optional[Callable
     A live owner, a foreign reservation or unreadable authority is left alone;
     a SCHEDULED row without a marker belongs to the queue restore.
     """
-    from ouroboros import obligations
     from ouroboros.task_store import owing_documents
 
     root = pathlib.Path(drive_root)
-    report: Dict[str, list] = {"settled": [], "retained": [], "admitted": [], "uncertain": [], "live": [],
-                               "errors": []}
+    report: Dict[str, list] = {"settled": [], "retained": [], "admitted": [], "uncertain": [], "live": [], "errors": []}
     try:
-        _retire_resolved_gaps(root, obligations)
+        _retire_resolved_gaps(root)
         rows = owing_documents(root, (STATUS_REQUESTED, STATUS_SCHEDULED), _owes_recovery)
     except Exception as exc:
         log.warning("Preparation recovery could not read requested rows", exc_info=True)
         report["errors"].append(f"requested_rows_unreadable:{type(exc).__name__}")
         return report
-    for row in rows:
+    for stamp, row in rows:
         marker = row.get(MARKER)
         marked = isinstance(marker, dict) and bool(str(marker.get("token") or ""))
         if stop is not None and stop():
             break
         tid = str(row.get("task_id") or "")
         try:
-            outcome = _recover_one(root, row, marker, obligations) if marked else _recover_unmarked(root, row)
+            outcome = _recover_one(root, row, marker, stamp) if marked else _recover_unmarked(root, row)
             report[outcome].append(tid)
         except Exception:
             log.warning("Preparation recovery of %s failed; it stays for the next pass", tid, exc_info=True)
@@ -891,7 +881,8 @@ def recover_interrupted_preparations(drive_root: Any, *, stop: Optional[Callable
     return report
 
 
-def _recover_one(root: pathlib.Path, row: Dict[str, Any], marker: Dict[str, Any], obligations: Any) -> str:
+def _recover_one(root: pathlib.Path, row: Dict[str, Any], marker: Dict[str, Any], stamp: tuple) -> str:
+    from ouroboros.obligations import record_gap
     from supervisor import queue
 
     tid, token = str(row.get("task_id") or ""), str(marker.get("token") or "")
@@ -916,8 +907,8 @@ def _recover_one(root: pathlib.Path, row: Dict[str, Any], marker: Dict[str, Any]
         reason = _interruption_reason(marker)
         confirmed = PreparationClaim.recovered(root, row, marker).refuse(_DETAILS[reason], reason)
         return "settled" if confirmed else "retained"
-    obligations.add(root, "unknowns", f"task:{tid}", {
-        "task_id": tid, "reason": ADMISSION_UNCERTAIN, "phase": phase, "preparation_token": token})
+    record_gap(root, f"workspace-admission:{tid}", task_id=tid, reason=ADMISSION_UNCERTAIN, stable_for=stamp,
+               phase=phase, preparation_token=token)
     return "uncertain"
 
 
@@ -980,16 +971,25 @@ def _request_ended(root: pathlib.Path, row: Dict[str, Any]) -> str:
     return REQUEST_ORPHANED if str(parent_row.get("status") or "") in _TRULY_TERMINAL_STATUSES else ""
 
 
-def _retire_resolved_gaps(root: pathlib.Path, obligations: Any) -> None:
-    """Drop this owner's ``unknowns`` rows once their row left that claim (a lifecycle owner moved it)."""
-    for identity, facts in obligations.members(root, "unknowns").items():
-        if facts.get("reason") != ADMISSION_UNCERTAIN:
-            continue
-        current = load_task_result(root, str(facts.get("task_id") or ""), strict=True) or {}
-        held = current.get(MARKER) if isinstance(current.get(MARKER), dict) else {}
-        if (str(current.get("status") or "") not in {STATUS_REQUESTED, STATUS_SCHEDULED}
-                or held.get("token") != facts.get("preparation_token")):
-            obligations.remove(root, "unknowns", identity)
+def _retire_resolved_gaps(root: pathlib.Path) -> None:
+    """Discharge only this owner's claim when the result moved on or no longer exists."""
+    from ouroboros import obligations
+    from ouroboros.task_results import STATUS_RUNNING, _TRULY_TERMINAL_STATUSES
+    from ouroboros.task_store import signatures
+    proofs = []
+    gaps = [(identity, facts, tid) for identity, facts in obligations.members(root, "unknowns").items()
+            if (tid := obligations.gap_task(identity, facts, "workspace-admission", {ADMISSION_UNCERTAIN}))
+            and facts.get("reason") == ADMISSION_UNCERTAIN and facts.get("preparation_token")]
+    stamps = signatures(root, (tid for _, facts, tid in gaps if facts.get("result_signature")))
+    for identity, facts, tid in gaps:
+        if tid in stamps and facts.get("result_signature") == list(stamps[tid]):
+            continue  # An unchanged signed claim can only stay owed; liveness and queue are checked separately.
+        current, stamp = obligations.read_gap_task(root, tid, distinguish_absence=True)
+        held = (current or {}).get(MARKER)
+        if stamp is obligations.ABSENT_GAP_TASK or (current and (current["status"] in _TRULY_TERMINAL_STATUSES | {STATUS_RUNNING}
+                or (isinstance(held, dict) and held.get("token") and held["token"] != facts.get("preparation_token")))):
+            proofs.append((identity, facts, stamp))
+    obligations.retire_workspace_admission_gaps(root, proofs, absent_phases=(ADMITTING, ADMITTED))
 
 
 def _reset_for_tests() -> None:

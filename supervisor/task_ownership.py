@@ -182,3 +182,16 @@ def observe_cancel_retry(q, task_id):
         )
         return None
     return reads, retry_target, settled_retry_status
+
+
+def cascade_retry_leaf(root, task_id):
+    """Read the admitted retry leaf off Q in the same snapshot as its bounded lineage."""
+    from ouroboros.cancel_retry_lineage import cancel_target_document, validated_retry_chain
+    from ouroboros.store import open_store
+
+    with open_store(root, write=False) as txn:
+        pointers = txn.row(task_id, "superseded_by", "retry_task_id")
+        if pointers is None or (not pointers[0] and pointers[1] in (None, "", task_id)):
+            return None  # no retry chain: ordinary custody already handles the exact id
+        leaf, _ = validated_retry_chain(root, task_id, txn=txn, legacy_pair=True)
+        return cancel_target_document(root, leaf, txn=txn)

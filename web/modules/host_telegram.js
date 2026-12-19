@@ -137,12 +137,17 @@ export function createTelegramHost({
         for (const header of doc.querySelectorAll?.(ROW_HEADER) || []) fitRow(header);
     }
 
-    // ---- fullscreen as Telegram reports it: dispatching the request proves nothing
-    function syncFullscreen() {
-        if (doc?.documentElement?.dataset) doc.documentElement.dataset.telegramFullscreen = app?.isFullscreen === true ? 'active' : 'expanded';
+    // Insets can move fixed controls without changing any observed border box (for example, a short host row).
+    function syncHostChrome() {
         mirrorInsets();
         fitSoon();
         if (win?.Event) win.dispatchEvent?.(new win.Event('ouro:host-chrome'));
+    }
+
+    // ---- fullscreen as Telegram reports it: dispatching the request proves nothing
+    function syncFullscreen() {
+        if (doc?.documentElement?.dataset) doc.documentElement.dataset.telegramFullscreen = app?.isFullscreen === true ? 'active' : 'expanded';
+        syncHostChrome();
     }
 
     // ---- the host's Back control follows the layer stack and closes one layer
@@ -192,8 +197,8 @@ export function createTelegramHost({
         on('fullscreenFailed', syncFullscreen);  // UNSUPPORTED keeps expanded; ALREADY_FULLSCREEN has set isFullscreen
         syncFullscreen();
         if (app.isFullscreen !== true) call('requestFullscreen', '8.0');
-        on('safeAreaChanged', mirrorInsets);
-        on('contentSafeAreaChanged', mirrorInsets);
+        on('safeAreaChanged', syncHostChrome);
+        on('contentSafeAreaChanged', syncHostChrome);
         paintChrome();
         const onThemePaint = () => paintChrome();
         win?.addEventListener?.('ouro:theme-changed', onThemePaint);

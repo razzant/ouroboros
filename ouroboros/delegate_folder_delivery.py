@@ -656,10 +656,17 @@ def integrate_directory_result(ctx, entry, decision, reason, gateway, *, acknowl
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return (f"⚠️ INTEGRATE_MANIFEST_UNREADABLE: {type(exc).__name__}: {exc}. "
                 "No request was submitted by this call; retained work and any earlier apply intent remain unresolved.")
-    from ouroboros.delegate_shared import orphan_apply_target_ok
-    active, target = Path(ctx.active_repo_dir()).resolve(), Path(entry.target_root).resolve()
-    if decision == "apply" and not (orphan_apply_target_ok(target, active) if orphan else active == target):
-        return "⚠️ INTEGRATE_DELEGATED_TARGET_MISMATCH: the run belongs to another folder."
+    if decision == "apply":
+        from ouroboros.delegate_shared import orphan_apply_target_ok
+        from ouroboros.tool_access_roots import RoomFolderUnavailable
+
+        try:
+            active = Path(ctx.active_repo_dir()).resolve()
+        except RoomFolderUnavailable as exc:
+            return f"⚠️ INTEGRATE_TARGET_ERROR: {exc}. No apply was submitted; the captured result is retained."
+        target = Path(entry.target_root).resolve()
+        if not (orphan_apply_target_ok(target, active) if orphan else active == target):
+            return "⚠️ INTEGRATE_DELEGATED_TARGET_MISMATCH: the run belongs to another folder."
     if paths is not None and (not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not path for path in paths)):
         return "⚠️ TOOL_ARG_ERROR (integrate_delegated_patch): paths must be a nonempty list of captured file paths."
     if admission_check and (refusal := admission_check()):

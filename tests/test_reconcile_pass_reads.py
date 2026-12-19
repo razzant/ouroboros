@@ -8,8 +8,8 @@ largest set; these are the same laws at unit size, each on its own mechanism:
   excludes the queue's ids unread (``server_maintenance.queue_owned_task_ids``);
 - what the sweep does read, it reads once per pass: the candidates' documents in one batch
   (``obligations.result_rows``), one queue document, one events tail (``task_status._SweepReads``);
-- the preparation recovery reads a row again only after a write moved its stamp
-  (``task_store.owing_documents``): a receipt no claim marked owes it nothing until then.
+- the preparation recovery reuses unchanged stamps both to select marked receipts
+  (``task_store.owing_documents``) and to leave its existing uncertain claims in place.
 """
 from __future__ import annotations
 
@@ -70,10 +70,18 @@ def test_a_damaged_member_stays_a_repair_gap_and_hides_no_other(tmp_path):
     write_task_result(tmp_path, "good", "running")
     write_task_result(tmp_path, "bad", "running")
     with store.open_store(tmp_path, write=True) as txn:
+        saved = txn.body_text("bad")
         txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='bad'")
     rows = list(obligations.result_rows(tmp_path, "nonterminal"))
     assert [row["task_id"] for row in rows] == ["good"]
-    assert obligations.members(tmp_path, "unknowns")["task:bad"]["reason"] in {"ValueError", "JSONDecodeError"}
+    gaps = obligations.members(tmp_path, "unknowns")
+    assert gaps["result-read:bad"]["reason"] in {"ValueError", "JSONDecodeError"}
+    assert obligations.recover_result_gaps(tmp_path, gaps) == 0
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='bad'", (saved,))
+    write_task_result(tmp_path, "bad", "completed")
+    assert set(obligations.members(tmp_path, "nonterminal")) == {"good"}
+    assert obligations.recover_result_gaps(tmp_path, gaps) == 1  # no longer a member is not negative read evidence
 
 
 # ---- the queue's own rows are not the sweep's ------------------------------------------------------------------------
@@ -173,18 +181,20 @@ def test_an_unchanged_row_is_read_once_per_stamp(tmp_path, monkeypatch):
     real_fetch = task_store._fetch
     monkeypatch.setattr(task_store, "_fetch", lambda txn, where="", params=(): fetched.append(params) or real_fetch(txn, where, params))
     first = task_store.owing_documents(tmp_path, (STATUS_REQUESTED, STATUS_SCHEDULED), _owes)
-    assert [row["task_id"] for row in first] == ["asked", "marked"]
+    assert [row["task_id"] for _, row in first] == ["asked", "marked"]
+    assert {row["task_id"]: stamp for stamp, row in first} == task_store.signatures(tmp_path, ("asked", "marked"))
     assert len(fetched) == 1 and reads == []
-    first[0]["status"] = "mutated by its reader"
+    first[0][1]["status"] = "mutated by its reader"
     again = task_store.owing_documents(tmp_path, (STATUS_REQUESTED, STATUS_SCHEDULED), _owes)
     assert len(fetched) == 1, "no row moved: no body is read"
-    assert [(row["task_id"], row["status"]) for row in again] == [("asked", STATUS_REQUESTED), ("marked", STATUS_SCHEDULED)]
+    assert [(row["task_id"], row["status"]) for _, row in again] == [("asked", STATUS_REQUESTED), ("marked", STATUS_SCHEDULED)]
+    assert [stamp for stamp, _ in again] == [stamp for stamp, _ in first]
     write_task_result(tmp_path, "plain", STATUS_SCHEDULED, marked=True)  # the write that makes it owed
     moved = task_store.owing_documents(tmp_path, (STATUS_REQUESTED, STATUS_SCHEDULED), _owes)
-    assert [row["task_id"] for row in moved] == ["asked", "marked", "plain"]
+    assert [row["task_id"] for _, row in moved] == ["asked", "marked", "plain"]
     assert len(fetched) == 2 and '"plain"' in fetched[-1][0] and '"marked"' not in fetched[-1][0]
     write_task_result(tmp_path, "asked", "completed")  # it left the selection
-    assert [row["task_id"] for row in task_store.owing_documents(
+    assert [row["task_id"] for _, row in task_store.owing_documents(
         tmp_path, (STATUS_REQUESTED, STATUS_SCHEDULED), _owes)] == ["marked", "plain"]
 
 
@@ -218,3 +228,58 @@ def test_the_preparation_recovery_rests_over_unmarked_receipts(tmp_path, monkeyp
     monkeypatch.setattr(task_store, "_fetch", lambda txn, where="", params=(): fetched.append(params) or real_fetch(txn, where, params))
     prep.recover_interrupted_preparations(tmp_path)
     assert fetched == []
+
+
+def test_uncertain_preparation_reuses_only_the_claim_for_the_observed_result(tmp_path, monkeypatch):
+    from ouroboros import obligations
+    from supervisor import queue, workspace_preparation as prep
+
+    for name, empty in (("PENDING", []), ("RUNNING", {}), ("ADMISSION_RESERVATIONS", {})):
+        monkeypatch.setattr(queue, name, empty)
+    monkeypatch.setattr(prep, "_owner_live", lambda _marker: False)
+    tid, key = "uncertain-admission", "workspace-admission:uncertain-admission"
+    write_task_result(tmp_path, tid, STATUS_REQUESTED, workspace_preparation={"token": "a" * 32, "phase": prep.ADMITTING})
+
+    def uncertain():
+        assert prep.recover_interrupted_preparations(tmp_path)["uncertain"] == [tid]
+        return obligations.members(tmp_path, "unknowns")[key]
+
+    first = uncertain()
+    assert first["reason"] == prep.ADMISSION_UNCERTAIN and first["claim"]
+    assert first["result_signature"] == list(task_store.signature(tmp_path, tid))
+    reads = _document_reads(monkeypatch)
+    documents = task_store._documents
+
+    def decode(pages):
+        rows = documents(pages)
+        reads.extend(task_id for task_id, _ in rows)
+        return rows
+
+    monkeypatch.setattr(task_store, "_documents", decode)
+    assert uncertain() == first
+    assert reads == [], "neither gap retirement nor recovery should decode the unchanged result"
+    with monkeypatch.context() as live:
+        live.setattr(prep, "_owner_live", lambda _marker: True)
+        assert prep.recover_interrupted_preparations(tmp_path)["live"] == [tid]
+    with monkeypatch.context() as reserved:
+        reserved.setitem(queue.ADMISSION_RESERVATIONS, tid, "new-reservation")
+        assert prep.recover_interrupted_preparations(tmp_path)["live"] == [tid]
+    assert reads == [] and obligations.members(tmp_path, "unknowns")[key] == first
+
+    publish = obligations.record_gap
+
+    def advance_before_publish(root, identity, **facts):
+        task_store.patch_document(root, tid, lambda row: {**row, "note": "result updated after selection"})
+        publish(root, identity, **facts)
+
+    with monkeypatch.context() as racing:
+        racing.setattr(obligations, "record_gap", advance_before_publish)
+        assert uncertain() == first  # never re-sign the stale selection with the newer result's stamp
+    moved = uncertain()
+    assert moved["claim"] != first["claim"]
+    assert moved["result_signature"] == list(task_store.signature(tmp_path, tid))
+    assert moved["preparation_token"] == first["preparation_token"] and uncertain() == moved
+    write_task_result(tmp_path, tid, "completed")
+    reads.clear()
+    assert prep.recover_interrupted_preparations(tmp_path)["errors"] == []
+    assert reads == [tid] and key not in obligations.members(tmp_path, "unknowns")

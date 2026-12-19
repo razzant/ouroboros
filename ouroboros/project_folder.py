@@ -48,13 +48,13 @@ def _expected(row: dict) -> str:
     return hashlib.sha256(json.dumps(seen, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
-def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str]:
-    """``(state, reason)`` of the row's folder at this moment, by the checks admission itself applies. A look the
+def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str, bool]:
+    """``(state, reason, protected_overlap)`` by the checks admission itself applies. A look the
     filesystem refuses (no search permission on the way, a symlink loop) found a folder that cannot serve: unusable,
     with that error as its reason, so the view and its repair stay open."""
     folder = str(row.get("working_dir") or "").strip()
     if not folder:
-        return (NONE, "") if "no_folder" in row else (UNSET, "")
+        return (NONE if "no_folder" in row else UNSET), "", False
     from ouroboros.project_sources import temporary_copy_refusal
     from ouroboros.work_domain import WorkDomainUnsettled
     from ouroboros.workspace_admission import WorkspaceRootError, unavailable_workspace_address, validate_project_workspace
@@ -65,12 +65,13 @@ def _observed(row: dict, *, repo_dir: Any, drive_root: Any) -> tuple[str, str]:
             validate_project_workspace(folder, system_repo_dir=repo_dir, drive_root=drive_root)
         except WorkspaceRootError as exc:
             absent = unavailable_workspace_address(folder, system_repo_dir=repo_dir, drive_root=drive_root)
-            return (MISSING if absent else UNUSABLE), "; ".join(part for part in (str(exc), temporary) if part)
+            reason = "; ".join(part for part in (str(exc), temporary) if part)
+            return (MISSING if absent else UNUSABLE), reason, bool(exc.overlap[0])
     except WorkDomainUnsettled:
         raise  # the check found no settled state from which to offer a repair
     except (OSError, RuntimeError) as exc:  # RuntimeError: pathlib's symlink loop before Python 3.13
-        return UNUSABLE, f"{folder} cannot be examined: {type(exc).__name__}: {exc}"
-    return (UNUSABLE, temporary) if temporary else (USABLE, "")
+        return UNUSABLE, f"{folder} cannot be examined: {type(exc).__name__}: {exc}", False
+    return (UNUSABLE if temporary else USABLE), temporary or "", False
 
 
 def _work(drive_root: Any, project_id: str) -> dict:
@@ -133,10 +134,11 @@ def folder_view(drive_root: Any, project_id: Any, *, repo_dir: Any, row: Optiona
     row = _active_row(drive_root, project_id) if row is None else row
     if row is None:
         return None
-    state, reason = _observed(row, repo_dir=repo_dir, drive_root=drive_root)
+    state, reason, protected = _observed(row, repo_dir=repo_dir, drive_root=drive_root)
     return {
         "project_id": row["id"], "name": str(row.get("name") or row["id"]), "chat_id": row.get("chat_id"),
         "folder": str(row.get("working_dir") or "").strip(), "state": state, "reason": reason,
+        **({"protected_overlap": True} if protected else {}),
         "no_folder": dict(row["no_folder"]) if isinstance(row.get("no_folder"), dict) else None,
         "provenance": str(row.get("provenance") or ""),
         "actions": list(_OFFERED[state]), "expected": _expected(row),

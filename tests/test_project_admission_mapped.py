@@ -404,6 +404,51 @@ def test_a_dangling_local_link_is_unusable_not_a_missing_folder(data, tmp_path):
     assert unavailable_workspace_address(path, system_repo_dir=REPO, drive_root=data) == ""
 
 
+@pytest.mark.parametrize("outcome", ["owned", "different_head", "unconfirmed_exit", "kept"])
+@pytest.mark.parametrize("alias_in", ["root", "resource"])
+def test_genesis_disposal_uses_the_mapped_git_and_the_exact_keep(data, tmp_path, monkeypatch, deploy, outcome, alias_in):
+    import shutil
+
+    from ouroboros import work_domain
+    from ouroboros.task_results import write_task_result
+    from supervisor.workspace_preparation import _dispose_resource
+
+    host = _folder(tmp_path, "real")
+    alias = host.with_name("alias")
+    alias.symlink_to(host, target_is_directory=True)
+    target = host / "seed"
+    (target / ".git").mkdir(parents=True)
+    deploy((alias, "/work"))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(alias if alias_in == "root" else host))
+    resource_path = alias / "seed" if alias_in == "resource" else target
+    task_id, basis = "child1", "a" * 40
+    calls = []
+
+    def execute(argv, *, cwd=None, timeout_sec=None, **_options):
+        calls.append(list(argv))
+        if argv[0] == "git":
+            assert argv[1:] == ["--git-dir=.git", "rev-parse", "HEAD"]
+            assert pathlib.Path(cwd) == target and 0 < timeout_sec <= 5
+            head = "b" * 40 if outcome == "different_head" else basis
+            result = subprocess.CompletedProcess(argv, 0, head.encode() + b"\n", b"")
+            result.backend_settled = outcome != "unconfirmed_exit"
+            result.cli_settled = True
+            return result
+        assert argv == ["rm", "-rf", "--", "/work/seed"]
+        shutil.rmtree(target)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(work_domain, "run_in_work", execute)
+    if outcome == "kept":
+        write_task_result(data, task_id, "completed", owner_keep={"at": "2026-01-01T00:00:00+00:00"})
+    expected = {"owned": "removed", "different_head": "retained_not_owned",
+                "unconfirmed_exit": "retained_remove_failed", "kept": "retained_remove_failed"}[outcome]
+    resource = {"surface": "genesis", "path": str(resource_path), "base_sha": basis}
+    assert _dispose_resource(task_id, resource, data_dir=data) == expected
+    assert [argv[0] for argv in calls] == (["git", "rm"] if outcome == "owned" else ["git"])
+    assert target.exists() == (outcome != "owned")
+
+
 def test_a_configured_alias_answers_as_the_folder_it_names(data, tmp_path, deploy, container):
     """The administrator may spell a mapping through a link. A room recorded by that spelling is admitted, missing or
     unusable as its one folder, while a link below the mapping stays the work's; the record keeps its words."""

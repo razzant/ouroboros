@@ -753,26 +753,20 @@ class OuroborosAgent:
         # resolve_project_id(task) in build_llm_messages (Env is frozen — never mutate it).
         _resolved_project_id = resolve_project_id(task)
 
-        # Room lens (v6.61.3): a DIRECT-CHAT turn in a folder-room carries the
-        # host-verified room dir so the chat lane's reads/default shell cwd resolve
-        # to the PROJECT FOLDER (project_room_lens_dir keys on this metadata; the
-        # robot-room incident: "." resolved to the system repo and the agent
-        # narrated the wrong tree). A set-but-broken working_dir rides as a LOUD
-        # note instead (never a silent repo fallback). Kept resources win (room_lens_applies),
-        # and so does the folder the turn's carried basis was admitted with (#2547).
+        # Both dispatch and Runtime read the admitted room lens. A refusal keeps
+        # its note so it cannot look like a folderless turn or select the body.
         from ouroboros.workspace_admission import room_chat_lens_dir, room_lens_applies
         from ouroboros.work_domain import settle as bind_workspace_path
 
         if _resolved_project_id and room_lens_applies(task):
-            try:
-                _room_dir, _room_note = room_chat_lens_dir(
-                    self.env.drive_root, _resolved_project_id, basis=task.get("_project_admission"))
-                if _room_dir:
-                    task_metadata["_project_room_dir"] = _room_dir
-                if _room_note:
-                    task_metadata["_project_room_note"] = _room_note
-            except Exception:
-                log.debug("room lens resolution failed", exc_info=True)
+            _room_dir, _room_note = room_chat_lens_dir(self.env.drive_root, _resolved_project_id,
+                basis=task.get("_project_admission"), system_repo_dir=self.env.repo_dir,
+                protected_drive_root=self.env.budget_drive_root)
+            for key, value in (("_project_room_dir", _room_dir), ("_project_room_note", _room_note)):
+                if value:
+                    task_metadata[key] = value
+                else:
+                    task_metadata.pop(key, None)
 
         ctx = ToolContext(
             repo_dir=self.env.repo_dir,

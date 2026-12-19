@@ -101,7 +101,8 @@ def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dic
     rooms = question_display_rooms(drive_root, task_id, quizzes)
     known = {qid: quizzes[qid] for qid, room in rooms.items() if room.get("state") == "known"}
     found = published_question_addresses(drive_root, [(task_id, qid, proven_publication(b)) for qid, b in known.items()],
-                                         legacy={(task_id, qid) for qid, b in known.items() if quiz_needs_retention(b)})
+                                         legacy={(task_id, qid) for qid, b in known.items()
+                                                 if quiz_needs_retention(b, (task_id, qid))})
     return {qid: {**room, "row_address": found[(task_id, qid)]} if (task_id, qid) in found else room
             for qid, room in rooms.items()}
 
@@ -270,7 +271,7 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
             proof = question_display_rooms(drive_root, task_id, quizzes, rooms=rooms,
                                            project_ids=project_ids)
             for quiz_id, block in quizzes.items():
-                if not quiz_needs_retention(block):
+                if not quiz_needs_retention(block, (task_id, quiz_id)):
                     continue
                 published = proven_publication(block)
                 if published is None:
