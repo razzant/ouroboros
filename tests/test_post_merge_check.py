@@ -21,6 +21,7 @@ import pytest
 from scripts import post_merge_check as pmc
 from scripts.post_merge_bisect import PROTECTED
 from ouroboros.update_qualification import CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE
+from tests.ci_verdicts import write_json
 
 REPO = Path(__file__).resolve().parents[1]
 HEAD = "f" * 40
@@ -32,8 +33,6 @@ def _row(nodeid, outcome="passed", phase="call"):
 
 def _results(directory, reports, *, exit_code=None, collection=(), selected=None, skips=None, github=None,
              collected=None):
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
     failed = any(row["outcome"] == "failed" for row in reports) or collection
     result = {
         "format": 1, "session_exit_code": (1 if failed else 0) if exit_code is None else exit_code,
@@ -48,7 +47,7 @@ def _results(directory, reports, *, exit_code=None, collection=(), selected=None
         result["collection_skips"] = list(skips)
     if github is not None:
         result["github"] = github
-    (directory / "results.json").write_text(json.dumps(result), encoding="utf-8")
+    write_json(Path(directory) / "results.json", result)
     return result["session_exit_code"]
 
 

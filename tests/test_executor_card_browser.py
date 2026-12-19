@@ -714,6 +714,8 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
 
 
 def test_failed_child_retry_keeps_addressed_report(engine_ui):
+    from urllib.parse import parse_qs, urlsplit
+
     from playwright.sync_api import expect
 
     from tests.test_subscription_setup_browser import PROFILE_FRAME
@@ -788,7 +790,15 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
     if parent.get_attribute('data-expanded') != '1':
         parent.locator(f'{head} [data-live-disclosure]').click()
     socket = sockets[-1]
-    socket.send(json.dumps(report))
+    # The live completion schedules its own history read. Let it land before measuring dictionary changes.
+    def settlement(response):
+        url = urlsplit(response.url)
+        return url.path == '/api/chat/history' and parse_qs(url.query).get('reason') == ['settled']
+
+    with page.expect_response(settlement) as repair:
+        socket.send(json.dumps(report))
+    assert repair.value.status == 200
+    repair.value.finished()
     card = parent.locator(f'.chat-live-card[data-task-id="{child_id}"][data-parent-task-id="{parent_id}"]')
     phase = card.locator(f'{head} [data-live-phase]')
     activity = card.locator(f'{head} [data-live-activity]')

@@ -137,7 +137,7 @@ def test_twenty_accounts_layout_and_scoped_refresh(resources_ui, width, theme):
         assert panel.locator("[data-refresh-account]").bounding_box()["height"] == pytest.approx(control_h, abs=0.5)
     panel.scroll_into_view_if_needed()
     capture(page, f"resources-{width}-{theme}-expanded")
-    frame_section(panel.locator('.resource-reset-section'))
+    frame_section(panel.locator('.resource-reset-section:has([data-resource-reading="resets"])'))
     capture(page, f"resources-{width}-{theme}-reset-options")
     details = panel.locator('.resource-provenance')
     details.locator('summary').focus()
@@ -1338,6 +1338,9 @@ def test_more_stays_under_pointer_through_poll_and_close(more_ui, initial_budget
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    if not initial_budgets:
+        # Leave room for the credits section in the short panel before the budgets arrive.
+        page.set_viewport_size({"width": 1100, "height": 840})
     budgets(ui, initial_budgets)
     page.goto(ui["url"] + "/")
     for door in ('#primary-sidebar [data-nav-page="settings"]', '[data-settings-home] [data-settings-open="accounts"]',
@@ -1844,7 +1847,8 @@ def test_passive_shrink_keeps_last_reading_row_past_natural_end(more_ui):
     from playwright.sync_api import expect
 
     page, ui = more_ui
-    page.set_viewport_size({"width": 1100, "height": 1080})
+    # The natural end must still be beyond the 32 px wheel step with credits in the short panel.
+    page.set_viewport_size({"width": 1100, "height": 1180})
     ui["fixture"]["status"]["resources"][19]["resets"]["value"] = []
     budgets(ui, 18, number=19)
     level = show_more_page(page, ui)
