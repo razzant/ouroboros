@@ -464,11 +464,12 @@ def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
     assert verify_schema["function"]["parameters"]["properties"]["contract_kind"]["enum"] == ["delegation_zero_run"]
     assert "check" not in verify_schema["function"]["parameters"]["properties"]
 
-    blocked = registry.execute(
+    blocked = registry.execute_result(
         "verify_and_record",
         {"contract_kind": "explicit_command", "check": [sys.executable, "-c", "print('must not run')"]},
     )
-    assert "local_readonly_subagent" in blocked
+    assert (blocked.status, blocked.code) == ("blocked", "ACCESS_BLOCKED")
+    assert "LOCAL_READONLY_SUBAGENT_BLOCKED" in blocked.text and "delegation_zero_run" in blocked.text
     assert read_verification_receipts(data, "readonly-actor") == []
 
     allowed = registry.execute(
@@ -553,7 +554,7 @@ def test_verify_never_claims_recorded_when_receipt_custody_fails(
     )
 
     assert "receipt_custody_failed" in output
-    assert "no durable receipt was recorded" in output
+    assert "receipt write was not confirmed" in output
     assert "recorded as a receipt" not in output
 
 

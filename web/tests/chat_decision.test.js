@@ -1135,6 +1135,136 @@ test('a routing 409 that reopens the card names the host cause before the raw re
     } finally { fx.restore(); }
 });
 
+test('an unconfirmed steer shows the receipt, including after reload with only the pending claim', async () => {
+    for (const live of [false, true]) {
+        const bubble = routingBubble();
+        const fx = fixture({ fetchImpl: async () => {
+            if (live) fx.decision.renderRoutingDecision(bubble, { status: 'read', action: 'steer_task', target: 't1' });
+            return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed' }) };
+        } });
+        try {
+            fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+            bubble.querySelectorAll('.chat-quiz-option')[0].click();
+            await turn();
+            assert.equal(bubble.querySelector('.chat-routing-card'), null);
+            assert.equal(bubble.querySelector('.msg-routing-annotation').dataset.annotationStatus, live ? 'read' : 'unconfirmed');
+            assert.deepEqual(fx.toasts, []);
+            const reloaded = routingBubble();
+            fx.decision.renderRoutingDecision(reloaded, { ...ROUTING_ANNOTATION, action: 'route_decision', status: 'dispatch_pending' });
+            assert.equal(reloaded.querySelector('.msg-routing-annotation').textContent, 'Delivery not confirmed');
+            assert.equal(reloaded.querySelector('.chat-routing-card'), null);
+        } finally { fx.restore(); }
+    }
+});
+
+test('a refused routing choice can be picked again from the card the host reopens, in either order', async () => {
+    // The supervisor refuses the claimed steer: its ACK (a token, no options) replaces the card, then the host sends
+    // the card it reopened after that claim. The click's own response comes first or last; the window can pick again.
+    const cause = 'Not delivered: that task is no longer running';
+    const refusal = { action: 'steer_task', status: 'needs_manual_target', routing_token: 'tok-x', target: 't1', cause };
+    const reopened = { ...ROUTING_ANNOTATION, action: 'route_decision' };
+    const answered = { ok: true, status: 200, json: async () => ({ ok: true, state: 'answered', answered_index: 1 }) };
+    {
+        const bubble = routingBubble('cm-8');
+        const fx = fixture({ fetchImpl: async () => (fx.calls.length > 1 ? answered
+            : { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed' }) }) });
+        try {
+            fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+            bubble.querySelectorAll('.chat-quiz-option')[0].click();
+            await turn();
+            assert.equal(bubble.querySelector('.chat-routing-card'), null, 'the unconfirmed steer shows its receipt');
+            fx.decision.renderRoutingDecision(bubble, refusal);
+            assert.equal(bubble.querySelector('.msg-routing-annotation').textContent, cause);
+            assert.equal(fx.decision.renderRoutingDecision(bubble, reopened), true);
+            const card = bubble.querySelector('.chat-routing-card');
+            assert.equal(card.dataset.state, 'open');
+            assert.equal(card.dataset.requestId, undefined);
+            assert.equal(bubble.querySelector('.msg-routing-annotation'), null);
+            card.querySelectorAll('.chat-quiz-option')[1].click();
+            await turn();
+            assert.equal(fx.calls.length, 2);
+            assert.equal(JSON.parse(fx.calls[1].init.body).option_index, 1);
+            assert.equal(card.dataset.state, 'answered');
+        } finally { fx.restore(); }
+    }
+    for (const late of ['rejected', 'unconfirmed']) {
+        const bubble = routingBubble('cm-9');
+        const fx = fixture({ fetchImpl: async () => {
+            if (fx.calls.length > 1) return answered;
+            fx.decision.renderRoutingDecision(bubble, refusal);  // both frames outrun the click's response
+            fx.decision.renderRoutingDecision(bubble, reopened);
+            const body = late === 'rejected'
+                ? { error: 'dispatch_rejected', state: 'open', reason: 'target_unknown', cause }
+                : { error: 'dispatch_unconfirmed', state: 'unconfirmed' };
+            return { ok: false, status: late === 'rejected' ? 409 : 503, json: async () => body };
+        } });
+        try {
+            fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+            const clicked = bubble.querySelector('.chat-routing-card');
+            clicked.querySelectorAll('.chat-quiz-option')[0].click();
+            await turn();
+            const card = bubble.querySelector('.chat-routing-card');
+            assert.ok(card && card !== clicked, `the reopened card stands after a late ${late} response`);
+            assert.deepEqual([card.dataset.state, card.dataset.pending], ['open', undefined]);
+            assert.equal(bubble.querySelector('.msg-routing-annotation'), null);
+            assert.deepEqual(fx.toasts.map((toast) => toast.text),
+                late === 'rejected' ? [`Not routed: ${cause} — pick again.`] : []);
+            card.querySelectorAll('.chat-quiz-option')[1].click();
+            await turn();
+            assert.equal(fx.calls.length, 2);
+            assert.equal(card.dataset.state, 'answered');
+        } finally { fx.restore(); }
+    }
+});
+
+test('a card the host reopens before the click\'s 503 arrives stands, with no refusal ACK before it', async () => {
+    // #5691 C5: the refusal was written but its close failed, so no refusal ACK detached the clicked card; the
+    // readback's reopened card (same token) reaches the window, then the click's delayed 503. The reopened card stands.
+    // The host's live frame (routing_decision._publish_card) reaches the owner bubble through applyRoutingAck.
+    const reopened = { type: 'message_annotation', annotation_type: 'routing_ack', client_message_id: 'cm-10',
+        source_row_address: 'row-cm-10', suppress_bubble: true, ...ROUTING_ANNOTATION, action: 'route_decision' };
+    const answered = { ok: true, status: 200, json: async () => ({ ok: true, state: 'answered', answered_index: 1 }) };
+    const bubble = routingBubble('cm-10');
+    bubble.dataset.rowAddress = 'row-cm-10';
+    const feed = { querySelectorAll: (selector) => (selector.startsWith('.chat-bubble.user') ? [bubble] : []) };
+    const fx = fixture({ fetchImpl: async () => {
+        if (fx.calls.length > 1) return answered;
+        assert.ok(fx.decision.applyRoutingAck(feed, reopened, { own: true }));
+        return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed' }) };
+    } });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        const clicked = bubble.querySelector('.chat-routing-card');
+        clicked.querySelectorAll('.chat-quiz-option')[0].click();
+        await turn();
+        const card = bubble.querySelector('.chat-routing-card');
+        assert.ok(card && card !== clicked, 'the reopened card replaces the clicked one');
+        assert.deepEqual([card.dataset.state, card.dataset.pending], ['open', undefined]);
+        assert.equal(bubble.querySelector('.msg-routing-annotation'), null);
+        card.querySelectorAll('.chat-quiz-option')[1].click();
+        await turn();
+        assert.equal(fx.calls.length, 2);
+        assert.equal(card.dataset.state, 'answered');
+    } finally { fx.restore(); }
+});
+
+test('a same-token history render during the POST keeps the clicked card and its answer', async () => {
+    // #5691 C5 negative: an ordinary duplicate or history render of the open card is no reopen; the click stays its own.
+    const bubble = routingBubble('cm-11');
+    const fx = fixture({ fetchImpl: async () => {
+        fx.decision.renderRoutingDecision(bubble, { ...ROUTING_ANNOTATION, action: 'route_decision' });
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: 'answered', answered_index: 0 }) };
+    } });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        const clicked = bubble.querySelector('.chat-routing-card');
+        clicked.querySelectorAll('.chat-quiz-option')[0].click();
+        await turn();
+        assert.equal(bubble.querySelector('.chat-routing-card'), clicked);
+        assert.equal(clicked.dataset.state, 'answered');
+    } finally { fx.restore(); }
+});
+
 test('a routing click posts the routing decision id with a STABLE request id', async () => {
     const fx = fixture();
     try {

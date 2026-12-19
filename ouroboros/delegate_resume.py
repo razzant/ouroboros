@@ -629,6 +629,32 @@ def carried_start_writers(root, carried, *, unbound):
     return rows
 
 
+def without_answer_projection(state: dict) -> dict:
+    """A pending answer keeps its bytes and binding through a cold hold, but the next exit states its own notice.
+
+    Apply on save and restore (including older snapshots). Leave live and retained source objects untouched;
+    only the provisional usage and suffix-owned marks on the candidate and its trace need changing (#5749/#5754).
+    """
+    candidate = state.get("delivery_candidate")
+    if not isinstance(candidate, dict) or not candidate:
+        return state
+    from ouroboros.loop_delivery import _SUFFIX_MARKS
+
+    def unstamped(row):
+        if isinstance(row, dict) and isinstance(reason := row.get("degraded_reason"), str) and reason in _SUFFIX_MARKS:
+            return {**row, "degraded": False, "degraded_reason": ""}
+        return row
+
+    usage, trace = state["usage"], state["trace"]
+    keys = ("terminal_plan_review_open", "terminal_host_notice")
+    published = trace.get("delivery_candidate")
+    saved, traced = unstamped(candidate), unstamped(published)
+    if saved is candidate and traced is published and not any(key in usage for key in keys):
+        return state
+    return {**state, "usage": {k: v for k, v in usage.items() if k not in keys}, "delivery_candidate": saved,
+            "trace": trace if traced is published else {**trace, "delivery_candidate": traced}}
+
+
 class AnswerHeld(Exception):
     """A late writer won before any answer was owed, sent or stored."""
 

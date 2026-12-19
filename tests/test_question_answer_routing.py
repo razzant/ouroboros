@@ -1120,6 +1120,31 @@ def test_the_same_closure_processed_again_after_its_letter_was_read_makes_no_sec
     assert len(letters(tmp_path)) == 1 and "Wait until Tuesday" not in read_closure(tmp_path) and _inbox(bridge) == []
 
 
+def test_a_retry_of_the_live_askers_closure_letter_settles_on_the_row_that_landed(tmp_path, monkeypatch):
+    """A cold-parked asker holds its own closure letter (``_mail_holder``): the append landed, its
+    ``mailbox_at`` receipt was lost, and both the maintenance retry and the owner's own re-close
+    run the same branch. The landed row settles the repeat once: no second ``quiz_closed``
+    letter in its mailbox, and the receipt the retry writes names that one row, not a fresh write."""
+    import asyncio
+
+    from ouroboros.owner_mailbox import _mailbox_path, mail_records
+
+    app, bridge, q = sleeping_asker(tmp_path, monkeypatch, "restart_hold")
+    restore = lose_mailbox_receipt(monkeypatch)
+    assert _post(app, {"decision_id": "quiz:asker:q", "request_id": "close", "action": "close"}).status_code == 200
+    delivery = quiz_states(tmp_path, "asker")["q"]["delivery"]
+    assert not delivery.get("mailbox_at") and mail(tmp_path, "quiz_closed") == ["quiz_closed:q"]
+    restore()
+    due(tmp_path)
+    asyncio.run(td.recover_question_deliveries(tmp_path))  # the ordinary debt book's retry
+    assert _post(app, {"decision_id": "quiz:asker:q", "request_id": "close", "action": "close"}).status_code == 200
+    delivery = quiz_states(tmp_path, "asker")["q"]["delivery"]
+    assert delivery["state"] == "delivered" and delivery["mailbox_at"]
+    landed = [row for row in mail_records(_mailbox_path(tmp_path, "asker")) if row.get("kind") == "quiz_closed"]
+    assert [row["msg_id"] for row in landed] == ["quiz_closed:q"]  # exactly one letter after both retries
+    assert _inbox(bridge) == []
+
+
 def test_a_busy_mail_lock_keeps_the_letter_owed_and_the_retry_writes_it_at_the_pin(tmp_path, monkeypatch):
     import asyncio
 

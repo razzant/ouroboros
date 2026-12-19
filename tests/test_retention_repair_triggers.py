@@ -1050,6 +1050,42 @@ def test_stop_during_basis_check_prevents_retry_of_failed_diagnostic_append(tmp_
     assert len(attempts) == 2  # An open run can still publish the actual problem.
 
 
+@pytest.mark.parametrize("write_attempted", [True, False])
+def test_attempted_but_unconfirmed_diagnostic_append_is_not_replayed_on_the_next_sweep(
+        tmp_path, monkeypatch, write_attempted):
+    from ouroboros import utils
+
+    parent, _child, task, _blob, _exact = _inventory(tmp_path)
+    append, attempts = utils.append_jsonl, []
+    events = parent / "logs" / "events.jsonl"
+    before = events.read_bytes() if events.exists() else b""
+
+    def unconfirmed(path, row, **kwargs):
+        if row.get("type") != "history_retention":
+            return append(path, row, **kwargs)
+        attempts.append(row)
+        if write_attempted:  # EIO at close: the complete row is already on disk.
+            assert append(path, row, **kwargs)
+        return False  # Unconfirmed either way; only the write differs.
+    monkeypatch.setattr(utils, "append_jsonl", unconfirmed)
+    assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+    # The next sweep sees the same unchanged refusal. An attempted-but-unconfirmed
+    # append is remembered distinctly (never as logged), so its complete row is not
+    # replayed; a proven pre-write refusal keeps its retry.
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    after = events.read_bytes() if events.exists() else b""
+    assert after.startswith(before)
+    logged = [json.loads(line) for line in after[len(before):].splitlines() if line.strip()]
+    logged = [row for row in logged if row.get("type") == "history_retention"]
+    memo = child_promotion_retry.retention_memo(parent, [task])
+    if write_attempted:
+        assert len(attempts) == 1 and len(logged) == 1  # no replay of the complete row
+        assert memo.logged[task] == {"unconfirmed": memo.observed[task]["fact"]}
+    else:
+        assert len(attempts) == 2 and logged == []  # nothing durable: the retry stays possible
+        assert task not in memo.logged
+
+
 def test_canonical_transient_io_is_not_reclassified_as_missing_child_or_negative_cached(tmp_path, monkeypatch):
     import errno
 

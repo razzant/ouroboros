@@ -828,6 +828,7 @@ COMPANION_COUNTERS = {
     "subscription-census": ("open",),  # the engine's descriptor, read once a census file exists
     "wal_checkpoint_look": ("child_spawn",),  # the checkpoint lane's child, once a log holds SQLite's own threshold
     "display-projections": ("replace",),  # state.json and its last-good copy, written for the marked budget
+    "schedule-watch": ("replace",),  # the schedule table, written once with what one read observed
 }
 
 

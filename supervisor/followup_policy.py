@@ -215,7 +215,7 @@ def policy_view(root, data, record, *, read_result=None):
     kind = relation_kind(record)
     if kind == "independent":
         return {"relation": kind, "controls": {}, "wait": ""}
-    controls, wait, busy = {}, "", False
+    controls, wait, busy, generation = {}, "", False, None
     released = record.get("followup_released")
     released = released if isinstance(released, dict) else {}
     bodies, stale = {}, False
@@ -268,17 +268,14 @@ def policy_view(root, data, record, *, read_result=None):
         root_id = str(origin.get("root_task_id") or "")
         fence = read_fence(root, root_id) if root_id else {}
         if fence_closed(fence):
-            root_row = read(root_id) or {}
             pause_key = "pause:" + root_id
-            if root_row.get("status") in _TRULY_TERMINAL_STATUSES:
-                # The old tree stays closed. Restore selects this schedule's
-                # exact hold through the existing release carrier only.
+            # Only a terminal origin leaves an exact hold for Restore; the old tree stays closed.
+            if (read(root_id) or {}).get("status") in _TRULY_TERMINAL_STATUSES:
                 controls[pause_key] = fence["fence_id"]
-                if released.get(pause_key) != fence["fence_id"]:
-                    wait = "origin_owner_paused"
-            else:
+            if pause_key not in controls or released.get(pause_key) != controls[pause_key]:
                 wait = "origin_owner_paused"
         if kind == "related":
+            generation = fence.get("generation") or 0  # released fences still name the Pause that happened
             relation = record["followup_relation"]
             binding = relation.get("billing_group") or {}
             if (not binding.get("billing_group_limit_source") or not binding.get("billing_group_limit_revision")
@@ -302,11 +299,9 @@ def policy_view(root, data, record, *, read_result=None):
     reason = ("relationship_unknown" if unknown_hold else "" if kind == "unknown" else
               "origin_stopped" if any(not key.startswith("pause:") for key in controls) else
               "origin_owner_paused" if controls else "")
-    hold = None
-    if reason:
-        hold = {"hold_id": _hold_id(record, controls),
-                "reason": reason, "controls": controls}
-    return {"relation": kind, "controls": controls, "wait": wait, "hold": hold, **({"busy": True} if busy else {})}
+    hold = {"hold_id": _hold_id(record, controls), "reason": reason, "controls": controls} if reason else None
+    return {"relation": kind, "controls": controls, "wait": wait, "hold": hold,
+            **({"pause_generation": generation} if generation is not None else {}), **({"busy": True} if busy else {})}
 
 
 def _hold_id(record, controls):
@@ -335,6 +330,7 @@ def current_hold(record):
 def observed_store(root, data):
     """Project current controls and their wait independently of assignment authorship, without writing."""
     from ouroboros.consciousness_authority import schedule_requires_own_time
+    from supervisor import schedule_watch
     from supervisor.consciousness_carriers import observe_own_time
     from supervisor.schedule_view import _is_consumed_once, apply_own_time_observation
 
@@ -342,6 +338,8 @@ def observed_store(root, data):
     own_time = None
     for row in out.get("tasks", []):
         view = policy_view(root, out, row)
+        if schedule_watch.pause_generation_changed(row, view.get("pause_generation")):
+            schedule_watch.restricted(row)  # the display's copy alone; preserve the previous observation timestamps
         durable = row.get("followup_hold")
         observed = view.get("hold") or current_hold(row)
         row.pop("followup_hold", None)
@@ -374,6 +372,7 @@ def scan_policy(root, snapshot, *, read_result=None, now=None):
     from ouroboros.store import StoreError, acquisition_budget
     from ouroboros.task_store import task_versions
     from ouroboros.task_status import SETTLED_STATUSES
+    from supervisor import schedule_watch
     from supervisor.schedule_lifecycle import needs_skill_adoption
     from supervisor.schedule_occurrence import contention
     from supervisor.schedule_time import firing_point, parse_schedule_time, timezone_for_schedule
@@ -386,7 +385,7 @@ def scan_policy(root, snapshot, *, read_result=None, now=None):
             continue
         if not row.get("enabled", True):
             legacy.add(tid)
-        elif (now is not None and row.get("next_run_at") and relation_kind(row) == "independent"
+        elif (now is not None and (row.get("next_run_at") or schedule_watch.is_watch(row)) and relation_kind(row) == "independent"
               and not (row.get("delete_requested_at") or row.get("followup_wait")
                        or row.get("followup_hold") or needs_skill_adoption(row))
               and firing_point(row, now) is None):
@@ -442,31 +441,34 @@ def confirm_policy_result(reads, tid):
 
 def restriction_change(record, view):
     """The proposed effective hold and whether it would change the durable restriction."""
+    from supervisor import schedule_watch
+
     hold = view.get("hold") or current_hold(record)
     changed = not view.get("busy") and (record.get("followup_hold") != hold
-                                        or record.get("followup_wait", "") != view["wait"])
+                                        or record.get("followup_wait", "") != view["wait"]
+                                        or schedule_watch.pause_generation_changed(record, view.get("pause_generation")))
     return hold, changed
 
 
 def refresh_policy(root, data, record, *, read_result=None):
     """Persist restrictions only through the table producer's audited write seam."""
-    from supervisor import queue_schedules as store
-
     view = policy_view(root, data, record, read_result=read_result)
     hold, changed = restriction_change(record, view)
     if not changed:
         return view  # contention is not a restriction to persist: no write, no audit flap
-    before = copy.deepcopy(record)
-    after = {**record, "followup_wait": view["wait"]}
-    after.pop("followup_hold", None)
-    if hold:
-        after["followup_hold"] = hold
+    from supervisor import queue_schedules as store, schedule_watch
+    from supervisor.schedule_lifecycle import _audit_intent_failure
+
+    before, after = copy.deepcopy(record), {**record, "followup_wait": view["wait"], "followup_hold": hold}
+    if not hold:
+        after.pop("followup_hold")
+    schedule_watch.restricted(after)  # invalidates earlier answers, even for reads still under way
     audit = dict(drive_root=pathlib.Path(root), operation_id=uuid.uuid4().hex, actor="host",
                  task_id="", action="hold", schedule_id=str(record["id"]),
                  reason=hold.get("reason", "") if isinstance(hold, dict) and hold else view["wait"] or (
                      "restart_history" if current_hold(before) != before.get("followup_hold") else ""))
-    if not store._audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
-        raise store.ScheduleRefused("audit_unavailable", "follow-up restriction audit unavailable; dispatch remains blocked")
+    if refusal := _audit_intent_failure(before, audit):
+        raise refusal
     record.clear()
     record.update(after)
     try:
@@ -477,7 +479,9 @@ def refresh_policy(root, data, record, *, read_result=None):
         raise
     result = "held" if hold else ("waiting" if view["wait"] else "eligibility_restored")
     if not store._audit_schedule_mutation(phase="outcome", result=result, before=before, after=after, **audit):
-        raise store.ScheduleRefused("changed_audit_incomplete", "restriction is durable; audit outcome unavailable")
+        raise store.ScheduleRefused(
+            "changed_audit_incomplete", "The restriction refresh was saved; its audit outcome was not confirmed.",
+            audit_receipt={"audit": "incomplete", "operation_id": audit["operation_id"]})
     return view
 
 
@@ -749,21 +753,9 @@ def _replacement_prior_project(record, recovered=None):
     return task_project_membership(None, {"metadata": metadata}, bindings_snapshot={})[0]
 
 
-def _replacement_origin_to_read(record, template):
-    """Only addressed follow-ups with unresolved resource intent need an off-lock producer read."""
-    if (not record or not followup_definition(record) or not isinstance(template.get("project_id"), str)
-            or record.get("retarget_recovered_resource") is True or _acts_for_place(record)
-            or record.get("kind") in {"note", "notify"}):
-        return ""
-    stored = ((record.get("task") or {}).get("metadata") or {}).get("resource_intent")
-    if (isinstance(stored, dict) and stored.get("kind")) or _replacement_prior_project(record):
-        return ""
-    return _resource_origin_id(record)
-
-
 @contextmanager
 def replacement_transaction(root, schedule_id, template):
-    """If comparison needs a legacy origin, read it off-lock. Never apply it to a different row."""
+    """Read unresolved addressed follow-up origins off-lock; never apply them to a different row."""
     from supervisor.queue_schedules import ScheduleRefused, load_schedule_store, schedule_table_transaction
 
     observed = recovered = None
@@ -774,7 +766,13 @@ def replacement_transaction(root, schedule_id, template):
             current = next((row for row in tasks if str(row.get("id") or "") == schedule_id), None)
             if observed is not None and current != observed:
                 raise ScheduleRefused("schedule_changed", "Schedule changed during the edit; read it again.")
-            if observed is not None or not _replacement_origin_to_read(current, template):
+            if needs_origin := (observed is None and current and followup_definition(current)
+                    and isinstance(template.get("project_id"), str) and current.get("retarget_recovered_resource") is not True
+                    and not _acts_for_place(current) and current.get("kind") not in {"note", "notify"}):
+                stored = ((current.get("task") or {}).get("metadata") or {}).get("resource_intent")
+                needs_origin = (not (isinstance(stored, dict) and stored.get("kind"))
+                                and not _replacement_prior_project(current) and bool(_resource_origin_id(current)))
+            if not needs_origin:
                 yield data, tasks, current, recovered
                 return
         observed = current
@@ -840,10 +838,6 @@ def preserve_replaced_template_facts(current, incoming, *, recovered=None):
             # Admission reads both contract carriers; keep even the absence of either.
             if "task_contract" in template:
                 ignored.append("task.task_contract")
-            if "task_contract" in saved:
-                template["task_contract"] = copy.deepcopy(saved["task_contract"])
-            else:
-                template.pop("task_contract", None)
             resource_keys += ("task_contract",)
         else:
             from ouroboros.presence_authority import presence_ceiling_from_payload
@@ -867,11 +861,13 @@ def preserve_replaced_template_facts(current, incoming, *, recovered=None):
             if kind in ("room_default", "explicit_none") or (not kind and _resource_origin_id(current)):
                 # Keep the producer intent across moves through Main; apply it to the chosen room at firing.
                 incoming["retarget_recovered_resource"] = True
-    for key in keys:
-        if key in kept:
-            metadata[key] = copy.deepcopy(kept[key])
-        else:
-            metadata.pop(key, None)
+    for target, source, fields in ((template, saved, ("task_contract",) if retain_contracts else ()),
+                                   (metadata, kept, keys)):
+        for key in fields:
+            if key in source:
+                target[key] = copy.deepcopy(source[key])
+            else:
+                target.pop(key, None)
     if retain_contracts:
         _narrow_replaced_resources(saved, template)
     cleared_context = (followup and incoming.get("kind") not in {"note", "notify"}
@@ -898,17 +894,28 @@ def task_binding(root, record):
 def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, task_id, reason,
                      writer_kind="consciousness", writer_metadata=None, agent=False):
     """Release precisely a durable, observed generation; never enable other holds."""
-    from supervisor import queue_schedules as store
-    from supervisor.schedule_lifecycle import _declared_fact
+    from supervisor import queue_schedules as store, schedule_watch
+    from supervisor.schedule_lifecycle import _audit_intent_failure, _declared_fact
     from supervisor.schedule_view import lifecycle_receipt_row
 
     with control_guard(root, current):
-        before = copy.deepcopy(current)
-        prior_hold = before.get("followup_hold") or {}
-        view = refresh_policy(root, data, current)
+        original = dict(current)
+        audit = dict(drive_root=pathlib.Path(root), operation_id=uuid.uuid4().hex, actor=actor,
+                     task_id=task_id, action="restore", schedule_id=str(current["id"]), reason=reason)
+        try:
+            view = refresh_policy(root, data, current)
+            if refusal := _audit_intent_failure(current, audit):
+                raise refusal
+        except store.ScheduleRefused as refusal:
+            refreshed = current != original
+            detail = refusal.message + (" The separate restriction refresh was saved."
+                                        if refreshed and refusal.status == "audit_unavailable" else "")
+            return {"ok": False, "changed": refreshed, "status": "audit_unavailable", "schedule_id": current["id"],
+                    "detail": f"Exact hold release was not applied. {detail}", **refusal.audit_receipt,
+                    "schedule": lifecycle_receipt_row(current, agent=agent), **_declared_fact(current, agent=agent)}
         hold = current.get("followup_hold") or {}
-        status = ""
-        if not prior_hold:
+        status, detail = "hold_released", ""
+        if not original.get("followup_hold"):
             status = "hold_not_observed"
         elif not expected_hold_id or expected_hold_id != hold.get("hold_id"):
             status = "stale_hold"
@@ -918,36 +925,34 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
             status = "origin_changed"
         elif view["wait"] in {"followup_authority_unavailable", "work_deadline_passed", "owner_restart_in_progress"}:
             status = view["wait"]
-        audit = dict(drive_root=pathlib.Path(root), operation_id=uuid.uuid4().hex, actor=actor,
-                     task_id=task_id, action="restore", schedule_id=str(current["id"]), reason=reason)
-        if not store._audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
-            raise store.ScheduleRefused("audit_unavailable", "restore not applied")
-        if status:
-            recorded = store._audit_schedule_mutation(phase="outcome", result=status, before=current, **audit)
-            return {"ok": False, "changed": current != before, "status": status,
-                    "schedule_id": current["id"], "schedule": lifecycle_receipt_row(current, agent=agent),
-                    **_declared_fact(current, agent=agent),
-                    "audit": "recorded" if recorded else "incomplete"}
-        after = copy.deepcopy(current)
-        if resolved:
-            if relation_kind(current) != "unknown":
-                raise store.ScheduleRefused("relationship_immutable", "only an unknown relationship can be resolved")
-            after["followup_origin"], after["followup_relation"] = resolved
-        from ouroboros.consciousness_authority import stamp_schedule_writer
-        stamp_schedule_writer(after, writer_kind, writer_metadata,  # a restore of the same work
-                              started_root=relation_kind(after) == "independent", same_work=True, agent=agent)
-        after["followup_released"] = {**(after.get("followup_released") or {}), **hold.get("controls", {})}
-        after.pop("followup_hold", None)
-        after["followup_wait"] = policy_view(root, data, after)["wait"]
-        current.clear()
-        current.update(after)
-        store._write_scheduled_tasks(data, root)
-        recorded = store._audit_schedule_mutation(phase="outcome", result="hold_released", before=before, after=after, **audit)
-        return {"ok": recorded, "changed": True, **_declared_fact(current, agent=agent),
-                "status": "hold_released" if recorded else "changed_audit_incomplete",
-                "schedule_id": current["id"], "schedule": lifecycle_receipt_row(current, agent=agent),
+        elif resolved and relation_kind(current) != "unknown":
+            status, detail = "relationship_immutable", "Only an unknown relationship can be resolved."
+        released, before = status == "hold_released", dict(current)  # restore's intent is for the refreshed row
+        if released:
+            from ouroboros.consciousness_authority import stamp_schedule_writer
+            after = copy.deepcopy(current)
+            if resolved:
+                after["followup_origin"], after["followup_relation"] = resolved
+            stamp_schedule_writer(after, writer_kind, writer_metadata,  # a restore of the same work
+                                  started_root=relation_kind(after) == "independent", same_work=True, agent=agent)
+            after["followup_released"] = {**(after.get("followup_released") or {}), **hold.get("controls", {})}
+            after.pop("followup_hold", None)
+            after["followup_wait"] = policy_view(root, data, after)["wait"]
+            schedule_watch.restricted(after)  # re-read a restored watch before firing
+            current.clear()
+            current.update(after)
+            store._write_scheduled_tasks(data, root)
+            detail = "Exact future hold released; enabled, fired task, money, deadline and other task holds preserved."
+        recorded = store._audit_schedule_mutation(phase="outcome", result=status, before=before,
+                                                  after=current if released else None, **audit)
+        if not recorded:
+            detail = f"{detail or status} The restore audit outcome was not confirmed."
+        return {"ok": released and recorded, "changed": released or current != original,
+                "status": "changed_audit_incomplete" if released and not recorded else status,
+                "schedule_id": current["id"], "operation_id": audit["operation_id"],
+                "schedule": lifecycle_receipt_row(current, agent=agent), **_declared_fact(current, agent=agent),
                 "audit": "recorded" if recorded else "incomplete",
-                "detail": "Exact future hold released; enabled, fired task, money, deadline and other task holds preserved."}
+                **({"detail": detail} if detail else {})}
 
 
 @contextmanager

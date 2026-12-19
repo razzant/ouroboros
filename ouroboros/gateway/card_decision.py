@@ -14,8 +14,8 @@ owner's own message in the card's chat (``deliver_as_owner_message``, the late-q
 ``entered``, can supply the owner's words), as a reply to the card's
 row, typed ``card_press`` so it follows its author's thread like a late answer: the head an
 earlier late answer or press of that author started, else a fresh one, never another
-task's reader. A failed delivery stays ``owed``; the same ``request_id`` retries it,
-whatever the card became since.
+task's reader. Recovery of an owed press uses its original ``request_id``. If a mailbox write
+may have landed, recovery checks that recipient instead of routing the press to another reader.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import pathlib
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.card_store import owner_press_text
@@ -35,6 +36,8 @@ _FIELDS = frozenset({"request_id", "decision_id", "values", "revision", "entered
 _MAX_FIELDS = 50
 _MAX_VALUE_CHARS = 4000
 _MAX_VALUES_BYTES = 64 * 1024
+_DELIVERY_LOCK = threading.Lock()
+_DELIVERING: set[tuple[pathlib.Path, str, str]] = set()
 
 
 def card_input_frame(record: Dict[str, Any], label: str, values: Optional[Dict[str, Any]], *, author: str = "",
@@ -128,15 +131,79 @@ def _checked_entered(raw: Any, values: Optional[Dict[str, Any]], action: Dict[st
 
 
 def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[str, Any],
-             source: str) -> Tuple[str, str]:
+             source: str) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    """Route one press at a time and return the card snapshot from the delivery update, when available."""
+    from ouroboros.card_store import find_submission, load_card, mark_delivery, press_wait
+
+    card_id, request_id = record["card_id"], submission["request_id"]
+    key = (drive_root.resolve(), card_id, request_id)
+    with _DELIVERY_LOCK:
+        if key in _DELIVERING:
+            return "owed", "card_delivery_in_flight", None
+        _DELIVERING.add(key)
+    try:
+        record = load_card(drive_root, card_id) or {}
+        submission = find_submission(record, request_id)
+        if submission is None:
+            return "owed", "card_delivery_failed", None
+        delivery = str(submission.get("delivered") or "owed")
+        if delivery != "owed":
+            return delivery, press_wait(submission), record
+        delivery, reason = (("delivered", "") if submission.get("read_at")  # a retained pre-pin read receipt
+                            else _route_press(drive_root, record, submission, source))
+        if delivery != "owed" or reason == "mailbox_write_failed":
+            # A clean refusal removes the pin so the same request can try again. Other owed outcomes keep it.
+            saved = mark_delivery(drive_root, card_id, request_id, delivery, reason if delivery != "owed" else "")
+            return delivery, reason, saved or None
+        return delivery, reason, None
+    finally:
+        with _DELIVERY_LOCK:
+            _DELIVERING.remove(key)
+
+
+def _retained_card_mail(root: pathlib.Path, recipient: str, drive: pathlib.Path, msg_id: str,
+                        press: Dict[str, Any], delivery: Dict[str, Any]) -> bool:
+    """A retired recipient's exact letter can prove placement, never consumption or absence."""
+    from ouroboros.card_store import late_press_ref
+    from ouroboros.owner_mailbox import KIND_CARD_INPUT
+    from ouroboros.question_answers import mail_store_key
+    from ouroboros.task_results import load_task_result
+    from ouroboros.task_status import SETTLED_STATUSES
+
+    if not (key := mail_store_key(root, recipient, drive)):
+        return False
+    result = load_task_result(root, recipient, strict=True) or {}
+    captured = result.get("owner_mailbox") or {}
+    if (result.get("status") not in SETTLED_STATUSES or not isinstance(captured, dict)
+            or not isinstance(stores := captured.get("stores"), list) or key not in stores
+            or not isinstance(rows := captured.get("rows"), list)):
+        return False
+    expected = json.dumps(late_press_ref(press), sort_keys=True)
+    for raw in rows:
+        try:
+            row = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if (isinstance(row, dict) and row.get("kind") == KIND_CARD_INPUT and row.get("msg_id") == msg_id
+                and row.get("card_delivery") == delivery
+                and json.dumps(row.get("card_press"), sort_keys=True) == expected):
+            return True
+    return False
+
+
+def _route_press(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[str, Any],
+                 source: str) -> Tuple[str, str]:
     """``(delivery, reason)`` for one recorded press: ``delivered`` into its author's, else its admitted
     Continue successor's, mailbox (``awaiting_recipient_read`` while that one reads no mail now),
     ``forwarded`` or ``owed``; a press the owner's ingress already accepted converges there."""
-    from ouroboros.card_store import press_snapshot
+    from ouroboros.card_store import acknowledge_press, mark_delivery, pin_mailbox_delivery, press_snapshot
     from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
     from ouroboros.gateway.task_decision import _mail_holder, deliver_as_owner_message
-    from ouroboros.owner_mailbox import KIND_CARD_INPUT, write_owner_message
+    from ouroboros.install_identity import StoreForeign
+    from ouroboros.owner_mailbox import (KIND_CARD_INPUT, MailboxWriteUnconfirmed, mail_read_state, mailbox_holds,
+                                         write_owner_message)
     from ouroboros.question_answers import admitted_successor, reading_recipient
+    from ouroboros.store import StoreError
     from supervisor import message_bus, queue as q
     from supervisor.workers import get_direct_chat_agent
 
@@ -146,9 +213,25 @@ def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[
     # A press goes to the author of the card it was pressed on, also when it is retried after a replace.
     task_id = str(submission.get("task_id", record.get("task_id")) or "")
     press = {"card_id": card_id, "request_id": request_id, "task_id": task_id, "submission": press_snapshot(submission)}
+    card_delivery = {"card_id": card_id, "request_id": request_id, "canonical_root": str(drive_root)}
     snapshot = press["submission"]
     chat_id = record.get("publication_chat_id", record.get("chat_id"))
     client_id = f"card_input:{card_id}:{request_id}"
+    if "mailbox_target" in submission:
+        # The previous reader may have finished and its mailbox may already be retired.
+        # An absent or unreadable row now cannot authorize another delivery.
+        target = submission["mailbox_target"]
+        recipient, drive = target["recipient"], pathlib.Path(target["drive"])
+        if mail_read_state(drive, recipient, client_id) is True:
+            acknowledge_press(drive_root, card_id, request_id, recipient=recipient)
+            return "delivered", ""
+        if mailbox_holds(drive, recipient, client_id):
+            waits = _mail_holder(recipient)[1] == "task_not_reading"
+            return "delivered", "awaiting_recipient_read" if waits else ""
+        if _mail_holder(recipient)[0] is None and _retained_card_mail(drive_root, recipient, drive, client_id,
+                                                                    press, card_delivery):
+            return "delivered", ""
+        return "owed", "mailbox_write_unconfirmed"
     # A press the owner's ingress already accepted keeps that one effect: its retry converges there.
     accepted = type(chat_id) is int and message_bus.accepted_chat_message(drive_root, chat_id, client_id) is not None
     # The author, else its admitted Continue successor: whichever lives holds the press, as for an answer.
@@ -157,20 +240,43 @@ def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[
     while holder is not None and recipient not in attempted:
         attempted.add(recipient)
         agent = get_direct_chat_agent(recipient)
+        drive = drive_root if agent is not None else q._task_drive_for_task(holder, recipient)
+        text = card_input_frame(card, label, snapshot["values"] if snapshot.get("form") else None,
+                                author="" if recipient == task_id else task_id, entered=snapshot.get("entered"),
+                                known_kind=snapshot.get("form") is not None)
+        # Store the target outside the queue/admission lock. Recheck task and drive inside it, before append.
+        if not pin_mailbox_delivery(drive_root, card_id, request_id, recipient=recipient, drive=drive):
+            return "owed", "card_delivery_failed"
         # Room intake's admission owner: no mailbox write after the recipient's final drain closed.
         with getattr(agent, "_owner_message_admission_lock", None) or q._queue_lock:
-            task, reason = _mail_holder(recipient)
-            if task is not None:
-                drive = pathlib.Path(drive_root) if agent is not None else q._task_drive_for_task(task, recipient)
-                text = card_input_frame(card, label, snapshot["values"] if snapshot.get("form") else None,
-                                        author="" if recipient == task_id else task_id, entered=snapshot.get("entered"),
-                                        known_kind=snapshot.get("form") is not None)
+            try:
+                task, reason = _mail_holder(recipient)
+                original_drive = task is not None and (agent is not None or q._task_drive_for_task(task, recipient) == drive)
+            except (OSError, StoreError):
+                log.warning("Card press recipient could not be rechecked: %s", recipient, exc_info=True)
+                return "owed", "mailbox_write_failed"
+            if original_drive:
                 # Paused, held or queued: the press waits for it like an answer does, and its read settles the wait.
                 waits = reason == "task_not_reading"
-                if write_owner_message(drive, text, recipient, msg_id=client_id, kind=KIND_CARD_INPUT, card_press=press, card_delivery={
-                        "card_id": card_id, "request_id": request_id, "canonical_root": str(drive_root)} if waits else None):
-                    return "delivered", "awaiting_recipient_read" if waits else ""
-                return "owed", "mailbox_write_failed"
+                try:
+                    confirmed = write_owner_message(
+                        drive, text, recipient, msg_id=client_id, kind=KIND_CARD_INPUT, card_press=press,
+                        card_delivery=card_delivery,
+                        require_absent_on_failure=True,
+                    )
+                except StoreForeign:  # the ownership gate refuses before touching the mailbox
+                    return "owed", "mailbox_write_failed"
+                except MailboxWriteUnconfirmed as exc:
+                    if exc.row_visible is not True:
+                        return "owed", "mailbox_write_unconfirmed"
+                    # The write receipt was lost; the readable row is separate evidence of placement.
+                else:
+                    if not confirmed:
+                        return "owed", "mailbox_write_failed"
+                return "delivered", "awaiting_recipient_read" if waits else ""
+        mark_delivery(drive_root, card_id, request_id, "owed")  # no mailbox append began
+        if task is not None:  # this reader moved to a different drive before admission
+            return "owed", "mailbox_write_failed"
         # It ended before admission: follow its admitted Continue under that one's own lock, as an answer does.
         recipient, holder = reading_recipient(drive_root, admitted_successor(drive_root, recipient), _mail_holder)
     if type(chat_id) is not int or is_a2a_chat_id(chat_id) or chat_id == HIDDEN_CHAT_ID:
@@ -199,7 +305,7 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
     """Record and deliver one press; ``(status, DecisionResponse)``. The caller checked ``request_id``."""
     import asyncio
 
-    from ouroboros.card_store import (CardStoreError, find_submission, load_card, mark_delivery, press_wait,
+    from ouroboros.card_store import (CardStoreError, find_submission, load_card, press_wait,
                                       record_submission)
     from ouroboros.contracts.plugin_api import ExtensionRegistrationError
     from ouroboros.extension_ui_validation import validate_card_components
@@ -262,28 +368,39 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
         return _stale(decision_id, card_id, int(outcome["stale"]))
     if "winner" in outcome:
         winner = outcome["winner"]
+        wait = press_wait(winner)
         return 409, {"ok": False, "error": "card_action_once", "decision_id": decision_id, "reason_code": "card_action_once",
                      "winner": {"request_id": str(winner.get("request_id") or ""), "at": str(winner.get("at") or ""),
-                                "delivery": str(winner.get("delivered") or "owed")}}
+                                "delivery": str(winner.get("delivered") or "owed"), **({"reason_code": wait} if wait else {})}}
     submission, record = outcome["submission"], outcome["record"]
     delivery, reason = str(submission.get("delivered") or "owed"), press_wait(submission)
+    state = record
     if delivery == "owed":
         try:
-            delivery, reason = await run_sync_to_completion(_deliver, drive_root, record, submission, source)
+            delivery, reason, state = await run_sync_to_completion(_deliver, drive_root, record, submission, source)
         except Exception:
             log.warning("Card press delivery remains owed for %s", card_id, exc_info=True)
-            delivery, reason = "owed", "card_delivery_failed"
-        if delivery != "owed":
-            record = await asyncio.to_thread(mark_delivery, drive_root, card_id, request_id, delivery, reason) or record
-            if delivery == "delivered":  # the answer says what the record says: a read that came first ended the wait
-                reason = press_wait(find_submission(record, request_id) or {})
-    try:
-        from supervisor.card_delivery import send_card_state
-        from supervisor.message_bus import get_bridge
+            delivery, reason, state = "owed", "card_delivery_failed", None
+        if reason == "awaiting_recipient_read" or (state is None and delivery == "owed" and reason != "card_delivery_in_flight"):
+            # A reader may settle the wait after mark_delivery and before this reply. Keep the commit on read failure.
+            try:
+                state = await asyncio.to_thread(load_card, drive_root, card_id) or state
+            except OSError:
+                log.warning("Card press state could not be reread for %s", card_id, exc_info=True)
+        current = find_submission(state or {}, request_id) or {}
+        if current.get("delivered") in {"delivered", "forwarded"}:
+            delivery, reason = current["delivered"], press_wait(current)  # a concurrent read may have settled it
+        elif delivery == "owed":
+            reason = press_wait(current) or reason
+    if state:
+        try:
+            from supervisor.card_delivery import send_card_state
+            from supervisor.message_bus import get_bridge
 
-        send_card_state(get_bridge(), record)
-    except Exception:
-        log.debug("card_state broadcast failed for %s", card_id, exc_info=True)
+            send_card_state(get_bridge(), state)
+        except Exception:
+            log.debug("card_state broadcast failed for %s", card_id, exc_info=True)
+    record = state or record  # the accepted revision still belongs in the response, not in a stale broadcast
     payload = {"ok": True, "decision_id": decision_id, "request_id": request_id, "duplicate": bool(outcome["duplicate"]),
                "delivery": delivery, "card_id": card_id, "revision": int(record.get("revision") or 1)}
     if delivery == "owed":

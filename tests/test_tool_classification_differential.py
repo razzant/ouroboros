@@ -436,6 +436,10 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # keeps the recorded identifier row's answer (delta A.1657); only the native pair is new to the harvest.
     "SERVICE_ALREADY_RUNNING": (True, "blocked"),
     "native:LEGACY_BLOCKED:SERVICE_ALREADY_RUNNING": (True, "blocked"),
+    # ``skill_exec`` refusing a skill use lease publishes native LEGACY_BLOCKED. The bare text keeps the
+    # recorded identifier row's answer; only the native pair is new to the harvest.
+    "SKILL_EXEC_BLOCKED": (True, "blocked"),
+    "native:LEGACY_BLOCKED:SKILL_EXEC_BLOCKED": (True, "blocked"),
     # #1657: containment failure is already an error through the legacy adapter
     # (LEGACY_TOOL_ERROR). Its new native TOOL_ERROR publication preserves that
     # outcome when wrapped by an authority-refusal message after a local commit.
@@ -757,6 +761,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # join_ledger leaves the disposition unrecorded while child custody is held.
     # This plain warning uses the generic legacy bucket, not a typed success receipt.
     "CHILD_RESULT_DISPOSITION_BUSY": (False, "ok"),
+    # Bare historical replies keep their answers; live write outcomes carry
+    # typed availability and say whether this append's effect is unknown.
+    "CHILD_RESULT_DISPOSITION_PARTIAL": (False, "ok"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_PARTIAL": (True, "unavailable"),
+    "CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "error"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "unavailable"),
     # #3687 loop_completion_schema.fixed_refusal: an older schedule's frozen ceiling fixes message/answer_sha256 on
     # presence_finish, refused before Safety/staging with native ACCESS_BLOCKED; bare `_ARGUMENT` is generic ok.
     "SCHEDULE_REPORT_FIXED_ARGUMENT": (False, "ok"),

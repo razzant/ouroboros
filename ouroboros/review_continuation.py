@@ -60,7 +60,8 @@ _CLEARED_SEAT_KEYS = ("outcome", "outcome_id", "usage_ref", "failure_code", "res
                       "transport_status", "reported_cause", "failure_details")
 _CLEARED_ROW_KEYS = (*_CLEARED_SEAT_KEYS, "raw_text", "text", "error", "response_ref", "delegated_run_id",
                      "delegated_run_started", "provider_status_code", "physical_attempt_state", "coverage",
-                     "parsed_items", "answers", "verdict", "semantic_verdict", "parse_status", "review_thread_id")
+                     "parsed_items", "answers", "verdict", "semantic_verdict", "parse_status", "review_thread_id",
+                     "error_event_logged", "error_event_unconfirmed")
 CONTINUE_SEATS_SCHEMA = {
     "type": "array", "minItems": 1,
     "items": {"type": "object", "additionalProperties": False, "required": ["seat_id", "operation_id"],

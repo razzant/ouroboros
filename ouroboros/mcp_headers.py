@@ -207,7 +207,9 @@ class _CredentialOriginGuard:
     stored sign-in bearer (``mcp_oauth``) is attached only on the configured
     origin and is ``Authorization``, which the HTTP client drops when a redirect
     leaves it. The SDK factory keeps its timeouts and the transport keeps the
-    client's lifetime. ``trust`` is httpx's own trust plus the owner's Extra
+    client's lifetime. A pinned read refuses redirects even with no credentials;
+    an SSE session may still post to its negotiated path on the configured
+    origin. ``trust`` is httpx's own trust plus the owner's Extra
     certificate bundle (``net_transport.extra_ca_context``), read once per
     connection where ``reads_trust``: without it the SDK factory runs unchanged;
     with it the factory's own construction gains only that ``verify`` context
@@ -215,10 +217,10 @@ class _CredentialOriginGuard:
     the connection before any request.
     """
 
-    def __init__(self, cfg: Any) -> None:  # an MCPServerConfig
+    def __init__(self, cfg: Any, *, pinned: bool = False) -> None:  # an MCPServerConfig
         from ouroboros.net_transport import ExtraCaBundleError, extra_ca_context
 
-        self.cfg, self.refusal = cfg, None
+        self.cfg, self.refusal, self.pinned = cfg, None, pinned
         try:
             self.trust = extra_ca_context() if reads_trust(cfg) else None
         except ExtraCaBundleError as refused:
@@ -237,14 +239,16 @@ class _CredentialOriginGuard:
                             if timeout is None else timeout, "verify": self.trust}
             kwargs.update({key: value for key, value in (("headers", headers), ("auth", auth)) if value is not None})
             client = httpx.AsyncClient(**kwargs)
-        if self.cfg.carries_credentials():
+        if self.pinned or self.cfg.carries_credentials():
             expected = _origin(self.cfg.url)
 
             async def refuse(actual: tuple) -> None:
+                reason = ("A pinned read cannot follow a redirect or contact a different origin" if self.pinned
+                          else "Saved headers go only to the configured origin (scheme, host and port)")
                 self.refusal = MCPRedirectRefused(
                     f"MCP_REDIRECT_REFUSED: server {self.cfg.id!r} at {_origin_text(expected)} redirected a "
-                    f"request to {_origin_text(actual)}. Saved headers go only to the configured origin (scheme, "
-                    "host and port), so that request was stopped before it was sent. If the service has moved, "
+                    f"request to {_origin_text(actual)}. {reason}, so that request was stopped before it was sent. "
+                    "If the service has moved, "
                     "enter its new address as the Server URL.")
                 # Ending the connection fails the pending session call now; an
                 # SSE message POST would otherwise wait for its tool timeout.
@@ -258,7 +262,7 @@ class _CredentialOriginGuard:
             async def redirect_stays_on_origin(response: Any) -> None:
                 if response.has_redirect_location:
                     target = _origin(response.request.url.join(response.headers["Location"]))
-                    if target != expected:
+                    if self.pinned or target != expected:
                         await refuse(target)
 
             client.event_hooks["request"].append(stay_on_origin)

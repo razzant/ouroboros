@@ -11,7 +11,8 @@ result and the queue snapshot — never a second ledger or scheduler:
   schedule list show it, and the mind decides whether to say anything;
 - task result ``schedule_admission``: ``{schedule_id, token, due_at, status,
   dispatch: none|possible, task}`` — the frozen task an accepted occurrence runs;
-- queued task ``metadata.schedule_occurrence``: identity/timing plus the matching previous-run outcome.
+- queued task ``metadata.schedule_occurrence``: identity/timing plus the matching previous-run outcome and, for a
+  watch, what its claim observed (``watch``: counts and times, or window keys and times; labelled data).
 
 A pass reads signed receipts and prepares resources outside the queue+table
 locks. Under the locks it rechecks signatures, occurrence identity, edits and
@@ -118,6 +119,8 @@ def unanswered_read(error: Optional[BaseException]) -> bool:
 def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -> str:
     """What the owner/agent authored for this row; extra fields bind a separate use without changing claim hashes."""
     body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
+    if record.get("watch") is not None:
+        body["watch"] = record["watch"]  # a watch's bound read: a rebind reconsiders an unstarted claim
     if record.get("assignment_writer_recorded") is True:
         body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
     if record.get("retarget_recovered_resource") is True:
@@ -168,6 +171,10 @@ def claim(record: Dict[str, Any], due_at: str) -> Dict[str, Any]:
                             "fingerprint": fingerprint(record)}
     if schedule_requires_own_time(record):
         record["occurrence"]["own_time"] = True
+    if isinstance(record.get("trigger"), dict) and record["trigger"].get("type") == "watch":
+        from supervisor.schedule_watch import claim_payload
+
+        record["occurrence"]["watch"] = claim_payload(record)  # what was observed, frozen for its work
     return view(record)
 
 
@@ -245,8 +252,9 @@ def reconcile(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = No
                 task[key] = copy.deepcopy(result[key])
         return "republish", task
     if _unstarted_claim(occ, result):
+        from supervisor.schedule_watch import claim_live  # a watch claim must still carry only what is owed now
         if (not record.get("enabled", True) or
-                occ.get("fingerprint", fingerprint(record)) != fingerprint(record)):
+                occ.get("fingerprint", fingerprint(record)) != fingerprint(record) or not claim_live(record, occ)):
             return "reconsider", None  # unstarted work: the NEW definition must be due
         return "prepare", None
     set_hold(record, "occurrence_evidence_missing",
@@ -440,22 +448,27 @@ def settle(record: Dict[str, Any]) -> None:
 
 
 def _advance(record: Dict[str, Any], occ: Dict[str, Any]) -> None:
-    """Admission's row effect: one-shot consumed; cron to the next FUTURE point."""
+    """Account for the accepted claim; consume only its own firing point, never the newly edited trigger."""
     from supervisor.schedule_time import next_cron_time, parse_schedule_time, timezone_for_schedule
 
+    if isinstance(occ.get("watch"), dict):
+        from supervisor.schedule_watch import advance
+
+        return advance(record, occ)
     trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
+    tz = timezone_for_schedule(record)
+    now = datetime.datetime.now(datetime.timezone.utc).astimezone(tz)
+    record.update(last_run_at=now.isoformat(), last_task_id=str(occ.get("task_id") or ""))
+    if trigger.get("type") == "watch":
+        return  # the clock admission is history, and spent no subscription run
     once = str(trigger.get("type") or "cron") == "once"
     due = trigger.get("run_at") if once else record.get("next_run_at")
-    tz = timezone_for_schedule(record)
     due = parse_schedule_time(due, tz)
     claimed_due = parse_schedule_time(occ.get("due_at"), tz)
     if due is None or claimed_due is None or due.timestamp() != claimed_due.timestamp():
         # An accepted receipt can outlive a still-claimed row after a failed
         # write. Consume only its firing point, never a later authored one.
         return
-    now = datetime.datetime.now(datetime.timezone.utc).astimezone(tz)
-    record["last_run_at"] = now.isoformat()
-    record["last_task_id"] = str(occ.get("task_id") or "")
     record["last_error"] = ""
     record.pop("hold", None)
     if once:
@@ -539,6 +552,7 @@ def _prepare(claimed: Dict[str, Any]) -> Dict[str, Any]:
     task["metadata"]["schedule_occurrence"] = {
         "schedule_id": claimed["schedule_id"], "token": occ["token"],
         "due_at": str(occ.get("due_at") or ""), "claimed_at": str(occ.get("claimed_at") or ""),
+        **({"watch": copy.deepcopy(occ["watch"])} if isinstance(occ.get("watch"), dict) else {}),
     }
     if ((capture := record.get(PLACE_CAPTURE_SHA)) and task_followup_row(record)
             and capture == place_capture_sha(task["metadata"].get("presence"))):
@@ -1012,6 +1026,10 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                             record["hold"]["retry_after"] = due.isoformat()
                             defer(item)
                             continue
+                        from supervisor.schedule_watch import claim_live
+                        if not claim_live(record, current, now):  # a window closed or its answer expired meanwhile
+                            discard_claim(record)  # the row is due again only on what is owed then
+                            continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
                     with q.capture_admitted_closure(prepared_task) as admitted_closure, q.prepared_root_billing(
@@ -1077,6 +1095,7 @@ def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> Non
             record.update(enabled=False, completed_at=utc_now_iso(), next_run_at="")
         else:
             set_hold(record, block, message, retry_sec=24 * 3600)
+            record["hold"]["lifecycle"] = "tombstoned"  # a watch reads no more until an edit lifts it (schedule_watch)
         return
     set_hold(record, block, detail)
 

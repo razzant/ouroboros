@@ -30,7 +30,7 @@ from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
-from ouroboros import chat_uploads
+from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
     DELIVERY_VERSION, PresenceDeliveryRecorder,
@@ -393,7 +393,7 @@ async def _bounded_host_read(ctx: HostServiceContext, operation: Callable[[], An
 
 
 async def _authenticated(
-    ctx: HostServiceContext, raw_token: str, permission: str = "",
+    ctx: HostServiceContext, raw_token: str, permission: str = "", *, allow_watch_sign_in: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     """Resolve the request's skill (and one grant) off the event loop.
 
@@ -404,6 +404,15 @@ async def _authenticated(
     """
 
     def resolve() -> tuple[str, Dict[str, Any]]:
+        from ouroboros.skill_token import is_watch_token, watch_sign_in_scope
+
+        if is_watch_token(token := str(raw_token or "").strip()):
+            scope = watch_sign_in_scope(token) if allow_watch_sign_in and not permission else None
+            if scope is None or scope.root != ctx.data_dir.resolve():
+                raise HostServiceAuthError("invalid watch sign-in token for this endpoint")
+            ctx._assert_active_token(scope.skill, {"content_hash": scope.content_hash})
+            scope.require_current()
+            return scope.skill, {"watch_sign_in": scope}
         skill_name, token_payload = ctx.authenticate_token_payload(raw_token)
         if permission:
             ctx.require_permission(skill_name, token_payload, permission)
@@ -444,9 +453,13 @@ def _identity_facts(ctx: HostServiceContext) -> tuple[str, str]:
 
 
 async def _api_identity(request: Request) -> JSONResponse:
+    from ouroboros.skill_token import WatchDispatchRefused
+
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        await _authenticated(ctx, request.headers.get("x-skill-token", ""))
+        await _authenticated(ctx, request.headers.get("x-skill-token", ""), allow_watch_sign_in=True)
+    except WatchDispatchRefused:
+        return _json_error("watch sign-in is no longer authorized", 403)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     name, description = await asyncio.to_thread(_identity_facts, ctx)
@@ -1507,6 +1520,7 @@ def create_host_service_app(
     presence_runner: Optional[Callable[..., Any]] = None,
     managed_queue: bool = False,
 ) -> Starlette:
+    starlette_backport.enable()  # before its routes compile (Python 3.10's Starlette 1.6.0)
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
     from ouroboros.gateway.host_project_notice import api_project_notice

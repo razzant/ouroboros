@@ -29,7 +29,8 @@ import { turnConsciousness } from './consciousness_switch.js';
 import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
-import { elapsedWords, queueClockWords } from './activity_clock.js';
+import { elapsedWords, queueClockWords, scheduleInstantHtml } from './activity_clock.js';
+import { isWatch, watchRow } from './activity_watch.js';
 
 const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
@@ -188,21 +189,6 @@ function rowDetailsHtml({ key, open = false, text = '', title = '', facts = '', 
     </details>`;
 }
 
-/** A stored UTC schedule instant for the owner in ONE zone: the schedule's own (`timeZone`, the zone its cadence is
- * said in), else this viewer's. One fixed English format inside the English line (never the browser's locale, which
- * mixed two languages in one line); the exact UTC instant stays in `datetime`/`title`. Records stay UTC; an
- * unparseable value is shown raw rather than guessed. */
-export function scheduleInstantHtml(value, { timeZone, includeYear = false } = {}) {
-    const raw = String(value || '');
-    const parsed = new Date(raw);
-    if (!raw || Number.isNaN(parsed.getTime())) return esc(raw);
-    // Storage's sentence shape ("16 Oct at 18:10", storage_format.whenLabel), in the given zone.
-    const date = parsed.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(includeYear ? { year: 'numeric' } : {}), timeZone });
-    const time = parsed.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
-    const exact = parsed.toISOString().replace('.000Z', 'Z');
-    return `<time datetime="${esc(exact)}" title="${esc(exact)}">${esc(fmt('{date} at {time}', { date, time }))}</time>`;
-}
-
 /** This viewer's zone: a schedule in another one names its zone beside its times. */
 export const viewerTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || '';
 
@@ -233,7 +219,7 @@ function retainedLabel(rows) {
         : withdrawn ? `Withdrawn (${withdrawn})` : `Finished (${finished})`;
 }
 
-function scheduleRunHtml(s, timeZone) {
+function scheduleRunHtml(s, timeZone, saidReason = '') {
     const outcome = s.outcome;
     const parts = [];
     if (outcome?.state === 'pending_observation') {
@@ -250,9 +236,12 @@ function scheduleRunHtml(s, timeZone) {
         parts.push(`last run: ${esc(state)}${outcome.ended_at ? ` · ${scheduleInstantHtml(outcome.ended_at, { timeZone, includeYear: true })}` : ''}${line}${door}`);
     }
     // Why the row did not do its job, as stored (a note whose chat write was not confirmed is consumed and never
-    // retried, so this is the only place it says so) — once: a run whose own line already says it is not repeated.
+    // retried, so this is the only place it says so) — once: a run's own line, or a watch's check line, that already
+    // says it is not repeated.
     const error = String(s.last_error || '').trim();
-    if (error && error !== String(outcome?.line || '').trim()) parts.push(said(fmt('last error: {error}', { error })));
+    if (error && error !== saidReason && error !== String(outcome?.line || '').trim()) {
+        parts.push(said(fmt('last error: {error}', { error })));
+    }
     if (s.previous_run_open) {
         parts.push(`previous run still open${s.previous_run_open.task_id ? `: ${esc(s.previous_run_open.task_id)}` : ''}`);
     }
@@ -285,6 +274,9 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         : ownWait && wait?.reason === 'own_time_off' ? ''  // said once, by the own-time words below
         : typeof wait === 'string' ? wait : [wait?.reason, wait?.detail].filter(Boolean).join(': ');
     const waiting = waitText ? ` · <span class="activity-tag">waiting: ${esc(waitText)}</span>` : '';
+    // A watch has no cron cadence: its own module says what it checks, what the last check said and what comes next.
+    // Held, waiting or switched off, it promises no next check. A watch always starts a task.
+    const watch = isWatch(s) ? watchRow(s, { own, running: status === 'active' && !waitText && !followupWait, viewerZone }) : null;
     const relation = String(s.relation || 'unknown');
     const hold = s.followup_hold || {};
     const work = s.billing_group || {};
@@ -296,7 +288,7 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         pending_binding_unavailable: 'Fired task awaits verified work binding',
     };
     const withdrawal = s.withdrawal;
-    const statusLabel = !pendingDelete ? status : withdrawal?.work_in_flight === true
+    const statusLabel = watch && consumed ? watch.finished : !pendingDelete ? status : withdrawal?.work_in_flight === true
         ? 'deletion pending · work in flight' : withdrawal?.restorable === true
             ? 'withdrawn · restorable' : withdrawal ? 'withdrawn' : 'deletion pending';
     const destination = s.destination || s.task || {};
@@ -306,20 +298,21 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const due = ownWait && next && new Date(s.next_run_at).getTime() <= Date.now();  // kept due, not a future run
     const ownWaitText = { panic: ' · held by Panic', off: ' · until Consciousness is on',
         unknown: ' · Consciousness state unavailable' }[ownWait] || '';
-    const sub = `${kindLabel}${timing}${next && runs ? ` · ${due ? 'due' : 'next'} ${next}` : ''} · ${esc(statusLabel)}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
+    const schedule = watch ? watch.summary : `${kindLabel}${timing}${next && runs ? ` · ${due ? 'due' : 'next'} ${next}` : ''}`;
+    const sub = `${schedule} · ${esc(statusLabel)}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
     const withdrawalDetail = withdrawal ? [
         withdrawal.at ? `withdrawn ${scheduleInstantHtml(withdrawal.at, { timeZone, includeYear: true })}` : '',
         withdrawal.by ? `by ${esc(withdrawal.by)}` : '',
         withdrawal.reason ? esc(withdrawal.reason) : '',
     ].filter(Boolean).join(' · ') : '';
     const facts = [
-        once ? '' : `cron ${esc(trigger.expr || s.cron || '')}`, zone ? `time zone ${esc(zone)}` : once ? '' : 'server time zone',
+        watch ? watch.facts : once ? '' : `cron ${esc(trigger.expr || s.cron || '')}`, zone ? `time zone ${esc(zone)}` : once || watch ? '' : 'server time zone',
         own ? 'Ouroboros’s assignment' : s.author === 'owner' ? 'Your assignment'
             : s.author === 'peer' ? 'Assignment from a linked Ouroboros' : 'Assignment author unknown',
         s.requires_consciousness === true ? 'Runs only while Consciousness is on' : '',
         `relation ${esc(relation)}${binding}${address}`,
         s.deadline_at ? `deadline ${scheduleInstantHtml(s.deadline_at, { timeZone, includeYear: true })}` : '',
-        s.completed_at ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
+        s.completed_at && !watch ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
     ].filter(Boolean).join(' · ');
     // Each lifecycle button carries its own outcome word; Enable sends restore but reports enabled.
     const toggle = (label, action, done, holdId = '') => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
@@ -332,14 +325,16 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
                 : toggle('Restore hold', 'restore', 'restored', hold.hold_id);
         // Restore follows the server's withdrawal offer; the legacy fallback excludes fired one-shots.
         if (pendingDelete) return (withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? toggle('Restore', 'restore', 'restored') : '';
-        if (consumed) return '<span class="activity-tag">consumed once · history</span>';
+        if (consumed) return `<span class="activity-tag">${watch ? watch.history : 'consumed once · history'}</span>`;
         return enabled ? toggle('Disable', 'disable', 'disabled') : toggle('Enable', 'restore', 'enabled');
     })();
     const text = (note ? s.notification?.text : s.task?.text || s.task?.objective) || s.description || s.objective_preview || '';
     const title = s.display_name || s.name || s.id || 'schedule';
+    const condition = watch?.label && plainWords(watch.label) !== plainWords(title)
+        ? `<span class="activity-sub" data-i18n-authored>${esc(watch.label)}</span>` : '';
     return `<div class="ui-row activity-row activity-schedule"${s.id ? ` data-row-key="schedule:${id}"` : ''}>
         <span class="ui-row-title activity-name" data-i18n-authored>${esc(title)}</span>
-        <div class="ui-row-meta activity-lines"><span class="activity-sub">${sub}</span>${scheduleRunHtml(s, timeZone)}</div>
+        <div class="ui-row-meta activity-lines">${condition}<span class="activity-sub">${sub}</span>${watch?.check || ''}${scheduleRunHtml(s, timeZone, watch?.reason)}</div>
         <div class="ui-row-actions activity-row-actions">${lifecycle}
            ${s.assignment_revision ? `<button type="button" class="btn btn-sm btn-default" data-act="schedule-assign" data-id="${id}" data-name="${esc(title)}" data-revision="${esc(s.assignment_revision)}" data-own-time="${s.requires_consciousness === true ? '1' : '0'}" data-peer="${s.author === 'peer' ? '1' : '0'}" data-note="${note ? '1' : ''}">Make it my assignment</button>` : ''}
            <button type="button" class="btn btn-sm btn-danger" data-act="schedule-delete" data-id="${id}" data-note="${note ? '1' : ''}">Delete</button></div>
@@ -391,7 +386,7 @@ export function keptServiceRowHtml(service) {
     const since = whenLabel(service?.since);
     const facts = [
         `Kept by a task · ${service?.state === 'running' ? 'running' : service?.state === 'capture_owed'
-            ? 'ended, declared outputs not captured yet' : 'status unknown'}`,
+            ? 'ended, output capture unconfirmed' : 'status unknown'}`,
         origin ? `from ${esc(origin)}` : '',
         since ? `since ${esc(since)}` : '',
         service?.address ? esc(service.address) : '',
@@ -427,6 +422,8 @@ export function keptStopConfirmBody(name, captureOnly = false) {
 export function keptStopToast(receipt, name) {
     const subject = receipt?.name || name || 'The service';
     const outputs = receipt?.outputs || {};
+    if (outputs.state === 'captured' && outputs.receipt === 'unconfirmed' && ['stopped', 'not_found'].includes(receipt?.outcome))
+        return [`${subject} ended and its outputs are saved. Choose Save outputs to finish recording the capture.`, 'warning'];
     switch (receipt?.outcome) {
     case 'stopped':
         if (outputs.state === 'captured') return [`Stopped ${subject}. Its log and declared outputs are kept.`, 'success'];
@@ -441,12 +438,18 @@ export function keptStopToast(receipt, name) {
             : [`${subject} was no longer running; not every declared output was captured: ${
                 outputs.detail || 'the capture did not finish'}.`, 'warning'];
     case 'not_confirmed': return [`${subject} is not confirmed stopped: ${receipt.detail || 'some processes may still run'}.`, 'warning'];
+    case 'refused': return [`Action refused for ${subject}: ${receipt.detail || 'the host declined the request'}.`, 'error'];
     default: return [`Whether ${subject} stopped is unknown: ${receipt?.detail || 'custody could not be read'}.`, 'error'];
     }
 }
 
 export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     if (!mount) return { refresh: () => {} };
+    const keptNotices = new Map();
+    const sayKept = (id, message, tone) => {
+        for (const [launch, node] of keptNotices) if (!node?.isConnected) keptNotices.delete(launch);
+        keptNotices.set(id, showToast(message, tone, { replace: keptNotices.get(id) }));
+    };
     let busy = false;
     // The switch's preview is being read (seconds on a large install): a repaint meanwhile keeps saying so.
     let switchReading = false;
@@ -878,21 +881,26 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const key = controlKey(btn);
         // Only a confirmed action reads again; a refused one returns the focus to this control as it stands by then, shown.
         const ask = (options) => openConfirmDialog({ ...options, returnFocus: () => reveal(controlOf(key)) });
-        const name = btn.dataset.name || 'this service';
-        const captureOnly = btn.dataset.captureOnly === '1';
         busy = true;
-        let confirmedState;
-        let shouldRefresh = !confirming && !switching;
+        const direct = !confirming && !switching;
+        let shouldRefresh = direct, confirmedState;
         // Busy blocks a second action; focus the enabled opener for engines where a click does not focus it.
-        if (!shouldRefresh) btn.focus({ preventScroll: true });
+        if (direct) btn.disabled = true;
+        else btn.focus({ preventScroll: true });
         try {
             if (act === 'kept-stop') {
+                const name = btn.dataset.name || 'this service', captureOnly = btn.dataset.captureOnly === '1';
                 const label = captureOnly ? 'Save outputs' : 'Stop';
                 shouldRefresh = await ask({ title: `${label} ${name}`, body: keptStopConfirmBody(name, captureOnly),
                     confirmLabel: label, danger: true });
                 if (!shouldRefresh) return;
-            } else if (!confirming && !switching) btn.disabled = true;
-            if (act === 'schedule-delete' || act === 'schedule-assign') {
+                const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reason: captureOnly ? 'the owner retried saving its outputs from Activity › Background'
+                        : 'the owner stopped it from Activity › Background' }),
+                });
+                sayKept(id, ...keptStopToast(receipt, name));
+            } else if (act === 'schedule-delete' || act === 'schedule-assign') {
                 const taking = act === 'schedule-assign', waits = btn.dataset.ownTime === '1';
                 const noun = btn.dataset.note === '1' ? 'reminder' : 'schedule';
                 const label = taking ? 'Make it my assignment' : 'Delete', revision = btn.dataset.revision;
@@ -915,14 +923,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 const action = btn.dataset.action === 'disable' ? 'disable' : 'restore';
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
                     { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
-            } else if (act === 'kept-stop') {
-                const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ reason: captureOnly ? 'the owner retried saving its outputs from Activity › Background'
-                        : 'the owner stopped it from Activity › Background' }),
-                });
-                showToast(...keptStopToast(receipt, name));
             } else if (switching) {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
                 const enable = btn.dataset.enabled !== '1';
@@ -946,16 +946,13 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 }
             }
         } catch (exc) {
-            // Refresh reveals a run that finished before the action (404).
-            // Show other failures so that refusals don't look like no-ops.
-            if (exc?.status !== 404) {
-                showToast(`Action failed: ${exc?.message || exc}`, 'error');
-            }
+            if (act === 'kept-stop') sayKept(id, ...keptStopToast(exc?.body, btn.dataset.name));
+            else if (exc?.status !== 404) showToast(`Action failed: ${exc?.message || exc}`, 'error');
             shouldRefresh = true;
         } finally {
             busy = false;
             switchReading = false;
-            if (!confirming && !switching) btn.disabled = false;
+            if (direct) btn.disabled = false;
             if (shouldRefresh && !destroyed) await refresh({ confirmedState });
         }
     }

@@ -75,6 +75,10 @@ def qenv(tmp_path, monkeypatch):
     from supervisor import task_lifecycle, workers
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
+    # A Stop miss also consults the saved queue and its restore handoff.
+    monkeypatch.setattr(q, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(q, "QUEUE_PUBLICATION", None)
+    monkeypatch.setattr(q, "PRIOR_DIRECT_ROOTS", {})
     monkeypatch.setattr(q, "PENDING", [])
     monkeypatch.setattr(q, "RUNNING", {}, raising=False)
     monkeypatch.setattr(workers, "WORKERS", {}, raising=False)

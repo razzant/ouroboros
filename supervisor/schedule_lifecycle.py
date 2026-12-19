@@ -11,39 +11,37 @@ import copy
 import pathlib
 import uuid
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from typing import Any, Dict, Optional
 
 from ouroboros.schedule_contract import (
     ADDRESSED_REPLY, CORPUS_TEXT, NOTE_DESTINATION, PLACE_FACTS, PREVIOUS_OBJECTIVE, SCHEDULE_PLACE, SCOPED_EXCERPT_REFS,
     SHARED_SOURCE, SOURCE_INSTALL, SOURCE_RECIPIENT, _citation_source_matches, _source_aliases, addressed_reply_descriptions,
     assignment_destination, assignment_excerpt, assignment_history_addresses, assignment_history_refs, assignment_snapshot_key,
-    assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, scoped_excerpt_refs,
-    uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
+    assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, recorded_press,
+    scoped_excerpt_refs, uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
     PLACE_CAPTURE_SHA,
 )
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
 from supervisor.schedule_view import lifecycle_receipt_row
+from supervisor.schedule_watch import (
+    finish_exhausted, is_watch, over as watch_over, press_digest, revive as revive_watch, settle as settle_watch,
+)
 from supervisor.queue_schedules import (
-    SCHEDULE_ACTIONS,
-    ScheduleLockTimeout,
-    ScheduleRefused,
-    ScheduleStoreUnreadable,
-    _RUNTIME_OWNED_FIELDS,
-    _audit_schedule_mutation,
-    _is_consumed_once,
-    _schedule_next_run,
-    _write_scheduled_tasks,
-    load_schedule_store,
-    schedule_table_transaction,
+    SCHEDULE_ACTIONS, ScheduleLockTimeout, ScheduleRefused, ScheduleStoreUnreadable, _RUNTIME_OWNED_FIELDS,
+    _is_consumed_once, _schedule_next_run, _write_scheduled_tasks, load_schedule_store, schedule_table_transaction,
 )
 
 log = logging.getLogger(__name__)
 
-UNCHANGED_STATUSES: frozenset[str] = frozenset({"consumed_not_rearmed"})
+_ADOPTION_SAVED = "The separate legacy skill schedule conversion was saved."
+_ADOPTION_AUDIT_GAP = "the separate legacy conversion's audit outcome was not confirmed"
 OWNER_ASSIGN_ACTION = "make_owner"
 _ASSIGNMENT_FIELDS = ("writer_kind", "writer_origin", "assignment_writer_recorded", "prior_owner_corpus", CORPUS_TEXT,
                       NOTE_DESTINATION, PLACE_CAPTURE_SHA)
+
+
 def assignment_revision(record: dict) -> str:
     """The exact definition offered for taking over, not scheduler progress or a receipt."""
     from ouroboros.consciousness_authority import schedule_author
@@ -84,29 +82,38 @@ def _adoption_audit(root, before):
                 schedule_id=str(before.get("id") or ""), reason="skills no longer manage schedules")
 
 
-def _adopt_stored_row(root, data, record) -> bool:
-    """Adopt under the caller's transaction, before lifecycle/policy eligibility."""
+def _audit_intent_failure(before: dict | None, audit: dict) -> ScheduleRefused | None:
+    """Require a confirmed intent before saving and carry the ID of any attempted append."""
+    outcome: dict = {}
+    if _store._audit_schedule_mutation(phase="intent", result="intended", before=before, outcome=outcome, **audit):
+        return None
+    receipt = {"audit": "unconfirmed", "operation_id": audit["operation_id"]} if outcome.get("write_attempted") else None
+    return ScheduleRefused("audit_unavailable", "The requested schedule change was not saved; "
+                           "its audit intent was not confirmed.", audit_receipt=receipt)
+
+
+def _adopt_stored_row(root, data, record) -> dict | None:
+    """Adopt under the caller's transaction; return the conversion's receipt fields, or ``None``."""
     if not needs_skill_adoption(record):
-        return False
-    after = copy.deepcopy(record)
-    adopt_legacy_skill_row(after)
+        return None
     before, audit = copy.deepcopy(record), _adoption_audit(root, record)
-    if not _audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
-        raise ScheduleRefused("audit_unavailable", "schedule adoption audit unavailable; nothing was changed")
-    record.clear()
-    record.update(after)
+    if refusal := _audit_intent_failure(before, audit):
+        raise refusal
     try:
+        adopt_legacy_skill_row(record)
         _write_scheduled_tasks(data, root)
     except Exception:
         record.clear()
         record.update(before)
         raise
-    if not _audit_schedule_mutation(phase="outcome", result="adopted", before=before, after=record, **audit):
+    recorded = _store._audit_schedule_mutation(phase="outcome", result="adopted", before=before, after=record, **audit)
+    if not recorded:
         log.error("schedule %s adopted but its audit outcome is incomplete", record.get("id"))
-    return True
+    return {"adopted": True, "adoption_operation_id": audit["operation_id"],
+            "adoption_audit": "recorded" if recorded else "incomplete"}
 
 
-def _merge_onto_current(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+def _merge_onto_current(existing: dict, incoming: dict, host_watch: Optional[dict]) -> dict:
     """Merge an owner-authored record onto the CURRENT row, under the write lock.
 
     Only the fields a caller actually authors win; provenance, run history, the
@@ -117,38 +124,28 @@ def _merge_onto_current(existing: Dict[str, Any], incoming: Dict[str, Any]) -> D
     from supervisor.schedule_occurrence import remember_claim_basis
 
     remember_claim_basis(existing)
-    trigger_changed = dict(existing.get("trigger") or {}) != dict(incoming.get("trigger") or {})
-    timezone_changed = str(existing.get("timezone") or "") != str(incoming.get("timezone") or "")
-    consumed = _is_consumed_once(existing)
     merged = {**existing, **incoming}
-    for key in (*_RUNTIME_OWNED_FIELDS, *_ASSIGNMENT_FIELDS):
+    for key in (*_RUNTIME_OWNED_FIELDS, *_ASSIGNMENT_FIELDS, "completed_at", "next_run_at"):
         if key in existing:
             merged[key] = existing[key]
         else:
             merged.pop(key, None)
-    if trigger_changed:
-        # A new firing point is a new one-shot: the consumed receipt goes with
-        # the instant that earned it, and the next run is recomputed.
+    settle_watch(existing, merged, host_watch)
+    trigger_changed = any(existing.get(key) != merged.get(key) for key in ("trigger", "watch"))
+    consumed = _is_consumed_once(existing)
+    if trigger_changed and (not (consumed and is_watch(merged)) or revive_watch(existing, merged)):
         merged.pop("completed_at", None)
-        merged["next_run_at"] = _schedule_next_run(merged)
-    else:
-        if consumed and bool(incoming.get("enabled")):
-            raise ScheduleRefused(
-                "consumed_not_rearmed",
+    elif consumed:
+        if incoming.get("enabled"):
+            raise ScheduleRefused("consumed_not_rearmed", watch_over(merged) or (
                 "this one-shot schedule already fired; re-arming it requires a new "
-                "trigger.run_at (a fresh run_at clears completed_at)")
-        if "completed_at" in existing:
-            # A timezone-only edit re-reads the SAME instant in another zone; it
-            # is not a new firing point and must not resurrect a fired row.
-            merged["completed_at"] = existing["completed_at"]
-        if timezone_changed:
-            merged["next_run_at"] = _schedule_next_run(merged)
-        elif "next_run_at" in existing:
-            merged["next_run_at"] = existing["next_run_at"]
-        if consumed:
-            merged["enabled"] = False
+                "trigger.run_at (a fresh run_at clears completed_at)"))
+        merged["enabled"] = False
+    if trigger_changed or str(existing.get("timezone") or "") != str(merged.get("timezone") or ""):
+        merged["next_run_at"] = _schedule_next_run(merged)
     if merged.get("delete_requested_at"):
         merged["enabled"] = False
+    finish_exhausted(merged)
     return merged
 
 
@@ -181,9 +178,10 @@ def _collapse_description_copies(record):
             template.pop("description", None)
 
 
-# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``),
-# considered only when the objective/context actually changes.
-_PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus"})
+# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``), considered only
+# when the objective/context actually changes. ``watch`` is the host's bound read (``tools.followup_trigger``).
+_PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus",
+                           "watch"})
 # Who supplied each text field of a task template, and when: the host's record, beside the text it describes.
 TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
 
@@ -240,8 +238,8 @@ def _patched_definition(current, patch):
     incoming = copy.deepcopy(current)
     note = incoming.get("kind") == "notify"
     for key, value in patch.items():
-        if key == "owner_corpus":
-            continue  # joined below, once the new assignment is known
+        if key in ("owner_corpus", "watch"):
+            continue  # joined below, once the new assignment and trigger are known
         if key != "trigger" and not isinstance(value, str):
             raise ScheduleRefused("invalid_template", f"{key} must be a string")
         if key == "objective":
@@ -264,7 +262,8 @@ def _patched_definition(current, patch):
         raise ScheduleRefused("invalid_template", "trigger must be an object")
     kind = trigger.get("type")
     expected = {"type", "run_at"} if kind == "once" else {"type", "expr"}
-    if kind not in {"once", "cron"} or set(trigger) != expected:
+    settle_watch(current, incoming, **(patch.get("watch") or {}))
+    if kind != "watch" and (kind not in {"once", "cron"} or set(trigger) != expected):
         raise ScheduleRefused("invalid_template", "trigger must be a complete once/run_at or cron/expr object")
     if error := timezone_error(incoming.get("timezone", "")):
         raise ScheduleRefused("invalid_template", error)
@@ -274,7 +273,7 @@ def _patched_definition(current, patch):
             raise ScheduleRefused("invalid_template", "trigger.run_at must be a parseable ISO 8601 instant")
         if "trigger" in patch:
             incoming["trigger"] = {"type": "once", "run_at": instant.isoformat()}
-    elif error := cron_error(trigger.get("expr")):
+    elif kind == "cron" and (error := cron_error(trigger.get("expr"))):
         raise ScheduleRefused("invalid_template", error)
     preserve_followup_origin(current, incoming)
     template = normalize_template(incoming)
@@ -285,17 +284,16 @@ def _patched_definition(current, patch):
             refresh_assignment_text(incoming)
     changed = sorted(key for key in patch if key != "owner_corpus"
                      and _patch_value(current, key) != _patch_value(incoming, key))
-    if "trigger" in changed or "timezone" in changed:
+    if {"trigger", "timezone", "watch"} & set(changed):
         old = current.get("trigger") or {}
-        # A fired one-shot given a new instant or a cron is a live promise again.
+        # A fired one-shot given a new instant or a cron is a live promise again; a watch by its own rule.
         if _is_consumed_once(current) and "trigger" in patch and (
+                revive_watch(current, incoming) if kind == "watch" else
                 kind == "cron" or instant != parse_deadline_ts(str(old.get("run_at") or ""))):
             incoming.pop("completed_at", None)
             incoming["enabled"] = True
-        if kind == "once":
-            incoming["next_run_at"] = ""  # a one-shot is due at its run_at, as on creation
-        else:
-            incoming["next_run_at"] = _schedule_next_run(incoming)
+        incoming["next_run_at"] = _schedule_next_run(incoming)
+        finish_exhausted(incoming)
     return incoming, changed
 
 
@@ -515,6 +513,12 @@ def _replace_assignment_words(current, incoming, carried, basis, *, declare=Fals
     uncited = min(uncited, len(prior))
     if basis and assignment_destination(incoming) != audience:
         audience = None
+    # Check the pre-edit read: one fresh choice can still renew it and replace the assignment together.
+    if (mark := press_digest(basis)) is not None:
+        bound = (current.get("watch") or {}).get("bound_by") or {}
+        used = (current.get("watch_state") or {}).get("used_presses") or ()
+        if mark in used or bound.get("press") == recorded_press(basis):
+            raise ScheduleRefused("owner_basis_not_separate", "The earlier recorded choice does not authorize this replacement.")
     shared = _shared_source_index(basis, prior, history, audience, earlier, assigned, uncited) if basis else None
     for row in carried if not declare else ():
         if row.get("source") == PRIOR_ASSIGNMENT_SOURCE or (shared is not None and _citation_source_matches(row, basis) is True):
@@ -665,7 +669,7 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
                 letter_step = relationship == "related" and letter_origin(current.get("writer_origin")) is not None
                 stamp_schedule_writer(incoming, writer_kind, writer_metadata, started_root=relationship == "independent",
                                       agent=agent, declare=declare, same_work=letter_step or not new_assignment)
-                if fingerprint(before) != fingerprint(incoming):
+                if fingerprint(before) != fingerprint(incoming) and not (is_watch(incoming) and _is_consumed_once(incoming)):
                     incoming.pop("hold", None)
                     occ = current.get("occurrence") or {}
                     if occ.get("phase") == "claimed":
@@ -680,19 +684,19 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
                          task_id=task_id, action="edit", schedule_id=wanted, reason=reason,
                          changed_fields=changed_fields)
             adoption = _adoption_audit(root, before) if adopted else None
-            if not _audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
-                raise ScheduleRefused("audit_unavailable", "the schedule audit log could not be written; nothing was changed")
-            if adoption and not _audit_schedule_mutation(phase="intent", result="intended", before=before, **adoption):
-                _audit_schedule_mutation(phase="outcome", result="audit_unavailable", before=before, **audit)
-                raise ScheduleRefused("audit_unavailable", "schedule adoption audit unavailable; nothing was changed")
+            if refusal := _audit_intent_failure(before, audit):
+                raise refusal
+            if adoption and (refusal := _audit_intent_failure(before, adoption)):
+                _store._audit_schedule_mutation(phase="outcome", result="audit_unavailable", before=before, **audit)
+                raise refusal
             if changed:
                 data["tasks"] = [incoming if r is before else r for r in data["tasks"]]
                 _write_scheduled_tasks(data, root)
             recorded = True
             if adoption:
-                recorded = _audit_schedule_mutation(phase="outcome", result="adopted", before=before, after=incoming, **adoption)
+                recorded = _store._audit_schedule_mutation(phase="outcome", result="adopted", before=before, after=incoming, **adoption)
             status = "updated" if changed else "unchanged"
-            recorded = _audit_schedule_mutation(phase="outcome", result=status, before=before, after=incoming, **audit) and recorded
+            recorded = _store._audit_schedule_mutation(phase="outcome", result=status, before=before, after=incoming, **audit) and recorded
             from ouroboros.consciousness_authority import schedule_author
             prior_author, author = schedule_author(before), schedule_author(incoming)
             return {**incoming, "status": status, "changed_fields": changed_fields, "author_changed": prior_author != author,
@@ -700,8 +704,8 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
     except (ScheduleRefused, ScheduleStoreUnreadable) as exc:
         status = (exc.status if isinstance(exc, ScheduleRefused) else
                   "lock_timeout" if isinstance(exc, ScheduleLockTimeout) else "store_unreadable")
-        return {"ok": False, "changed": False, "status": status, "schedule_id": wanted,
-                "detail": str(exc), "audit": "not_written"}
+        return {"ok": False, "changed": False, "status": status, "schedule_id": wanted, "detail": str(exc),
+                **(exc.audit_receipt if isinstance(exc, ScheduleRefused) else {"audit": "not_written"})}
 
 
 def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | None = None,
@@ -711,21 +715,23 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                           new_resource_intent: Optional[Dict[str, Any]] = None,
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
                           text_supplier: Optional[Dict[str, Any]] = None, declare: bool = False,
-                          default_task_text: str | None = None) -> Dict[str, Any]:
+                          default_task_text: str | None = None,
+                          host_watch: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Create or replace a scheduled task record.
 
-    Returns the stored row plus an ``audit`` field: ``recorded`` when both audit
-    facts landed, ``incomplete`` when the change is durable but its outcome
-    record is not. ``audit`` and ``ignored_fields`` (owner edits) ride only on
-    the returned copy.
-    The occurrence protocol's host facts (``occurrence``, ``hold``,
-    ``continuation_of``) are never taken from a payload: ``continuation_of`` is
-    set only by the host follow-up path through its own keyword, and an authored
-    change clears a wait so the next pass retries at once (#1315).
-    ``text_supplier`` is the writing door's account of who supplies the text it
-    sends (the owner's Schedules door: ``schedule_api``); without it the template's
-    host-written authors stand (``tools.followup``). ``new_resource_intent`` is
-    the Schedules door's default for a new row.
+    Returns the stored row plus an ``audit`` field: ``recorded`` when every
+    audit fact of the write landed — a legacy conversion's outcome included —
+    ``incomplete`` when the change is durable but a record is not; a conversion
+    also leaves ``adopted``, ``adoption_operation_id`` and ``adoption_audit`` on
+    the returned copy, where ``audit`` and ``ignored_fields`` (owner edits) ride
+    too. Host facts (``occurrence``, ``hold``, ``continuation_of``) are never
+    taken from a payload: ``continuation_of`` is set only by the host follow-up
+    path, and an authored change clears a wait so the next pass retries at once
+    (#1315). ``text_supplier`` is the writing door's account of who supplies
+    the text (the owner's Schedules door: ``schedule_api``); without it the
+    template's host-written authors stand (``tools.followup``).
+    ``new_resource_intent`` is the Schedules door's default for a new row.
+    Only the host follow-up tool may bind a private ``host_watch`` read.
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
     from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
@@ -735,20 +741,17 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     )
 
     incoming = {key: value for key, value in dict(record).items()
-                if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA)}
+                if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA, "watch", "watch_state")}
     schedule_id = str(incoming.get("id") or "").strip() or uuid.uuid4().hex[:8]
     incoming["id"] = schedule_id
     replacement = (incoming.get("task") or {}) if text_supplier is not None else {}
     with replacement_transaction(root, schedule_id, replacement) as (data, tasks, existing, recovered):
-        if existing is not None:
-            _adopt_stored_row(root, data, existing)
+        adoption = _adopt_stored_row(root, data, existing) if existing is not None else None
         # Host-only keyword is never populated from a template or public payload.
         for key in HOST_FIELDS:
             incoming.pop(key, None)
         if existing is not None:
-            for key in HOST_FIELDS:
-                if key in existing:
-                    incoming[key] = copy.deepcopy(existing[key])
+            incoming.update({key: copy.deepcopy(existing[key]) for key in HOST_FIELDS if key in existing})
             preserve_followup_origin(existing, incoming)
         elif host_followup is not None:
             incoming.update(copy.deepcopy(host_followup))
@@ -765,6 +768,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                                                                           "an independent schedule")):
             raise ScheduleRefused("letter_work_starts_no_separate_schedule", refusal)
         if existing is None:
+            settle_watch(None, incoming, host_watch)
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
         incoming["task"] = normalize_template(incoming)
@@ -773,7 +777,11 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
         if default_task_text is not None and (existing is None or existing.get("kind") in {"note", "notify"}
                                               or not followup_definition(existing)):
             incoming["task"].setdefault("text", default_task_text)
-        _require_template_effort(incoming["task"])  # refused before the audit intent: nothing changed
+        try:
+            _require_template_effort(incoming["task"])  # refused before the audit intent: only an adoption may have changed
+        except ScheduleRefused as refusal:
+            raise ScheduleRefused(refusal.status, f"{refusal.message} {_ADOPTION_SAVED}" if adoption else refusal.message,
+                                  audit_receipt={**refusal.audit_receipt, **(adoption or {})}) from refusal
         ignored_fields, cleared_context = [], False
         if text_supplier is not None:
             ignored_fields, cleared_context = preserve_replaced_template_facts(
@@ -789,35 +797,33 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                       if existing is not None else new_resource_intent)
             if intent is not None:
                 incoming["task"]["metadata"].setdefault("resource_intent", copy.deepcopy(intent))
-        operation_id = uuid.uuid4().hex[:12]
         action = "edit" if existing is not None else "create"
         audit = {
-            "drive_root": root, "operation_id": operation_id,
+            "drive_root": root, "operation_id": uuid.uuid4().hex[:12],
             "actor": str(actor or "").strip() or "owner", "task_id": task_id,
             "action": action, "schedule_id": schedule_id,
             "reason": str(reason or "").strip() or f"schedule_{action}",
         }
-        if not _audit_schedule_mutation(phase="intent", result="intended",
-                                        before=existing, **audit):
-            raise ScheduleRefused(
-                "audit_unavailable",
-                "the schedule audit log could not be written; nothing was changed")
+        if refusal := _audit_intent_failure(existing, audit):
+            raise ScheduleRefused(refusal.status, f"{refusal.message} {_ADOPTION_SAVED}" if adoption else refusal.message,
+                                  audit_receipt={**refusal.audit_receipt, **(adoption or {})}) from refusal
         if existing is not None:
             try:
-                incoming = _merge_onto_current(existing, incoming)
+                incoming = _merge_onto_current(existing, incoming, host_watch)
             except ScheduleRefused as refusal:
-                # Every announced intent gets an outcome, including a refusal:
-                # a dangling intent would read as a change nobody can account for.
-                _audit_schedule_mutation(phase="outcome", result=refusal.status,
-                                         before=existing, **audit)
-                raise
+                # Every announced intent gets an outcome, including a refusal: a dangling intent reads as unaccounted.
+                recorded = _store._audit_schedule_mutation(phase="outcome", result=refusal.status, before=existing, **audit)
+                raise ScheduleRefused(refusal.status, f"{refusal.message} {_ADOPTION_SAVED}" if adoption else refusal.message,
+                                      audit_receipt={**refusal.audit_receipt, "audit": "recorded" if recorded else "incomplete",
+                                                      "operation_id": audit["operation_id"], **(adoption or {})}) from refusal
             if (text_supplier is not None and incoming.get("kind") != "notify"
                     and (cleared_context or _assignment_changed(existing, incoming))):
                 _replace_assignment_words(existing, incoming, [], None)
         if existing is None and isinstance(continuation_of, dict):
             incoming["continuation_of"] = dict(continuation_of)
         _collapse_description_copies(incoming)
-        if existing is not None and fingerprint(existing) != fingerprint(incoming):
+        if (existing is not None and fingerprint(existing) != fingerprint(incoming)
+                and not (is_watch(incoming) and _is_consumed_once(incoming))):
             incoming.pop("hold", None)
         if existing is None:  # this writer's own citation, not one its run carried from earlier work
             keep_corpus_text(incoming, 0 if isinstance(writer_metadata, dict) and writer_metadata.get("owner_basis") else None)
@@ -831,15 +837,13 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             incoming["followup_wait"] = view["wait"]
         if not incoming.get("next_run_at"):
             incoming["next_run_at"] = _schedule_next_run(incoming)
-        tasks = [item for item in tasks if str(item.get("id") or "") != schedule_id]
-        tasks.append(incoming)
-        data["tasks"] = tasks
+        data["tasks"] = [item for item in tasks if str(item.get("id") or "") != schedule_id] + [incoming]
         _write_scheduled_tasks(data, root)
-        recorded = _audit_schedule_mutation(phase="outcome", result="stored",
-                                            before=existing, after=incoming, **audit)
-        if not recorded:
+        stored = _store._audit_schedule_mutation(phase="outcome", result="stored", before=existing, after=incoming, **audit)
+        if not stored:
             log.error("schedule %s stored but its audit outcome is incomplete", schedule_id)
-        return {**incoming, "audit": "recorded" if recorded else "incomplete",
+        return {**incoming, **(adoption or {}), "audit": "recorded" if stored
+                and (adoption is None or adoption["adoption_audit"] == "recorded") else "incomplete",
                 **({"ignored_fields": ignored_fields} if text_supplier is not None else {})}
 
 
@@ -869,11 +873,8 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
         # An observation of existing work, not part of the future-dispatch decision.
         from ouroboros.utils import in_worker_process
 
-        if in_worker_process():
+        with nullcontext() if in_worker_process() else _store._queue()._queue_lock:
             outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
-        else:
-            with _store._queue()._queue_lock:
-                outcome["running_or_queued"] = _store._schedule_running_or_queued(wanted, root)
     return outcome
 
 
@@ -898,15 +899,11 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
         except ValueError as exc:
             return {"ok": False, "changed": False, "status": str(exc), "schedule_id": wanted,
                     "audit": "not_written"}
+    adoption = None
     try:
         with schedule_table_transaction(root):
-            try:
-                data = load_schedule_store(root)
-            except ScheduleStoreUnreadable as exc:
-                return {"ok": False, "changed": False, "status": "store_unreadable",
-                        "schedule_id": wanted, "detail": str(exc), "audit": "not_written"}
-            tasks = list(data.get("tasks") or [])
-            current = next((item for item in tasks if str(item.get("id") or "") == wanted), None)
+            data = load_schedule_store(root)
+            current = next((item for item in data["tasks"] if str(item.get("id") or "") == wanted), None)
             if current is None or (owned_by is not None and not owned_by(current)):
                 return {"ok": False, "changed": False, "status": "not_found",
                         "schedule_id": wanted, "audit": "not_written"}
@@ -916,18 +913,23 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                     return {"ok": False, "changed": False, "status": "assignment_changed",
                             "schedule_id": wanted, "audit": "not_written",
                             "detail": "The confirmed schedule is no longer current. Review it again before taking over."}
-            try:
-                _adopt_stored_row(root, data, current)
-            except ScheduleRefused as exc:
-                return {"ok": False, "changed": False, "status": exc.status,
-                        "schedule_id": wanted, "audit": "not_written", "detail": str(exc)}
+            adoption = _adopt_stored_row(root, data, current)
             # An exact release request never becomes generic enable on replay,
             # and a relationship decision only resolves an observed hold.
             if operation == "restore" and (expected_hold_id or resolved or current.get("followup_hold") or
                     (not _is_consumed_once(current) and policy_view(root, data, current).get("hold"))):
-                return restore_followup(root, data, current, expected_hold_id=expected_hold_id,
-                                        resolved=resolved, actor=actor, task_id=task_id, reason=reason,
-                                        writer_kind=writer_kind, writer_metadata=writer_metadata, agent=agent)
+                result = restore_followup(root, data, current, expected_hold_id=expected_hold_id,
+                                          resolved=resolved, actor=actor, task_id=task_id, reason=reason,
+                                          writer_kind=writer_kind, writer_metadata=writer_metadata, agent=agent)
+                if adoption:
+                    if not result["ok"]:
+                        result.update(changed=True, detail=f"{result.get('detail') or result['status']} {_ADOPTION_SAVED}")
+                    elif adoption["adoption_audit"] != "recorded":
+                        # Released and audited, yet the conversion's outcome fact was lost: not a clean success.
+                        result.update(ok=False, audit="incomplete", status="changed_audit_incomplete",
+                                      detail="; ".join(p for p in (result.get("detail"), _ADOPTION_AUDIT_GAP) if p))
+                    result.update(**adoption)
+                return result
             before = dict(current)
             from supervisor.schedule_occurrence import remember_claim_basis
 
@@ -937,10 +939,8 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                 "drive_root": root, "operation_id": operation_id, "actor": actor,
                 "task_id": task_id, "action": operation, "schedule_id": wanted, "reason": reason,
             }
-            if not _audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
-                return {"ok": False, "changed": False, "status": "audit_unavailable",
-                        "schedule_id": wanted, "audit": "not_written",
-                        "detail": "the schedule audit log could not be written; nothing was changed"}
+            if refusal := _audit_intent_failure(before, audit):
+                raise refusal
             detail = ""
             if operation == OWNER_ASSIGN_ACTION:
                 status = "updated"
@@ -954,7 +954,8 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                 detail = "removed after the retention window once its work has settled"
             elif _is_consumed_once(current) and not current.get("delete_requested_at"):
                 status = "consumed_not_rearmed"
-                detail = "a one-shot that already fired is history; schedule a new run_at instead"
+                detail = watch_over(current) or "a one-shot that already fired is history; schedule a new run_at instead"
+                detail += f". {_ADOPTION_SAVED}" if adoption else ""
             else:
                 # A new explicit Restore may cancel a still-pending deletion;
                 # exact hold releases return above and never change this intent.
@@ -962,7 +963,7 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                 for key in ("delete_requested_at", "delete_requested_by", "delete_reason"):
                     current.pop(key, None)
                 status = "updated"
-            changed = status not in UNCHANGED_STATUSES
+            changed = status != "consumed_not_rearmed"
             if changed:
                 _collapse_description_copies(current)
                 from ouroboros.consciousness_authority import stamp_schedule_writer
@@ -971,25 +972,28 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                                       started_root=relation_kind(current) == "independent", same_work=not taking,
                                       agent=agent, adopt=taking)
                 current["updated_at"] = utc_now_iso()
-                data["tasks"] = tasks
                 _write_scheduled_tasks(data, root)
-            recorded = _audit_schedule_mutation(
-                phase="outcome", result=status, before=before,
-                after=current, **audit)
-            achieved = status in {"updated", "withdrawn"}
-            if changed and not recorded:
-                # Keep the lifecycle blocker beside the audit disclosure: a lost
-                # outcome record must not erase WHY the row is still not ready.
-                detail = ((f"{detail}; " if detail else "")
-                          + "the change is durable; its audit outcome record could not be written")
+            recorded = _store._audit_schedule_mutation(phase="outcome", result=status, before=before,
+                                                       after=current, **audit)
+            fully_recorded = recorded and (adoption is None or adoption["adoption_audit"] == "recorded")
+            if changed and not fully_recorded:
+                # A lost outcome record must not erase WHY the row is still not ready.
+                detail = ((f"{detail}; " if detail else "") + (_ADOPTION_AUDIT_GAP if recorded
+                          else "the change is durable; its audit outcome was not confirmed"))
             return {
-                "ok": bool(achieved and recorded), "changed": changed,
-                "status": ("changed_audit_incomplete" if (changed and not recorded) else status),
+                "ok": bool(changed and fully_recorded), "changed": changed or adoption is not None,
+                "status": ("changed_audit_incomplete" if (changed and not fully_recorded) else status),
                 "schedule_id": wanted, "operation_id": operation_id,
-                "audit": "recorded" if recorded else ("incomplete" if changed else "not_written"),
+                "audit": "recorded" if fully_recorded else "incomplete",
                 **({"detail": detail} if detail else {}),
                 "schedule": lifecycle_receipt_row(current, agent=agent), **_declared_fact(current, agent=agent),
+                **(adoption or {}),
             }
-    except ScheduleLockTimeout as exc:
-        return {"ok": False, "changed": False, "status": "lock_timeout",
+    except ScheduleRefused as exc:
+        return {"ok": False, "changed": adoption is not None, "status": exc.status, "schedule_id": wanted,
+                "detail": f"{exc.message} {_ADOPTION_SAVED}" if adoption else exc.message,
+                **exc.audit_receipt, **(adoption or {})}
+    except ScheduleStoreUnreadable as exc:
+        status = "lock_timeout" if isinstance(exc, ScheduleLockTimeout) else "store_unreadable"
+        return {"ok": False, "changed": False, "status": status,
                 "schedule_id": wanted, "detail": str(exc), "audit": "not_written"}

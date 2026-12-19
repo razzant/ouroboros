@@ -15,6 +15,19 @@ REPLY_RECEIPT = "schedule_reply_receipt"  # kept on host succession; stripped wi
 ATTACHMENT_SELECTION_UPPER = "attachment_selection_chat_upper"  # exclusive canonical chat coordinate
 
 
+def upgrade_unconfirmed_birth_rows(inherited, reached):
+    """Keep inherited words and order; upgrade only an exact physical row now addressed here.
+
+    Historical passive Replies and room-only rows keep their standing. The caller's dedup supplies any missing files.
+    """
+    by_digest = {row["row_sha256"]: row for row in reached if row["carrier"] == "held" and row.get("row_sha256")}
+    for row in inherited:
+        if row["carrier"].startswith("went to ") and row["carrier"].endswith(" (unconfirmed)"):
+            if addressed := by_digest.get(row.get("row_sha256")):
+                row.update(carrier="held", task_id=addressed["task_id"])
+    return inherited
+
+
 def post_answer_context(ctx):
     """Read the accepted answer intervals this work holds by value, without consulting a room."""
     from ouroboros.owner_words import FIELD

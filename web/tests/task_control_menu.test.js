@@ -17,6 +17,7 @@ import {
     TASK_CONTROL_TRIGGER_LABEL,
     heldWorkFacts,
     hurryRequestId,
+    hurryTaskAction,
     isRootTaskRow,
     pauseTaskAction,
     requestHurry,
@@ -193,6 +194,39 @@ test('hurryRequestId is stable per task and distinct across tasks', () => {
     assert.notEqual(hurryRequestId('t-2'), first);
 });
 
+test('Hurry distinguishes a lost receipt from admission refusal; retries POST the same ID', async (t) => {
+    const prior = globalThis.fetch;
+    t.after(() => { globalThis.fetch = prior; });
+    const posts = [], notices = [];
+    const replies = [
+        [503, { ok: false, reason_code: 'mailbox_write_failed' }],
+        null, // The connection lost its answer.
+        [200, undefined], // HTTP returned; no readable acknowledgement did.
+        [409, { ok: false, reason_code: 'cancel_pending', error: 'work is stopping' }],
+        [503, { ok: false, reason_code: 'hurry_admission_failed', error: 'task state is unavailable' }],
+        [200, { ok: true, duplicate: true }],
+    ];
+    globalThis.fetch = async (url, init) => {
+        posts.push([url, init.method, JSON.parse(init.body)]);
+        const reply = replies.shift();
+        if (!reply) throw new Error('connection lost');
+        const [status, body] = reply;
+        return { status, ok: status === 200, json: async () => {
+            if (!body) throw new SyntaxError('response cut');
+            return body;
+        } };
+    };
+    const press = () => hurryTaskAction('hurry-receipt', { toast: (...notice) => notices.push(notice) });
+    for (let i = 0; i < 5; i++) assert.equal(await press(), false);
+    assert.equal(await press(), true);
+    assert.deepEqual(posts, Array(6).fill(['/api/tasks/hurry-receipt/hurry', 'POST', { request_id: hurryRequestId('hurry-receipt') }]));
+    assert.deepEqual(notices, [
+        ...Array(3).fill(['Hurry up was not confirmed. Choose Hurry up again to retry the same request.', 'warning']),
+        ['Hurry up: refused — work is stopping', 'error'], ['Hurry up: refused — task state is unavailable', 'error'],
+        ['Hurry up: already accepted for this task.', 'ok'],
+    ]);
+});
+
 // --- no chat message, ever (HQ1) ---
 
 test('owner_hurry is hidden from the chat timeline (visible=false)', () => {
@@ -214,7 +248,6 @@ test('the hurry path never creates a chat bubble in either surface', () => {
     // only; neither surface routes hurry anywhere near addMessage.
     assert.match(chat, /eventType === 'owner_hurry'/);
     assert.match(chat, /ownerHurryProjection\(evt\)\.applied/);
-    assert.match(menuSrc, /showToast\(/);
     assert.doesNotMatch(menuSrc, /addMessage|send_message|chat\.jsonl/);
 });
 

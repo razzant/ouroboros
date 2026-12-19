@@ -1073,7 +1073,7 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
                     for sid, seat in plan_packet.frame_send_holds(participants, settled_wave).items()}
         frame = plan_packet.settled_frame(ask_id, participants, objections, custody=settled_wave, hold_handoffs=handoffs)
         delivered = write_task_message(pathlib.Path(str(usage_ctx.drive_root)), frame,
-                                       task_id, source_task_id=task_id, provenance="system",
+                                       task_id, source_task_id=task_id, provenance="system", once=True,
                                        msg_id=f"plan-complete:{task_id}:{frame_id}" + "".join(f":{op}" for op in continued))
     except Exception:
         log.warning("plan ask %s settled-wave frame failed for %s", ask_id, task_id, exc_info=True)

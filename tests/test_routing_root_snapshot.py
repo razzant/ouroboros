@@ -171,9 +171,12 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
     monkeypatch.setattr(server_owner_routing, "addressable_roots", lambda _ctx: roots)
     monkeypatch.setattr(server_owner_routing, "_route_project_chat_to_running_task", lambda *_a, **_kw: "")
     monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
-    monkeypatch.setattr(owner_relay, "carry_room_context",
-                        lambda _drive, source, message, members, routed_to, *, reply=None, source_ref=None:
-                        relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref)))
+
+    def carry(_drive, source, message, members, routed_to, *, reply=None, source_ref=None, delivery_unconfirmed=False):
+        assert delivery_unconfirmed is False
+        relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref))
+
+    monkeypatch.setattr(owner_relay, "carry_room_context", carry)
 
     row = {"direction": "in", "chat_id": chat, "text": "A note for this Project",
            "ts": "2026-11-20T10:15:00+00:00", "client_message_id": "m-members"}

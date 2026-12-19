@@ -80,6 +80,9 @@ class DecisionResponse(TypedDict, total=False):
     owner-facing sentence for a refused routing act). A New task picked from a
     card that carried an explicit start adds reasoning_effort, read from the
     admitted root's own row; a steered existing task never reports one.
+    On a steer, 503 ``dispatch_unconfirmed`` with ``state: unconfirmed``
+    checks the original receipt on replay. ``state: open`` permits a choice, and a
+    late refusal reopens the card (``routing_ack`` carries its options).
 
     Model waits distinguish accepted (202, applied false) from the worker's
     applied_request_id. wait carries the current projection and revision;
@@ -93,7 +96,7 @@ class DecisionResponse(TypedDict, total=False):
 
     A card press is recorded per ``request_id`` (each press its own; ``once``
     actions keep the first and answer 409 ``card_action_once`` with ``winner`` (its request_id,
-    time and delivery: a winner still owed is retried under its request_id); a card
+    time, delivery and optional reason_code: recover an owed winner with its request_id); a card
     that changed since it was drawn answers 409 ``card_stale`` with its ``revision``).
     ``delivery`` says where it went: ``delivered`` into the authoring task's
     mailbox (``reason_code`` ``awaiting_recipient_read`` while a paused, held or
@@ -131,7 +134,7 @@ class DecisionResponse(TypedDict, total=False):
     delivery: Literal["delivered", "forwarded", "owed"]
     card_id: str
     revision: int
-    winner: Dict[str, Any]  # {request_id, at, delivery}
+    winner: Dict[str, Any]  # {request_id, at, delivery, reason_code?}
     recipients: RecipientsPreview  # model-wait 409: what would go to a server engine
 
 

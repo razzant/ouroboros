@@ -125,6 +125,45 @@ def test_restart_marker_temporarily_fences_but_does_not_hold_healthy_schedules(w
     assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
 
 
+def test_idle_independent_watch_previews_settled_history_without_loading_its_body(world, monkeypatch):
+    from supervisor import schedule_watch
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    _, root, _ = world
+    rows = []
+    for status in ("completed", "scheduled"):
+        tid = f"prior-{status}"
+        write_task_result(root, tid, status)
+        row = {"id": status, "enabled": True, "next_run_at": "", "last_task_id": tid,
+               "last_outcome": {"task_id": tid, "report_only": False},
+               "task": {"type": "task", "text": "Follow a change in this example"},
+               "watch": {"arguments": {}, "binding": {"grant": "fixture"}},
+               "trigger": {"type": "watch", "mode": "change", "label": status, "interval_minutes": 15,
+                           "tool": "read_feed", "max_runs": 0},
+               "followup_relation": {"kind": "independent"}}
+        schedule_watch.observe(row, "baseline")
+        rows.append(row)
+    schedules._write_scheduled_tasks({"tasks": rows}, root)
+
+    bodies, load = [], TaskOwnershipRead.load
+
+    def watch_load(self, tid):
+        bodies.append(tid)
+        return load(self, tid)
+
+    monkeypatch.setattr(TaskOwnershipRead, "load", watch_load)
+    queue.check_scheduled_tasks()
+    assert "prior-scheduled" in bodies  # unresolved status still gets a full receipt read
+    assert "prior-completed" not in bodies
+
+    # The settled body is skipped only while idle; a fresh firing needs its ordinary full receipt path.
+    schedule_watch.observe(rows[0], "change")
+    schedules._write_scheduled_tasks({"tasks": rows}, root)
+    bodies.clear()
+    queue.check_scheduled_tasks()
+    assert "prior-completed" in bodies
+
+
 @pytest.mark.parametrize(('top', 'nested'), [
     pytest.param({}, {'allowed_resources': {'network': False}}, id='metadata-resources'),
     pytest.param({'constraints': 'Read only'}, {'objective': 'Old assignment'}, id='metadata-objective'),
@@ -213,6 +252,83 @@ def test_no_speculative_release_and_existing_first_cause_does_not_hide_stop(worl
     assert row(root, registered['id'])['followup_hold']
 
 
+@pytest.mark.parametrize(('action', 'phase', 'fresh_stop', 'attempted', 'changed'), [
+    ('restore', 'intent', False, False, False),
+    ('restore', 'intent', False, True, False),
+    ('hold', 'intent', True, True, False),
+    ('hold', 'outcome', True, True, True),
+    ('restore', 'intent', True, True, True),
+])
+def test_exact_restore_reports_the_failed_audit_and_preserves_the_hold(
+        world, monkeypatch, action, phase, fresh_stop, attempted, changed):
+    from ouroboros import utils
+    from tests._schedule_inputs import _events
+
+    _, root, pending = world
+    sid = register(world)['id']
+    stop(root)
+    queue.check_scheduled_tasks()
+    original = row(root, sid)
+    original_hold = original['followup_hold']['hold_id']
+    path = root / 'state/scheduled_tasks.json'
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    if fresh_stop:
+        # A second Stop changes live authority while Activity still offers the old ID.
+        stop(root)
+    audit = utils.append_jsonl
+    faults = []
+
+    def lose_audit_receipt(target, event, **kwargs):
+        if (event.get('type'), event.get('action'), event.get('phase')) != ('schedule_mutation', action, phase):
+            return audit(target, event, **kwargs)
+        faults.append(event)
+        if attempted:
+            assert audit(target, event, **kwargs)  # A complete row may already be visible.
+        return False
+
+    with _gateway(root) as client:
+        def post(hold_id):
+            response = client.post(f'/api/schedules/{sid}/action', json={
+                'action': 'restore', 'reason': 'Review this hold', 'expected_hold_id': hold_id,
+            })
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(utils, 'append_jsonl', lose_audit_receipt)
+            receipt = post(original_hold)
+        [failed_event] = faults  # No replay of a possibly landed append.
+        assert receipt['status'] == 'audit_unavailable' and receipt['ok'] is False
+        assert receipt['changed'] is changed and 'release was not applied' in receipt['detail']
+        assert receipt['audit'] == ('incomplete' if phase == 'outcome' else 'unconfirmed' if attempted else 'not_written')
+        recorded = [e for e in _events(root) if e.get('operation_id') == failed_event['operation_id']]
+        if attempted:
+            assert receipt['operation_id'] == failed_event['operation_id'] and failed_event in recorded
+        else:
+            assert 'operation_id' not in receipt and recorded == []
+        saved = row(root, sid)
+        assert not saved.get('followup_released') and pending == []
+        assert (saved['followup_hold']['hold_id'] != original_hold) is changed
+        assert receipt['schedule']['followup_hold'] == saved['followup_hold']
+        if changed:
+            assert 'restriction refresh was saved' in receipt['detail']
+        else:
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+        # After the write fault clears, a fresh Activity observation supplies the current hold ID.
+        queue.check_scheduled_tasks()
+        [listed] = client.get('/api/schedules').json()['tasks']
+        assert listed['hold_persisted']
+        restored = post(listed['followup_hold']['hold_id'])
+    assert restored['ok'] and restored['status'] == 'hold_released' and restored['audit'] == 'recorded'
+    assert restored['operation_id'] != failed_event['operation_id']
+    assert [e['phase'] for e in _events(root) if e.get('operation_id') == restored['operation_id']] == ['intent', 'outcome']
+    after = row(root, sid)
+    assert 'followup_hold' not in after
+    for key in ('enabled', 'task', 'followup_origin', 'followup_relation'):
+        assert after[key] == original[key]
+
+
 def test_failed_hold_persistence_and_restore_outcome_audit_are_honest(world, monkeypatch):
     _, root, pending = world
     registered = register(world)
@@ -226,8 +342,14 @@ def test_failed_hold_persistence_and_restore_outcome_audit_are_honest(world, mon
     held = row(root, registered['id'])['followup_hold']['hold_id']
     audit = schedules._audit_schedule_mutation
     monkeypatch.setattr(schedules, '_audit_schedule_mutation', lambda **kw: False if kw['phase'] == 'outcome' else audit(**kw))
-    result = restore(root, registered['id'], held)
+    response = _gateway(root).post(f"/api/schedules/{registered['id']}/action", json={
+        'action': 'restore', 'reason': 'Review this hold', 'expected_hold_id': held,
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
     assert result['changed'] and result['status'] == 'changed_audit_incomplete' and not result['ok']
+    assert result['audit'] == 'incomplete' and result['operation_id']
+    assert 'Exact future hold released' in result['detail'] and 'outcome was not confirmed' in result['detail']
     assert not row(root, registered['id']).get('followup_hold')
 
 
@@ -534,3 +656,54 @@ def test_independent_retry_cancel_origin_still_holds_followup(world, copy_proof)
     queue.check_scheduled_tasks()
     assert not pending
     assert row(root, sid)['followup_hold']['controls'] == {'stop:' + physical: 'legacy-stop'}
+
+
+def test_a_watch_answer_from_before_a_stop_starts_nothing_after_its_exact_release(world):
+    """Kernel r3 #16: the persisted Stop hold and the owner's exact release each move a watch's revision in that same
+    write, so an answer read before the Stop starts nothing after the release; a fresh read after it does."""
+    import datetime
+
+    from ouroboros.schedule_contract import normalize_watch
+    from supervisor import schedule_watch as watch
+    from supervisor.followup_policy import refresh_policy
+
+    _, root, _ = world
+    sid = register(world)['id']
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def answer(observed):
+        return {'state': 'ready', 'observed_at': observed.isoformat(),
+                'valid_until': (observed + datetime.timedelta(minutes=5)).isoformat(),
+                'windows': [{'key': '1' * 32, 'due_at': (now - datetime.timedelta(minutes=1)).isoformat(),
+                             'not_after': (now + datetime.timedelta(hours=1)).isoformat()}]}
+
+    def change(edit):
+        data = schedules.load_schedule_store(root)
+        edit(next(r for r in data['tasks'] if r['id'] == sid))
+        schedules._write_scheduled_tasks(data, root)
+
+    def as_watch(record):
+        wanted = normalize_watch({'tool': 'read_feed', 'arguments': {'box': 'b'}, 'label': 'Meetings to prepare for',
+                                  'interval_minutes': 15, 'mode': 'windows', 'max_runs': 0})
+        record.update(trigger=wanted['trigger'], watch={'arguments': wanted['arguments'], 'binding': {'grant': 'g'}},
+                      next_run_at='')
+        watch.observe(record, answer(now - datetime.timedelta(seconds=1)))
+
+    def refresh():
+        data = schedules.load_schedule_store(root)
+        refresh_policy(root, data, next(r for r in data['tasks'] if r['id'] == sid))
+
+    change(as_watch)
+    assert watch.due_at(row(root, sid)), 'a window read before the Stop is due'
+    stop(root)
+    refresh()
+    held = row(root, sid)
+    assert held['followup_hold'] and held['watch_state']['control'] == 1 and not watch.due_at(held)
+    assert restore(root, sid, held['followup_hold']['hold_id'])['status'] == 'hold_released'
+    released = row(root, sid)
+    assert not released.get('followup_hold') and released['watch_state']['control'] == 2
+    assert not watch.due_at(released), 'the answer read before the Stop starts nothing after its release'
+    refresh()
+    assert row(root, sid)['watch_state']['control'] == 2, 'an unchanged restriction writes nothing'
+    change(lambda record: watch.observe(record, answer(datetime.datetime.now(datetime.timezone.utc))))
+    assert watch.due_at(row(root, sid)), 'a fresh read after the release counts'

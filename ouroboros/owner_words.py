@@ -721,7 +721,8 @@ def _my_post(ctx: Any, item: Mapping[str, Any]) -> bool:
     return identity in sent_identities(canonical_data_root(ctx))
 
 
-def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False) -> Tuple[Dict[str, Any] | None, str]:
+def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False,
+                      select_press: Any = None, press_only: bool = False) -> Tuple[Dict[str, Any] | None, str]:
     """``(basis, error)`` for words a run cites as my human's order for the work it starts.
 
     Verify only provenance: ``quote_in`` matches exact words (emphasis aside) inside one owner message that
@@ -730,6 +731,7 @@ def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False) 
     unauthenticated or our own echo per ``_my_post`` at citation time). A wordless choice can cite the whole
     pressed label: carry the card and act together, never attribute the label to the owner. Keep any later limits.
     The citing mind judges applicability. No citation: ``(None, "")``, my work. No match: refusal, no start.
+    ``select_press`` resolves matching presses to ``(match, error)``; ``press_only`` excludes prose.
     The owner's decision of 11 November 2026 admits their own call speech only for a model choice:
     its caller opts in with ``call_speech`` and carries the returned ``live_call`` span only on the lead,
     never as the new work's owner corpus (the caption rules of 7 November otherwise stand)."""
@@ -739,7 +741,7 @@ def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False) 
     wanted = str(owner_words or "").strip()
     if not wanted:
         return None, ""
-    for row in directive_owner_rows(ctx):  # owner-door rows that reached this run (never a reply target's words)
+    for row in () if press_only else directive_owner_rows(ctx):  # owner-door rows that reached this run (never a reply target's words)
         fact = _mapping(row.get("answer_input"))
         if row["source"] in OWNER_WORD_SOURCES and quote_in(wanted, word_spans(row["text"], fact)):
             if row["source"] == "owner_quiz_answer" or fact.get("quiz_id") or fact.get("card_id"):
@@ -751,21 +753,28 @@ def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False) 
                                                    "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
             return {"source": row["source"], "content": row["text"], "cited": wanted, "basis": CITED, "carried": True,
                     **({"msg_id": row["ref"]} if row.get("ref") else {}), **copy_facts(row, cited=True)}, ""
+    presses = []
     for item, _, _, _ in _dated_directives(ctx):
-        if item["source"] != OWNER_PRESS or entry_unrecorded(OWNER_PRESS, item.get("reply_to")):
+        if (item["source"] != OWNER_PRESS or not isinstance(item.get("content"), str)
+                or entry_unrecorded(OWNER_PRESS, item.get("reply_to"))):
             continue
         # A quiz bubble has the host's one-based display prefix. A living action's label is already whole.
-        content = item.get("content")
-        if not isinstance(content, str):
-            continue
         if item.get("quiz_id") or is_answered_card(item.get("reply_to")):
-            number, sep, label = content.partition(". ")
+            number, sep, label = item["content"].partition(". ")
             if not sep or not number.isascii() or not number.isdecimal() or number.startswith("0"):
                 continue
         else:
             label = _mapping(item.get("reply_to")).get("pressed_label")
         if isinstance(label, str) and wanted == label.strip():
-            return with_answer_limits({**item, "cited": label, "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
+            presses.append((item, label))
+            if not select_press:
+                break
+    match, error = select_press(presses) if select_press else (presses[0] if presses else None, "")
+    if error or (press_only and not match):
+        return None, error or "owner_choice has no held press of the complete label in owner_words."
+    if match:
+        item, label = match
+        return with_answer_limits({**item, "cited": label, "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
     for item in getattr(ctx, "_owner_directives", None) or []:  # confirmed place events, with what they replied to
         if (isinstance(item, dict) and item.get("source") == PLACE_CONFIRMED
                 and quote_in(wanted, str(item.get("content") or "")) and not _my_post(ctx, item)):
@@ -992,15 +1001,15 @@ def _tree_words(ctx: Any, *, read: bool = False, also: Any = ()) -> Tuple[List[D
     """``(rows, data root, place snapshot)`` addressed to this run's tree, by value: the field it inherited, the
     owner-sourced rows of its own corpus, and the rows it holds that reached this work (never a context row; ``also``:
     held addresses taken too). Reads no dialogue; ``read`` (a render) also reads a held row's chat reply target."""
-    from ouroboros.owner_held_state import post_answer_context
+    from ouroboros.owner_held_state import post_answer_context, upgrade_unconfirmed_birth_rows
 
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held or read else None
     accounts = partial(owner_place_accounts, snapshots={})
     unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=accounts, metadata=_ctx_metadata(ctx))
-    rows = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0] + directive_owner_rows(
-        ctx, unconfirmed=unconfirmed) + _held_words(
-        held, root, str(getattr(ctx, "task_id", "") or ""), context=False, accounts=accounts, read=read, also=also)
+    inherited = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0]
+    reached = _held_words(held, root, str(getattr(ctx, "task_id", "") or ""), context=False, accounts=accounts, read=read, also=also)
+    rows = upgrade_unconfirmed_birth_rows(inherited, reached) + directive_owner_rows(ctx, unconfirmed=unconfirmed) + reached
     limits = post_answer_context(ctx)
     return [with_answer_limits(row, limits) for row in _deduped(rows)], root, accounts
 

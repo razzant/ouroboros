@@ -81,11 +81,14 @@ def test_a_timezone_only_edit_does_not_resurrect_a_fired_one_shot(tmp_path, monk
         }, drive_root=tmp_path)
     assert refusal.value.status == "consumed_not_rearmed"
     assert _rows(tmp_path)[0]["completed_at"] == "2026-09-21T00:00:00+00:00"
-    # The announced intent gets its outcome even when the answer is "no".
+    # The announced intent gets its outcome even when the answer is "no" — and the
+    # refusal's receipt now carries that outcome's own result and operation_id.
     intent, outcome = _events(tmp_path)[-2:]
     assert intent["phase"] == "intent" and outcome["phase"] == "outcome"
-    assert intent["operation_id"] == outcome["operation_id"]
-    assert outcome["result"] == "consumed_not_rearmed" and "after" not in outcome
+    receipt = refusal.value.audit_receipt
+    assert receipt["operation_id"] == intent["operation_id"] == outcome["operation_id"]
+    assert receipt["audit"] == "recorded" and outcome["result"] == "consumed_not_rearmed"
+    assert "after" not in outcome
 
 
 def test_a_new_run_at_is_a_new_one_shot_and_clears_the_receipt(tmp_path, monkeypatch):

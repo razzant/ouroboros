@@ -279,6 +279,10 @@ try {
         ['captured', 'none_declared', 'incomplete', 'unavailable'].map(state => [state, stopped(state)])),
         confirm: keptStopConfirmBody('x'), captureConfirm: keptStopConfirmBody('x', true),
         owed: keptServiceRowHtml({name: 'x', launch_id: 'launch-1', state: 'capture_owed'}),
+        unconfirmed: ['stopped', 'not_found'].map(outcome => keptStopToast({outcome, name: 'x', ok: false,
+            outputs: {state: 'captured', receipt: 'unconfirmed'}})),
+        noOutputs: keptStopToast({outcome: 'stopped', name: 'x', ok: true,
+            outputs: {state: 'none_declared', receipt: 'unconfirmed'}}),
         retried: [true, false].map(ok => keptStopToast({outcome: 'not_found', name: 'x',
             ok, outputs: {state: ok ? 'captured' : 'incomplete', detail: 'missing output: a.txt'}}))}));
 } finally {activity.destroy(); cleanup.reverse().forEach(f => f());}
@@ -302,9 +306,12 @@ try {
                 assert view["stopped"][state][1] == "warning" and "missing output: a.txt" in view["stopped"][state][0]
             # The confirmation promises the attempt, never its success; a later stop that captured says so.
             assert "tries to capture the outputs it declared" in view["confirm"] and "will be kept" not in view["confirm"]
-            assert "Kept by a task · ended, declared outputs not captured yet" in view["owed"], view["owed"]
+            assert "Kept by a task · ended, output capture unconfirmed" in view["owed"], view["owed"]
             assert '>Save outputs</button>' in view["owed"] and 'data-capture-only="1"' in view["owed"]
             assert "rechecks it, stops any remaining processes" in view["captureConfirm"]
+            for message, tone in view["unconfirmed"]:
+                assert tone == "warning" and "outputs are saved" in message and "Choose Save outputs" in message
+            assert view["noOutputs"] == ["Stopped x. Its log is kept.", "success"]
             assert view["retried"][0] == ["x was no longer running; its declared outputs are now kept.", "success"]
             assert view["retried"][1][1] == "warning" and "missing output: a.txt" in view["retried"][1][0]
 

@@ -653,6 +653,40 @@ def test_an_open_session_takes_a_direct_reply_live_and_a_room_answered_row_only_
     assert "Only for the root" in continuation_words(root), "the root's own session reads it as well"
 
 
+def test_unconfirmed_room_copy_reaches_late_members_and_continuations_without_live_frames(tmp_path, monkeypatch):
+    from ouroboros import delegate_interactions, owner_relay, owner_words
+    from ouroboros.delegate_continuation import continuation_words
+    from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
+
+    row, address = _tree(tmp_path)
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""},
+                                       harnesses=[_row(), _row("deaf-route", live_input="none")]))
+    placements = []
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", lambda *args: placements.append(args))
+    owner_relay.carry_room_context(tmp_path, 1, "m-1", [{"task_id": "t-root"}], "chosen-root",
+                                  source_ref=owner_relay.owner_row_source(row)[0], delivery_unconfirmed=True)
+    quiet = {"went_to": "chosen-root", "context_only": True, "delivery_unconfirmed": True, PROJECT_REPLY_CONTEXT: True}
+    assert _mail(tmp_path, "t-nanny")[f"relay:carry-context:{address}:t-nanny"]["host_carried"] == quiet
+    write_task_result(tmp_path, "t-later", "scheduled", delegation_role="subagent", parent_task_id="t-root",
+                      root_task_id="t-root")
+    root = _ctx(tmp_path, "t-root")
+    root.task_metadata, root.task_attempt = {"root_task_id": "t-root"}, 1
+    root_messages = [{"role": "user", "content": "your assignment"}]
+    _round_top(root, root_messages)
+    assert _mail(tmp_path, "t-later")[f"relay:carry-context:{address}:t-later"]["host_carried"] == quiet
+    assert len(_mail(tmp_path, "t-nanny")) == 1, "the drain must not duplicate the earlier host copy"
+    assert "delivery to chosen-root unconfirmed; context only" in _said(root_messages)
+
+    nanny, messages = _nanny(tmp_path), [{"role": "user", "content": "your assignment"}]
+    _round_top(nanny, messages)
+    assert row["text"] in _said(messages) and "delivery to chosen-root unconfirmed; context only" in _said(messages)
+    born = owner_words.governing_words_for_schedule(nanny)[owner_words.FIELD]
+    assert [(item["text"], item["carrier"]) for item in born] == [(row["text"], "went to chosen-root (unconfirmed)")]
+    tail = continuation_words(nanny)
+    assert row["text"] in tail and "went to chosen-root (unconfirmed)" in tail
+    assert not placements and not _posts(stub), "neither the receipt nor a later drain sends session input live"
+
+
 @pytest.mark.parametrize("passive", [{"context_only": True}, {"handled_by_source_room": True}])
 def test_a_passive_row_takes_no_frame_where_frames_are_chosen_and_the_same_row_ordinary_takes_one(tmp_path, monkeypatch, passive):
     """One boundary for both placers: the row's carriage decides. Passive (``member_carriage``), the host's receipt

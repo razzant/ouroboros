@@ -706,6 +706,7 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
     schedules = [{"id": "weekly", "name": "Weekly digest", "enabled": True}]
     services = [{"launch_id": "kept", "name": "Local preview", "state": "running"},
                 {"launch_id": "capture", "name": "Export", "state": "capture_owed"}]
+    kept_attempts = 0
     reads = {"/api/state": {"bg_consciousness_enabled": False},
              "/api/tasks?queue_only=1": {"queue": {"running": [], "pending": []}},
              "/api/schedules": {"tasks": schedules}, "/api/services/kept": {"services": services}}
@@ -728,9 +729,18 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
         if request.method == "POST" and path == "/api/schedules/weekly/action":
             schedules[0].update(status="delete_pending", withdrawal={"restorable": True, "work_in_flight": True})
             return route.fulfill(json={"changed": True, "status": "withdrawn", "audit": "recorded", "ok": True})
+        if request.method == "POST" and path == "/api/services/kept/kept/stop":
+            nonlocal kept_attempts
+            kept_attempts += 1
+            if kept_attempts == 1:
+                services[0].update(state="capture_owed")
+                return route.fulfill(json={"outcome": "stopped", "outputs": {"state": "captured", "receipt": "unconfirmed"}})
+            if kept_attempts == 2:
+                return route.fulfill(status=503, json={"detail": "receipt service unavailable"})
         if request.method == "POST" and path in ("/api/services/kept/kept/stop", "/api/services/kept/capture/stop"):
             services[:] = [s for s in services if s["launch_id"] != path.split("/")[-2]]
-            return route.fulfill(json={"outcome": "stopped", "outputs": {"state": "captured"}})
+            return route.fulfill(json={"outcome": "stopped", "name": "Export" if path.endswith("/capture/stop") else "Local preview",
+                                       "outputs": {"state": "captured"}})
         return route.fulfill(status=404, json={})
 
     evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path / "evidence")
@@ -783,6 +793,8 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
                 if row_id == "weekly":
                     expect(page.locator(".activity-schedule")).to_contain_text("deletion pending")
                     schedule_focus = trigger.evaluate("node => document.activeElement === node")
+                elif row_id == "kept":
+                    expect(trigger).to_have_accessible_name("Save outputs Local preview")
                 else:
                     expect(trigger).to_have_count(0)
                 page.wait_for_function("!document.querySelector('#activity [aria-busy=true]')")
@@ -791,6 +803,23 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
                 if row_id == "weekly":
                     assert calls[0][2]["action"] == "delete"
                 assert sorted((verb, route) for verb, route, _ in calls[1:]) == [("GET", path) for path in sorted(reads)]
+            toasts = page.locator(".toast-words")
+            warning = toasts.filter(has_text="Choose Save outputs to finish recording the capture")
+            error = toasts.filter(has_text="receipt service unavailable")
+            success = toasts.filter(has_text="Stopped Local preview. Its log and declared outputs are kept.")
+            unrelated = toasts.filter(has_text="Stopped Export. Its log and declared outputs are kept.")
+            expect(warning).to_be_visible()
+            save = page.get_by_role("button", name="Save outputs Local preview", exact=True)
+            for before, after in ((warning, error), (error, success)):
+                expect(before).to_be_visible()
+                # A modal holds the warning's timer while the owner confirms Save outputs.
+                save.click()
+                expect(dialog).to_have_accessible_name("Save outputs Local preview")
+                dialog.locator("[data-confirm-ok]").click()
+                expect(after).to_be_visible()
+                expect(before).to_have_count(0, timeout=1000)
+                expect(unrelated).to_be_visible()
+            assert kept_attempts == 3
             page.screenshot(path=str(evidence / f"activity-confirm-{engine}-confirmed.png"))
             (evidence / f"activity-confirm-{engine}.json").write_text(
                 json.dumps({"cancelled": cancelled, "schedule_focus_after_confirmation": schedule_focus}), encoding="utf-8")

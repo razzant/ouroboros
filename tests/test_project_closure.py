@@ -538,6 +538,35 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
     assert gamma in held()  # reopening removes the record: its notices are the room's open rows again
 
 
+def test_closure_stands_when_its_page_write_is_unconfirmed(tmp_path, monkeypatch):
+    from ouroboros import chronicle_store
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    alpha = str(shared.world(tmp_path)["alpha"])
+    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
+                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda *_a, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    append = chronicle_store.append_jsonl
+
+    def lose_page_confirmation(path, tx, **kwargs):
+        assert append(path, tx, **kwargs)
+        return not any(row["kind"] == "page" for row in tx["records"])
+
+    monkeypatch.setattr(chronicle_store, "append_jsonl", lose_page_confirmation)
+    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
+    note = "Finished the report."
+    response = _close_project(ctx, "alpha", note)
+
+    assert response.startswith("OK: project alpha is closed.")
+    assert "Chronicle write was not confirmed" in response and "not written" not in response
+    assert registry.get_project(tmp_path, "alpha")["closed"]["note"] == note
+    [page] = chronicle_store.ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
+    assert page["id"] in response and note in _memory_read(ctx, node_id=page["id"])
+
+
 @pytest.mark.parametrize("rule", [1, None])
 def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_project(tmp_path, monkeypatch, rule):
     """The closing note is written as ``chronicle_write(kind='page')`` writes one: from an invocation whose request

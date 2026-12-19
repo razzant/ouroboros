@@ -974,7 +974,8 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                     return live is True
                 repeat = {"once": True, "admit": admit}
             elif (task := _mail_holder(tid)[0]) is not None:  # a paused author learns it when it continues
-                reader, drive, msg_id, repeat = tid, _task_drive_for_task(task, tid), f"quiz_closed:{qid}", {}
+                reader, drive, msg_id = tid, _task_drive_for_task(task, tid), f"quiz_closed:{qid}"
+                repeat = {"once": True}  # a lost close acknowledgment settles on the row (or ack) that landed
             if drive is not None:
                 frame = (f"[Owner question closed without answer] quiz {qid} — "
                          f"closed {block['closed_at']}. Reason: {block['closed_reason']}\n"

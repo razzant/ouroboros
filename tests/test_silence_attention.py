@@ -296,6 +296,36 @@ def test_delivery_failure_retries_same_episode_without_duplicate_consumption(att
     assert len(drain_owner_entries(attention.root, "root")) == 1
 
 
+def test_a_retry_settles_on_the_self_letter_whose_append_receipt_was_lost(attention, monkeypatch):
+    """The self letter landed whole but its write returned unconfirmed, so the episode stays
+    undelivered and the maintenance cadence retries it. The retry settles on the one row that
+    landed (``once``): never a second letter in the mailbox, and the episode records itself
+    delivered even though its first receipt never arrived."""
+    from ouroboros import owner_mailbox as mail
+    from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
+    from ouroboros.owner_mailbox import _mailbox_path, mail_records
+
+    real_append = mail.append_jsonl
+
+    def land_unconfirmed(path, row, **kwargs):
+        assert real_append(path, row, **kwargs)  # the letter lands whole...
+        return False                              # ...its append receipt is lost
+
+    monkeypatch.setattr(mail, "append_jsonl", land_unconfirmed)
+    attention.tick()
+    attention.flush()  # the letter lands; the episode stays owed with a retry scheduled
+    episode = observation(attention)["episode_id"]
+    assert not observation(attention).get("self_delivered")
+    attention.clock[0] += BODY_MAINTENANCE_INTERVAL_SEC + 1  # the retry instant arrives
+    attention.tick()
+    attention.flush()  # the retry settles on the landed row, never a second append
+    assert observation(attention)["self_delivered"]
+    rows = [row for row in mail_records(_mailbox_path(attention.root, "root"))
+            if str(row.get("msg_id") or "").startswith("silence:")]
+    assert [row["msg_id"] for row in rows] == ["silence:" + episode]  # exactly one letter
+    assert queue.PENDING == []
+
+
 def test_delivered_episode_publishes_nothing_again_until_a_waiter_appears(attention, monkeypatch):
     """Both directions of `_submit`'s early return: a published, self-delivered fact with no
     new waiter is not published again, but a waiting parent that appears later gets it once."""

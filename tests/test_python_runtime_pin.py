@@ -109,6 +109,26 @@ def test_filelock_fixes_reach_python_311_and_310_keeps_its_line(python):
         assert Version(pin.version) in floor
 
 
+@pytest.mark.parametrize("python", ["3.10.0", "3.10.22", "3.11.0", "3.12.15"])
+def test_starlette_fixes_reach_python_311_and_310_keeps_the_backported_line(python):
+    from ouroboros.starlette_backport import _PATCHED_VERSION
+
+    env = _environment(python)
+
+    def starlette_specs(lines):
+        reqs = (Requirement(line) for line in lines if line.strip() and not line.lstrip().startswith("#"))
+        return [r.specifier for r in reqs if r.name.lower() == "starlette" and (not r.marker or r.marker.evaluate(env))]
+
+    declared, = starlette_specs(tomllib.loads(_read("pyproject.toml"))["project"]["dependencies"])
+    (pin,), = starlette_specs(_read("requirements-runtime.lock").splitlines())
+    assert pin.operator == "=="
+    if env["python_version"] == "3.10":  # 1.11.1 needs 3.11; the backport patches exactly this version
+        assert str(declared) == f"=={_PATCHED_VERSION}" and pin.version == _PATCHED_VERSION
+    else:
+        assert any(s.operator == ">=" and Version(s.version) >= Version("1.11.1") for s in declared)
+        assert Version(pin.version) in declared
+
+
 def _check(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(CHECKER), *args], capture_output=True, text=True, timeout=120)
 

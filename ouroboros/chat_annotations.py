@@ -484,17 +484,23 @@ def placed_token_receipts(root, message_ids, token):
 
 
 def latest_picker_annotation(root, message_id, token):
-    """The latest act on this picker's original, or the one known status of a superseded token."""
+    """The room and the newest two acts on this picker's one physical source, in append order.
+
+    The prior act can establish that a dispatch receipt belongs to this picker. An intervening act
+    on the same source supersedes the picker even if the old dispatch's receipt arrives after it.
+    """
     placed, _ = _placed_annotations(root, by_token=True, message_ids={message_id})
-    latest, owners = {}, set()
+    acts, owners = {}, set()
     for (room, _, address, act), row in placed.items():
-        latest[room, address] = row
+        pair = acts.setdefault((room, address), [])
+        pair[:] = [row, *pair[:1]]
         if act == token:
             owners.add((room, address))
     if len(owners) == 1:
         source = owners.pop()
-        return source[0], latest[source]
-    return None, next(iter(latest.values())) if len(latest) == 1 else {}
+        newest, *prior = acts[source]
+        return source[0], newest, prior[0] if prior else {}
+    return None, next(iter(acts.values()))[0] if len(acts) == 1 else {}, {}
 
 
 def _compatible_annotations(path, *, by_token=False, scoped=False, message_ids=None):
@@ -628,6 +634,46 @@ ROUTING_RECEIPT_FIELDS = ("source_row_address", "action", "target", "target_labe
                           "attachment_manifest", "reasoning_effort", *ROUTING_DESTINATION_FIELDS)
 
 
+def _settle_picker_claim(root, row, proof, retained_read):
+    """Order a picker outcome after its own claim, under the append lock (#198).
+
+    The row is written only while the exact claim (its one-time ``claim_id``, token, source, request and option) is
+    the card's newest act, or is followed only by the derived act's receipt (``proof["dispatch_token"]``) with the
+    same verdict. So a late outcome never overrides a later choice, an identical later claim of the same request and
+    option included, and a receipt written before this claim is not its outcome. A promotion's admission is its
+    verdict. A steer's receipt (``proof["target"]``) is the verdict and gives the closing its status; while the claim
+    is still newest, a steer reopens only when its writer proves nothing was handed off (``proof["unsent"]``)."""
+    room, newest, prior = latest_picker_annotation(root, row["client_message_id"], row["routing_token"])
+
+    def exact(claim):
+        return (claim.get("source_row_address") == row["source_row_address"]
+                and claim.get("routing_token") == row["routing_token"] and claim.get("status") == "dispatch_pending"
+                and claim.get("detail") == proof["detail"] and claim.get("reason") == proof["reason"]
+                and claim.get("claim_id", "") == proof.get("claim_id", ""))
+
+    if room != row.get("source_chat_id") or not row.get("source_row_address"):
+        return False
+    refusal, steer = row["status"] == "needs_manual_target", "target" in proof
+    if exact(newest):
+        return not steer or refusal and bool(proof.get("unsent"))
+    if not exact(prior) or newest.get("routing_token") != proof["dispatch_token"]:
+        return False
+    status = newest.get("status")
+    if not steer:
+        return (status in {"rejected", "needs_manual_target"}) == refusal
+    if newest.get("action") != "steer_task" or newest.get("target") != proof["target"]:
+        return False
+    if refusal:
+        return status in {"rejected", "needs_manual_target"}
+    if status not in {"delivered", "read"}:
+        return False
+    row["status"] = status
+    row.update({key: newest[key] for key in ROUTING_DESTINATION_FIELDS if key in newest})
+    if status == "read" and retained_read is not None:
+        retained_read.update(newest)
+    return True
+
+
 def _unterminated(fd) -> bool:
     """Whether the journal ends without a newline: a writer stopped between a record's bytes and its LF, a tail cut
     by a power loss, or a foreign append. The next record then starts its own line behind one LF, so it never joins
@@ -665,6 +711,9 @@ def append_chat_annotation(
     project_name: str = "", target_task_ids: Any = None, target_titles: Any = None,
     source_unplaced: bool = False,
     require_latest_absent: bool = False,
+    retained_read: Optional[dict] = None,
+    picker_claim: Optional[dict] = None,
+    claim_id: str = "",
 ) -> bool:
     """Append one compact UI annotation.
 
@@ -690,6 +739,11 @@ def append_chat_annotation(
     ``require_latest_absent`` requires an empty exact binding under the same lock. A late open
     mailbox receipt for the same accepted row and task cannot replace its settled unanswered fact.
 
+    For an exact steer, an already saved read wins over a late delivery status of that same act.
+    Return False without appending and pass the kept row out via ``retained_read`` so live publication can agree.
+    A ``picker_claim`` writes a picker's outcome only in order after its exact claim (``_settle_picker_claim``);
+    a steer's read supplies the status on the closing row and is also returned through ``retained_read``.
+    ``claim_id`` is a picker claim row's one-time id, compared by its outcomes.
     """
     message_id = str(client_message_id or "").strip()
     if not message_id:
@@ -717,6 +771,8 @@ def append_chat_annotation(
         row["reason"] = str(reason)[:200]
     if str(detail or ""):
         row["detail"] = str(detail)[:1000]
+    if str(claim_id or ""):
+        row["claim_id"] = str(claim_id)[:64]
     if str(cause or ""):
         # Q3=A: the host-owned owner-facing sentence for a refused act; the
         # browser renders it verbatim on the receipt line (reason stays a code).
@@ -738,6 +794,19 @@ def append_chat_annotation(
     try:
         from ouroboros.unanswered_owner_mail import UNANSWERED
 
+        if picker_claim is not None:
+            if not _settle_picker_claim(drive_root, row, picker_claim, retained_read):
+                return False
+        elif (action == "steer_task" and status in {"delivered", "unconfirmed"} and source_chat_id is not None
+                and source_row_address and row["target"] and (token := row.get("routing_token"))):
+            message = row["client_message_id"]
+            prior = _annotation_index(path, by_token=True, message_ids={message}).get(
+                (source_chat_id, message, token, source_row_address))
+            if (prior and prior.get("action") == action and prior.get("target") == row["target"]
+                    and prior.get("status") == "read"):
+                if retained_read is not None:
+                    retained_read.update(prior)
+                return False
         opening = bool(source_row_address and action == "mailbox_delivery" and status in {"delivered", "read", "unconfirmed"})
         requires_row = require_latest_status is not None or require_latest_token is not None or bool(require_latest_fields)
         if opening or require_latest_absent or requires_row:

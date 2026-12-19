@@ -70,7 +70,8 @@ from ouroboros import chat_chain, memory_inventory, memory_members
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import SPEAKERS
 from ouroboros.chronicle_lead import LEAD_RULE
-from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, STORY_KINDS, ChronicleStore, PublishResult, capture
+from ouroboros.chronicle_store import (DELEGATED_FOCUS_ROLES, STORY_KINDS, ChronicleStore, ChronicleWriteUnconfirmed,
+                                       PublishResult, capture)
 from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote_words, recorded_finality, render_row_text,
                                           row_author, stamp_summary, wordless_reaction)
 from ouroboros.knowledge import focus_signature
@@ -403,6 +404,8 @@ def _chronicle_write(ctx: Any, kind: str = "", room_id: Any = None, text: str = 
         return writer(ctx, root, _activated(root), author, args)
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
+    except ChronicleWriteUnconfirmed as exc:
+        return _unconfirmed_write(ctx, str(kind), exc)
     except ValueError as exc:
         return _arg_error(ctx, str(exc))
     except (OSError, TimeoutError) as exc:
@@ -1089,14 +1092,23 @@ def _mark_target(ctx: Any, root: Path, store: ChronicleStore, a: Dict[str, Any])
     return ref, None, ""
 
 
+def _unconfirmed_write(ctx: Any, operation: str, exc: ChronicleWriteUnconfirmed, **fields: Any) -> str:
+    return _reply(ctx, {"ok": False, "operation": operation, "reason": "write_unconfirmed", "detail": str(exc),
+                        "record_ids": exc.record_ids, **fields}, code="TOOL_REPORTED_FAILURE",
+                  meta={"operation_outcome": "unknown"})
+
+
 def _release_marks(ctx: Any, store: ChronicleStore, author: Dict[str, Any], ids: Any, reason: str) -> str:
     if (not isinstance(ids, list) or not ids or any(not isinstance(item, str) or not item.strip() for item in ids)
             or len(set(ids)) != len(ids)):
         raise ValueError("release_ids is a non-empty array of distinct mark ids")
-    released, refused = [], []
+    released, refused, unconfirmed = [], [], []
     for mark in ids:
         try:
             result = store.release_mark(mark, author, reason)
+        except ChronicleWriteUnconfirmed as exc:
+            unconfirmed.append({"id": mark, "record_ids": exc.record_ids, "detail": str(exc)})
+            continue
         except (OSError, TimeoutError) as exc:
             refused.append({"id": mark, "reason": "unavailable", "detail": str(exc)})
             continue
@@ -1104,11 +1116,13 @@ def _release_marks(ctx: Any, store: ChronicleStore, author: Dict[str, Any], ids:
             released.append(mark)
         else:
             refused.append({"id": mark, "reason": result.reason, "detail": result.detail})
-    return _reply(ctx, {"ok": not refused, "operation": "mark_release", "released_ids": released, "refused": refused,
-                        "reason": "saved" if not refused else "partial" if released else refused[0]["reason"],
+    issue = "write_unconfirmed" if unconfirmed else refused[0]["reason"] if refused else ""
+    return _reply(ctx, {"ok": not issue, "operation": "mark_release", "released_ids": released, "refused": refused,
+                        "unconfirmed": unconfirmed, "reason": ("partial" if released else issue) if issue else "saved",
                         "resident_marks": _resident_marks(ctx)},
-                  code="TOOL_REPORTED_FAILURE" if refused else "OK",
-                  meta={"memory_mark_ids": released, "memory_mark_operation": "mark_release"})
+                  code="TOOL_REPORTED_FAILURE" if issue else "OK",
+                  meta={"memory_mark_ids": released, "memory_mark_operation": "mark_release",
+                        **({"operation_outcome": "unknown"} if unconfirmed else {})})
 
 
 def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "", task_id: str = "",
@@ -1146,6 +1160,9 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
         return _not_activated(ctx, exc)
     except RetainedFocusForbidden as exc:
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=str(exc)))
+    except ChronicleWriteUnconfirmed as exc:
+        return (_unconfirmed_write(ctx, "mark_view", exc, mark_id=str(mark_id)) if mark_id
+                else _unconfirmed_write(ctx, "mark", exc))
     except ValueError as exc:
         return _arg_error(ctx, str(exc))
     except (OSError, TimeoutError) as exc:
@@ -1241,7 +1258,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "mark_id": {"type": "string", "description": "Change an active mark's visible detail with visibility and reason."},
         "visibility": {"type": "string", "enum": ["full", "meaning"]},
         "release_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True,
-                        "description": "Release these active marks with one reason; returns released ids and each refusal. Their history stays."},
+                        "description": "Release active marks with one reason. Returns confirmed releases, refusals and unconfirmed writes separately. History stays."},
         "reason": string,
         "anchor": {"type": "object", "additionalProperties": False,
                    "description": "Optional action this mark is tied to: {tool, text?} is a tool name, optionally with text its call's arguments must contain; {path} is a file or directory path a call names. Once per task the host shows its words with the schema enable_tools opens ({tool} alone), else after the first matching call (a room mark: that room's work only); it compares literally and refuses nothing.",

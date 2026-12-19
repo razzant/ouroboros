@@ -3,7 +3,7 @@ import test from 'node:test';
 
 // The DOM-free helper; the rendered Activity page is exercised by the browser lane.
 globalThis.document = globalThis.document || { createElement: () => ({}) };
-const { scheduleInstantHtml } = await import('../modules/activity.js');
+const { scheduleInstantHtml } = await import('../modules/activity_clock.js');
 
 function expectedTime(iso, zone, includeYear = false) {
     // Native Intl supplies the date's and the time's grammar; the instant, its zone and "<date> at <time>" (Storage's

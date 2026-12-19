@@ -1020,17 +1020,13 @@ def _canonical_logs(ctx: Optional[Any], logs: pathlib.Path) -> Optional[pathlib.
 
 
 def _emit_durable_safety_event(ctx: Optional[Any], event: Dict[str, Any]) -> None:
-    """Emit a safety audit event durably AT THE MOMENT of the decision (v6.54.3).
+    """Append the audit at decision time; the log sink streams the first confirmed copy.
 
-    The canonical durable pattern (mirrors control._emit_swarm_fanout): a DIRECT
-    append into the drive's events.jsonl — the per-worker log sink forwards
-    appended lines to the live dashboard, so no separate queue put is needed and
-    a queued-but-undrained event can never be lost to a worker death (review
-    round 9, P3). A per-task drive's row is also appended to the canonical shared
-    log (``_canonical_logs``), which outlives the drive's pruning. The event_queue
-    is only the last resort for contexts with no drive_logs at all."""
+    The canonical log outlives task-drive pruning. If that append is unconfirmed
+    (or the caller has only a bus), retain the audit in the supervisor log without
+    replaying or streaming it, even when the task's own append succeeded."""
     payload = {
-        "task_id": str(getattr(ctx, "task_id", "") or "") if ctx is not None else "",
+        "task_id": str(getattr(ctx, "task_id", "") or ""),
         "ts": utc_now_iso(),
         **event,
     }
@@ -1038,32 +1034,50 @@ def _emit_durable_safety_event(ctx: Optional[Any], event: Dict[str, Any]) -> Non
         _record_task_checks(ctx, payload)
     except Exception:
         log.error("failed to retain task safety checks for %s", payload["task_id"], exc_info=True)
+    event_type = payload.get("type") or "?"
     try:
-        drive_logs = getattr(ctx, "drive_logs", None) if ctx is not None else None
+        drive_logs, eq = getattr(ctx, "drive_logs", None), getattr(ctx, "event_queue", None)
+        if getattr(eq, "bus_available", True) is False:
+            eq = None  # known busless before dispatch; an exception from put would not prove this
+        fallback_logs, local_write = None, "unavailable"
         if callable(drive_logs):
             from ouroboros.utils import append_jsonl
 
-            logs = drive_logs()
-            if append_jsonl(logs / "events.jsonl", payload):
-                if (shared := _canonical_logs(ctx, logs)) is not None and not append_jsonl(shared / "events.jsonl", payload):
-                    log.error("durable safety event %s not copied to the shared log", event.get("type") or "?")
-                return
-            # append_jsonl answers whether the row landed (its documented contract for
-            # important events); a False here means the durable half of the disclosure
-            # is missing, so fall through to the queue rather than returning silently.
-            log.error(
-                "durable safety event %s not persisted; falling back to event queue",
-                event.get("type") or "?",
-            )
-        eq = getattr(ctx, "event_queue", None) if ctx is not None else None
+            fallback_logs = _safety_drive_root(ctx) / "logs"
+            local_write = "unconfirmed"
+            try:
+                fallback_logs = drive_logs()
+                if append_jsonl(fallback_logs / "events.jsonl", payload, ensure_record_boundary=True, require_lock=True):
+                    local_write = "confirmed"
+            except OSError:
+                log.error("task-drive log unavailable for safety event %s", event_type, exc_info=True)
+            try:
+                if (shared := _canonical_logs(ctx, fallback_logs)) is not None:
+                    fallback_logs = shared
+                    if append_jsonl(shared / "events.jsonl", payload, ensure_record_boundary=True,
+                                    require_lock=True, live=local_write != "confirmed"):
+                        return
+                elif local_write == "confirmed":  # the local log is already canonical
+                    return
+            except OSError:
+                log.error("shared log unavailable for safety event %s", event_type, exc_info=True)
+        elif eq is None:
+            return
+        log.error("durable safety event %s unconfirmed; attempting supervisor log fallback", event_type)
+        fallback = {"type": "safety_audit_fallback", "ts": payload["ts"], "task_id": payload["task_id"],
+                    "events_write": "unconfirmed", "local_events_write": local_write, "event": payload}
         if eq is not None:
-            eq.put_nowait(payload)
+            eq.put_nowait(fallback)
+        elif fallback_logs is not None:  # inline caller with a drive but no bus
+            from supervisor.telemetry_events import write_safety_audit_fallback
+
+            write_safety_audit_fallback(fallback_logs, fallback)
     except Exception:
         # The durable audit is a P3 invariant for waved-through safety decisions —
         # a lost emit must not be TRULY silent. Never fatal (a failed audit write
         # must not break a task), but escalate to error so the loss is itself
         # traced (adversarial review r1 #21).
-        log.error("failed to emit durable safety event %s", event.get("type") or "?", exc_info=True)
+        log.error("failed to emit durable safety event %s", event_type, exc_info=True)
 
 
 def _emit_safety_mode_skip(ctx: Optional[Any], tool_name: str, mode: str, policy: str) -> None:

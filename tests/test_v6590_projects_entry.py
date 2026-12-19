@@ -961,7 +961,8 @@ def test_clone_entries_refuse_before_writing_any_conflicting_allocation(tmp_path
         assert (folder, note, pid, created) == ("", "", "seed", False)
         code, _, detail = error.partition(": ")
         assert code == "work_root_unavailable", error
-    assert reason in detail and "Settings → Folder for new projects" in detail
+    assert reason in detail
+    assert "Settings → Agents → More: subagent limits and folders → Folder for new projects" in detail
     assert "work_root_unavailable" not in detail and str(tmp_path) not in detail
     assert get_reserved_project(data, "seed") is None and not (data / "state" / "projects.json").exists()
     assert (sorted(root.iterdir()) if root.exists() else None) == before

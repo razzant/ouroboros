@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import time
+import uuid
 from typing import Any, Dict, NamedTuple, Optional
 
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
@@ -844,13 +845,14 @@ def _enforce_task_timeouts_locked(
             next_due = now
             meta["finalization_requested_at"] = now
             meta["finalization_reason"] = terminal_reason
-            # The control's msg_id IS the episode's identity: it is what the
-            # symmetric withdraw revokes, so the latch and the mailbox control
-            # can never name different episodes.
-            meta["finalization_control_msg_id"] = _queue()._request_finalization_grace(
+            # Keep the revocation address even if the write returns unconfirmed:
+            # the worker may still find the full control in its mailbox.
+            control_msg_id = uuid.uuid4().hex
+            meta["finalization_control_msg_id"] = control_msg_id
+            _queue()._request_finalization_grace(
                 _queue()._task_drive_for_task(task, str(task_id)), str(task_id), terminal_reason,
                 chat_id=_queue().coerce_chat_identity(task.get("chat_id"), int(owner_chat_id or 0)),
-                stamp=int(now), task=task,
+                stamp=int(now), control_msg_id=control_msg_id, task=task,
             )
             _queue().RUNNING[task_id] = meta
             continue

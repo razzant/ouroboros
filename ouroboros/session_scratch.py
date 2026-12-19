@@ -369,7 +369,7 @@ def _capture_owed_hold(record: pathlib.Path, path: pathlib.Path, owed: Any) -> O
     since = None
     with contextlib.suppress(OSError):
         since = record.lstat().st_mtime
-    return {"class": why, "example": f"{path}: a kept service's declared outputs are not captured yet", "since": since}
+    return {"class": why, "example": f"{path}: a kept service's output capture or its receipt is pending", "since": since}
 
 
 def scratch_capture_owed(owner: pathlib.Path, owed: Any) -> str:

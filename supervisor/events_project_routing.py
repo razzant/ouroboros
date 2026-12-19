@@ -166,7 +166,7 @@ def _system_row_follows(evt: Dict[str, Any], fields: Dict[str, Any]) -> bool:
     status = fields.get("status")
     if fields.get("action") == "steer_task":
         issuer = evt.get("issuer")
-        return status in {"rejected", "needs_manual_target"} and not (isinstance(issuer, dict) and issuer.get("kind") == "task")
+        return status in {"rejected", "needs_manual_target", "unconfirmed"} and not (isinstance(issuer, dict) and issuer.get("kind") == "task")
     return bool(evt.get("host_initiated")) and status in {"needs_manual_target", "unconfirmed"}
 
 
@@ -289,8 +289,10 @@ def _emit_routing_receipt(
         suppressed=evt.get("origin_suppressed") is True, selected=bool(evt.get("owner_source")), picker=bool(options)))
     unplaced = _receipt_unplaced(fields)
     annotation_status = "not_applicable"
+    retained_read: Dict[str, Any] = {}
     if client_message_id:
         try:
+            from ouroboros.gateway.routing_decision import picker_refusal_guard
             from ouroboros.project_dialogue import ROUTING_RECEIPT_FIELDS, append_chat_annotation
 
             annotation_status = (
@@ -302,6 +304,8 @@ def _emit_routing_receipt(
                     reason=reason,
                     detail=detail,
                     **({"source_unplaced": True} if unplaced else {}),
+                    **({"retained_read": retained_read} if action == "steer_task" else {}),
+                    **picker_refusal_guard(evt, status),  # an obsolete card refusal writes nothing
                     **{key: value for key, value in fields.items() if key in ROUTING_RECEIPT_FIELDS},
                 )
                 else "failed"
@@ -310,6 +314,10 @@ def _emit_routing_receipt(
             annotation_status = "failed"
             log.debug("Routing annotation append failed", exc_info=True)
 
+    if retained_read:
+        # The same act was already read while the sender was losing its write receipt (or publishing the relay).
+        annotation_status, status, reason, detail = "not_applicable", "read", "", ""
+        fields = {key: retained_read[key] for key in ROUTING_RECEIPT_FIELDS if key in retained_read}
     effective_status = str(status or "needs_manual_target")
     effective_reason = str(reason or "")
     if annotation_status == "failed" and effective_status in {"scheduled", "delivered"}:
@@ -320,7 +328,7 @@ def _emit_routing_receipt(
         # True only when a row was actually written: an event that carries no
         # receipt id has no receipt, and saying "persisted" for it is how an
         # ensure_project_scope handler reported a bind nobody could read.
-        # ``annotation_status`` keeps the three-way fact for callers whose
+        # ``annotation_status`` keeps the storage fact for callers whose
         # positive authority lives elsewhere (a promote's admission record).
         "persisted": annotation_status == "persisted",
         "status": effective_status,
@@ -328,7 +336,7 @@ def _emit_routing_receipt(
         "detail": str(detail or ""),
         "annotation_status": annotation_status,
         "routing_token": str(fields.get("routing_token") or ""),
-        "target_label": str(fields["target_label"] or ""),
+        "target_label": str(fields.get("target_label") or ""),
         # What the row was written from: a publish deferred past the admission record sends exactly this.
         "fields": fields,
     }
@@ -338,14 +346,15 @@ def _emit_routing_receipt(
     # delivered it): the ACK when one carrying it was handed over and answers a chat row;
     # for a known refusal without such an ACK, the System row its path writes, if any;
     # "" when there is nothing to say.
-    receipt["routing_notice_carrier"] = "system" if fields.get("cause") and publish else ""
-    if annotation_status == "failed":
-        # Fail closed: no ACK outruns its durable row, so a landed act reads unconfirmed
-        # and a picker is never clickable without its authority.
-        return receipt
-    if publish:
+    receipt["routing_notice_carrier"] = "system" if not retained_read and fields.get("cause") and publish else ""
+    if publish and not (retained_read or annotation_status == "failed"):
+        # No ACK outruns its durable row, and the retained read has its own ACK.
         carrier = _publish_routing_ack(ctx, evt, {**fields, "status": effective_status})
         receipt["routing_notice_carrier"] = carrier or receipt["routing_notice_carrier"]
+    # A card's option: reopen it, also after a failed write that may have landed (settled against its exact claim).
+    if effective_status in {"needs_manual_target", "rejected"} and options is None:
+        from ouroboros.gateway.routing_decision import settle_picker_refusal
+        settle_picker_refusal(ctx.DRIVE_ROOT, client_message_id, fields, getattr(getattr(ctx, "bridge", None), "broadcast", None))
     return receipt
 
 
@@ -928,8 +937,14 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
 def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """The one publication boundary of a promote: every outcome of the handler
     body — the reservation-blocked and unconfirmed early returns included —
-    passes the host-initiated refusal notice before it is returned."""
-    outcome = _promote_chat_to_task_outcome(evt, ctx)
+    passes the host-initiated refusal notice before it is returned. A picker's
+    queued copy behind a later act on its card admits and says nothing."""
+    from ouroboros.gateway.routing_decision import picker_claim_superseded
+
+    held = picker_claim_superseded(ctx.DRIVE_ROOT, evt)  # an unreadable claim: uncertain, not superseded
+    outcome = ({"status": "superseded" if held == "superseded" else "unconfirmed", "reason": held,
+                "task_id": str(evt.get("task_id") or ""), "replayed": True}
+               if held else _promote_chat_to_task_outcome(evt, ctx))
     carrier = outcome.pop("_routing_notice_carrier", "") if isinstance(outcome, dict) else ""
     _notify_host_initiated_refusal(ctx, evt, outcome, carrier)
     return outcome

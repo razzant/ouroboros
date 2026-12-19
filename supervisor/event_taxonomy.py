@@ -265,6 +265,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "ouroboros/tools/review_helpers.py",
         note="the v6.69.0-class omission: the fix registered one branch of "
              "review_helpers' if/else and missed this one"),
+    "safety_audit_fallback": _telemetry(
+        "ouroboros/safety_records.py",
+        note="an unconfirmed Safety audit kept in supervisor.jsonl without replay or live publication"),
     "task_message_injected": _telemetry(
         "ouroboros/owner_mailbox.py",
         note="its own handler rather than the shared passthrough, because the "

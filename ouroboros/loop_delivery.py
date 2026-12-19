@@ -1368,9 +1368,6 @@ def _no_tool_final_answer(
         # No plan gate decided a stop: its disclosure reads the plan now, never an earlier hold's view.
         plan_suffix = (_loop()._plan_gate_disclosure(tools._ctx, llm_trace, author_stop=True) if stopping
                        else _loop()._plan_gate_disclosure(tools._ctx, llm_trace))
-        # The forced rails already type this fact; the single degraded_reason slot below
-        # cannot hold it beside an unsettled child, so the normal rail types it too.
-        set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
         if isinstance(candidate := getattr(tools._ctx, "_delivery_candidate", None), DeliveryCandidate):
             content = candidate.full_text
 
@@ -1470,7 +1467,12 @@ def _no_tool_final_answer(
     if admitted and (out := owner_input()) is not False:
         return out
 
-    # A separate fresh pass after projection, review and the drain; its child evidence owns terminal facts.
+    if not stopping:  # a Pause is waited out before the fresh pass, so a warm wait never keeps an earlier child sample
+        from ouroboros.delegate_resume import selected_answer_context
+        selected, waited = selected_answer_context(limit_ctx)
+        if waited and (out := owner_input()) is not False:  # my human may have written under the Pause
+            return out
+    # A separate fresh pass after projection, review, the drain and any Pause; its child evidence owns terminal facts.
     with finalization_child_scope():
         evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, limit_ctx, llm_trace)
         candidate = getattr(tools._ctx, "_delivery_candidate", None)
@@ -1488,12 +1490,8 @@ def _no_tool_final_answer(
             return held("evidence_changed", "unverifiable" if incomplete else "")
         _loop()._project_child_result_dispositions(limit_ctx, llm_trace)
         orphan = _loop()._forced_orphan_note(limit_ctx, include_terminal=False)
-        set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, child_disposition_notice(llm_trace, limit_ctx.task_id))
+        gap = child_disposition_notice(llm_trace, limit_ctx.task_id)
         if isinstance(candidate, DeliveryCandidate):
-            if not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS:  # preserve other owners' degradation marks
-                mark = ("host_child_status_suffix" if orphan else
-                        "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
-                candidate.degraded, candidate.degraded_reason = bool(mark), mark
             _publish_delivery_candidate(tools, candidate, llm_trace)
             content = candidate.full_text
     from ouroboros.place_reply import accept_focus_completion, prepare_focus_reply, refusal_facts
@@ -1502,11 +1500,6 @@ def _no_tool_final_answer(
         record_stopped_completion(llm_trace, request, candidate)
         if not _seal_admission_before_delivery(tools, limit_ctx, llm_trace):
             return held("admission_seal")
-    else:
-        from ouroboros.delegate_resume import selected_answer_context
-        selected, waited = selected_answer_context(limit_ctx)
-        if waited and (out := owner_input()) is not False:  # my human may have written under the Pause
-            return out
     noted_before = getattr(tools._ctx, "_records_only_noted", False)
     allowed, refusal = prepare_focus_reply(tools._ctx, str(content or ""), quiet=bool(getattr(candidate, "quiet", False)))
     if not allowed:  # the flag returns with the host facts the mind decides on: destination, its own sends, silence
@@ -1523,6 +1516,16 @@ def _no_tool_final_answer(
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)
         solving_again()
         return held("focus_reply_refused")
+    # Only the exit the focus door let through states its suffixes; every hold stamps nothing (#5749, #5754). The plan
+    # flag types the clause the notice states, as the forced rails do (one degraded_reason slot cannot hold it beside
+    # an unsettled child); the marks go on the live candidate and on the trace its fresh pass just published.
+    set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
+    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap)
+    if isinstance(candidate, DeliveryCandidate) and (not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS):
+        mark = ("host_child_status_suffix" if orphan else  # other owners' degradation marks are preserved
+                "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
+        candidate.degraded, candidate.degraded_reason = bool(mark), mark
+        llm_trace["delivery_candidate"].update(degraded=bool(mark), degraded_reason=mark)
     accept_focus_completion(tools._ctx, limit_ctx.accumulated_usage, _loop().TERMINAL_ORIGIN_MODEL_FINAL)
     if isinstance(letter := getattr(tools._ctx, "_letter_reply", None), dict):  # what this final gives a letter's sender
         limit_ctx.accumulated_usage.update(peer_reply=letter, terminal_origin=_loop().TERMINAL_ORIGIN_MODEL_FINAL)

@@ -551,9 +551,8 @@ def test_schedule_followup_surfaces_a_corrupt_store_as_the_typed_refusal(tmp_pat
 def test_schedule_followup_discloses_a_lost_audit_outcome_on_its_success_line(tmp_path, monkeypatch):
     """The write seam returns what its AUDIT achieved; the success text says so.
 
-    A durable record whose outcome fact never reached logs/events.jsonl is not a
-    clean registration — reporting only "registered" would hide the one thing
-    that makes the change accountable, and the agent would never know to re-check.
+    A saved schedule and a readable audit row do not imply a confirmed append.
+    The tool should name the unconfirmed outcome and direct the caller to read back.
     """
     from ouroboros import utils as ouro_utils
 
@@ -561,17 +560,17 @@ def test_schedule_followup_discloses_a_lost_audit_outcome_on_its_success_line(tm
     clean = _followup(ctx)
     assert clean.startswith("FOLLOWUP_SCHEDULED") and "AUDIT_INCOMPLETE" not in clean
 
-    calls = {"n": 0}
     real = ouro_utils.append_jsonl
 
-    def _intent_only(*args, **kwargs):
-        calls["n"] += 1
-        return real(*args, **kwargs) if calls["n"] == 1 else False
+    def _unconfirmed_outcome(path, event, **kwargs):
+        written = real(path, event, **kwargs)
+        return written and (event.get("type"), event.get("phase")) != ("schedule_mutation", "outcome")
 
-    monkeypatch.setattr(ouro_utils, "append_jsonl", _intent_only)
+    monkeypatch.setattr(ouro_utils, "append_jsonl", _unconfirmed_outcome)
     disclosed = _followup(_ctx(tmp_path, task_id="root-2"), run_at="2030-02-01T00:00:00+00:00")
     assert disclosed.startswith("FOLLOWUP_SCHEDULED")
     assert "AUDIT_INCOMPLETE" in disclosed and "audit=incomplete" in disclosed
+    assert "outcome in logs/events.jsonl was not confirmed" in disclosed
     # Disclosed, never rolled back: an automatic undo would be a second
     # equally unaudited mutation.
     from supervisor.queue import list_scheduled_tasks

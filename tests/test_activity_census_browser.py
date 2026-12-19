@@ -311,7 +311,7 @@ def test_activity_background_shows_kept_services_after_their_producer_ended_and_
                 page.click('[data-dashboard-tab="activity"]')
                 owed = page.locator(f'[data-kept-service="{preview["launch_id"]}"]')
                 owed.get_by_role("button", name="Save outputs preview", exact=True).wait_for(state="visible")
-                assert "ended, declared outputs not captured yet" in owed.inner_text()
+                assert "ended, output capture unconfirmed" in owed.inner_text()
                 page.screenshot(path=str(evidence / f"{engine_name}-dark-1100x750-capture-owed.png"))
                 owed.get_by_role("button", name="Save outputs preview", exact=True).click()
                 dialog = page.get_by_role("dialog")
