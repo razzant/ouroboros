@@ -145,6 +145,7 @@ def test_a_first_start_replayed_under_its_key_reads_its_temporary_scope_first(re
     token, first = state["pending_invocation_id"], FakeGateway.instances[-1]
     assert first.trust == [(str(repo), True)] and first.start_keys == [token]  # read when the seat began
     if case == "accepted":
+        monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)  # the store its lookup answer names
         _engine_reads(monkeypatch, {"status": "found", "storeId": "store-a", "handle": {
             "jobId": "job-7", "runId": "run-7", "state": "succeeded", "runDir": None, "taskId": None}})
     if case != "allowed":  # the owner's denial, written since the seat began
