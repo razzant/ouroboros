@@ -186,6 +186,7 @@ def test_the_round_receipt_names_each_preparation_step_and_what_the_request_reco
     sections = set(steps["sections_ms"])
     assert {f"{record}.{part}" for record in RECORDS for part in ("redact", "blobs", "manifest_write")} <= sections
     assert {"daemon.gateway", "daemon.operations", "daemon.upload", "daemon.create", "event_put", "total"} <= sections
+    assert {name for name in sections if name.startswith("blobs.")} == {"blobs.lock", "blobs.sql", "blobs.commit"}
     assert all(isinstance(value, int) and value >= 0 for value in steps["sections_ms"].values())
     assert len(json.dumps(steps)) < 2048, "a round's line lands in an archive kept for good"
     if sys.platform != "win32":

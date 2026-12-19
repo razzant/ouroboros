@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import contextvars
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 import gzip
 import hashlib
 import logging
@@ -22,7 +22,7 @@ import sqlite3
 import stat
 import uuid
 import zlib
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Container, Dict, List, Optional, Tuple
 
 from ouroboros.finalization_timing import (  # noqa: F401 — compatibility exports
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
@@ -95,49 +95,52 @@ def posix_private_modes_supported() -> bool:
 
 
 def _chmod_private_dir(path: pathlib.Path) -> None:
-    try:
+    with suppress(OSError):
         os.chmod(path, _PRIVATE_DIR_MODE)
-    except OSError:
-        pass
 
 
 def _chmod_private(path: pathlib.Path) -> None:
-    try:
+    with suppress(OSError):
         if stat.S_IMODE(path.stat().st_mode) != _PRIVATE_FILE_MODE:  # private: only looked at; any other mode repaired
             os.chmod(path, _PRIVATE_FILE_MODE)
-    except OSError:
-        pass
 
 
 def _json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
 
 
-def _publish_blob_file(path: pathlib.Path, raw: bytes, *, keep: bool = True) -> bool:
-    """Publish into a prepared directory (gzip-1, atomic replace, 0600); keep a present file unless ``keep`` is
-    false. True when this call stored the bytes."""
-    if keep and path.exists():
-        _chmod_private(path)
-        return False
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    try:
-        with gzip.open(tmp, "wb", compresslevel=1) as fh:
-            fh.write(raw)
-        _chmod_private(tmp)
-        replace_atomic(tmp, path)
-        _chmod_private(path)
-        return True
-    except Exception:
+def _held_gzip(path: pathlib.Path, size: int) -> bytes | None:
+    from ouroboros.evidence_packs import read_loose_gzip
+
+    with suppress(OSError, ValueError, EOFError, zlib.error):
+        if stat.S_ISREG(path.lstat().st_mode):
+            return read_loose_gzip(path, max_bytes=size)
+    return None
+
+
+def _publish_blob_file(path: pathlib.Path, raw: bytes) -> bool:
+    """Publish private gzip-1 atomically, verifying reuse or a replace race. True when this call stored the bytes."""
+    from ouroboros.task_custody import fence_publication
+
+    held = _held_gzip(path, len(raw)) == raw
+    fence_publication()
+    stored = False
+    if not held:
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        if not path.exists():
-            raise
-        # Concurrent reviewers can legitimately publish the same content-addressed blob. On
-        # Windows the losing os.replace may raise while the winning blob is already durable.
-        _chmod_private(path)
-        return False
+            with gzip.open(tmp, "wb", compresslevel=1) as fh:
+                fh.write(raw)
+            _chmod_private(tmp)
+            replace_atomic(tmp, path)
+            stored = True
+        except Exception:
+            with suppress(OSError):
+                tmp.unlink()
+            # Windows can refuse a replace even though a concurrent writer published the same bytes.
+            if _held_gzip(path, len(raw)) != raw:
+                raise
+    _chmod_private(path)
+    return stored
 
 
 def call_body_name(sha256: str, kind: str, *, shared: bool = False) -> str:
@@ -160,86 +163,96 @@ def _call_task(task_id: Any) -> str:
         return ""
 
 
-def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, bytes], *, source_id: str = "") -> set:
-    """Store one call's bodies (``call_body_name`` -> raw bytes); return the names stored for the first time.
+def _store_bodies(drive_root: pathlib.Path, task_id: Any, bodies: Dict[str, bytes], *, source_id: str = "",
+                  views=(), parts=None, section=nullcontext, container_only=False) -> tuple[set, bool, set]:
+    """Return (new body names, used loose storage, reused whole digests). Taskless writes and refused transactions
+    use gzip unless promotion requires a private row. There, a verified whole replaces its skeleton and unneeded
+    parts. ``views`` gives (digest, kind, size, part digests); prune staged ``parts`` only after success."""
+    from ouroboros.task_custody import PublicationClosed, fence_publication
 
-    A real task's bodies go to its private call container (``task_source_store.call_container_path``) in one
-    transaction. A taskless scope's are published as loose gzip files under ``observability/blobs/``, and so are a
-    task's whose container refuses the write (busy past its timeout, damaged, foreign, a volume or permission
-    refusal; logged once per container per process): a call that can be recorded is recorded."""
-    root = _observability_root(pathlib.Path(drive_root))
-    task = _call_task(task_id)
-    if bodies and task:
+    if not bodies:
+        return set(), False, set()
+    fence_publication()
+    if task := _call_task(task_id):
         from ouroboros import task_source_store as tss
 
         container = tss.call_container_path(drive_root, task)
         try:
+            _observability_root(drive_root)
             container.parent.mkdir(parents=True, exist_ok=True)
             _chmod_private_dir(container.parent)
             stored = tss.put_sources(drive_root, task, [
                 {"path": name, "data": raw, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": source_id}
-                for name, raw in bodies.items()], container_path=container)
+                for name, raw in bodies.items()], container_path=container, section=section)
             _chmod_private(container)
-            return {row["path"] for row in stored if row["stored_delta"]}
+            return {row["path"] for row in stored if row["stored_delta"]}, False, set()
         except (sqlite3.Error, OSError, tss.SourceContainerError) as exc:
+            if container_only or isinstance(exc, PublicationClosed):
+                raise
+            fence_publication()  # a failed lock/write may finish after the generation closed
             if str(container) not in _REFUSED_CONTAINERS:
                 _REFUSED_CONTAINERS.add(str(container))
                 log.warning("Call container %s refused a write (%s: %s); the bodies of its calls are written as "
                             "loose files until it takes them again", container, type(exc).__name__, exc)
-    directory = root / "blobs"
-    directory.mkdir(parents=True, exist_ok=True)
-    _chmod_private_dir(directory)
-    return {name for name, raw in bodies.items() if _publish_blob_file(directory / f"{name}.gz", raw)}
+    elif container_only:
+        raise ValueError("a private call row needs a real task")
+    with section("blobs.loose"):
+        directory = _observability_dir(drive_root) / "blobs"
+        reused, keep_parts, skip = set(), set(), set()
+        for digest, kind, size, members in views:
+            whole = _held_gzip(path := directory / f"{call_body_name(digest, kind)}.gz", size)
+            if whole is not None and len(whole) == size and hashlib.sha256(whole).hexdigest() == digest:
+                fence_publication()
+                _chmod_private(path)
+                reused.add(digest)
+                skip.add(call_body_name(digest, kind, shared=True))
+            else:
+                keep_parts.update(members)
+        unused = parts.keys() - keep_parts if parts else ()
+        skip.update(call_body_name(digest, "json") for digest in unused)
+        fence_publication()
+        if pending := [name for name in bodies if name not in skip]:  # no mkdir when the volume is full and all bodies are held
+            _observability_root(drive_root)
+            directory.mkdir(parents=True, exist_ok=True)
+        _chmod_private_dir(directory)
+        written = {name for name in pending if _publish_blob_file(directory / f"{name}.gz", bodies[name])}
+        for digest in unused:
+            del parts[digest]
+        return written, True, reused
 
 
 def _blob_ref(drive_root: pathlib.Path, digest: str, kind: str, size: int, task_id: Any = "", *,
-              shared: bool = False) -> Dict[str, Any]:
-    """A body's ref: its identity, its canonical loose address and, for a task's body, the task (whose call
-    container a reader asks); ``compressed_size`` is the size of the loose file that holds it, 0 when none does."""
-    directory = _observability_dir(pathlib.Path(drive_root)) / "blobs"
+              shared: bool = False, stored_loose: bool = False) -> Dict[str, Any]:
+    """Keep the canonical loose address even when a task container holds the body (``compressed_size`` 0)."""
+    directory = _observability_dir(drive_root) / "blobs"
     path = directory / f"{call_body_name(digest, kind)}.gz"
-    held = directory / f"{call_body_name(digest, kind, shared=shared)}.gz"
+    size_on_disk = (directory / f"{call_body_name(digest, kind, shared=shared)}.gz").stat().st_size if stored_loose else 0
     task = _call_task(task_id)
     return {"sha256": digest, "path": str(path), "kind": kind, "encoding": "gzip", "size": size,
-            "compressed_size": held.stat().st_size if held.exists() else 0, **({"task_id": task} if task else {})}
+            "compressed_size": size_on_disk, **({"task_id": task} if task else {})}
 
 
-def _whole_body(payload: Any, kind: str, bodies: Dict[str, bytes]) -> Tuple[str, str, int, bool]:
-    """Add ``payload``'s exact bytes to ``bodies``; ``(digest, kind, size, shared)`` for its ref."""
-    raw = _json_bytes(payload) if kind == "json" else str(payload).encode("utf-8", errors="replace")
-    digest = hashlib.sha256(raw).hexdigest()
-    bodies[call_body_name(digest, kind)] = raw
-    return digest, kind, len(raw), False
-
-
-def _view_body(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str, Any]], bodies: Dict[str, bytes],
-               task_id: Any) -> Tuple[str, str, int, bool]:
-    """``_whole_body`` for a request view: its repeated elements are stored once.
-
-    Every dict element of a list reached through dicts (``shared_values``: the messages, the
-    tool schemas) becomes an ordinary body of its own bytes, and the view lives as a skeleton,
-    ``call_body_name(<whole sha256>, "json", shared=True)``, that ``evidence_packs.blob_bytes``
-    splices back into the exact whole. The ref keeps the whole's identity and its canonical loose
-    address (promotion and the retained-root reader resolve that name); ``parts`` collects the
-    refs of the parts the view names, for the manifest that keeps them reachable. A view with
-    nothing to share, or whose whole already lies loose here, is written as before.
-    """
+def _view_body(payload: Any, bodies: Dict[str, bytes], parts: Dict[str, Dict[str, Any]], task_id: Any,
+               views: dict | None, *, declared: Container[str] = ()) -> Tuple[str, int, bool]:
+    """Stage a whole JSON body or a request view's skeleton and manifest parts (``shared_values``). Its ref
+    describes the exact whole; already declared parts are referenced without staging their bodies again."""
     from ouroboros.shared_values import tokenize
 
-    tokenized = tokenize(payload, _json_bytes)
-    if tokenized is None:
-        return _whole_body(payload, "json", bodies)
+    if views is None or (tokenized := tokenize(payload, _json_bytes)) is None:
+        raw = _json_bytes(payload)
+        digest = hashlib.sha256(raw).hexdigest()
+        bodies[call_body_name(digest, "json")] = raw
+        return digest, len(raw), False
     digest, size = tokenized.whole_digest()
-    if (_observability_dir(pathlib.Path(drive_root)) / "blobs" / f"{call_body_name(digest, 'json')}.gz").exists():
-        return digest, "json", size, False
+    views[digest] = (digest, "json", size, tuple(tokenized.parts))
     task = _call_task(task_id)
     for key, raw in tokenized.parts.items():
-        if key not in parts:
+        if key not in parts and key not in declared:
             bodies[call_body_name(key, "json")] = raw
             parts[key] = {"sha256": key, "kind": "json", "encoding": "gzip", "size": len(raw),
                           **({"task_id": task} if task else {})}
     bodies[call_body_name(digest, "json", shared=True)] = tokenized.skeleton
-    return digest, "json", size, True
+    return digest, size, True
 
 
 def _count_new_parts(stored: set, parts: Dict[str, Dict[str, Any]]) -> None:
@@ -254,8 +267,8 @@ def _count_new_parts(stored: set, parts: Dict[str, Dict[str, Any]]) -> None:
 def write_blob_bytes(drive_root: pathlib.Path, raw: bytes, *, kind: str = "json", task_id: Any = "") -> Dict[str, Any]:
     """Persist exact bytes as a content-addressed body: the one CAS write (``_store_bodies``)."""
     digest = hashlib.sha256(raw).hexdigest()
-    _store_bodies(drive_root, task_id, {call_body_name(digest, kind): raw})
-    return _blob_ref(drive_root, digest, kind, len(raw), task_id)
+    _, loose, _ = _store_bodies(drive_root, task_id, {call_body_name(digest, kind): raw})
+    return _blob_ref(drive_root, digest, kind, len(raw), task_id, stored_loose=loose)
 
 
 def write_blob(drive_root: pathlib.Path, payload: Any, *, kind: str = "json", task_id: Any = "") -> Dict[str, Any]:
@@ -269,25 +282,24 @@ def write_parts(drive_root: pathlib.Path, parts: Dict[str, bytes], *, task_id: A
     tokenizer computed it, in one write (a real task's in one container transaction); bytes stored for the first time
     count as the window's ``new_parts`` (``context_timing.counted``). Returns each part's ref as a manifest lists it;
     no existence proof survives this operation."""
-    if not parts:
-        return {}
     task = _call_task(task_id)
     refs = {digest: {"sha256": digest, "kind": "json", "encoding": "gzip", "size": len(raw),
                      **({"task_id": task} if task else {})} for digest, raw in parts.items()}
-    _count_new_parts(_store_bodies(drive_root, task_id, {call_body_name(digest, "json"): raw
-                                                         for digest, raw in parts.items()}), refs)
+    stored, _, _ = _store_bodies(drive_root, task_id, {call_body_name(digest, "json"): raw for digest, raw in parts.items()})
+    _count_new_parts(stored, refs)
     return refs
 
 
 def write_shared_blob(drive_root: pathlib.Path, payload: Any, parts: Dict[str, Dict[str, Any]], *,
                       task_id: Any = "") -> Dict[str, Any]:
     """``write_blob`` for a request view (``_view_body``): its skeleton and the parts it introduces in one write."""
-    bodies: Dict[str, bytes] = {}
-    added = dict(parts)
-    digest, kind, size, shared = _view_body(drive_root, payload, parts, bodies, task_id)
-    _count_new_parts(_store_bodies(drive_root, task_id, bodies),
-                     {key: ref for key, ref in parts.items() if key not in added})
-    return _blob_ref(drive_root, digest, kind, size, task_id, shared=shared)
+    bodies, added, views = {}, {}, {}
+    digest, size, shared = _view_body(payload, bodies, added, task_id, views, declared=parts)
+    stored, loose, reused = _store_bodies(drive_root, task_id, bodies, views=views.values(), parts=added)
+    ref = _blob_ref(drive_root, digest, "json", size, task_id, shared=shared and digest not in reused, stored_loose=loose)
+    _count_new_parts(stored, added)
+    parts.update(added)
+    return ref
 
 
 #: Record families whose documents are request views: a task's transcript and tool schemas, repeated
@@ -322,18 +334,21 @@ def read_blob_ref(
     raw_bytes: bool = False,
     admit: Callable[[pathlib.Path], None] | None = None,
     task_id: str | None = None,
+    wait_container: bool = False,
+    prefer_loose: bool = False,
 ) -> Any:
-    """Read and verify one content-addressed blob below this drive root (loose, else its
-    evidence pack; retained child roots the ref names are tried the same way). Only a bounded
-    read (``max_bytes``) accepts a ref without a recorded size; ``raw_bytes`` returns the bytes.
-    ``admit`` sees every physical file before it is opened (``evidence_packs.blob_bytes``);
-    ``task_id``, the owning task when the caller knows it, is the reader's cost hint."""
+    """Read and verify a content-addressed blob in task containers, loose files or packs.
+    Retained child roots named by the ref are considered too. Only ``max_bytes`` allows a ref without
+    a recorded size; ``raw_bytes`` returns verified bytes. ``admit`` sees each physical file before
+    it is opened. ``prefer_loose`` chooses loose files first for admitted task reads;
+    ``wait_container`` takes precedence and opts into a bounded first container read."""
     from ouroboros.evidence_packs import blob_bytes, blob_ref_fields
 
     _sha256, kind, size = blob_ref_fields(ref)
     if size < 0 and max_bytes is None:
         raise ValueError("observability blob ref has no valid size")
-    raw = blob_bytes(drive_root, ref, expected_kind=expected_kind, max_bytes=max_bytes, admit=admit, task_id=task_id)
+    raw = blob_bytes(drive_root, ref, expected_kind=expected_kind, max_bytes=max_bytes, admit=admit, task_id=task_id,
+                     prefer_loose=prefer_loose, **({"wait_container": True} if wait_container else {}))
     if raw_bytes:
         return raw
     return json.loads(raw.decode("utf-8")) if kind == "json" else raw.decode("utf-8", errors="replace")
@@ -347,6 +362,8 @@ def container_blob_bytes(
     max_bytes: int | None = None,
     admit: Callable[[pathlib.Path], None] | None = None,
     task_id: str | None = None,
+    _skeleton_out: list[bytes] | None = None,
+    _confine_loose: bool = False,
 ) -> Optional[bytes]:
     """The verified bytes of a body held in its task's private call container at ``root``, or ``None`` when there is
     no such container or row. The task is ``task_id``, else the ref's own ``task_id``. ``admit`` sees the container
@@ -355,7 +372,7 @@ def container_blob_bytes(
     file. A request view's skeleton is spliced with its parts read from the same container, in one read; a part the
     container lacks is read loose or packed (``evidence_packs.blob_bytes`` without the task: this container is not
     opened again; a walk's part cache answers a part it already read), and one nothing holds raises
-    ``FileNotFoundError``."""
+    ``FileNotFoundError``. ``_skeleton_out`` receives the actual skeleton only after the whole verifies."""
     from ouroboros import task_source_store as tss
     from ouroboros.evidence_packs import EvidenceCorrupt, blob_ref_fields, shared_part_reader
     from ouroboros.shared_values import splice_chunks
@@ -370,6 +387,10 @@ def container_blob_bytes(
         return None
     container = tss.call_container_path(root, task)
     if admit is not None:
+        try:
+            container.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         admit(container)
     with tss._ro_conn(root, task, container, txn=True) as (conn, _path, _rel):
         if conn is None:
@@ -384,11 +405,12 @@ def container_blob_bytes(
             except ValueError as exc:
                 raise EvidenceCorrupt(f"evidence_corrupt: call body {name} failed verification") from exc
 
-        raw = row(call_body_name(sha256, kind), max_bytes)
+        raw, skeleton = row(call_body_name(sha256, kind), max_bytes), None
         if raw is None and kind == "json":
             skeleton = row(call_body_name(sha256, kind, shared=True), None)
             if skeleton is not None:
-                fallback = shared_part_reader(root, max_bytes=max_bytes, admit=admit, task_id=task, inside_container=True)
+                fallback = shared_part_reader(root, max_bytes=max_bytes, admit=admit, task_id=task,
+                                              inside_container=True, _confine_loose=_confine_loose)
 
                 def part(digest: str) -> bytes:
                     found = row(call_body_name(digest, "json"), max_bytes)
@@ -399,6 +421,8 @@ def container_blob_bytes(
         return None
     if size not in (-1, len(raw)) or hashlib.sha256(raw).hexdigest() != sha256:
         raise EvidenceCorrupt("evidence_corrupt: observability blob ref failed size or sha256 verification")
+    if _skeleton_out is not None and skeleton is not None:
+        _skeleton_out.append(skeleton)
     return raw
 
 
@@ -448,7 +472,6 @@ def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict
     differing one replaced; no row is deleted; a container that cannot be read or written is recorded in
     ``report["skipped_containers"]`` and the rest go on. A ``CURRENT`` body reads the containers: nothing is written."""
     from ouroboros import task_source_export as tse, task_source_store as tss
-    from ouroboros.evidence_packs import read_loose_gzip
 
     if target_kind == tse.CURRENT:
         return
@@ -468,17 +491,14 @@ def export_call_bodies_for_older_body(drive: Any, target_kind: str, report: Dict
             for row in tss.list_sources(drive, task, category=tss.OBSERVABILITY_BLOB_CATEGORY,
                                         container_path=container):
                 raw = tss.get_source_bytes(drive, task, row["path"], container_path=container)
+                if raw is None:
+                    continue
                 target = _observability_root(drive) / "blobs" / f"{row['path']}.gz"
                 target.parent.mkdir(exist_ok=True)
                 _chmod_private_dir(target.parent)
-                try:
-                    if raw is None or read_loose_gzip(target) == raw:
-                        continue
-                except (OSError, EOFError, zlib.error):
-                    pass  # absent or damaged: written below
-                _publish_blob_file(target, raw, keep=False)
-                report["call_bodies"] = report.get("call_bodies", 0) + 1
-                report["bytes"] = report.get("bytes", 0) + len(raw)
+                if _publish_blob_file(target, raw):
+                    report["call_bodies"] = report.get("call_bodies", 0) + 1
+                    report["bytes"] = report.get("bytes", 0) + len(raw)
         except (sqlite3.Error, OSError, ValueError) as exc:
             report.setdefault("skipped_containers", []).append(tse._skip_record(task, container, exc))
 
@@ -493,20 +513,20 @@ def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path, task_
     """
     base = pathlib.Path(drive_root)
     root = _observability_dir(base)
+    local = root.joinpath(relative)
     original = pathlib.Path(str(ref.get("path") or ""))
+    suffix = (OBSERVABILITY_DIR, *relative.parts)
     try:
         path = original.resolve(strict=True)
     except FileNotFoundError:
-        suffix = (OBSERVABILITY_DIR, *relative.parts)
         if not original.is_absolute() or original.parts[-len(suffix):] != suffix:
             raise ValueError("observability ref points outside its drive")
-        path = (root / relative).resolve(strict=True)
+        path = local.resolve(strict=True)
     try:
         path.relative_to(root)
     except ValueError as exc:
         from ouroboros.source_retention import retained_child_root
 
-        suffix = (OBSERVABILITY_DIR, *relative.parts)
         if path.parts[-len(suffix):] != suffix:
             raise ValueError("observability ref points outside its drive") from exc
         child = pathlib.Path(*path.parts[:-len(suffix)])
@@ -515,7 +535,6 @@ def _ref_path(drive_root: pathlib.Path, ref: dict, relative: pathlib.Path, task_
             # A captured old locator may name a retired reader root. Only an
             # already-held exact CAS object may resolve it locally; never read
             # the foreign path. Manifest versions have their own digest reader.
-            local = root / relative
             if relative.parts[0] != "blobs" or not local.is_file():
                 raise ValueError("observability ref points outside its drive") from exc
             path = local
@@ -546,17 +565,14 @@ def read_call_manifest_ref(
     max_bytes: int | None = None,
     call_types: Tuple[str, ...] | None = None,
     with_raw: bool = False,
+    prefer_loose: bool = False,
+    loose_only: bool = False,
 ) -> dict | tuple[bytes, dict]:
     """Read one exact task/call manifest, including a retired store alias.
 
-    Existing callers retain the historical unbounded/no-admission default.
-    Source-facing readers can additionally bound every physical read, apply
-    their own resource admission before a loose file or pack is opened, and
-    constrain the decoded call family.  An admission refusal propagates and is
-    never reinterpreted as a missing placement; only ``admit``'s own refusal leaves
-    as ``PermissionError``, while the file system's (EACCES) is a read that failed
-    now, a plain ``OSError`` naming no path. Retention can also take the exact
-    verified bytes with the decoded value, without a second read or reserialization.
+    Admission checks logical version addresses and physical copies; its refusals propagate. Filesystem EACCES
+    becomes a path-free OSError. ``loose_only`` skips version lookup; ``prefer_loose`` orders it. Reads can be
+    byte/family-bounded; ``with_raw`` also returns verified bytes without rereading or reserialization.
     """
     call_id = str(ref.get("call_id") or "")
     # System scopes (system:ui_translation, system:update_letter) use the
@@ -573,16 +589,15 @@ def read_call_manifest_ref(
     def admitted(target: pathlib.Path) -> None:  # marks admit's own refusal, here and in the version fallback
         nonlocal admission_refused
         try:
-            admit(target)
+            if admit is not None:
+                admit(target)
         except PermissionError:
             admission_refused = True
             raise
 
-    checked = None if admit is None else admitted
     try:
         path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json", str(task_id))
-        if checked is not None:
-            checked(path)
+        admitted(path)
         if max_bytes is None:
             raw = path.read_bytes()
         else:
@@ -593,16 +608,18 @@ def read_call_manifest_ref(
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             raise ValueError("observability call manifest ref failed sha256 verification")
     except (OSError, ValueError) as original_error:
-        if admission_refused:
+        if admission_refused or loose_only:
+            if not admission_refused and isinstance(original_error, PermissionError):
+                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
             raise
         from ouroboros.evidence_packs import blob_bytes
         from ouroboros.source_retention import manifest_version_ref
 
+        version = manifest_version_ref(pathlib.Path(drive_root), expected_sha)
+        admitted(pathlib.Path(version["path"]))
         try:
-            raw = blob_bytes(
-                pathlib.Path(drive_root), manifest_version_ref(pathlib.Path(drive_root), expected_sha),
-                expected_kind="txt", max_bytes=max_bytes, admit=checked, task_id=str(task_id),
-            )
+            raw = blob_bytes(drive_root, version, expected_kind="txt", max_bytes=max_bytes, task_id=str(task_id),
+                             admit=admitted if admit is not None else None, prefer_loose=prefer_loose)
         except PermissionError as exc:
             if admission_refused:
                 raise
@@ -908,12 +925,6 @@ def _rewrite_service_payload(
     return _rewrite_child_ref_tree(rewritten, parent_root, child_root, task_id, state, carrier=carrier)
 
 
-def _task_artifact_dir(root: pathlib.Path, task_id: str, *, create: bool) -> pathlib.Path:
-    from ouroboros.artifacts import task_artifact_dir_path
-
-    return task_artifact_dir_path(root, task_id, create=create)
-
-
 def _rewrite_child_ref_tree(
     value: Any,
     parent_root: pathlib.Path,
@@ -1081,8 +1092,8 @@ def call_manifest_path(drive_root: pathlib.Path, task_id: str, call_id: str) -> 
     return call_manifest_directory(drive_root, task_id) / f"{safe_call}.json"
 
 
-def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str) -> tuple:
-    """Verify a call's CAS body and restore an omitted identical send history."""
+def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str, wait_container: bool = False) -> tuple:
+    """Verify a call's body and restore equal send history; opt in to waiting only for container writes."""
     path = call_manifest_path(drive_root, task_id, call_id)
     if not path.exists():
         from ouroboros.source_retention import retained_task_roots
@@ -1094,8 +1105,10 @@ def read_call_payload(drive_root: pathlib.Path, *, task_id: str, call_id: str) -
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or manifest.get("task_id") != task_id or manifest.get("call_id") != call_id:
         raise ValueError("observability call identity mismatch")
+    full_ref = manifest.get("full_payload_ref")
+    wait = wait_container and isinstance(full_ref, dict) and type(size := full_ref.get("compressed_size")) is int and size == 0
     try:
-        payload = read_blob_ref(drive_root, manifest.get("full_payload_ref"), task_id=task_id)
+        payload = read_blob_ref(drive_root, full_ref, task_id=task_id, **({"wait_container": True} if wait else {}))
     except FileNotFoundError as exc:
         exc.call_manifest_present = True  # the body's absence must not be mistaken for this call's absence
         raise
@@ -1223,43 +1236,37 @@ def persist_call(
     """
 
     from ouroboros.anthropic_native_custody import observability_custody_projection
-    from ouroboros.context_timing import timed
+    from ouroboros.context_timing import round_section, timed
 
     shared = call_type in SHARED_ELEMENT_CALL_TYPES
     listed, facts = task_parts(drive_root, task_id)
     public = observability_custody_projection(payload)
     redacted = timed(f"{call_type}.redact", lambda: redact_call_record(public) if call_type in TOOL_CALL_TYPES
                      else redact_projection(public, facts=facts if shared else None))
-    effective_keep_raw = keep_raw
-    if effective_keep_raw is None:
-        effective_keep_raw = (
-            (os.environ.get("OUROBOROS_OBSERVABILITY_KEEP_RAW") or "").strip().lower()
-            in ("1", "true", "yes", "on")
-        )
+    effective_keep_raw = keep_raw if keep_raw is not None else (
+        os.environ.get("OUROBOROS_OBSERVABILITY_KEEP_RAW", "").strip().lower() in ("1", "true", "yes", "on"))
     # A request view stores each element once; a public view names only public parts, because its
     # parts are the bytes of the redacted value (an element redaction changes is a different part).
     parts: Dict[str, Dict[str, Any]] = {}
-    bodies: Dict[str, bytes] = {}
-
-    def body(value: Any) -> Tuple[str, str, int, bool]:
-        if shared:
-            return _view_body(drive_root, value, parts, bodies, task_id)
-        return _whole_body(value, "json", bodies)
 
     def store() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        if effective_keep_raw:
-            full, projection = body(payload), body(redacted.value)
-        else:
-            # One redacted blob is BOTH the authoritative payload and the projection —
-            # no raw secret on disk, no duplicate write.
-            full = projection = body(redacted.value)
-        _count_new_parts(_store_bodies(drive_root, task_id, bodies, source_id=str(call_id or "")), parts)
-        return (_blob_ref(drive_root, *full[:3], task_id, shared=full[3]),
-                _blob_ref(drive_root, *projection[:3], task_id, shared=projection[3]))
+        bodies, views = {}, {} if shared else None
+        full = _view_body(payload if effective_keep_raw else redacted.value, bodies, parts, task_id, views)
+        projection = _view_body(redacted.value, bodies, parts, task_id, views) if effective_keep_raw else full
+        stored, loose, reused = _store_bodies(drive_root, task_id, bodies, source_id=str(call_id or ""),
+                                             views=views.values() if views else (), parts=parts, section=round_section)
+        _count_new_parts(stored, parts)
+
+        def ref(body):
+            digest, size, is_shared = body
+            return _blob_ref(drive_root, digest, "json", size, task_id,
+                             shared=is_shared and digest not in reused, stored_loose=loose)
+
+        full_ref = ref(full)
+        return full_ref, ref(projection) if projection != full else full_ref
 
     full_ref, projection_ref = timed(f"{call_type}.blobs", store)
-    if not effective_keep_raw:
-        projection_ref = full_ref
+    redaction = redacted.manifest()
     full_redacted = not effective_keep_raw
     new_parts = [ref for digest, ref in parts.items() if digest not in listed]
     manifest_ref = write_call_manifest(
@@ -1275,7 +1282,7 @@ def persist_call(
                 if effective_keep_raw else "redacted_projection_cas"
             ),
             "redacted_projection_ref": projection_ref,
-            "redaction": redacted.manifest(),
+            "redaction": redaction,
             # The parts this task's views use that no earlier manifest of this process listed: the
             # packer and the keep-set reach a part through any manifest of the task.
             **({"shared_parts": new_parts} if new_parts else {}),
@@ -1289,7 +1296,7 @@ def persist_call(
         "redacted_projection_ref": projection_ref,
         "full_payload_redacted": full_redacted,
         "manifest_ref": manifest_ref,
-        "redaction": redacted.manifest(),
+        "redaction": redaction,
     }
 
 

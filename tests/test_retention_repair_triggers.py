@@ -10,7 +10,7 @@ from ouroboros import (
 )
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._legacy_packs import as_an_earlier_body_wrote_it
-from tests._store_shared import result_signature
+from tests._store_shared import remove_store_tree, result_signature
 from tests._source_store_helpers import delete_source
 
 
@@ -176,6 +176,633 @@ def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_fil
         assert rows and any((parent / "observability/blobs").iterdir())
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
     _parent_reads_every_body(parent, task, payloads)
+
+
+@pytest.mark.parametrize("backing", ["container", "loose", "pack", "unindexed-pack"])
+def test_promotion_copies_the_body_that_verified_rather_than_its_damaged_namesake(tmp_path, monkeypatch, backing):
+    from ouroboros import task_source_store as tss
+    from tests import _legacy_packs as legacy
+    from tests._packed_read_probe import release_pack_readers
+
+    parent, task = tmp_path / "canonical", "verified-origin"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"tool": "read_file", "result": "the exact body Ω"}
+    ref = observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call",
+                                     payload=payload)["redacted_projection_ref"]
+    exact = observability.read_blob_ref(child, ref, raw_bytes=True)
+    loose = Path(ref["path"])
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    damaged = b'{"another": "body"}'
+    if backing in {"pack", "unindexed-pack"}:
+        assert ref["task_id"] == task
+        legacy.as_an_earlier_body_wrote_it(child)
+        pack, sidecar = legacy.write_pack(child, task, 1, [legacy.member(exact)])
+        if backing == "pack":
+            legacy.index(child, pack, sidecar)
+    where = tss.call_container_path(child, task)
+    if backing == "loose":
+        tss.put_sources(child, task, [{"path": observability.call_body_name(ref["sha256"], "json"),
+                                       "data": damaged, "category": tss.OBSERVABILITY_BLOB_CATEGORY, "source_id": ""}],
+                        container_path=where)
+    loose.write_bytes(gzip.compress(exact if backing == "loose" else damaged))
+
+    promoted = {"timeout_repeat": {"first": ref}}
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", trace_refs=promoted)
+    reading, reads, readback = False, [], []
+    real_read = source_retention.RetentionWalk._read_source
+
+    def read(walk, node):
+        nonlocal reading
+        reading = node["ref"].get("sha256") == ref["sha256"]
+        try:
+            if reading:
+                reads.append(node["carrier"])
+            return real_read(walk, node)
+        finally:
+            reading = False
+
+    store, promote = observability._store_bodies, source_retention.RetentionWalk._blob
+
+    def stored(root, task_id, bodies, **kwargs):
+        nonlocal reading
+        result = store(root, task_id, bodies, **kwargs)
+        if root == parent and observability.call_body_name(ref["sha256"], "json") in bodies:
+            readback.append(True)
+            reading = True  # include the read-back in the invariant, not the initial parent lookup
+        return result
+
+    def promote_and_reset(walk, node, data):
+        nonlocal reading
+        try:
+            return promote(walk, node, data)
+        finally:
+            reading = False
+
+    def reject_lookup(operation):
+        def check(path, *args, **kwargs):
+            if reading and any(Path(path).is_relative_to(root / "observability" / "blobs") for root in (parent, child)):
+                pytest.fail(f"successful child-container read touched a legacy path: {path}")
+            return operation(path, *args, **kwargs)
+        return check
+
+    with monkeypatch.context() as observe:
+        if backing == "container":
+            observe.setattr(source_retention.RetentionWalk, "_read_source", read)
+            observe.setattr(source_retention.RetentionWalk, "_blob", promote_and_reset)
+            observe.setattr(observability, "_store_bodies", stored)
+            for op in ("exists", "is_file", "stat", "lstat", "resolve", "open"):
+                observe.setattr(Path, op, reject_lookup(getattr(Path, op)))
+            observe.setattr(gzip, "open", reject_lookup(gzip.open))
+        headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+        report = observability.retry_pending_child_ref_promotions(parent)
+    assert report["completed"] == [task], load_task_result(parent, task)["child_ref_promotion"]
+    result = load_task_result(parent, task)["trace_refs"]["timeout_repeat"]["first"]
+    canonical = Path(result["path"])
+    assert canonical.parent == parent / "observability" / "blobs"
+    if backing != "loose":
+        if backing == "container":
+            assert reads and readback, "the observed source read and destination write must actually have run"
+        assert result["compressed_size"] == 0 and not canonical.exists()
+        assert observability.container_blob_bytes(parent, result) == exact
+    else:
+        assert observability.container_blob_bytes(parent, result) is None
+        assert result["compressed_size"] == canonical.stat().st_size
+        assert gzip.decompress(canonical.read_bytes()) == exact
+    if backing in {"pack", "unindexed-pack"}:
+        assert result["task_id"] == task
+        with pytest.raises(FileNotFoundError):
+            observability.read_blob_ref(parent, {**result, "task_id": ""})
+        assert release_pack_readers(child) == 1  # permit the child directory move on Windows
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    assert observability.read_blob_ref(parent, {**result, "path": ""}, raw_bytes=True) == exact
+    assert observability.read_call_payload(parent, task_id=task, call_id="call")[1] == payload
+
+
+@pytest.mark.parametrize("case", ["tagged-whole", "tagged-response", "legacy-own-response", "legacy-row", "manifest-part"])
+def test_retention_preserves_whole_fallback_without_publishing_scoped_legacy_or_archive_parts(tmp_path, monkeypatch, case):
+    import errno
+
+    from ouroboros import evidence_packs as packs, task_source_store as tss
+    from tests import _legacy_packs as legacy
+    from tests._packed_read_probe import count_packed_reads, release_pack_readers
+
+    parent, task = tmp_path / "canonical", "scope-of-fallback"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"content": "the exact body or message part"}
+    raw = observability._json_bytes(payload)
+    evidence = legacy.member(raw)
+    name = observability.call_body_name(evidence["sha256"], "json")
+    response = case.endswith("response")
+    fallback = case.startswith("tagged-")
+    pack = None
+    if case == "legacy-row":
+        observability.write_blob(child, payload, task_id=task)
+    else:
+        # An answering index without this entry distinguishes a taskless miss from an unknown placement.
+        legacy.index(child, *legacy.write_pack(child, "earlier", 1, [legacy.member(b"{}")]))
+        pack, _ = legacy.write_pack(child, task, 1, [evidence])
+    tag = "" if case.startswith("legacy-") else task
+    ref = observability._blob_ref(child, evidence["sha256"], "json", len(raw), tag)
+    bare = {**ref, "task_id": "", "path": ""}
+    with pytest.raises(FileNotFoundError):
+        packs.blob_bytes(child, bare)
+
+    manifest = None
+    if case == "manifest-part":
+        # An exact whole can already answer: the manifest's declared part must survive independently.
+        body = observability.write_blob(child, {"messages": [payload]}, task_id=task)
+        declared = {key: ref[key] for key in ("sha256", "kind", "size", "encoding", "task_id")}
+        manifest = observability.write_call_manifest(child, task_id=task, call_id="view", manifest={
+            "call_type": "llm_request", "full_payload_ref": body, "shared_parts": [declared],
+        })
+        trace = {}
+    else:
+        trace = {"response": ref, "llm_call_refs": [{"response_ref": ref}]} if response else {
+            "timeout_repeat": {"first": ref},
+        }
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", trace_refs=trace)
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    attempts, put = [], tss.put_sources
+
+    def refuse(where, owner, rows, **kwargs):
+        if where == parent and any(row["path"] == name for row in rows):
+            attempts.append(owner)
+            raise OSError(errno.ENOSPC, "fixture: call container refused the body")
+        return put(where, owner, rows, **kwargs)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(tss, "put_sources", refuse)
+        packed_reads = count_packed_reads(denied)
+        report = observability.retry_pending_child_ref_promotions(parent)
+    assert attempts == [task]
+    if pack is not None:
+        assert packed_reads[(pack.name, 0)] == 1, packed_reads
+
+    canonical = parent / "observability" / "blobs" / f"{name}.gz"
+    kept = load_task_result(parent, task)
+    state = kept["child_ref_promotion"]
+    assert not state["unavailable_refs"], state
+    if fallback:
+        assert report["completed"] == [task] and state["status"] == "complete" and not state["pending_refs"], state
+        assert gzip.decompress(canonical.read_bytes()) == raw
+    else:
+        assert report["pending"] == [task] and state["status"] == "incomplete", state
+        assert any(row.get("sha256") == ref["sha256"] and "call container refused the body" in row["reason"]
+                   for row in state["pending_refs"]), state
+        if manifest is None:
+            assert kept["trace_refs"] == trace
+        assert not canonical.exists()
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(parent, bare)
+        settled = task_custody.settle_child_drive(parent, task, child, live=lambda _: False)
+        assert (settled["status"], settled["reason"]) == ("retained", "child_refs_pending"), settled
+        assert child.exists()
+        assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+        kept = load_task_result(parent, task)
+
+    release_pack_readers(child)
+    assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
+    if manifest is not None:
+        saved = observability.read_call_manifest_ref(parent, manifest, task_id=task)
+        promoted, = saved["shared_parts"]
+        assert promoted == declared
+        assert observability.read_call_payload(parent, task_id=task, call_id="view")[1]["messages"] == [payload]
+    elif response:
+        promoted = kept["trace_refs"]["response"]
+        assert kept["trace_refs"]["llm_call_refs"][0]["response_ref"] == promoted
+    else:
+        promoted = kept["trace_refs"]["timeout_repeat"]["first"]
+    assert promoted["task_id"] == task and promoted["sha256"] == ref["sha256"]
+    assert observability.read_blob_ref(parent, promoted, raw_bytes=True) == raw
+    assert observability.read_blob_ref(parent, ref, task_id=task, raw_bytes=True) == raw
+    if fallback:
+        assert promoted["compressed_size"] == canonical.stat().st_size > 0
+        assert observability.container_blob_bytes(parent, promoted) is None
+    else:
+        assert observability.container_blob_bytes(parent, promoted) == raw and not canonical.exists()
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(parent, bare)
+
+
+@pytest.mark.parametrize("case", ["indexed", "index-row-withdrawn", "stop-after-proof"])
+def test_tagged_manifest_part_uses_loose_after_private_write_refusal_only_on_fresh_child_index_proof(
+    tmp_path, monkeypatch, case,
+):
+    import errno
+
+    from ouroboros import evidence_packs as packs, store_access, task_source_store as tss
+    from tests import _legacy_packs as legacy
+    from tests._packed_read_probe import count_packed_reads, release_pack_readers
+
+    parent, task = tmp_path / "canonical", "shared-child-pack"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    exact = observability._json_bytes({"content": "one packed declared part"})
+    member = legacy.member(exact)
+    part = {"sha256": member["sha256"], "kind": "json", "size": len(exact), "task_id": task, "encoding": "gzip"}
+    name = observability.call_body_name(part["sha256"], "json")
+    pack, sidecar = legacy.write_pack(child, task, 1, [member])
+    legacy.index(child, pack, sidecar)  # same member is selected by own-sidecar and by taskless index
+    manifest = observability.write_call_manifest(child, task_id=task, call_id="view", manifest={
+        "call_type": "llm_request", "shared_parts": [part],
+        "full_payload_ref": observability.write_blob(child, {"existing": "independent whole"}, task_id=task),
+    })
+    bare = {**part, "task_id": ""}
+    destination = parent / "observability" / "blobs" / f"{name}.gz"
+    assert not (child / "observability" / "blobs" / destination.name).exists()
+    attempts, probes, proofs = [], [], []
+    put, placements, read_taskless = tss.put_sources, packs._placements, source_retention.read_taskless_blob
+
+    def refuse(root, owner, rows, **kwargs):
+        if root == parent and any(row["path"] == name for row in rows):
+            attempts.append(owner)
+            if case == "index-row-withdrawn":
+                with packs.open_index(child, write=True) as conn:
+                    conn.execute("DELETE FROM members WHERE sha256 = ?", (part["sha256"],))
+            raise OSError(errno.ENOSPC, "fixture: destination refused private part")
+        return put(root, owner, rows, **kwargs)
+
+    def locate(root, **kwargs):
+        if root == child and kwargs.get("sha256") == part["sha256"] and kwargs.get("seek"):
+            assert attempts == [task], "do not probe the index for taskless reach before a private write fails"
+            assert not kwargs.get("task_id") and store_access.bounded_wait(30) == 0
+            probes.append(root)
+        return placements(root, **kwargs)
+
+    def prove(*args, **kwargs):
+        result = read_taskless(*args, **kwargs)
+        if result is not None and args[0] == child and args[2].get("sha256") == part["sha256"]:
+            assert result[0] == exact and result[1][3]
+            proofs.append(result[1][0])
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tss, "put_sources", refuse)
+        fault.setattr(packs, "_placements", locate)
+        fault.setattr(source_retention, "read_taskless_blob", prove)
+        reads = count_packed_reads(fault)
+        try:
+            with task_custody.publication_fence(lambda: case == "stop-after-proof" and bool(proofs)):
+                if case == "stop-after-proof":
+                    with pytest.raises(task_custody.PublicationClosed):
+                        observability.promote_child_task_refs(parent, child, task, {})
+                else:
+                    _, state = observability.promote_child_task_refs(parent, child, task, {})
+            assert attempts == [task] and probes == [child]
+            assert proofs == ([] if case == "index-row-withdrawn" else [child])
+            assert reads[(pack.name, 0)] == 1, reads  # the selected member's same descriptor stamp avoids a second decode
+        finally:
+            release_pack_readers(child)
+
+    if case == "indexed":
+        assert state["status"] == "complete" and state["call_inventory_preserved"], state
+        assert not state["pending_refs"] and not state["unavailable_refs"], state
+        remove_store_tree(child)
+        assert gzip.decompress(destination.read_bytes()) == packs.blob_bytes(parent, bare) == exact
+        assert observability.read_call_manifest_ref(parent, manifest, task_id=task)["shared_parts"] == [part]
+    else:
+        assert child.exists() and not destination.exists()
+        if case == "index-row-withdrawn":
+            assert state["status"] == "incomplete" and not state["call_inventory_preserved"], state
+            assert not state["unavailable_refs"] and any(
+                row.get("sha256") == part["sha256"] and "fixture: destination refused private part" in row["reason"]
+                for row in state["pending_refs"]
+            ), state
+
+
+@pytest.mark.parametrize("taskless", [False, True])
+def test_legacy_shared_promotion_preserves_the_parts_read_scope(tmp_path, taskless):
+    from ouroboros import evidence_packs as packs, task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "legacy-view"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"messages": [{"role": "user", "content": "Scope witness"}]}
+    parts = {}
+    ref = observability.write_shared_blob(child, payload, parts, task_id="" if taskless else task)
+    part, = parts.values()
+    exact = observability.read_blob_ref(child, ref, raw_bytes=True)
+    if taskless:
+        # A private duplicate in each root is insufficient evidence of taskless reach at the destination.
+        raw_part = observability._json_bytes(payload["messages"][0])
+        for root in (child, parent):
+            assert observability.write_blob_bytes(root, raw_part, task_id=task)["sha256"] == part["sha256"]
+        old = packs.shared_placement_path(parent, ref["sha256"])
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_bytes(packs.shared_placement_path(child, ref["sha256"]).read_bytes())
+        manifest = observability.write_call_manifest(child, task_id=task, call_id="legacy", manifest={
+            "call_type": "llm_request", "full_payload_ref": ref, "redacted_projection_ref": ref})
+    else:
+        # An old loose skeleton still uses the private child container for its separately stored part.
+        name = observability.call_body_name(ref["sha256"], "json", shared=True)
+        container = tss.call_container_path(child, task)
+        skeleton = tss.get_source_bytes(child, task, name, container_path=container)
+        path = packs.shared_placement_path(child, ref["sha256"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(gzip.compress(skeleton))
+        assert delete_source(child, task, name, container_path=container)
+
+    fields, state = observability.promote_child_task_refs(parent, child, task,
+                                                          {"trace_refs": {"timeout_repeat": {"first": ref}}})
+    assert state["status"] == "complete", state
+    result = fields["trace_refs"]["timeout_repeat"]["first"]
+    remove_store_tree(child)
+    assert observability.read_blob_ref(parent, {**result, "path": ""}, raw_bytes=True) == exact
+    direct = {**part, "path": "", "task_id": ""}
+    if taskless:
+        assert not result.get("task_id")
+        original = observability.read_call_manifest_ref(parent, manifest, task_id=task)["full_payload_ref"]
+        assert original == ref and observability.read_blob_ref(parent, original, raw_bytes=True) == exact
+        assert observability.read_blob_ref(parent, direct) == payload["messages"][0]
+    else:
+        with pytest.raises(FileNotFoundError):
+            observability.read_blob_ref(parent, direct)
+        assert observability.read_blob_ref(parent, {**direct, "task_id": task}) == payload["messages"][0]
+
+
+@pytest.mark.parametrize("duplicate_at", ["child", "parent", "none"])
+@pytest.mark.parametrize("legacy_layout", ["whole", "shared"])
+def test_private_container_duplicate_preserves_the_exact_legacy_manifest_scope(tmp_path, duplicate_at, legacy_layout):
+    parent, task = tmp_path / "canonical", "old-manifest"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"messages": [{"role": "user", "content": "exact legacy body"}]}
+    ref = (observability.write_shared_blob(child, payload, {}) if legacy_layout == "shared"
+           else observability.write_blob(child, payload))
+    manifest = observability.write_call_manifest(child, task_id=task, call_id="old", manifest={
+        "call_type": "llm_request", "full_payload_ref": ref, "redacted_projection_ref": ref})
+    before, _ = observability.read_call_manifest_ref(child, manifest, task_id=task, with_raw=True)
+    exact = observability.read_blob_ref(child, ref, raw_bytes=True)
+    native = None
+    if duplicate_at == "parent":  # a native manifest at the same call slot must not be overwritten
+        native = observability.persist_call(parent, task_id=task, call_id="old", call_type="tool_call",
+                                            payload={"result": "different native call"})["manifest_ref"]
+    if duplicate_at != "none":
+        root = child if duplicate_at == "child" else parent
+        private = (observability.write_blob(root, payload, task_id=task) if legacy_layout == "shared"
+                   else observability.write_shared_blob(root, payload, {}, task_id=task))
+        assert observability.container_blob_bytes(root, private) == exact
+        assert private["sha256"] == ref["sha256"] and "task_id" not in ref
+
+    fields, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": ref}}})
+    assert state["status"] == "complete", state
+    remove_store_tree(child)
+    actual, original = observability.read_call_manifest_ref(parent, manifest, task_id=task, with_raw=True)
+    assert actual == before and original["full_payload_ref"] == ref
+    rewritten = fields["trace_refs"]["timeout_repeat"]["first"]
+    for carried in (original["full_payload_ref"], original["redacted_projection_ref"], rewritten):
+        assert "task_id" not in carried
+        assert observability.read_blob_ref(parent, carried, raw_bytes=True) == exact
+    if native is not None:
+        live, body, _ = observability.read_call_payload(parent, task_id=task, call_id="old")
+        assert live["call_type"] == "tool_call" and body["result"] == "different native call"
+        assert observability.read_call_manifest_ref(parent, native, task_id=task) == live
+
+
+def test_own_pack_proof_does_not_replace_the_indexed_legacy_copy(tmp_path):
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
+    from tests._packed_read_probe import release_pack_readers
+
+    parent, task = tmp_path / "canonical", "old-packed"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"result": "old indexed bytes"}
+    ref = observability.write_blob(child, payload)
+    private = observability.write_blob(child, {"result": "private row alongside the archive"}, task_id=task)
+    given_private = {**private, "task_id": ""}
+    exact = observability.read_blob_ref(child, ref, raw_bytes=True)
+    manifest = observability.write_call_manifest(child, task_id=task, call_id="old", manifest={
+        "call_type": "tool_call", "full_payload_ref": ref, "redacted_projection_ref": ref})
+    legacy.index(parent, *legacy.write_pack(parent, "unrelated", 1, [legacy.member(b"{}")]))
+    legacy.write_pack(parent, task, 1, [legacy.member(exact)])  # only a named lookup sees the parent's copy
+    legacy.index(child, *legacy.write_pack(child, "earlier", 1, [legacy.member(exact)]))
+    Path(ref["path"]).unlink()
+    with pytest.raises(FileNotFoundError):
+        packs.blob_bytes(parent, {**ref, "path": ""})
+    assert packs.blob_bytes(parent, {**ref, "path": ""}, task_id=task) == exact
+
+    fields, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": ref, "repeat": given_private}}})
+    assert state["status"] == "complete", state
+    assert release_pack_readers(child) == 1
+    release_pack_readers(parent)
+    remove_store_tree(child)
+    original = observability.read_call_manifest_ref(parent, manifest, task_id=task)["full_payload_ref"]
+    retained = fields["trace_refs"]["timeout_repeat"]
+    assert original == ref and "task_id" not in retained["first"]
+    assert observability.read_blob_ref(parent, original) == observability.read_blob_ref(parent, retained["first"]) == payload
+    assert retained["repeat"]["task_id"] == task
+    assert observability.read_blob_ref(parent, retained["repeat"]) == {"result": "private row alongside the archive"}
+    with pytest.raises(FileNotFoundError):
+        observability.read_blob_ref(parent, given_private)
+
+
+@pytest.mark.parametrize("case", ["exact-readback", "private-write-refused", "indexed-own", "indexed-own-declared"])
+def test_exported_child_sqlite_view_carries_only_the_parent_own_only_part(tmp_path, monkeypatch, case):
+    import errno
+
+    from ouroboros import evidence_packs as packs, task_source_export as tse, task_source_store as tss
+    from tests import _legacy_packs as legacy
+    from tests._packed_read_probe import count_packed_reads, release_pack_readers
+
+    parent, task = tmp_path / "canonical", "exported-mixed-view"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    messages = [{"content": text} for text in ("own sidecar", "shared index", "direct private row")]
+    payload = {"messages": messages}
+    only_own, indexed, direct = [legacy.member(observability._json_bytes(message)) for message in messages]
+    legacy.index(parent, *legacy.write_pack(parent, "other", 1, [indexed]))
+    pack, sidecar = legacy.write_pack(parent, task, 1, [only_own])
+    indexed_own = case in {"indexed-own", "indexed-own-declared"}
+    if indexed_own:
+        legacy.index(parent, pack, sidecar)  # same physical member, reachable through either lookup
+    observability.write_blob(parent, messages[2], task_id=task)
+    parts = {}
+    ref = observability.write_shared_blob(child, payload, parts, task_id=task)
+    manifest = observability.write_call_manifest(child, task_id=task, call_id="exported", manifest={
+        "call_type": "llm_request", "full_payload_ref": ref,
+        "shared_parts": [] if case == "indexed-own" else [parts[only_own["sha256"]]],
+    })
+    report = {}
+    observability.export_call_bodies_for_older_body(child, tse.STEP_1, report)
+    assert report["call_bodies"] == 4 and "skipped_containers" not in report
+    assert packs.shared_placement_path(child, ref["sha256"]).is_file()
+    part = {**parts[only_own["sha256"]], "task_id": ""}
+    loose_part = child / "observability" / "blobs" / f"{part['sha256']}.json.gz"
+    loose_part.unlink()  # only the private SQLite row still carries this particular part in the child
+    exact = observability._json_bytes(payload)
+    assert observability.container_blob_bytes(child, ref) == exact
+    if not indexed_own:  # the complete index has no row for the task's own pack
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(parent, part)
+
+    container = tss.call_container_path(parent, task)
+    name = observability.call_body_name(part["sha256"], "json")
+    put = tss.put_sources
+
+    def refuse_private_copy(root, owner, rows, **kwargs):
+        if root == parent and any(row["path"] == name for row in rows):
+            raise OSError(errno.ENOSPC, "fixture: private part row refused")
+        return put(root, owner, rows, **kwargs)
+
+    if case == "private-write-refused":
+        with monkeypatch.context() as locked:
+            locked.setattr(tss, "put_sources", refuse_private_copy)
+            _, state = observability.promote_child_task_refs(parent, child, task, {})
+        assert state["status"] == "incomplete" and not state["unavailable_refs"], state
+        assert any("private part row refused" in row["reason"] for row in state["pending_refs"]), state
+        assert child.exists()
+        assert tss.get_source_bytes(parent, task, name, container_path=container) is None
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(parent, part)
+
+    with monkeypatch.context() as measured:
+        if indexed_own:
+            measured.setattr(tss, "put_sources", refuse_private_copy)
+            reads = count_packed_reads(measured)
+        _, state = observability.promote_child_task_refs(parent, child, task, {})
+        if indexed_own:
+            assert reads[(pack.name, 0)] == 1, reads
+    assert state["status"] == "complete" and not state["pending_refs"] and not state["unavailable_refs"], state
+    expected = {
+        observability.call_body_name(direct["sha256"], "json"),
+        observability.call_body_name(ref["sha256"], "json", shared=True),
+    }
+    assert {row["path"] for row in tss.list_sources(parent, task, container_path=container)} == (
+        expected if indexed_own else expected | {name})
+    assert tss.get_source_bytes(parent, task, name, container_path=container) == (
+        None if indexed_own else only_own["data"])
+    release_pack_readers(child)
+    remove_store_tree(child)
+    assert observability.read_call_manifest_ref(parent, manifest, task_id=task)["full_payload_ref"] == ref
+    restored = observability.read_call_payload(parent, task_id=task, call_id="exported")[1]
+    assert restored == {**payload, "send_messages": messages}  # the request reader restores the send history alias
+    assert observability.container_blob_bytes(parent, ref) == exact  # fresh splice, no retention cache or child
+    if indexed_own:
+        assert packs.blob_bytes(parent, part) == only_own["data"]
+    else:
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(parent, part)
+    release_pack_readers(parent)
+
+
+@pytest.mark.parametrize("case", ["whole", "view-part", "private-only", "wrong-gzip", "stop-before-copy"])
+def test_promotion_recovers_corrupt_parent_row_only_from_a_verified_downgrade_export(tmp_path, monkeypatch, case):
+    import sqlite3
+    from contextlib import closing
+
+    from ouroboros import evidence_packs as packs, task_source_export as tse, task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "damaged-parent-row"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"messages": [{"content": "the original exact message"}]}
+    if case == "view-part":
+        parts = {}
+        observability.write_shared_blob(parent, payload, parts, task_id=task)
+        ref = observability.write_shared_blob(child, payload, {}, task_id=task)
+        damaged_digest, = parts
+        call_type = "llm_request"
+    else:
+        observability.write_blob(parent, payload, task_id=task)
+        ref = observability.write_blob(child, payload, task_id=task)
+        damaged_digest, call_type = ref["sha256"], "tool_call"
+    manifest = observability.write_call_manifest(child, task_id=task, call_id="exact", manifest={
+        "call_type": call_type, "full_payload_ref": ref,
+    })
+    container = tss.call_container_path(parent, task)
+    with closing(sqlite3.connect(container)) as conn, conn:
+        changed = conn.execute("UPDATE piece SET payload=X'DEADBEEF' WHERE sha256 IN "
+                               "(SELECT piece_sha FROM span WHERE rel_path=?)",
+                               (observability.call_body_name(damaged_digest, "json"),))
+        assert changed.rowcount == 1
+    exact = observability._json_bytes(payload)
+    assert observability.container_blob_bytes(child, ref) == exact
+    with pytest.raises(packs.EvidenceCorrupt):
+        observability.container_blob_bytes(parent, ref)
+    if case != "private-only":
+        report = {}
+        observability.export_call_bodies_for_older_body(child, tse.STEP_1, report)
+        assert report["call_bodies"] == (2 if case == "view-part" else 1), report
+        if case == "wrong-gzip":
+            Path(ref["path"]).write_bytes(gzip.compress(b'{"result":"different bytes under the correct name"}'))
+
+    canonical = parent / "observability" / "blobs" / Path(ref["path"]).name
+    child_result = {"trace_refs": {"timeout_repeat": {"first": ref}}}
+    if case == "stop-before-copy":
+        read = source_retention.read_taskless_blob
+
+        def closed():
+            raise task_custody.PublicationClosed("test: stopped after independently verifying the export")
+
+        def close_after_read(*args, **kwargs):
+            proof = read(*args, **kwargs)
+            assert proof is not None and proof[0] == exact
+            monkeypatch.setattr(source_retention, "_check_open", closed)
+            return proof
+
+        monkeypatch.setattr(source_retention, "read_taskless_blob", close_after_read)
+        with pytest.raises(task_custody.PublicationClosed):
+            observability.promote_child_task_refs(parent, child, task, child_result)
+        assert not canonical.exists() and child.exists()
+        return
+
+    fields, state = observability.promote_child_task_refs(parent, child, task, child_result)
+    if case in ("private-only", "wrong-gzip"):
+        assert state["status"] == "incomplete" and not state["unavailable_refs"], state
+        assert any("EvidenceCorrupt" in row["reason"] for row in state["pending_refs"]), state
+        assert not canonical.exists() and child.exists()
+        return
+    assert state["status"] == "complete" and not state["pending_refs"] and not state["unavailable_refs"], state
+    remove_store_tree(child)
+    restored = fields["trace_refs"]["timeout_repeat"]["first"]
+    assert restored["task_id"] == task and restored["compressed_size"] == canonical.stat().st_size
+    assert observability.read_blob_ref(parent, restored, raw_bytes=True) == exact
+    assert observability.read_call_manifest_ref(parent, manifest, task_id=task)["full_payload_ref"] == ref
+    assert observability.read_blob_ref(parent, ref, raw_bytes=True) == exact
+
+
+def test_unknown_legacy_scope_stays_owed_despite_a_verified_container_duplicate(tmp_path, monkeypatch):
+    from ouroboros import evidence_packs as packs
+
+    parent, task = tmp_path / "canonical", "uncertain-legacy-ref"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"result": "independent legacy body"}
+    ref = observability.write_blob(child, payload)
+    observability.write_blob(child, payload, task_id=task)
+    observability.write_call_manifest(child, task_id=task, call_id="old", manifest={
+        "call_type": "tool_call", "full_payload_ref": ref, "redacted_projection_ref": ref})
+    original = packs.blob_bytes
+
+    def busy(root, given, **kwargs):
+        if given.get("sha256") == ref["sha256"] and not kwargs.get("task_id"):
+            raise packs.EvidenceUnavailable("legacy placement is busy", reason="busy")
+        return original(root, given, **kwargs)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(packs, "blob_bytes", busy)
+        _, state = observability.promote_child_task_refs(parent, child, task, {})
+    assert state["status"] == "incomplete" and not state["unavailable_refs"], state
+    assert any(row.get("sha256") == ref["sha256"] and "legacy placement is busy" in row["reason"]
+               for row in state["pending_refs"]), state
+    assert child.exists()
+    _, state = observability.promote_child_task_refs(parent, child, task, {})
+    assert state["status"] == "complete", state
+    remove_store_tree(child)
+    assert observability.read_blob_ref(parent, ref) == payload
+
+
+def test_parent_container_proof_keeps_a_promoted_ref_readable_with_its_task_id(tmp_path):
+    parent, task = tmp_path / "canonical", "parent-row"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"result": "already in a task-owned parent row"}
+    ref = observability.write_blob(parent, payload, task_id=task)
+    given = {**ref, "task_id": ""}
+    fields, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": given}}})
+    assert state["status"] == "complete", state
+    retained = fields["trace_refs"]["timeout_repeat"]["first"]
+    assert retained["task_id"] == task and retained["compressed_size"] == 0
+    remove_store_tree(child)
+    assert observability.read_blob_ref(parent, retained) == payload
+    with pytest.raises(FileNotFoundError):
+        observability.read_blob_ref(parent, given)
 
 
 def test_a_killed_promotion_of_call_container_rows_resumes_and_completes(tmp_path, monkeypatch):
@@ -859,21 +1486,34 @@ def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_br
     _parent_reads_every_body(parent, task, payloads)
 
 
-@pytest.mark.parametrize("fault", ["damaged", "busy"])
-def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_as_loose_files(tmp_path, fault):
+@pytest.mark.parametrize("fault", ["damaged", "busy", "full"])
+def test_a_parent_call_container_that_cannot_accept_rows_takes_the_childs_bodies_as_loose_files(tmp_path, fault, monkeypatch):
     import contextlib
+    import errno
     import sqlite3
 
-    from ouroboros import store, task_source_store as tss
+    from ouroboros import evidence_packs as packs, store, task_source_store as tss
 
     parent, task = tmp_path / "canonical", f"parent-container-{fault}"
     child = headless.prepare_task_drive(parent, task, "empty")
     payloads = _calls(child, task, "container")
-    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    view = observability.read_call_payload(child, task_id=task, call_id="view-1")[0]["full_payload_ref"]
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready",
+                      trace_refs={"timeout_repeat": {"first": view}})
     container = tss.call_container_path(parent, task)
     if fault == "damaged":
         container.parent.mkdir(parents=True, exist_ok=True)
         container.write_bytes(b"not a database " * 64)
+        holding = contextlib.nullcontext()
+    elif fault == "full":
+        put = tss.put_sources
+
+        def disk_full(root, *args, **kwargs):
+            if root == parent:
+                raise OSError(errno.ENOSPC, "container write rejected in fixture")
+            return put(root, *args, **kwargs)
+
+        monkeypatch.setattr(tss, "put_sources", disk_full)
         holding = contextlib.nullcontext()
     else:
         observability.write_blob(parent, {"an": "earlier body of the parent"}, task_id=task)
@@ -886,5 +1526,7 @@ def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_a
         if holder is not None:
             holder.execute("ROLLBACK")
     assert report["completed"] == [task], (report, load_task_result(parent, task)["child_ref_promotion"])
+    ref = load_task_result(parent, task)["trace_refs"]["timeout_repeat"]["first"]
+    assert ref["compressed_size"] == packs.shared_placement_path(parent, ref["sha256"]).stat().st_size > 0
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
     _parent_reads_every_body(parent, task, payloads)

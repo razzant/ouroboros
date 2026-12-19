@@ -674,17 +674,21 @@ def test_byte_limited_groups_resume_at_the_unread_position(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("sqlite_refusal", [False, True])
 def test_under_an_admission_every_part_is_read_alone_and_a_refusal_stands(tmp_path, monkeypatch, sqlite_refusal):
-    """Arbitrary admission sees each file before open; a refusal stands even when SQLite holds the bytes."""
+    """Each part demands its own admission; refusing the real container never opens the alternate loose copy."""
     import sqlite3
+
+    from ouroboros import task_source_store as tss
 
     _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
     assert wc.save_round(limit_ctx, "post_batch") is True
     first = next(expand_order(json.loads(_file(tmp_path).read_bytes())["state"]))
+    _loose_part(tmp_path, first, keep_row=True)
     monkeypatch.setattr(obs, "container_parts", lambda *_a, **_k: pytest.fail("a group read under an admission"))
-    refused = tmp_path / "observability" / "blobs" / f"{obs.call_body_name(first, 'json')}.gz"
+    refused, checked = tss.call_container_path(tmp_path, "pause-task"), []
     error = sqlite3.OperationalError("database is locked") if sqlite_refusal else BlockingIOError("may not open")
 
     def admit(path):
+        checked.append(pathlib.Path(path))
         if pathlib.Path(path) == refused:
             raise error
 
@@ -693,6 +697,7 @@ def test_under_an_admission_every_part_is_read_alone_and_a_refusal_stands(tmp_pa
         with pytest.raises(type(error)) as raised:
             wc.read_working(tmp_path, "pause-task", 1)
         assert raised.value is error
+        assert checked == [refused]
     finally:
         wc._ARCHIVE_ADMISSION.reset(token)
 

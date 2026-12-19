@@ -25,10 +25,11 @@ from functools import partial
 from typing import Any
 
 from ouroboros import evidence_packs as packs, store
-from ouroboros.evidence_part_cache import PackedPartReplay, PackedReadOrder
+from ouroboros.evidence_part_cache import LegacyWholeRead, PackedPartReplay, PackedReadOrder, may_have_packs
 from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
+_RECORD_CARRIERS = ("response_ref", "shared_part")
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
 MEMO_JOB = "child_ref_promotion"
 
@@ -63,9 +64,8 @@ def retained_child_root(canonical: pathlib.Path, child: pathlib.Path, task_id: s
                         strict: bool = False, _canonical_row: Any = None) -> bool:
     """Only the installation's physical child layouts confer fallback custody. With ``strict=True``, unreadable store
     or directory checks raise instead of posing as absence; missing paths, links and non-matching rows stay ``False``."""
-    import errno
     from ouroboros.confined_files import confined_directory, physical_path, real_directory, root_spellings
-    from ouroboros.task_custody import recorded_execution_drive
+    from ouroboros.task_custody import child_layout_owner, recorded_execution_drive
     from ouroboros.task_store import read_document
 
     try:
@@ -75,10 +75,8 @@ def retained_child_root(canonical: pathlib.Path, child: pathlib.Path, task_id: s
             parts = child.relative_to(canonical).parts
         except ValueError:
             return False
-        if not ((len(parts) == 4 and parts[:2] == ("state", "headless_tasks") and parts[3] == "data")
-                or (len(parts) == 2 and parts[0] == "task_drives")):
+        if not (owner := child_layout_owner(parts)):
             return False
-        owner = parts[2] if len(parts) == 4 else parts[1]
         if task_id and task_id != owner:
             # Prove a retry's execution placement from canonical facts BEFORE touching scratch or its store.
             proven = _canonical_row if isinstance(_canonical_row, dict) else (read_document(canonical, task_id) or {})
@@ -385,19 +383,35 @@ def _inventory_manifest(directory, path, task_id):
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "call_id": call}
 
 
-def _vouches(read, data, node) -> bool:
-    """Whether the bytes ``read``'s own read verified also verify ``node``'s claims, so reading it would only repeat
-    that check: the same task source, or a blob of the same sha256 and kind at a size its ref allows. One (pack,
-    offset) alone is not enough: an empty member starts where the next one does, and a carrier may claim another
-    size."""
-    if node["kind"] == "source":
-        return node["task_id"] == read["task_id"] and all(
-            str(node["ref"].get(key)) == str(read["ref"].get(key)) for key in ("root", "path", "sha256", "size"))
+def _within_observability(root, path, *, strict=True):
+    resolved = path.resolve(strict=strict)
+    if not resolved.is_relative_to((root / "observability").resolve()):
+        raise ValueError("observability ref points outside its drive")
+    return resolved
+
+
+def _spliceable(source):
+    """A SQLite splice sees a direct row or taskless bytes, never a scoped sidecar or a nested view row."""
+    _, path, skeleton, taskless = source
+    return taskless or (path is not None and path.suffix == ".sqlite" and skeleton is None)
+
+
+def read_taskless_blob(root, child, ref, task, *, part="", whole=None, best_effort=False):
+    """Prove legacy reach through a fresh selection; never use a private row or a child-gzip refill."""
+    from ouroboros.task_custody import PublicationClosed
+
+    source = []
     try:
-        sha256, kind, size = packs.blob_ref_fields(node["ref"])
-    except ValueError:
-        return False
-    return (sha256, kind) == packs.blob_ref_fields(read["ref"])[:2] and size in (-1, len(data[0]))
+        with store.acquisition_budget(0):
+            raw = packs.blob_bytes(root, ref, _retention_child=child, _source_out=source, _replay_task=task,
+                                   _part=part, _read_whole=whole.reselect if whole else None)
+        return raw, source[0]
+    except (FileNotFoundError, ValueError, gzip.BadGzipFile, EOFError, zlib.error):
+        return None
+    except (OSError, sqlite3.Error, store.StoreBusy) as exc:
+        if not best_effort or isinstance(exc, PublicationClosed):
+            raise
+        return None
 
 
 class RetentionWalk:
@@ -408,10 +422,8 @@ class RetentionWalk:
         self.nodes: dict[tuple, dict] = {}
         self.discovering = False
         self.current_node = None
-        # (sha256, kind) whose PARENT bytes this walk decoded and matched; canonical objects are immutable and
-        # outlive it (a loose name goes only once a verified pack holds its bytes). Never child bytes, a
-        # returned root, an index row or a failed check.
-        self.parent_proven: set[tuple[str, str]] = set()
+        # A verified PARENT read per (digest, kind, lookup scope). Neither a hint nor a child refill proves it.
+        self.parent_proven: dict[tuple[str, str, str], tuple[pathlib.Path | None, bool]] = {}
         self.order = PackedReadOrder()
         self._packed_replay = None  # witnesses, not decoded bytes, survive a second drain of this walk
 
@@ -422,48 +434,28 @@ class RetentionWalk:
             return {"task_id": task, "rel_path": ref["path"]}
         return {"task_id": task, "sha256": ref["sha256"], "kind": ref["kind"]}
 
-    def _position(self, node):
+    def _position(self, node, *, _container_hints=None):
         """The ``(pack, offset)`` this node decodes first, ``()`` when a loose copy answers. The parent is asked first:
         a member it packed is decoded by the destination's proof even when the read takes a loose copy beside the
         producer. Only an ordering hint: ``_read_source`` still resolves and verifies. A root that cannot answer now
         (``read_position`` never waits for a catalog) leaves the question to the next one; when none answers, the node
         keeps its queue order."""
+        from ouroboros.task_custody import PublicationClosed
+
         try:
             identity = self._pack_identity(node)
         except (KeyError, TypeError):
             return ()
         for root in dict.fromkeys((self.parent, self.child)):
             try:
-                position = packs.read_position(root, **identity)
+                position = packs.read_position(root, **identity, _container_hints=_container_hints)
+            except PublicationClosed:
+                raise
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             if position is not None:
                 return position
         return ()
-
-    @staticmethod
-    def _blob_place(root, ref, task=""):
-        """Where ``root`` answers for a blob: ``(path, True)`` for its loose copy (else the exact locator inside a
-        retained root), a view's skeleton placement or the private call container of ``task`` that holds it (whole
-        or as a skeleton), ``(path, False)`` for the address only its packs can answer."""
-        from ouroboros import observability as obs, task_source_store as tss
-
-        try:  # this root's loose copy, else the exact locator inside a retained root
-            return obs._blob_ref_path(root, ref), True
-        except FileNotFoundError:  # nothing loose: a view's skeleton placement, a call container, else a pack member
-            placement = packs.shared_placement_path(root, ref["sha256"])
-            if ref["kind"] == "json" and placement.is_file():
-                return placement, True  # promoted as the placement; its parts travel through the manifest
-            if obs._call_task(task):
-                container = tss.call_container_path(root, task)
-                names = [obs.call_body_name(ref["sha256"], ref["kind"], shared=shared)
-                         for shared in dict.fromkeys((False, ref["kind"] == "json"))]
-                try:
-                    if any(tss.get_source_info(root, task, name, container_path=container) for name in names):
-                        return container, True  # promoted as rows of the parent's call container (``_blob``)
-                except (OSError, sqlite3.Error, ValueError):
-                    pass  # the read below names what this container cannot answer
-            return root / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz", False
 
     def reference(self, ref, task_id, carrier="metadata", *, first=False):
         from ouroboros import observability as obs
@@ -472,8 +464,8 @@ class RetentionWalk:
         kind = "source" if obs._is_task_source_ref(ref) else "blob" if obs._is_blob_ref(ref) else "manifest"
         if kind == "manifest":
             carrier = "metadata"  # Its verified call_type owns payload provenance.
-        key = (str(self.parent), str(self.child), str(task_id), carrier, kind,
-               str(ref.get("path")), str(ref.get("sha256")), str(ref.get("call_id")), str(ref.get("size")))
+        key = (str(self.parent), str(self.child), str(task_id), carrier, kind, str(ref.get("path")),
+               str(ref.get("sha256")), str(ref.get("call_id")), str(ref.get("size")), str(ref.get("task_id") or ""))
         node = self.nodes.get(key)
         if node is None:
             node = {"ref": dict(ref), "task_id": task_id, "carrier": carrier, "kind": kind,
@@ -492,38 +484,39 @@ class RetentionWalk:
 
     def _read_source(self, node):
         from ouroboros import artifacts, observability as obs
+        from ouroboros.task_custody import PublicationClosed
 
         ref, task = node["ref"], node["task_id"]
-        kind = node["kind"]
-        failures, places = [], []
-        # A valid canonical version wins, then the producer's retained version. A blob is read in two phases, each
-        # canonical first: every root's loose copy or view skeleton, then the roots only their packs answer for, so
-        # bytes beside their producer never wait behind another root's catalog (any copy verifies by its sha256;
-        # only the parent's own bytes prove the destination, ``_blob``).
+        if node["kind"] == "blob":
+            part = "record" if node["carrier"] in _RECORD_CARRIERS else ""
+            whole = (LegacyWholeRead(packs.member_bytes)
+                     if not ref.get("task_id") or node["carrier"] == "shared_part" else None)
+            source = []
+            try:
+                raw = packs.blob_bytes(self.parent, ref, task_id=task, _retention_child=self.child, _source_out=source,
+                                       _part=part, _read_whole=whole.capture if whole else None)
+            except FileNotFoundError:
+                # Keep invalid-scope as a repair fact for an unanswerable locator. Never read that path here.
+                with suppress(FileNotFoundError):
+                    obs._blob_ref_path(self.parent, ref)
+                raise
+            placement, = source
+            return (raw, placement[1], placement, whole), placement[0]
+
+        failures = []
         for root in dict.fromkeys((self.parent, self.child)):
             try:
-                if kind == "source":
+                if node["kind"] == "source":
                     # The byte reader owns identity (kind, root, placement, size, sha256);
                     # a carrier's ``read`` is presentation for the model, never checked here.
                     return artifacts.read_actor_source_bytes(root, task, ref), root
-                if kind == "manifest":
-                    return obs.read_call_manifest_ref(root, ref, task_id=task, with_raw=True), root
-                places.append((root, *self._blob_place(root, ref, task)))
-            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
-                failures.append(exc)
-        for root, path, _loose in sorted(places, key=lambda place: not place[2]):
-            try:
-                # Bytes and placement come from the SAME root, so a corrupt canonical copy is
-                # repaired from the child placement instead of being read through it.
-                raw = packs.blob_bytes(pathlib.Path(*path.parts[:-3]), {**ref, "path": ""}, task_id=task,
-                                       _part="record" if node["carrier"] == "response_ref" else "")
-                return (raw, path), root
+                return obs.read_call_manifest_ref(root, ref, task_id=task, with_raw=True), root
+            except PublicationClosed:
+                raise
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError, zlib.error) as exc:
                 failures.append(exc)
 
-        # Across blob roots, a typed placement gap must reach _drain as an owed read.
-        waiting = next((error for error in failures if isinstance(error, packs.EvidenceUnavailable)), None)
-        transient = (waiting if kind == "blob" else None) or next((error for error in failures if isinstance(error, OSError)
+        transient = next((error for error in failures if isinstance(error, OSError)
                           and not isinstance(error, (FileNotFoundError, gzip.BadGzipFile))), None)
         if transient is not None:
             raise transient
@@ -597,145 +590,230 @@ class RetentionWalk:
         self.state["promoted_source_handle_count"] += 1
         return dict(ref)
 
+    def _store_child_packed_part(self, task, ref, raw, whole):
+        """Keep a task's own pack part private unless a write refusal and fresh taskless proof permit loose."""
+        from ouroboros import observability as obs, task_source_store as tss
+        from ouroboros.task_custody import PublicationClosed
+
+        bodies = {obs.call_body_name(ref["sha256"], ref["kind"]): raw}
+        try:
+            return obs._store_bodies(self.parent, task, bodies, container_only=True)
+        except (OSError, sqlite3.Error, tss.SourceContainerError) as exc:
+            if isinstance(exc, PublicationClosed):
+                raise
+            _check_open()
+            shared = read_taskless_blob(self.child, self.child, {**ref, "path": "", "task_id": ""}, task,
+                                        whole=whole, best_effort=True)
+            if shared is None or not shared[1][3] or shared[0] != raw:
+                raise
+            return obs._store_bodies(self.parent, "", bodies)
+
     def _blob(self, node, data):
+        from ouroboros import observability as obs
+        from ouroboros.shared_values import token_digests
+        from ouroboros.task_custody import PublicationClosed
+
+        raw, _, placement, whole = data
+        origin, source, skeleton, taskless = placement
+        ref, task, carrier = node["ref"], node["task_id"], node["carrier"]
+        digest, kind = ref["sha256"], ref["kind"]
+        tag = ref.get("task_id")
+        part = "record" if carrier in _RECORD_CARRIERS else ""
+        if kind == "json" and not part:
+            self._discover(json.loads(raw.decode("utf-8")), task, carrier)
+        _check_open()
+        legacy_key = (digest, kind, "")
+        if not tag and not taskless and legacy_key not in self.parent_proven:
+            # Keep the captured scope when an independent legacy placement still answers. Unknown stays owed.
+            if legacy := read_taskless_blob(self.parent, self.child, ref, task, whole=whole, part=part):
+                raw, placement = legacy
+                origin, source, skeleton, taskless = placement
+        read_task = "" if not tag and (taskless or legacy_key in self.parent_proven) else task
+        key = (digest, kind, read_task)
+        if origin == self.parent:
+            self._prove_parent(key, placement)
+        canonical = self.parent / "observability" / "blobs" / f"{obs.call_body_name(digest, kind)}.gz"
+        owner = obs._call_task(read_task)
+        # Restore the usual call-body fallback for a matching tag, including direct producer parts. A legacy
+        # scoped read or an unspliceable declared part cannot create a new taskless copy on write refusal.
+        container_only = not taskless and (not owner or tag != owner
+                                           or (carrier == "shared_part" and not _spliceable(placement)))
+        in_rows = not taskless and (container_only or source is None or source.suffix == ".sqlite")
+        legacy_view = not container_only and source is not None and source.name.endswith(packs.SHARED_PLACEMENT_SUFFIX)
+        used_loose = True
+
+        def read_parent(*, probe=False):
+            source_out = []
+            try:
+                with store.acquisition_budget(0):
+                    verified = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=read_task,
+                        _retention_child=self.parent, _source_out=source_out, _replay_task=task, _part=part)
+                if verified != raw:
+                    raise OSError("retained blob destination failed verification")
+            except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error) as exc:
+                if not probe or isinstance(exc, PublicationClosed):
+                    raise
+                return False
+            self._prove_parent(key, source_out[0])
+            return True
+
+        if key not in self.parent_proven and not read_parent(probe=True):
+            if legacy_view:
+                skeleton = self._read_loose_skeleton(origin, source, raw, read_task, task)
+                if skeleton is None:
+                    source, in_rows = None, bool(owner)  # keep the verified whole in its read scope
+            carried = skeleton is not None and self._carry_parts(skeleton, read_task, rows=in_rows,
+                source_root=origin, replay_task=task, tagged=bool(owner and tag == owner))
+            if not (carried and legacy_view and read_parent(probe=True)):
+                if in_rows:
+                    # A container view stays a skeleton with verified parts unless the loose writer can reuse a whole.
+                    _check_open()
+                    if (carrier == "shared_part" and container_only and owner and owner == tag
+                            and source is None and origin == self.child):
+                        _, used_loose, _ = self._store_child_packed_part(read_task, ref, raw, whole)
+                    else:
+                        views = () if skeleton is None else ((digest, kind, len(raw), frozenset(token_digests(skeleton))),)
+                        name = obs.call_body_name(digest, kind, shared=skeleton is not None)
+                        _, used_loose, _ = obs._store_bodies(self.parent, read_task,
+                            {name: raw if skeleton is None else skeleton}, views=views, container_only=container_only)
+                else:
+                    target = canonical if skeleton is None else packs.shared_placement_path(self.parent, digest)
+                    self._carry_loose(target, source, origin, raw if skeleton is None else skeleton)
+                try:
+                    read_parent()  # mandatory after writing; never borrow the producer's root here
+                except packs.EvidenceCorrupt as exc:
+                    if not read_task or packs.evidence_read_contended(exc):
+                        raise
+                    # An equal SQLite row can preserve a damaged piece. Only an independently readable downgrade
+                    # export may be published loose; a private read alone cannot create a shared placement.
+                    exported = read_taskless_blob(self.child, self.child, {**ref, "path": "", "task_id": ""}, task)
+                    if exported is None or exported[0] != raw or (backup := exported[1][1]) is None:
+                        raise
+                    backup = None if backup.name.endswith(packs.SHARED_PLACEMENT_SUFFIX) else backup
+                    self._carry_loose(canonical, backup, self.child, raw)
+                    used_loose = True
+                    read_parent()
+        self.state["promoted_ref_count"] += 1
+        path, _ = self.parent_proven[key]
+        compressed_size = path.stat().st_size if used_loose and path is not None and path.suffix == ".gz" else 0
+        scoped = in_rows or (path is not None and (path.suffix == ".sqlite" or
+                                                  path.name.endswith(packs.SHARED_PLACEMENT_SUFFIX)))
+        return {**ref, "path": str(canonical), "compressed_size": compressed_size,
+                **({"task_id": read_task} if scoped and owner else {})}
+
+    def _prove_parent(self, key, source, *, refilled=False):
+        _, path, _, taskless = source
+        spliceable = _spliceable(source)
+        if not refilled and (key[2] or taskless):
+            self.parent_proven[key] = (path, spliceable)
+            if taskless:
+                self.parent_proven[(*key[:2], "")] = (path, True)
+        return spliceable
+
+    def _read_loose_skeleton(self, root, source, raw, task, replay_task):
+        """Check the reopened legacy representation in its own scope before moving any referenced part."""
+        from ouroboros.shared_values import splice_chunks
+        from ouroboros.task_custody import PublicationClosed
+
+        try:
+            _check_open()
+            part = packs.shared_part_reader(root, task_id=task, _confine_loose=True, _replay_task=replay_task)
+            skeleton = packs.read_loose_gzip(_within_observability(root, source))
+            if splice_chunks((skeleton,), part, limit=len(raw)) == raw:
+                return skeleton
+        except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error) as exc:
+            if isinstance(exc, PublicationClosed):
+                raise
+        return None  # The optional representation failed. Keep the already verified whole.
+
+    def _carry_loose(self, target, source, origin, raw):
         from ouroboros import observability as obs
         from ouroboros.utils import replace_atomic
 
-        raw, source_path = data
-        ref, task, carrier = node["ref"], node["task_id"], node["carrier"]
-        if ref["kind"] == "json" and carrier != "response_ref":
-            self._discover(json.loads(raw.decode("utf-8")), task, carrier)
-        from_container = source_path.suffix == ".sqlite"  # a private call container held it (``_blob_place``)
-        target = self.parent / "observability" / "blobs" / (
-            f"{ref['sha256']}.{ref['kind']}.gz" if from_container else source_path.name)
-        placement = target.name.endswith(packs.SHARED_PLACEMENT_SUFFIX)
+        _within_observability(self.parent, target.parent, strict=False)
         _check_open()
-        def parent_whole():  # one reconstruction reads a part its skeleton names twice once
-            # A probe never waits: a catalog that cannot answer now proves nothing, so the bytes are carried and
-            # read back from the parent.
-            with packs.part_cache_scope(), store.acquisition_budget(0):
-                part = carrier == "response_ref" and ref["kind"] == "json"
-                whole = packs.blob_bytes(self.parent, {**ref, "path": ""}, task_id=task, _part="record" if part else "")
-                return whole == raw
-
-        def verified_destination():
-            from ouroboros.task_custody import PublicationClosed
-
-            if placement:  # a skeleton verifies only as the whole it splices to, from this parent's parts
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.tmp.{uuid.uuid4().hex}")
+        try:
+            if source is not None:
+                source = _within_observability(origin, source)
                 try:
-                    return parent_whole()
-                except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
-                    return False
-            digest, size = hashlib.sha256(), 0
-            try:
-                with gzip.open(target, "rb") as stream:
-                    while chunk := stream.read(1024 * 1024):
+                    os.link(source, temporary)
+                except OSError:
+                    shutil.copyfile(source, temporary)
+                offset, exact = 0, memoryview(raw)
+                with gzip.open(temporary, "rb") as stream:
+                    while chunk := stream.read(1 << 20):
                         _check_open()
-                        digest.update(chunk)
-                        size += len(chunk)
-            except PublicationClosed:
-                raise
-            except (OSError, EOFError, zlib.error):
-                try:  # the parent itself may hold these bytes as a pack member (never a child placement)
-                    return parent_whole()
-                except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
-                    return False
-            return digest.hexdigest() == ref["sha256"] and size == int(ref["size"])
+                        if chunk != exact[offset:offset + len(chunk)]:
+                            raise OSError("retained blob source changed during copy")
+                        offset += len(chunk)
+                if offset != len(exact):
+                    raise OSError("retained blob source changed during copy")
+            else:  # An XZ member has no loose inode to link, even if that name already holds corrupt bytes.
+                with gzip.open(temporary, "wb", compresslevel=1) as stream:
+                    stream.write(raw)
+            _check_open()
+            obs._chmod_private(temporary)
+            replace_atomic(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
-        def held(*, fresh=False):
-            """This walk's parent proof, else a decode (always after a write); a packed member read
-            again rewinds its xz stream, so a verdict stands until this node writes."""
-            if not fresh and (ref["sha256"], ref["kind"]) in self.parent_proven:
-                return True
-            verified = verified_destination()
-            if verified:
-                self.parent_proven.add((ref["sha256"], ref["kind"]))
-            return verified
-
-        if from_container:  # rows of the parent's call container, never a loose copy unless that container refuses
-            from ouroboros import task_source_store as tss
-
-            if source_path.resolve() != tss.call_container_path(self.parent, task).resolve() and not held():
-                self._carry_rows(source_path, ref, raw, task)
-                if not held(fresh=True):
-                    raise OSError("retained blob destination failed verification")
-            self.state["promoted_ref_count"] += 1
-            return {**ref, "path": str(target), "task_id": task,
-                    "compressed_size": target.stat().st_size if target.is_file() else 0}
-        if source_path.resolve() != target.resolve():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            verified = held()
-            if placement and not verified and self._carry_parts(packs.read_loose_gzip(source_path), task):
-                verified = held(fresh=True)
-            if not verified:
-                temporary = target.with_name(f".{target.name}.tmp.{uuid.uuid4().hex}")
-                try:
-                    try:
-                        os.link(source_path, temporary)
-                    except OSError:
-                        if source_path.is_file():
-                            shutil.copyfile(source_path, temporary)
-                        else:  # the child's copy is a pack member: write the verified bytes as a loose blob
-                            with gzip.open(temporary, "wb", compresslevel=1) as stream:
-                                stream.write(raw)
-                    obs._chmod_private(temporary)
-                    _check_open()
-                    replace_atomic(temporary, target)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                verified = held(fresh=True)
-            if not verified:
-                raise OSError("retained blob destination failed verification")
-        self.state["promoted_ref_count"] += 1
-        canonical = target.with_name(f"{ref['sha256']}.{ref['kind']}.gz") if placement else target
-        return {**ref, "path": str(canonical), "compressed_size": target.stat().st_size if target.is_file() else 0}
-
-    def _carry_parts(self, skeleton, task, *, rows=False) -> int:
-        """A view's parts into the parent before its skeleton, counting the parts written: loose files, or with
-        ``rows`` (a view promoted from a call container, whose refs name the task) rows of the task's call container.
-        A call manifest queues them first; a view referenced from anywhere else (a trace, a usage fact) brings them
-        here."""
+    def _carry_parts(self, skeleton, task, *, rows=False, source_root=None, replay_task=None, tagged=False) -> int:
+        """Carry a view's parts before its skeleton, also when no manifest declared them."""
         from ouroboros import observability as obs
         from ouroboros.shared_values import token_digests
+        from ouroboros.task_custody import PublicationClosed
 
         carried = 0
+        source_root = self.child if source_root is None else source_root
         for digest in token_digests(skeleton):
-            if (digest, "json") in self.parent_proven:
+            _check_open()
+            key = (digest, "json", task)
+            proof = self.parent_proven.get(key)
+            if (*key[:2], "") in self.parent_proven or proof is not None and (not rows or proof[1]):
                 continue
             part = {"sha256": digest, "kind": "json", "encoding": "gzip"}
-            try:
-                with store.acquisition_budget(0):  # a probe never waits: what it cannot prove now is carried
-                    refilled = []
-                    packs.blob_bytes(self.parent, part, expected_kind="json", task_id=task, _part="carry",
-                                     _witness_reused=refilled)
-                if not refilled:
-                    self.parent_proven.add((digest, "json"))
-                continue  # the parent already holds it
-            except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error):
-                pass
+            source, refilled = [], []
+            whole = None
+            # A SQLite view cannot splice from an own sidecar. Reach the index first, only retry for an own-only copy.
+            for allow_own in ((False, True) if rows else (True,)):
+                try:
+                    with store.acquisition_budget(0):
+                        raw = packs.blob_bytes(self.parent, part, task_id=task, _part="carry", _witness_reused=refilled,
+                                               _retention_child=self.parent, _source_out=source, _replay_task=replay_task,
+                                               _allow_own=allow_own)
+                except PublicationClosed:
+                    raise
+                except (OSError, sqlite3.Error, ValueError, EOFError, zlib.error, store.StoreBusy):
+                    continue
+                break
+            if not source:
+                if tagged and source_root == self.child:
+                    whole = LegacyWholeRead(packs.member_bytes)
+                raw = packs.blob_bytes(source_root, part, task_id=task, _retention_child=source_root,
+                                      _source_out=source, _replay_task=replay_task,
+                                      _read_whole=whole.capture if whole else None)
+                _, path, _, taskless = source[0]
+                private = path is None and not taskless
+            else:
+                if self._prove_parent(key, source[0], refilled=bool(refilled)) or not rows:
+                    continue
+                # A nested view is not a direct row. Check independent reach once before copying it privately.
+                if source[0][1] is not None and (legacy := read_taskless_blob(
+                        self.parent, self.parent, part, replay_task or task, part="record", best_effort=True)):
+                    self._prove_parent(key, legacy[1])
+                    continue
+                private, taskless = True, False
             _check_open()
-            obs.write_blob_bytes(self.parent, packs.blob_bytes(self.child, part, expected_kind="json", task_id=task),
-                                 task_id=task if rows else "")
+            if private and whole is not None:
+                self._store_child_packed_part(task, part, raw, whole)
+            else:
+                obs._store_bodies(self.parent, task if rows or not taskless else "", {obs.call_body_name(digest, "json"): raw},
+                                  container_only=private)
             self.state["promoted_ref_count"] += 1
             carried += 1  # written, not proven: the skeleton's check reads it back
         return carried
-
-    def _carry_rows(self, container, ref, raw, task):
-        """A body the child holds in its private call container into the parent's (``observability._store_bodies``:
-        loose files when that container refuses the write); a view held there as a skeleton stays one, after its
-        parts."""
-        from ouroboros import observability as obs, task_source_store as tss
-
-        name = obs.call_body_name(ref["sha256"], ref["kind"])
-        bodies = {name: raw}
-        if ref["kind"] == "json" and tss.get_source_info(self.child, task, name, container_path=container) is None:
-            shared = obs.call_body_name(ref["sha256"], "json", shared=True)
-            skeleton = tss.get_source_bytes(self.child, task, shared, container_path=container)
-            if skeleton is not None:
-                self._carry_parts(skeleton, task, rows=True)
-                bodies = {shared: skeleton}
-        _check_open()
-        obs._store_bodies(self.parent, task, bodies)
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs
@@ -780,7 +858,7 @@ class RetentionWalk:
         for part in manifest.get("shared_parts") or []:
             if isinstance(part, dict) and part.get("sha256"):
                 self.reference({**part, "path": str(self.child / "observability" / "blobs" /
-                                                    f"{part['sha256']}.{part.get('kind') or 'json'}.gz")}, task, "response_ref",
+                                                    f"{part['sha256']}.{part.get('kind') or 'json'}.gz")}, task, "shared_part",
                                first=True)
         for name in ("full_payload_ref", "redacted_projection_ref"):
             nested = manifest.get(name)
@@ -851,24 +929,29 @@ class RetentionWalk:
         held = None  # (member, node, data): one member, for the carriers that name it: they sort adjacently
         def hints(loose):
             largest = self.order.largest_demand(packs.packs_dir(self.parent), _check_open)
-            yield from packs.loose_view_part_hints(self.parent, loose, self.parent_proven,
+            task = self._packed_replay.task if self._packed_replay is not None else ""
+            proven = {(digest, kind) for digest, kind, owner in self.parent_proven if owner in (task, "")}
+            yield from packs.loose_view_part_hints(self.parent, loose, proven,
                                                   demand=largest, identity=self._pack_identity, check_open=_check_open)
 
         self.order.reading_loose = self.order.hinted = False
+        position_of = self._position if any(may_have_packs(packs.packs_dir(root)) for root in {self.parent, self.child}) else None
         while self.order.pending:
             _check_open()
-            node, position = self.order.take(self._position, hints)
+            node, position = self.order.take(position_of, hints)
             if callable(node):
                 held = None
                 node()  # warm only; no promotion, discovery or failure fact
                 continue
             member = (node["kind"], position) if position else None
             try:
-                if held and held[0] == member and _vouches(held[1], held[2], node):
+                if held and held[0] == member and self.order.same_verified_member(held[1], held[2], node, packs.blob_ref_fields):
                     data = held[2]
                 else:  # any other claim is checked by its own read, as if no carrier came before it
                     data, _source = self._read_source(node)
                     held = (member, node, data) if member is not None else None
+            except PublicationClosed:
+                raise
             except packs.EvidenceUnavailable as exc:
                 self._owe(node, exc)  # where the bytes lie cannot be learned now: never an unavailable source
                 continue

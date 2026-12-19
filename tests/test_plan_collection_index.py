@@ -817,13 +817,21 @@ def test_busy_plan_call_retries_without_a_new_write_or_dispatch(council, monkeyp
             archive = evidence_packs.packs_dir(root)
             archive.mkdir(parents=True, exist_ok=True)
             (archive / evidence_packs.DAMAGED_MARK).touch()
+            container_waits = []
+            wait_limit = task_source_store._BUSY_TIMEOUT_SEC
+
+            def observe_read_call(root_, *, task_id, call_id, **kwargs):
+                if (task_id, call_id) == (task, f"{operation}_{suffix}"):
+                    faults.append(call_id)
+                return read(root_, task_id=task_id, call_id=call_id, **kwargs)
 
             def read_container(root_, ref, **kwargs):
                 if kwargs.get("task_id") == task and ref["sha256"] == reply_ref["sha256"]:
-                    faults.append(call_id)
+                    container_waits.append(store.bounded_wait(wait_limit))
                     raise error
                 return container_read(root_, ref, **kwargs)
 
+            fault.setattr(observability, "read_call_payload", observe_read_call)
             fault.setattr(observability, "container_blob_bytes", read_container)
         else:
             fault.setattr(observability, "read_call_payload", read_call)
@@ -833,6 +841,10 @@ def test_busy_plan_call_retries_without_a_new_write_or_dispatch(council, monkeyp
                           lambda identity: controller_state if identity == controller else probe(identity))
         assert maintenance.run_job(root, job) == {"state": "pending", "items": 0}
     assert faults == [call_id]
+    if source == "container-lock-damaged-index":
+        # One logical read first probes, then retries with a bounded wait after the fallbacks fail.
+        probe_wait, retry_wait = container_waits
+        assert probe_wait == 0 < retry_wait <= wait_limit
     assert "error" not in maintenance_jobs.job(root, job)
     assert _flags(root, task) == before and late._participant(council.h, "s1") == prior
     with store.open_store(root, write=False) as txn:

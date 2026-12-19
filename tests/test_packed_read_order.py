@@ -15,6 +15,7 @@ from ouroboros.shared_values import token_digests, tokenize
 from ouroboros.task_results import write_task_result
 from tests import _legacy_packs as legacy
 from tests._packed_read_probe import count_decoding, count_packed_reads, release_pack_readers
+from tests._store_shared import remove_store_tree
 from tests.test_evidence_packs import _blob
 
 MEMBERS = 24
@@ -31,14 +32,21 @@ def root(tmp_path, monkeypatch):
     packs._READERS.clear()
 
 
-def _packed_task(root, task="packed-walk"):
+def _packed_task(root, task="packed-walk", *, untagged=False):
     """A retained child whose calls name members in the opposite of pack order (the packer stores smallest first)."""
     child = headless.prepare_task_drive(root, task, "empty")
     calls = []
     for index in range(MEMBERS):
         body = hashlib.sha256(str(index).encode()).hexdigest() * (900 - 30 * index)
-        calls.append(obs.persist_call(child, task_id=task, call_id=f"call_{index:02d}", call_type="tool_call",
-                                      payload={"result": body}))
+        call_id, payload = f"call_{index:02d}", {"result": body}
+        if untagged:
+            ref = obs.write_blob(child, payload)
+            assert "task_id" not in ref
+            manifest = obs.write_call_manifest(child, task_id=task, call_id=call_id,
+                                               manifest={"call_type": "tool_call", "full_payload_ref": ref})
+            calls.append({"manifest_ref": manifest})
+        else:
+            calls.append(obs.persist_call(child, task_id=task, call_id=call_id, call_type="tool_call", payload=payload))
     legacy.as_an_earlier_body_wrote_it(child)  # the bodies an earlier body packed
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready")
     assert legacy.pack_settled(child)["packed"] == 1
@@ -73,23 +81,75 @@ def _drain_views(root, child, task, refs, *, demand=None):
     _proven(state)
 
 
-def test_many_members_cost_one_pass_over_the_pack(root, tmp_path, monkeypatch):
-    task, child, calls = _packed_task(root)
+@pytest.mark.parametrize("untagged", [False, True], ids=["tagged", "legacy-untagged"])
+@pytest.mark.parametrize("parent_packs", [False, True], ids=["no-parent-packs", "active-packed-replay"])
+def test_many_members_cost_one_pass_over_the_pack(root, tmp_path, monkeypatch, untagged, parent_packs):
+    task, child, calls = _packed_task(root, untagged=untagged)
+    if parent_packs:
+        legacy.index(root, *legacy.write_pack(root, "unrelated", 1, [legacy.member(b'{"unrelated": true}')]))
     decoding = count_decoding(monkeypatch)
+    reads = count_packed_reads(monkeypatch)
     state = _walk(root, child, task)
     _proven(state)
     assert state["promoted_ref_count"] >= MEMBERS
     assert decoding["starts"] <= 2, decoding  # the first open and at most one wrap, never one per member
     assert decoding["decoded"] <= 2 * _raw_total(child, task), decoding
+    if untagged:
+        assert len(reads) == MEMBERS and set(reads.values()) == {1}, reads
     for call in calls:
         manifest = obs.read_call_manifest_ref(root, call["manifest_ref"], task_id=task)
+        if untagged:
+            assert "task_id" not in manifest["full_payload_ref"]
         assert obs.read_blob_ref(root, manifest["full_payload_ref"])
+
+
+def test_legacy_whole_witness_rechecks_the_selected_pack_file(root, monkeypatch):
+    part = legacy.member(b'{"exact": "old bytes"}')
+    pack, sidecar = legacy.write_pack(root, "older", 1, [part])
+    row = {**sidecar["members"][0], "task_id": "older", "generation": 1}
+    read = evidence_part_cache.LegacyWholeRead(packs.member_bytes)
+    calls = count_packed_reads(monkeypatch)
+    assert read.capture(pack, row, False) == part["data"]
+    assert read.reselect(pack, row, True) == part["data"]
+    assert calls == {(pack.name, 0): 1}
+    release_pack_readers(root)
+    pack.write_bytes(b"the same name now contains an invalid stream")
+    with pytest.raises(packs.EvidenceCorrupt):
+        read.reselect(pack, row, True)
+    assert calls == {(pack.name, 0): 2}
+
+
+def test_legacy_declared_parts_reselect_child_index_without_decoding_twice(root, monkeypatch):
+    task = "legacy-parts"
+    legacy.index(root, *legacy.write_pack(root, "archived-earlier", 1, [legacy.member(b'{"unrelated": true}')]))
+    child = headless.prepare_task_drive(root, task, "empty")
+    parts = {}
+    payload = {"messages": [{"content": "archived element " + str(i) * 65536} for i in range(4)]}
+    ref = obs.write_shared_blob(child, payload, parts)
+    assert "task_id" not in ref and all("task_id" not in one for one in parts.values())
+    manifest = obs.write_call_manifest(child, task_id=task, call_id="old", manifest={
+        "call_type": "llm_request", "full_payload_ref": ref, "shared_parts": list(parts.values()),
+    })
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    assert legacy.pack_settled(child)["packed"] == 1
+    _sidecar, placement = next(iter(packs.list_sidecars(child)))
+    keys = {part["sha256"]: (packs.pack_name(task, 1), part["offset"]) for part in placement["members"]}
+    reads = count_packed_reads(monkeypatch)
+    _proven(_walk(root, child, task))
+    assert all(reads[keys[digest]] == 1 for digest in parts), reads
+    release_pack_readers(child)
+    remove_store_tree(child)
+    assert obs.read_call_manifest_ref(root, manifest, task_id=task)["full_payload_ref"] == ref
+    assert obs.read_blob_ref(root, {**ref, "path": ""}) == payload
+    for message in payload["messages"]:
+        raw = obs._json_bytes(message)
+        assert packs.blob_bytes(root, parts[hashlib.sha256(raw).hexdigest()]) == raw
 
 
 def test_the_same_walk_in_reference_order_rewinds_for_every_member(root, tmp_path, monkeypatch):
     """Control: the fixture must be able to show the cost the ordering removes."""
     task, child, _calls = _packed_task(root)
-    monkeypatch.setattr(source_retention.RetentionWalk, "_position", lambda self, node: ())
+    monkeypatch.setattr(source_retention.RetentionWalk, "_position", lambda self, node, **_: ())
     decoding = count_decoding(monkeypatch)
     _proven(_walk(root, child, task))
     assert decoding["starts"] >= MEMBERS / 2, decoding
@@ -122,7 +182,7 @@ def test_read_position_names_only_what_a_read_would_decode(root, tmp_path):
 def test_discovery_behind_the_sweep_waits_for_the_next_forward_pass(tmp_path):
     walk = source_retention.RetentionWalk(tmp_path / "parent", tmp_path / "child", {})
     positions = {}
-    walk._position = lambda node: positions[node["key"]]
+    walk._position = lambda node, **_: positions[node["key"]]
 
     def queue(key, position):
         positions[key] = position
@@ -144,7 +204,7 @@ def test_discovery_behind_the_sweep_waits_for_the_next_forward_pass(tmp_path):
 def test_a_view_skeleton_still_follows_its_packed_parts(tmp_path):
     walk = source_retention.RetentionWalk(tmp_path / "parent", tmp_path / "child", {})
     positions = {"skeleton": (), "part": ("pack", 10)}
-    walk._position = lambda node: positions[node["key"]]
+    walk._position = lambda node, **_: positions[node["key"]]
     for key in positions:
         walk.order.enqueue({"key": key, "kind": "blob", "ref": {}, "task_id": "task"})
     assert [walk.order.take(walk._position, lambda _: ())[0]["key"] for _ in range(2)] == ["part", "skeleton"]
@@ -152,6 +212,7 @@ def test_a_view_skeleton_still_follows_its_packed_parts(tmp_path):
 
 def test_new_drain_orders_known_checkpoints_and_hints_each_loose_batch(tmp_path, monkeypatch):
     walk = source_retention.RetentionWalk(tmp_path, tmp_path, {})
+    packs.packs_dir(tmp_path).mkdir(parents=True)  # this fixture models an available archive with synthetic offsets
     seen, hinted = [], []
 
     def queue(key, offset=None, kind="blob"):
@@ -170,7 +231,7 @@ def test_new_drain_orders_known_checkpoints_and_hints_each_loose_batch(tmp_path,
         hinted.extend(ref["key"] for _, ref in loose)
         return ()
 
-    walk._position = lambda node: node["position"]
+    walk._position = lambda node, **_: node["position"]
     walk._read_source = lambda node: (None, None)
     walk._blob = walk._source = consume
     monkeypatch.setattr(packs, "loose_view_part_hints", hints)
@@ -182,6 +243,21 @@ def test_new_drain_orders_known_checkpoints_and_hints_each_loose_batch(tmp_path,
     walk.drain()
     assert seen == ["one", "low", "high", "two", "late", "three"]
     assert hinted == ["one", "two", "three"]
+
+
+def test_without_packs_retention_does_not_read_positions_for_container_or_loose_rows(root, monkeypatch):
+    task = "without-packs"
+    child = headless.prepare_task_drive(root, task, "empty")
+    private = obs.write_blob(child, {"answer": "task row"}, task_id=task)
+    legacy_ref = obs.write_blob(child, {"answer": "legacy gzip"})
+    obs.write_call_manifest(child, task_id=task, call_id="mixed", manifest={
+        "call_type": "tool_call", "full_payload_ref": private, "redacted_projection_ref": legacy_ref,
+    })
+    assert not any(packs.packs_dir(where).exists() for where in (root, child))
+    monkeypatch.setattr(packs, "read_position", lambda *a, **kw: pytest.fail("no archive needs ordering hints"))
+    _proven(_walk(root, child, task))
+    assert obs.container_blob_bytes(root, private) == obs._json_bytes({"answer": "task row"})
+    assert obs.read_blob_ref(root, {**legacy_ref, "path": ""}) == {"answer": "legacy gzip"}
 
 
 def test_two_carriers_of_one_member_read_it_once(root, tmp_path, monkeypatch):
@@ -390,14 +466,18 @@ def test_bytes_beside_their_producer_are_read_there_before_the_canonical_catalog
         return real(where, *args, **kwargs)
 
     def during(name, method):
-        def step(walk, node):
+        def step(walk, node, **options):
             phase[0] = name
             try:
-                answer = method(walk, node)
+                answer = method(walk, node, **options)
             finally:
                 phase[0] = ""
             if name == "read" and node["kind"] == "blob":
                 reads.append((node["ref"]["sha256"], str(answer[0][1])))
+                origin, physical, _, taskless = answer[0][2]
+                assert physical == answer[0][1] and origin == answer[1]
+                if node["ref"]["sha256"] == loose["sha256"]:
+                    assert origin == child and taskless
             return answer
         return step
 
@@ -641,7 +721,7 @@ def test_a_late_first_use_joins_the_sweep_after_many_small_skeletons(root, monke
     assert list(reads.items()) == [((pack.name, offset), 1) for offset in offsets], reads
     assert not (packs.packs_dir(root) / packs.DAMAGED_MARK).exists()
     for ref, raw in views:
-        assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == raw
+        assert packs.blob_bytes(root, {**ref, "path": ""}) == raw
     assert packs.blob_bytes(root, demand_ref, task_id=task) == demand["data"]
 
 
@@ -764,7 +844,7 @@ def test_repeated_packed_parts_larger_than_cache_reuse_child_after_eviction_and_
         assert opened == before, opened  # no raw cache survives the previous drain
     _proven(state)
     for ref, raw in views:
-        assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == raw
+        assert packs.blob_bytes(root, {**ref, "path": ""}) == raw
 
 
 def test_reloaded_part_skips_gzip_within_a_drain_but_not_placement_lookup(root, monkeypatch):
@@ -867,6 +947,7 @@ def test_loose_view_hints_warm_only_parts_not_in_the_parent_container(root, monk
     task = "mixed-parts"
     child = headless.prepare_task_drive(root, task, "empty")
     ref, whole = _seed_legacy_view(root, child, messages, 0)
+    ref["task_id"] = task  # the legacy placement has a task-scoped reader for private parts
     packs.shared_placement_path(root, ref["sha256"]).unlink()
     for part in parts:
         _blob(child, part["data"])
@@ -890,10 +971,11 @@ def test_loose_view_hints_warm_only_parts_not_in_the_parent_container(root, monk
     _proven(state)
     assert decoding["starts"] == (0 if all_contained else 1), decoding
     assert warmed == ([] if all_contained else [(paths[1], part["sha256"]) for part in parts[1::2]])
-    assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task) == whole
+    assert packs.blob_bytes(root, {**ref, "path": ""}) == whole
 
 
-def test_queued_hint_does_not_decode_a_part_that_demand_has_cached(root, monkeypatch):
+@pytest.mark.parametrize("same_task", [True, False], ids=["same-task", "other-task"])
+def test_queued_hint_does_not_decode_a_part_that_demand_has_cached(root, monkeypatch, same_task):
     task = "warm-after-demand"
     child = headless.prepare_task_drive(root, task, "empty")
     part = legacy.member(b'{"value":1}')
@@ -903,11 +985,22 @@ def test_queued_hint_does_not_decode_a_part_that_demand_has_cached(root, monkeyp
     reads = count_packed_reads(monkeypatch)
     with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
         (_, warm), = packs.packed_part_hints(root, task, {part["sha256"]}, check_open=lambda: None)
-        stored = obs.write_blob_bytes(root, part["data"], task_id=task)
-        assert not pathlib.Path(stored["path"]).exists()
-        assert packs.shared_part_reader(root, task_id=task)(part["sha256"]) == part["data"]
-        warm()
-    assert not reads, reads  # no XZ witness exists; only the ordinary root/digest cache can cancel the hint
+        owner = task if same_task else "other-task"
+        stored = obs.write_blob_bytes(root, part["data"], task_id=owner)
+        loose = pathlib.Path(stored["path"])
+        assert not loose.exists()
+        stat_path = pathlib.Path.stat
+
+        def reject_loose(path, *args, **kwargs):
+            assert not path.is_relative_to(loose.parent), path
+            return stat_path(path, *args, **kwargs)
+
+        with monkeypatch.context() as paths:
+            paths.setattr(pathlib.Path, "stat", reject_loose)
+            assert packs.shared_part_reader(root, task_id=owner)(part["sha256"]) == part["data"]
+            assert packs.active_part_cache.get().size == 0  # the container only cancels its own hint
+            warm()
+    assert reads == ({} if same_task else {(pack.name, 0): 1}), reads
 
 
 @pytest.mark.parametrize("consumer", ["splice", "record", "carry"])
@@ -943,7 +1036,7 @@ def test_direct_warm_moves_only_when_demand_selects_the_foreign_pack(root, monke
             assert read(part["sha256"]) == part["data"]
             walk = source_retention.RetentionWalk(root, child, {})
             assert walk._carry_parts(view.skeleton, task) == 0  # the parent pack, not the child gzip, proved custody
-            assert (part["sha256"], "json") in walk.parent_proven
+            assert (part["sha256"], "json", task) in walk.parent_proven
         else:
             assert read(part["sha256"]) == part["data"]
         assert cache.get(key) == part["data"] and cache.size == part["size"]
@@ -1171,8 +1264,8 @@ def test_own_sidecar_bytes_do_not_answer_a_taskless_sqlite_lookup(root, monkeypa
             assert reads == {(pack.name, 0): 1}
             assert cache.get(key) is None and cache.size == part["size"]
         if prior_read in {"carry", "warm-carry"}:
-            assert walk._carry_parts(view.skeleton, task, rows=True) == 0
-            assert (part["sha256"], "json") in walk.parent_proven
+            assert walk._carry_parts(view.skeleton, task) == 0  # a loose scoped view can use this proof
+            assert (part["sha256"], "json", task) in walk.parent_proven
         elif prior_read == "loose-splice":
             loose, whole = _seed_legacy_view(root, root, [message], 0)
             assert packs.blob_bytes(root, loose, task_id=task) == whole
@@ -1186,6 +1279,93 @@ def test_own_sidecar_bytes_do_not_answer_a_taskless_sqlite_lookup(root, monkeypa
         assert reads == {(pack.name, 0): 1}  # in the warm case the carry selected the already decoded member
         with pytest.raises(packs.EvidenceUnavailable):
             obs.container_blob_bytes(root, ref)
+
+
+@pytest.mark.parametrize("layout", ["indexed", "warm-indexed", "own-only", "own-only-refused"])
+def test_container_carry_selects_the_index_before_trying_the_parent_own_sidecar(root, monkeypatch, layout):
+    import errno
+
+    from ouroboros import task_source_store as tss
+
+    task = "carry-own-index"
+    child = headless.prepare_task_drive(root, task, "empty")
+    message = {"content": "a part whose archive also has the current task's sidecar"}
+    part = legacy.member(obs._json_bytes(message))
+    digest = part["sha256"]
+    pack, sidecar = legacy.write_pack(root, task, 1, [part])
+    indexed = layout.endswith("indexed")
+    if indexed:
+        legacy.index(root, pack, sidecar)
+    if layout == "warm-indexed":
+        _blob(child, part["data"])  # this twin lets packed hints warm, but cannot prove placement
+    view = tokenize({"messages": [message]}, obs._json_bytes)
+    body, size = view.whole_digest()
+    part_name, skeleton_name = obs.call_body_name(digest, "json"), obs.call_body_name(body, "json", shared=True)
+    obs._store_bodies(root, task, {skeleton_name: view.skeleton})
+    ref = obs._blob_ref(root, body, "json", size, task, shared=True)
+    state = {"promoted_ref_count": 0}
+    walk = source_retention.RetentionWalk(root, child, state)
+    reads, probes, writes = count_packed_reads(monkeypatch), [], []
+    blob_bytes, put = packs.blob_bytes, tss.put_sources
+
+    def probe(where, given, **kwargs):
+        if where == root and given.get("sha256") == digest and kwargs.get("_part") == "carry":
+            probes.append(kwargs.get("_allow_own", True))
+        return blob_bytes(where, given, **kwargs)
+
+    def put_part(where, owner, rows, **kwargs):
+        if where == root and any(row["path"] == part_name for row in rows):
+            writes.append(owner)
+            if indexed or layout == "own-only-refused":
+                raise OSError(errno.ENOSPC, "fixture: refused to write the part")
+        return put(where, owner, rows, **kwargs)
+
+    monkeypatch.setattr(packs, "blob_bytes", probe)
+    monkeypatch.setattr(tss, "put_sources", put_part)
+    with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
+        if layout == "warm-indexed":
+            _read_part_hints(root, task, [digest])
+            assert reads == {(pack.name, 0): 1}
+        if layout == "own-only-refused":
+            with pytest.raises(OSError, match="refused to write the part"):
+                walk._carry_parts(view.skeleton, task, rows=True)
+        else:
+            assert walk._carry_parts(view.skeleton, task, rows=True) == (0 if indexed else 1)
+    assert reads == {(pack.name, 0): 1}
+    assert (probes, writes) == (([False], []) if indexed else ([False, True], [task]))
+    assert not (root / "observability" / "blobs" / f"{part_name}.gz").exists()
+    if indexed:
+        assert walk.parent_proven[(digest, "json", "")] == (None, True)
+    if layout == "own-only-refused":
+        with pytest.raises(packs.EvidenceUnavailable):
+            obs.container_blob_bytes(root, ref)
+    else:
+        assert obs.container_blob_bytes(root, ref) == view.whole()
+
+
+def test_container_carry_proves_taskless_reach_when_its_first_hit_is_a_nested_view(root, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    task = "nested-carry"
+    child = headless.prepare_task_drive(root, task, "empty")
+    nested = {"messages": [{"content": "nested part"}]}
+    nested_ref = obs.write_shared_blob(root, nested, {}, task_id=task)
+    stock = legacy.member(obs._json_bytes(nested))
+    pack, sidecar = legacy.write_pack(root, task, 1, [stock])
+    legacy.index(root, pack, sidecar)
+    outer = tokenize({"messages": [nested]}, obs._json_bytes)
+    digest, = token_digests(outer.skeleton)
+    assert digest == nested_ref["sha256"] == stock["sha256"]
+    path = tss.call_container_path(root, task)
+    direct = obs.call_body_name(digest, "json")
+    assert tss.get_source_info(root, task, direct + ".shared", container_path=path)
+    assert tss.get_source_info(root, task, direct, container_path=path) is None
+    walk = source_retention.RetentionWalk(root, child, {"promoted_ref_count": 0})
+    reads = count_packed_reads(monkeypatch)
+    assert walk._carry_parts(outer.skeleton, task, rows=True) == 0
+    assert walk.parent_proven[(digest, "json", "")] == (None, True)
+    assert reads == {(pack.name, 0): 1}
+    assert tss.get_source_info(root, task, direct, container_path=path) is None
 
 
 @pytest.mark.parametrize("sqlite_splice", [False, True])
@@ -1296,6 +1476,144 @@ def _read_part_hints(root, task, digests):
         warm()
 
 
+def test_container_hits_skip_the_loose_tree_for_demand_and_every_order_hint(root, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    task = "container-first"
+    child = headless.prepare_task_drive(root, task, "empty")
+    (child / "observability" / "blobs").mkdir(parents=True, exist_ok=True)
+    whole = {"messages": [{"role": "user", "content": "one exact part"}]}
+    parts = {}
+    ref = obs.write_shared_blob(root, whole, parts, task_id=task)
+    (digest,) = parts
+    direct = obs.write_blob(root, {"direct": True}, task_id=task)
+    loose_dirs = {candidate / "observability" / "blobs" for candidate in (root, child, child.resolve())}
+
+    def guarded(op):
+        def check(path, *args, **kwargs):
+            assert not any(pathlib.Path(path).is_relative_to(directory) for directory in loose_dirs), (op, path)
+            return op(path, *args, **kwargs)
+        return check
+
+    with monkeypatch.context() as paths:
+        for name in ("stat", "lstat", "resolve", "open"):
+            paths.setattr(pathlib.Path, name, guarded(getattr(pathlib.Path, name)))
+        paths.setattr(packs, "read_loose_gzip", guarded(packs.read_loose_gzip))
+        paths.setattr(gzip, "open", guarded(gzip.open))
+        replay = PackedPartReplay(root, child)
+        with packs.part_cache_scope(packed_only=True, replay=replay):
+            assert packs.read_position(root, sha256=ref["sha256"], kind="json", task_id=task) == ()
+            assert not list(packs.packed_part_hints(root, task, parts, check_open=lambda: None))
+            hints = evidence_part_cache.LooseViewHintBatch(replay, {ref["sha256"], direct["sha256"]})
+            assert hints.skeleton(ref["sha256"], 2048) is None
+            assert hints.skeleton(direct["sha256"], 2048) == b""
+            witness, part_witness = [], []
+            raw = packs.blob_bytes(root, ref, _source_out=witness)
+            assert json.loads(raw) == whole
+            assert json.loads(packs.blob_bytes(root, parts[digest], _part="check", _source_out=part_witness)) == whole["messages"][0]
+            container = tss.call_container_path(root, task)
+            assert witness == [(root, container, tokenize(whole, obs._json_bytes).skeleton, False)]
+            assert part_witness == [(root, container, None, False)]
+
+
+@pytest.mark.parametrize("unanswered", [False, True], ids=["ready", "unanswered"])
+def test_retention_batches_container_order_hints_beside_older_packs(root, monkeypatch, unanswered):
+    from ouroboros import task_source_store as tss
+
+    task = "batch-order"
+    child = headless.prepare_task_drive(root, task, "empty")
+    packs.packs_dir(root).mkdir(parents=True, exist_ok=True)
+    refs = [obs.write_blob(root, {"result": n}, task_id=task) for n in range(9)]
+    container = tss.call_container_path(root, task)
+    attempts, opened, connect = [], [], tss._connect
+
+    def count(path, *args, **kwargs):
+        if path == container and kwargs.get("passive"):
+            attempts.append(path)
+            if unanswered:
+                return None  # an existing container could not answer; the real read must still try it
+            result = connect(path, *args, **kwargs)
+            if result is not None:
+                opened.append(path)
+            return result
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(tss, "_connect", count)
+    _drain_views(root, child, task, refs)
+    assert attempts == [container, container]  # one ordering batch and one subsequent loose-view hint batch
+    assert opened == ([] if unanswered else attempts)
+    assert [obs.container_blob_bytes(root, ref) for ref in refs] == [obs._json_bytes({"result": n}) for n in range(9)]
+
+
+@pytest.mark.parametrize("metadata", ["ready", "unanswered", "no-archive"])
+def test_inventory_keeps_exact_parts_with_interleaved_order_hints(root, monkeypatch, metadata):
+    from ouroboros import task_source_store as tss
+
+    task = "interleaved-inventory"
+    child = headless.prepare_task_drive(root, task, "empty")
+    if metadata != "no-archive":
+        legacy.index(root, *legacy.write_pack(root, "older", 1, [legacy.member(b'{"older":true}')]))
+    obs.write_blob(root, {"existing": "parent call container"}, task_id=task)
+    refs = []
+    for n in range(9):
+        payload, parts = {"messages": [{"content": f"one new message part {n}"}]}, {}
+        ref = obs.write_shared_blob(child, payload, parts, task_id=task)
+        [part] = parts.values()
+        obs.write_call_manifest(child, task_id=task, call_id=f"view-{n:02}", manifest={
+            "call_type": "llm_request", "full_payload_ref": ref, "shared_parts": [part],
+        })
+        refs.append((ref, obs._json_bytes(payload)))
+
+    paths = {tss.call_container_path(place, task) for place in (root, child)}
+    attempted, order_attempted, order_opened = set(), [], []
+    in_position, position, connect = False, packs.read_position, tss._connect
+
+    def order_probe(*args, **kwargs):
+        nonlocal in_position
+        in_position = True
+        try:
+            return position(*args, **kwargs)
+        finally:
+            in_position = False
+
+    def count(path, *args, **kwargs):
+        passive = path in paths and kwargs.get("passive")
+        if passive:
+            attempted.add(path)
+            if in_position:
+                order_attempted.append(path)
+            if metadata == "unanswered":
+                return None  # the exact demand read remains available
+        conn = connect(path, *args, **kwargs)
+        if passive and in_position and conn is not None:
+            order_opened.append(path)
+        return conn
+
+    monkeypatch.setattr(packs, "read_position", order_probe)
+    monkeypatch.setattr(tss, "_connect", count)
+    state = _walk(root, child, task)
+    _proven(state)
+    assert state["call_inventory_preserved"]
+    expected = sorted(paths) if metadata != "no-archive" else []
+    assert attempted == set(expected)
+    assert sorted(order_attempted) == expected  # no second SQLite open for the following skeletons
+    assert sorted(order_opened) == (expected if metadata == "ready" else [])
+    remove_store_tree(child)
+    assert [obs.container_blob_bytes(root, ref) for ref, _ in refs] == [raw for _, raw in refs]
+
+
+def test_a_cached_private_container_part_cannot_answer_a_taskless_splice(root):
+    raw = b'{"authorship":"private"}'
+    own = obs.write_blob_bytes(root, raw, task_id="private-parts")
+    digest = own["sha256"]
+    with packs.part_cache_scope():
+        assert packs.shared_part_reader(root, task_id="private-parts")(digest) == raw
+        with pytest.raises(FileNotFoundError):
+            packs.shared_part_reader(root, task_id="private-parts", inside_container=True)(digest)
+        with pytest.raises(FileNotFoundError):
+            packs.shared_part_reader(root, task_id="other-task")(digest)
+
+
 def test_part_hint_leaves_a_legacy_wal_container_to_demand(root, monkeypatch):
     import contextlib
     import sqlite3
@@ -1317,6 +1635,9 @@ def test_part_hint_leaves_a_legacy_wal_container_to_demand(root, monkeypatch):
 
     reads = count_packed_reads(monkeypatch)
     with packs.part_cache_scope(packed_only=True, replay=PackedPartReplay(root, child)):
+        assert packs.read_position(root, sha256=part["sha256"], kind="json", task_id=task) is None
+        batch = evidence_part_cache.LooseViewHintBatch(PackedPartReplay(root, child), {part["sha256"]})
+        assert batch.skeleton(part["sha256"], 2048) is None
         _read_part_hints(root, task, {part["sha256"]})
         assert store.wal_file(container) and not reads
         assert packs.blob_bytes(root, {**ref, "path": ""}, task_id=task, _part="check") == part["data"]

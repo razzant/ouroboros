@@ -2,9 +2,14 @@
 count logical calls — through the real loop wrapper, memory, replay and the canonical copy."""
 from __future__ import annotations
 
+import errno
+import gzip
+import hashlib
 import json
+import pathlib
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -41,6 +46,203 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
     # The live start frame IS the durable payload (same ts), so a backfill dedupes it.
     live_start = next(frame for frame in registry.frames if frame.get("type") == "tool_call_started")
     assert (live_start["ts"], live_start["invocation_id"]) == (start["ts"], start["invocation_id"])
+
+
+@pytest.mark.parametrize("lost_body", [False, True])
+def test_dispatch_rechecks_the_persisted_body_before_running_the_tool(tmp_path, monkeypatch, lost_body):
+    from ouroboros import evidence_packs as packs, observability as obs, task_source_store as tss
+    from tests._source_store_helpers import delete_source
+
+    canonical = tmp_path / "canonical"
+    opened, at_handler = [], []
+    read_container = obs.container_blob_bytes
+
+    def observe(root, ref, **kwargs):
+        opened.append(root)
+        if lost_body:
+            assert delete_source(root, "task-1", obs.call_body_name(ref["sha256"], ref["kind"]),
+                                 container_path=tss.call_container_path(root, "task-1"))
+        return read_container(root, ref, **kwargs)
+
+    monkeypatch.setattr(obs, "container_blob_bytes", observe)
+    if not lost_body:
+        monkeypatch.setattr(packs, "read_loose_gzip", lambda path, *_: pytest.fail(f"opened legacy gzip {path}"))
+
+    def handler(_name, _args):
+        [dispatch] = _rows(tmp_path / "child" / "logs" / "tools.jsonl")
+        at_handler.append((list(opened), dispatch))
+        return ToolResult(status="ok", code="OK", text="contents")
+
+    result, _ = _call(_Registry(tmp_path, handler), tmp_path)
+    [(before, dispatch)] = at_handler
+    assert result["result"] == "contents" and before == [canonical.resolve()]
+    if lost_body:
+        assert dispatch["args_source_status"].startswith("unavailable:") and "args_source_ref" not in dispatch
+    else:
+        assert dispatch["args_source_status"] == "ready" and dispatch["args_source_ref"]["call_id"] == (
+            f"tool_dispatch_{dispatch['invocation_id']}")
+
+
+@pytest.mark.parametrize("placement", ["container", "loose", "legacy", "bool-zero", "float-zero", "text-zero"])
+def test_dispatch_wait_is_selected_from_the_persisted_manifest(tmp_path, monkeypatch, placement):
+    from ouroboros import evidence_packs as packs, observability as obs, store, task_source_store as tss
+
+    canonical = (tmp_path / "canonical").resolve()
+    container = tss.call_container_path(canonical, "task-1")
+    obs.write_blob_bytes(canonical, b'{"earlier":"call"}', task_id="task-1")
+    real_write, real_read, put_sources = obs.persist_call, obs.read_call_payload, tss.put_sources
+    real_lock, loose_read = tss._db_lock, packs.read_loose_gzip
+    waits, loose_opens, at_handler = [], [], []
+    wait_for_container = placement == "container"
+
+    def refuse_dispatch_write(*args, **kwargs):
+        if kwargs.get("container_path") == container:
+            raise tss.ContainerLockBusy(errno.EAGAIN, "fixture container refused the dispatch write")
+        return put_sources(*args, **kwargs)
+
+    def persist(root, **kwargs):
+        if kwargs["call_type"] != "tool_dispatch":
+            return real_write(root, **kwargs)
+        with monkeypatch.context() as patch:
+            if placement == "loose":
+                patch.setattr(tss, "put_sources", refuse_dispatch_write)
+                patch.setattr(obs, "_REFUSED_CONTAINERS", set())
+            saved = real_write(root, **kwargs)
+        path = pathlib.Path(saved["manifest_ref"]["path"])
+        manifest = json.loads(path.read_bytes())
+        ref = manifest["full_payload_ref"]
+        assert type(ref["compressed_size"]) is int
+        if placement == "loose":
+            assert ref["compressed_size"] == pathlib.Path(ref["path"]).stat().st_size > 0
+        else:
+            assert ref["compressed_size"] == 0
+        if placement not in ("loose", "container"):
+            # The same historical address remains readable when placement metadata is absent or isn't an int.
+            loose = pathlib.Path(ref["path"])
+            raw = obs.container_blob_bytes(root, ref)
+            assert raw is not None
+            loose.parent.mkdir(parents=True, exist_ok=True)
+            loose.write_bytes(gzip.compress(raw))
+            if placement == "legacy":
+                del ref["compressed_size"]
+            else:
+                ref["compressed_size"] = {"bool-zero": False, "float-zero": 0.0, "text-zero": "0"}[placement]
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        # The writer's acknowledgement carries neither proof of the bytes nor authority to choose a read policy.
+        return False
+
+    def read_with_contender(root, *, task_id, call_id, **kwargs):
+        if not call_id.startswith("tool_dispatch_"):
+            return real_read(root, task_id=task_id, call_id=call_id, **kwargs)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with real_lock(container):
+                held.set()
+                assert release.wait(10), "dispatch read did not let the fixture release its lock"
+
+        def observe_lock(path, *, timeout_sec):
+            if path == container:
+                waits.append(timeout_sec)
+                if wait_for_container:
+                    assert 0 < timeout_sec <= 5
+                    release.set()
+                else:
+                    assert timeout_sec == 0
+            return real_lock(path, timeout_sec=timeout_sec)
+
+        def open_loose(path, *args, **opts):
+            loose_opens.append(path)
+            assert not release.is_set()
+            return loose_read(path, *args, **opts)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            holder = executor.submit(hold)
+            try:
+                assert held.wait(10)
+                with monkeypatch.context() as patch, store.acquisition_budget(5):
+                    patch.setattr(tss, "_db_lock", observe_lock)
+                    patch.setattr(packs, "read_loose_gzip", open_loose)
+                    patch.setattr(packs, "_shared_whole", lambda *a, **kw: pytest.fail("probed shared placement"))
+                    value = real_read(root, task_id=task_id, call_id=call_id, **kwargs)
+                assert release.is_set() == wait_for_container
+                return value
+            finally:
+                release.set()
+                holder.result(timeout=10)
+
+    def handler(_name, _args):
+        [dispatch] = _rows(tmp_path / "child" / "logs" / "tools.jsonl")
+        at_handler.append(dispatch)
+        return ToolResult(status="ok", code="OK", text="contents")
+
+    monkeypatch.setattr(obs, "persist_call", persist)
+    monkeypatch.setattr(obs, "read_call_payload", read_with_contender)
+    result, _ = _call(_Registry(tmp_path, handler), tmp_path, timeout=20)
+    [dispatch] = at_handler
+    assert result["result"] == "contents" and dispatch["args_source_status"] == "ready"
+    assert len(waits) == 1
+    receipt = dispatch["args_source_ref"]
+    assert receipt["call_id"] == f"tool_dispatch_{dispatch['invocation_id']}"
+    path = obs.call_manifest_path(canonical, "task-1", receipt["call_id"])
+    assert pathlib.Path(receipt["path"]) == path and hashlib.sha256(path.read_bytes()).hexdigest() == receipt["sha256"]
+    manifest, payload, _ = real_read(canonical, task_id="task-1", call_id=receipt["call_id"])
+    assert payload["invocation_id"] == dispatch["invocation_id"] and payload["arguments"] == {"path": "a.txt"}
+    assert loose_opens == ([] if wait_for_container else [pathlib.Path(manifest["full_payload_ref"]["path"])])
+
+
+@pytest.mark.parametrize(("fault", "status"), [
+    ("no-manifest", "FileNotFoundError"),
+    ("damaged-loose", "EvidenceCorrupt"),
+    ("stale-manifest", "ValueError"),
+    ("stale-body", "ValueError"),
+])
+def test_dispatch_does_not_publish_unverified_source_or_veto_the_tool(tmp_path, monkeypatch, fault, status):
+    from ouroboros import observability as obs, task_source_store as tss
+
+    real_write = obs.persist_call
+
+    def refuse(*args, **kwargs):
+        raise tss.ContainerLockBusy(errno.EAGAIN, "fixture container write refused")
+
+    def persist(root, **kwargs):
+        if kwargs["call_type"] != "tool_dispatch":
+            return real_write(root, **kwargs)
+        if fault == "no-manifest":
+            return False
+        if fault == "stale-body":
+            kwargs["payload"] = {**kwargs["payload"], "invocation_id": "older-invocation"}
+        with monkeypatch.context() as patch:
+            if fault == "damaged-loose":
+                patch.setattr(tss, "put_sources", refuse)
+                patch.setattr(obs, "_REFUSED_CONTAINERS", set())
+            saved = real_write(root, **kwargs)
+        path = pathlib.Path(saved["manifest_ref"]["path"])
+        if fault == "stale-manifest":
+            manifest = json.loads(path.read_bytes())
+            path.write_text(json.dumps({**manifest, "call_id": "tool_dispatch_older"}), encoding="utf-8")
+        elif fault == "damaged-loose":
+            ref = json.loads(path.read_bytes())["full_payload_ref"]
+            assert ref["compressed_size"] > 0
+            loose = pathlib.Path(ref["path"])
+            raw = gzip.decompress(loose.read_bytes())
+            damaged = raw.replace(b'a.txt', b'b.txt')
+            assert damaged != raw and len(damaged) == len(raw)
+            loose.write_bytes(gzip.compress(damaged))
+        return saved
+
+    at_handler = []
+
+    def handler(_name, _args):
+        [dispatch] = _rows(tmp_path / "child" / "logs" / "tools.jsonl")
+        at_handler.append(dispatch)
+        return ToolResult(status="ok", code="OK", text="contents")
+
+    monkeypatch.setattr(obs, "persist_call", persist)
+    result, _ = _call(_Registry(tmp_path, handler), tmp_path)
+    [dispatch] = at_handler
+    assert result["result"] == "contents"
+    assert dispatch["args_source_status"] == f"unavailable:{status}" and "args_source_ref" not in dispatch
 
 
 def test_repeated_provider_ids_are_distinct_invocations(tmp_path):

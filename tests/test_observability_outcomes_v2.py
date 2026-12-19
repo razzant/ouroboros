@@ -321,7 +321,8 @@ def test_write_blob_accepts_concurrent_same_payload_publish(tmp_path):
         refs = list(pool.map(lambda _: write_blob(tmp_path, payload), range(16)))
 
     assert len({ref["sha256"] for ref in refs}) == 1
-    assert all(os.path.exists(ref["path"]) for ref in refs)
+    assert all(ref["compressed_size"] == os.stat(ref["path"]).st_size for ref in refs)
+    assert read_blob_ref(tmp_path, refs[0]) == payload
 
 
 def _request_view(index: int) -> dict:
@@ -364,7 +365,7 @@ def test_a_task_call_keeps_every_body_in_its_private_call_container(tmp_path, mo
     for index, ref in enumerate(refs):
         manifest = json.loads((calls_dir / pathlib.Path(ref["manifest_ref"]["path"]).name).read_text(encoding="utf-8"))
         body = manifest["full_payload_ref"]
-        assert body["task_id"] == "task-1"
+        assert body["task_id"] == "task-1" and body["compressed_size"] == 0
         raw = container_blob_bytes(tmp_path, body)
         expected = _request_view(index) if index < 2 else {"tool": "read_file", "result": "private needle"}
         assert raw == observability._json_bytes(expected)
@@ -490,10 +491,62 @@ def test_a_call_container_that_refuses_the_write_leaves_the_call_recorded(tmp_pa
         assert receipt["manifest_ref"]["sha256"], receipt
         manifest = json.loads(pathlib.Path(receipt["manifest_ref"]["path"]).read_text(encoding="utf-8"))
         body = manifest["full_payload_ref"]
-        assert pathlib.Path(body["path"]).is_file()
+        assert body["compressed_size"] == pathlib.Path(body["path"]).stat().st_size
         if posix_private_modes_supported():
             assert os.stat(body["path"]).st_mode & 0o777 == 0o600
         assert read_blob_ref(tmp_path, body) == {"message": {"content": f"held {index}"}}
+
+
+@pytest.mark.parametrize("lock_refuses", [False, True], ids=["acquired-after-close", "refused-after-close"])
+def test_a_closed_publication_cannot_reach_loose_after_the_container_lock(tmp_path, monkeypatch, lock_refuses):
+    from contextlib import contextmanager
+    from errno import EAGAIN
+
+    from ouroboros import task_source_store as tss
+    from ouroboros.task_custody import PublicationClosed, publication_fence
+
+    lock, closed = tss._writer_lock, False
+
+    @contextmanager
+    def close_during_acquisition(path, **kw):
+        nonlocal closed
+        with lock(path, **kw) as deadline:
+            closed = True
+            if lock_refuses:
+                raise tss.ContainerLockBusy(EAGAIN, "writer lock timed out")
+            yield deadline  # the real put_sources raises its own PublicationClosed past this seam
+
+    monkeypatch.setattr(tss, "_writer_lock", close_during_acquisition)
+    monkeypatch.setattr(observability, "_held_gzip", lambda *_: pytest.fail("probed loose after publication closed"))
+    with publication_fence(lambda: closed), pytest.raises(PublicationClosed):
+        persist_call(tmp_path, task_id="closed", call_id="c1", call_type="llm_request", payload=_request_view(1))
+    assert closed and not observability.call_manifest_path(tmp_path, "closed", "c1").exists()
+    assert not (tmp_path / "observability" / "blobs").exists()
+
+
+def test_retained_manifest_admits_logical_version_before_opening_its_container(tmp_path):
+    from ouroboros.context_attempt_reader import _admit_record
+    from ouroboros.source_retention import manifest_version_ref
+    from ouroboros.task_source_store import call_container_path
+
+    task, seen = "archive", []
+    ref = observability.write_call_manifest(tmp_path, task_id=task, call_id="c1", manifest={"example": "old"})
+    path = pathlib.Path(ref["path"])
+    original = path.read_bytes()
+    observability.write_blob_bytes(tmp_path, original, kind="txt", task_id=task)
+    path.unlink()
+    version = pathlib.Path(manifest_version_ref(tmp_path, ref["sha256"])["path"])
+    assert not version.exists()
+    admit_record = _admit_record(len(original))
+
+    def admit(path):
+        seen.append(path)
+        admit_record(path)
+
+    raw, manifest = observability.read_call_manifest_ref(
+        tmp_path, ref, task_id=task, with_raw=True, max_bytes=len(original), admit=admit)
+    assert raw == original and manifest["example"] == "old"
+    assert seen == [version, call_container_path(tmp_path, task)]
 
 
 @pytest.mark.parametrize("damage", ["future_schema", "foreign_file"])

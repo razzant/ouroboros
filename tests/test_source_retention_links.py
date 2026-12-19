@@ -1,6 +1,7 @@
 """Immutable promotion shares storage without sharing a mutable publication."""
 
 import errno
+import gzip
 import json
 import shutil
 from collections import Counter
@@ -82,6 +83,78 @@ def test_failed_blob_publication_retains_child_until_retry(tmp_path, monkeypatch
     assert headless.remove_subagent_task_drive(parent, task, live=lambda _task: False) is True
     assert not child.exists()
     assert observability.read_call_payload(parent, task_id=task, call_id="call")[1] == payload
+
+
+def test_promotion_copies_a_body_addressed_in_another_retained_drive(tmp_path):
+    parent, task = tmp_path / "canonical", "producing"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    retained = headless.prepare_task_drive(parent, "earlier", "empty")
+    assert source_retention.retained_child_root(parent, retained)
+    payload = {"result": "still held beside an earlier producer"}
+    ref = observability.write_blob(retained, payload)
+    promoted, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": ref}}})
+    assert state["status"] == "complete", state
+    dest = Path(promoted["trace_refs"]["timeout_repeat"]["first"]["path"])
+    assert dest.is_relative_to(parent / "observability" / "blobs") and dest.is_file()
+    remove_store_tree(child)
+    remove_store_tree(retained)
+    assert observability.read_blob_ref(parent, {**ref, "path": ""}) == payload
+
+
+def test_promotion_checks_the_linked_bytes_before_publishing(tmp_path, monkeypatch):
+    parent, task = tmp_path / "canonical", "replaced-origin"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    payload = {"result": "retained before its source changes"}
+    ref = observability.write_blob(child, payload)
+    original = Path(ref["path"])
+    exact = original.read_bytes()
+    row = {"trace_refs": {"timeout_repeat": {"first": ref}}}
+    calls, link = [], source_retention.os.link
+
+    def changed(source, target):
+        if Path(source) == original.resolve():
+            calls.append(source)
+            original.write_bytes(gzip.compress(b'{"different": true}'))
+        return link(source, target)
+
+    with monkeypatch.context() as changing:
+        changing.setattr(source_retention.os, "link", changed)
+        _, state = observability.promote_child_task_refs(parent, child, task, row)
+    assert calls and state["status"] == "incomplete", state
+    target = parent / "observability" / "blobs" / original.name
+    assert not target.exists() and child.exists()
+    original.write_bytes(exact)
+    assert observability.promote_child_task_refs(parent, child, task, row)[1]["status"] == "complete"
+    remove_store_tree(child)
+    assert observability.read_blob_ref(parent, {**ref, "path": ""}) == payload
+
+
+def test_promotion_refuses_a_loose_link_to_bytes_outside_its_drive(tmp_path, monkeypatch):
+    from ouroboros import evidence_packs as packs
+
+    parent, task = tmp_path / "canonical", "producing"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    foreign = Path(observability.write_blob(tmp_path / "foreign", {"result": "foreign exact body"})["path"])
+    ref = {"path": str(child / "observability" / "blobs" / foreign.name), "sha256": foreign.name.split(".")[0],
+           "kind": "json", "encoding": "gzip"}
+    link = Path(ref["path"])
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(foreign)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    read = packs.read_loose_gzip
+
+    def confined(path, *args, **kwargs):
+        assert Path(path).resolve() != foreign.resolve(), "opened a linked source outside the drive"
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(packs, "read_loose_gzip", confined)
+    _, state = observability.promote_child_task_refs(parent, child, task,
+        {"trace_refs": {"timeout_repeat": {"first": ref}}})
+    assert state["unavailable_refs"][0]["reason"] == "invalid_scope", state
+    assert not (parent / "observability" / "blobs" / foreign.name).exists()
 
 
 def test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once(tmp_path, monkeypatch):
