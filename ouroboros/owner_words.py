@@ -998,9 +998,17 @@ def _tree_words(ctx: Any, *, read: bool = False, also: Any = ()) -> Tuple[List[D
     root = _data_root(ctx) if held or read else None
     accounts = partial(owner_place_accounts, snapshots={})
     unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=accounts, metadata=_ctx_metadata(ctx))
-    rows = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0] + directive_owner_rows(
-        ctx, unconfirmed=unconfirmed) + _held_words(
+    inherited = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0]
+    reached = _held_words(
         held, root, str(getattr(ctx, "task_id", "") or ""), context=False, accounts=accounts, read=read, also=also)
+    # A later addressed copy upgrades an unconfirmed birth copy only for the same physical row. Keep the inherited
+    # record, identity and position; plain historical passive Replies and room-only context keep their standing.
+    by_digest = {row["row_sha256"]: row for row in reached if row["carrier"] == "held" and row.get("row_sha256")}
+    for row in inherited:
+        if row["carrier"].startswith("went to ") and row["carrier"].endswith(" (unconfirmed)"):
+            if addressed := by_digest.get(row.get("row_sha256")):
+                row.update(carrier="held", task_id=addressed["task_id"])  # _deduped supplies missing files
+    rows = inherited + directive_owner_rows(ctx, unconfirmed=unconfirmed) + reached
     limits = post_answer_context(ctx)
     return [with_answer_limits(row, limits) for row in _deduped(rows)], root, accounts
 

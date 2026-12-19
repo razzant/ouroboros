@@ -145,12 +145,13 @@ def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compare
 
 def _receipt_custody_failure(kind: str, detail: str = "", *, operation_unknown: bool = False) -> str:
     suffix = f" Observed result: {detail}" if detail else ""
-    next_step = ("inspect the executor's state before considering another attempt" if operation_unknown
-                 else "retry after receipt custody recovers")
+    readback = "check the receipt log"
+    if operation_unknown:
+        readback += " and inspect the executor's state"
     return (
         f"⚠️ TOOL_ERROR (verify_and_record): receipt_custody_failed for {kind}; "
-        "the check/observation may have run, but no durable receipt was recorded. "
-        f"Do not treat this verification as attested; {next_step}.{suffix}"
+        "the check/observation may have run, but the receipt write was not confirmed. "
+        f"Before considering another attempt, {readback}.{suffix}"
     )
 
 
@@ -760,23 +761,25 @@ def _record_delegation_zero_run(
             written = append_verification_receipt(
                 canonical_data_root(ctx), task_id, receipt,
             )
+            # Lost append confirmation does not erase an exact row the same recovery
+            # reader can already see. Settle the actor's projection under the lock,
+            # but keep the reply about this append unconfirmed.
+            if written or _durable_zero_run_receipt(ctx, gap_reasons=set()) == receipt:
+                bootstrap.update(zero_run_decision=decision, zero_run_basis=receipt["zero_run_basis"],
+                                 zero_run_receipt_recorded=True, exact_start_pending=False)
+                bootstrap.pop("zero_run_evidence_status", None)
+                bootstrap.pop("zero_run_evidence_gaps", None)
     except Exception as exc:
         return (
             "⚠️ TOOL_ERROR (verify_and_record): zero_run_custody_unknown: "
-            "the host could not atomically prove empty custody and claim the "
-            f"zero-run decision; no receipt was written ({type(exc).__name__}: {exc})."
+            "the host could not confirm the atomic claim of a zero-run decision "
+            f"({type(exc).__name__}: {exc}). Check custody and the receipt log before repeating it."
         )
     if not written:
         return (
             "⚠️ TOOL_ERROR (verify_and_record): the delegation_zero_run receipt "
-            "could not be durably written; no zero-run decision was recorded."
+            "write was not confirmed. Check the receipt log before repeating the decision."
         )
-    bootstrap["zero_run_decision"] = decision
-    bootstrap["zero_run_basis"] = receipt["zero_run_basis"]
-    bootstrap["zero_run_receipt_recorded"] = True
-    bootstrap["exact_start_pending"] = False
-    bootstrap.pop("zero_run_evidence_status", None)
-    bootstrap.pop("zero_run_evidence_gaps", None)
     return (
         "verify_and_record [delegation_zero_run] "
         f"{decision.upper()}: no physical leaf was started; typed host receipt recorded."

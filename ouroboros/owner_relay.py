@@ -414,7 +414,8 @@ def _source_label(root, chat_id: int) -> str:
 
 
 class RelayWriteUnconfirmed(OSError):
-    """The mailbox append began, but no successful write receipt came back."""
+    """No append receipt; a negative read-back alone rules out a deliverable row."""
+    row_visible: bool | None = None
 
 
 def is_plain_relay_note(entry: dict) -> bool:
@@ -430,18 +431,17 @@ def is_plain_relay_note(entry: dict) -> bool:
 def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, chat_id: int,
                 teller_task_id: str, canonical_root=None, sender_origin=None, client_surface=None, summary: str = "",
                 host_carried=None, work_reply=False, admit=None, attachment_route=None) -> tuple[dict, bool]:
-    """Mail lock: dedupe then append; caller bumps generation only on a new quote. ``host_carried`` (a dict naming
-    where the row went, ``went_to``: "" for a row addressed to the receiver) marks a row the host carries to a
-    member of its tree (``carry_to_members``): held and shown there, in no corpus, with no receipt and no return."""
-    from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+    """Dedupe and append under the mail lock; the caller revalidates a finish for a new or possibly readable quote.
+    ``host_carried`` (``went_to``: "" for an addressed row) marks carriage to a member of its tree (``carry_to_members``):
+    held and shown there, in no corpus, with no receipt and no return."""
+    from ouroboros.owner_mailbox import _holds, _mailbox_path, iter_mail_records
     from ouroboros.task_custody import task_mail_lock
     from ouroboros.utils import append_jsonl, utc_now_iso
     path = _mailbox_path(Path(root), task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     label = {} if quotes else {"label": _source_label(canonical_root or root, chat_id)}
-    quote_roots = {str(q.get("owner_row", {}).get("_owner_source_root") or "") for q in quotes
-                   if isinstance(q, dict)}
-    source_root = next(iter(quote_roots)) if len(quote_roots) == 1 and next(iter(quote_roots)) else str(canonical_root or root)
+    quote_roots = {str(q["owner_row"].get("_owner_source_root") or "") for q in quotes}
+    source_root = (quote_roots.pop() if len(quote_roots) == 1 else "") or str(canonical_root or root)
     entry = {"kind": KIND_RELAY, "msg_id": f"relay:{relay_id}:{task_id}", "ts": utc_now_iso(),
              "text": note, "relay": relay_envelope(relay_id, quotes, chat_id=chat_id, summary=summary, **label),
              "owner_rows": [q["owner_row"] for q in quotes], "source_task_id": teller_task_id,
@@ -465,13 +465,21 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
                 return prior, False
         if admit is not None and not admit():
             return {}, False  # the same mail lock orders the receiver's final drain; no append began
+        outcome = {}
         try:
-            written = append_jsonl(path, entry, require_lock=True, ensure_record_boundary=True)
-        except OSError as exc:
-            raise RelayWriteUnconfirmed("relay mailbox append outcome unknown") from exc
-        if not written:
-            raise RelayWriteUnconfirmed("relay mailbox append outcome unknown")
-    return entry, True
+            if append_jsonl(path, entry, require_lock=True, ensure_record_boundary=True, outcome=outcome):
+                return entry, True
+        except OSError:
+            log.debug("Relay mailbox append failed for %s", task_id, exc_info=True)
+        if outcome.get("write_attempted") is False and not work_reply:
+            raise OSError("relay mailbox append did not begin")
+        error = RelayWriteUnconfirmed("relay mailbox append outcome unknown")
+        if quotes and not work_reply and host_carried is None:
+            try:
+                error.row_visible = _holds(path, entry["msg_id"])
+            except OSError as exc:
+                raise error from exc
+        raise error
 
 
 def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="") -> str:
@@ -892,6 +900,8 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
                 # The birth stamp keeps the words and their standing; this later row supplies only the missing source.
                 carrier = inherited["carrier"]
                 standing = carrier.removeprefix("went to ") if carrier.startswith("went to ") else ""
+                if fact_of.get("delivery_unconfirmed"):
+                    standing = standing.removesuffix(" (unconfirmed)")
                 birth_ref = {"birth_ref": earlier_ref} if earlier_ref and inherited["ref"] == earlier_ref else {}
                 held[address] = {**copy.deepcopy(row), "carried": {"went_to": standing, **birth_ref, **passive_facts(fact_of)}}
             continue
@@ -1345,15 +1355,14 @@ def _rows_to_carry(ctx, root) -> list:
                 continue  # the carried field holds its words, but a physical quote needs its original
             address, pristine, went, birth_ref, canonical, quiet = source
             promoted = canonical if birth_ref and row["ref"] == birth_ref else ""
+        elif source := by_ref.get(row["ref"]):
+            address, pristine, went, promoted, quiet = source
         else:
-            if source := by_ref.get(row["ref"]):
-                address, pristine, went, promoted, quiet = source
-            else:
-                address, pristine = _pristine_form(ctx, row, targets)
-                pristine["_owner_corpus_rebuilt"] = True  # words and card facts, not a recorded chat row
-                if copied := copy_facts(row):
-                    pristine["_owner_corpus_copy"] = copied  # presentation only, no part of its address
-                went, promoted, quiet = "", "", {}
+            address, pristine = _pristine_form(ctx, row, targets)
+            pristine["_owner_corpus_rebuilt"] = True  # words and card facts, not a recorded chat row
+            if copied := copy_facts(row):
+                pristine["_owner_corpus_copy"] = copied  # presentation only, no part of its address
+            went, promoted, quiet = "", "", {}
         pristine = _with_captured_reply(pristine, row.get("reply_citation"), targets)
         before = row["ref"] if promoted else earlier.get(row["ref"], "")
         identities = {identity}
@@ -1367,38 +1376,31 @@ def _rows_to_carry(ctx, root) -> list:
     return carried
 
 
-def _member_has(drive, task_id: str, member: dict) -> tuple:
-    """What a member already holds, read once: inherited rows by identity, and its mailbox ids with whether each
-    entry carries a selected passage's source (append-only until settlement; an id counts whatever its other bytes)."""
+def _carry_to_member(root, drive, task_id: str, member: dict, rows: list, teller: str) -> None:
+    """One ``host_carried`` entry per missing row: addressed ``carry:<address>`` also covers context
+    ``carry-context:<address>``. An unconfirmed Project copy (even at birth) does not cover a later addressed
+    entry; a historical passive Reply inherited at birth still counts as held. An exact selected passage's source
+    can complete a held row once (``carry-source:<address>``)."""
     from ouroboros.chat_references import has_source
-    from ouroboros.owner_mailbox import _mailbox_path, mail_records
+    from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
     from ouroboros.owner_words import task_governing_words
 
+    field = _field_rows(task_governing_words(member)[0])
     ids = {}
-    for parsed in mail_records(_mailbox_path(Path(drive), task_id)):  # id -> whether it carries a passage's source
+    for parsed in iter_mail_records(_mailbox_path(Path(drive), task_id)):
         key = str(parsed.get("msg_id") or "")
         ids[key] = ids.get(key, False) or any(
             isinstance(row, dict) and has_source(row.get("_owner_reply_target")) for row in parsed.get("owner_rows") or [])
-    return _field_rows(task_governing_words(member)[0]), ids
-
-
-def _carry_to_member(root, drive, task_id: str, member: dict, rows: list, teller: str) -> None:
-    """One ``host_carried`` entry per row the member holds under none of its references: ``carry:<address>`` for a
-    row addressed to this work, ``carry-context:<address>`` for a row held as context; an addressed entry stands
-    for both (a context row the head then addressed is written once more, and the member's fact flips). A row held
-    in the mail or at birth without its selected passage's source is completed once by ``carry-source:<address>``."""
-    from ouroboros.chat_references import has_source
-
-    field, ids = _member_has(drive, task_id, member)
     for identities, address, quote, went, before, quiet in rows:
         carried, context, source = (f"relay:{kind}:{address}:{task_id}" for kind in ("carry", "carry-context", "carry-source"))
-        held = bool(identities & field.keys()) or carried in ids or bool(went and context in ids) or (
-            before.startswith("msg ") and before in field)
+        inherited = [field[key]["carrier"] for key in identities & field.keys()]
+        held = carried in ids or bool(went and context in ids) or (before.startswith("msg ") and before in field) or any(
+            went or quiet or not (carrier.startswith("went to ") and carrier.endswith(" (unconfirmed)"))
+            for carrier in inherited)
         # Only the source moves, never the standing or the words; birth citations need no earlier mail.
-        mailed = [entry for entry in (carried, context) if entry in ids]
         row, cited = quote["owner_row"], (quote["owner_row"].get("_owner_reply_target") or {}).get("excerpt")
         enrich = bool(held and source not in ids and cited and has_source(row.get("_owner_reply_target"))
-                      and (not any(ids[entry] for entry in mailed) if mailed
+                      and (not (ids.get(carried) or ids.get(context)) if carried in ids or context in ids
                            else _inherited_selection(field, address, row, earlier_ref=before)))
         if held and not enrich:
             continue
@@ -1460,14 +1462,12 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
     memo.update(members=set(live), failed=failed)
 
 
-def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "", tree: str = "") -> Any:
-    """The host carries my human's rows a work just received down its tree at receipt (inv. 26), outside every
-    focus's turn and seat: each live member of the tree, never the work itself, gets each row in its mail now
-    (``_carry_to_member``, teller the tree's root: the bytes its drain's catch-up would write, a sleeping member woken
-    as by any relay), and each open session of the same tree a frame (``delegate_interactions.place_at_receipt``).
-    ``quotes``: each row's quote as the work holds the row; ``went_to``: where a context row went; ``tree``: the
-    logical root whose members and open sessions hear the rows (default: the work). Returns the placement thread, or
-    None. Never raises: what fails here, the work's drain and its starters' round tops carry."""
+def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "", tree: str = "", quiet=None) -> Any:
+    """At receipt (inv. 26), outside every turn and seat, mail the work's held quotes to live members but not the
+    work itself; its logical ``tree`` (default: the work) is the teller, as in drain catch-up. Ordinary carriage wakes
+    sleeping members and frames into the tree's open sessions (``place_at_receipt``); ``quiet`` leaves passive mail
+    for the next drain and sends no frame. ``went_to`` names where context went. The work's drain and the starters'
+    round tops catch up any failed member writes or placements. Returns the placement thread or None."""
     from ouroboros.delegate_interactions import place_at_receipt
     from ouroboros.owner_words import _chat_ref
     from ouroboros.task_status import FINAL_STATUSES, find_child_tasks
@@ -1476,7 +1476,7 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
     tree = tree or work_id
     rows = [({address, ("row_sha256", owner_row_identity(quote["owner_row"])["row_sha256"]),
               _chat_ref(quote["owner_row"]) if quote["owner_row"].get("client_message_id") else ""} - {""},
-             address, quote, went_to, "", {})
+             address, quote, went_to, "", quiet or {})
             for quote in quotes for address in [quote["source"]["address"]]]
     try:
         census = find_child_tasks(drive_root, root_task_id=tree, exclude_task_id=work_id, materialize_artifacts=False)
@@ -1487,11 +1487,10 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
         tid = str(member.get("task_id") or "")
         if tid and str(member.get("status") or "") not in FINAL_STATUSES:
             try:
-                _carry_to_member(drive_root, _task_drive_for_task(member, tid, canonical=drive_root), tid, member, rows,
-                                 tree)
+                _carry_to_member(drive_root, _task_drive_for_task(member, tid, canonical=drive_root), tid, member, rows, tree)
             except Exception:
                 log.warning("Carriage at receipt to %s of %s failed; the next drain writes it", tid, tree, exc_info=True)
-    return place_at_receipt(drive_root, tree, rows) if rows else None
+    return place_at_receipt(drive_root, tree, rows) if rows and not quiet else None
 
 
 def captured_selection(drive_root, row: dict, reply=None) -> dict:
@@ -1568,11 +1567,11 @@ def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
 
 
 def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: list, went_to: str,
-                       reply=None, *, source_ref=None) -> None:
-    """At a Project room's ingress, after the routing outcome: one carried context entry of the accepted chat row
-    to every other live root of the room (``addressable_roots``), naming where the row went (the work it was
-    delivered to, else ``ROUTED_BY_HEAD``: a head of the room routed it), and down each root's tree at once
-    (``carry_at_receipt``; its drain is the catch-up). A write that fails stops no other root and never the message."""
+                       reply=None, *, source_ref=None, delivery_unconfirmed=False) -> None:
+    """After Project routing, carry the accepted row to the other live roots (``addressable_roots``) and their trees.
+    ``went_to`` names the recipient; ``ROUTED_BY_HEAD`` names fallback to a head. Unconfirmed routing leaves passive
+    copies. Failure for one root stops neither the others nor the original delivery; each drain catches up its tree."""
+    from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
     from supervisor.queue_timeouts import _task_drive_for_task
 
     try:
@@ -1586,6 +1585,8 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
     except Exception:
         log.warning("Carriage: room %s row %s unreadable at ingress", chat_id, client_message_id, exc_info=True)
         return
+    quiet = {"context_only": True, "delivery_unconfirmed": True, PROJECT_REPLY_CONTEXT: True} if delivery_unconfirmed else {}
+    destination = went_to or ROUTED_BY_HEAD
     for root in roots:
         tid = str((root or {}).get("task_id") or "")
         if not tid or tid == went_to:
@@ -1593,8 +1594,7 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
         try:
             write_relay(_task_drive_for_task(root, tid, canonical=drive_root), tid, relay_id=f"carry-context:{address}",
                         note="", quotes=[quote], chat_id=int(chat_id), teller_task_id=tid, canonical_root=drive_root,
-                        host_carried={"went_to": went_to or ROUTED_BY_HEAD})
+                        host_carried={"went_to": destination, **quiet})
+            carry_at_receipt(drive_root, tid, [quote], went_to=destination, quiet=quiet)
         except Exception:
-            log.warning("Carriage: room %s row %s not written to root %s", chat_id, address, tid, exc_info=True)
-            continue
-        carry_at_receipt(drive_root, tid, [quote], went_to=went_to or ROUTED_BY_HEAD)
+            log.warning("Carriage: room %s row %s could not be carried to root %s", chat_id, address, tid, exc_info=True)

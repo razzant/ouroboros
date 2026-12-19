@@ -266,6 +266,71 @@ def test_a_torn_row_keeps_its_bytes_and_the_next_rows_stay_whole_and_reach_the_d
     assert mailbox.mailbox_holds(tmp_path, "worker", "place-event:second")
 
 
+@pytest.mark.parametrize("fault", ["close", "unframed", "partial", "pre_write", "wrong_attempt"])
+def test_ack_projections_need_an_exact_attempt_after_a_lost_receipt(tmp_path, monkeypatch, fault):
+    from ouroboros import card_store, utils
+
+    task, msg = "worker", "card-message"
+    ack = mailbox._ack_path(tmp_path, task)
+    assert mailbox.write_owner_message(tmp_path, "Some input", task, msg_id=msg, kind=mailbox.KIND_CARD_INPUT,
+                                       card_delivery={"card_id": "card_placeholder", "request_id": "press-1"})
+    [entry] = mailbox.drain_owner_entries(tmp_path, task, attempt_key=1)
+    projected = []
+    monkeypatch.setattr(card_store, "acknowledge_press", lambda *a, **k: projected.append((a[2], k["recipient"])))
+    write, close, open_append = utils._write_fd_fully, os.close, utils._open_jsonl_append
+    ack_fds = set()
+
+    def write_ack(fd, data, path):
+        if path != ack:
+            return write(fd, data, path)
+        if fault == "close":
+            ack_fds.add(fd)
+        elif fault == "unframed":
+            write(fd, data[:-1], path)
+            raise OSError("ACK record lost its delimiter")
+        elif fault == "partial":
+            write(fd, data[:-2], path)
+            raise OSError("ACK lost its last field boundary")
+        elif fault == "wrong_attempt":
+            write(fd, data.replace(b'"attempt_key":"1"', b'"attempt_key":"2"'), path)
+            raise OSError("only another physical attempt has an ACK")
+        write(fd, data, path)
+
+    def close_ack(fd):
+        close(fd)
+        if fd in ack_fds:
+            ack_fds.remove(fd)
+            raise OSError("ACK close receipt lost after the full write")
+
+    def open_ack(path):
+        if path == ack and fault == "pre_write":
+            raise OSError("ACK file unavailable before writing")
+        return open_append(path)
+
+    monkeypatch.setattr(utils, "_write_fd_fully", write_ack)
+    monkeypatch.setattr(utils, "_open_jsonl_append", open_ack)
+    monkeypatch.setattr(utils.os, "close", close_ack)
+    readable = fault in {"close", "unframed"}
+    assert mailbox.acknowledge_transcript_entry(tmp_path, task, entry, attempt_key=1) is readable
+    assert projected == ([("press-1", task)] if readable else [])
+    assert bool(mailbox.drain_owner_entries(tmp_path, task, attempt_key=1)) is not readable
+    assert (msg in mailbox.acknowledged_task_message_ids(tmp_path, task, attempt_key=2)) is (fault == "wrong_attempt")
+
+
+def test_a_torn_ack_prefix_does_not_eat_the_next_ack(tmp_path):
+    path = mailbox._ack_path(tmp_path, "worker")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = b'{"msg_id":"torn","wake_id":"\xd0'
+    path.write_bytes(prefix)
+    assert mailbox.write_owner_message(tmp_path, "New owner words", "worker", msg_id="new")
+    assert mailbox.acknowledge_task_messages(tmp_path, "worker", ["new"], wake_id="drain", attempt_key=1)
+    assert path.read_bytes().startswith(prefix + b"\n")
+    status = {}
+    assert mailbox.acknowledged_task_message_ids(tmp_path, "worker", attempt_key=1, _read_status=status) == {"new"}
+    assert status == {"complete": False}
+    assert mailbox.drain_owner_entries(tmp_path, "worker", set(), 1) == []
+
+
 # --- The row lookup decodes lazily and reads exactly as every mailbox reader does -------------------------------------
 
 

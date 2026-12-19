@@ -634,7 +634,7 @@ def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
     """One receipt in one line: when, the chat, how long my human waited to my first request (the handler's own wait
     when the acceptance stamp was unknown; a resumed attempt's from its own entry), the slowest phase, the dispatch
     basis when it was not a seen send, the turn's transactions per store (r/w) and chronicle opens, the stall episode's
-    top frame when its end row is still in the tail, and a journal row that was not written."""
+    top frame when its end row is still in the tail, and any journal write gap."""
     from ouroboros.update_generation_facts import receipt_owner_wait
     wait, entry = receipt_owner_wait(row), _sec(row.get("handler_wait_sec"))
     waited = (f"waited {_sec(wait)}" if wait is not None
@@ -661,8 +661,8 @@ def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
     frames = (ended.get(str(row.get("execution_id") or "")) or {}).get("top_frames")
     if isinstance(frames, list) and frames and isinstance(frames[0], dict) and frames[0].get("frame"):
         text += f"; top {str(frames[0]['frame']).rsplit('/', 1)[-1]}"
-    if row.get("journal") == "not_written":
-        text += "; journal row not written"
+    if row.get("journal") in {"unconfirmed", "not_written"}:
+        text += "; journal write unconfirmed" if row["journal"] == "unconfirmed" else "; journal row not written"
     return text
 
 

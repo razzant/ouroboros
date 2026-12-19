@@ -189,7 +189,7 @@ def test_a_telemetry_only_event_is_recorded_rather_than_dropped(subtests, tmp_pa
             written = []
             monkeypatch.setattr(
                 "supervisor.telemetry_events.append_jsonl",
-                lambda path, row: written.append((path, row)),
+                lambda path, row, **kw: written.append((path, row)) is None,
             )
             ctx = types.SimpleNamespace(
                 DRIVE_ROOT=tmp_path,
@@ -198,7 +198,8 @@ def test_a_telemetry_only_event_is_recorded_rather_than_dropped(subtests, tmp_pa
             events.dispatch_event({"type": event_type, "task_id": "t1"}, ctx)
             assert len(written) == 1
             path, row = written[0]
-            assert path == tmp_path / "logs" / "events.jsonl"
+            destination = "supervisor.jsonl" if event_type == "safety_audit_fallback" else "events.jsonl"
+            assert path == tmp_path / "logs" / destination
             assert row["type"] == event_type
             assert row["task_id"] == "t1"
 

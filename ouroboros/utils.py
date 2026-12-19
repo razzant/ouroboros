@@ -298,21 +298,18 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         raise
 
 
-def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
-    """``os.write`` until every byte lands.
-
-    A single call may write SHORT (POSIX permits partial writes — signals,
-    quota edges, some filesystems), and treating its return as done truncates
-    the record silently: the atomic lanes would publish a half document behind
-    a successful rename, and the append lane a TORN line behind a successful
-    append. One loop for every durable writer in this module.
-    """
+def _write_fully(write: Callable[[memoryview], Optional[int]], data: bytes, target: pathlib.Path) -> None:
+    """Finish short writes before a rename or an append acknowledgement."""
     view = memoryview(data)
     while view:
-        written = os.write(fd, view)
-        if written <= 0:
+        written = write(view)
+        if written is None or not 0 < written <= len(view):
             raise OSError(f"short write to {target}")
         view = view[written:]
+
+
+def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
+    _write_fully(lambda chunk: os.write(fd, chunk), data, target)
 
 
 def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False,
@@ -636,40 +633,55 @@ def assert_test_data_path(path: pathlib.Path) -> None:
         raise RuntimeError(f"PYTEST_LIVE_DATA_WRITE_BLOCKED: {target}")
 
 
+def _open_jsonl_append(path: pathlib.Path) -> int | io.FileIO:
+    """Retry only acquisition of a byte-exact append handle."""
+    attempts_per_path = 3
+    for attempt in range(2 * attempts_per_path):
+        try:
+            if attempt < attempts_per_path:
+                return os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
+            return path.open("ab", buffering=0)
+        except OSError:
+            if attempt == 2 * attempts_per_path - 1:
+                raise
+            retry = attempt % attempts_per_path
+            if retry < attempts_per_path - 1:
+                time.sleep(0.01 * (2 ** retry))
+
+
 def append_jsonl(
     path: pathlib.Path, obj: Dict[str, Any], *, ensure_record_boundary: bool = False,
     require_lock: bool = False, lock_timeout_sec: float = 2.0, live: bool = True, lock_held: bool = False,
+    outcome: Optional[Dict[str, Any]] = None, record_integrity: bool = False,
 ) -> bool:
     """Append a JSON object as a line to a JSONL file (concurrent-safe).
 
-    ``ensure_record_boundary`` repairs a missing final newline before this
-    append; it is opt-in so high-volume event logs keep their established path.
-    ``require_lock`` is reserved for authority streams that also have atomic
-    whole-file reconciliation: unlike high-volume observational logs, they may
-    not fall back to an unlocked append after lock timeout. Both lanes take the
-    shared owner-aware lock primitive, so a live holder is never displaced.
-    ``lock_timeout_sec=0`` takes one attempt without a contention wait, for
-    shutdown callers whose grace has expired; unlocked fallback is unchanged.
-    ``lock_held``: the caller already holds this file's append lock (a read of
-    the stream and this append under one hold), so none is taken again.
-    Runtime ``logs/*.jsonl`` rows are streamed to the ``set_log_sink`` sink, minus
-    types with a dedicated live owner (``WORKER_LOG_SINK_SUPPRESSED_TYPES``, server
-    superset ``SERVER_LOG_SINK_SUPPRESSED_TYPES``): one event, one live frame, so a
-    durable replica of a row its writer already streamed passes ``live=False``.
-    Returns ``True`` on successful write, ``False`` when all retries
-    failed (which is also logged at WARNING). Important events
-    (``task_done``, ``llm_round``, escalation messages) need that signal
-    so the caller can fall back to an in-memory queue or stderr instead
-    of pretending the write succeeded.
+    ``ensure_record_boundary`` separates an unfinished line without changing its bytes.
+    Authority streams use ``require_lock`` rather than appending unlocked on contention;
+    ``lock_timeout_sec=0`` gives shutdown callers one attempt without a wait, and
+    ``lock_held`` borrows the caller's hold for a read-and-append transaction.
+    Runtime logs stream to the sink after confirmation; their dedicated live owners
+    suppress duplicates and durable replicas pass ``live=False``.
+
+    ``True`` confirms the full write, handle close and return from releasing any owned
+    lock. ``False`` is unconfirmed and logged; some or all bytes may be present.
+    Only opens are retried. If supplied, ``outcome['write_attempted']`` starts false
+    and flips immediately before the write, so a caller can distinguish a refusal
+    before writing from a call it must not blindly replay.
+
+    ``record_integrity`` is for a receipt that gates deleting a unique file: an unlocked
+    writer can still append while we hold the sidecar lock, so on either lane the row is
+    confirmed only when the journal end on the ACTUAL append descriptor matches the size
+    the boundary read saw before the write and grew by exactly this row's bytes after it
+    (including a prepended boundary newline). Anything else is unconfirmed, never retried.
     """
+    if outcome is not None:
+        outcome["write_attempted"] = False
     if not isinstance(path, pathlib.Path):
         raise TypeError(f"append_jsonl: path must be pathlib.Path, got {type(path).__name__}")
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (machine_json(obj) + "\n").encode("utf-8")
-
-    write_retries = 3
-    retry_sleep_base_sec = 0.01
 
     from ouroboros.platform_layer import (
         acquire_exclusive_file_lock,
@@ -677,9 +689,6 @@ def append_jsonl(
     )
 
     lock_path = jsonl_append_lock_path(path)
-    lock_fd = None
-    _written = False
-
     try:
         # Both lanes wait out a live lock holder, never displacing it;
         # the non-required lane then appends unlocked.
@@ -690,93 +699,59 @@ def append_jsonl(
             poll_sec=0.01,
             owner_aware_stale=True,
         )
-
         if require_lock and lock_fd is None and not lock_held:
             log.warning("append_jsonl: required lock unavailable for %s", path)
             return False
-
-        append_data = data
-        if ensure_record_boundary:
-            # A crashed receipt writer may leave its final object without a
-            # separator. Preserve those bytes while keeping this append a new
-            # record. Ordinary high-volume logs retain their existing fast path.
-            try:
-                size = path.stat().st_size
-            except FileNotFoundError:
-                size = 0  # First append; there is no previous record to separate.
-            except OSError:
-                log.warning("append_jsonl: record boundary unavailable for %s", path, exc_info=True)
-                return False
-            if size:
+        try:
+            seen_size = 0
+            if ensure_record_boundary or record_integrity:
                 try:
-                    with path.open("rb") as existing:
-                        existing.seek(-1, os.SEEK_END)
-                        last_byte = existing.read(1)
-                except OSError:
-                    log.warning("append_jsonl: record boundary unreadable for %s", path, exc_info=True)
-                    return False
+                    seen_size = path.stat().st_size
+                except FileNotFoundError:
+                    seen_size = 0
+            if ensure_record_boundary and seen_size:
+                with path.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    last_byte = existing.read(1)
                 if len(last_byte) != 1:
-                    log.warning("append_jsonl: record boundary changed while reading %s", path)
-                    return False
+                    raise OSError("record boundary changed while reading")
                 if last_byte != b"\n":
-                    append_data = b"\n" + data
-
-        for attempt in range(write_retries):
+                    data = b"\n" + data
+            handle = _open_jsonl_append(path)
             try:
-                # Byte-exact: a Windows descriptor is text mode without O_BINARY and would write CRLF.
-                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
-            except Exception:
-                if attempt < write_retries - 1:
-                    time.sleep(retry_sleep_base_sec * (2 ** attempt))
-                continue
-            try:
-                # One bare ``os.write`` may land SHORT: trusting its return
-                # published a TORN line as a successful append (the class the
-                # atomic writers already fixed). Share their full-write loop.
-                _write_fd_fully(fd, append_data, path)
-                _written = True
-                return True
-            except Exception:
-                # Bytes of this record may already be in the file; re-appending
-                # the whole line would duplicate that prefix. Report the failure
-                # (the caller owns the fallback) and let the next append's
-                # ``ensure_record_boundary`` start a clean record — a partially
-                # landed record is never retried whole.
-                log.warning("append_jsonl: torn write to %s", path, exc_info=True)
-                return False
+                if record_integrity:
+                    fd = handle if isinstance(handle, int) else handle.fileno()
+                    start = os.fstat(fd).st_size
+                    if start != seen_size:
+                        raise OSError("record integrity: another writer appended before this row")
+                if outcome is not None:
+                    outcome["write_attempted"] = True
+                if isinstance(handle, int):
+                    _write_fd_fully(handle, data, path)
+                else:
+                    _write_fully(handle.write, data, path)
+                if record_integrity and os.fstat(fd).st_size != start + len(data):
+                    raise OSError("record integrity: this row is not contiguous at the journal end")
             finally:
-                os.close(fd)
-
-        for attempt in range(write_retries):
-            try:
-                with path.open("ab") as f:
-                    f.write(append_data)
-                _written = True
-                return True
-            except Exception:
-                if attempt < write_retries - 1:
-                    time.sleep(retry_sleep_base_sec * (2 ** attempt))
+                if isinstance(handle, int):
+                    os.close(handle)
+                else:
+                    handle.close()
+        finally:
+            if lock_fd is not None:
+                release_exclusive_file_lock(lock_path, lock_fd)
     except Exception:
-        log.warning("append_jsonl: all write attempts failed for %s", path, exc_info=True)
-    finally:
-        release_exclusive_file_lock(lock_path, lock_fd)
-        # Live-stream only runtime LOG files: chat.jsonl has its own live channel,
-        # and state/memory/receipt stores are durable data, not a log feed.
-        if (
-            _written
-            and live
-            and _log_sink is not None
-            and path.parent.name == "logs"
-            and path.suffix == ".jsonl"
-            and path.name != "chat.jsonl"
-        ):
-            try:
-                _log_sink(obj)
-            except Exception:
-                pass
-    if not _written:
-        log.warning("append_jsonl: all write attempts failed for %s", path)
-    return _written
+        log.warning("append_jsonl: write not confirmed for %s", path, exc_info=True)
+        return False
+
+    # Chat has its own channel; state/memory/receipt streams have no live log feed.
+    if (live and _log_sink is not None and path.parent.name == "logs"
+            and path.suffix == ".jsonl" and path.name != "chat.jsonl"):
+        try:
+            _log_sink(obj)
+        except Exception:
+            pass
+    return True
 
 
 def jsonl_window(handle: Any, size: int, tail_bytes: Optional[int] = None) -> bytes:

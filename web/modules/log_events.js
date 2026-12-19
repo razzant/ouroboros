@@ -863,13 +863,18 @@ export function summarizeLogEvent(evt) {
     }
 
     if (t === 'task_message_routed') {
-        // The SENDER's row for a task-authored message (task_id is the author): written to another task's mailbox, or
-        // refused with the host's reason. The target's id is a fact of the opened row, never on the line (owner 27.11.2026).
-        const written = String(evt.status || '') === 'written';
-        return view(written ? 'info' : 'warn', written ? tr('logs.message.sent', 'Message sent to another task')
-            : tr('logs.message.refused', 'Message to another task refused'), {
-            body: written ? '' : shortText(evt.reason, 160),
-            meta: [evt.target_task_id ? fmt('to task {id}', { id: String(evt.target_task_id) }) : '', evt.status ? String(evt.status) : ''],
+        // The recipient's read can settle delivery without confirming the writer's append.
+        const written = evt.status === 'written', read = evt.status === 'read';
+        const unconfirmed = evt.status === 'unconfirmed';
+        const headline = read ? tr('logs.message.read', 'Message read by another task')
+            : written ? tr('logs.message.sent', 'Message sent to another task')
+            : unconfirmed ? tr('logs.message.unconfirmed', 'Delivery to another task not confirmed')
+            : tr('logs.message.refused', 'Message to another task refused');
+        const reasonInDetails = unconfirmed && evt.reason === 'mailbox_write_unconfirmed';
+        return view(written || read ? 'info' : 'warn', headline, {
+            body: written || read || reasonInDetails ? '' : shortText(evt.reason, 160),
+            meta: [evt.target_task_id ? fmt('to task {id}', { id: String(evt.target_task_id) }) : '', evt.status || '',
+                reasonInDetails ? evt.reason : evt.mailbox_write_status === 'unconfirmed' ? 'mailbox_write_unconfirmed' : ''],
         });
     }
 

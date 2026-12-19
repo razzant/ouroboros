@@ -260,28 +260,31 @@ def _cancelled_result_refusal(ctx: ToolContext, child_task_id: str, result: Dict
     return ""
 
 
-def _record_child_result_disposition(ctx: ToolContext, payload: Dict[str, Any], rationale: str) -> str:
+def _record_child_result_disposition(ctx: ToolContext, payload: Dict[str, Any], rationale: str,
+                                     *, success_text: str = "") -> str:
     outcome = _child_disposition_outcome(ctx, payload, rationale)
-    return _publish_tool_result(ctx, outcome) if isinstance(outcome, ToolResult) else outcome
+    if not isinstance(outcome, ToolResult):
+        return outcome
+    if outcome.code == "OK":
+        return success_text or outcome.text
+    return _publish_tool_result(ctx, outcome)
 
 
 def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], rationale: str) -> str | ToolResult:
     """Bind the exact hash under the child custody lock; the outer tool owns publication."""
-    # Return all payload violations together, before attempting any write.
+    # Name every violated constraint at once; malformed input changes nothing.
     problems = child_result_disposition_violations(payload)
     reason_text = " ".join(str(rationale or "").split())
     if not reason_text:
         problems.append("tree_note text is required as the rationale")
     if problems:
-        return ToolResult(
-            status="error", code="TOOL_ARG_ERROR",
-            text=("⚠️ CHILD_RESULT_DISPOSITION_INVALID: " + "; ".join(problems) + ". "
+        return ToolResult("error", "TOOL_ARG_ERROR", text=(
+            "⚠️ CHILD_RESULT_DISPOSITION_INVALID: " + "; ".join(problems) + ". "
             "Correct example: tree_note(kind='decision', text='<why>', "
             "payload={'type': 'child_result_disposition', 'child_task_id': '<id>', "
             "'disposition': 'integrated'|'irrelevant'|'deferred', "
             "'child_result_sha256': '<the 64-hex sha from [SUBTASK_OUTCOME]/get_task_result>'})."
-            " Nothing was recorded (atomic no-op).")
-        )
+            " Nothing was recorded (atomic no-op)."))
     normalized = normalize_child_result_disposition_payload(payload)
     if normalized is None:  # unreachable: violations above are the same authority
         return ToolResult("error", "TOOL_ARG_ERROR", "⚠️ CHILD_RESULT_DISPOSITION_INVALID: payload failed normalization.")
@@ -291,10 +294,8 @@ def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], ration
 
     status_drive_root = _status_drive_root(ctx)
     if not _is_own_child(ctx, status_drive_root, tid):
-        return (
-            f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} is not a direct child of this task; "
-            "no disposition was recorded."
-        )
+        return (f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} is not a direct child of this task; "
+                "no disposition was recorded.")
     from ouroboros.task_custody import task_custody_lock
     from ouroboros.tools.task_tree import tree_root_id
 
@@ -326,10 +327,8 @@ def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], ration
 
     with task_custody_lock(status_drive_root, tid, timeout_sec=0) as locked:
         if not locked:
-            return (
-                f"⚠️ CHILD_RESULT_DISPOSITION_BUSY: {tid}'s custody is held (scratch release "
-                "or copy-back); retry the same disposition once it is free. Nothing was recorded."
-            )
+            return (f"⚠️ CHILD_RESULT_DISPOSITION_BUSY: {tid}'s custody is held (scratch release "
+                    "or copy-back); retry the same disposition once it is free. Nothing was recorded.")
         data = snapshot()
         if isinstance(data, ToolResult):
             return data
@@ -344,26 +343,27 @@ def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], ration
             return (f"⚠️ CHILD_RESULT_LINEAGE_FORBIDDEN: {tid} does not carry the exact "
                     "root/parent lineage required for a tree-ledger disposition.")
         if recorded(data):
-            return f"OK: child {tid} is already marked {disposition} for result {expected[:12]} (idempotent)."
+            return ToolResult("ok", "OK", f"OK: child {tid} is already marked {disposition} for result {expected[:12]} (idempotent).")
 
         metadata = getattr(ctx, "task_metadata", None)
-        metadata = metadata if isinstance(metadata, dict) else {}
-        role = str(metadata.get("role") or getattr(ctx, "role", "") or "")
+        role = str((metadata.get("role") if isinstance(metadata, dict) else "") or getattr(ctx, "role", "") or "")
+        append_outcome: dict[str, Any] = {}
         appended = tree_ledger_append(
-            root_task_id,
-            "decision",
-            reason_text,
-            task_id=parent_task_id,
-            role=role,
-            payload=normalized,
-            allow_child_result_disposition=True,
-            data_root=status_drive_root,
-        )
-        if not appended.startswith("OK:"):
-            return (
-                f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: failed to append the "
-                f"authoritative task-tree decision for {tid}."
-            )
+            root_task_id, "decision", reason_text, task_id=parent_task_id, role=role,
+            payload=normalized, allow_child_result_disposition=True, data_root=status_drive_root,
+            outcome=append_outcome)
+        append_state = append_outcome.get("state")
+        if append_state == "invalid":
+            return ToolResult(status="error", code="TOOL_ARG_ERROR", text=appended)
+        if append_state == "not_written":
+            return ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
+                f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: the ledger could not start writing the decision for {tid}."),
+                meta={"operation_outcome": "completed_no_effect", "reason": "append_not_started"})
+        if append_state != "confirmed":
+            return ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
+                f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: the decision for {tid} may already be in the "
+                "task-tree ledger. Check the child's disposition before repeating it."),
+                meta={"operation_outcome": "unknown", "reason": "append_unconfirmed"})
 
         current = snapshot(after_append=True)
         if isinstance(current, ToolResult):
@@ -377,20 +377,14 @@ def _child_disposition_outcome(ctx: ToolContext, payload: Dict[str, Any], ration
         if not recorded(current):
             return (f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: the ledger does not show the requested decision "
                     f"as current for {tid}. Inspect it before issuing another disposition.")
-    return f"OK: child {tid} marked {disposition} for result {expected[:12]}."
+    return ToolResult(status="ok", code="OK", text=f"OK: child {tid} marked {disposition} for result {expected[:12]}.")
 
 
-def _record_child_result_disposition_batch(
-    ctx: ToolContext,
-    payload: Dict[str, Any],
-    rationale: str,
-) -> str:
-    """Decide children independently using the single-entry rules and one rationale."""
-
+def _record_child_result_disposition_batch(ctx: ToolContext, payload: Dict[str, Any], rationale: str) -> str:
+    """Record independent exact-hash decisions under the same rules and rationale as the single form."""
     envelope_extra = sorted(set(payload) - {"type", "children"})
     children = payload.get("children")
     if envelope_extra or not isinstance(children, list) or not children:
-        # Publish the entire text; the registry accepts only an exact match.
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=(
                 "⚠️ CHILD_RESULT_DISPOSITION_INVALID: the batch form is exactly "
@@ -400,7 +394,7 @@ def _record_child_result_disposition_batch(
                 + ". Nothing was recorded (atomic no-op)."
             )))
     lines: list[str] = []
-    recorded = unreadable = unconfirmed = 0
+    confirmed = unavailable_before = indeterminate_after = unconfirmed_writes = not_started = 0
     for index, entry in enumerate(children):
         if not isinstance(entry, dict):
             lines.append(f"[entry {index}] ⚠️ CHILD_RESULT_DISPOSITION_INVALID: entry must be a JSON object.")
@@ -409,31 +403,44 @@ def _record_child_result_disposition_batch(
         single.setdefault("type", CHILD_RESULT_DISPOSITION_TYPE)
         label = str(entry.get("child_task_id") or f"entry {index}")
         outcome = _child_disposition_outcome(ctx, single, rationale)
-        text = outcome.text if isinstance(outcome, ToolResult) else outcome
-        phase = outcome.meta.get("disposition_read_phase") if isinstance(outcome, ToolResult) else None
-        unreadable += phase == "before_append"
-        unconfirmed += phase == "readback"
-        if text.startswith("OK:"):
-            recorded += 1
-        lines.append(f"[{label}] {text}")
+        if isinstance(outcome, ToolResult):
+            confirmed += outcome.code == "OK"
+            unavailable_before += outcome.meta.get("disposition_read_phase") == "before_append"
+            indeterminate_after += outcome.meta.get("disposition_read_phase") == "readback"
+            unconfirmed_writes += outcome.meta.get("reason") == "append_unconfirmed"
+            not_started += outcome.meta.get("reason") == "append_not_started"
+        lines.append(f"[{label}] {outcome.text if isinstance(outcome, ToolResult) else outcome}")
     total = len(children)
     details = "\n" + "\n".join(lines)
-    if unreadable or unconfirmed:
-        code = "LEGACY_WARNING" if recorded else "LEGACY_UNAVAILABLE"
-        header = (f"⚠️ CHILD_RESULT_DISPOSITION_PARTIAL: {recorded}/{total} entries confirmed; "
-                  f"{unreadable} unavailable before append, {unconfirmed} unconfirmed after append.")
-        return _publish_tool_result(ctx, ToolResult("ok" if recorded else "unavailable", code, header + details,
-                                                   {"operation_outcome": "unknown"} if unconfirmed else {}))
-    if recorded == total:
-        header = f"OK: batch child disposition recorded for {recorded} child(ren)."
-    elif recorded:
-        header = (
-            f"⚠️ CHILD_RESULT_DISPOSITION_PARTIAL: {recorded}/{total} entries recorded; "
-            "the failed entries below were rejected individually and must be corrected."
-        )
+    gaps = ", ".join(f"{count} {name}" for count, name in (
+        (unavailable_before, "unavailable before append"),
+        (indeterminate_after, "unconfirmed after append"),
+        (unconfirmed_writes, "unconfirmed. Check the ledger before repeating those entries"),
+        (not_started, "could not start writing")) if count)
+    if unavailable_before or indeterminate_after or unconfirmed_writes:
+        # Read gaps keep #5690's typed warning on partial success; an unconfirmed write is never one (#5691).
+        if unconfirmed_writes:
+            status, code = "unavailable", "LEGACY_UNAVAILABLE"
+            meta = {"operation_outcome": "unknown", "reason": "append_unconfirmed",
+                    "recorded": confirmed, "unconfirmed": unconfirmed_writes}
+        else:
+            status, code = ("ok", "LEGACY_WARNING") if confirmed else ("unavailable", "LEGACY_UNAVAILABLE")
+            meta = {"operation_outcome": "unknown"} if indeterminate_after else {}
+        header = (f"⚠️ CHILD_RESULT_DISPOSITION_PARTIAL: {confirmed}/{total} entries confirmed; {gaps}.")
+        return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=header + details, meta=meta))
+    if confirmed == total:
+        header = f"OK: batch child disposition recorded for {confirmed} child(ren)."
+    elif confirmed:
+        header = (f"⚠️ CHILD_RESULT_DISPOSITION_PARTIAL: {confirmed}/{total} entries recorded; "
+                  "see the remaining entries below.")
+    elif not_started:
+        return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
+            f"⚠️ CHILD_RESULT_DISPOSITION_WRITE_FAILED: 0/{total} entries confirmed; "
+            f"{not_started} could not start writing." + details),
+            meta={"reason": "append_not_started", **({"operation_outcome": "completed_no_effect"} if not_started == total else {})}))
     else:
         header = f"⚠️ CHILD_RESULT_DISPOSITION_INVALID: 0/{total} batch entries were recorded."
-        return _publish_tool_result(ctx, ToolResult("error", "TOOL_ARG_ERROR", header + details))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=header + details))
     return header + details
 
 
@@ -442,6 +449,7 @@ def _record_current_child_result_disposition(
     child_task_id: str,
     disposition: str,
     rationale: str,
+    *, success_text: str = "",
 ) -> str:
     """Bind an operation that genuinely consumed or rejected the current result."""
 
@@ -461,6 +469,7 @@ def _record_current_child_result_disposition(
             "child_result_sha256": _child_result_sha256(data),
         },
         rationale,
+        success_text=success_text,
     )
 
 
@@ -640,15 +649,10 @@ def _discard_child_result(ctx: ToolContext, task_id: str, reason: str) -> str:
     # D#7 safety: a parent may abandon only its OWN child's result.
     if not _is_own_child(ctx, status_drive_root, tid):
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(f"⚠️ discard_child_result: {tid} is not a child of this task — refusing to discard.")))
-    recorded = _record_current_child_result_disposition(
-        ctx,
-        tid,
-        "irrelevant",
-        reason_text,
+    return _record_current_child_result_disposition(
+        ctx, tid, "irrelevant", reason_text,
+        success_text=f"Discarded child result {tid} (reason: {reason_text}). It will not block finalization.",
     )
-    if not recorded.startswith("OK:"):
-        return recorded.replace("CHILD_RESULT_DISPOSITION", "discard_child_result")
-    return f"Discarded child result {tid} (reason: {reason_text}). It will not block finalization."
 
 
 def _override_delegation_constraint(ctx: ToolContext, constraint_id: str, reason: str, constraint_task_id: str = "") -> str:

@@ -132,7 +132,9 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             # 409 when the write could not be made safely (audit or prior room check);
             # 400 when the request itself asks for something this door cannot do.
             conflict = refusal.status in {"audit_unavailable", "origin_unavailable", "schedule_changed"}
-            return json_error(refusal.message, 409 if conflict else 400)
+            audit = refusal.audit_receipt
+            return json_error(refusal.message, 409 if conflict else 400,
+                              **(audit if audit.get("operation_id") or audit.get("adopted") else {}))
         except ScheduleStoreUnreadable as exc:
             return json_error(str(exc), 409)
         from ouroboros.consciousness_authority import schedule_author

@@ -17,6 +17,7 @@ import threading
 import uuid
 from functools import partial
 from typing import Any, Callable, Dict, Optional
+from ouroboros import utils
 from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import build_task_contract, normalize_allowed_resources
 from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
@@ -114,10 +115,11 @@ class ScheduleLockTimeout(ScheduleStoreUnreadable, TimeoutError):
 class ScheduleRefused(RuntimeError):
     """A typed refusal from a schedule write (an owner-facing status + message)."""
 
-    def __init__(self, status: str, message: str) -> None:
+    def __init__(self, status: str, message: str, *, audit_receipt: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = str(status)
         self.message = str(message)
+        self.audit_receipt = audit_receipt or {"audit": "not_written"}
 
 
 def _scheduled_tasks_path(drive_root: pathlib.Path | None = None) -> pathlib.Path:
@@ -500,7 +502,8 @@ def _audit_schedule_mutation(*, drive_root: pathlib.Path, operation_id: str, pha
                              actor: str, task_id: str, action: str, schedule_id: str,
                              reason: str, result: str, before: Dict[str, Any] | None = None,
                              after: Dict[str, Any] | None = None,
-                             changed_fields: list[str] | None = None) -> bool:
+                             changed_fields: list[str] | None = None,
+                             outcome: Dict[str, Any] | None = None) -> bool:
     """Append one bounded schedule audit fact to the EXISTING events log.
 
     Two facts share an ``operation_id``: the INTENT, written before anything is
@@ -523,9 +526,8 @@ def _audit_schedule_mutation(*, drive_root: pathlib.Path, operation_id: str, pha
     if after is not None:
         event["after"] = _audit_row(after)
     try:
-        from ouroboros.utils import append_jsonl
-
-        return bool(append_jsonl(pathlib.Path(drive_root) / "logs" / "events.jsonl", event))
+        return bool(utils.append_jsonl(pathlib.Path(drive_root) / "logs" / "events.jsonl", event,
+                                       require_lock=True, ensure_record_boundary=True, outcome=outcome))
     except Exception:
         log.exception("schedule audit %s write failed for %s", phase, schedule_id)
         return False
@@ -880,7 +882,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                 record.pop("previous_run_open", None)
                 changed = True
             try:
-                adopted = _adopt_stored_row(root, data, record)
+                adoption = _adopt_stored_row(root, data, record)
             except ScheduleRefused:
                 continue
             if index not in views:
@@ -921,7 +923,7 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
                 else:
                     continue
             wake_cutoff = min(wake_cutoff, selected_at := datetime.datetime.now(datetime.timezone.utc))
-            if adopted or in_flight or (timing is not None and (selected_at < scanned_at or "next_run_at" in timing[2])):
+            if adoption or in_flight or (timing is not None and (selected_at < scanned_at or "next_run_at" in timing[2])):
                 timing = firing_point(record, selected_at)
             if timing is None:
                 continue

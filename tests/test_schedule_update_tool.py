@@ -164,9 +164,9 @@ def test_corrupt_store_is_unavailable_and_not_an_empty_success(registry, action)
 
 
 def test_update_discloses_a_durable_edit_with_incomplete_audit(registry, monkeypatch):
-    from supervisor import schedule_lifecycle
+    from supervisor import queue_schedules
 
-    monkeypatch.setattr(schedule_lifecycle, "_audit_schedule_mutation", lambda **kw: kw["phase"] == "intent")
+    monkeypatch.setattr(queue_schedules, "_audit_schedule_mutation", lambda **kw: kw["phase"] == "intent")
     result = _call(registry, "update", reason="Change", name="Changed")
     reply = json.loads(result.text)
     assert reply["status"] == "updated" and reply["changed"] and not reply["ok"]

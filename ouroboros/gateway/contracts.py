@@ -66,7 +66,7 @@ from ouroboros.gateway.management_contracts import (  # noqa: F401 -- public re-
     McpStatusResponse, ModelCatalogResponse, OpenAICompatibleModelsResponse, SkillLifecycleQueueResponse,
 )
 from ouroboros.gateway.schedule_contracts import (  # noqa: F401 -- public re-exports
-    ScheduleActionResponse, ScheduledTasksResponse, ScheduleDeleteResponse, ScheduleUpsertResponse,
+    ScheduleActionResponse, ScheduledTasksResponse, ScheduleDeleteResponse, ScheduleUpsertConflict, ScheduleUpsertResponse,
 )
 
 try:  # Python 3.11+
@@ -1552,7 +1552,7 @@ __all__ = [
     "GitLogResponse",
     "EvolutionDataResponse",
     "EvolutionRefresh",
-    "ScheduledTasksResponse", "ScheduleUpsertResponse", "ScheduleDeleteResponse", "ScheduleActionResponse",
+    "ScheduledTasksResponse", "ScheduleUpsertResponse", "ScheduleUpsertConflict", "ScheduleDeleteResponse", "ScheduleActionResponse",
     "UploadResponse",
     "ExtensionsIndexResponse", "ExtensionLiveSnapshot", "WidgetTab",
     "WidgetsResponse", "WidgetFaultRequest", "WidgetFaultResponse",

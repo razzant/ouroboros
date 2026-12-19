@@ -4,12 +4,17 @@ Driven through the real coordinator, the manual collector, a replay or recovery 
 a keyed cycle, the parser path and the system (deep) review's direct executor. The
 owner (``triad_review._append_review_model_error``) writes the CANONICAL owner
 root's ``logs/events.jsonl``; only a successful append is acknowledged on the
-actor (``error_event_logged``), so a failed append is written by a later
-collection, and a logged one never twice.
+actor (``error_event_logged``). One refused before writing is written by a later
+collection; one that reached the write without confirmation
+(``error_event_unconfirmed``, #5691), like a logged one, is never written twice.
+Both facts belong to one operation, and what an open custody gap recorded does not
+cover a terminal failure read later.
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import queue
 from types import SimpleNamespace
 
@@ -42,6 +47,44 @@ def _rows(root):
     path = root / "logs" / "events.jsonl"
     return [row for line in path.read_text().splitlines()
             if (row := json.loads(line)).get("type") == "review_model_error"] if path.exists() else []
+
+
+def _fail_error_append_once(monkeypatch, stage):
+    """Fail the first ``review_model_error`` append for real: ``open`` refuses before any
+    byte; ``close`` raises EIO after the whole row is in the file."""
+    armed, written = [True], set()
+    if stage == "open":
+        real_open = utils._open_jsonl_append
+
+        def refuse(path):
+            if path.name == "events.jsonl" and armed:
+                armed.clear()
+                raise OSError(errno.EIO, "injected open refusal")
+            return real_open(path)
+
+        monkeypatch.setattr(utils, "_open_jsonl_append", refuse)
+        return
+    real_write, real_close = utils._write_fd_fully, os.close
+
+    def write(fd, data, path):
+        real_write(fd, data, path)
+        if armed and b"review_model_error" in data:
+            armed.clear()
+            written.add(fd)
+
+    def close(fd):
+        real_close(fd)
+        if fd in written:
+            written.discard(fd)
+            raise OSError(errno.EIO, "injected close failure")
+
+    monkeypatch.setattr(utils, "_write_fd_fully", write)
+    monkeypatch.setattr(utils.os, "close", close)
+
+
+def _receipt(actor):
+    read = actor.get if isinstance(actor, dict) else lambda key, default: getattr(actor, key)
+    return read("error_event_logged", False), read("error_event_unconfirmed", False)
 
 
 def _run(root, monkeypatch, actor, *, surface="multi_model_review", ctx=None):
@@ -176,6 +219,66 @@ def test_a_failed_append_is_not_acknowledged_and_a_later_collection_writes_it_on
     assert len(frames) == len(_rows(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("stage,receipt", [("open", (True, False)), ("close", (False, True))])
+def test_only_an_append_refused_before_writing_is_retried(tmp_path, monkeypatch, stage, receipt):
+    ctx, frames, actor = _ctx(tmp_path), [], _failed_actor()
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child", resolved_wave_id="wave")
+    monkeypatch.setattr(utils, "_log_sink", frames.append)
+    _fail_error_append_once(monkeypatch, stage)
+    for _ in range(3):
+        triad_review.emit_review_run_errors(ctx, request, [actor], drive_root=tmp_path)
+    assert _receipt(actor) == receipt and len(_rows(tmp_path)) == 1
+    assert len(frames) == (1 if stage == "open" else 0)  # an unconfirmed row is never streamed either
+
+
+def test_an_unconfirmed_append_survives_the_collector_and_the_recorded_rows(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from ouroboros.review_custody import _frozen_actor
+    from ouroboros.review_seat_outcome import row_gap_actor
+    from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+    from ouroboros.tools.review import _collect_review_findings
+    from ouroboros.tools.review_response import parse_model_response, review_operation_fields
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    _fail_error_append_once(monkeypatch, "close")
+    ctx = _ctx(tmp_path)
+    actor = _run(tmp_path, monkeypatch, _failed_actor(), ctx=ctx).actors[0]
+    assert _receipt(actor) == (False, True)
+    envelope = parse_model_response("requested-model", {**actor, **review_operation_fields(actor)}, None)
+    _critical, _advisory, errored, [raw] = _collect_review_findings(ctx, [envelope])
+    assert errored and _receipt(raw) == (False, True)
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child")
+    for row in (raw, _plan_row_from_actor(actor, slot), asdict(_frozen_actor(raw, slot))):
+        rebuilt = [_frozen_actor(row, slot),
+                   row_gap_actor(slot, "operation-7", row, state="custody_lost", reason="evidence unavailable")]
+        assert [_receipt(item) for item in rebuilt] == [(False, True)] * 2
+        triad_review.emit_review_run_errors(_ctx(tmp_path), request, rebuilt, drive_root=tmp_path)
+    assert len(_rows(tmp_path)) == 1
+
+
+def test_the_parsers_unconfirmed_append_marks_only_its_own_operation(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "_log_sink", None)
+    older, same = (ReviewActorRecord(slot_id="slot-stable", model="m", status="ok", operation_id=op)
+                   for op in ("operation-6", "operation-7"))
+    ctx = _ctx(tmp_path)
+    ctx._review_settled_attempts = {"older-cycle": older, "this-cycle": same}
+    parsed = triad_review.parse_seat_answers({"results": [{
+        "model": "m", "text": "unparseable", "slot_id": "slot-stable", "operation_id": "operation-7"}]}, {})
+    _fail_error_append_once(monkeypatch, "close")
+    for _ in range(2):
+        triad_review.emit_review_model_error_events(ctx, parsed, source="multi_model_review")
+    [record] = parsed.actor_records
+    assert _receipt(record) == (False, True) and record.to_dict()["error_event_unconfirmed"] is True
+    assert [_receipt(older), _receipt(same)] == [(False, False), (False, True)]
+    assert len(_rows(tmp_path)) == 1
+    older.status = "error"
+    request = ReviewRequest(surface="plan_review", goal="review test", task_id="child")
+    triad_review.emit_review_run_errors(ctx, request, [older], drive_root=tmp_path)
+    assert _receipt(older) == (True, False) and len(_rows(tmp_path)) == 2  # another operation writes its own
+
+
 class _TerminalProviderFailure:
     """The real coordinator's executor seam answered by a typed terminal provider HTTP 503."""
 
@@ -209,12 +312,13 @@ def _model_errors(root):
     return [row for row in _rows(root) if row["type"] == "review_model_error"]
 
 
-@pytest.mark.parametrize("append_ok", [True, False])
-def test_same_cycle_replay_keeps_the_settled_operations_append_receipt(tmp_path, monkeypatch, append_ok):
+@pytest.mark.parametrize("first_append", ["confirmed", "refused", "unconfirmed"])
+def test_same_cycle_replay_keeps_the_settled_operations_append_receipt(tmp_path, monkeypatch, first_append):
     """A keyed plan cycle replays a fast slot's settled API failure from exact-operation
     custody while its sibling is still in flight. The coordinator's successful append
-    must reach that settled copy, so the replay never appends it again; a failed append
-    stays unacknowledged, and the next replay writes it exactly once."""
+    must reach that settled copy, so the replay never appends it again; a refused append
+    stays unacknowledged, and the next replay writes it exactly once. A row whose close
+    failed after the write is neither acknowledged nor written again."""
     import threading
     import time
 
@@ -231,8 +335,10 @@ def test_same_cycle_replay_keeps_the_settled_operations_append_receipt(tmp_path,
              ReviewSlot(slot_id="late", model="test/model", route=ReviewRouteKind.API_CHAT, timeout_sec=0.05)]
     ctx, append = SimpleNamespace(), triad_review.append_jsonl
     try:
-        if not append_ok:
+        if first_append == "refused":
             monkeypatch.setattr(triad_review, "append_jsonl", lambda *a, **kw: False)
+        elif first_append == "unconfirmed":
+            _fail_error_append_once(monkeypatch, "close")
         runs = [run_review_request(request, slots=slots, drive_root=tmp_path, usage_ctx=ctx)]
         monkeypatch.setattr(triad_review, "append_jsonl", append)
         runs += [run_review_request(request, slots=slots, drive_root=tmp_path, usage_ctx=ctx) for _ in range(2)]
@@ -246,43 +352,356 @@ def test_same_cycle_replay_keeps_the_settled_operations_append_receipt(tmp_path,
     assert len({actor["operation_id"] for actor in fast}) == 1  # one paid operation, replayed
     assert all(run.actors[1]["late_result_pending"] for run in runs)  # its sibling never settled meanwhile
     assert sorted(row["slot_id"] for row in _model_errors(tmp_path)) == ["fast", "late"]
-    assert [actor["error_event_logged"] for actor in fast] == [append_ok, True, True]
+    assert [_receipt(actor) for actor in fast] == {
+        "confirmed": [(True, False)] * 3, "refused": [(False, False), (True, False), (True, False)],
+        "unconfirmed": [(False, True)] * 3}[first_append]
 
 
-def test_cold_recovery_of_a_logged_operation_keeps_the_recorded_receipt(tmp_path, monkeypatch):
+def _keyed_plan_request(subject):
+    key = f"plan_review:{subject}:1"
+    return ReviewRequest(
+        surface="plan_review", goal="review", task_id="child", retry_key=key,
+        reconciliation_identity={"subject_hash": subject, "epoch": key, "roster_hash": "roster",
+                                 "health_epoch": [], "root_task_id": "root", "task_attempt": 1,
+                                 "review_contract": "frozen-contract"})
+
+
+def _freeze_plan_row(ctx, actor, slot):
+    """``ctx`` holding the recorded wave row of one plan actor, as a reconcile call reads it."""
+    from ouroboros.review_custody import _freeze_roster_rows
+    from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
+
+    ctx._review_frozen_rows = {"plan_review": _freeze_roster_rows(
+        ctx, "plan_review", [_plan_row_from_actor(actor, slot)])}
+    return ctx
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_cold_recovery_of_a_logged_operation_keeps_the_recorded_receipt(tmp_path, monkeypatch, unconfirmed):
     """After a restart the settled copy is gone: the recorded plan wave row and the
-    operation's complete producer CAS are its custody. The CAS outcome was stamped
-    before the failure was logged, so the recorded row's positive receipt for that
-    SAME operation must survive recovery."""
+    operation's complete producer CAS are its custody, and the receipt for that SAME
+    operation must survive recovery."""
     from dataclasses import replace
 
-    from ouroboros.review_custody import _freeze_roster_rows
+    from ouroboros.observability import read_call_payload
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import run_review_request
-    from ouroboros.tools.plan_review_runtime import _plan_row_from_actor
 
     monkeypatch.setattr(utils, "_log_sink", None)
     monkeypatch.setattr("ouroboros.review_substrate._review_route_executor",
                         lambda assignment, **_kw: _TerminalProviderFailure(assignment))
-    key = "plan_review:" + "a" * 64 + ":1"
-    request = ReviewRequest(
-        surface="plan_review", goal="review", task_id="child", retry_key=key,
-        reconciliation_identity={"subject_hash": "a" * 64, "epoch": key, "roster_hash": "roster",
-                                 "health_epoch": [], "root_task_id": "root", "task_attempt": 1,
-                                 "review_contract": "frozen-contract"})
+    if unconfirmed:
+        _fail_error_append_once(monkeypatch, "close")
+    receipt = (not unconfirmed, unconfirmed)
+    request = _keyed_plan_request("a" * 64)
     slot = ReviewSlot(slot_id="fast", model="test/model", route=ReviewRouteKind.API_CHAT)
     [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path,
                                  usage_ctx=SimpleNamespace(drive_root=tmp_path)).actors
-    assert actor["error_event_logged"] is True and len(_model_errors(tmp_path)) == 1
-    restarted = SimpleNamespace(drive_root=tmp_path)  # a new process: no settled copy
-    restarted._review_frozen_rows = {"plan_review": _freeze_roster_rows(
-        restarted, "plan_review", [_plan_row_from_actor(actor, slot)])}
+    assert _receipt(actor) == receipt and len(_model_errors(tmp_path)) == 1
+    payload = read_call_payload(tmp_path, **actor["outcome"]["source_ref"])[1]
+    assert "error_event_unconfirmed" not in payload["producer_outcome"]  # the keywords an older build reads
+    assert payload.get("error_event_unconfirmed") is (True if unconfirmed else None)
+    restarted = _freeze_plan_row(SimpleNamespace(drive_root=tmp_path), actor, slot)  # no settled copy
     [recovered] = run_review_request(replace(request, reconcile_only=True), slots=[slot],
                                      drive_root=tmp_path, usage_ctx=restarted).actors
     assert recovered["operation_id"] == actor["operation_id"]
     assert recovered["operation_state"] == "late_settled"  # rebuilt from the producer CAS
-    assert recovered["error_event_logged"] is True
+    assert _receipt(recovered) == receipt
     assert len(_model_errors(tmp_path)) == 1
+
+
+class _LostProviderOutcome(_TerminalProviderFailure):
+    """The same seam, answered by a send whose provider outcome stayed unknown."""
+
+    def execute(self):
+        error = RuntimeError("connection lost after dispatch")
+        error.physical_attempt_capture = SimpleNamespace(state="unresolved", provider_status_code=None)
+        raise error
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_the_no_resend_view_keeps_its_operations_append_receipt(tmp_path, monkeypatch, unconfirmed):
+    """A send with an unknown outcome is never repeated: a reconcile in the same process answers with a
+    synthetic view of that operation, which keeps what its row and producer receipt recorded."""
+    from dataclasses import replace
+
+    from ouroboros import review_custody
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_substrate import run_review_request
+
+    monkeypatch.setattr(review_custody, "_ACTIVE", {})
+    monkeypatch.setattr(review_custody, "_NO_RESEND", {})
+    monkeypatch.setattr(utils, "_log_sink", None)
+    monkeypatch.setattr("ouroboros.review_substrate._review_route_executor",
+                        lambda assignment, **_kw: _LostProviderOutcome(assignment))
+    if unconfirmed:
+        _fail_error_append_once(monkeypatch, "close")
+    request = _keyed_plan_request("b" * 64)
+    slot = ReviewSlot(slot_id="fast", model="test/model", route=ReviewRouteKind.API_CHAT)
+    ctx = SimpleNamespace(drive_root=tmp_path)
+    [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, usage_ctx=ctx).actors
+    assert actor["operation_state"] == "custody_lost" and _receipt(actor) == (not unconfirmed, unconfirmed)
+    [view] = run_review_request(replace(request, reconcile_only=True), slots=[slot], drive_root=tmp_path,
+                                usage_ctx=_freeze_plan_row(ctx, actor, slot)).actors
+    assert view["error"].startswith("Provider outcome remains unknown")  # the fenced view, not the receipt
+    assert view["operation_id"] == actor["operation_id"] and _receipt(view) == _receipt(actor)
+    assert len(_model_errors(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("stage", ["open", "close"])
+def test_a_terminal_failure_after_a_custody_gap_is_written_once(tmp_path, monkeypatch, stage):
+    """The gap's row says the outcome is unknown, so it does not cover the failure collected later. That
+    settlement's own receipt decides its replay: an unconfirmed row stays, a refused one is retried."""
+    from dataclasses import asdict
+
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_operation import recover_review_producer
+    from ouroboros.review_seat_outcome import retain_collected_outcome, row_gap_actor
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child")
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+    gap = row_gap_actor(slot, "operation-7", None, state="custody_lost", reason="outcome unknown")
+    triad_review.emit_review_run_errors(None, request, [gap], drive_root=tmp_path)
+    actor = _failed_actor()
+    actor.recovery_binding = review_operation_binding(request, slot, "operation-7")
+    _fail_error_append_once(monkeypatch, stage)
+    assert retain_collected_outcome(tmp_path, request, slot, actor) is actor  # the attach-only save
+    payload = read_call_payload(tmp_path, task_id="child", call_id="operation-7_error")[1]
+    assert "error_event_unconfirmed" not in payload["producer_outcome"]
+    assert payload.get("error_event_unconfirmed") is (True if stage == "close" else None)
+    open_row = {**asdict(gap), "recovery_binding": actor.recovery_binding}  # holds the gap's receipt only
+    replayed = recover_review_producer(tmp_path, request, slot, open_row)
+    assert replayed.operation_state == "late_settled" and _receipt(replayed) == (False, stage == "close")
+    triad_review.emit_review_run_errors(None, request, [replayed], drive_root=tmp_path)
+    assert [row["failure_code"] for row in _rows(tmp_path)] == ["review_custody_lost", "provider_unavailable"]
+
+
+@pytest.mark.parametrize("stage", ["open", "close", "confirmed"])
+def test_an_unsaved_collected_outcome_keeps_its_append_fact_for_the_next_collection(tmp_path, monkeypatch, stage):
+    """The finished run's failure reached the events log, but its result receipt did not save: collection stays
+    deferred and the next read collects the SAME operation again. What became of that append outlives the
+    unsaved receipt, so a logged or unconfirmed row is never written twice; one refused before writing is retried."""
+    from ouroboros import observability
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import retain_collected_outcome
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child")
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+    real_persist, armed = observability.persist_call, [True]
+
+    def persist(root, **kw):
+        if kw["call_id"] == "operation-7_error" and armed:
+            armed.clear()
+            raise OSError(errno.EIO, "injected result receipt failure")
+        return real_persist(root, **kw)
+
+    monkeypatch.setattr(observability, "persist_call", persist)
+    if stage != "confirmed":
+        _fail_error_append_once(monkeypatch, stage)
+
+    def collect():
+        actor = _failed_actor()  # each read rebuilds the actor from the run, without the earlier attempt's facts
+        actor.recovery_binding = review_operation_binding(request, slot, "operation-7")
+        return retain_collected_outcome(tmp_path, request, slot, actor)
+
+    assert collect() is None  # deferred: the receipt is not saved
+    assert len(_rows(tmp_path)) == (0 if stage == "open" else 1)
+    again = collect()
+    receipt = {"open": (True, False), "close": (False, True), "confirmed": (True, False)}[stage]
+    assert again is not None and _receipt(again) == receipt
+    assert len(_rows(tmp_path)) == 1
+    payload = read_call_payload(tmp_path, task_id="child", call_id="operation-7_error")[1]
+    assert (payload["producer_outcome"]["error_event_logged"], payload.get("error_event_unconfirmed") is True) == receipt
+
+
+@pytest.mark.parametrize("stage", ["close", "confirmed"])
+def test_a_store_that_refuses_every_manifest_never_lets_a_collection_write_the_row(tmp_path, monkeypatch, stage):
+    """One persistent fault (every call manifest refused) fails the receipt and any record of the append alike.
+    The append therefore waits for durable proof that it may have begun: faulted collections write nothing,
+    and the first collection the store accepts writes the row once and keeps what became of it."""
+    from ouroboros import observability
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import retain_collected_outcome
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child")
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+    real_manifest, faulted = observability.write_call_manifest, [True]
+
+    def manifest(*args, **kw):
+        if faulted:
+            raise OSError(errno.EIO, "injected manifest publication failure")
+        return real_manifest(*args, **kw)
+
+    monkeypatch.setattr(observability, "write_call_manifest", manifest)
+    if stage == "close":
+        _fail_error_append_once(monkeypatch, stage)
+
+    def collect():
+        actor = _failed_actor()
+        actor.recovery_binding = review_operation_binding(request, slot, "operation-7")
+        return retain_collected_outcome(tmp_path, request, slot, actor)
+
+    assert collect() is None and collect() is None
+    assert _rows(tmp_path) == []
+    faulted.clear()
+    settled = collect()
+    assert settled is not None and _receipt(settled) == ((False, True) if stage == "close" else (True, False))
+    assert collect() is not None and len(_rows(tmp_path)) == 1
+
+
+def _collector(tmp_path, actor_factory=None):
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import retain_collected_outcome
+
+    request = ReviewRequest(surface="multi_model_review", goal="review test", task_id="child")
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+
+    def collect():
+        actor = (actor_factory or _failed_actor)()
+        actor.recovery_binding = review_operation_binding(request, slot, actor.operation_id)
+        return retain_collected_outcome(tmp_path, request, slot, actor)
+    return collect
+
+
+def test_two_cold_readers_of_one_operation_write_its_row_once(tmp_path, monkeypatch):
+    """Two collectors of the same dead-controller operation (a late reply and a pending read) both find no
+    record of its append; the second records its own only after the first has claimed and written the row.
+    The record is claimed by an exclusive create, so the second reads the first's fact instead of appending."""
+    from ouroboros import observability
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    collect, real_manifest, armed = _collector(tmp_path), observability.write_call_manifest, [True]
+
+    def manifest(*args, **kw):
+        if kw["call_id"].endswith("_error_append") and armed:
+            armed.clear()
+            assert collect() is not None  # the other reader runs whole inside this reader's check-to-write gap
+        return real_manifest(*args, **kw)
+
+    monkeypatch.setattr(observability, "write_call_manifest", manifest)
+    late = collect()
+    assert not armed and late is not None and _receipt(late) == (True, False)
+    assert len(_rows(tmp_path)) == 1
+
+
+def test_a_claim_that_vanished_after_refusing_this_reader_defers_without_writing(tmp_path, monkeypatch):
+    """The exclusive create refused (another reader held the claim) but the claim is gone on reread (its holder
+    released it after a refusal before writing): only a claimant ever writes the row, so this reader waits."""
+    from ouroboros import observability
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    collect, real_manifest, armed = _collector(tmp_path), observability.write_call_manifest, [True]
+
+    def manifest(*args, **kw):
+        if kw["call_id"].endswith("_error_append") and armed:
+            armed.clear()
+            raise FileExistsError(errno.EEXIST, "claimed by another reader, released before this reread")
+        return real_manifest(*args, **kw)
+
+    monkeypatch.setattr(observability, "write_call_manifest", manifest)
+    assert collect() is None and _rows(tmp_path) == []
+    settled = collect()
+    assert settled is not None and _receipt(settled) == (True, False) and len(_rows(tmp_path)) == 1
+
+
+def test_a_failed_claim_lookup_is_no_claim_and_an_unreadable_existing_one_is_never_appended_twice(tmp_path, monkeypatch):
+    """EIO reading the claim path proves nothing (N3): with no claim yet, the exclusive create decides, so the
+    first collection writes the row once and settles it instead of recording an unconfirmed append that
+    suppresses the row forever. Once a claim exists, an unreadable one refuses the create and reads as unconfirmed."""
+    import pathlib
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    collect, real_read, armed = _collector(tmp_path), pathlib.Path.read_bytes, [True]
+
+    def read_bytes(path):
+        if path.name.endswith("_error_append.json") and armed:
+            if armed[0] is True:
+                armed.clear()
+            raise OSError(errno.EIO, "injected claim lookup failure")
+        return real_read(path)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    first = collect()
+    assert first is not None and _receipt(first) == (True, False) and len(_rows(tmp_path)) == 1
+    armed.append("always")
+    later = collect()
+    assert later is not None and _receipt(later) == (False, True) and len(_rows(tmp_path)) == 1
+    armed.clear()
+    assert _receipt(collect()) == (True, False) and len(_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("refusal", ["unsupported", "eio"])
+def test_an_interrupted_seat_settles_without_waiting_on_an_append_record(tmp_path, monkeypatch, refusal):
+    """A cancelled run is no model loss (the one emitter writes nothing for it), so it needs no record of an
+    append: a store that cannot make that record never holds its outcome back. A failure that does owe a row
+    is retained without it when the store cannot create records exclusively at all, and otherwise waits."""
+    from ouroboros import observability
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    real_manifest = observability.write_call_manifest
+
+    def manifest(*args, **kw):
+        if kw["call_id"].endswith("_error_append"):
+            if refusal == "eio":
+                raise OSError(errno.EIO, "injected record failure")
+            raise observability.CallManifestPublicationUnsupported("no exclusive create here")
+        return real_manifest(*args, **kw)
+
+    monkeypatch.setattr(observability, "write_call_manifest", manifest)
+
+    def cancelled():
+        actor = _failed_actor()
+        actor.failure_code = "review_run_cancelled"
+        return actor
+
+    settled = _collector(tmp_path, cancelled)()
+    assert settled is not None and _receipt(settled) == (False, False)
+    failed = _collector(tmp_path)()
+    assert (failed is None) if refusal == "eio" else (failed is not None and _receipt(failed) == (False, False))
+    assert _rows(tmp_path) == []
+
+
+def test_an_append_record_covers_only_its_own_owed_operation(tmp_path, monkeypatch):
+    """Another operation's record lends nothing, and an answer that owes no row gets no record and no flag."""
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import retain_collected_outcome
+
+    monkeypatch.setattr(utils, "_log_sink", None)
+    request = ReviewRequest(surface="deep_self_review", goal="review test", task_id="child")
+    slot = ReviewSlot(slot_id="slot-stable", model="requested-model")
+    answered = ReviewActorRecord(slot_id="slot-stable", model="m", status="ok", raw_text="# Review\nAll checks passed.",
+                                 operation_id="operation-9")
+    collected = []
+    for actor in (_failed_actor(), _failed_actor(), answered):
+        actor.operation_id = "operation-8" if len(collected) == 1 else actor.operation_id
+        actor.recovery_binding = review_operation_binding(request, slot, actor.operation_id)
+        collected.append(retain_collected_outcome(tmp_path, request, slot, actor))
+    assert [_receipt(actor) for actor in collected] == [(True, False), (True, False), (False, False)]
+    assert [row["operation_id"] for row in _rows(tmp_path)] == ["operation-7", "operation-8"]
+    with pytest.raises(FileNotFoundError):
+        read_call_payload(tmp_path, task_id="child", call_id="operation-9_error_append")
+
+
+def test_a_successor_or_another_operation_inherits_no_append_fact():
+    from ouroboros.review_continuation import START_UNSENT, continued_row, unsent_row
+    from ouroboros.review_seat_outcome import row_gap_actor
+
+    row = {"slot_id": "slot-stable", "operation_id": "operation-7", "operation_state": "custody_lost",
+           "error_event_logged": True, "error_event_unconfirmed": True}
+    decision = {"operation_id": "operation-8", "invocation_id": "token", "supersedes": "operation-7"}
+    for successor in (continued_row(row, decision, {}), unsent_row(row, decision, {}, START_UNSENT)):
+        assert not {"error_event_logged", "error_event_unconfirmed"} & successor.keys()
+    slot = ReviewSlot(slot_id="slot-stable", model="m")
+    for operation, state, receipt in (("operation-7", "custody_lost", (True, True)),
+                                      ("operation-8", "custody_lost", (False, False)),
+                                      ("operation-7", "not_dispatched", (False, False))):
+        assert _receipt(row_gap_actor(slot, operation, row, state=state, reason="gap")) == receipt
 
 
 def test_a_receipt_marks_only_its_own_settled_operation(tmp_path, monkeypatch):

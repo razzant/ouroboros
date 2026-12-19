@@ -517,7 +517,7 @@ def test_cmp_completion_fact_reaches_quota_continue(process_context, monkeypatch
         assert "verification" not in meta and not _receipts(data, ctx.task_id)
         assert "receipt_custody_failed" in result["result"]
         assert ("inspect the executor's state" in result["result"]) is unsettled
-        assert ("retry after receipt custody recovers" in result["result"]) is not unsettled
+        assert "check the receipt log" in result["result"]
         return
     [receipt] = _receipts(data, ctx.task_id)
     assert receipt["matched"] is matched and receipt["returncode"] == 0
@@ -610,7 +610,7 @@ def test_receipt_custody_failure_does_not_reparse_masked_text(process_context, m
     assert "receipt_custody_failed" in result.text and "ERROR" not in result.text
     assert ("did not confirm that the check finished" in result.text) is unsettled
     assert ("inspect the executor's state" in result.text) is unsettled
-    assert ("retry after receipt custody recovers" in result.text) is not unsettled
+    assert "check the receipt log" in result.text
     assert _receipts(data, ctx.task_id) == []
 
 

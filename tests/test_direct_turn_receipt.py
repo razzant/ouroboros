@@ -171,6 +171,27 @@ def test_a_journal_that_cannot_be_written_leaves_the_ring_row_with_its_gap(monke
     assert record_direct_turn({"type": "direct_turn", "execution_id": "e-2"}) is None  # the same execution, once
 
 
+def test_an_unconfirmed_direct_turn_journal_row_can_be_read(tmp_path, monkeypatch):
+    from ouroboros.context_runtime_facts import _owner_turn
+    from supervisor import state
+
+    append = state.append_jsonl
+
+    def lose_receipt(path, row, **kw):
+        assert kw["lock_timeout_sec"] == 0
+        assert append(path, row, **kw)
+        return False
+
+    monkeypatch.setattr(state, "append_jsonl", lose_receipt)
+    row = {"type": "direct_turn", "execution_id": "e-3", "dispatch": "observed_send"}
+    kept = record_direct_turn(row, drive_root=tmp_path)
+    assert kept["journal"] == "unconfirmed" and direct_turns() == [kept]
+    assert "; journal write unconfirmed" in _owner_turn(kept, {}, None)
+    assert record_direct_turn(row, drive_root=tmp_path) is None
+    [line] = (tmp_path / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["execution_id"] == "e-3"
+
+
 def test_the_ring_keeps_the_newest_hundred_by_value(monkeypatch):
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda path, row, *a, **k: True)
     for index in range(active_activity.DIRECT_TURNS_KEPT + 1):

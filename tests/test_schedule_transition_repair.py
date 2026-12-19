@@ -19,7 +19,7 @@ from tests.test_schedule_occurrence import _row, _rows, q  # noqa: F401
 from tests._store_shared import unreadable_result
 
 
-def _api(q, payload, *, action=False):  # noqa: F811
+def _api(q, payload, *, action=False, status=200):  # noqa: F811
     from ouroboros.gateway.schedules import api_schedules_action, api_schedules_upsert
 
     async def receive():
@@ -28,7 +28,7 @@ def _api(q, payload, *, action=False):  # noqa: F811
     request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(drive_root=q.root)),
                        "path_params": {"schedule_id": "s1"}}, receive)
     result = asyncio.run((api_schedules_action if action else api_schedules_upsert)(request))
-    assert result.status_code == 200, result.body
+    assert result.status_code == status, result.body
     return json.loads(result.body)
 
 
@@ -281,3 +281,22 @@ def test_deferred_unstarted_delete_keeps_withdrawal_during_admission_recheck(q, 
     occurrence.admit([prepared])
     assert not q.pending and _rows(q)["s1"]["delete_requested_at"]
     assert "occurrence" not in _rows(q)["s1"]
+
+
+def test_a_refused_gateway_edit_names_the_adoption_in_the_400(q):  # noqa: F811
+    """The two doors disagree where reasoning_effort lives; the upsert refusal that
+    follows a separate adoption still names that durable conversion in its 400."""
+    from tests._schedule_inputs import _skill_row
+
+    row = _skill_row(skill_content_hash="old")
+    queue_schedules._write_scheduled_tasks({"tasks": [row]}, q.root)
+    refused = _api(q, {"id": row["id"], "name": row["name"], "enabled": True, "timezone": "UTC",
+                       "trigger": {"type": "cron", "expr": "0 * * * *"},
+                       "task": {"type": "task", "text": "run",
+                                 "metadata": {"reasoning_effort": "high"}}}, status=400)
+    assert "top-level task template field" in refused["error"]
+    assert "conversion was saved" in refused["error"]
+    # The 400's shape names the durable conversion; the refused main write wrote nothing.
+    assert refused["adopted"] is True and refused["adoption_audit"] == "recorded"
+    assert refused["adoption_operation_id"] and refused["audit"] == "not_written"
+    assert "skill_content_hash" not in _rows(q)[row["id"]]

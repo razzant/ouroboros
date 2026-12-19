@@ -151,6 +151,9 @@ TERMINAL_WRITERS = {
     ('ouroboros/promotion_intent.py::prepare_promotion_intent', '"requested"'): 'dynamic',
     ('ouroboros/promotion_intent.py::claim_promotion_intent', '"requested"'): 'dynamic',
     ('ouroboros/promotion_intent.py::reconcile_promotion_intents', '"requested"'): 'dynamic',
+    # #5691: a re-pick names its own claim in the still-prepared intent before that claim reaches the journal
+    # (routing_decision._owe_claim): "requested" stays "requested", only promotion_admission.claim_id changes.
+    ('ouroboros/gateway/routing_decision.py::_owe_claim', '"requested"'): 'dynamic',
     # #1154: the compare-and-clear of a settled terminal-projection obligation.
     # It preserves the record's CURRENT status inside the projector and publishes
     # no lifecycle transition of its own; the status argument is only the

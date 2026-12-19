@@ -500,6 +500,9 @@ class ReviewActorRecord:
     # status. The wave it ran in, as the request resolved it.
     error_event_logged: bool = False
     review_wave_id: str = ""
+    # That append began writing but was not confirmed (#5691): the row is never
+    # written again. Last, and outside ``producer_outcome``'s keywords.
+    error_event_unconfirmed: bool = False
 
 
 

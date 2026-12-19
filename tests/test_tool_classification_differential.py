@@ -757,6 +757,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # join_ledger leaves the disposition unrecorded while child custody is held.
     # This plain warning uses the generic legacy bucket, not a typed success receipt.
     "CHILD_RESULT_DISPOSITION_BUSY": (False, "ok"),
+    # Bare historical replies keep their answers; live write outcomes carry
+    # typed availability and say whether this append's effect is unknown.
+    "CHILD_RESULT_DISPOSITION_PARTIAL": (False, "ok"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_PARTIAL": (True, "unavailable"),
+    "CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "error"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "unavailable"),
     # #3687 loop_completion_schema.fixed_refusal: an older schedule's frozen ceiling fixes message/answer_sha256 on
     # presence_finish, refused before Safety/staging with native ACCESS_BLOCKED; bare `_ARGUMENT` is generic ok.
     "SCHEDULE_REPORT_FIXED_ARGUMENT": (False, "ok"),

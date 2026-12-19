@@ -982,14 +982,117 @@ class TestOwnerReplyLink:
         assert not carried.get("work_reply")
         assert not _mailbox_path(room.root, "other-reader").exists()
 
+    @pytest.mark.parametrize(("surface", "failure"), [
+        ("main", "visible"), ("project", "visible"), ("main", "lookup_error"), ("project", "lookup_error"),
+        ("project", "torn"), ("main", "prewrite"),
+    ])
+    def test_ordinary_sole_reader_falls_back_only_when_the_row_cannot_be_read(self, room, monkeypatch, surface, failure):
+        import errno
+
+        from ouroboros import owner_mailbox as mailbox, owner_pause, server_owner_routing as router
+        from ouroboros.chat_uploads import store_upload
+        from ouroboros.gateway import ws
+        from supervisor import queue as supervisor_queue
+
+        project = surface == "project"
+        chat, tid = (room.nova, "nova-root") if project else (1, "main-turn")
+        if project:
+            observer = self._nova_observer(room, "watching")
+            owner_pause.install_fence(room.root, "watching", request_id="pause-observer")
+            task = {"id": tid, "chat_id": chat, "project_id": "nova"}
+            turns = []
+            ctx = types.SimpleNamespace(DRIVE_ROOT=room.root, PENDING=[],
+                                        RUNNING={tid: {"task": task}, "watching": {"task": observer}},
+                                        handle_chat_direct=lambda *a, **k: turns.append((a, k)))
+        else:
+            _paused, turns, ctx = self._main_fallback_ctx(room)
+        fence = {"status": "active", "owner_message_generation": 1}
+        monkeypatch.setitem(supervisor_queue.ACCEPTANCE_FENCES, tid, fence)
+        monkeypatch.setattr(supervisor_queue, "persist_queue_snapshot", lambda **_: True)
+        monkeypatch.setattr("ouroboros.config.DATA_DIR", room.root)
+        monkeypatch.setattr(ws, "DATA_DIR", room.root)
+
+        data = b"synthetic follow-up attachment\n"
+        path, ref = store_upload(data, "followup.txt", data_dir=room.root, pending=True)
+        message_id, words = "ordinary-followup", "Use this attachment as well."
+        ws._accept_with_attachments(room.bridge, words, {"chat_id": chat, "client_message_id": message_id, "task_metadata": {}},
+                                   [{"filename": path.name, "display_name": ref["name"], "mime": ref["mime"]}])
+        packet = room.bridge._inbox.get_nowait()
+        row = packet["accepted_source_row"]
+        target = mailbox._mailbox_path(room.root, tid)
+        append, holds = mailbox.append_jsonl, mailbox._holds
+        lookups, writes = [], []
+
+        def no_receipt(path, entry, **kwargs):
+            if path != target:
+                return append(path, entry, **kwargs)
+            writes.append(entry["msg_id"])
+            if failure in {"visible", "lookup_error"}:
+                assert append(path, entry, **kwargs)
+                if surface == "main":  # complete JSON before an interrupted line terminator is still deliverable
+                    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+            elif failure == "torn":
+                kwargs.get("outcome", {})["write_attempted"] = True
+                path.write_bytes(b'{"msg_id":')
+            elif failure == "prewrite":
+                kwargs.get("outcome", {})["write_attempted"] = False
+            return False
+
+        def readback(path, msg_id):
+            if path == target:
+                lookups.append(msg_id)
+                if failure in {"lookup_error", "prewrite"}:
+                    raise OSError(errno.EMFILE, "injected mailbox read failure")
+            return holds(path, msg_id)
+
+        monkeypatch.setattr(mailbox, "append_jsonl", no_receipt)
+        monkeypatch.setattr(mailbox, "_holds", readback)
+        router._route_owner_message(room.bridge, ctx, {**packet, "text": words,
+                                                       "origin_message_ref": packet["accepted_source_ref"]})
+
+        msg_id = f"{message_id}:{tid}"
+        ambiguous = failure in {"visible", "lookup_error"}
+        assert writes == [msg_id] and lookups == ([] if failure == "prewrite" else [msg_id])
+        assert fence["owner_message_generation"] == (2 if ambiguous else 1)
+        staged = list((room.root / "task_results" / "artifacts" / tid / "attachments").glob("*followup.txt"))
+        receipts = [f for f in room.host.frames if f.get("action") == "mailbox_delivery" and f.get("target") == tid]
+        if ambiguous:
+            assert not turns and [p.read_bytes() for p in staged] == [data]
+            (receipt,) = receipts
+            assert (receipt["status"], receipt["client_message_id"]) == ("unconfirmed", message_id)
+            assert [item["sha256"] for item in receipt["attachment_manifest"]] == [ref["sha256"]]
+            if project:
+                for recipient in ("watching", "watching-helper"):
+                    (heard,) = mailbox.mail_records(mailbox._mailbox_path(room.root, recipient))
+                    assert heard["owner_rows"][0]["text"] == row["text"]
+                    assert heard["host_carried"] == {"went_to": tid, "context_only": True, "delivery_unconfirmed": True,
+                                                       mailbox.PROJECT_REPLY_CONTEXT: True}
+                    assert not mailbox.OwnerMailboxPeek(waking_only=True).pending(room.root, recipient, set(), 1)
+        else:
+            assert not receipts and not staged and len(turns) == 1 and turns[0][0][:2] == (chat, words)
+        entries = mailbox.mail_records(target)
+        if project and failure == "torn":
+            from ouroboros.owner_relay import KIND_RELAY, ROUTED_BY_HEAD
+
+            # The new turn answers. The original reader gets only the room's context copy.
+            (copy,) = entries
+            assert copy["kind"] == KIND_RELAY and copy["host_carried"] == {"went_to": ROUTED_BY_HEAD}
+            assert copy["owner_rows"][0]["text"] == words
+        else:
+            assert [entry["msg_id"] for entry in entries] == ([msg_id] if ambiguous else [])
+
     def test_unconfirmed_fallback_write_keeps_single_author_while_refusal_before_append_starts_fresh(self, room, monkeypatch):
         from ouroboros import owner_mailbox, project_dialogue, utils
         from ouroboros import server_owner_routing as router
         from ouroboros.conversation_lease import follow_loop_admission, root_intake
         from ouroboros.owner_mailbox import KIND_OWNER_TEXT, _mailbox_path, write_owner_message
         from ouroboros.owner_relay import KIND_RELAY, ROUTED_BY_HEAD
+        from supervisor import queue as supervisor_queue
 
         paused, turns, ctx = self._main_fallback_ctx(room)
+        fence = {"status": "active", "owner_message_generation": 1}
+        monkeypatch.setitem(supervisor_queue.ACCEPTANCE_FENCES, "main-turn", fence)
+        monkeypatch.setattr(supervisor_queue, "persist_queue_snapshot", lambda **_: True)
         main_mail = _mailbox_path(room.root, "main-turn")
         plain_mail = _mailbox_path(room.root, "plain-task")
         append = utils.append_jsonl
@@ -1012,6 +1115,7 @@ class TestOwnerReplyLink:
         saved_main = [json.loads(line) for line in main_mail.read_text(encoding="utf-8").splitlines()]
         assert len(saved_main) == 1 and saved_main[0]["client_message_id"] == "fb-unconf-main"
         assert saved_main[0]["work_reply_fallback"]["target"] == "nova-root"
+        assert fence["owner_message_generation"] == 2, "a readable Reply must invalidate the prior completion seal"
         expected_cause = project_dialogue.routing_refusal_cause(
             "mailbox_delivery", "unconfirmed", "mailbox_write_unconfirmed")
         assert any(f.get("action") == "mailbox_delivery" and f.get("target") == "main-turn"
@@ -1032,6 +1136,7 @@ class TestOwnerReplyLink:
             router._route_owner_message(room.bridge, ctx, packet2)
         assert len(turns) == 1 and turns[0][0][0] == 1
         assert turns[0][1]["task_metadata"]["routing_contract"]["work_reply"]["target"] == "nova-root"
+        assert fence["owner_message_generation"] == 2, "a pre-append refusal did not reach the reader"
         entries_after = [json.loads(line) for line in main_mail.read_text(encoding="utf-8").splitlines()]
         # Its intake closed before the write, so it reads no more: the refused Reply left it no passive copy either.
         assert [(e["kind"], e.get("client_message_id")) for e in entries_after] == [(KIND_OWNER_TEXT, "fb-unconf-main")]

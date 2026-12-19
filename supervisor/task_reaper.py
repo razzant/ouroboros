@@ -170,7 +170,7 @@ def task_event_ancestry(task: Any) -> dict[str, Any]:
 def request_finalization_grace(
     task_drive: pathlib.Path, task_id: str, terminal_reason: str, *, chat_id: int, stamp: int,
     control_msg_id: str = "", toast: tuple[str, dict] | None = None, control_text: str = "",
-    quiet: bool = False, task: dict | None = None,
+    quiet: bool = False, task: dict | None = None, once: bool = False,
 ) -> str:
     """Ask a task to finalize cooperatively before the supervisor stops it.
 
@@ -181,21 +181,22 @@ def request_finalization_grace(
     supervisor's terminal-path mechanics so ``queue.py``'s enforce loop keeps
     only the DECISION.
 
-    ``control_msg_id`` (S3, additive): the OWNER-STOP episode derives its
-    control identity deterministically from the durable stop ``request_id``
-    (§12.2 item 5) so a watchdog/restart replay appends the SAME id — the drain
-    dedupes by msg_id, never a duplicate control. Absent = the generic timeout
-    episode's fresh random id, byte-identical to the prior behavior.
+    Owner Stop derives ``control_msg_id`` from the durable ``request_id`` so a
+    watchdog/restart retry uses the same id and the drain deduplicates it. The
+    timeout caller mints its id before writing and keeps it for withdrawal.
+    An omitted id is generated here.
     ``toast`` replaces the generic reached-terminal wording and carries its notice for
     an owner-requested episode.
 
-    Returns the control's msg_id — the grace EPISODE's identity. The caller
-    stores it next to the latch so ``withdraw_finalization_grace`` can retract
-    exactly this episode; "" means no control is outstanding.
+    Returns the control's id on confirmed append or, with ``once`` and a
+    stable id, when locked readback finds the whole control. If placement is
+    unconfirmed, return "" (and with ``once`` suppress the notice). Keep the
+    caller's preassigned id for revocation in case a readable control landed.
     """
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, MailboxWriteUnconfirmed, write_owner_message
+
     control_msg_id = str(control_msg_id or "") or uuid.uuid4().hex
     try:
-        from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
         if not write_owner_message(
             # ``control_text`` (additive) lets the owner-stop episode carry its
             # typed reason plus the bounded child projection in the control
@@ -203,14 +204,19 @@ def request_finalization_grace(
             # toast/incident; absent = the reason itself, as before.
             task_drive, str(control_text or "") or terminal_reason, task_id,
             msg_id=control_msg_id, kind=KIND_FINALIZE_NOW,
+            **({"once": True, "require_absent_on_failure": True} if once else {}),
         ):
             control_msg_id = ""
+    except MailboxWriteUnconfirmed as exc:
+        if not (once and exc.row_visible is True):
+            control_msg_id = ""
+            log.debug("Placement of finalize_now for %s is unconfirmed", task_id, exc_info=True)
     except Exception:
         control_msg_id = ""
         log.debug("Failed to write finalize_now control for %s", task_id, exc_info=True)
-    if quiet:
-        # A cascade sweep speaks for the whole tree once; the per-task toast
-        # would only decorate its summary.
+    if quiet or (once and not control_msg_id):
+        # A quiet caller speaks separately, if at all. An unconfirmed once-only
+        # arm has no grace to announce yet.
         return control_msg_id
     try:
         from ouroboros.host_notice import phrase
@@ -249,9 +255,9 @@ def withdraw_finalization_grace(
     """Retract a grace window the supervisor no longer wants — the symmetric twin
     of ``request_finalization_grace``, and the ONLY correct way to end an episode.
 
-    An episode is two things written together: the durable ``finalize_now``
-    control in the task's mailbox and the ``finalization_requested_at`` latch in
-    its RUNNING metadata. Retiring only the latch left the task holding a live
+    An episode pairs the possibly readable ``finalize_now`` control in the
+    mailbox with the ``finalization_requested_at`` latch in RUNNING metadata.
+    Retiring only the latch left the task holding a live
     kill order it would obey on its next drain — with no terminal condition
     pending and no kill coming — so this owns BOTH halves (plus the owner toast
     that promised a stop) and refuses to split them: if the control cannot be

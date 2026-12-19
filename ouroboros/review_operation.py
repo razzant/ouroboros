@@ -920,7 +920,7 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
     ``raise_unread``: saved bytes that cannot be read now (``read_gap``: an ``OSError`` other than a missing file; with
     ``corrupt``, also ``EvidenceCorrupt``) raise instead, for a caller that keeps that seat's gap open, never lost."""
     from ouroboros.review_custody import finalize_review_actor
-    from ouroboros.review_dispatch import recorded_invocation_tokens, review_operation_binding
+    from ouroboros.review_dispatch import keep_append_facts, recorded_invocation_tokens, review_operation_binding
     from ouroboros.review_records import ReviewActorRecord
 
     operation = str(row.get("operation_id") or "")
@@ -961,9 +961,8 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
             invocation = validate_producer_invocation(root, token, expected, payload, outcome, error_source=suffix == "error")
         if outcome.get("operation_id") != operation or outcome.get("slot_id") != slot.slot_id:
             raise ValueError("producer actor identity mismatch")
-        # The outcome is stamped before its failure is logged; this verified operation's row holds the receipt (#1578).
-        actor = ReviewActorRecord(**{**outcome, "error_event_logged": bool(
-            outcome.get("error_event_logged") or row.get("error_event_logged"))})
+        actor = ReviewActorRecord(**outcome)
+        actor.error_event_unconfirmed = payload.get("error_event_unconfirmed") is True
         message = payload.get("message")
         actor.raw_text = str(message.get("content") or "") if isinstance(message, dict) else ""
         actor.usage = recovered_producer_usage(payload, invocation)
@@ -978,6 +977,8 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
         if actor.operation_state in {"in_flight", "custody_lost"}:
             actor.status, actor.raw_text = "error", ""
             actor.error = actor.error or "Producer outcome still lacks terminal custody; full partial source retained"
+        # The outcome may be stamped before its failure is logged; this verified operation's row holds it (#1578).
+        keep_append_facts(actor, row)
         from ouroboros.review_seat_outcome import finalize_seat_outcome
 
         finalize_seat_outcome(original_request, original_slot, actor)

@@ -171,6 +171,7 @@ def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc:
 
 def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
     """A seat without a producer outcome: an open or lost read, or a proven zero-send."""
+    from ouroboros.review_dispatch import keep_append_facts
     from ouroboros.review_records import ReviewActorRecord
 
     row = row or {}
@@ -178,12 +179,13 @@ def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: s
     usage = copy.deepcopy(dict(row.get("usage") or {}))
     if pending and row.get("pending_invocation_id"):
         usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
-    return ReviewActorRecord(
+    actor = ReviewActorRecord(
         slot_id=slot.slot_id, model=slot.model, status="not_dispatched" if state == "not_dispatched" else "error", error=reason,
         failure_code="review_custody_lost" if state == "custody_lost" else "", operation_id=operation_id,
         operation_state=state, late_result_pending=pending, usage=usage,
         prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
         recovery_binding=dict(row.get("recovery_binding") or {}))
+    return keep_append_facts(actor, row)
 
 
 def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
@@ -257,6 +259,14 @@ def outcome_identity(record: Mapping[str, Any]) -> List[str]:
     return sorted(identity)
 
 
+def producer_outcome_fields(actor: Any) -> dict:
+    """The actor facts a producer receipt's payload carries. ``producer_outcome`` keeps the keywords an older
+    build rebuilds its actor from, so the newer fact rides beside it, and only when set (#5691)."""
+    apart = {"raw_text", "usage", "prompt_ref", "response_ref", "error_event_unconfirmed"}
+    return {"producer_outcome": {key: value for key, value in asdict(actor).items() if key not in apart},
+            **({"error_event_unconfirmed": True} if actor.error_event_unconfirmed else {})}
+
+
 def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None):
     """Cold observation uses the saved contract and the same durable producer receipt (an unreadable
     output's named ``session_transcript_gap`` included)."""
@@ -265,7 +275,12 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
     from ouroboros.triad_review import emit_review_run_errors
 
     finalize_seat_outcome(request, slot, actor)
-    emit_review_run_errors(None, request, [actor], drive_root=root)
+    intent = _held_error_append(root, request, actor)
+    if intent is None:
+        return None  # Remain deferred: an append never begins before a durable record that it may have.
+    if intent:  # only the claim's holder ever writes the row
+        emit_review_run_errors(None, request, [actor], drive_root=root)
+        _settle_error_append(root, request, actor)
     suffix = "error" if actor.status == "error" else "response"
     try:
         actor.response_ref = persist_plan_producer(
@@ -274,14 +289,101 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
             payload={"message": {"content": actor.raw_text, "session_transcript": transcript,
                                  **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
                                  **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}, "usage": actor.usage,
-                     "error": actor.error, "producer_outcome": {k: v for k, v in asdict(actor).items()
-                         if k not in {"raw_text", "usage", "prompt_ref", "response_ref"}}},
+                     "error": actor.error, **producer_outcome_fields(actor)},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",
                       "producer_complete": True, "review_operation_binding": actor.recovery_binding})
     except Exception:
         log.warning("Collected review outcome could not be retained: %s", actor.operation_id, exc_info=True)
         return None  # Remain deferred: collection never advertises undurable readiness.
     return actor
+
+
+def _held_error_append(root, request, actor):
+    """The ``review_model_error`` append of a collected outcome is claimed per operation BEFORE it begins (#5691):
+    its receipt may fail to save after the row is in the log, and two cold readers may collect one operation.
+    The claim is one exclusive create in the canonical owner root (where the row's log lives), so only its
+    holder appends; another reader takes the claim's fact (``keep_append_facts``: its own settled operation only;
+    an unproven claim reads as unconfirmed). True: this reader holds the claim; False: no append from this reader
+    (none owed, another's claim, or no exclusive create on this store: kept without its row); ``None``: nothing
+    was written and the collection stays deferred (no claim made, or one refused us and is gone on reread)."""
+    from ouroboros.observability import CallManifestPublicationUnsupported, write_call_manifest
+    from ouroboros.triad_review import owes_review_error_row
+
+    if not actor.operation_id or not owes_review_error_row(request, actor):
+        return False
+    try:
+        if _read_error_append(root, request, actor):
+            return False
+        write_call_manifest(_claim_root(root), **_error_append_call(request, actor), create_only=True,
+                            manifest=_error_append_manifest(request, actor, unconfirmed=True))
+    except FileExistsError:
+        return False if _read_error_append(root, request, actor, observed=True) else None
+    except CallManifestPublicationUnsupported:
+        log.warning("No exclusive append claim on this store; outcome kept without its error row: %s",
+                    actor.operation_id, exc_info=True)
+        return False
+    except Exception:
+        log.warning("Review error append could not be claimed: %s", actor.operation_id, exc_info=True)
+        return None
+    return True
+
+
+def _claim_root(root):
+    from ouroboros.task_custody import canonical_owner_root
+
+    return canonical_owner_root(str(root))
+
+
+def _read_error_append(root, request, actor, *, observed=False) -> bool:
+    """Whether this operation's claim exists; its facts land on the actor (unreadable: unconfirmed). A failed
+    lookup proves no claim, so the exclusive create decides; only one ``observed`` to exist reads as unconfirmed."""
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.review_dispatch import keep_append_facts
+
+    call = _error_append_call(request, actor)
+    path = call_manifest_path(_claim_root(root), **call)
+    try:
+        claim = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if not observed:
+            return False
+        claim = None
+    except Exception:
+        claim = None
+    if isinstance(claim, dict) and (claim.get("task_id"), claim.get("call_id")) == (call["task_id"], path.stem):
+        keep_append_facts(actor, claim)
+    if not (actor.error_event_logged or actor.error_event_unconfirmed):
+        actor.error_event_unconfirmed = True  # a claim this reader cannot prove settled may have its row
+    return True
+
+
+def _settle_error_append(root, request, actor) -> None:
+    """The claim's holder records a confirmed row; a refusal before writing releases the claim for a later
+    collection. A failed update keeps the claim standing as unconfirmed: the row is never written twice."""
+    from ouroboros.observability import call_manifest_path, write_call_manifest
+
+    if actor.error_event_unconfirmed:
+        return
+    call = _error_append_call(request, actor)
+    try:
+        if actor.error_event_logged:
+            write_call_manifest(_claim_root(root), **call, manifest=_error_append_manifest(request, actor, unconfirmed=False))
+        else:
+            call_manifest_path(_claim_root(root), **call).unlink()
+    except Exception:
+        log.warning("Review error append claim could not be settled: %s", actor.operation_id, exc_info=True)
+
+
+def _error_append_call(request, actor) -> dict:
+    return {"task_id": request.task_id or "review", "call_id": f"{actor.operation_id}_error_append"}
+
+
+def _error_append_manifest(request, actor, *, unconfirmed: bool) -> dict:
+    return {"call_type": f"{request.surface}_review_error_append", "operation_id": actor.operation_id,
+            "operation_state": actor.operation_state, "error_event_unconfirmed": unconfirmed,
+            "error_event_logged": actor.error_event_logged is True and not unconfirmed}
 
 
 def ensure_producer_prompt(root, request, slot, actor, *, original=None, write=None):

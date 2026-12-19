@@ -316,6 +316,38 @@ def test_restored_notice_retains_exact_reference_selection_and_seen(tmp_path):
     assert not wake_restored_left_review(ctx), "same restoration must not notify twice"
 
 
+@pytest.mark.parametrize("placement", ["visible", "absent", "unreadable"])
+def test_restored_review_notice_after_lost_append_receipt(tmp_path, monkeypatch, placement):
+    from ouroboros import owner_mailbox, review_pause
+
+    append, holds = owner_mailbox.append_jsonl, owner_mailbox._holds
+    msg_id = "original:custody-ended"
+
+    def lose_receipt(path, row, **kw):
+        assert row["msg_id"] == msg_id
+        if placement != "absent":
+            assert append(path, row, **kw)
+        elif kw.get("outcome") is not None:
+            kw["outcome"]["write_attempted"] = True  # a failed write left no drainable row
+        return False
+
+    def lookup(path, ident):
+        if placement == "unreadable" and ident == msg_id:
+            raise OSError("readback unavailable")
+        return holds(path, ident)
+
+    monkeypatch.setattr(owner_mailbox, "append_jsonl", lose_receipt)
+    monkeypatch.setattr(owner_mailbox, "_holds", lookup)
+    wait = {"owner": "ended-process", "msg_id": "original"}
+    ctx = SimpleNamespace(task_id="parent", drive_root=tmp_path, _left_review_wait=wait)
+    visible = placement == "visible"
+    assert review_pause.wake_restored_left_review(ctx) is visible
+    assert wait["done"] and wait["noticed"] is visible and wait["msg_id"] == msg_id
+    assert "[Review custody]" in wait["notice"]
+    assert ("delivery is unconfirmed" in wait["notice"]) is (placement == "unreadable")
+    assert holds(owner_mailbox._mailbox_path(tmp_path, "parent"), msg_id) is (placement != "absent")
+
+
 def test_left_review_custody_note_distinguishes_free_reads_from_possible_spend():
     from ouroboros.review_pause import left_review_custody_note
 

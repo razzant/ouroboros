@@ -38,8 +38,10 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
 
 
-def prepare_promotion_intent(root: Any, event: dict) -> dict:
-    """Commit the complete replayable event before any emission; fail closed."""
+def prepare_promotion_intent(root: Any, event: dict, *, claim_id: str = "") -> dict:
+    """Commit the complete replayable event before any emission; fail closed. ``claim_id``: the picker claim this
+    emission answers, kept in a new admission (outside the intent, whose identity a re-pick compares); a re-pick named
+    its own claim in an existing one before exposing it (``routing_decision._owe_claim``)."""
     from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
 
     intent = json.loads(json.dumps(event, ensure_ascii=False, allow_nan=False))
@@ -55,7 +57,7 @@ def prepare_promotion_intent(root: Any, event: dict) -> dict:
         expected_output=str(intent.get("expected_output") or ""), suggested_name=str(intent.get("title") or ""),
         promotion_intent=intent,
         promotion_admission={"status": "emitted", "phase": "prepared", "routing_token": token,
-                             "prepared_at": utc_now_iso()},
+                             "prepared_at": utc_now_iso(), **({"claim_id": claim_id} if claim_id else {})},
         **({"metadata": carrier, "source": "presence_promote", "delegation_role": "root", "root_task_id": tid}
            if carrier else {"metadata": relation, "delegation_role": "root", "root_task_id": tid} if relation else {}),
     )
@@ -90,8 +92,9 @@ def claim_promotion_intent(root: Any, event: dict) -> None:
         raise RuntimeError("The new-work admission claim was not persisted")
 
 
-def reconcile_promotion_intents(root: Any, *, protected: set[str]) -> dict:
-    """At boot with prior workers proved gone: settle only proven unadmitted intent."""
+def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "") -> dict:
+    """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
+    gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before)."""
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
@@ -118,7 +121,19 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str]) -> dict:
                     "promotion_admission": {**actual, "status": status, "retry_available": unadmitted,
                                             "reconciled_at": utc_now_iso(), "detail": text}}
 
-        stored = write_task_result(root, tid, "requested", _field_projector=reconcile, strict_existing_dict=True)
+        def owe(txn, _current, document):
+            admission = document.get("promotion_admission") or {}
+            intent = document.get("promotion_intent") or {}
+            picker = admission.get("claim_id") or (  # a picker intent prepared before claim ids (base 275a31a5)
+                intent.get("type") == "promote_chat_to_task" and intent.get("host_initiated") is True
+                and intent.get("routed_from_main") is True and intent.get("client_message_id")
+                and intent.get("source_ref"))
+            if debt and admission.get("status") == "not_started" and picker:
+                txn.put_row(debt, tid, {"claim_id": str(admission.get("claim_id") or "")})
+            return document
+
+        stored = write_task_result(root, tid, "requested", _field_projector=reconcile, strict_existing_dict=True,
+                                   _last_word=owe)
         settled = (stored.get("promotion_admission") or {}).get("status")
         if settled in {"not_started", "unconfirmed"}:
             report["not_started" if settled == "not_started" else "held"].append(tid)

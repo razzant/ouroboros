@@ -812,7 +812,7 @@ test('a refusal is said in the sheet in the owner\'s words; the fact and the she
     await c.take('main');
     await flush();
     assert.deepEqual([words(), status().children[1].hidden, status().children[1].textContent],
-        ['Your choice is saved, but the work could not be told yet.', false, 'Retry']);
+        ['Your choice is saved. Delivery to the work is not confirmed.', false, 'Retry']);
     c.reply.value = { ok: true, task_id: 't1', applied: 'next_step', lead: lead(GLM, 'main', { pending: route(ASTRA) }) };
     await c.fire(status().children[1], 'click', {});
     await flush();
@@ -1335,7 +1335,7 @@ test('a refused tier is said in the sheet; one the server saved offers Retry wit
     await flush();
     const status = c.popup().querySelector('.card-model-refusal');
     assert.deepEqual([status.hidden, status.children[0].textContent, status.children[1].hidden],
-        [false, 'Your choice is saved, but the work could not be told yet.', false]);
+        [false, 'Your choice is saved. Delivery to the work is not confirmed.', false]);
     assert.deepEqual([c.toasts, c.tierView().checked, c.tierView().busy, c.said('tier')], [[], [], false, '']);
     c.reply.value = null;
     await c.fire(status.children[1], 'click', {});

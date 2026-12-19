@@ -552,7 +552,7 @@ def record_direct_turn(row: Dict[str, Any], *, drive_root: Any = None,
                        observe: bool = False) -> Optional[Dict[str, Any]]:
     """One owner turn's receipt: a ``direct_turn`` row into ``logs/supervisor.jsonl`` (one attempt,
     no wait on the journal lock: a diagnostic never delays the loop) and into this process's ring,
-    newest last, ``journal`` saying whether the row was written. The same execution's receipt is
+    newest last, ``journal`` distinguishing confirmation, no write and an unconfirmed attempt. The same execution's receipt is
     recorded once (a frame handled twice records nothing); only that record, and only when its
     frame's consumer says it is current (``observe``), reaches the after-update facts
     (``update_generation_facts.observe_direct_turn``, memory only). Returns the recorded row, else None."""
@@ -561,15 +561,16 @@ def record_direct_turn(row: Dict[str, Any], *, drive_root: Any = None,
         if any(kept.get("execution_id") == execution_id for kept in _DIRECT_TURNS):
             return None
     row = {"ts": utc_now_iso(), **row}
+    outcome: Dict[str, Any] = {}
     try:
         from supervisor.state import DRIVE_ROOT, append_jsonl
 
         root = pathlib.Path(drive_root) if drive_root else DRIVE_ROOT
-        written = bool(append_jsonl(root / "logs" / "supervisor.jsonl", row, lock_timeout_sec=0))
+        written = bool(append_jsonl(root / "logs" / "supervisor.jsonl", row, lock_timeout_sec=0, outcome=outcome))
     except Exception:
-        log.debug("direct_turn row not written", exc_info=True)
+        log.debug("direct_turn journal write did not return confirmation", exc_info=True)
         written = False
-    kept = {**row, "journal": "written" if written else "not_written"}
+    kept = {**row, "journal": "written" if written else "unconfirmed" if outcome.get("write_attempted") else "not_written"}
     with _RING_LOCK:
         if any(other.get("execution_id") == execution_id for other in _DIRECT_TURNS):
             return None  # a concurrent record of the same execution won

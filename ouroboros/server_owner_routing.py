@@ -109,7 +109,8 @@ def _start_order(row: Dict[str, Any]) -> tuple:
     return started, str(row.get("task_id") or "")
 
 
-def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *, reply=None, source_ref=None):
+def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *,
+                                reply=None, source_ref=None, delivery_unconfirmed=False):
     """A numeric chat match is only a candidate; context belongs to the decided Project, by each root's binding read
     now. A binding that cannot be read now keeps the root's admitted Project; an unknown root set is the live roots
     this host holds admitted to that Project. Both are named in the log: owner words never silently narrow."""
@@ -136,7 +137,8 @@ def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_m
     if unread:
         log.warning("Owner row %s of room %s: the bindings of %s could not be read now; their admitted Project decided",
                     client_message_id, chat_id, unread)
-    carry_room_context(drive_root, ingress_chat, client_message_id, members, routed_to, reply=reply, source_ref=source_ref)
+    carry_room_context(drive_root, ingress_chat, client_message_id, members, routed_to, reply=reply,
+                       source_ref=source_ref, delivery_unconfirmed=delivery_unconfirmed)
 
 
 def _ordinary_room_reader(ctx: Any, row: dict) -> bool:
@@ -280,8 +282,8 @@ def _route_main_followup(
     a choice among readers. From its confirmed admission the turn takes them only under its durable intake for the
     attempt judged (``conversation_lease.owner_conversation_key``), which its final drain closes under the same mail
     lock, and never once its result settled: no settled-result check alone orders words against a loop in another
-    process. A refusal at any step is the words' own new turn; the receipt says saved, never read. Words sent as new
-    work (``_sent_as_new_work``) are their own turn too. A connector's message passes by a turn an agent's note
+    process. A definite refusal or undeliverable row gets its own turn; an unconfirmed possible delivery never does.
+    Words sent as new work (``_sent_as_new_work``) start their own turn too. Connectors pass by turns an agent's note
     opened, as in a Project (``_route_project_chat_to_running_task``). ``roots``: the message's one root snapshot."""
     try:
         roots = roots if roots is not None else addressable_roots(ctx)
@@ -319,7 +321,7 @@ def _deliver_to_reader(
     owner: tuple = ("", None),
     note: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """One reader's delivery transaction: its id, or "" when any admission check refuses (nothing stays staged).
+    """Return the sole reader's id on confirmation, "" on no deliverable row, or raise on an unconfirmed possible delivery.
 
     ``owner``: Main's ``(intake key, RUNNING meta)`` of an owner turn, whose words its durable intake admits
     for that meta's attempt (``_route_main_followup``), Q held for memory only, never across a read or the mail
@@ -329,7 +331,7 @@ def _deliver_to_reader(
     owner_key, owner_meta = owner
     owner_attempt = int((owner_meta or {}).get("attempt") or 1)
     raise_on_unconfirmed = isinstance(task_metadata, dict) and bool(task_metadata.get("work_reply_fallback"))
-    message_written, unconfirmed_write = False, False
+    message_written, unconfirmed_write = False, None
     target_label, task_obj, staged_manifest, attachment_report = "", {}, [], ""
 
     def _stamp_receipt() -> None:
@@ -563,6 +565,7 @@ def _deliver_to_reader(
                         reply_reference=task_metadata.get("reply_reference") if isinstance(task_metadata, dict) else None,
                         work_reply_fallback=task_metadata.get("work_reply_fallback") if isinstance(task_metadata, dict) else None,
                         raise_on_unconfirmed=raise_on_unconfirmed,
+                        require_absent_on_failure=not raise_on_unconfirmed,
                         # Only while that author's loop still reads mail, checked under the mail lock its final drain closes
                         # the intake under (``conversation_lease.accept_author_mail``): else the words start their own turn.
                         # An owner turn's row must still be the one judged, its fact name the attempt judged, its result not
@@ -570,17 +573,16 @@ def _deliver_to_reader(
                         admit=((lambda: author_intake_accepting(task_drive, tid)) if remote_author else
                                owner_accepts_now if owner_key else None),
                     )
-                except MailboxWriteUnconfirmed:
-                    unconfirmed_write = True
-                    raise
-            if not wrote:
+                except MailboxWriteUnconfirmed as exc:
+                    unconfirmed_write, wrote = exc, False
+            if not (wrote or unconfirmed_write):
                 return ""
-            message_written = True
-            if not note and direct_lock_held:
-                direct_agent._owner_message_generation = int(
-                    getattr(direct_agent, "_owner_message_generation", 0) or 0
-                ) + 1
-            elif not note:
+            message_written = wrote
+            # An inconclusive readback for ordinary owner words can hide input the seal needs to recheck.
+            owner_mail_may_land = not note and (wrote or unconfirmed_write.row_visible is not False)
+            if owner_mail_may_land and direct_lock_held:
+                direct_agent._owner_message_generation = int(getattr(direct_agent, "_owner_message_generation", 0) or 0) + 1
+            elif owner_mail_may_land:
                 if owner_key and isinstance(active_fence, dict):  # after the mail lock, never inside it (Q→mail)
                     _queue_lock.acquire()
                     queue_lock_held = True
@@ -596,16 +598,16 @@ def _deliver_to_reader(
                 _drop_staged_inputs()
         if fence_generation_changed:
             persist_queue_snapshot(reason="acceptance_fence_owner_message")
-        _stamp_receipt()
-        return tid
-    except MailboxWriteUnconfirmed:
-        _stamp_receipt()
-        raise
+    except MailboxWriteUnconfirmed as exc:
+        unconfirmed_write = exc
     except Exception:
         log.debug("Mailbox follow-up routing raised", exc_info=True)
-        if message_written:
-            return tid  # bookkeeping cannot unsend a committed mailbox entry
-    return ""
+    # Bookkeeping cannot unsend a readable or possibly readable mailbox entry.
+    if message_written or unconfirmed_write:
+        _stamp_receipt()
+    if unconfirmed_write:
+        raise unconfirmed_write
+    return tid if message_written else ""
 
 
 def _owner_evolution_stop(ctx: Any, chat_id: int, *, said: bool = False) -> str | tuple[str, str, dict]:
@@ -1174,7 +1176,8 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         # included; a card press (a typed act) or an agent's note (inv. 26) reaches only its own reader, never as words.
         if project_id and not press and not origin_suppressed and not note:
             _carry_project_room_context(ctx, chat_id, project_id, chat_id, client_message_id, roots,
-                                        routed_to_task, reply=task_metadata.get("reply_reference"), source_ref=origin_ref)
+                                        routed_to_task, reply=task_metadata.get("reply_reference"), source_ref=origin_ref,
+                                        delivery_unconfirmed=delivery_status == "unconfirmed")
     elif (not addressed or work_fallback) and realtime_turn is None and not (project_id or late or press or task_constraint):
         # Main: my human's next words reach the one turn already answering them in this chat, else their own turn.
         try:

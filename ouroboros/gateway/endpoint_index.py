@@ -554,7 +554,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                                    "already be written); proven exhaustion is 409; an unmarked 503 is unknown; "
                                                    "an owner Resume at an own wake's allowance may include consciousness_resume"),
     "POST /api/decisions": Shape(
-        "200,202:DecisionResponse 400,404:ErrorResponse 409:DecisionResponse|ErrorResponse 501,503:ErrorResponse",
+        "200,202:DecisionResponse 400,404,501:ErrorResponse 409,503:DecisionResponse|ErrorResponse",
         "DecisionRequest", note="request_id is the idempotency key; the first answer wins (a card press: unless once)"),
     "POST /api/decisions/secret": Shape(
         "200:SecretDecisionResponse 400,404,409,500,503:SecretDecisionResponse", "SecretDecisionRequest",
@@ -700,7 +700,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/onboarding/starter-skills": Shape("200:StarterSkillsResponse 500:ErrorResponse",
                                                 note="local data; may start a background fetch of the hub"),
     "GET /api/schedules": Shape("200:ScheduledTasksResponse 503:ErrorResponse"),
-    "POST /api/schedules": Shape("200:ScheduleUpsertResponse 400,409:ErrorResponse", "ScheduleUpsertRequest"),
+    "POST /api/schedules": Shape("200:ScheduleUpsertResponse 400:ErrorResponse 409:ScheduleUpsertConflict", "ScheduleUpsertRequest"),
     "POST /api/schedules/{schedule_id}/action": Shape("200:ScheduleActionResponse 400:ErrorResponse",
                                                       "ScheduleActionRequest"),
     "DELETE /api/schedules/{schedule_id}": Shape("200:ScheduleActionResponse 400:ErrorResponse"),

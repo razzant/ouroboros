@@ -20,7 +20,9 @@ from typing import Any, Dict, Optional, Tuple
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
+from ouroboros.gateway._helpers import (
+    json_error, json_exception, request_drive_root, request_json_or, run_sync_to_completion,
+)
 from ouroboros.task_results import resolve_task_lineage, validate_task_id
 from ouroboros.utils import utc_now_iso
 
@@ -155,7 +157,7 @@ async def api_task_hurry(request: Request) -> JSONResponse:
     try:
         task, refusal, attempt = _admit_hurry_locked(task_id)
     except Exception as exc:
-        return json_exception(exc, 503)
+        return json_exception(exc, 503, reason_code="hurry_admission_failed")
     if refusal == "task_not_live":
         return json_error(
             "task is not live (terminal, unknown, or not a queue task)",
@@ -169,8 +171,7 @@ async def api_task_hurry(request: Request) -> JSONResponse:
     try:
         from supervisor.queue import _task_drive_for_task
 
-        from ouroboros.owner_hurry import emit_event, record_requested
-        from ouroboros.owner_mailbox import KIND_HURRY, write_owner_message
+        from ouroboros.owner_hurry import emit_event, record_requested, write_hurry_control
 
         requested_at = utc_now_iso()
         # Request-id idempotency (§19.7.2 item 3): the same request_id on the
@@ -181,23 +182,17 @@ async def api_task_hurry(request: Request) -> JSONResponse:
             request_id=request_id, attempt=attempt, requested_at=requested_at,
         )
         block = outcome.get("block") if isinstance(outcome.get("block"), dict) else {}
-        # Physical mailbox root EXACTLY as steer_task: direct task ->
-        # DRIVE_ROOT; forked task -> its child drive. The non-empty text is
-        # the parser-required internal reason, never dialogue. EVERY request
-        # (fresh, same-id retry, or a duplicate with a DIFFERENT id, e.g.
-        # after a mailbox write failure + page reload minted a new id)
-        # appends idempotently under the effect LATCH's request_id: the drain
-        # dedupes by msg_id, so a duplicate line is invisible while a lost
-        # control is healed instead of a false "already accepted" acknowledgement.
-        latch_request_id = str(block.get("request_id") or "") or request_id
+        # Follow the latch (not a later click's request_id) even after a failed
+        # mailbox append and page reload. Forked tasks use their own mailbox.
         drive = _task_drive_for_task(task, task_id)
-        if not write_owner_message(
-            drive, "owner_hurry", task_id,
-            msg_id=f"hurry:{latch_request_id}", kind=KIND_HURRY,
-        ):
+        # A duplicate may need to scan for a legacy row; keep that scan off the HTTP loop.
+        placed = await run_sync_to_completion(
+            write_hurry_control, drive, task_id, block,
+            duplicate=bool(outcome.get("duplicate")),
+        )
+        if not placed:
             return json_error(
-                "the durable hurry control could not be written — retry with "
-                "the same request_id",
+                "writing the hurry control was not confirmed; retry with the same request_id",
                 503, task_id=task_id, reason_code="mailbox_write_failed",
             )
         if not outcome.get("duplicate"):

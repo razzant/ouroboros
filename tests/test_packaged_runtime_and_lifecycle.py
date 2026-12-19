@@ -426,7 +426,8 @@ def _live_finalize_controls(drive, task_id):
     ]
 
 
-def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_path):
+@pytest.mark.parametrize("lose_confirmation", [False, True], ids=["confirmed", "unconfirmed"])
+def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_path, lose_confirmation):
     """The latch and the mailbox control are ONE episode: clearing the latch while
     the durable finalize_now stays readable let the task drain a stale kill order
     and finalize early with no terminal condition pending. Here the owner lifts the
@@ -438,6 +439,20 @@ def test_resuming_task_has_its_finalize_now_control_withdrawn(monkeypatch, tmp_p
     }
     lifetime = [500]
     tick = _enforce_harness(monkeypatch, tmp_path, {task_id: meta}, ceiling=lifetime)
+
+    if lose_confirmation:
+        from ouroboros import owner_mailbox
+
+        append = owner_mailbox.append_jsonl
+
+        def append_then_lose_confirmation(path, entry, **kwargs):
+            confirmed = append(path, entry, **kwargs)
+            if entry["kind"] == owner_mailbox.KIND_FINALIZE_NOW:
+                assert confirmed, "fault must occur after a real mailbox append"
+                return False
+            return confirmed
+
+        monkeypatch.setattr(owner_mailbox, "append_jsonl", append_then_lose_confirmation)
 
     tick(2000.0)  # past the task lifetime: the grace episode opens
     assert meta["finalization_requested_at"] == 2000.0

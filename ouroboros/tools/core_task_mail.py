@@ -206,7 +206,9 @@ def _forward_to_worker(
             f"⚠️ TASK_FOREIGN_INSTALL: task {tid}'s mailbox {exc}; the message was NOT delivered."),
             meta={"reason": exc.reason, "path": str(exc.path)}))
     if not written:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=(f"⚠️ TASK_MESSAGE_UNWRITTEN: message to task {tid} was not persisted.")))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=(
+            f"⚠️ TASK_MESSAGE_UNWRITTEN: the mailbox write for task {tid} was not confirmed. "
+            "Check whether it arrived before resending; a new send may duplicate it.")))
     from ouroboros.owner_mailbox import MAIL_QUEUED, MAIL_RETAINED_UNREAD, mail_write_receipt, mailbox_drain_ended
 
     try:

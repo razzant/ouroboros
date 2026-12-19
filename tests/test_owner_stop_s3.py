@@ -165,12 +165,12 @@ def test_owner_stop_hold_never_bypasses_hard_task_axes(
     monkeypatch.setattr(q, "FINALIZATION_GRACE_SEC", 120.0, raising=False)
     monkeypatch.setattr(q, "get_task_abs_ceiling_sec", lambda: absolute_ceiling)
     requested = []
-    monkeypatch.setattr(
-        q,
-        "_request_finalization_grace",
-        lambda _drive, tid, reason, **_kwargs: requested.append((tid, reason))
-        or f"hard:{tid}",
-    )
+
+    def request_grace(_drive, tid, reason, *, control_msg_id, **_kwargs):
+        requested.append((tid, reason, control_msg_id))
+        return control_msg_id
+
+    monkeypatch.setattr(q, "_request_finalization_grace", request_grace)
 
     intent = ci.active_intent(tmp_path, task_id)
     assert intent is not None
@@ -180,9 +180,10 @@ def test_owner_stop_hold_never_bypasses_hard_task_axes(
 
     q_isolated._enforce_task_timeouts_locked(None, now, 0, {})
 
-    assert requested == [(task_id, expected_reason)]
+    [(requested_id, reason, control_msg_id)] = requested
+    assert (requested_id, reason) == (task_id, expected_reason)
     assert meta["finalization_reason"] == expected_reason
-    assert meta["finalization_control_msg_id"] == f"hard:{task_id}"
+    assert control_msg_id and meta["finalization_control_msg_id"] == control_msg_id
 
 
 def _fake_queue(tmp_path, running):
@@ -198,9 +199,11 @@ def _fake_queue(tmp_path, running):
     )
 
 
+@pytest.mark.parametrize("fault", ["none", "close-eio", "close-eio-readback-unavailable", "open-refused"])
 def test_stop_now_revokes_the_queued_owner_finalization_control(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, fault,
 ):
+    from ouroboros import owner_mailbox, utils
     from ouroboros.owner_mailbox import (
         KIND_CONTROL_REVOKED,
         drain_owner_entries,
@@ -215,13 +218,53 @@ def test_stop_now_revokes_the_queued_owner_finalization_control(
     }
     q = _isolate_queue(monkeypatch, tmp_path, running={task_id: meta})
     monkeypatch.setattr(q, "FINALIZATION_GRACE_SEC", 120.0, raising=False)
-    monkeypatch.setattr(
-        workers, "get_event_q", lambda: SimpleNamespace(put=lambda _event: None),
-    )
+    notices = []
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=notices.append))
     graceful = _graceful_intent(tmp_path, task_id)
-    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
     control_id = ostop.owner_stop_control_id(graceful)
+    mail_path = _mailbox_path(tmp_path, task_id)
+    handles, failed_closes = set(), []
+    open_append, close, holds = utils._open_jsonl_append, utils.os.close, owner_mailbox._holds
+
+    def open_mail(path):
+        if path == mail_path and fault == "open-refused":
+            raise OSError("append handle unavailable")
+        handle = open_append(path)
+        if path == mail_path and fault.startswith("close-eio"):
+            assert isinstance(handle, int)
+            handles.add(handle)
+        return handle
+
+    def close_mail(handle):
+        close(handle)
+        if handle in handles:
+            handles.remove(handle)
+            failed_closes.append(handle)
+            raise OSError("close EIO after writing the entire control")
+
+    def read_mail(path, msg_id):
+        if fault == "close-eio-readback-unavailable" and path == mail_path and path.exists():
+            raise OSError("mailbox readback unavailable")
+        return holds(path, msg_id)
+
+    with monkeypatch.context() as fault_scope:
+        fault_scope.setattr(utils, "_open_jsonl_append", open_mail)
+        fault_scope.setattr(utils.os, "close", close_mail)
+        fault_scope.setattr(owner_mailbox, "_holds", read_mail)
+        assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
+    assert not handles and len(failed_closes) == int(fault.startswith("close-eio"))
+    if fault in {"open-refused", "close-eio-readback-unavailable"}:
+        assert "finalization_control_msg_id" not in meta and not notices
+    else:
+        assert meta["finalization_control_msg_id"] == control_id and len(notices) == 1
+    assert [row["msg_id"] for row in _finalize_rows(tmp_path, task_id)] == (
+        [] if fault == "open-refused" else [control_id]
+    )
+    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
+    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
     assert meta["finalization_control_msg_id"] == control_id
+    assert [row["msg_id"] for row in _finalize_rows(tmp_path, task_id)] == [control_id]
+    assert [event.get("system_type") for event in notices] == ["finalization_notice"]
 
     hardened = ci.request_cancel(
         tmp_path,

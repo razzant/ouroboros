@@ -24,7 +24,8 @@ def _plain(value):
 class RetentionMemo:
     """The promotion retry's durable observations, one ``maintenance_jobs`` row of PARENT's store:
     per task the basis a deterministic refusal was observed with (``observed``) and the problem
-    fact last logged (``logged``). They confer no completeness or GC authority and hold no
+    fact's append state (``logged``: a confirmed append, or one whose write was attempted but
+    unconfirmed). They confer no completeness or GC authority and hold no
     decoded source bytes; only members of the current promotions set (PRESENT) are kept, and
     nothing is written while nothing changes, so a restart neither forgets nor rewalks them."""
 
@@ -205,10 +206,10 @@ def remember_unavailable_retry(memo, child, task_id, result):
     memo.save()
 
 
-def retention_logged(memo, task_id) -> bool:
-    """Whether the problem fact of the remembered refusal was logged (a failed append retries)."""
-    entry = memo.observed.get(str(task_id)) or {}
-    return bool(entry.get("fact")) and memo.logged.get(str(task_id)) == entry.get("fact")
+def _retention_attempted(memo, task_id, fact) -> bool:
+    """The existing string means confirmed. A lost receipt also rules out a blind replay."""
+    last = memo.logged.get(str(task_id))
+    return bool(fact) and (last == fact or last == {"unconfirmed": fact})
 
 
 def _retention_fact(task_id, result):
@@ -225,24 +226,27 @@ def _retention_fingerprint(task_id, result) -> str:
 
 
 def log_retention_change(parent, task_id, result, *, memo, stop=None):
-    """Append the task's ``history_retention`` problem fact once per distinct fact (durable dedupe)."""
+    """Try once per distinct problem fact. Refusals before writing can retry next sweep."""
     from ouroboros.task_custody import PublicationClosed, fence_publication, publication_fence
     from ouroboros.utils import append_jsonl, utc_now_iso
 
     fingerprint = _retention_fingerprint(task_id, result)
-    if memo.logged.get(str(task_id)) == fingerprint:
+    if _retention_attempted(memo, task_id, fingerprint):
         return
+    outcome: Dict[str, Any] = {}
     try:
         with publication_fence(stop):
             fence_publication()
-            if append_jsonl(pathlib.Path(parent) / "logs" / "events.jsonl",
-                            {"ts": utc_now_iso(), **_retention_fact(task_id, result)}):
-                memo.logged[str(task_id)] = fingerprint
+            confirmed = append_jsonl(pathlib.Path(parent) / "logs" / "events.jsonl",
+                                     {"ts": utc_now_iso(), **_retention_fact(task_id, result)},
+                                     outcome=outcome)
+            if confirmed or outcome.get("write_attempted"):
+                memo.logged[str(task_id)] = fingerprint if confirmed else {"unconfirmed": fingerprint}
                 memo.save()
     except PublicationClosed:
         raise
     except OSError:
-        pass  # A failed diagnostic append is attempted again; custody stays in the result.
+        pass  # Best-effort diagnostic and memo; custody stays in the result.
 
 
 def _has_pending_ref_promotion(promotion: Any) -> bool:
@@ -307,7 +311,7 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
             if unchanged_unavailable_retry(memo, child_root, task_id):
                 report["unchanged"].append(task_id)
                 report["pending"].append(task_id)
-                if not retention_logged(memo, task_id):  # a failed diagnostic append is attempted again
+                if not _retention_attempted(memo, task_id, memo.observed[str(task_id)].get("fact")):
                     log_retention_change(parent, task_id, load_task_result(parent, task_id) or {}, memo=memo, stop=stop)
                 continue
             result = load_task_result(parent, task_id) or {}

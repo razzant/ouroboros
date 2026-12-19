@@ -1311,7 +1311,7 @@ export function createChatDecision({
         const current = pressOwner(card, () => (feed ? feed.contains(bubble) : bubble.isConnected)
             && bubble.contains(card) && card.dataset.state === 'open' && card.dataset.routingToken === token
             && bubble.dataset.rowAddress === address && bubble.dataset.clientMessageId === cmid);
-        if (card.dataset.pending === '1' || !current()) return;
+        if (card.dataset.pending || !current()) return;
         card.dataset.pending = '1';
         // Same idempotency discipline as the quiz card: ONE stable id per
         // card, replayed on retry, so the server latch never reads a retry
@@ -1327,6 +1327,7 @@ export function createChatDecision({
                 if (!row) return void showToast(tr('routing.unchecked', 'Not routed: this choice could not be confirmed. Check the message and try again.'), 'error');
                 if (!routingOpen(row.chat_annotation, token)) return;  // the recorded outcome has already been painted
             }
+            card.dataset.pending = 'posted';  // from here only the host's live reopen (applyRoutingAck) replaces this card
             const res = await apiFetch('/api/decisions', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1345,6 +1346,11 @@ export function createChatDecision({
             }
             checking.delete(card);
             const status = res ? res.status : 0;
+            if (status === 503 && body?.error === 'dispatch_unconfirmed' && body.state === 'unconfirmed') {
+                // The saved steer may already have reached its reader. A live receipt can beat this response.
+                if (current()) renderRoutingDecision(bubble, { status: 'unconfirmed', action: 'steer_task' });
+                return;
+            }
             if (status === 409 && body && body.state) {
                 // Honest settlement: the body carries the TRUE state (another
                 // click won, or a newer routing attempt superseded this card).
@@ -1420,7 +1426,7 @@ export function createChatDecision({
         return card;
     }
 
-    function renderRoutingDecision(bubble, annotation) {
+    function renderRoutingDecision(bubble, annotation, reopened = false) {
         // ONE entry point for a user bubble's routing surface: the picker card for an actionable refusal, else the
         // plain ack line; a file the host could not attach keeps its own never-folded note beside either.
         if (!bubble) return false;
@@ -1448,7 +1454,7 @@ export function createChatDecision({
             const annotationChanged = bubble.querySelector('.msg-routing-annotation')
                 ? renderRoutingAnnotation(bubble, null) : false;
             let card = picker;
-            if (card && card.dataset.routingToken === token) return annotationChanged || outcome;
+            if (card && card.dataset.routingToken === token && !(reopened && card.dataset.pending === 'posted')) return annotationChanged || outcome;
             card?.remove();
             card = buildRoutingCard(bubble, cmid, token, options);
             const time = bubble.querySelector('.msg-time');
@@ -1468,7 +1474,7 @@ export function createChatDecision({
     function applyRoutingAck(feed, frame, { own }) {
         if (!isRoutingAck(frame)) return false;
         const bubble = routingAckBubble(feed, frame, chatId, own);
-        const changed = renderRoutingDecision(bubble, frame);
+        const changed = renderRoutingDecision(bubble, frame, frame.action === 'route_decision');  // a reopen (#5691)
         if (bubble && isMain) reconcilePortalNotes(feed, bubble);
         return changed;
     }

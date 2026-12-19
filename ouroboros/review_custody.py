@@ -33,7 +33,7 @@ from ouroboros.review_session_preparation import review_first_start_window
 from ouroboros.model_wait import (
     calendar_scope, copy_wait_context, execution_deadline_scope, monotonic_now,
 )
-from ouroboros.review_dispatch import slot_id_for_row
+from ouroboros.review_dispatch import keep_append_facts, slot_id_for_row
 from ouroboros.review_operation import (
     current_review_operation, recover_review_producer, release_review_operation, review_operation_scope,
     stamp_review_controller,
@@ -537,7 +537,7 @@ def _frozen_actor(row: Dict[str, Any], slot: Any) -> Any:
         quorum_contribution=bool(row.get("quorum_contribution")),
         operation_state=operation_state,
         recovery_binding=dict(row.get("recovery_binding") or {}),
-        error_event_logged=row.get("error_event_logged") is True,
+        **{key: row.get(key) is True for key in ("error_event_logged", "error_event_unconfirmed")},
         **{key: str(row.get(key) or "") for key in (
             "error", "operation_id", "transport_status", "failure_code", "reset_at",
             "reported_cause", "parse_status", "semantic_verdict", "provider",
@@ -1491,15 +1491,14 @@ def _run_custodied_review_slots(
                 slot,
                 "Provider outcome remains unknown; refusing a second physical review dispatch"
                 if no_resend_operation_id else "Exact review custody is unavailable; refusing a second paid dispatch",
-                no_resend_operation_id or retry_operation_id,
-                "custody_lost",
+                no_resend_operation_id or retry_operation_id, "custody_lost",
             )
             if no_resend_operation_id:
                 actor.failure_code = "provider_outcome_unknown"
                 actor.late_result_pending = True
                 if recovered is not None and recovered.operation_id == no_resend_operation_id:
                     actor.response_ref = recovered.response_ref
-            immediate_actors[slot_id] = actor
+            immediate_actors[slot_id] = keep_append_facts(actor, frozen_row, recovered, cached_actor)
             return
         if entry is None:
             immediate_actors[slot_id] = error_actor(

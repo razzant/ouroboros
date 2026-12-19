@@ -181,13 +181,34 @@ def record_submission(root: Any, card_id: str, *, request_id: str, action_id: st
     return {"record": record, **outcome}
 
 
+def pin_mailbox_delivery(root: Any, card_id: str, request_id: str, *, recipient: str, drive: Any) -> bool:
+    """Keep the first possible mailbox recipient before sending. Only a proven outcome can remove it."""
+    pinned = False
+
+    def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal pinned
+        row = find_submission(current, request_id)
+        if row is None or row.get("delivered") != "owed" or "mailbox_target" in row:
+            return None
+        row["mailbox_target"] = {"recipient": recipient, "drive": str(drive)}
+        pinned = True
+        return current
+
+    _update(_card_path(root, card_id), mutate)
+    return pinned
+
+
 def mark_delivery(root: Any, card_id: str, request_id: str, delivered: str, reason: str = "") -> Dict[str, Any]:
     """Settle one press's delivery: ``delivered`` (mailbox), ``forwarded`` (owner message) or ``owed``.
-    ``reason`` ``awaiting_recipient_read``: it waits in a paused, held or queued author's mailbox."""
+    ``owed`` clears a mailbox target only after a proven non-delivery. ``reason`` ``awaiting_recipient_read``:
+    it waits in a paused, held or queued author's mailbox."""
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         row = find_submission(current, request_id)
-        if row is None or (row.get("delivered"), row.get("delivery_reason", "")) == (delivered, reason):
+        if row is None or row.get("delivered") != "owed":
+            return None  # the recipient may have read and settled the press already
+        if "mailbox_target" not in row and (row.get("delivered"), row.get("delivery_reason", "")) == (delivered, reason):
             return None
+        row.pop("mailbox_target", None)
         row["delivered"] = delivered
         if reason:
             row["delivery_reason"] = reason
@@ -198,13 +219,19 @@ def mark_delivery(root: Any, card_id: str, request_id: str, delivered: str, reas
     return _update(_card_path(root, card_id), mutate)
 
 
-def acknowledge_press(root: Any, card_id: str, request_id: str) -> None:
+def acknowledge_press(root: Any, card_id: str, request_id: str, *, recipient: str = "") -> None:
     """Its author read the press (the words entered its transcript): ``read_at`` stays, so a
     reason settled after this read never brings the wait back."""
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         row = find_submission(current, request_id)
         if row is None or row.get("read_at"):
             return None
+        if target := row.get("mailbox_target"):
+            if recipient and target["recipient"] != recipient:
+                return None
+            row.pop("mailbox_target")
+            row.update(delivered="delivered")
+            row.pop("delivery_reason", None)
         row["read_at"] = utc_now_iso()
         return current
 
@@ -313,8 +340,10 @@ def living_submission(row: Any, root: Any):
 
 
 def press_wait(row: Dict[str, Any]) -> str:
-    """``awaiting_recipient_read`` while a delivered press waits for its author to read it, else ``""``."""
-    return "" if row.get("read_at") else str(row.get("delivery_reason") or "")
+    """Delivery uncertainty or a paused reader's outstanding wait."""
+    if row.get("read_at"):
+        return ""
+    return "mailbox_write_unconfirmed" if row.get("mailbox_target") else str(row.get("delivery_reason") or "")
 
 
 def submissions_summary(record: Dict[str, Any]) -> List[Dict[str, Any]]:

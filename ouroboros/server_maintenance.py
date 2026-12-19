@@ -1553,8 +1553,8 @@ def _run_startup_task_recovery(
         return report
     intent_errors = []
     try:  # its own step: an unsettled new-work intent is no reason to skip the file recovery below
-        from ouroboros.promotion_intent import reconcile_promotion_intents
-        reconcile_promotion_intents(drive_root, protected=protected)
+        from ouroboros.gateway.routing_decision import reconcile_picker_intents  # also gives back their cards
+        reconcile_picker_intents(drive_root, protected=protected)
     except Exception:
         intent_errors.append("promotion_intent_reconcile_failed")
         log.warning("Startup new-work intent reconciliation deferred", exc_info=True)

@@ -1,6 +1,6 @@
 // Task-authored messages are visible where they land and where they were sent
 // (owner 5=A / 7A): the receiving task's timeline names the sender by value,
-// the sender's timeline shows the written/refused outcome with the host's
+// the sender's timeline shows the written/refused/unconfirmed outcome with the host's
 // reason, and both file under the task family so the Logs task card groups them.
 // In Logs the other task's id is a fact of the opened row, never the line (owner
 // 27.11.2026: ids leave the collapsed line); the chat's live block keeps naming it.
@@ -40,6 +40,28 @@ test('a refused task-authored message carries the host reason and warns', () => 
     assert.equal(view.phase, 'warn');
     assert.equal(view.body, 'target_finished');
     assert.equal(categorizeLogEvent(evt, view), 'tasks');
+});
+
+test('an unconfirmed task-authored message warns without claiming refusal', () => {
+    const evt = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'receiver-1',
+        status: 'unconfirmed', reason: 'mailbox_write_unconfirmed' };
+    const view = summarizeLogEvent(evt);
+    assert.equal(view.headline, 'Delivery to another task not confirmed');
+    assert.equal(view.phase, 'warn');
+    assert.equal(view.body, '');
+    assert.deepEqual(view.meta, ['to task receiver-1', 'unconfirmed', 'mailbox_write_unconfirmed']);
+    assert.equal(getLogTaskGroupId(evt), 'sender-9');
+    assert.equal(categorizeLogEvent(evt, view), 'tasks');
+});
+
+test('a recipient read wins in Logs while the uncertain write remains in details', () => {
+    const event = { type: 'task_message_routed', task_id: 'sender-9', target_task_id: 'receiver-1',
+        status: 'read', mailbox_write_status: 'unconfirmed' };
+    const view = summarizeLogEvent(event);
+    assert.equal(view.phase, 'info');
+    assert.equal(view.headline, 'Message read by another task');
+    assert.equal(view.body, '');
+    assert.deepEqual(view.meta, ['to task receiver-1', 'read', 'mailbox_write_unconfirmed']);
 });
 
 

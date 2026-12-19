@@ -391,7 +391,7 @@ export function keptServiceRowHtml(service) {
     const since = whenLabel(service?.since);
     const facts = [
         `Kept by a task · ${service?.state === 'running' ? 'running' : service?.state === 'capture_owed'
-            ? 'ended, declared outputs not captured yet' : 'status unknown'}`,
+            ? 'ended, output capture unconfirmed' : 'status unknown'}`,
         origin ? `from ${esc(origin)}` : '',
         since ? `since ${esc(since)}` : '',
         service?.address ? esc(service.address) : '',
@@ -427,6 +427,8 @@ export function keptStopConfirmBody(name, captureOnly = false) {
 export function keptStopToast(receipt, name) {
     const subject = receipt?.name || name || 'The service';
     const outputs = receipt?.outputs || {};
+    if (outputs.state === 'captured' && outputs.receipt === 'unconfirmed' && ['stopped', 'not_found'].includes(receipt?.outcome))
+        return [`${subject} ended and its outputs are saved. Choose Save outputs to finish recording the capture.`, 'warning'];
     switch (receipt?.outcome) {
     case 'stopped':
         if (outputs.state === 'captured') return [`Stopped ${subject}. Its log and declared outputs are kept.`, 'success'];
@@ -441,12 +443,18 @@ export function keptStopToast(receipt, name) {
             : [`${subject} was no longer running; not every declared output was captured: ${
                 outputs.detail || 'the capture did not finish'}.`, 'warning'];
     case 'not_confirmed': return [`${subject} is not confirmed stopped: ${receipt.detail || 'some processes may still run'}.`, 'warning'];
+    case 'refused': return [`Action refused for ${subject}: ${receipt.detail || 'the host declined the request'}.`, 'error'];
     default: return [`Whether ${subject} stopped is unknown: ${receipt?.detail || 'custody could not be read'}.`, 'error'];
     }
 }
 
 export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     if (!mount) return { refresh: () => {} };
+    const keptNotices = new Map();
+    const sayKept = (id, message, tone) => {
+        for (const [launch, node] of keptNotices) if (!node?.isConnected) keptNotices.delete(launch);
+        keptNotices.set(id, showToast(message, tone, { replace: keptNotices.get(id) }));
+    };
     let busy = false;
     // The switch's preview is being read (seconds on a large install): a repaint meanwhile keeps saying so.
     let switchReading = false;
@@ -878,21 +886,26 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const key = controlKey(btn);
         // Only a confirmed action reads again; a refused one returns the focus to this control as it stands by then, shown.
         const ask = (options) => openConfirmDialog({ ...options, returnFocus: () => reveal(controlOf(key)) });
-        const name = btn.dataset.name || 'this service';
-        const captureOnly = btn.dataset.captureOnly === '1';
         busy = true;
-        let confirmedState;
-        let shouldRefresh = !confirming && !switching;
+        const direct = !confirming && !switching;
+        let shouldRefresh = direct, confirmedState;
         // Busy blocks a second action; focus the enabled opener for engines where a click does not focus it.
-        if (!shouldRefresh) btn.focus({ preventScroll: true });
+        if (direct) btn.disabled = true;
+        else btn.focus({ preventScroll: true });
         try {
             if (act === 'kept-stop') {
+                const name = btn.dataset.name || 'this service', captureOnly = btn.dataset.captureOnly === '1';
                 const label = captureOnly ? 'Save outputs' : 'Stop';
                 shouldRefresh = await ask({ title: `${label} ${name}`, body: keptStopConfirmBody(name, captureOnly),
                     confirmLabel: label, danger: true });
                 if (!shouldRefresh) return;
-            } else if (!confirming && !switching) btn.disabled = true;
-            if (act === 'schedule-delete' || act === 'schedule-assign') {
+                const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reason: captureOnly ? 'the owner retried saving its outputs from Activity › Background'
+                        : 'the owner stopped it from Activity › Background' }),
+                });
+                sayKept(id, ...keptStopToast(receipt, name));
+            } else if (act === 'schedule-delete' || act === 'schedule-assign') {
                 const taking = act === 'schedule-assign', waits = btn.dataset.ownTime === '1';
                 const noun = btn.dataset.note === '1' ? 'reminder' : 'schedule';
                 const label = taking ? 'Make it my assignment' : 'Delete', revision = btn.dataset.revision;
@@ -915,14 +928,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 const action = btn.dataset.action === 'disable' ? 'disable' : 'restore';
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
                     { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
-            } else if (act === 'kept-stop') {
-                const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ reason: captureOnly ? 'the owner retried saving its outputs from Activity › Background'
-                        : 'the owner stopped it from Activity › Background' }),
-                });
-                showToast(...keptStopToast(receipt, name));
             } else if (switching) {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
                 const enable = btn.dataset.enabled !== '1';
@@ -946,16 +951,13 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 }
             }
         } catch (exc) {
-            // Refresh reveals a run that finished before the action (404).
-            // Show other failures so that refusals don't look like no-ops.
-            if (exc?.status !== 404) {
-                showToast(`Action failed: ${exc?.message || exc}`, 'error');
-            }
+            if (act === 'kept-stop') sayKept(id, ...keptStopToast(exc?.body, btn.dataset.name));
+            else if (exc?.status !== 404) showToast(`Action failed: ${exc?.message || exc}`, 'error');
             shouldRefresh = true;
         } finally {
             busy = false;
             switchReading = false;
-            if (!confirming && !switching) btn.disabled = false;
+            if (direct) btn.disabled = false;
             if (shouldRefresh && !destroyed) await refresh({ confirmedState });
         }
     }

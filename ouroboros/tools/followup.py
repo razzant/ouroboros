@@ -806,12 +806,11 @@ def _pending_for_task(task_id: str, drive_root: Any) -> list:
 
 
 def _audit_note(stored: dict) -> str:
-    """What the write seam's audit achieved: a durable record whose outcome fact was lost is not a clean success, and
-    saying "registered" alone would hide the one thing that makes the change accountable."""
+    """The schedule is saved; the audit receipt is a separate observation."""
     audit = str(stored.get("audit") or "")
     return "" if audit == "recorded" else (
-        f" AUDIT_INCOMPLETE: the record is durable, but its audit outcome fact could not be written "
-        f"(audit={audit or 'unknown'}), so this registration is not fully accounted for in logs/events.jsonl.")
+        f" AUDIT_INCOMPLETE: the schedule was saved; its outcome in logs/events.jsonl was not confirmed "
+        f"(audit={audit or 'unknown'}). Read the saved schedule before submitting another registration.")
 
 
 def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: str,

@@ -58,6 +58,7 @@ class ReviewActorRecord:
     cost_kind: str = "unknown"
     outcome: Dict[str, Any] = field(default_factory=dict)
     service_gap: str = ""  # the bare code of the seat's failed host preparation, as its envelope said it; "" = none
+    error_event_unconfirmed: bool = False  # that append began writing, unconfirmed (#5691): never written again
 
     def to_dict(self) -> Dict[str, Any]:
         # The durable id is the one the review substrate actually ran this row
@@ -103,6 +104,7 @@ class ReviewActorRecord:
             **({"coverage": self.coverage} if self.coverage else {}),
             **({"context_manifest": dict(self.context_manifest)} if self.context_manifest else {}),
             "error_event_logged": self.error_event_logged,
+            **({"error_event_unconfirmed": True} if self.error_event_unconfirmed else {}),
             **({"review_wave_id": self.review_wave_id} if self.review_wave_id else {}),
         }
 
@@ -172,6 +174,7 @@ def _actor_record(
         service_gap=service_gap_fact(actor).get("service_gap", ""),
         recovery_binding=dict(actor.get("recovery_binding") or {}),
         error_event_logged=actor.get("error_event_logged") is True,
+        error_event_unconfirmed=actor.get("error_event_unconfirmed") is True,
         review_wave_id=str(actor.get("review_wave_id") or ""),
     )
 
@@ -760,10 +763,11 @@ def _not_model_loss(row: Dict[str, Any]) -> bool:
 def emit_review_model_error_events(ctx: Any, parsed: ParsedTriadReview, *, source: str, skill_name: str = "") -> None:
     """Parser-level failures (error, parse_failure, partial) through the one durable owner.
 
-    An actor whose run-level failure already has a successful append is skipped.
+    An actor whose run-level failure was already appended, or may have been, is skipped.
     """
     for record in parsed.actor_records:
-        if record.status not in {"error", "parse_failure", "partial"} or record.error_event_logged:
+        if (record.status not in {"error", "parse_failure", "partial"}
+                or record.error_event_logged or record.error_event_unconfirmed):
             continue
         row = asdict(record)
         row["error"] = (record.raw_text if record.status == "error" else
@@ -772,24 +776,20 @@ def emit_review_model_error_events(ctx: Any, parsed: ParsedTriadReview, *, sourc
         row["error_note"] = ("Full raw response preserved in review.json raw_actor_records when quorum "
                              "succeeds; otherwise in review_history.jsonl." if source == "skill_review" else
                              "Full raw response preserved in triad_raw_results.")
-        record.error_event_logged = _append_review_model_error(ctx, row, source=source, skill_name=skill_name)
+        _append_actor_error(ctx, record, row, source=source, skill_name=skill_name)
 
 
 def emit_review_run_errors(ctx: Any, request: Any, actors: Sequence[Any], *, drive_root: Any = None) -> None:
     """Run- and collection-level reviewer failures of one review wave (every surface).
 
-    The positive append receipt lands on the actor and rides its run result, and
-    reaches this process's custody copies of the same operation, so the downstream
-    parser and a later collection or replay of that settlement do not append it
-    again; a failed append leaves it unlogged for a later collection. An awaited
-    slot is not a failure. No history is read here.
+    What became of the append (``_append_actor_error``) rides the actor, so the
+    downstream parser and a later collection or replay of that settlement do not
+    write the row again; only an append refused before writing is left for a later
+    collection. An awaited slot is not a failure. No history is read here.
     """
     for actor in actors:
         actor.review_wave_id = str(getattr(actor, "review_wave_id", "") or getattr(request, "resolved_wave_id", "") or "")
-        if actor.error_event_logged:
-            continue
-        if actor.status not in {"error", "not_dispatched", "empty"} and (
-                actor.parse_status != "malformed" or REVIEW_OUTPUT_SHAPES.get(request.surface) in ("report", "plan_reply")):
+        if not owes_review_error_row(request, actor):
             continue
         row = asdict(actor)
         row["task_id"] = str(getattr(request, "task_id", "") or "")
@@ -799,17 +799,40 @@ def emit_review_run_errors(ctx: Any, request: Any, actors: Sequence[Any], *, dri
 
         row.update(review_failure_facts(row))  # the event row only: the actor record keeps its producer's facts
         meta = getattr(request, "usage_attribution", {}) or {}
-        actor.error_event_logged = _append_review_model_error(
-            ctx, row, source=str(request.surface or ""), skill_name=str(meta.get("review_skill") or ""),
-            drive_root=drive_root)
-        if actor.error_event_logged:
-            _keep_error_receipt(ctx, actor)
+        _append_actor_error(ctx, actor, row, source=str(request.surface or ""),
+                            skill_name=str(meta.get("review_skill") or ""), drive_root=drive_root)
+
+
+def owes_review_error_row(request: Any, actor: Any) -> bool:
+    """Whether ``emit_review_run_errors`` would still append this actor's row (one not yet begun)."""
+    from ouroboros.review_records import review_failure_facts
+
+    if actor.error_event_logged or actor.error_event_unconfirmed or not (
+            actor.status in {"error", "not_dispatched", "empty"} or actor.parse_status == "malformed"
+            and REVIEW_OUTPUT_SHAPES.get(request.surface) not in ("report", "plan_reply")):
+        return False
+    row = asdict(actor)
+    return not _not_model_loss({**row, **review_failure_facts(row)})  # the one emitter writes none for these
+
+
+def _append_actor_error(ctx: Any, actor: Any, row: Dict[str, Any], **where: Any) -> None:
+    """Append one actor's error row and keep what became of it (#1578, #5691).
+
+    Confirmed: ``error_event_logged``. Begun but unconfirmed (the bytes may be in
+    the log): ``error_event_unconfirmed``, never replayed. Refused before writing:
+    neither, so a later collection writes it.
+    """
+    outcome: Dict[str, Any] = {}
+    actor.error_event_logged = _append_review_model_error(ctx, row, outcome=outcome, **where)
+    actor.error_event_unconfirmed = not actor.error_event_logged and bool(outcome.get("write_attempted"))
+    if actor.error_event_logged or actor.error_event_unconfirmed:
+        _keep_error_receipt(ctx, actor)
 
 
 def _keep_error_receipt(ctx: Any, actor: Any) -> None:
-    """Carry a successful append to this process's custody copies of the SAME operation
-    (#1578): the settled replay copy and a still-registered live entry were taken before
-    the coordinator logged. Another operation of the slot never inherits the receipt."""
+    """Carry that fact to this process's custody copies of the SAME operation: the
+    settled replay copy and a still-registered live entry may have been taken before
+    this append. Another operation of the slot never inherits it."""
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
 
     identity = (str(actor.slot_id or ""), str(actor.operation_id or ""))
@@ -819,7 +842,8 @@ def _keep_error_receipt(ctx: Any, actor: Any) -> None:
                      *(entry.actor for entry in _ACTIVE.values() if entry.actor is not None)]:
             if identity[1] and (str(getattr(held, "slot_id", "") or ""),
                                 str(getattr(held, "operation_id", "") or "")) == identity:
-                held.error_event_logged = True
+                held.error_event_logged = held.error_event_logged or actor.error_event_logged
+                held.error_event_unconfirmed = held.error_event_unconfirmed or actor.error_event_unconfirmed
 
 
 def emit_review_execution_error(ctx: Any, assignment: Any, error: Any, *, usage: Dict[str, Any],
@@ -854,8 +878,10 @@ def _review_event_log(ctx: Any, drive_root: Any = None) -> pathlib.Path:
 
 
 def _append_review_model_error(ctx: Any, row: Dict[str, Any], *, source: str,
-                               skill_name: str = "", drive_root: Any = None) -> bool:
-    """The one durable ``review_model_error`` owner; True only for a successful append.
+                               skill_name: str = "", drive_root: Any = None,
+                               outcome: Optional[Dict[str, Any]] = None) -> bool:
+    """The one durable ``review_model_error`` owner; True only for a successful append
+    (``outcome`` is ``append_jsonl``'s: whether the write was reached).
 
     ``append_jsonl``'s log sink owns the one live frame. Known task/root/parent/wave
     identities come from the row, its recovery binding, the task metadata, the bound
@@ -895,7 +921,7 @@ def _append_review_model_error(ctx: Any, row: Dict[str, Any], *, source: str,
             "prompt_ref": dict(row.get("prompt_ref") or {}), "response_ref": dict(row.get("response_ref") or {}),
             "error_note": str(row.get("error_note") or "See response_ref and the raw actor record for the full response."),
         }
-        return append_jsonl(_review_event_log(ctx, drive_root), payload) is True
+        return append_jsonl(_review_event_log(ctx, drive_root), payload, outcome=outcome) is True
     except Exception:
         return False
 

@@ -843,16 +843,16 @@ class ReviewCoordinator:
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
         from ouroboros.plan_intention_ledger import persist_plan_producer
+        from ouroboros.review_seat_outcome import producer_outcome_fields
 
         actor._producer_payload = payload
-        outcome = {key: value for key, value in asdict(actor).items()
-                   if key not in {"raw_text", "usage", "prompt_ref", "response_ref"}}
+        facts = producer_outcome_fields(actor)
         try:
             return persist_plan_producer(
                 persist_call, self._custody_drive_root(), request, actor, task_id=request.task_id or "review",
                 call_id=f"{call_id}_{'error' if actor.status == 'error' else 'response'}",
                 call_type=f"{call_type}_{'error' if actor.status == 'error' else 'response'}",
-                payload={**payload, "usage": actor.usage, "producer_outcome": outcome},
+                payload={**payload, "usage": actor.usage, **facts},
                 manifest={"surface": request.surface, "slot_id": actor.slot_id,
                           "model": actor.model, "producer_complete": True,
                           **({"status": "error"} if actor.status == "error" else {}),

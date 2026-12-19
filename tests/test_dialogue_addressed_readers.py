@@ -155,17 +155,25 @@ def test_absence_readers_answer_over_the_readable_rows_of_a_root_with_a_torn_lin
                          ids=["recorded-room", "legacy-room-unknown", "physical-address"])
 def test_a_torn_line_leaves_the_routing_card_open_until_its_source_is_readable(tmp_path, monkeypatch, source_room, exact):
     from types import SimpleNamespace
-    from ouroboros import chat_annotations as journal, routing_wait
+    from ouroboros import chat_annotations as journal
     from supervisor import workers
 
     seed(tmp_path, live={"chat": ["{broken\n"]})
     ds.ensure(tmp_path)
     monkeypatch.setattr(journal, "_COMPACT_AT_BYTES", 1)
     dispatched = []
-    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put_nowait=dispatched.append))
-    monkeypatch.setattr(routing_wait, "wait_for_routing_annotation", lambda *args: {"status": "delivered"})
     original = owner()
     address = chat_chain.format_address(chat_chain.row_address(original))
+
+    def deliver(event):
+        dispatched.append(event)
+        assert (event["chat_id"], event["client_message_id"]) == (1, "owner-one")
+        assert append_chat_annotation(tmp_path, event["client_message_id"], source_chat_id=event["chat_id"],
+                                      source_row_address=event["quotes"][0]["source"]["address"],
+                                      routing_token=event["routing_token"], status="delivered",
+                                      action="steer_task", target=event["target_task_id"])
+
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put_nowait=deliver))
     append_chat_annotation(tmp_path, "owner-one", action="route_decision", status="needs_manual_target",
                            routing_token="route-one", source_chat_id=source_room,
                            source_row_address=address if exact else "", options=[{"action": "steer_task", "task_id": "target"}])
