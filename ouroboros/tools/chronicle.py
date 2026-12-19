@@ -539,9 +539,10 @@ def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period],
 
 
 def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any], *,
-              root: Path | None = None) -> Tuple[str, str]:
+              root: Path | None = None, addressed: bool = False) -> Tuple[str, str]:
     """``(header, text)`` of one chat row: the one memory-row header and its words without JSON."""
-    return memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)), render_row_text(row, root=root)
+    return (memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)),
+            render_row_text(row, root=root, addressed=addressed))
 
 
 def _fit(head: str, items: List[str], exhausted: bool, continuation: Callable[[int, bool], str],
@@ -643,11 +644,12 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")
     head = f"room {room}; rows" + ("; " + "; ".join(filters) if filters else "")
     offset = max(int(start or 0), 0)
+    alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
     first_header = first_words = first_fingerprint = ""
 
     def render(entry: Any) -> str:
         nonlocal first_header, first_words, first_fingerprint
-        header, body = _row_line(*entry, lineage, root=root)
+        header, body = _row_line(*entry, lineage, root=root, addressed=alone)
         if not first_header:
             first_header, first_words = header, body
             if offset or fingerprint:
@@ -666,7 +668,6 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         from ouroboros.room_appearances import GAP_DETAILS
 
         head += "".join(f"; incomplete: {GAP_DETAILS[kind]}" for kind in sorted(gaps))
-    alone = bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period"))
     if alone and not kept:  # one row asked by itself, absent from this room's selection (not from the page)
         head += f"; this reading of room {room} did not return that row"
 

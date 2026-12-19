@@ -390,33 +390,41 @@ def test_a_relayed_owner_reply_keeps_what_it_replied_to(tmp_path):
 
 
 @pytest.mark.parametrize("shape", ["quiz_row", "late_answer"])
-def test_a_relayed_answer_carries_the_card_it_answers(tmp_path, shape):
+@pytest.mark.parametrize("comment", ["", "  Do it on Saturday.\nAfter lunch.  "], ids=["press", "press-with-words"])
+def test_a_relayed_answer_carries_the_card_it_answers(tmp_path, shape, comment):
     """Audit 05.11 item 37: a quoted answer (a quiz row, or the owner row a late answer's head holds) reaches the told
     work with its card as the message it replies to, in the asker's name, beside my human's words."""
-    from ouroboros.owner_relay import inject_relay, owner_quote, relay_envelope
+    from ouroboros.owner_relay import owner_quote
     card = {"quiz_id": "q7", "question": "Publish exactly this reply?", "state": "answered", "answered_index": 0,
-            "options": ["Publish it", "Not now"]}
+            "options": ["Publish it", "Not now"], "option_details": ["Chess only", "Nothing"], "comment": comment}
     answer = {"chat_id": 1, "direction": "in", "ts": "2026-10-01T00:01:00Z", "client_message_id": "owner-answer",
-              "text": "1. Publish it", **({"type": "quiz_answer", "task_id": "asker", "quiz": card} if shape == "quiz_row"
-                                           else {"late_answer": {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": {
-                                               "task_id": "asker", "quiz": {**card, "answered_after_terminal": True}}}})}
+              "text": comment or "1. Publish it", **({"type": "quiz_answer", "task_id": "asker", "quiz": card}
+              if shape == "quiz_row" else {"late_answer": {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": {
+                  "task_id": "asker", "quiz": {**card, "answered_after_terminal": True}}}})}
     dialogue_store.append(tmp_path, "chat", answer)
     receiver, messages = context(tmp_path), []
     receiver.task_id = "receiver"
-    inject_relay(receiver, {"kind": "relay_entry", "text": "Please act on it.", "owner_rows": [answer],
-                            "relay": relay_envelope("quoted", [owner_quote(tmp_path, answer)], chat_id=1),
-                            "source_task_id": "teller"}, messages)
-    # A press without words is my human's act, never their words: typed so in the corpus and in the quote.
-    [row] = [row for row in receiver._owner_directives if row["source"] == "owner_press"]
-    assert row["content"] == "1. Publish it" and "Publish exactly this reply?" not in str(row["content"])
+    args = {"relay_id": "quoted", "note": "Please act on it.", "chat_id": 1, "teller_task_id": "teller"}
+    entry, created = write_relay(tmp_path, "receiver", quotes=[owner_quote(tmp_path, answer)], **args)
+    assert created
+    assert write_relay(tmp_path, "receiver", quotes=[owner_quote(tmp_path, answer)], **args) == (entry, False)
+    if comment:
+        assert "Chess only" not in entry["relay"]["question_frame"]  # stored form keeps its bytes
+    _drain_incoming_messages(messages, queue.Queue(), tmp_path, "receiver", None, set(), owner_ctx=receiver)
+    [row] = receiver._owner_directives
+    expected_source = "owner_mailbox" if shape == "late_answer" else "owner_quiz_answer"
+    assert (row["source"], row["content"]) == (expected_source if comment else "owner_press", comment or "1. Publish it")
     assert row["reply_to"] == {"address": "quiz q7 of task asker", "author": "Ouroboros, task asker",
-                               "text": "Publish exactly this reply?\n1. Publish it\n2. Not now\n"
-                                       "(host record: my human pressed option 1)"}
-    words = next(str(m["content"]) for m in messages if "Owner card press" in str(m["content"]))
+                               "text": "Publish exactly this reply?\n1. Publish it (Chess only)\n2. Not now (Nothing)\n"
+                                       "(host record: my human pressed option 1)"}  # corpus retains the complete card
+    [words] = [str(m["content"]) for m in messages if m.get("_host_context_kind") == "owner_words"]
     assert "[Host question frame]" in words and "Publish exactly this reply?" in words  # the model reads it too
-    assert ("\n(host record: my human pressed «1. Publish it» and wrote no words; the label is the text of task asker)"
-            "\n") in words and "\n1. Publish it\n" not in words
-    assert "The label «Publish it» is the text of task asker" in words
+    assert "the text of task asker, as is its detail «Chess only»" in words and "Not now" not in words and "Nothing" not in words
+    if comment:
+        assert words.count(comment) == 1 and "Owner words quoted verbatim" in words
+    else:
+        assert ("\n(host record: my human pressed «1. Publish it» and wrote no words; the label is the text of task asker)"
+                "\n") in words and "\n1. Publish it\n" not in words
 
 
 @pytest.mark.parametrize("accepted_minute,released", [("00", False), (None, False), ("04", True)],
@@ -1193,11 +1201,16 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
 
 
 @pytest.mark.parametrize("revoked", ["before", "after", "none"])
-def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(tmp_path, revoked):
+@pytest.mark.parametrize("addressed", [False, True], ids=["peer-quote", "addressed-reply"])
+def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(tmp_path, revoked, addressed):
+    from copy import deepcopy
+
     from ouroboros import places
     from ouroboros.owner_mailbox import acknowledge_transcript_entry
-    from ouroboros.owner_relay import inject_relay, publish_relay_ack
+    from ouroboros.owner_relay import inject_relay, publish_relay_ack, task_words_text
+    from ouroboros.owner_words import FIELD, carried_owner_corpus, governing_words_for_schedule, safety_owner_ids, safety_sources
     from ouroboros.project_dialogue import chat_annotation_receipt
+    from ouroboros.safety_evidence import locate_safety_quote, with_author
     from tests.test_place_owner_author import _place_row
 
     source_root, target_root = tmp_path / "source", tmp_path / "recipient"
@@ -1209,8 +1222,9 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
     stored = next(item.row for item in dialogue_store.iter_rows(source_root, "chat"))
     quotes, error = quote_rows(context(source_root, stored), [format_address(row_address(stored))])
     assert not error
-    entry, _ = write_relay(target_root, "receiver", relay_id="revoke", note="Peer note", quotes=quotes,
-                            chat_id=1, teller_task_id="teller", canonical_root=source_root)
+    entry, _ = write_relay(target_root, "receiver", relay_id="revoke", note="" if addressed else "Peer note",
+                            quotes=quotes, chat_id=stored["chat_id"] if addressed else 1,
+                            teller_task_id="" if addressed else "teller", canonical_root=source_root, work_reply=addressed)
     def revoke():
         places.edit_place(source_root, place.place_id, "revoke_owner_account", author="owner",
                           platform_actor_id="anton", account_id="qa")
@@ -1219,6 +1233,17 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
     receiver = context(target_root); receiver.task_id = "receiver"
     messages = []
     inject_relay(receiver, entry, messages)
+    if revoked != "before":
+        [saved] = receiver._owner_directives
+        assert not saved.get("mail_kind"), "confirmation at delivery is not a permanent writer's kind"
+        assert safety_sources(receiver)[0]["mail_kind"] == "owner_text"  # live proof, against the original store
+        assert safety_owner_ids(receiver)
+        # Read the same delivery after loading an earlier corpus and helper field; both used to keep owner_text.
+        receiver.task_metadata.update(governing_words_for_schedule(receiver))
+        [inherited] = receiver.task_metadata[FIELD]
+        assert not inherited.get("mail_kind")
+        saved["mail_kind"] = inherited["mail_kind"] = "owner_text"
+        historical = deepcopy((receiver._owner_directives, receiver.task_metadata, messages, entry["_relay_delivery"]))
     if revoked == "after":
         revoke()  # actual prior delivery remains a fact even if authority changes before acknowledgement
     assert acknowledge_transcript_entry(target_root, "receiver", entry)
@@ -1226,14 +1251,63 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
     if revoked == "before":
         assert not getattr(receiver, "_owner_directives", []) and not annotation
         assert not receiver._open_relays
-        assert "Peer note" in str(messages)
+        if addressed:
+            assert not messages  # a work Reply carries no independent peer note
+        else:
+            assert "Peer note" in str(messages)
     else:
         assert [r["content"] for r in receiver._owner_directives] == [stored["text"]]
-        assert annotation["status"] == "read" and "revoke" in receiver._open_relays
-    sent = []
-    publish_relay_ack(target_root, "receiver", entry.get("_relay_delivery", entry["relay"]),
-                       SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
-    assert len(sent) == (0 if revoked == "before" else 1)
+        assert "revoke" in receiver._open_relays
+        if addressed:  # a direct Reply owes a response, not a peer's routing annotation
+            assert not annotation and receiver._open_relays["revoke"]["work_reply"] is True
+        else:
+            assert annotation["status"] == "read"
+        assert ("The owner addressed this work directly" in str(messages)) is addressed
+        fresh = governing_words_for_schedule(receiver).get(FIELD, [])
+        report = task_words_text(target_root, {"id": "child", "metadata": receiver.task_metadata,
+                                               "held_owner_messages": receiver._held_owner_messages})
+        live = safety_sources(receiver)
+        assert any(r["content"] == stored["text"] for r in live)  # the checker still has its text as context
+        bundle = {"occasion": {"retained_host_sources": True, "sources": [with_author(r, {}) for r in live]}}
+        hit = locate_safety_quote(stored["text"], bundle)
+        if revoked == "after":
+            assert all(r.get("source") == "unconfirmed_place_message" and "mail_kind" not in r for r in live)
+            assert hit["kind"] == "other" and not safety_owner_ids(receiver) and not fresh and not carried_owner_corpus(receiver)
+            assert stored["text"] not in report
+        else:
+            assert hit["kind"] == "owner" and [r["text"] for r in fresh] == [stored["text"]] and stored["text"] in report
+            assert not fresh[0].get("mail_kind")
+            assert [r["content"] for r in carried_owner_corpus(receiver)] == [stored["text"]]
+        assert (receiver._owner_directives, receiver.task_metadata, messages, entry["_relay_delivery"]) == historical
+    if not addressed:
+        sent = []
+        publish_relay_ack(target_root, "receiver", entry.get("_relay_delivery", entry["relay"]),
+                          SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
+        assert len(sent) == (0 if revoked == "before" else 1)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_tree_mail_rechecks_place_confirmation_at_the_fresh_child_delivery(tmp_path, revoked):
+    from ouroboros import places
+    from ouroboros.owner_relay import inject_carried, owner_quote, owner_row_address
+    from tests.test_place_owner_author import _place_row
+
+    source_root, target_root = tmp_path / "source", tmp_path / "child"
+    place = places.connect_place(source_root, connector="bridge", provider="chat", account_id="qa", label="Team")
+    binding = dict(author="owner", platform_actor_id="anton", account_id="qa")
+    places.edit_place(source_root, place.place_id, "confirm_owner_account", **binding)
+    row = _place_row(place.place_id)
+    quote = owner_quote(source_root, row)
+    entry, _ = write_relay(target_root, "child", relay_id="tree-words", note="", quotes=[quote],
+                           chat_id=1, teller_task_id="parent", canonical_root=source_root, host_carried={"went_to": ""})
+    if revoked:
+        places.edit_place(source_root, place.place_id, "revoke_owner_account", **binding)
+    ctx = context(target_root)
+    ctx.task_id = "child"
+    messages = []
+    assert inject_carried(ctx, entry, messages) == ([] if revoked else [owner_row_address(row)])
+    assert (row["text"] in str(messages)) is not revoked
+    assert (owner_row_address(row) in held_owner_messages(ctx)) is not revoked
 
 
 def test_cross_root_return_reference_survives_continue(tmp_path):

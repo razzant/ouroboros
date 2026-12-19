@@ -12,6 +12,41 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 
+DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
+WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the row, never its identity
+
+
+def verified_delivery(row: Any) -> dict[str, str]:
+    """The chat row an already-delivered copy verified for a listed owner row (``delivered``: its room, client id, digest and
+    accept time), as it may be shown beside that row: only a record naming its room, time and digest, for a row that names
+    no physical row of its own and no other room or client id. Absence or a conflict fills nothing, and what it names
+    never replaces the row's own identity (``msg_id``, ids) or its receipt (``ts``, ``received``)."""
+    if not isinstance(row, dict) or row.get("row_sha256") or not isinstance(raw := row.get("delivered"), dict):
+        return {}
+    fact = {key: str(raw[key]) for key in DELIVERED_KEYS if raw.get(key)}
+    if not (fact.get("chat_id") and fact.get("ts") and fact.get("row_sha256")) or any(
+            str(row.get(key) or "") not in ("", fact.get(key, "")) for key in ("chat_id", "client_message_id")):
+        return {}
+    return fact
+
+
+def word_clock_facts(item: Mapping[str, Any], *, corpus: bool = False) -> dict[str, Any]:
+    """The receipt and the source clock a verified delivery supplied, without that delivery's identity."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    received, delivered = item.get("received"), item.get("delivered")
+    if not isinstance(delivered, Mapping):
+        delivered = {}
+    elif corpus:
+        delivered = verified_delivery(item)
+    facts = {"received": received} if isinstance(received, str) and parse_deadline_ts(received) else {}
+    room, when = delivered.get("chat_id"), delivered.get("ts")
+    if (not item.get("row_sha256") and isinstance(room, str) and room
+            and isinstance(when, str) and parse_deadline_ts(when)):
+        facts["delivered"] = {"chat_id": room, "ts": when}
+    return facts
+
+
 def answer_submission_key(card_id: str, request_id: str) -> str:
     """Identity of a living submission; the digest alone does not prove the store accepted it."""
     return sha256(json.dumps([card_id, request_id]).encode()).hexdigest()
@@ -62,6 +97,34 @@ def same_corpus_source(left: Mapping[str, Any], right: Mapping[str, Any]) -> boo
         left_chat, right_chat = str(left.get("chat_id") or "").strip(), str(right.get("chat_id") or "").strip()
         return not left_chat or not right_chat or left_chat == right_chat
     return bool(_corpus_keys(left) & _corpus_keys(right))
+
+
+def same_opening(row, ref, address, original, words, index, *, typed=False):
+    """Join an ordinary Continue reading to its opening; legacy aliases do not prove an exact selected quiz."""
+    if row.get("row_sha256") and ref.get("row_sha256"):
+        return row["row_sha256"] == ref["row_sha256"]
+    msg_id = row.get("msg_id") or ""
+    if not msg_id.startswith("row:") and row.get("client_message_id"):
+        if typed and not ref.get("row_sha256"):
+            return (row["client_message_id"] == ref.get("client_message_id")
+                    and str(row.get("chat_id")) == str(ref.get("chat_id")))
+        return _same_opening_client(row, ref, original, words)
+    if msg_id:
+        return msg_id == address
+    # The start writer put its anonymous original first; a card never takes an anonymous identity.
+    return not typed and not (row.get("carried") or index or row.get("source") != "origin_message")
+
+
+def _same_opening_client(row, ref, original, words):
+    """A client-only carrier needs a matching room, time and payload to stand for an exact opening."""
+    if row["client_message_id"] != str(ref.get("client_message_id") or ""):
+        return False
+    room, stamp = row.get("chat_id"), row.get("ts")
+    if ref.get("row_sha256"):
+        return (room is not None and str(room) == str(ref.get("chat_id")) and bool(stamp) and stamp == ref.get("ts")
+                and words == original.get("content")
+                and ("attachments" not in row or row["attachments"] == (original.get("attachments") or [])))
+    return (room is None or ref.get("chat_id") is None or str(room) == str(ref["chat_id"])) and stamp in (None, ref.get("ts"))
 
 
 def _living_card_facts(row: Mapping[str, Any]) -> tuple:
@@ -199,6 +262,79 @@ def held_card_facts(row: Mapping[str, Any]) -> dict:
             "chat_id": _row_chat_id(row), "ts": row.get("ts")}
 
 
+def held_twin(item: Mapping[str, Any], held: Mapping[str, Any], *, root=None, opening="", by_digest=None) -> Mapping[str, Any]:
+    """One held chat source matching every fact of a retained reading. Where physical digests are known,
+    a caller can share a lazy index within its pass rather than hash the whole inbox per answer. Legacy
+    readings can still name their source by client or card. No unique match: ``{}``."""
+    quiz, asker = str(item.get("quiz_id") or ""), str(item.get("source_task_id") or "")
+    from ouroboros.answer_facts import answered_card_source, recorded_reading
+    from ouroboros.chat_chain import _row_chat_id
+    from ouroboros.owner_relay import origin_files, owner_row_address, owner_row_identity, owner_text, source_words
+    matches = {}
+    address = str(item.get("msg_id") or "")
+    client = str(item.get("client_message_id") or (address if item.get("source") == "direct_incoming" and not address.startswith("row:") else ""))
+    candidates = held.values()
+    if by_digest is not None and (identity := item.get("row_sha256")):
+        if not by_digest:
+            for candidate in candidates:
+                if isinstance(candidate, Mapping):
+                    by_digest.setdefault(owner_row_identity(candidate)["row_sha256"], []).append(candidate)
+        candidates = by_digest.get(identity, ())
+    for row in candidates:
+        if not isinstance(row, Mapping):
+            continue
+        if item.get("chat_id") not in (None, "") and str(item["chat_id"]) != str(_row_chat_id(row)):
+            continue
+        if ((when := original_owner_ts(item)) and when != row.get("ts")) or (
+                address.startswith("row:") and address != owner_row_address(row)):
+            continue
+        digest = owner_row_identity(row)["row_sha256"]
+        if (item.get("row_sha256") and item["row_sha256"] != digest
+                or client and client != str(row.get("client_message_id") or "")):
+            continue
+        if quiz:
+            block, task = answered_card_source(row, row.get("_owner_source_root") or root)
+            if (quiz, asker) != (str((block.get("quiz_id") if isinstance(block, Mapping) else "") or ""), str(task or "")):
+                continue
+        if item.get("row_sha256") or address.startswith("row:") or client or quiz and asker:
+            matches[digest] = row
+    if len(matches) != 1:
+        return {}
+    digest, twin = next(iter(matches.items()))
+    # A partial old note can describe its own held message, but a client id alone cannot make it the opening.
+    if digest == opening and not (item.get("row_sha256") or address.startswith("row:") or quiz and asker
+                                  or original_owner_ts(item) and item.get("chat_id") not in (None, "")):
+        return {}
+    # Content can contradict an identity, never choose between candidates; an older reader's text of its card agrees.
+    if conflicting_living_card_alias(item, held_card_facts(twin), enrich=True):
+        return {}
+    if item.get("words", item.get("content")) not in (owner_text(twin), source_words(twin)) and not recorded_reading(twin, item, twin.get("_owner_source_root") or root):
+        return {}
+    if "attachments" in item and item["attachments"] not in (twin.get("attachments") or [], origin_files(twin, root)):
+        return {}
+    return twin
+
+
+def read_held_answer(item, twin, root):
+    """Only the same held answer may supply its card, including the earlier exact signature of a program's question."""
+    from ouroboros.answer_facts import accepted_answer_stamp, retained_card_input
+
+    reading = retained_card_input(twin, twin.get("_owner_source_root") or root)
+    prior, current = item.get("reply_to"), reading.get("reply_to")
+    same_reply = not prior or same_answered_card_reply(prior, current, reading.get("source_task_id"))
+    if item.get("quiz_id") and item.get("row_sha256") and (not same_reply or any(
+            reading.get(k) != item.get(k) for k in ("source", "content"))):
+        return item
+    if conflicting_living_card_alias(item, reading, enrich=True):
+        return None
+    if same_answer_submission(
+            item, reading, bound=str(item.get("msg_id") or "").startswith("row:") or bool(original_owner_ts(item) and item.get("chat_id"))):
+        if same_reply:
+            item = {**item, "reply_to": current}
+        return {**item, **accepted_answer_stamp(reading, retained=True)}
+    return item
+
+
 def safety_reading_id(row: Mapping[str, Any]) -> str:
     """Fallback for comparison with prior readings only; neither an address nor an accepted decision."""
     from ouroboros.project_dialogue import _text_sha256
@@ -326,17 +462,143 @@ def merge_safety_reading(listed, row, target):
     if row.get("row_sha256") and row["row_sha256"] == listed.get("row_sha256"):
         reading = preferred_form_reading(listed, row)
         listed.update({key: reading[key] for key in ("source", "content", "reply_to") if key in reading})
+        # A pre-update projection of this exact card could name its publisher instead of the program.
+        reply = row.get("reply_to")
+        if reply and same_answered_card_reply(listed.get("reply_to"), reply, listed.get("source_task_id")):
+            listed["reply_to"] = reply
     clock = accepted_answer_stamp(row, retained=True) if same_answer_submission(listed, row) else {}
     listed.update({key: row[key] for key in ("reply_to", "ts", *clock) if row.get(key) and not listed.get(key)})
-    if (row.get("mail_kind") and not listed.get("mail_kind") and row.get("row_sha256")
-            and all(row.get(key) == listed.get(key) for key in ("row_sha256", "source", "content"))):
-        listed["mail_kind"] = row["mail_kind"]
+    if kind := exact_twin_mail_kind(listed, row):
+        listed["mail_kind"] = kind
     if merged := merged_card_reply(listed.get("reply_to"), row.get("reply_to")):
         listed["reply_to"] = merged
     reply = listed.get("reply_to")
     if (row.get("reply_citation") and not listed.get("reply_citation") and target.get("address")
             and isinstance(reply, Mapping) and reply.get("address") == target["address"]):
         listed.update(reply_citation=row["reply_citation"], reply_to=row["reply_to"])
+
+
+def exact_twin_mail_kind(kept: Mapping, twin: Mapping, *, body="content") -> str:
+    """Copy a missing kind only between identical readings of a physical row. Callers supply typed rows or
+    validate the result when reading raw records (Continue); this comparison doesn't certify the kind."""
+    from ouroboros.chat_chain import _FULL_DIGEST
+
+    digest = kept.get("row_sha256")
+    if (not kept.get("mail_kind") and isinstance(kind := twin.get("mail_kind"), str)
+            and isinstance(digest, str) and digest == twin.get("row_sha256")
+            and _FULL_DIGEST.fullmatch(digest) and body in kept and body in twin
+            and kept[body] == twin[body] and kept.get("source") == twin.get("source") == "owner_mailbox"):
+        return kind
+    return ""
+
+
+def same_answered_card_reply(recorded, current, asker):
+    """Exact current or legacy frame of a proved Reply; use after binding the answer to its source."""
+    from ouroboros.answer_facts import PROGRAM_CARD_AUTHOR, is_answered_card
+
+    return recorded == current or (is_answered_card(current) and current.get("author") == PROGRAM_CARD_AUTHOR
+                                   and recorded == {**current, "author": f"Ouroboros, task {asker}"})
+
+
+def continued_card_reply(row):
+    """A compact card names its publisher; only an otherwise exact retained Reply names its author."""
+    from ouroboros.answer_facts import answered_card_reply, is_answered_card
+
+    asker, retained = row.get("source_task_id"), row.get("reply_to")
+    compact = answered_card_reply(row.get("card"), asker)
+    if is_answered_card(retained) and same_answered_card_reply(compact, retained, asker):
+        return dict(retained)
+    return {**compact, "author": "an unrecorded author"} if compact else {}
+
+
+def carded(row: dict[str, Any], source: Any, root: Any = None) -> dict[str, Any]:
+    """An exact card's identity, acceptance clock and files beside the words it records."""
+    from ouroboros.answer_facts import accepted_answer_stamp, answered_card, answered_card_reply, answered_card_source
+    from ouroboros.chat_uploads import stored_refs
+
+    block, asker = answered_card_source(source, root)
+    card = answered_card(block, row["content"])
+    if card and all(isinstance(value, str) and value for value in (asker, card.get("quiz_id"))):
+        row.update(source_task_id=asker, quiz_id=card["quiz_id"], card=card, **accepted_answer_stamp(card))
+        if (reply := answered_card_reply(block, asker)) and (
+                not (prior := row.get("reply_to")) or same_answered_card_reply(prior, reply, asker)):
+            row["reply_to"] = reply
+        if files := stored_refs(block.get("attachments")):
+            row.setdefault("attachments", files)
+    return row
+
+
+def selected_quiz_opening(original, physical, actual, saved, selected, *, physical_kind=""):
+    """Rejoin the start or Continue writer's first corpus row to its exact quiz opening.
+
+    The caller already validated the origin and identified the physical row, if any. This is a
+    comparison of retained readings; it reads no history. The bound input proves the answer's facts;
+    its matching corpus copy keeps the question and option details. An ordinary turn kept a late comment
+    as ``initial_user``; only its exact inbound row can supply the kind missing from that reading.
+    """
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS, accepted_answer_stamp
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT
+    from ouroboros.owner_quiz import late_answer_ref
+    from ouroboros.project_dialogue import _text_sha256, opening_words
+
+    source = selected.get("source") if isinstance(selected, dict) else None
+    ordinary_comment = source == "initial_user"
+    ref, words = original["origin_message_ref"], original.get("content")
+    if not (source in ("initial_user", "owner_mailbox", "owner_quiz_answer", OWNER_PRESS)
+            and ref.get("row_sha256") and selected.get("row_sha256") == ref["row_sha256"]
+            and str(selected.get("chat_id")) == str(ref["chat_id"]) and selected.get("ts") == ref["ts"]
+            and selected.get("client_message_id", "") == ref["client_message_id"]
+            and isinstance(words, str) and words.strip() and selected.get("content") == selected.get("words", words) == words
+            and _text_sha256(words) == ref["text_sha256"]):
+        return {}
+    asker, quiz, target = (selected.get(key) for key in ("source_task_id", "quiz_id", "reply_to"))
+    if not (isinstance(asker, str) and asker and isinstance(quiz, str) and quiz and isinstance(target, dict)
+            and target.get("address") == f"quiz {quiz} of task {asker}" and not target.get("card_id")
+            and isinstance(target.get("text"), str) and target["text"]):
+        return {}
+    if ordinary_comment:
+        # The snapshot was bound by ingress, independently of the routed corpus. A generic initial_user
+        # row or a different reading of this same address cannot supply an answered card.
+        if (saved.get("source") != "owner_mailbox" or selected.get("mail_kind") or any(
+                saved.get(key) != selected.get(key) for key in
+                ("content", "source_task_id", "quiz_id", "pressed", ANSWER_ACCEPTED_AT))):
+            return {}
+        source = saved["source"]
+    late = late_answer_ref(physical.get("late_answer")) if physical else None
+    if physical and (physical.get("_owner_corpus_rebuilt") or "corpus_answer" in physical
+                     or not actual.get("quiz_id") and (not late or (late["task_id"], late["quiz_id"]) != (asker, quiz))):
+        return {}
+    if actual.get("quiz_id"):
+        # Where the physical source gives the body, require the entire card, not just the decision's address.
+        if not same_answered_card_reply(target, actual.get("reply_to"), asker):
+            return {}
+        proved, target = actual, actual["reply_to"]
+    else:
+        proved = saved
+        prior = original.get("reply_to")
+        earlier = (original.get("input_source"), original.get("words"), original.get("source_task_id"),
+                   original.get("quiz_id")) == (source, words, asker, quiz)
+        if earlier and prior and prior != target and all(
+                prior != opening_words({"source_input": saved}, legacy_quiz_reply=legacy).get("reply_to")
+                for legacy in (False, True)):
+            return {}  # do not replace a whole retained Reply with a stale or conflicting projection
+        if saved.get("quiz_id") and saved.get("pressed") != selected.get("pressed"):
+            return {}
+        # A legacy late-answer reference alone proves only the existing mailbox reading, not a new source type.
+        if not (saved.get("quiz_id") or source == "owner_mailbox" and late or earlier and prior == target):
+            return {}
+    bound = bool(proved.get("quiz_id"))
+    stamp = accepted_answer_stamp(proved, retained=True) if bound else {}
+    if bound and (proved.get("source") != source
+                  or any(proved.get(key) != selected.get(key) for key in ("content", "source_task_id", "quiz_id"))
+                  or selected.get(ANSWER_ACCEPTED_AT) not in (None, "", stamp.get(ANSWER_ACCEPTED_AT))
+                  or ordinary_comment and proved.get("pressed") != selected.get("pressed")
+                  or source == OWNER_PRESS and proved.get("pressed") != words):
+        return {}
+    kind = physical_kind if ordinary_comment and late else selected.get("mail_kind")
+    return {"source": source, "content": words, "reply_to": target, "source_task_id": asker, "quiz_id": quiz, **stamp,
+            **({"pressed": proved["pressed"]} if proved.get("pressed") else {}),
+            **({"mail_kind": KIND_OWNER_TEXT} if bound and source == "owner_mailbox" and kind == KIND_OWNER_TEXT else {})}
 
 
 def _valid_answered_quiz_block(row: Any) -> dict[str, Any]:
@@ -388,6 +650,47 @@ def _recorded_answered_quiz(drive_root: pathlib.Path, task_id: str, quiz_id: str
         if cleaned:
             return cleaned, row
     return {}, None
+
+
+def quotable_opening(ctx, root, ref):
+    """An opening read for quotation may still inform attribution when its place no longer confirms the writer."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_held_state import held_copy
+    from ouroboros.owner_relay import quotable_owner_row
+    from ouroboros.project_dialogue import resolve_owner_message_source
+    from ouroboros.store import StoreError
+
+    try:
+        row = resolve_owner_message_source(root, ref)
+    except StoreError:  # the archive is still importing; nothing to hold
+        return None
+    if quotable_owner_row(row, root):
+        return row
+    if row and ref.get("row_sha256") and row_provenance(row) == "place":
+        ctx._unheld_place_opening = held_copy(row, root)
+    return None
+
+
+def place_source_rows(evidence: Mapping, metadata: Any = None, origin: Any = None):
+    """Physical Place events available for attribution, and (digest, None) for a known but unreadable Place opening.
+    A missing row can only withhold attribution. Legacy snapshots may name the channel alongside files; visibility
+    alone says nothing about the channel. No store reads and no new quote handles."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_held_state import owner_row_identity
+
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    origin = metadata.get("origin_message_ref") if origin is None else origin
+    missing = origin.get("row_sha256") if isinstance(origin, Mapping) else None
+    snapshot = metadata.get("origin_message_snapshot")
+    for row in evidence.values():
+        if isinstance(row, Mapping) and row_provenance(row) == "place":
+            digest = owner_row_identity(row)["row_sha256"]
+            if digest == missing:
+                missing = None
+            yield digest, row
+    if (missing and isinstance(snapshot, Mapping)
+            and (snapshot.get("from_place") is True or row_provenance(snapshot) == "place")):
+        yield missing, None
 
 
 def _recorded_row(drive: Any, row: Any, recorded: dict[str, Any]) -> bool:
@@ -539,7 +842,7 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
             asker, quiz_id = carried.get("source_task_id"), carried.get("quiz_id")
             block = answered_quiz_block(source_root, asker, quiz_id) if asker and quiz_id else {}
             if (not block or answer_source(block) != row["source"]
-                    or answered_card_reply(block, asker) != carried.get("reply_to")):
+                    or not same_answered_card_reply(carried.get("reply_to"), answered_card_reply(block, asker), asker)):
                 return None
     else:
         if not all(isinstance(x, str) and x.strip() for x in (asker, quiz_id, msg_id)) or asker == task_id:
@@ -574,10 +877,10 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
             if physical not in (None, "") and (not isinstance(history_row, dict)
                                                 or physical != owner_row_identity(history_row)["row_sha256"]):
                 return None
-    card = answered_card(block, words)
+    card, reply = answered_card(block, words), answered_card_reply(block, asker)
     if (not card or not asker or not quiz_id or row.get("source_task_id", asker) != asker
             or row.get("quiz_id", quiz_id) != quiz_id
-            or "reply_to" in row and row["reply_to"] != answered_card_reply(block, asker)):
+            or "reply_to" in row and not same_answered_card_reply(row["reply_to"], reply, asker)):
         return None
     if (source := start_answer_source(card, row)) is None:
         return None
@@ -588,7 +891,7 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
               "quiz_id": quiz_id, "card": card, **accepted_answer_stamp(card),
               # the card as the answer's reply target, so the answer's own waiting-period restrictions gate and
               # render for every later reader (Continue's work order and seeded corpus), not only the relay's
-              **({"reply_to": reply} if (reply := answered_card_reply(block, asker)) else {}),
+              **({"reply_to": reply} if reply else {}),
               **({"request_id": block["request_id"]} if block.get("request_id") else {})}
     return with_answer_limits(answer, row.get(AFTER_ANSWER))
 

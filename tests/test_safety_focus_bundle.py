@@ -26,7 +26,7 @@ ORIGIN_AUTHOR = "the owner: a message recorded as a work's origin"
 LATER_OWNER_AUTHOR = "the owner: a later message to this work"
 CARRIED_AUTHOR = "a record of owner input carried into this run; any host framing is not the owner's wording"
 PRESS_AUTHOR = ("the owner's answer by a press of an offered option on the card in reply_to, with no words of their own "
-                "(the option's label is the card's text, written by Ouroboros)")
+                "(the label belongs to the card)")
 PLACE_AUTHOR = "a message from the owner's confirmed account in the source conversation"
 CLOSED_AUTHOR = ("the host's notice that the owner closed the question it names without an answer: no option was "
                  "chosen and nothing was approved. The notice's words are the host's; the reason it quotes is the "
@@ -473,12 +473,13 @@ def test_owner_words_relayed_from_another_room_name_their_room_and_time_and_no_n
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.owner_relay import owner_quote, write_relay
+    from ouroboros.safety_evidence import locate_safety_quote
 
     card = {"quiz_id": "q-board", "question": "Pin the chess poster on the hall board?", "state": "answered",
             "answered_index": 0, "options": ["Pin it", "Not now"]}
     room = [{"chat_id": 42, "direction": "in", "ts": f"2026-10-0{day}T09:00:00+00:00", "client_message_id": f"club-{day}",
-             "text": text} for day, text in ((1, "Both club posters may go on the hall board."),
-                                             (2, "Only the chess club poster for now."))]
+             "text": text} for day, text in ((1, "Both club posters may go on the hall board before the open house."),
+                                             (2, "Only the chess club poster before the open house."))]
     room.append({**room[1], "ts": "2026-10-02T09:05:00+00:00", "client_message_id": "club-3", "text": "1. Pin it",
                  "type": "quiz_answer", "task_id": "asker", "quiz": card})
     for row in room:
@@ -491,12 +492,119 @@ def test_owner_words_relayed_from_another_room_name_their_room_and_time_and_no_n
                                task_metadata={}, pending_events=[], event_queue=None, drive_logs=lambda: tmp_path / "logs",
                                _owner_directives=[dict(own)])
     _drain_incoming_messages([], queue.Queue(), tmp_path, "receiver", None, set(), owner_ctx=receiver)
-    shown = _sources(receiver)["occasion"]["sources"]
+    bundle = _sources(receiver)
+    shown = bundle["occasion"]["sources"]
     assert [(row["content"], row["author"], row["chat_id"], row["ts"]) for row in shown] == [
         (own["content"], LATER_OWNER_AUTHOR, "7", own["ts"]),
         *((row["text"], CARRIED_AUTHOR, "42", row["ts"]) for row in room[:2]), ("1. Pin it", PRESS_AUTHOR, "42", room[2]["ts"])]
     assert [row.get("carried") for row in shown] == [None, True, True, True]
     assert shown[3]["reply_to"]["author"] == "Ouroboros, task asker" and "Pin it" in shown[3]["reply_to"]["text"]
+    assert [row.get("mail_kind") for row in shown] == ["owner_text", "owner_text", "owner_text", None]
+    for row in room[:2]:
+        assert locate_safety_quote(row["text"], bundle) == {"kind": "owner", "address": format_address(row_address(row))}
+    assert locate_safety_quote("before the open house", bundle) == {"kind": "owner"}, "both relays match at distinct addresses"
+    press = locate_safety_quote(room[2]["text"], bundle)
+    assert press["kind"] != "owner" and "owner" not in press.get("sources", ())
+
+
+@pytest.mark.parametrize("variant", ["exact", "changed", "rebuilt", "alias-only"])
+def test_restored_quote_provenance_comes_only_from_the_same_verified_physical_words(tmp_path, variant):
+    """An old capture of a relay may lack a writer's kind. The existing held source can complete that same row's
+    visible attribution. Its alias alone, a conflicting body, or a corpus reconstruction cannot do so."""
+    import queue
+
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_relay import owner_quote, write_relay
+    from ouroboros.owner_words import safety_owner_ids
+    from ouroboros.safety_evidence import locate_safety_quote
+
+    source = {"direction": "in", "source": "web", "chat_id": 42, "text": "The blue exhibit stays in the west hall.",
+              "ts": "2026-10-04T09:00:00+00:00", "client_message_id": "exhibit-2"}
+    dialogue_store.append(tmp_path, "chat", source)
+    identity = row_address(source)
+    address = format_address(identity)
+    words = "The green exhibit stays in the north hall." if variant == "changed" else source["text"]
+    recorded = {"source": "owner_mailbox", "content": words, "msg_id": address, "ts": source["ts"], "carried": True,
+                **({"row_sha256": identity["row_sha256"]} if variant != "alias-only" else {})}
+    held = {**source, "_owner_source_root": str(tmp_path), **({"_owner_corpus_rebuilt": True} if variant == "rebuilt" else {})}
+    ctx = SimpleNamespace(task_id="gallery", drive_root=tmp_path, budget_drive_root=tmp_path, current_chat_id=7,
+                          task_metadata={}, _held_owner_messages={address: held}, _owner_directives=[dict(recorded)],
+                          pending_events=[], event_queue=None, drive_logs=lambda: tmp_path / "logs")
+    before = safety_owner_ids(ctx)
+    bundle = _sources(ctx)
+    [listed] = bundle["occasion"]["sources"]
+    assert listed["content"] == words and listed["msg_id"] == address and listed["ts"] == source["ts"]
+    assert listed["carried"] is True and "row_sha256" not in listed
+    quote = {"kind": "owner", "address": address} if variant == "exact" else {
+        "kind": "unconfirmed", "author": "unrecorded-kind mail row"}
+    assert locate_safety_quote(words, bundle) == quote
+    assert ctx._owner_directives == [recorded] and safety_owner_ids(ctx) == before
+    if variant == "exact":
+        write_relay(tmp_path, "gallery", relay_id="exhibit-reply", note="The floor plan is ready.",
+                    quotes=[owner_quote(tmp_path, source, address=address)], chat_id=42, teller_task_id="catalog")
+        _drain_incoming_messages([], queue.Queue(), tmp_path, "gallery", None, set(), owner_ctx=ctx)
+        assert ctx._owner_directives == [recorded], "a duplicate relay cannot rewrite the sealed directive"
+        assert locate_safety_quote(words, _sources(ctx)) == quote
+        assert safety_owner_ids(ctx) == before
+
+
+def test_safety_held_place_authorship_reads_one_fresh_snapshot_per_source_root(tmp_path, monkeypatch):
+    from ouroboros.safety import _build_check_prompt
+    from ouroboros.safety_records import owner_rows_with_ids
+    from ouroboros.owner_relay import owner_row_address, owner_row_identity
+    from ouroboros.owner_words import safety_sources
+
+    tmp_path = tmp_path.resolve()
+    foreign = str(tmp_path / "relay-origin")
+    confirmed = {"club": (p.OwnerAccount("club-owner", account_id="club-account"),)}
+    reads = []
+
+    def snapshot(root):
+        reads.append(str(root))
+        return p.OwnerAccounts(dict(confirmed), sent={("hall", "own-echo")}) if str(root) == str(tmp_path) else p.OwnerAccounts()
+
+    monkeypatch.setattr(p, "place_owner_accounts", snapshot)
+
+    def row(client, *, root=None, message=None, carried=True):
+        return {"chat_id": 42, "client_message_id": client, "source": "presence:chat", "direction": "in",
+                "text": f"The poster labelled {client}.", "ts": "2026-10-04T09:00:00+00:00",
+                "presence_provenance": {"place_id": "club"},
+                "transport": {"account_id": "club-account", "conversation_id": "hall",
+                              "actor": {"platform_actor_id": "club-owner"}, "message": message or {"message_id": client}},
+                **({"_owner_source_root": root} if root else {}), **({"carried": {"went_to": ""}} if carried else {})}
+
+    plain = {**row("plain"), "source": "web"}
+    plain.pop("presence_provenance")
+    ctx = SimpleNamespace(task_id="club-notes", task_metadata={}, drive_root=tmp_path,
+                          _held_owner_messages={owner_row_address(plain): plain}, _owner_directives=[])
+    assert safety_sources(ctx)[0]["mail_kind"] == "owner_text" and reads == []
+
+    legacy = row("legacy", root=str(tmp_path), carried=False)
+    local = [row("local-a"), row("local-b", root=str(tmp_path))]
+    others = [row("foreign-a", root=foreign), row("foreign-b", root=foreign), row("own-echo"),
+              row("forwarded", message={"message_id": "forwarded", "forward_origin": {"sender_user_name": "Guest"}})]
+    ctx._held_owner_messages = {owner_row_address(item): item for item in [legacy, *local, *others]}
+    ctx._owner_directives = [{"source": "owner_mailbox", "content": legacy["text"], "msg_id": owner_row_address(legacy),
+                             "row_sha256": owner_row_identity(legacy)["row_sha256"], "carried": True}]
+    assert [(item["content"], item["source"], item.get("mail_kind")) for item in safety_sources(ctx)] == [
+        *((item["text"], "owner_mailbox", "owner_text") for item in [legacy, *local]),
+        *((item["text"], "unconfirmed_place_message", None) for item in others)]
+    assert reads == [str(tmp_path), foreign], "legacy enrichment and new rows share their source root's read"
+
+    checked = {}
+    _build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, ctx=ctx, evidence=checked)
+    confirmed.clear()
+    assert [item["content"] for item, _ in owner_rows_with_ids(checked["owners"])] == [item["text"] for item in [legacy, *local]]
+    assert reads == [str(tmp_path), foreign] * 2, "flag accounting shares the sent check's observation"
+
+    _build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, ctx=ctx, evidence=checked)
+    assert not owner_rows_with_ids(checked["owners"])
+    assert reads == [str(tmp_path), foreign] * 3, "a new check reads the revocation"
+    assert [(item["content"], item["source"], item.get("mail_kind")) for item in safety_sources(ctx)] == [
+        (item["text"], "unconfirmed_place_message", None) for item in [legacy, *local, *others]]
+    assert reads == [str(tmp_path), foreign] * 4
 
 
 @pytest.mark.parametrize("kind", ["task", "continuation"])

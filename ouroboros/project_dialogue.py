@@ -14,7 +14,11 @@ import logging
 import pathlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from ouroboros.answer_facts import accepted_answer_stamp
+from ouroboros.answer_facts import (
+    OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
+    press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
+    unavailable_submission, unrecorded_entry_input,
+)
 from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
@@ -256,7 +260,6 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     an exact address one by one (``resolve_owner_message_source``); a recorded
     visibility with an exact address reads no chat. The room's rows come with their copies by the room index
     (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
-    from ouroboros.answer_facts import form_reading_adds_facts, has_living_card
     from ouroboros.chat_chain import source_row_id
     from ouroboros.host_notice import record_origin_gap
     from ouroboros.room_membership import binding_origin_allowed
@@ -320,7 +323,6 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
 def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = None) -> Dict[str, Any]:
     """A bound opening's card fact, not its display text; ``retained`` must name that same opening."""
     from copy import deepcopy
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input, retained_reads_more, unrecorded_entry_input
 
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
@@ -348,11 +350,9 @@ def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = N
             **{key: reply[key] for key in ("submitted_values", "entered_fields", "form") if key in reply}}
 
 
-def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
-    """A project's opening words or card fact, with delivery time, digest and files; no inference from a form's bubble."""
-    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, pressed_option_record, unavailable_submission,
-                                        unrecorded_entry_input)
-
+def opening_words(origin: Dict[str, Any], *, legacy_quiz_reply: bool = False) -> Dict[str, Any]:
+    """Project opening words or card fact with delivery time, digest and files. Flat quiz copies know their publisher,
+    not their author. Use ``legacy_quiz_reply`` only to compare a prior compact reading field for field."""
     ref = origin.get("ref") if isinstance(origin.get("ref"), dict) else {}
     typed = unrecorded_entry_input(origin["source_input"]) if isinstance(origin.get("source_input"), dict) else {}
     source, content = typed.get("source") or "origin_message", typed.get("content")
@@ -372,9 +372,11 @@ def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
     asker, card = typed.get("source_task_id"), typed.get("quiz_id") or typed.get("card_id")
     living = bool(typed.get("card_id"))
     if asker and card and (living or source != OWNER_PRESS) and ((pressed := typed.get("pressed")) or typed.get("quiz_id")):
+        attributed = living or legacy_quiz_reply
         item["reply_to"] = {"address": f"{'card' if living else 'quiz'} {card} of task {asker}",
-                            "author": f"Ouroboros, task {asker}",
-                            "text": pressed_option_record(pressed, asker) if pressed and source != OWNER_PRESS else "",
+                            "author": f"Ouroboros, task {asker}" if attributed else "an unrecorded author",
+                            "text": (pressed_option_record(pressed, asker, author_unrecorded=not attributed)
+                                     if pressed and source != OWNER_PRESS else ""),
                             **{key: typed[key] for key in ("card_id", "submitted_values", "entered_fields", "form") if key in typed},
                             **({"pressed_label": pressed} if living and pressed else {})}
     return item
@@ -384,15 +386,13 @@ def opening_view(origin: Dict[str, Any]) -> Dict[str, Any]:
     """A line reader's view of one retained opening (``opening_words``): ``text`` stands under my human's name, their
     words unchanged, or the host's record of a press without words (``answer_facts.press_record``) or of an input whose
     words are unknown. The card and submitted fields stand beside those words under ``host_lines``."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, press_record, submitted_fields_line
-
     item = opening_words(origin)
     text = (press_record(item["content"], item.get("source_task_id"), card=item) if item["source"] == OWNER_PRESS else
             f"(host record: {item['content']})" if item["source"] == OWNER_CARD_INPUT and item["content"] else item["content"])
     card = item.get("reply_to")
     fields = submitted_fields_line(item)
-    lines = [f"[{card['author']}: the card my human answered, not my human's words; "
-             f"{card['address']}] {card['text']}"] if card and card.get("text") else []
+    lines = [f"[{card['author']}: the card my human answered, not my human's words; {card['address']}]"
+             + (f" {card['text']}" if card.get("text") else "")] if card and (card.get("text") or is_answered_card(card)) else []
     return {"source": item["source"], "text": text, "host_lines": lines + ([fields] if fields else [])}
 
 

@@ -456,6 +456,127 @@ def test_a_selected_source_and_the_door_keep_their_own_identities_for_two_genera
         ("chat 1 / msg-a", a["ts"], a["text"])]
 
 
+@pytest.mark.parametrize("carrier", ["verified-answer", "legacy-reading-only", "bound-snapshot-only",
+                                     "rival-binding", "rival-detail", "rebuilt-row", "missing-kind"])
+def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monkeypatch, carrier):
+    """Selection and Continue keep the bound question and comment; only an attested kind supplies a Safety cite."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT
+    from ouroboros.owner_relay import held_owner_messages, owner_row_address, owner_row_source, retain_owner_message
+    from ouroboros.safety_evidence import locate_safety_quote
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control_routing
+    from ouroboros.tools.tool_context import ToolContext
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _interrupted
+    from tests.test_safety_focus_bundle import _sources
+
+    has_snapshot = carrier != "legacy-reading-only"
+    asker, quiz = "chart-asker", "legend-choice"
+    comment, detail = "Wait until the labels are checked.", "For the printout only."
+    card = {"quiz_id": quiz, "question": "Which legend should the chart use?", "options": ["Blue and gold"],
+            "option_details": [detail], "answered_index": 0, "comment": comment, "state": "answered",
+            "answered_at": "2026-09-30T05:42:00+00:00", "answered_after_terminal": True}
+    late = {"task_id": asker, "quiz_id": quiz}
+    if has_snapshot:
+        late["answer_snapshot"] = {"task_id": asker, "quiz": card}
+    origin = _stored(tmp_path, "Compare the two charts.", "opening")
+    row = ds.append(tmp_path, "chat", {"direction": "in", "source": "web", "chat_id": 1, "text": comment,
+                                      "client_message_id": f"quiz_late_answer:{asker}:{quiz}", "late_answer": late,
+                                      "ts": "2026-09-30T05:42:03+00:00"}).row
+    ref, _ = owner_row_source(row)
+    origin_ref, origin_words = owner_row_source(origin)
+    teller = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="teller", current_task_type="task",
+                         task_metadata={"origin_message_ref": origin_ref, "origin_message_text": origin_words})
+    teller.current_chat_id = 1
+    assert retain_owner_message(teller, row) is not None
+    if not has_snapshot:
+        # The old reader retained its exact answer reading by value. Its quiz is now unreadable; the old
+        # corpus still supplies the question and comment, but it never recorded the delivery kind.
+        teller._owner_directives = [{"source": "owner_mailbox", "content": comment, "row_sha256": ref["row_sha256"],
+                                     "quiz_id": quiz, "source_task_id": asker, "reply_to": ow.answered_card_reply(card, asker)}]
+
+    emitted = []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event, **_kw: (emitted.append(event) or "test", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
+    assert control_routing._start_task(teller, "Check the chart legend", title="Legend", workspace="none",
+                                       owner_source=owner_row_address(row)).startswith("OK: task")
+    [event] = emitted
+    assert event["source_ref"] == ref
+    receiver = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=event["task_id"], current_task_type="task",
+                           task_metadata={"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
+                                          "origin_message_snapshot": event["origin_message_snapshot"],
+                                          "owner_corpus": event["owner_corpus"], "objective_author": event["objective_author"]})
+    _initialize_owner_directives(receiver, [{"role": "user", "content": event["objective"]}])
+    assert owner_row_address(row) in held_owner_messages(receiver, defer_persist=True)
+    bundle = _sources(receiver)
+    [reading] = [item for item in bundle["occasion"]["sources"] if item.get("content") == comment]
+    assert reading["source"] == "owner_mailbox" and reading["ts"] == row["ts"] and reading["carried"] is True
+    assert reading["reply_to"]["address"] == f"quiz {quiz} of task {asker}"
+    assert reading.get("mail_kind") == (KIND_OWNER_TEXT if has_snapshot else None)
+    assert locate_safety_quote(comment, bundle)["kind"] == ("owner" if has_snapshot else "unconfirmed")
+    assert locate_safety_quote(detail, bundle)["kind"] == "quoted_context"
+
+    # The receiving store may hold the start's snapshots by value but not the original chat or asking task.
+    drive = tmp_path / "successor-store" if carrier == "bound-snapshot-only" else tmp_path
+    drive.mkdir(exist_ok=True)
+    _, _, workers = _install_queue(drive, monkeypatch)
+    predecessor = receiver.task_id
+    metadata, held = dict(receiver.task_metadata), {}
+    kind = reading.get("mail_kind")
+    if carrier.startswith("rival-"):
+        selected, *rest = metadata["owner_corpus"]
+        bad = ({"quiz_id": "other-legend", "reply_to": {**selected["reply_to"],
+                                                        "address": f"quiz other-legend of task {asker}"}}
+               if carrier == "rival-binding" else
+               {"reply_to": {**selected["reply_to"], "text": selected["reply_to"]["text"].replace(detail, "For every copy.")}})
+        metadata["owner_corpus"] = [{**selected, **bad}, *rest]
+        kind = None
+    elif carrier == "rebuilt-row":
+        held[owner_row_address(row)] = {**row, "_owner_corpus_rebuilt": True}
+        kind = None
+    elif carrier == "missing-kind":
+        selected, *rest = metadata["owner_corpus"]
+        metadata["owner_corpus"] = [{k: v for k, v in selected.items() if k != "mail_kind"}, *rest]
+        kind = None
+    _interrupted(drive, predecessor, chat_id=1, metadata=metadata, origin_message_ref=ref,
+                 origin_message_text=comment, owner_mailbox={"read_complete": True, "rows": []}, held_owner_messages=held)
+    for nonce in (NONCE, "press-0002-abcdef"):
+        ack = admit_continuation(predecessor, action_nonce=nonce)
+        assert ack.get("ok"), ack
+        [successor] = workers.PENDING
+        assert successor["text"].count(comment) == 1
+        assert successor["text"].count(card["question"]) == 1 and successor["text"].count(detail) == 1
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=drive, task_id=successor["id"], current_task_type="task",
+                          task_metadata=successor["metadata"])
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        [seeded] = [item for item in ctx._owner_directives if item.get("row_sha256") == ref["row_sha256"]]
+        assert seeded["source"] == "owner_mailbox" and seeded["content"] == comment
+        assert seeded["reply_to"] == reading["reply_to"]
+        continued = _sources(ctx)
+        [seen] = [item for item in continued["occasion"]["sources"] if item.get("content") == comment]
+        assert seen["reply_to"] == reading["reply_to"] and seen["ts"] == row["ts"]
+        assert seen.get("mail_kind") == kind
+        assert locate_safety_quote(comment, continued)["kind"] == ("owner" if kind else "unconfirmed")
+        assert locate_safety_quote(detail, continued)["kind"] == "quoted_context"
+        if carrier in {"verified-answer", "rival-binding", "rival-detail", "missing-kind"}:
+            ctx.current_chat_id = 1
+            emitted.clear()
+            assert control_routing._start_task(ctx, "Check the printed legend", title="Print", workspace="none").startswith("OK: task")
+            [inherited] = emitted
+            assert inherited["source_ref"] == ref
+            first = inherited["owner_corpus"][0]
+            assert (first["row_sha256"], first["content"], first["reply_to"]) == (ref["row_sha256"], comment, reading["reply_to"])
+            assert first.get("mail_kind") == kind
+        predecessor = successor["id"]
+        workers.PENDING.clear()
+        write_task_result(drive, predecessor, "cancelled", result="interrupted",
+                          cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+                          owner_mailbox={"read_complete": True, "rows": []})
+
+
 @pytest.mark.parametrize("legacy", [False, True], ids=["named", "legacy"])
 @pytest.mark.parametrize("door", ["turn_id", "no_identity"])
 def test_a_suppressed_first_message_keeps_its_words_and_never_takes_the_selected_identity(tmp_path, door, legacy):

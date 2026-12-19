@@ -21,8 +21,9 @@ project registry, the rule every room reader uses), its acting seals there, its 
 ``memory_read(rows=true)`` names it (the lineage epoch and the row's stream position), and a reader that
 returns it (one of its showing rooms; a row no room shows is read by its identity, ``source_ref``).
 ``voice=owner`` selects the rows ``dialogue_provenance.owner_speech`` calls my human's words. On a living
-form it matches only recorded independent entry; submitted data still appear under their own labels. Other
-matched rows keep their previous field rules and speakers. A row stamped by the API door
+form it matches only recorded independent entry; submitted data still appear under their own labels. On a
+separate late quiz bubble it matches only a bound comment; general search keeps the displayed label and its
+speaker (``quiz_input_facts`` checks the retained snapshot without importing the store). A row stamped by the API door
 (``client_surface.channel == "api_command"``) says that its sender is not recorded; any other row claims
 nothing about its route.
 
@@ -298,7 +299,9 @@ def field_speaker(field: Field, row: Mapping[str, Any], author: Mapping[str, Any
     if field.speaker == "author":
         return str(author.get("label") or "author not recorded")
     if field.speaker == "asker":
-        task = str(row.get("task_id") or "")
+        # The late bubble belongs to a new turn; only its bound answer names the asker.
+        ask = row["late_answer"] if field.name == "pressed option" else row
+        task = str(ask.get("task_id") or "").strip()
         return f"task {task}" if task else "the asking task"
     if field.speaker == "closer":
         quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else {}

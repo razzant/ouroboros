@@ -32,11 +32,11 @@ def _block(**more):
 
 @pytest.mark.parametrize("index", [None, 1])
 def test_a_live_frame_quotes_an_answer_once_and_its_card_frame_points_at_it(tmp_path, index):
-    block = _block(comment=COMMENT, answered_index=index)
+    block = _block(comment=COMMENT, answered_index=index, option_details=["Print run only", "Digital edition only"])
     row = {"direction": "system", "source": "owner_quiz_answer", "chat_id": 1, "type": "quiz_answer", "quiz": block,
            "task_id": "asker", "client_message_id": "quiz_answer:asker:q7", "ts": block["answered_at"]}
     line = "[Owner words quoted verbatim; 2026-10-04T07:00:00+00:00; Main; handle row:1@x]"
-    body = _quote_body(row, line, root=tmp_path, once=True)
+    body = _quote_body(row, line, root=tmp_path)
     assert body.count(COMMENT) == 1 and body.startswith(f"{line}\n{COMMENT}\n"), body
     assert owner_quiz.ANSWER_WORDS_ABOVE in body and "(the words quoted above)" not in body and "Verbatim:" not in body
     act = "pressed option 2 («Lines»" if index == 1 else "without choosing an offered option"
@@ -45,13 +45,27 @@ def test_a_live_frame_quotes_an_answer_once_and_its_card_frame_points_at_it(tmp_
         assert part in body, (part, body)
     # Read anywhere else (a frame not under those words), the card's frame quotes them whole, once; the pointer frame
     # differs from it in the words alone: the same lines before them, the same files and facts after them.
-    whole = owner_quiz.recorded_answer_frame(block, asker="asker")
-    pointed = owner_quiz.recorded_answer_frame(block, asker="asker", words_above=True)
+    whole = owner_quiz.recorded_answer_frame(block, asker="asker", model_input=True)
+    pointed = owner_quiz.recorded_answer_frame(block, asker="asker", words_above=True, model_input=True)
     assert whole.count(COMMENT) == 1 and owner_quiz.ANSWER_WORDS_ABOVE not in whole and pointed in body
+    assert ("Digital edition only" in whole) is (index == 1)
+    assert ("Digital edition only" in body) is (index == 1)
+    assert "Print run only" not in whole + body
     lines = pointed.split("\n")
     at = next(i for i, part in enumerate(lines) if owner_quiz.ANSWER_WORDS_ABOVE in part)
     assert whole.split("\n")[:at] == lines[:at] and pointed.endswith(whole.split(COMMENT, 1)[1])
     assert "south.png" in whole.split(COMMENT, 1)[1]  # the files' note follows the words in both
+
+
+def test_an_older_bubble_does_not_replace_the_accepted_comment(tmp_path):
+    comment = "  Keep the alignment\nas shown.  "
+    card = _block(comment=comment, answered_index=1, answered_after_terminal=True,
+                  option_details=["Print run only", "Digital edition only"])
+    row = {"text": comment.strip(), "late_answer": {"task_id": "asker", "quiz_id": card["quiz_id"],
+            "answer_snapshot": {"task_id": "asker", "quiz": card}}}
+    body = _quote_body(row, "[Owner words quoted verbatim; handle row:1@x]", root=tmp_path)
+    assert body.count(comment) == 1 and body.count(comment.strip()) == 1
+    assert owner_quiz.ANSWER_WORDS_ABOVE in body and "Digital edition only" in body and "Print run only" not in body
 
 
 def test_the_card_frame_keeps_its_assumption_and_names_no_words_it_was_not_shown(tmp_path):

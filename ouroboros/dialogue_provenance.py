@@ -1235,21 +1235,18 @@ def _detail_words(value: Any, sep: str = ", ") -> str:
 
 
 def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reaction_excerpt: bool = True,
-                    parent_reader: str = "", place_body: str | None = None, root: Any = None) -> str:
-    """Quiz and delivery text as words, not JSON; ordinary rows use history's ``dialogue_text``."""
-    message = _mapping(_mapping(row.get("transport")).get("message"))
-    if row.get("type") == "presence_delivery" and message:
+                    parent_reader: str = "", place_body: str | None = None, root: Any = None, addressed: bool = False) -> str:
+    """History's ``dialogue_text`` or a labelled frame; an addressed read can show a recorded quiz choice in full."""
+    kind, quiz = row.get("type"), row.get("quiz")
+    if kind == "presence_delivery" and (message := _mapping(_mapping(row.get("transport")).get("message"))):
         return _with_reaction(row, str(row.get("text", ""))) + f"\n[Delivery details: {_detail_words(message, '; ')}]"
-    quiz = row.get("quiz")
-    if row.get("type") in {"quiz_answer", "quiz_closed"} and isinstance(quiz, dict):
+    if ((kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict))
+            or (addressed and row.get("late_answer"))):
         from ouroboros.tools.plan_dialogue import _quiz_text  # D15->D06 is allowed only as a lazy import
 
-        return _quiz_text(dict(row)) + private_contact_text(row)
-    if row.get("type") == "quiz" and isinstance(quiz, dict):
-        from ouroboros.answer_facts import question_text  # D15->D09 is lazy-only
-
-        return question_text(row, quiz) + private_contact_text(row)
-    if row.get("type") == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
+        if text := _quiz_text(row, addressed=addressed):
+            return text + private_contact_text(row)
+    if kind == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
                          parent_reader=parent_reader, place_body=place_body, root=root)

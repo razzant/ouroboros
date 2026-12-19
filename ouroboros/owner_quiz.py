@@ -49,11 +49,18 @@ from __future__ import annotations
 import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
+from ouroboros.quiz_input_facts import (
+    PUBLICATION_WITNESSES as _PUBLICATION_WITNESSES,
+    STATE_ANSWERED as STATE_ANSWERED,
+    late_answer_message_id as late_answer_message_id,
+    late_answer_owner_text as late_answer_owner_text,
+    late_answer_ref as late_answer_ref,
+    proven_publication as proven_publication,
+)
 from ouroboros.utils import machine_json, utc_now_iso
 from ouroboros.task_store import patch_document
 
 STATE_OPEN = "open"
-STATE_ANSWERED = "answered"
 STATE_EXPIRED_TERMINAL = "expired_terminal"
 STATE_CLOSED = "closed"
 
@@ -85,10 +92,6 @@ def quiz_needs_retention(block: Any, address: tuple[str, str] | None = None) -> 
     return isinstance(block, dict) and (current_question(block) or
         (isinstance(block.get("delivery"), dict) and not question_delivery_settled(block)
          and not delivery_dismissed(block) and not legacy_answer_without_delivery(block, address)))
-
-
-def late_answer_message_id(task_id: str, quiz_id: str) -> str:
-    return f"quiz_late_answer:{task_id}:{quiz_id}"
 
 
 def legacy_delivery_diagnostic(block: dict, address: tuple[str, str] | None = None) -> bool:
@@ -133,16 +136,6 @@ def legacy_answer_without_delivery(block: dict, address: tuple[str, str] | None 
         index, options = block["answered_index"], block.get("options")
         return type(index) is int and isinstance(options, list) and 0 <= index < len(options)
     return isinstance(block.get("comment"), str) and bool(block["comment"].strip())
-
-
-_PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
-
-
-def proven_publication(block: Any) -> Optional[int]:
-    """The chat a question's card was published in, when ``record_publication`` bound it before exposure or from
-    exact history; None otherwise (an ask-time chat or today's binding proves no address)."""
-    chat = block.get("publication_chat_id") if isinstance(block, dict) else None
-    return chat if type(chat) is int and block.get("publication_evidence") in _PUBLICATION_WITNESSES else None
 
 
 def accepted_telegram_surface(block: Dict[str, Any]) -> Dict[str, str]:
@@ -948,21 +941,20 @@ ANSWER_WORDS_ABOVE = ("[Host reference: those words are the owner's words quoted
 
 def quiz_answer_frame(
     block: Dict[str, Any], option_index: Optional[int], comment: str, *, asker: str = "", reader: str = "",
-    words_above: bool = False,
+    words_above: bool = False, model_input: bool = False,
 ) -> str:
     """Host-authored structural frame around the owner's VERBATIM answer.
 
-    The ONE frame builder shared by the live mailbox control (the decision
-    ingress) and the late-answer delivery (the drain / direct turn), so the
-    model reads the same words whichever way the answer arrives.
+    The default frame is kept in history, relay envelopes and mailbox letters, where its bytes are part of the
+    record. ``model_input`` projects that same typed answer at delivery, including the selected detail and its author.
 
     The asked/answered timestamps ride inside so the MODEL judges freshness
     itself (owner decision 30=A — no host staleness verdict). With no
     ``option_index`` the owner took none of the offered options and wrote
     their own answer — say exactly that, without calling it a rejection the
     owner never stated, so the model never reads the free answer as a gloss on
-    a chosen option. A press is the owner's act on the label task ``asker`` wrote
-    (``answer_facts.option_answer``: "your text" only when ``reader`` is the asker).
+    a chosen option. A press is the owner's act on an offered label. For model input,
+    ``answer_facts.option_answer`` names program-written labels and the selected terms.
     ``words_above``: the message carrying this frame has just quoted ``comment`` whole under its own line (a helper's
     live frame, ``owner_relay._quote_body``): the frame keeps the question, the act, the route, the times, the files and
     the assumption, and names those words by the host's pointer (``ANSWER_WORDS_ABOVE``) instead of printing them twice.
@@ -972,6 +964,8 @@ def quiz_answer_frame(
         from ouroboros.secret_requests import answer_frame
 
         return answer_frame(block)
+    if model_input and block.get("secret_request"):
+        return "[Host record: protected form outcome unavailable.]"
     lines = [
         f"[Owner quiz answer] quiz {block.get('quiz_id')} — asked {block.get('asked_at')}, "
         f"answered {block.get('answered_at')}.",
@@ -988,17 +982,11 @@ def quiz_answer_frame(
             "The owner answered in their own words without choosing an offered "
             + (f"option. {ANSWER_WORDS_ABOVE}" if above else f"option. Verbatim: {comment}")
         )
-    elif above:
-        from ouroboros.answer_facts import text_owner
-
-        options = block.get("options") if isinstance(block.get("options"), list) else []
-        label = (f" («{options[option_index]}», {text_owner(asker, reader)})" if 0 <= option_index < len(options)
-                 else ", whose label is not recorded,")
-        lines.append(f"The owner pressed option {option_index + 1}{label} and wrote words beside it. {ANSWER_WORDS_ABOVE}")
     else:
         from ouroboros.answer_facts import option_answer
 
-        lines.append(option_answer(block, option_index, comment, asker=asker, reader=reader))
+        lines.append(option_answer(block, option_index, comment, asker=asker, reader=reader, model_input=model_input,
+                                   words_reference=ANSWER_WORDS_ABOVE if above else ""))
     from ouroboros.chat_uploads import retained_attachments_note  # the host names the files, never in owner words
 
     lines += [note] if (note := retained_attachments_note(block.get("attachments"))) else []
@@ -1045,14 +1033,33 @@ def quiz_answer_route(block: Any) -> tuple[str, str]:
     return reply_instruction(block.get("reply_to") or None), answer_source_context(block)
 
 
-def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "", words_above: bool = False) -> str:
-    """The frame of an ANSWERED block, read from what the projection recorded (``asker``/``reader``: whose label;
-    ``words_above``: its comment is quoted whole just above, ``quiz_answer_frame``)."""
+def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "", words_above: bool = False,
+                          model_input: bool = False) -> str:
+    """An ANSWERED block as the record keeps it or as a model reads it (``quiz_answer_frame``)."""
     index = block.get("answered_index")
     return quiz_answer_frame(
         block, index if isinstance(index, int) and not isinstance(index, bool) else None,
-        str(block.get("comment") or ""), asker=asker, reader=reader, words_above=words_above,
+        str(block.get("comment") or ""), asker=asker, reader=reader, words_above=words_above, model_input=model_input,
     )
+
+
+def mailbox_answer_model_text(entry: dict, reader: str) -> str:
+    """Project the answer in its own mailbox letter, keeping the writer's route and file suffix intact.
+
+    Replace only a complete frame proved by this letter's bound snapshot. Older or inconsistent letters stay as
+    written. Neither the letter nor its snapshot is modified, and an already-read transcript is never rewritten.
+    """
+    text = str(entry.get("text") or "")
+    delivery = entry.get("quiz_delivery")
+    if (not isinstance(delivery, dict) or not isinstance(block := delivery.get("answer_snapshot"), dict)
+            or block.get("state") != STATE_ANSWERED or not (asker := delivery.get("task_id"))
+            or not block.get("quiz_id") or block["quiz_id"] != delivery.get("quiz_id")):
+        return text
+    kept = recorded_answer_frame(block, asker=asker, reader=reader)
+    suffix = text.removeprefix(kept)
+    if suffix == text or suffix and not suffix.startswith("\n"):
+        return text
+    return recorded_answer_frame(block, asker=asker, reader=reader, model_input=True) + suffix
 
 
 # A secret request's outcome reaches the model as a typed host row, never as owner words.
@@ -1083,49 +1090,6 @@ def secret_facts(*views: Any) -> Dict[str, Dict[str, Any]]:
     winning per field: what a mirror of the card copies so it keeps the protected form."""
     return {key: dict(view[key]) for view in views if isinstance(view, dict)
             for key in SECRET_FIELDS if isinstance(view.get(key), dict)}
-
-
-def late_answer_owner_text(block: Dict[str, Any]) -> str:
-    """What the HUMAN did on the card, for the owner's own chat row and bubble (display).
-
-    The verbatim comment when the owner wrote one; otherwise the pressed option
-    exactly as the button showed it, ``{n}. {label}``: an act, which every corpus
-    and model reader types as such (``answer_facts``), never as the owner's words.
-    Never the host frame. A secret request's outcome is host metadata, never speakable as the owner's message."""
-    if block.get("secret_request"):
-        return ""
-    comment = str(block.get("comment") or "")
-    if comment.strip():
-        return comment
-    options = block.get("options") if isinstance(block.get("options"), list) else []
-    index = block.get("answered_index")
-    if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(options):
-        return f"{index + 1}. {options[index]}"
-    return ""
-
-
-def late_answer_ref(value: Any) -> Optional[Dict[str, Any]]:
-    """Typed late-answer provenance, preserving the host's accepted answer snapshot.
-
-    The decision ingress supplies this snapshot from the canonical winning block;
-    client answer fields never supply it. Mailbox and direct-turn continuations
-    carry the same accepted-message authority after discharged question GC.
-    """
-    if not isinstance(value, dict):
-        return None
-    task_id = str(value.get("task_id") or "").strip()
-    quiz_id = str(value.get("quiz_id") or "").strip()
-    if not task_id or not quiz_id:
-        return None
-    ref: Dict[str, Any] = {"task_id": task_id, "quiz_id": quiz_id}
-    snapshot = value.get("answer_snapshot")
-    block = snapshot.get("quiz") if isinstance(snapshot, dict) else None
-    if (isinstance(block, dict) and snapshot.get("task_id") == task_id
-            and block.get("quiz_id") == quiz_id and block.get("state") == STATE_ANSWERED
-            and (block.get("answered_after_terminal") is True or block.get("delivery_after_terminal") is True
-                 or (block.get("delivery") or {}).get("route") == "fresh_head")):
-        ref["answer_snapshot"] = {"task_id": task_id, "quiz": dict(block)}
-    return ref
 
 
 def resolved_late_quiz(drive_root: Any, ref: dict) -> dict:
@@ -1165,7 +1129,7 @@ def late_answer_model_text(drive_root: Any, late_answer: Any, owner_text: str) -
     head = f"[Late answer to a question asked by task {ref['task_id']}, {state}]\n"
     fact = "\n" + LATE_ANSWER_ROUTE_FACT
     if isinstance(block, dict) and str(block.get("state") or "") == STATE_ANSWERED:
-        return head + recorded_answer_frame(block, asker=ref["task_id"]) + fact
+        return head + recorded_answer_frame(block, asker=ref["task_id"], model_input=True) + fact
     return (
         f"{head}{owner_text}\n"
         f"[Host note] This owner message answers quiz {ref['quiz_id']}; that card "

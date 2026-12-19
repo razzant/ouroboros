@@ -374,7 +374,8 @@ def test_opening_keeps_display_separate_from_accepted_input(tmp_path, kind):
     card_id = None
     if kind == "press":
         record_asked(source, asker, quiz_id="map-choice", question="Which map?", options=[label])
-        record_answered(source, asker, quiz_id="map-choice", option_index=0, comment="", request_id="choice-1")
+        receipt = record_answered(source, asker, quiz_id="map-choice", option_index=0, comment="", request_id="choice-1")
+        assert receipt["ok"] and receipt["block"]["answered_index"] == 0
         original.update(text="1. " + label, late_answer={"task_id": asker, "quiz_id": "map-choice"})
     elif kind == "form":
         card_id = write_card(source, chat_id=1, task_id=asker, title="Map notes", fallback_text="Map notes",
@@ -415,10 +416,21 @@ def test_opening_keeps_display_separate_from_accepted_input(tmp_path, kind):
     if kind == "press":
         from ouroboros.answer_facts import retained_card_input
 
-        assert typed["source"] == "owner_press" and typed["pressed"] == display
-        assert evidence["author"] == "host" and "wrote no words" in evidence["text"]
-        assert "wrote no words" in words[0]["text"] and f"text of task {asker}" in words[0]["text"]
+        assert typed["source"] == "owner_press" and typed["pressed"] == typed["content"] == display == f"1. {label}"
+        assert typed["quiz_id"] == "map-choice" and "reply_to" not in typed
+        assert (typed["answer_accepted_at"] == authority["input"]["answer_accepted_at"]
+                == words[0]["answer_accepted_at"] == receipt["block"]["answered_at"])
+        # The flat opening names the task that published the choice, without the card's author evidence.
+        [press] = words
+        assert press["answer_input"]["shown"] == display
+        assert press["answer_input"]["source_task_id"] == asker and press["answer_input"]["quiz_id"] == "map-choice"
+        assert evidence["author"] == "host"
+        assert evidence["text"] == press["text"] == (
+            f"(host record: my human pressed «1. {label}» and wrote no words; the label is text from the recorded card)")
         accepted = {**retained_card_input(original, source), **ref}
+        assert accepted["reply_to"] == {"address": f"quiz map-choice of task {asker}",
+                                        "author": f"Ouroboros, task {asker}",
+                                        "text": f"Which map?\n1. {label}\n(host record: my human pressed option 1)"}
         draft = project_main_task_authority({**record, "metadata": {
             "objective_author": {"kind": "task", "task_id": "drafting-task"}, "owner_corpus": [accepted]}})
         # Ordinary dedup sees the very same raw string (the clicked label), not coverage of the owner's act.

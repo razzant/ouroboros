@@ -12,7 +12,7 @@ from tests.test_quiz_answer import _post
 from tests.test_quiz_late_answer import _late_bridge, _inbox
 
 
-def runtime(tmp_path, monkeypatch, *, running=True, published=True):
+def runtime(tmp_path, monkeypatch, *, running=True, published=True, option_details=None):
     """``published``: the card's publication room is known (its answer gets a stored history row), else unknown."""
     from starlette.applications import Starlette
     from starlette.routing import Route
@@ -28,7 +28,7 @@ def runtime(tmp_path, monkeypatch, *, running=True, published=True):
     if not published:  # ``_late_bridge`` witnesses the room of every card already asked: this one is asked after it
         bridge, frames = _late_bridge(tmp_path, monkeypatch)
     record_asked(tmp_path, "asker", quiz_id="q", question="Which database?", options=["sqlite", "postgres"],
-                 assumption="sqlite", chat_id=1)
+                 assumption="sqlite", chat_id=1, option_details=option_details)
     if published:
         record_publication(tmp_path, "asker", "q", 1)
         bridge, frames = _late_bridge(tmp_path, monkeypatch)
@@ -64,14 +64,17 @@ def continue_to(root, state="admitted"):
 
 
 def test_live_answer_is_owed_until_saved_read_and_keeps_only_owner_words(tmp_path, monkeypatch):
-    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    app, bridge, q, task = runtime(tmp_path, monkeypatch, option_details=["Local sketch only", "Read-only replica only"])
     response = answer(app)
     assert response.status_code == 200, response.text
     assert debt(tmp_path)["state"] == "owed"
     assert debt(tmp_path)["recipient_task_id"] == "asker" and debt(tmp_path)["msg_id"]
     ctx, messages = drain(tmp_path, "asker")
     assert debt(tmp_path)["state"] == "delivered"
-    assert "Which database?" in str(messages) and "postgres" in str(messages)
+    [frame] = [m["content"] for m in messages if m.get("_host_context_kind") == "owner_words"]
+    assert "Which database?" in frame and "postgres»" in frame
+    assert "your text, as is its detail «Read-only replica only»" in frame and "Local sketch only" not in frame
+    assert frame.count("exact answer") == 1
     from ouroboros.question_answers import MAILBOX_ROUTE_FACT
     assert str(messages).count(MAILBOX_ROUTE_FACT) == 1  # at delivery the letter states its own route once
     assert [r["content"] for r in ctx._owner_directives] == ["exact answer"]
@@ -80,6 +83,7 @@ def test_live_answer_is_owed_until_saved_read_and_keeps_only_owner_words(tmp_pat
     [quoted], error = quote_rows(ctx, [handle])
     assert not error and quoted["text"] == "exact answer"
     assert "Which database?" in quoted["question_frame"] and MAILBOX_ROUTE_FACT not in quoted["question_frame"]
+    assert "Read-only replica only" not in quoted["question_frame"]  # frozen relay, not the live frame
     assert _inbox(bridge) == []
 
 
@@ -330,7 +334,7 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
     from ouroboros.owner_words import safety_sources
     from tests._delegate_start_shared import _ctx
 
-    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    app, bridge, q, task = runtime(tmp_path, monkeypatch, option_details=["Local sketch only", "Read-only replica only"])
     stub, joined = _asker_tree(tmp_path, monkeypatch)
     assert _post(app, {"decision_id": "quiz:asker:q", "request_id": "r", **ANSWERS[shape]}).status_code == 200
     joined()
@@ -342,14 +346,15 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
     row = debt(tmp_path)["answer_row"]
     asked, answered = row["quiz"]["asked_at"], row["quiz"]["answered_at"]
     press = "The owner pressed option 2"
+    wording = "the text of task asker, as is its detail «Read-only replica only»"
     heading, words, act = {
         "press": ("Owner card press",
                   "(host record: my human pressed «2. postgres» and wrote no words; the label is the text of task asker)",
-                  f"{press} and wrote no words. The label «postgres» is the text of task asker, from when it asked ({asked})."),
+                  f"{press} and wrote no words. The label «postgres» is {wording}, from when it asked ({asked})."),
         "words": ("Owner words quoted verbatim", "use duckdb",
                   f"The owner answered in their own words without choosing an offered option. {ANSWER_WORDS_ABOVE}"),
         "press_and_words": ("Owner words quoted verbatim", "exact answer",
-                            f"{press} («postgres», the text of task asker) and wrote words beside it. {ANSWER_WORDS_ABOVE}"),
+                            f"{press} («postgres», {wording}) and wrote words beside it. {ANSWER_WORDS_ABOVE}"),
     }[shape]
     head = f"[{heading}; {row['ts']}; Main; carried to this work by the host (reached this work); handle {owner_row_address(row)}]"
     assert frame == "\n".join([
