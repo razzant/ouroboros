@@ -840,10 +840,8 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
     read_at = revision or str(store.interpret([record], sources=False)[0].get("revision") or "")
     from ouroboros import memory_sealing as sealing, memory_view as mv
     rooms = sealing.covered_rooms(root, record, make_label=mv.room_labeler)
-    if rooms:  # a conversation page: each room it sealed, with the exact reader of its rows there
-        document += "\n\nRooms this page covers:\n" + "\n".join(
-            f"- {name}: memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"
-            for room, name, first, last in rooms)
+    if rooms:  # a conversation page: each room it sealed, with the exact readers of its rows there
+        document += "\n\nRooms this page covers:\n" + "\n".join(f"- {name}: {readers}" for _r, name, readers in rooms)
     acts = not (shown.get("kind") == "telling" and shown.get("status") in ("rejected", "candidate"))
     links = (sealing.terminal_links(root, shown) if acts else []) + sealing.closure_link(root, shown)  # no work links for inactive tellings
     if links:

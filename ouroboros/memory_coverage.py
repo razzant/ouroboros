@@ -109,11 +109,12 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
         left[NOTES_LEFT] = [r[5:] for r in notes if r not in held]
     if not kept and not held:
         raise NotShown(left)
-    return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held]), kept, left
+    return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held], root=root), kept, left
 
 
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
+STREAM_ORDER = ("tasks", "conversation")  # the page selectors whose rows come in stream order, not coordinate order
 _ReaderRow = TypeVar("_ReaderRow")
 
 
@@ -125,6 +126,17 @@ def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, positi
     coordinates = chat_coordinates(root, (position(row) for group in multiple for row in group))
     for group in multiple:
         group.sort(key=lambda row: coordinates[position(row)])
+
+
+def reader_ends(root: Any, rows: Sequence[Tuple[Any, Any, int]], *, ordered: bool) -> Tuple[Any, Any, List[int]]:
+    """``(first, last, stream_span)`` of rows ``(address, row, pos)``: the first and last by physical coordinate, the
+    bounds rows=true reads them back within, and their least and greatest stream position. A resumed import can give
+    an earlier coordinate a later position, so neither order stands for the other; ``ordered`` rows come in coordinate
+    order already (a range or open_to read)."""
+    ends = list(rows)
+    if not ordered:
+        order_reader_groups(root, [ends], position=lambda entry: entry[2])
+    return ends[0][0], ends[-1][0], [min(entry[2] for entry in rows), max(entry[2] for entry in rows)]
 
 
 def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room: Any, covers: Dict[str, Any],
@@ -154,8 +166,7 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     through = [entry for entry in rows if named[id(entry)] == GIST]
     left: Dict[str, Any] = {}
     reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
-    if covers.get("mode") in ("tasks", "conversation"):
-        # Those selectors return stream order. Only their left-open readers need coordinate order.
+    if covers.get("mode") in STREAM_ORDER:  # their left-open readers need coordinate order, as the kept rows' bounds
         order_reader_groups(root, (items for _, items in reasons), position=lambda item: item[1][2])
     for reason, items in reasons:
         if items:
@@ -175,7 +186,8 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
         left[NOTES_LEFT] = [ref[5:] for ref in notes if ref not in held]
     if not kept and not held:
         raise NotShown(left)
-    out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held])
+    out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held],
+                   root=root)
     if through:
         gists = record.get("gists") or {}
         out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
@@ -260,18 +272,22 @@ def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], reco
 
 
 def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, Any], int]], *,
-             notes: Sequence[str] = (), note_tasks: Sequence[str] = ()) -> Dict[str, Any]:
-    """Covers over exactly ``kept`` (``(address, row, pos)``, stored order) and the named notes (with their tasks):
-    the rows, their bounds, tasks, times and stream span; a conversation's room map keeps only what is kept."""
+             notes: Sequence[str] = (), note_tasks: Sequence[str] = (), root: Any = None) -> Dict[str, Any]:
+    """Covers over exactly ``kept`` (``(address, row, pos)``, in its selector's order, which the rows keep) and the
+    named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
+    under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
+    is kept."""
     from ouroboros.chronicle_store import source_time_span
 
     shas = [entry[0]["row_sha256"] for entry in kept]
+    first, last, span = (reader_ends(root, kept, ordered=covers.get("mode") not in STREAM_ORDER) if kept
+                         else (None, None, None))
     out = {**covers, "rows": shas + list(notes), "note_ids": [str(n)[5:] for n in notes], "count": len(kept),
-           "first": kept[0][0] if kept else None, "last": kept[-1][0] if kept else None,
+           "first": first, "last": last,
            "task_ids": list(dict.fromkeys([*(str(e[1].get("task_id")) for e in kept if e[1].get("task_id")),
                                            *(task for task in note_tasks if task)]))}
     if kept:  # a notes-only page keeps the stream and time spans its notes were named with
-        out.update(ts_span=source_time_span(e[1].get("ts") for e in kept), stream_span=[kept[0][2], kept[-1][2]])
+        out.update(ts_span=source_time_span(e[1].get("ts") for e in kept), stream_span=span)
     if isinstance(covers.get("rooms"), dict):
         held = set(shas)
         out["rooms"] = {room: [ref for ref in refs if ref in held or ref in notes]

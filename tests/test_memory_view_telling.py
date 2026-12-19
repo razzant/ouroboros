@@ -972,9 +972,11 @@ def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(
     asked, real = [], chat_chain.iter_room_rows
     monkeypatch.setattr(chat_chain, "iter_room_rows", lambda root, room, **bounds: (asked.append((str(room), bounds)), real(root, room, **bounds))[1])
     assert _memory_read(reader, members=True, node_id=told) == under
-    assert asked[:2] == [("1", {"from_addr": _addr(main[3]), "to_addr": _addr(main[4])}),
-                         (alpha, {"from_addr": _addr(a[0]), "to_addr": _addr(a[1])})]
-    assert all(bounds.get("from_addr") and bounds.get("to_addr") for _room, bounds in asked)  # the pages under it too
+    assert asked[:2] == [("1", {"from_addr": _addr(main[3]), "to_addr": _addr(main[4]), "gaps": set()}),
+                        (alpha, {"from_addr": _addr(a[0]), "to_addr": _addr(a[1]), "gaps": set()})]
+    assert all((bounds.get("from_addr") and bounds.get("to_addr")) or
+               (type(bounds.get("lower")) is int and type(bounds.get("upper")) is int)
+               for _room, bounds in asked)  # the pages under it are bounded too
     monkeypatch.undo()
     # The view's room facts say that tellings stand over the room's rows.
     assert "; tellings over its rows: 1" in story_of(tmp_path)[2]

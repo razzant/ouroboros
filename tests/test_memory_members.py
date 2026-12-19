@@ -453,7 +453,8 @@ def test_a_runs_readers_return_exactly_its_rows_in_a_room_read_by_send_time(tmp_
 
 
 def test_a_page_counts_its_recorded_found_and_missing_rows(tmp_path):
-    """An edited row changes its content hash: the page still names the old one, and says so, never fewer rows."""
+    """An edited row changes its content hash: the page still names the old one, and says where it was looked for,
+    never fewer rows; its saved physical window still holds the other row."""
     ctx, rows, page, _note = install(tmp_path)
     seq = next(entry.seq for entry in dialogue_store.iter_rows(tmp_path, "chat")
                if entry.row.get("text") == rows[1]["text"])
@@ -461,8 +462,9 @@ def test_a_page_counts_its_recorded_found_and_missing_rows(tmp_path):
     text = members(ctx, node_id=page)
     assert "it seals rows (room:1 2 recorded, 1 found, 1 missing)" in text.split("\n")[0]
     gone = [line for line in listed(text) if "not found" in line]
-    assert gone == [f"- sealed rows of room:1 not found: 1 recorded row no longer resolve (an edited row changes its "
-                    f"hash): {chat_chain.source_row_id(rows[1])[:12]}"]
+    assert gone == [f"- sealed rows of room:1 not found within the record's stored row bounds: 1 recorded row: "
+                    f"{chat_chain.source_row_id(rows[1])[:12]}"]
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == [addr(rows[2])]
     from ouroboros.chronicle_store import capture
     from ouroboros.memory_members import _Lister
 
@@ -583,3 +585,330 @@ def test_a_rooms_position_map_is_built_once_per_answer(tmp_path, monkeypatch):
     assert len(built) == len(set(built))  # one build for each read (the room's, each expanded page's), not each run
     untold = [line for line in listed(text) if line.startswith("- untold")]
     assert len(untold) == 2 and built.count(built[0]) == 1
+
+
+# --- a record's rows read back: recorded bounds, recorded positions, copies and gaps (#5697) ---------
+
+def _stored(root: pathlib.Path, room: str = "1") -> list:
+    """The room's rows as ``(row address, stream position)``, in stored order."""
+    return [(chat_chain.format_address(address), pos) for address, _row, pos in chat_chain.iter_room_rows(root, room)]
+
+
+def _reads(monkeypatch, *, windows=None) -> dict:
+    """What an answer reads of rooms' rows: each direct window (``bounded``, by room) and each
+    read at recorded positions or of a room whole (``recovered``: ``memory_inventory._room_entries``, by room and
+    position range)."""
+    seen: dict = {"bounded": [], "recovered": []}
+    rows, entries = chat_chain.iter_room_rows, memory_inventory._room_entries
+    recovering = False
+
+    def bounded(*args, **kwargs):
+        if not recovering:
+            seen["bounded"].append(str(args[1]))
+            if windows is not None:
+                windows.append((kwargs.get("lower"), kwargs.get("upper")))
+        return rows(*args, **kwargs)
+
+    def recovered(*args, **kwargs):
+        nonlocal recovering
+        seen["recovered"].append((str(args[2]), args[3] if len(args) > 3 else kwargs.get("pos_range")))
+        recovering = True
+        try:
+            return entries(*args, **kwargs)
+        finally:
+            recovering = False
+
+    monkeypatch.setattr(chat_chain, "iter_room_rows", bounded)
+    monkeypatch.setattr(memory_inventory, "_room_entries", recovered)
+    return seen
+
+
+@pytest.mark.parametrize("old", ["reversed telling", "clipped task page"])
+def test_rows_an_old_record_misses_between_its_bounds_are_read_at_its_recorded_positions(tmp_path, monkeypatch, old):
+    """Before #5697 a task page and a telling kept their first and last row by stream position, which a resumed import
+    leaves reversed or clipped by coordinate. A recorded row not found between them is read at the record's positions
+    in one read, never the room whole, and the readers return its rows alone, never the row between them it does not
+    seal. A record whose bounds hold its rows reads between them alone."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    healthy = write(ctx, kind="page", text="Row zero.", covers={"from": addr(rows[0]), "to": addr(rows[0])})["node_id"]
+    at = dict(_stored(tmp_path))
+    span = [at[addr(rows[1])], at[addr(rows[3])]]
+    sealed = [chat_chain.source_row_id(rows[n]) for n in (1, 3)]
+    store = ChronicleStore(tmp_path)
+    if old == "reversed telling":
+        scope = {"rooms": {"1": {"from": addr(rows[3]), "to": addr(rows[1])}}, "stream_span": span}
+        record = store.publish_telling(room_id="1", text="Told before the fix.", author=shared.MIND,
+                                       rooms={"1": sealed}, scope=scope).record["id"]
+    else:
+        covers = {"mode": "tasks", "rows": sealed, "first": chat_chain.row_address(rows[3]),
+                  "last": chat_chain.row_address(rows[3]), "count": 2, "stream_span": span}
+        record = store.publish_page(room_id="1", text="Paged before the fix.", covers=covers,
+                                    author=shared.MIND).record["id"]
+    reads = _reads(monkeypatch)
+    text = members(ctx, node_id=record)
+    assert "(room:1 2 recorded, 2 found, 0 missing)" in text.split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": [("1", (span[0], span[1] + 1))]}
+    lines = [line for line in listed(text) if line.startswith("- sealed rows of room:1")]
+    assert [_follow(ctx, line) for line in lines] == [[addr(rows[1])], [addr(rows[3])]]  # row 2 stands between
+    for calls in reads.values():
+        calls.clear()
+    assert "(room:1 1 recorded, 1 found, 0 missing)" in members(ctx, node_id=healthy).split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": []}
+
+
+def test_a_row_missing_at_the_records_positions_is_named_though_a_copy_of_it_stands_elsewhere(tmp_path, monkeypatch):
+    """With recorded positions a row counts at them alone. After a sealed row is edited, a copy of its old words stored
+    later holds the recorded digest outside them: it is not read in the row's place, and the line names where the row
+    was looked for without claiming why it is missing."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    page = write(ctx, kind="page", text="I fixed the build.", covers={"task_ids": ["taskA001"]})["node_id"]
+    covers, gone = ChronicleStore(tmp_path).get(page)["covers"], chat_chain.source_row_id(rows[3])
+    assert gone in covers["rows"]
+    seq = next(entry.seq for entry in dialogue_store.iter_rows(tmp_path, "chat")
+               if entry.row.get("text") == rows[3]["text"])
+    dialogue_store.append(tmp_path, "chat", rows[3])  # the same row again, later: an outbound row is never deduplicated
+    dialogue_store.revise_text(tmp_path, "chat", seq, "Fixed. Edited.")
+    reads = _reads(monkeypatch)
+    text = members(ctx, node_id=page)
+    (lo, hi), count = covers["stream_span"], len(covers["rows"])
+    assert f"(room:1 {count} recorded, {count - 1} found, 1 missing)" in text.split("\n")[0]
+    assert reads["recovered"] == [("1", (lo, hi + 1))]
+    lines = [line for line in listed(text) if line.startswith("- sealed rows of room:1")]
+    assert lines[-1] == (f"- sealed rows of room:1 not found at the record's positions {lo}–{hi}: 1 recorded row: "
+                         f"{gone[:12]}")
+    assert addr(rows[3]) not in [found for line in lines for found in _follow(ctx, line)]
+
+
+@pytest.mark.parametrize(("mode", "edited", "moved"), [
+    ("range", 0, False), ("range", 2, False), ("open_to", 0, False), ("open_to", 2, False),
+    ("range", 0, True),
+], ids=["range-first", "range-last", "open-to-first", "open-to-last", "project-binding"])
+def test_a_range_edge_edit_does_not_take_a_later_copy(tmp_path, monkeypatch, mode, edited, moved):
+    """Both edge edits leave the original physical interval and recover exactly the other two rows in its room."""
+    room = str(shared.projects(tmp_path)["alpha"]) if moved else "1"
+    task = "bound" if moved else "taskA001"
+    rows = [dict(direction="out", chat_id=1, ts=f"2026-08-04T13:0{i}:41+00:00", text=f"synthetic {i}", task_id=task)
+            for i in range(3)]
+    seqs = [dialogue_store.append(tmp_path, "chat", row).seq for row in rows]
+    ctx = ctx_for(tmp_path)
+    request = {"to": addr(rows[-1])}
+    if mode == "range":
+        request["from"] = addr(rows[0])
+    page = write(ctx, kind="page", room_id=room, text="Three entries.", covers=request)["node_id"]
+    saved = ChronicleStore(tmp_path).get(page)["covers"]
+    assert (saved["mode"], saved["stream_span"]) == (mode, [0, 2])
+    copy = dialogue_store.append(tmp_path, "chat", rows[edited])
+    dialogue_store.revise_text(tmp_path, "chat", seqs[edited], "Revised original.")
+    assert chat_chain.resolve_row(tmp_path, addr(rows[edited]))[1]["seq"] == copy.seq
+
+    windows = []
+    reads = _reads(monkeypatch, windows=windows)
+    text = members(ctx, node_id=page)
+    assert f"(room:{room} 3 recorded, 2 found, 1 missing)" in text.split("\n")[0]
+    assert windows == [(seqs[0], seqs[-1] + 1)] and reads == {"bounded": [room], "recovered": []}
+    assert [line for line in listed(text) if "not found" in line] == [
+        f"- sealed rows of room:{room} not found within the record's stored row bounds: "
+        f"1 recorded row: {chat_chain.source_row_id(rows[edited])[:12]}"]
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == [
+        addr(row) for i, row in enumerate(rows) if i != edited]
+
+
+def test_an_edited_imported_edge_keeps_a_member_outside_the_old_positive_ordinal_span(tmp_path, monkeypatch):
+    """A resumed import puts the middle row beyond the old ordinal span, but inside the physical range."""
+    from ouroboros import dialogue_import, store
+    from tests import _dialogue
+
+    first, delayed, last = [shared.msg(ts(n), f"Imported range line {n}.", direction="out") for n in range(3)]
+    _dialogue.confirm_first_use(tmp_path)
+    dialogue_import.cutover(tmp_path)
+    first_seq = dialogue_store.append(tmp_path, "chat", first).seq
+    dialogue_import.export_for_older_body(tmp_path)
+    _dialogue.seed(tmp_path, live={"chat": [delayed]})
+
+    def interrupted(*_args):
+        raise SystemExit("interrupted import")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(dialogue_import, "import_segment", interrupted)
+        with pytest.raises(SystemExit, match="interrupted import"):
+            dialogue_import.cutover(tmp_path)
+    store.close_connections()
+    last_seq = dialogue_store.append(tmp_path, "chat", last).seq
+    dialogue_import.cutover(tmp_path)
+    assert _stored(tmp_path) == [(addr(first), 0), (addr(delayed), 2), (addr(last), 1)]
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    covers = page_covers(tmp_path, "1", from_addr=addr(first), to_addr=addr(last))["covers"]
+    assert {"gen", "line"} <= covers["first"]["hint"].keys()
+    covers["stream_span"] = [0, 1]  # what the earlier writer kept: just the two edges' ordinals
+    page = journal.publish_page(room_id="1", text="A page written before ordinal extrema.", covers=covers,
+                                author=shared.MIND)
+    assert page.ok
+    dialogue_store.append(tmp_path, "chat", first)
+    dialogue_store.revise_text(tmp_path, "chat", first_seq, "Revised first edge.")
+
+    windows = []
+    reads = _reads(monkeypatch, windows=windows)
+    ctx = ctx_for(tmp_path)
+    text = members(ctx, node_id=page.record["id"])
+    assert "(room:1 3 recorded, 2 found, 1 missing)" in text.split("\n")[0]
+    assert windows == [(first_seq, last_seq + 1)] and reads == {"bounded": ["1"], "recovered": []}
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == [addr(delayed), addr(last)]
+
+
+def test_a_range_with_a_stale_coordinate_recovers_its_original_bound(tmp_path, monkeypatch):
+    """A live coordinate of the wrong row gives no fence: the unchanged digest still resolves at its actual slot."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    covers = page_covers(tmp_path, "1", from_addr=addr(rows[1]), to_addr=addr(rows[3]))["covers"]
+    covers["first"]["hint"]["seq"] = chat_chain.resolve_row(tmp_path, addr(rows[2]))[1]["seq"]
+    page = journal.publish_page(room_id="1", text="A page whose first coordinate is stale.", covers=covers,
+                                author=shared.MIND)
+    assert page.ok
+    reads = _reads(monkeypatch)
+    text = members(ctx, node_id=page.record["id"])
+    assert "(room:1 3 recorded, 3 found, 0 missing)" in text.split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": []}
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == list(map(addr, rows[1:4]))
+
+
+def test_an_address_only_range_with_live_bounds_does_not_take_an_interior_rows_later_copy(tmp_path, monkeypatch):
+    """An address-only range still has a physical window when both of its original ends resolve."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    first, last = addr(rows[1]), addr(rows[3])
+    covers = page_covers(tmp_path, "1", from_addr=first, to_addr=last)["covers"]
+    page = journal.publish_page(room_id="1", text="The saved legacy slice.", author=shared.MIND,
+                                covers={**covers, "first": first, "last": last})
+    assert page.ok
+    seq = chat_chain.resolve_row(tmp_path, addr(rows[2]))[1]["seq"]
+    dialogue_store.append(tmp_path, "chat", rows[2])
+    dialogue_store.revise_text(tmp_path, "chat", seq, "Revised interior row.")
+    reads = _reads(monkeypatch)
+    text = members(ctx, node_id=page.record["id"])
+    assert "(room:1 3 recorded, 2 found, 1 missing)" in text.split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": []}
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == [first, last]
+
+
+@pytest.mark.parametrize("between", [0, 2])
+def test_a_later_copy_of_a_sealed_row_is_named_and_no_reader_or_continuation_returns_the_row_it_would_skip_to(
+        tmp_path, monkeypatch, between):
+    """A row address names a chat, a time and a digest, so it reads a row's first copy and a byte-identical copy stored
+    later has no address of its own. A task page over A, U (a row it does not seal), the middle rows, A again and T
+    names the copy apart; its readers, followed page by page through ``next: from=``, return its rows alone. Had the
+    copy begun a reader, or been a reader's next row, ``from=`` would have read from the first A, through U."""
+    said = [f"{name} " + " ".join(["word"] * 20) for name in ("Alpha", "Unread", *(f"Sigma{n}" for n in range(between)),
+                                                              "Tau")]  # a whole row is wider than a continuation
+    rows = [{"chat_id": 1, "direction": "in" if n == 1 else "out", "ts": ts(10 + n), "text": text,
+             **({} if n == 1 else {"task_id": "taskC001"})} for n, text in enumerate(said)]
+    for row in [*rows[:-1], rows[0], rows[-1]]:
+        dialogue_store.append(tmp_path, "chat", row)
+    ctx = ctx_for(tmp_path)
+    page = write(ctx, kind="page", text="The task's words.", covers={"task_ids": ["taskC001"]})["node_id"]
+    sealed = [addr(row) for n, row in enumerate(rows) if n != 1]
+    copy = _stored(tmp_path)[-2][1]
+    reads = _reads(monkeypatch)
+    text = members(ctx, node_id=page)
+    assert f"(room:1 {len(sealed)} recorded, {len(sealed)} found, 0 missing)" in text.split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": []}  # its bounds hold its rows: read between them alone
+    lines = [line for line in listed(text) if line.startswith("- sealed rows of room:1")]
+    assert lines[-1] == (f"- sealed rows of room:1 at position {copy}: a copy of a recorded row, which no reader here "
+                         "returns: a row address reads the row's first copy")
+    slices = [found for line in lines for found in re.findall(r"rows=true, from='(\S+)', to='(\S+)'\)", line)]
+    if between:  # one row a page: the middle slice continues through ``next: from=``
+        head, _end, row = _memory_read(ctx, room_id="1", rows=True, **{"from": slices[1][0], "to": slices[1][1]}
+                                       ).split("\n")[:3]
+        after = f"next: from={slices[1][1]} (same room and filters; stored order)"
+        monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: len(head) + len(after) + len(row) + 2)
+    followed, pages = [], 0
+    for start, end in slices:
+        while True:
+            shown = _memory_read(ctx, room_id="1", rows=True, **{"from": start, "to": end}).split("\n")
+            pages += 1
+            followed += re.findall(r"; (row:\S+#[0-9a-f]{12})\]", "\n".join(shown[2:]))
+            more = re.fullmatch(r"next: from=(\S+) \(same room and filters; stored order\)", shown[1])
+            if more is None:
+                assert shown[1] == "complete: no further rows (stored order)", shown
+                break
+            start = more.group(1)
+    assert followed == sealed and pages == len(sealed)  # every row once, on a page of its own
+
+
+def test_a_gap_of_the_read_is_named_beside_the_sealed_rows_and_in_a_context_level(tmp_path, monkeypatch):
+    """What a read of the room may lack is named beside the record's rows, so a context level shows it too, where the
+    record's own count line is not printed."""
+    from ouroboros.room_appearances import APPEARANCES_DERIVING, GAP_DETAILS
+
+    ctx, _rows, page, _note = install(tmp_path)
+    head = ChronicleStore(tmp_path).room_head("1")
+    part = write(ctx, kind="part", text="The build arc settled.", member_ids=[page], expected_sequence=head)["node_id"]
+    real = chat_chain.iter_room_rows
+
+    def lacking(*args, **kwargs):
+        if kwargs.get("gaps") is not None:
+            kwargs["gaps"].add(APPEARANCES_DERIVING)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(chat_chain, "iter_room_rows", lacking)
+    fact = f"- sealed rows of room:1 may be incomplete here: {GAP_DETAILS[APPEARANCES_DERIVING]}"
+    text = members(ctx, node_id=page)
+    assert "(room:1 2 recorded, 2 found, 0 missing)" in text.split("\n")[0] and listed(text)[-1] == fact
+    folded = members(ctx, node_id=part)
+    assert f"\nunder page {page}:\n" in folded and "\n  " + fact in folded
+
+
+def test_records_whose_bounds_no_longer_resolve_share_one_read_of_the_room_whole(tmp_path, monkeypatch):
+    """Two old range pages with address-only edges lose their first bounds after a revision:
+    a part's listing that expands both reads the room once and names each page's row not found."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    pages = []
+    for n in (0, 2):
+        first, last = addr(rows[n]), addr(rows[n + 1])
+        covers = page_covers(tmp_path, "1", from_addr=first, to_addr=last)["covers"]
+        page = journal.publish_page(room_id="1", text=f"Asked and answered, {n}.", author=shared.MIND,
+                                    covers={**covers, "first": first, "last": last})
+        assert page.ok
+        pages.append(page.record["id"])
+    part = write(ctx, kind="part", text="The build arc.", member_ids=pages,
+                 expected_sequence=ChronicleStore(tmp_path).room_head("1"))["node_id"]
+    for n in (0, 2):
+        seq = next(entry.seq for entry in dialogue_store.iter_rows(tmp_path, "chat")
+                   if entry.row.get("text") == rows[n]["text"])
+        dialogue_store.revise_text(tmp_path, "chat", seq, rows[n]["text"] + " Edited.")
+    reads = _reads(monkeypatch)
+    folded = members(ctx, node_id=part)
+    assert reads == {"bounded": ["1", "1"], "recovered": [("1", (0, None))]}
+    for n in (0, 2):
+        assert (f"\n  - sealed rows of room:1 not found anywhere in the room: 1 recorded row: "
+                f"{chat_chain.source_row_id(rows[n])[:12]}") in folded
+
+
+def test_an_old_conversation_pages_record_read_names_each_rooms_exact_readers(tmp_path, monkeypatch):
+    """A conversation page whose bounds a resumed import reversed still names, in its record read, every room it
+    sealed, each with the exact readers of its rows there (one read a room, at the page's positions): neither the
+    row it left between them in one room nor the one in the other is returned."""
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    write(ctx, kind="note", text="Active.")
+    place = (1 << 40) + 77
+    there = [_place_row(place, minute, f"place words {minute}") for minute in (10, 20, 30)]
+    for row in there:
+        dialogue_store.append(tmp_path, "chat", row)
+    main, away = dict(_stored(tmp_path)), dict(_stored(tmp_path, str(place)))
+    span = [main[addr(rows[1])], away[addr(there[2])]]
+    rooms = {"1": [chat_chain.source_row_id(rows[n]) for n in (1, 3)],
+             str(place): [chat_chain.source_row_id(there[n]) for n in (0, 2)]}
+    covers = {"mode": "conversation", "rows": [ref for refs in rooms.values() for ref in refs], "rooms": rooms,
+              "first": chat_chain.row_address(there[2]), "last": chat_chain.row_address(rows[1]), "count": 4,
+              "stream_span": span}
+    page = ChronicleStore(tmp_path).publish_page(room_id="1", text="Both rooms, before the fix.", covers=covers,
+                                                 author=shared.MIND).record["id"]
+    reads = _reads(monkeypatch)
+    document = _memory_read(ctx, node_id=page)
+    assert sorted(reads["recovered"]) == sorted([("1", (span[0], span[1] + 1)), (str(place), (span[0], span[1] + 1))])
+    lines = document.split("\nRooms this page covers:\n", 1)[1].split("\n")[:2]
+    assert [_follow(ctx, line) for line in lines] == [[addr(rows[1]), addr(rows[3])], [addr(there[0]), addr(there[2])]]

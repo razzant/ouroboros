@@ -870,6 +870,24 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
     return {source_row_id(entry.row) for entry in room_holds(root, room_id)(copies)}
 
 
+def first_copies(root: Any, entries: Iterable[tuple]) -> set:
+    """The stream positions of ``entries`` (``(address, row, pos)``) that their printed address reads back:
+    ``resolve_row`` takes the first row of an identity, and every copy is filed under its row's key (``row_slot``).
+    One read finds the keys' coordinates; only when a key holds more rows than its entries are those rows read."""
+    entries = list(entries)
+    slots, upper = {row_slot(row) for _address, row, _pos in entries}, ds.stream_end(root, "chat")
+    with ds.transaction(root, write=False) as conn:
+        seqs = _slot_seqs(conn, slots, 0, upper)
+    if len(seqs) <= len(slots):  # each key holds one row: the entry's own
+        return {pos for _address, _row, pos in entries}
+    firsts: Dict[tuple, int] = {}
+    for seq, entry in sorted(ds.rows_at(root, "chat", seqs).items()):
+        firsts.setdefault((row_slot(entry.row), source_row_id(entry.row)), seq)
+    at = dp.ordinals_of(root, "chat", firsts.values())
+    first = {key: at[seq].pos for key, seq in firsts.items() if seq in at}
+    return {pos for address, row, pos in entries if first.get((row_slot(row), address["row_sha256"])) == pos}
+
+
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:
     if period is None:
         return None, None

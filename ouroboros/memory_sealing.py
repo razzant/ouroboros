@@ -10,7 +10,7 @@ from itertools import chain
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_rules import mapping
-from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, capture_memo
+from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, ChronicleStore, capture_memo
 from ouroboros.dialogue_provenance import owner_speech, recorded_finality, row_author
 
 _SEAL_FIELDS = ("id", "kind", "room_id", "revision", "author", "metadata", "covers")
@@ -235,25 +235,21 @@ def closure_link(root, record):
 
 
 def covered_rooms(root, record, *, make_label):
-    """A conversation page's rooms (``covers.rooms``) as ``(room, label, first, last)``, oldest first: the first and
-    last address of the rows it sealed there, read from that room's rows inside the page's span; none for a page over
+    """A conversation page's rooms (``covers.rooms``) as ``(room, label, readers)``, oldest first: the exact readers
+    of the rows it sealed there and what they do not return (``memory_members.sealed_readers``); none for a page over
     one room."""
     covers = record.get("covers") if isinstance(record.get("covers"), dict) else {}
     rooms = covers.get("rooms") if record.get("kind") == "page" and isinstance(covers.get("rooms"), dict) else {}
     if not rooms:  # a note, an account, a page over one room: no labeler to build (it reads two registries)
         return []
-    label, found = make_label(root), []
+    from ouroboros.memory_members import sealed_readers  # the members reader's own resolution, loaded when asked
+
+    label, store, whole, found = make_label(root), ChronicleStore(root), {}, []
     label.warm(list(rooms))
     for room, refs in rooms.items():
-        try:
-            rows = chat_chain.iter_room_rows(root, room, from_addr=covers.get("first"), to_addr=covers.get("last"))
-        except (chat_chain.RowAddressError, ValueError):  # a span bound that no longer resolves reads the room whole
-            rows = chat_chain.iter_room_rows(root, room)
-        wanted = set(refs)
-        sealed = [(pos, chat_chain.format_address(address)) for address, _row, pos in rows
-                  if address["row_sha256"] in wanted]
-        found += [(sealed[0][0], room, label(room), sealed[0][1], sealed[-1][1])] if sealed else []
-    return [entry[1:] for entry in sorted(found)]
+        if (read := sealed_readers(root, store, record, room, refs, whole)) is not None:
+            found.append((read[0], room, label(room), read[1]))
+    return [entry[1:] for entry in sorted(found, key=lambda entry: entry[:2])]
 
 
 def terminal_links(root, record, cache=None):

@@ -22,6 +22,7 @@ from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, source_time_span, verify_quotes
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
+from ouroboros.memory_coverage import STREAM_ORDER, reader_ends
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
 
@@ -278,11 +279,11 @@ def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = 
         if rooms:
             rooms[each] = list(dict.fromkeys([*rooms[each], *(f"note:{ident}" for ident in held)]))
     authors = Counter(row_author(row, pos=pos, **lineage)["kind"] for _a, row, pos in rows)
+    first, last, span = reader_ends(root, rows, ordered=mode not in STREAM_ORDER)  # rows keep their selector's order
     covers = {"room_id": room, "mode": mode, "request": request,
               "rows": [address["row_sha256"] for address, _r, _p in rows] + [f"note:{n}" for n in notes],
-              "first": rows[0][0], "last": rows[-1][0], "count": len(rows), "task_ids": tasks, "note_ids": notes,
-              "ts_span": source_time_span(row.get("ts") for _a, row, _p in rows),
-              "stream_span": [rows[0][2], rows[-1][2]],
+              "first": first, "last": last, "count": len(rows), "task_ids": tasks, "note_ids": notes,
+              "ts_span": source_time_span(row.get("ts") for _a, row, _p in rows), "stream_span": span,
               **({"conversation": key, "rooms": rooms} if rooms else {})}
     facts = {"rows": len(rows), "notes": len(notes), "by_author": dict(sorted(authors.items())),
              **({"rooms": len(rooms)} if rooms else {})}

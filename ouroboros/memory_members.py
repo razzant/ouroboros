@@ -22,7 +22,9 @@ tree is claimed; a room is no record, only the place its records and rows belong
   version it froze. A record with no such relation says so.
 
 A run is shown in reading order, but rows=true reads stored order, so each run's readers are its maximal
-stored-contiguous slices: following them returns exactly the run's rows.
+stored-contiguous slices: following them returns exactly the run's rows. ``_read_sealed`` reads a record's exact
+digests in its room, within confirmed physical page bounds or recorded ordinal bounds where available. It names
+unaddressable copies, missing rows and read gaps.
 
 Each record line carries its kind and id, its status (a helper's draft, an accepted draft, a candidate, a
 withdrawn record), its author as the store records it (``memory_inventory.record_byline``), its period, its
@@ -47,13 +49,15 @@ one more index statement.
 from __future__ import annotations
 
 from collections import Counter
+from math import inf
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
+from ouroboros.memory_coverage import STREAM_ORDER
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
 from ouroboros.tool_capabilities import result_window
@@ -188,6 +192,7 @@ class _Lister:
         self.root, self.store = root, store
         self.lineage = row_lineage(root)
         self._units: Optional[Dict[str, Any]] = None
+        self._whole: Dict[str, Any] = {}  # each room read whole for this answer (``_read_sealed``), once
 
     # --- addresses ------------------------------------------------------------------------------------
 
@@ -257,32 +262,23 @@ class _Lister:
         notes: List[str] = []
         counted: List[str] = []
         for room, refs in _rooms_of(record).items():
-            first, last = _bounds(record, room)
             notes += [ref[5:] for ref in refs if str(ref).startswith("note:") and ref[5:] not in notes]
             wanted = {str(ref) for ref in refs if not str(ref).startswith("note:")}
             if not wanted:
                 continue
             try:
-                try:
-                    rows = list(chat_chain.iter_room_rows(self.root, room, from_addr=first, to_addr=last))
-                except (chat_chain.RowAddressError, ValueError):  # a span bound that no longer resolves: the room whole
-                    rows = list(chat_chain.iter_room_rows(self.root, room))
+                read = _read_sealed(self.root, self.store, record, room, wanted, self._whole)
             except StoreError as exc:  # an interval still importing or unreadable: named, never "no rows"
                 counted.append(f"room:{room} {len(wanted)} recorded, not read ({type(exc).__name__})")
                 entries.append(_Entry(f"- sealed rows of room:{room}: {_n(len(wanted), 'recorded row')} not read here: "
                                       f"the dialogue store answered {type(exc).__name__}"))
                 continue
-            runs = self._runs(rows, wanted)
-            found = {entry[0]["row_sha256"] for run in runs for entry in run}
-            missing = sorted(wanted - found)
-            counted.append(f"room:{room} {len(wanted)} recorded, {len(found)} found, {len(missing)} missing")
-            index = _position_map(rows)  # this room's map, released with its rows when the loop moves on
-            entries += [_Entry(self._run_line("sealed", room, run, rows, index), run=("sealed", room, run))
+            runs = self._runs(read.stored, read.first)
+            counted.append(f"room:{room} {len(wanted)} recorded, {len(wanted) - len(read.missing)} found, "
+                           f"{len(read.missing)} missing")
+            entries += [_Entry(self._run_line("sealed", room, run, read.stored, read.index), run=("sealed", room, run))
                         for run in runs]
-            if missing:  # an edited row changes its content hash: the page still names the old one
-                entries.append(_Entry(f"- sealed rows of room:{room} not found: {_n(len(missing), 'recorded row')} no "
-                                      "longer resolve (an edited row changes its hash): " + ", ".join(
-                                          ref[:12] for ref in missing)))
+            entries += [_Entry(f"- sealed rows of room:{room} {fact}") for fact in _sealed_facts(read)]
         found_notes = [note for ident in notes if (note := self.store.get(ident)) is not None]
         entries += self._record_entries(self.store.interpret(found_notes) if found_notes else [])
         missing = len(notes) - len(found_notes)
@@ -436,21 +432,20 @@ class _Lister:
         speakers = Counter(str(row_author(meta, pos=pos, **self.lineage).get("label") or "author not recorded")
                            for _address, meta, pos in run)
         named = ", ".join(f"{label} {count}" for label, count in speakers.most_common())
-        readers = "; ".join(f"memory_read(room_id='{room}', rows=true, from='{chat_chain.format_address(a)}', "
-                            f"to='{chat_chain.format_address(b)}')" for a, b in _slices(run, stored, index))
         return (f"- {what} rows of room:{room}: {_n(len(run), 'row')}, {span}; speakers: {named}; from {first} to {last} "
-                f"in reading order; " + readers)
+                f"in reading order; " + "; ".join(_readers(room, run, stored, index)))
 
     # --- runs -----------------------------------------------------------------------------------------
 
     def _runs(self, entries: List[memory_inventory.Entry], members: set) -> List[List[memory_inventory.Entry]]:
-        """The maximal consecutive runs of ``members`` (row_sha256) among ``entries`` in their room's reading order."""
+        """The maximal consecutive runs of the rows at ``members`` (stream positions) among ``entries`` in their
+        room's reading order."""
         ordered = in_reading_order(entries, rooms_read_by_time(self.root, (meta for _a, meta, _p in entries)),
                                    lambda entry: entry[1])
         runs: List[List[memory_inventory.Entry]] = []
         current: List[memory_inventory.Entry] = []
         for entry in [*ordered, None]:
-            if entry is not None and entry[0]["row_sha256"] in members:
+            if entry is not None and entry[2] in members:
                 current.append(entry)
                 continue
             if current:
@@ -511,6 +506,162 @@ def _slices(run: List[memory_inventory.Entry], stored: List[memory_inventory.Ent
             slices.append((stored[begin][0], stored[place][0]))
             begin = None
     return slices
+
+
+def _readers(room: str, rows: List[memory_inventory.Entry], stored: List[memory_inventory.Entry],
+             index: Mapping[int, int]) -> List[str]:
+    return [f"memory_read(room_id='{room}', rows=true, from='{chat_chain.format_address(a)}', "
+            f"to='{chat_chain.format_address(b)}')" for a, b in _slices(rows, stored, index)]
+
+
+class _Sealed(NamedTuple):
+    """One record's rows of one room as ``_read_sealed`` read them back."""
+    stored: List[memory_inventory.Entry]  # the room's rows read, in stored order: separators included
+    index: Dict[int, int]  # ``_position_map`` of ``stored``, built once per read
+    members: List[memory_inventory.Entry]  # those holding a recorded digest, at a position the record counts
+    first: set  # the members' positions their printed address reads back (``chat_chain.first_copies``)
+    missing: List[str]  # the recorded digests no member holds
+    where: str  # where those were looked for
+    gaps: set  # what the room's rows read so may lack (``chat_chain.room_rows``)
+
+
+def _page_edge(root: Path, address: Mapping[str, Any], span: Any) -> Optional[int]:
+    """Recover an original range edge, without resolving its old digest to a later copy.
+
+    A text revision preserves the row's coordinate and address metadata. An edge with a different digest must
+    still name that slot and fall within the saved edge ordinals (legacy) or ordinal extrema. This corroborates
+    the fence only: the current text still needs its recorded full digest to count. Ambiguous hints prove no edge.
+    """
+    from ouroboros import dialogue_positions, dialogue_store  # D15->D17 is lazy-only
+
+    hint = address.get("hint")
+    if not isinstance(hint, Mapping):
+        return None
+    if type(seq := hint.get("seq")) is int:
+        rows = dialogue_store.rows_at(root, "chat", [seq]).values()
+    elif isinstance(gen := hint.get("gen"), str) and type(line := hint.get("line")) is int:
+        rows = dialogue_store.legacy_candidates(root, gen, line)
+    else:
+        return None
+    slot = {key: value for key, value in hint.items() if key not in ("seq", "gen", "line")}
+    matches = {row.seq: current["row_sha256"] == address["row_sha256"] for row in rows
+               if (current := chat_chain.row_address(row.row))["chat_id"] == address.get("chat_id")
+               and current["ts"] == address.get("ts") and current["hint"] == slot}
+    if len(matches) == 1 and any(matches.values()):
+        return next(iter(matches))
+    if not matches or not (isinstance(span, list) and len(span) == 2 and all(type(pos) is int for pos in span)):
+        return None
+    lo, hi = sorted(span)  # legacy range edges can be reversed; this is not an interior membership test
+    inside = [seq for seq, order in dialogue_positions.ordinals_of(root, "chat", matches).items()
+              if order.pos is not None and lo <= order.pos <= hi]
+    return inside[0] if len(inside) == 1 else None
+
+
+def _page_window(root: Path, covers: Mapping[str, Any], wanted: set) -> Optional[Tuple[int, int]]:
+    """Physical bounds of a range or open_to page; an old ordinal span can clip or reverse that window."""
+    first, last = covers.get("first"), covers.get("last")
+    if not all(isinstance(edge, Mapping) and isinstance(edge.get("row_sha256"), str)
+               and edge["row_sha256"] in wanted for edge in (first, last)):
+        return None
+    lower = _page_edge(root, first, covers.get("stream_span"))
+    upper = lower if first == last else _page_edge(root, last, covers.get("stream_span"))
+    return (lower, upper + 1) if lower is not None and upper is not None and lower <= upper else None
+
+
+def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], room: str, wanted: set,
+                 whole: Dict[str, Any]) -> _Sealed:
+    """Select full digests in the logical room, keeping intervening rows as reader separators.
+
+    A range page's confirmed coordinate window remains its fence even if an edge's old text is gone. Other
+    records can have clipped or reversed legacy bounds: use their recorded ordinal span to recover misses,
+    or search the same room once per answer when no such span is known. Unfenced reads recover digests only;
+    they cannot distinguish a missing original from its identical copy.
+    """
+    first, last = _bounds(record, room)
+    span, gaps = _recorded_span(record), set()
+    covers = record.get("covers") or {}
+    range_page = (record.get("kind") == "page" and isinstance(covers, Mapping)
+                  and covers.get("mode") in ("range", "open_to"))
+    window = _page_window(root, covers, wanted) if range_page else None
+
+    def members(entries: List[memory_inventory.Entry]) -> List[memory_inventory.Entry]:
+        return [entry for entry in entries if entry[0]["row_sha256"] in wanted
+                and (span is None or span[0] <= entry[2] <= span[1])]
+
+    stored, index, where = [], None, "between the record's first and last row"
+    if window is not None:
+        stored = list(chat_chain.iter_room_rows(root, room, lower=window[0], upper=window[1], gaps=gaps))
+        where = "within the record's stored row bounds"
+    elif first is not None and last is not None:
+        try:
+            stored = list(chat_chain.iter_room_rows(root, room, from_addr=first, to_addr=last, gaps=gaps))
+        except (chat_chain.RowAddressError, ValueError):  # a bound that no longer resolves
+            stored = []
+    held = members(stored)
+    # For an address-only range, a resolved window still fences its interior; do not replace a missing interior row.
+    fenced = window is not None or (range_page and bool(stored))
+    if not fenced and {entry[0]["row_sha256"] for entry in held} != wanted:
+        if span is not None:
+            stored = memory_inventory._room_entries(root, store, room, (span[0], span[1] + 1), gaps, crossings=set())
+            where = f"at the record's positions {span[0]}–{span[1]}"
+        else:
+            if room not in whole:
+                seen: set = set()
+                entries = memory_inventory._room_entries(root, store, room, (0, None), seen)
+                whole[room] = entries, _position_map(entries), seen
+            stored, index, read_gaps = whole[room]
+            gaps, where = gaps | read_gaps, "anywhere in the room"
+        held = members(stored)
+    return _Sealed(stored, _position_map(stored) if index is None else index, held,
+                   chat_chain.first_copies(root, held) if held else set(),
+                   sorted(wanted - {entry[0]["row_sha256"] for entry in held}), where, gaps)
+
+
+def _recorded_span(record: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
+    """The least and greatest stream position of a record's rows where its write kept them: a telling's
+    ``over.scope.stream_span``, a task or conversation page's ``covers.stream_span``. Older range and open_to spans
+    name only edge ordinals, which can clip or reverse physical order, so they never filter members."""
+    if record.get("kind") == "telling":
+        scope = (record.get("over") or {}).get("scope")
+        span = scope.get("stream_span") if isinstance(scope, Mapping) else None
+    else:
+        covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
+        span = covers.get("stream_span") if covers.get("mode") in STREAM_ORDER else None
+    ok = isinstance(span, list) and len(span) == 2 and all(type(pos) is int for pos in span) and span[0] <= span[1]
+    return (span[0], span[1]) if ok else None
+
+
+def _sealed_facts(read: _Sealed) -> List[str]:
+    """What of a room's recorded rows its readers do not return: copies, rows not found, a gap of the read."""
+    copies = [str(entry[2]) for entry in read.members if entry[2] not in read.first]
+    facts = [(f"at position {copies[0]}: a copy of a recorded row" if len(copies) == 1 else
+              f"at positions {', '.join(copies)}: copies of recorded rows") + ", which no reader here returns: a row "
+             "address reads the row's first copy"] if copies else []
+    if read.missing:
+        facts.append(f"not found {read.where}: {_n(len(read.missing), 'recorded row')}: "
+                     + ", ".join(ref[:12] for ref in read.missing))
+    if read.gaps:
+        from ouroboros.room_appearances import GAP_DETAILS  # D15->D17 is lazy-only
+
+        details = {**GAP_DETAILS, **chat_chain.ROOM_RULE_GAPS}
+        facts.append("may be incomplete here: " + "; ".join(details.get(kind, kind) for kind in sorted(read.gaps)))
+    return facts
+
+
+def sealed_readers(root: Path, store: ChronicleStore, record: Mapping[str, Any], room: str, refs: Iterable[Any],
+                   whole: Dict[str, Any]) -> Optional[Tuple[float, str]]:
+    """``(the first position found, the readers)`` of the rows ``record`` seals in ``room`` (``_read_sealed``):
+    each stored slice's exact reader, then what those do not return; None for a room of notes alone."""
+    wanted = {str(ref) for ref in refs if not str(ref).startswith("note:")}
+    if not wanted:
+        return None
+    try:
+        read = _read_sealed(root, store, record, room, wanted, whole)
+    except StoreError as exc:
+        return inf, f"{_n(len(wanted), 'recorded row')} not read here: the dialogue store answered {type(exc).__name__}"
+    named = [entry for entry in read.members if entry[2] in read.first]
+    return (min((entry[2] for entry in read.members), default=inf),
+            "; ".join(_readers(room, named, read.stored, read.index) + _sealed_facts(read)))
 
 
 def _counts(record: Mapping[str, Any]) -> str:
