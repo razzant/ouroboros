@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import obligations as o
 from ouroboros import store, store_bindings, store_journal, store_task_cards
+from ouroboros.confined_files import confined_directory
 from ouroboros.store import (
     GENERATION, GENERATION_KEY, IMPORT_LOCK_NAME, LOCK_NAME, PUBLISHED, TIER_ENFORCED, TIER_NAME,
     StoreLost, Txn, document_text, supervisor_row, utc_stamp,
@@ -547,6 +548,19 @@ def _read_result(path: pathlib.Path) -> Optional[bytes]:
 def legacy_result_lstat(root: pathlib.Path, task_id: str) -> os.stat_result:
     """Recheck a single input of a still-empty drive without creating the directory or following a link."""
     return task_result_path(root, task_id, create=False).lstat()
+
+
+def legacy_child_result_present(root: pathlib.Path, drive: pathlib.Path, task_id: str) -> bool:
+    """A coarse store probe can skip unreadable loose results; check the exact address without adopting it."""
+    path = task_result_path(drive, task_id, create=False)
+    # Open the drive itself first: a disappeared drive is not an empty result directory.
+    with confined_directory(root, drive.relative_to(root).parts) as directory:
+        try:
+            with directory.child(path.parent.name) as results:
+                results.identity(path.name)
+        except FileNotFoundError:
+            return False
+    return True
 
 
 def _unreadable(exc: OSError, path: pathlib.Path, what: str = "task result") -> store.StoreError:

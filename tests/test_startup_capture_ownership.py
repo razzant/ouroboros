@@ -161,6 +161,34 @@ def test_legacy_handoff_uses_canonical_answer_only_if_discovered_fork_has_no_res
         assert not row.get("artifact_status")
 
 
+def test_legacy_child_result_probe_checks_only_the_exact_address(tmp_path, monkeypatch):
+    from ouroboros import confined_files
+
+    root = tmp_path.resolve()
+    drive = root / "state" / "headless_tasks" / TID / "data"
+    drive.mkdir(parents=True)
+    results, path = store_import.task_results_dir(drive, create=False), store_import.task_result_path(drive, TID, create=False)
+    assert store_import.legacy_child_result_present(root, drive, TID) is False
+    assert not results.exists()  # an empty drive is probed, never given a result directory
+    results.mkdir()
+    assert store_import.legacy_child_result_present(root, drive, TID) is False
+    path.write_bytes(b"not a result document")  # present at its address; never parsed, admitted or quarantined
+    assert store_import.legacy_child_result_present(root, drive, TID) is True
+    assert store_import.legacy_child_result_present(root, drive, TID + "-retry") is False
+    assert path.read_bytes() == b"not a result document" and list(results.iterdir()) == [path]
+
+    def refused(self, name="", **_):
+        raise PermissionError("an unreadable entry is not an absent result")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(confined_files.ConfinedDirectory, "identity", refused)
+        with pytest.raises(PermissionError):
+            store_import.legacy_child_result_present(root, drive, TID)
+    shutil.rmtree(drive)
+    with pytest.raises(FileNotFoundError):  # a disappeared drive is not an empty result directory
+        store_import.legacy_child_result_present(root, drive, TID)
+
+
 @pytest.mark.parametrize("sibling", ["empty", "settled", "unreadable", "settles_while_waiting"])
 def test_unplaced_canonical_capture_checks_both_discovered_layouts_under_custody(capture_case, monkeypatch, sibling):
     from ouroboros import task_custody, task_results

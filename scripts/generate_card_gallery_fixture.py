@@ -335,11 +335,10 @@ def _clock():
 @contextmanager
 def _task_world(task_id):
     """One task's own data root: the real chat bridge, send handler and stores, the queue maps the census reads, the
-    clock above in every module that reads `utc_now_iso` and identifiers counted from one (a terminal projection
-    mints a uuid4 token). Yields (root, broadcast frames, say, deliver, queue maps)."""
-    import uuid
-
-    from ouroboros import store, utils
+    clock above in every module that reads `utc_now_iso` and the terminal projection's token counted from one
+    (it is the only producer here whose uuid4 reaches a recording; a count of all uuid4 calls would shift whenever
+    an unrelated producer starts or stops drawing one). Yields (root, broadcast frames, say, deliver, queue maps)."""
+    from ouroboros import store, terminal_projection, utils
     from ouroboros.agent import OuroborosAgent
     from supervisor import events_chat_delivery, message_bus
     from supervisor import queue as queue_maps
@@ -348,7 +347,8 @@ def _task_world(task_id):
         root = Path(temporary)
         restore.callback(store.close_connections_under, root)
         identifiers = itertools.count(1)
-        restore.enter_context(patch.object(uuid, "uuid4", lambda: UUID(int=next(identifiers))))
+        projection_uuid = SimpleNamespace(uuid4=lambda: UUID(int=next(identifiers)))  # this world's own count
+        restore.enter_context(patch.object(terminal_projection, "uuid", projection_uuid))
         clock, original = _clock(), utils.utc_now_iso
         readers = [module for module in list(sys.modules.values())
                    if isinstance(module, ModuleType) and getattr(module, "utc_now_iso", None) is original]

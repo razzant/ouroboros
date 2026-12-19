@@ -543,9 +543,9 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
     from ouroboros.task_custody import CustodyBusy, child_layout_owner, task_custody_lock
     from ouroboros.install_identity import StoreForeign, require_owned_root
     from ouroboros.obligations import capture_gap_owes_debt, drive_finished
-    from ouroboros.startup_task_files import (
-        child_drive_absent, legacy_child_result_present, retired_first_capture, unplaced_capture_has_child_result)
+    from ouroboros.startup_task_files import child_drive_absent, retired_first_capture, unplaced_capture_has_child_result
     from ouroboros.store_access import published_transactions
+    from ouroboros.store_import import legacy_child_result_present
     from ouroboros.terminal_time import task_attempt_witness
     from ouroboros.workspace_capture_result import read_replica, restored_store_spellings
 

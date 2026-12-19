@@ -99,24 +99,9 @@ def child_drive_absent(root, child, task_id):
         return True
 
 
-def legacy_child_result_present(root, drive, task_id):
-    """A coarse store probe can skip unreadable loose results; check the exact address without adopting it."""
-    from ouroboros.confined_files import confined_directory
-    from ouroboros.task_results import task_result_path
-
-    path = task_result_path(drive, task_id, create=False)
-    # Open the drive itself first: a disappeared drive is not an empty result directory.
-    with confined_directory(root, drive.relative_to(root).parts) as directory:
-        try:
-            with directory.child(path.parent.name) as results:
-                results.identity(path.name)
-        except FileNotFoundError:
-            return False
-    return True
-
-
 def unplaced_capture_has_child_result(root, task_id):
     """Recheck only this task's own layouts under publication custody; a read fault is not absence."""
+    from ouroboros.store_import import legacy_child_result_present
     from ouroboros.task_custody import own_child_drives
     from ouroboros.task_results import load_task_result
 
