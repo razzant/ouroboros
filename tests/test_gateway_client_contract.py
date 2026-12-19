@@ -346,6 +346,8 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /onboarding"]["query"] == ["builtin"]
     assert by_token["GET /auth/login"]["query"] == ["next", "builtin"]
     assert by_token["GET /api/storage/free/items"]["query"] == ["plan", "view", "cursor", "limit", "version"]
+    assert by_token["GET /api/model-catalog"]["query"] == [
+        "view", "provider_id", "source_id", "harness_id", "credential_profile_id", "processing_model", "contexts"]
     assert by_token["GET /auth/login"]["responses"] == {"200": {"content_type": "text/html", "schemas": []}}
     auth_login = by_token["POST /auth/login"]
     assert auth_login["request"] == {

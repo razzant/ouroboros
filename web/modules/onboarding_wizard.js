@@ -828,7 +828,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     syncCurrentStepActionState();
                 },
                 previewPayload: previewDraft, heldPreview,
-                providerProfiles: PROVIDER_PROFILES,
+                setupContract: SETUP_CONTRACT,
                 supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
                 onSetupPreview: applySetupPreview,

@@ -727,7 +727,7 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     if unproven := replay_store_unproven(record, getattr(gateway, "store_identity", ""), require_identity=True):
         # No row per pass: the pending request row stays the durable fact while that store is not served.
         return {**retained, "reason": "invocation_store_unproven", "detail": unproven}
-    if unadmitted := family_admission(gateway, body.get("model")) or replay_unsupported(gateway, body):
+    if unadmitted := family_admission(gateway, body.get("model"), body) or replay_unsupported(gateway, body):
         return {**retained, "reason": unadmitted}
     from ouroboros.delegate_registration_policy import registration_held
 

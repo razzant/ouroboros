@@ -444,11 +444,12 @@ def model_defaults_for_profile(profile: str) -> dict:
 def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
-    from ouroboros.deployment_policy import CHECKER_KEY, checker, choice_refusal
+    from ouroboros.deployment_policy import CHECKER_KEY, checker, choice_refusal, current
 
     managed_checker = checker() is not None
     return {
         "scopedModelCatalogs": True,
+        "nativeSessionAccountScope": "work" if getattr(current(), "execution", None) is not None else "owned",
         "version": 1,
         "hostMode": "web" if host_mode == "web" else "desktop",
         "steps": [dict(item) for item in _STEPS],

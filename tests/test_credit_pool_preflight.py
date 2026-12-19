@@ -14,7 +14,7 @@ import pytest
 from ouroboros.claudexor_observations import quota_availability
 from ouroboros.delegate_shared import delegate_payload
 from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
-from ouroboros.review_execution import _require_route_headroom
+from ouroboros.review_session_preparation import _require_route_headroom
 from ouroboros.subagent_route_health import check_start_route
 from ouroboros.subagents import DelegationRoute, delegated_run_shape, route_health
 from ouroboros.subscription_census import body_text, build_census

@@ -727,12 +727,15 @@ class StoreEngine:
 # --- model families (owner decision 2026-12-03): a serving engine's catalog, with or without the opt-in ---
 
 
-def _models_operation(*, families: bool) -> dict:
+def _models_operation(*, families: bool, contexts: bool = False) -> dict:
     """GET /v2/harnesses/:id/models as the engine describes it (its parameters' exact shape)."""
     parameters = [{"name": "view", "location": "query", "required": False, "repeatable": False,
                    "enum": ["accounts"], "schemaRef": None}]
     if families:
         parameters.append({"name": "includeModelFamilies", "location": "query", "required": False,
+                           "repeatable": False, "enum": ["true", "false"], "schemaRef": None})
+    if contexts:
+        parameters.append({"name": "includeModelContexts", "location": "query", "required": False,
                            "repeatable": False, "enum": ["true", "false"], "schemaRef": None})
     return {"method": "GET", "path": "/v2/harnesses/:id/models", "parameters": parameters}
 
@@ -740,6 +743,9 @@ def _models_operation(*, families: bool) -> dict:
 NEWER = [_models_operation(families=True)]
 OLDER = [_models_operation(families=False)]
 UNREAD = None
+CURSOR_CONTEXT_CATALOG = [_models_operation(families=True, contexts=True)]
+CURSOR_CONTEXT_SELECTOR = "context/1m/gemini-4-neon-xhigh"
+CURSOR_CONTEXT_NATIVE = "gemini-4-neon[context=1m,reasoning_effort=xhigh]"
 
 
 class FamilyEngine:

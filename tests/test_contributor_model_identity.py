@@ -16,6 +16,10 @@ from scripts.contributor_review_evidence import (
     finalize_contributor_outcome,
     write_contributor_packet,
 )
+from tests._delegated_transport_shared import (
+    CURSOR_CONTEXT_NATIVE as NATIVE,
+    CURSOR_CONTEXT_SELECTOR as WINDOW,
+)
 
 MODEL = "cursor-grok-4.6-xhigh"
 LABEL = "Cursor Grok 4.6 Extra High"
@@ -343,3 +347,25 @@ def test_a_family_seat_is_credited_only_for_an_attempt_that_asked_for_that_famil
     assert receipt["requested_family"] == FAMILY and receipt["submitted_member"] == COMPOSER
     assert receipt.get("attempt_requested_model", "") == (attempt_request or "")
     assert any(item.startswith(flag) for item in packet["review_execution"]["mismatches"])
+
+
+@pytest.mark.parametrize("attempt_request,verification,result", [
+    (WINDOW, "catalog_match", "READY_FOR_INTEGRATION"),
+    (None, "context_request_unrecorded", "INCOMPLETE"),
+    ("context/300k/gemini-4-neon-xhigh", "context_request_differs", "INCOMPLETE"),
+])
+def test_a_context_seat_needs_the_selected_window_on_the_final_attempt_in_its_packet(
+        tmp_path, attempt_request, verification, result):
+    label = "Gemini 4 Neon 1M Extra High"
+    attempt = {**_attempt(label), "processing": {"submittedNative": NATIVE},
+               "observed_model_catalog_match": {
+                   "label": label, "id": NATIVE, "source": "account_catalog", "profile_id": PROFILE}}
+    if attempt_request is not None:
+        attempt["requested_model"] = attempt_request
+    usage = _usage(tmp_path, attempt)
+    actors, config = _persist(tmp_path, usage, requested=WINDOW)
+    code, _final, packet = _packet(tmp_path, actors, config)
+    receipt = packet["review_execution"]["receipts"][0]
+    assert (code, packet["result"], receipt["model_verification"]) == (
+        0 if result == "READY_FOR_INTEGRATION" else 3, result, verification)
+    assert (receipt["requested_context"], receipt["submitted_native"]) == (WINDOW, NATIVE)

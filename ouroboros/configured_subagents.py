@@ -13,6 +13,7 @@ from ouroboros.route_spec import (
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
     RouteSpec,
+    model_context_selector_error,
     model_family_selector_error,
     parse_route_spec,
     route_spec_dict,
@@ -174,6 +175,8 @@ def _validate_session_target(route: RouteSpec, where: str) -> None:
         raise ValueError(f"{SUBAGENTS_SETTING}: {where} session model is empty")
     if (family_error := model_family_selector_error(model)):
         raise ValueError(f"{SUBAGENTS_SETTING}: {where} {family_error}")
+    if (context_error := model_context_selector_error(harness, model)):
+        raise ValueError(f"{SUBAGENTS_SETTING}: {where} {context_error}")
 
 
 def _parse_payload(raw: Any) -> Mapping[str, Any]:

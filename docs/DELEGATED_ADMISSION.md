@@ -639,16 +639,19 @@ one question left that a floor cannot answer:
 - `attempt_containment` — the applied-evidence reader. Its boundary evidence
   feeds disclosure, never a boundary-required admission gate. Its HOME facts
   also feed the separate breach check in §8.
-- `family_admission` — a `family/<key>` agent-session model, which only the engine resolves, needs
-  the serving catalog's `includeModelFamilies` declaration on its ONE models operation
-  (`claudexor_metadata.model_families_declaration`; two rows never combine): an older engine would
-  run it as a native id. Every send asks first (`route_health`, a continued review turn, a seat's
-  recovery resend, the sweep's same-key replay) and refuses typed before the POST:
-  `model_family_unsupported`, or `model_family_capability_unread` for a catalog unread, empty, or
-  whose models operation is duplicated or malformed (an unreadable answer is not kept, so the next
-  read asks the same engine again). A lookup that finds the accepted run (a retry's, the sweep's, a
-  seat's) sends nothing and asks nothing; a native model is never read or restricted. A raw
-  `claudexor::agy|cursor=…` API model is outside this contract and keeps its native reading.
+- `family_admission` — a selector only the engine resolves, `family/<key>` or (requested harness
+  Cursor only; elsewhere an ordinary id, engine INV-104) `context/<window>/<level id>`, needs its
+  declaration on the serving catalog's ONE models operation (`includeModelFamilies` /
+  `includeModelContexts`, `claudexor_metadata`; two rows never combine): an older engine would run
+  it as a native id. A window also needs `strictModel` in `runControlKeys` and on the request itself
+  (`model_context_not_strict`), so no fallback runs another. Every send asks first (`route_health`,
+  a continued review turn, a seat's recovery resend, the sweep's same-key replay) and refuses typed
+  before the POST: `model_{family,context}_unsupported`, or `…_capability_unread` for a catalog
+  unread, empty, or malformed (an unreadable answer is not kept, so the next read asks again). A
+  lookup that finds the accepted run sends nothing and asks nothing. When a new helper continuation
+  leaves a Cursor window, it clears inherited `strictModel` and names the successor model (`models: {}`
+  for the engine default). A retry replays the recorded body unchanged. This gate neither reads nor
+  restricts native models. A raw `claudexor::agy|cursor=…` API model keeps its native reading.
 
 An engine between the two floors serves read-only delegation and refuses mutating delegation.
 Keeping the marker floor separate preserves that serving read-only lane.

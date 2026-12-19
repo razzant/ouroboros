@@ -635,15 +635,16 @@ def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=Non
     # Requested-vs-applied model, the review lane's own record (``session_model_delta``,
     # AgentSessionReviewExecutor's too): compared only when BOTH are known — the engine writes
     # aliases ('sonnet' beside 'claude-opus-5'), so a mismatch is an advisory disclosure, never a
-    # failure of the run. A family selector stays the request beside the member and the observation.
+    # failure of the run. A family or context selector stays the request beside what was sent and the observation.
     from ouroboros.delegate_custody_usage import session_model_delta
-    from ouroboros.route_spec import is_model_family_selector
+    from ouroboros.route_spec import is_engine_model_selector
 
     requested_model = str(getattr(entry, "model", "") or "") if entry is not None else ""
-    if is_model_family_selector(requested_model):
+    requested_route = str(getattr(entry, "route_id", "") or "")  # the route it asked for, never a fallback's
+    if is_engine_model_selector(requested_route, requested_model):
         full["requested_model"] = requested_model
     if (delta := session_model_delta(requested_model, {**(full.get("observed_attempt") or {}), "model": full.get("model")},
-                                     exact=True)):
+                                     exact=True, harness=requested_route)):
         full["capability_delta"] = [delta]
     withheld = str(_delegate().custody.summary_of(detail).get("contentWithheld") or "")
     if withheld:

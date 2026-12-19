@@ -15,6 +15,7 @@ target (``claudexor@<engine>::source=model``) and carries neither field.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -184,6 +185,46 @@ def model_family_selector_error(model: Any) -> str:
     return f"names model {model!r}, which is not a family selector (family/<key> without whitespace)"
 
 
+# A context offer (``context/<window>/<model>``): Cursor's ``modelContexts`` selector, expanded by the engine to one
+# composed vendor id, its level staying in the model name; ``subagent_route_health.family_admission`` admits it. It is
+# engine vocabulary only on Cursor: on every other harness the same string is an ordinary manual id (engine INV-104),
+# so it is read from the harness a request NAMES, never from one a run fell back to.
+MODEL_CONTEXT_SELECTOR_PREFIX = "context/"
+_CONTEXT_SELECTOR_HARNESSES = frozenset({"cursor"})
+
+
+def is_model_context_selector(harness: Any, model: Any) -> bool:
+    """Whether the engine reads ``model``, requested on ``harness``, as a context offer (a malformed one included)."""
+    return (str(harness or "").strip().lower() in _CONTEXT_SELECTOR_HARNESSES and isinstance(model, str)
+            and model.lstrip(_ENGINE_WHITESPACE).startswith(MODEL_CONTEXT_SELECTOR_PREFIX))
+
+
+# The engine selector's window token (``model-context.ts``), not a token count.
+_CONTEXT_VALUE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def model_context_selector_error(harness: Any, model: Any) -> str:
+    """Validate the selector's form as in ``modelContextSelectorError``. Keep inner slashes in the model id;
+    the engine alone expands the vendor request. Other harnesses keep their ordinary manual ids."""
+    if not is_model_context_selector(harness, model):
+        return ""
+    from ouroboros.settings_scales import EFFORT_SCALE
+
+    rest = model[len(MODEL_CONTEXT_SELECTOR_PREFIX):]
+    window, slash, model_id = rest.partition("/")
+    key, _, level = model_id.rpartition("-")
+    if (slash and _CONTEXT_VALUE.fullmatch(window) and key and level in EFFORT_SCALE
+            and not any(token in EFFORT_SCALE for token in key.split("-"))
+            and not any(ch in _ENGINE_WHITESPACE or ch in "[]=," for ch in model)):
+        return ""
+    return f"names model {model!r}, which is not a context selector (context/<window>/<model>-<level>)"
+
+
+def is_engine_model_selector(harness: Any, model: Any) -> bool:
+    """A family, or on its harness a context offer: a selector the engine resolves, never a model that ran."""
+    return is_model_family_selector(model) or is_model_context_selector(harness, model)
+
+
 def harness_model_named_effort(harness: str, model: str) -> str:
     """THE detector: the tier a ``harness``'s model slug encodes (a trailing ``-fast``
     stripped), '' for every other harness or slug. A raw Claudexor API model keeps this reading
@@ -255,8 +296,12 @@ __all__ = [
     "api_model_named_effort",
     "compound_session_effort",
     "harness_model_named_effort",
+    "is_engine_model_selector",
+    "is_model_context_selector",
     "is_model_family_selector",
+    "MODEL_CONTEXT_SELECTOR_PREFIX",
     "MODEL_FAMILY_SELECTOR_PREFIX",
+    "model_context_selector_error",
     "model_family_selector_error",
     "model_named_effort",
     "ROUTE_KIND_AGENT_SESSION",

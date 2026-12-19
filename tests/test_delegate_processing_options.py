@@ -649,6 +649,28 @@ def _identity_payload(monkeypatch, requested, attempt):
     return full
 
 
+@pytest.mark.parametrize("has_run_dir", [True, False], ids=["missing-file", "managed-no-run-dir"])
+def test_cursor_helper_terminal_keeps_the_window_requested_when_telemetry_is_missing(tmp_path, has_run_dir):
+    from ouroboros.delegate_custody import RunCustody
+    from ouroboros.subagents import DelegatedRunShape
+    from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_SELECTOR
+
+    entry = RunCustody(run_id="run-cursor", task_id="cursor-window", route_id="cursor",
+                       model=CURSOR_CONTEXT_SELECTOR, mode="ask")
+    detail = _terminal_detail("done", model=CURSOR_CONTEXT_SELECTOR)
+    if has_run_dir:
+        detail["summary"]["runDir"] = str(tmp_path)
+
+    full, ok, _note = resolved_terminal_payload(
+        entry.run_id, detail, DelegatedRunShape("readonly", "ask", "envelope", False), entry=entry)
+
+    assert ok and full["primary_output"]["text"] == "done"
+    assert full["requested_model"] == CURSOR_CONTEXT_SELECTOR
+    assert full["model"] == "" and full["observed_attempt"] == {}
+    assert "capability_delta" not in full
+
+
 _NEON = {"harness_id": "agy", "requested_model": "family/gemini-4-neon"}
 
 

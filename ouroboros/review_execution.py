@@ -68,7 +68,8 @@ from ouroboros.review_session_custody import (
 )
 from ouroboros.review_session_preparation import (
     effective_route_carries_schema, prepare_review_session_request, prepare_review_transfer,
-    render_review_session_prompt, review_poll_window, review_rejoin_prompt, sent_review_output_schema, staged_start_options,
+    render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
+    sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
@@ -668,7 +669,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     from ouroboros.delegate_pending import store_facts
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, final_attempt_facts
     from ouroboros.remote_deadline import start_proven_unrun
-    from ouroboros.subagents import delegated_run_shape, family_admission, family_refusal_detail
+    from ouroboros.subagents import delegated_run_shape
     from ouroboros.usage_accounting import current_usage_scope
     from ouroboros.review_checking import bind_checking_thread, session_checking, terminal_seat_evidence
     task_id, surface, slot_id, timeout_sec, logical_key_extra, output_schema, \
@@ -730,11 +731,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
         if use_thread and shape.investigation and not run_id:
             from ouroboros.review_thread_continuity import require_delegated_review_threads
             require_delegated_review_threads(gateway)
-        if not recovering and not run_id and not (use_thread and thread_id):
-            _require_route_headroom(gateway, route, shape)
-        elif not run_id and (unadmitted := family_admission(gateway, route.model)):  # a turn or a recovery resend too
-            raise ReviewRouteUnavailable(f"delegated review route unavailable: {unadmitted}. "
-                                         f"{family_refusal_detail(unadmitted)}", code=unadmitted)
+        admitted_context = None if run_id else review_route_capabilities(
+            gateway, route, shape, run_request, check_headroom=not (recovering or use_thread and thread_id))
         if not recovering:
             from ouroboros.delegate_registration_policy import minted_root, resolve_for_start
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
@@ -766,7 +764,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 thread_id=thread_id, schema_asked=schema_asked,
                 shape=shape, execution=checking.get("execution"), instructions=checking.get("instructions", ""),
                 input_limit=(getattr(gateway, "ask_input_limits", lambda: {})() or {}).get(route.route_id),
-                source_root=custody_drive, delivery_facts=delivery_facts, gateway=gateway)
+                source_root=custody_drive, delivery_facts=delivery_facts, gateway=gateway, admitted_context=admitted_context)
         if not run_id:
             refuse_budget_pausing_send(invocation, launch_source.task_id, generation_end, custody_drive)
             transfer = None if recovering else staging.enter_context(
@@ -956,28 +954,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 gateway.close()
 
 
-def _require_route_headroom(gateway: Any, route: Any, shape: Any) -> None:
-    """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
-    typed, never a silent fallback onto metered API spend."""
-    from ouroboros.gateways.claudexor import WINDOW_EXHAUSTED_CODES, ClaudexorSubscriptionWindowExhausted
-    from ouroboros.subagents import family_refusal_detail, route_health
-
-    unavailable, reset_at = route_health(gateway, route.route_id, shape, route_model=route.model,
-                                         pinned_profile=str(getattr(route, "profile_id", "") or ""), for_dispatch=True)
-    if unavailable in WINDOW_EXHAUSTED_CODES or reset_at:
-        from ouroboros.subscription_census import note_limit_failure
-        note_limit_failure(unavailable or "subscription_window_exhausted")  # a seat refused on a spent window: read again
-        raise ClaudexorSubscriptionWindowExhausted(
-            "delegated review route subscription window is exhausted"
-            + (f" (resets {reset_at})" if reset_at else "")
-            + "; this slot fails typed — never a silent fallback onto metered API spend",
-            reset_at=reset_at, code=(unavailable or "subscription_window_exhausted"))
-    if unavailable:
-        detail = family_refusal_detail(unavailable)
-        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}"
-                                     + (f". {detail}" if detail else ""), code=unavailable)
-
-
 def _session_thread_receipt(gateway: Any, thread_id: str, run_id: str, turn_id: str, route: Any,
                             observed: Dict[str, Any], *, continued: bool,
                             run_names: Any = ()) -> Tuple[Dict[str, Any], str, str]:
@@ -1147,7 +1123,8 @@ def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, 
 
         parsed_target = parse_subagent_harness(session_target)
         slot_model = str(getattr(parsed_target, "model", "") or "")
-    if (delta := session_model_delta(slot_model, {**(facts.get("observed_attempt") or {}), "model": facts["model"]})):
+    if (delta := session_model_delta(slot_model, {**(facts.get("observed_attempt") or {}), "model": facts["model"]},
+                                     harness=facts.get("route_id"))):  # the seat's requested route reads its model
         deltas.append(delta)
     return deltas
 

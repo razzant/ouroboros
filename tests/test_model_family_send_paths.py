@@ -1,22 +1,28 @@
-"""Every real send of a ``family/<key>`` model asks the serving engine first (owner decision 2026-12-03).
+"""Model-family and Cursor context selectors on actual delegated and review send paths.
 
-``test_model_family_dispatch`` covers a fresh ``delegate_start``; this file follows the other sends as they are
-actually invoked: a malformed catalog (unread, not unsupported), ``retry_of`` and the recovery sweep's same-key
-replay after the engine changed under the recorded request, ``continue_from``, a review seat's recovery resend and
-a plan-review seat. A lookup that finds the accepted run is not a send and asks nothing. Engines are in-process
-stand-ins from ``_delegated_transport_shared`` (its store engine speaks the real gateway's wire); nothing reaches an engine, account or provider.
+Fresh starts, continuation and recovery replays require a declaration from the serving
+engine. Cursor context offers also require strict model selection; a context-like
+string on another harness is native. Lookup of an accepted run is not a new send.
+All engines are in-process doubles; nothing reaches a real engine or provider.
 """
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from ouroboros import delegate_custody as custody
 from tests._delegated_transport_shared import (  # noqa: F401 - autouse transport fixture
+    CURSOR_CONTEXT_CATALOG as DECLARED,
+    CURSOR_CONTEXT_NATIVE as NATIVE,
+    CURSOR_CONTEXT_SELECTOR as WINDOW,
+    LOOKUPS,
     NEWER,
     OLDER,
+    UNREAD,
+    Engine as _LookupEngine,
     FamilyEngine as _Engine,
     StoreEngine as _StoreEngine,
     _delegating_ctx,
@@ -176,9 +182,10 @@ class _ContinuingEngine(_Engine):
         self.run_id, self.starts = run_id, calls
 
     def agent_capabilities(self, **_kw):
-        return {"runControlKeys": ["continueFrom"], "harnesses": [{
-            "id": "some-route", "enabled": True, "status": "ok",
-            "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]}
+        return {"runControlKeys": ["continueFrom", "strictModel"], "harnesses": [{
+            "id": harness, "enabled": True, "status": "ok",
+            "accessProfilesSupported": ["readonly", "workspace_write", "full"]}
+            for harness in ("some-route", "cursor", "claude")]}
     def register_project(self, root): return "prj-new"
     def remove_project(self, project_id): return {}
     def ensure_full_access(self, root): return {}
@@ -187,13 +194,13 @@ class _ContinuingEngine(_Engine):
         return {"runId": self.run_id, "runDir": f"/tmp/{self.run_id}"}
 
 
-def _exact_start(tmp_path, monkeypatch, catalog, run_id, **spec):
+def _exact_start(tmp_path, monkeypatch, catalog, run_id, *, target="some-route=family/neon:low", **spec):
     import ouroboros.tools.delegate as delegate
     from ouroboros import subagent_runtime, subagents
     from ouroboros.gateways import claudexor as gw
 
     calls = []
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=family/neon:low")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", target)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snap_root"))
     monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _ContinuingEngine(catalog, run_id, calls))
     monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
@@ -217,6 +224,36 @@ def test_continue_from_sends_a_family_only_to_an_engine_that_declares_it(tmp_pat
     calls, payload = _exact_start(tmp_path, monkeypatch, NEWER, "run-next", continue_from="run-first")
     assert payload["status"] == "started", payload
     assert (calls[-1]["continueFrom"], calls[-1]["model"], calls[-1]["effort"]) == ("run-first", "family/neon", "low")
+
+
+@pytest.mark.parametrize("target,harness,routing", [
+    pytest.param("cursor:low", "cursor", {"models": {}, "strictModel": False, "effort": "low"}, id="engine-default"),
+    pytest.param("cursor=auto:low", "cursor", {"model": "auto", "strictModel": False, "effort": "low"}, id="explicit-auto"),
+    pytest.param("claude:low", "claude", {"models": {}, "strictModel": False, "effort": "low"}, id="other-harness-default"),
+    pytest.param("claude=another-model:low", "claude", {"model": "another-model", "strictModel": False, "effort": "low"},
+                 id="other-harness-pinned"),
+    pytest.param(f"cursor={WINDOW}", "cursor", {"model": WINDOW, "strictModel": True, "effort": "xhigh"},
+                 id="same-window"),
+    pytest.param(f"cursor={WINDOW.replace('/1m/', '/300k/')}", "cursor", {
+        "model": WINDOW.replace("/1m/", "/300k/"), "strictModel": True, "effort": "xhigh"}, id="different-window"),
+])
+def test_continue_from_a_chosen_window_sends_the_successors_routing(tmp_path, monkeypatch, target, harness, routing):
+    first_calls, first = _exact_start(tmp_path, monkeypatch, DECLARED, "run-first", target=f"cursor={WINDOW}")
+    assert first["status"] == "started", first
+    assert _model_routing(first_calls[0]) == {"model": WINDOW, "effort": "xhigh", "strictModel": True}
+    assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-first", "task_id": "t-nanny",
+                                                    "route": "cursor", "state": "failed"})
+    calls, successor = _exact_start(tmp_path, monkeypatch, DECLARED, "run-next", target=target,
+                                    continue_from="run-first")
+    assert successor["status"] == "started", successor
+    [sent] = calls
+    assert (sent["continueFrom"], sent["harnesses"], sent["primaryHarness"]) == ("run-first", [harness], harness)
+    assert _model_routing(sent) == routing
+    assert custody.invocation_record(tmp_path, successor["invocation_id"])["request"] == sent
+
+
+def _model_routing(body):
+    return {key: body[key] for key in ("model", "models", "strictModel", "effort", "efforts") if key in body}
 
 
 def _declare(fake_route, monkeypatch, catalog):
@@ -267,3 +304,266 @@ def test_a_plan_review_seat_is_refused_before_its_first_thread_send(tmp_path, fa
                                      invocation=invocation)
     assert refused.value.code == "model_family_unsupported"
     assert [request for engine in fake_route.instances for request in engine.start_requests] == []
+
+
+@pytest.mark.parametrize("strict,accepted", [(False, False), (True, False), (False, True)],
+                         ids=["non-strict-miss", "strict-miss", "found-legacy"])
+def test_a_cursor_review_recovery_looks_up_before_admitting_the_exact_replay(tmp_path, monkeypatch, strict, accepted):
+    """A legacy body is lookup-only; a previously accepted run remains readable on an older engine."""
+    from ouroboros import claudexor_daemon
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    class _ReviewStore(_LookupEngine):
+        def __call__(self, request):
+            path = request.url.path
+            if request.method == "POST" and path in ("/v2/runs/lookup", "/v2/runs"):
+                wire.append((path, request.headers["Idempotency-Key"], request.read()))
+            if path == "/v2/operations":
+                return httpx.Response(200, json={"operations": LOOKUPS + (OLDER if accepted else DECLARED)})
+            if path == "/v2/agent-capabilities":
+                controls.append(path)
+                return httpx.Response(200, json={"runControlKeys": [] if accepted else ["strictModel"],
+                    "harnesses": [{"id": "cursor", "enabled": True, "status": "ok",
+                                   "accessProfilesSupported": ["readonly"]}]})
+            return super().__call__(request)
+
+        def _detail(self, job):
+            detail = super()._detail(job)
+            detail["summary"]["state"] = "succeeded"
+            detail["primaryOutput"] = {"text": "[]", "bytes": 2, "truncated": False}
+            return detail
+
+    wire, controls = [], []
+    engine = _ReviewStore(tmp_path)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", engine.gateway)
+    token = "inv-review-window"
+    request = {"prompt": "review this", "instructions": "stored\nreview instructions — preserve the body",
+               "authPreference": "subscription", "mode": "ask", "access": "readonly",
+               "scope": {"kind": "project", "root": "/tmp/fake-repo"},
+               "harnesses": ["cursor"], "primaryHarness": "cursor", "maxSeconds": 23,
+               "credentialProfileId": "cursor-profile", "model": WINDOW, "effort": "xhigh"}
+    if strict:
+        request["strictModel"] = True
+    assert custody.record_start_requested(tmp_path, run_id="", task_id="t-b", invocation_id=token,
+                                          idempotency_key=token, request=request, route="cursor", project_id="",
+                                          project_owned=False, daemon_store_id=engine.store, surface="scope_review",
+                                          store_identity_unproven=False, slot_id="scope_slot_1", max_seconds=23)
+    if accepted:
+        engine.accept(token, request, state="succeeded")
+    state = {"pending_invocation_id": token}
+    if not (strict or accepted):
+        with pytest.raises(ReviewRouteUnavailable) as refused:
+            _run_session_directly(tmp_path, retry_state=state)
+        assert refused.value.code == "model_context_not_strict"
+        assert state == {"pending_invocation_id": token}
+    else:
+        facts = _run_session_directly(tmp_path, retry_state=state)
+        assert (facts["run_id"], facts["text"], facts["idempotent_recovery"], state) == ("run-1", "[]", True, {})
+
+    lookup_path, lookup_key, lookup_bytes = wire[0]
+    assert (lookup_path, lookup_key, json.loads(lookup_bytes)) == ("/v2/runs/lookup", token, request)
+    assert wire[1:] == ([("/v2/runs", token, lookup_bytes)] if strict else [])
+    assert controls == (["/v2/agent-capabilities"] if strict else [])
+    record = custody.invocation_record(tmp_path, token)
+    assert record["state"] == ("started" if strict or accepted else "pending")
+    assert record["request"] == request
+
+
+class _WindowEngine(_Engine):
+    """``keys``: its ``runControlKeys`` as served; ``None`` leaves the field out."""
+
+    def __init__(self, catalog, keys=("strictModel",), route_id="cursor"):
+        super().__init__(catalog, route_id=route_id)
+        self.keys = list(keys) if isinstance(keys, tuple) else keys
+
+    def agent_capabilities(self):
+        served = super().agent_capabilities()
+        return served if self.keys is None else {**served, "runControlKeys": self.keys}
+
+
+def test_a_chosen_window_is_sent_verbatim_and_strict_at_its_own_level(tmp_path, monkeypatch):
+    engine = _WindowEngine(DECLARED)
+    payload = _start(tmp_path, monkeypatch, f"cursor={WINDOW}", engine)
+    assert payload["status"] == "started", payload
+    [sent] = engine.starts
+    assert (sent["model"], sent["effort"], sent["strictModel"]) == (WINDOW, "xhigh", True), sent
+    assert engine.reads == 1
+
+
+@pytest.mark.parametrize("catalog,keys,reason", [
+    (NEWER, ("strictModel",), "model_context_unsupported"),  # families, no context offers
+    (OLDER, ("strictModel",), "model_context_unsupported"),
+    (UNREAD, ("strictModel",), "model_context_capability_unread"),
+    (DECLARED, ("continueFrom",), "model_context_unsupported"),  # offers listed, the model not kept strict
+    (DECLARED, ["strictModel", None], "model_context_capability_unread"),  # proves neither support nor its absence
+    (DECLARED, "strictModel", "model_context_capability_unread"),
+    (DECLARED, None, "model_context_capability_unread"),
+])
+def test_an_engine_unable_to_run_a_window_as_chosen_is_never_sent_one(tmp_path, monkeypatch, catalog, keys, reason):
+    engine = _WindowEngine(catalog, keys=keys)
+    payload = _start(tmp_path, monkeypatch, f"cursor={WINDOW}", engine)
+    outcome = (payload["status"], payload.get("reason"), payload.get("definitely_unrun"), engine.starts)
+    assert outcome == ("refused", reason, True, []), payload
+    assert "Default under Context" in payload["detail"], payload
+
+
+@pytest.mark.parametrize("harness", ["claude", "agy"])
+@pytest.mark.parametrize("catalog", [UNREAD, OLDER])
+def test_a_context_string_on_another_harness_is_an_ordinary_model_on_any_engine(tmp_path, monkeypatch, harness, catalog):
+    engine = _WindowEngine(catalog, keys=None, route_id=harness)
+    payload = _start(tmp_path, monkeypatch, f"{harness}=context/foo", engine)
+    assert payload["status"] == "started", payload
+    [sent] = engine.starts
+    assert sent["model"] == "context/foo" and "strictModel" not in sent, sent
+    assert engine.reads == 0, "an ordinary model never reads a declaration"
+
+
+def test_admission_reads_the_harness_named_by_its_caller_or_its_request():
+    from ouroboros.subagent_route_health import family_admission
+
+    engine = _WindowEngine(UNREAD, keys=None)
+    strict = {"primaryHarness": "cursor", "harnesses": ["cursor"], "model": WINDOW, "strictModel": True}
+    assert family_admission(engine, WINDOW, harness="claude") == ""
+    assert family_admission(engine, WINDOW, {**strict, "primaryHarness": "claude", "harnesses": ["claude"]}) == ""
+    assert engine.reads == 0
+    assert family_admission(engine, WINDOW, {**strict, "strictModel": False}) == "model_context_not_strict"
+    assert family_admission(engine, WINDOW, {**strict, "primaryHarness": "claude", "harnesses": ["claude", "cursor"],
+                                             "strictModel": None}) == "model_context_not_strict", "any harness it may reach"
+    assert engine.reads == 0, "a body that could run the window as another model is refused before any read"
+    assert family_admission(_WindowEngine(DECLARED), WINDOW, strict) == ""
+    assert family_admission(_WindowEngine(DECLARED), WINDOW, harness="cursor") == ""
+
+
+class _ContextStore(_StoreEngine):
+    """The store-identity engine (its real gateway's wire) serving a context declaration and run controls."""
+
+    contexts, keys = True, ["strictModel"]
+
+    def __call__(self, request):
+        if request.url.path == "/v2/operations":
+            return httpx.Response(200, json={"operations": DECLARED if self.contexts else NEWER})
+        if request.url.path == "/v2/agent-capabilities":
+            return httpx.Response(200, json={"runControlKeys": self.keys, "harnesses": [
+                {"id": harness, "enabled": True, "status": "ok", "accessProfilesSupported": ["readonly"]}
+                for harness in ("cursor", "claude")]})
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("harness,strict,contexts,keys,reason", [
+    ("cursor", True, True, ["strictModel"], ""),
+    ("cursor", True, False, ["strictModel"], "model_context_unsupported"),
+    ("cursor", True, True, ["strictModel", 1], "model_context_capability_unread"),
+    ("cursor", False, True, ["strictModel"], "model_context_not_strict"),  # recorded before strictness rode it
+    ("claude", False, False, None, ""),  # an ordinary model id: replayed as recorded
+])
+def test_the_recovery_sweep_replays_a_window_only_strict_on_an_engine_that_still_runs_it(
+        tmp_path, harness, strict, contexts, keys, reason):
+    model = WINDOW if harness == "cursor" else "context/foo"
+    request = {"prompt": "summarize", "mode": "ask", "access": "readonly", "harnesses": [harness],
+               "primaryHarness": harness, "model": model, "effort": "xhigh", **({"strictModel": True} if strict else {})}
+    assert custody.record_start_requested(tmp_path, run_id="", task_id="t-gone", invocation_id="inv-window",
+                                          idempotency_key="k", request=request, route=harness, project_id="",
+                                          project_owned=False, daemon_store_id="store-a",
+                                          store_identity_unproven=False)
+    engine = _ContextStore(tmp_path)
+    engine.contexts, engine.keys = contexts, keys
+    outcomes = custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=engine.gateway,
+                                               replay_pending=lambda: True)
+    if not reason:
+        assert [(key, body) for key, _store, _opted, body in engine.posts] == [("inv-window", request)], "verbatim"
+        return
+    outcome, = [row for row in outcomes if row.get("invocation_id") == "inv-window"]
+    assert (outcome["action"], outcome["reason"]) == ("invocation_retained", reason), outcome
+    assert engine.posts == [] and custody.invocation_record(tmp_path, "inv-window")["state"] == "pending"
+
+
+class _Capabilities:
+    engine_version = "6.7.0"
+
+    def __init__(self, keys=None, fail=False, *, catalog=DECLARED):
+        self.keys, self.fail = keys, fail
+        self.catalog, self.reads = catalog, []
+
+    def operations(self):
+        self.reads.append("operations")
+        return self.catalog
+
+    def agent_capabilities(self, **_kw):
+        self.reads.append("controls")
+        if self.fail:
+            raise RuntimeError("capabilities refused")
+        return {"runControlKeys": self.keys, "harnesses": []} if self.keys is not None else {"harnesses": []}
+
+
+@pytest.fixture
+def _ttl(monkeypatch):
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "default")
+
+
+def _seat(gateway, route_id="cursor", model=WINDOW):
+    from ouroboros.review_session_preparation import prepare_review_session_request
+
+    invocation = SimpleNamespace(timeout_sec=60, instructions="review", use_thread=False, output_schema=None,
+                                 thread_id="", access="readonly", source_delivery={}, task_id="t-1")
+    route = SimpleNamespace(route_id=route_id, model=model, effort="", profile_id="")
+    return prepare_review_session_request(invocation, route, prompt="review diff", root="/repo", thread_id="",
+                                          schema_asked=False, delivery_facts={}, gateway=gateway)
+
+
+@pytest.mark.usefixtures("_ttl")
+def test_a_review_seat_sends_a_window_strict_or_not_at_all():
+    gateway = _Capabilities(["strictModel"])
+    request = _seat(gateway)
+    assert (request["primaryHarness"], request["model"], request["strictModel"]) == ("cursor", WINDOW, True)
+    assert gateway.reads == ["controls", "operations"]
+    older = _Capabilities(["promptCacheTtl"], catalog=OLDER)
+    ordinary = _seat(older, route_id="claude", model="context/foo")
+    assert ordinary["model"] == "context/foo" and "strictModel" not in ordinary, "elsewhere an ordinary pin"
+    assert older.reads == ["controls"]
+
+
+@pytest.mark.parametrize("options,code", [
+    ({"keys": ["promptCacheTtl"]}, "model_context_unsupported"),
+    ({"keys": ["strictModel"], "catalog": OLDER}, "model_context_unsupported"),
+    ({"keys": ["strictModel", None]}, "model_context_capability_unread"),
+    ({"keys": "strictModel"}, "model_context_capability_unread"),
+    ({"keys": None}, "model_context_capability_unread"),
+    ({"fail": True}, "model_context_capability_unread"),
+    (None, "model_context_capability_unread"),
+])
+def test_direct_review_preparation_refuses_unproven_context_offers(options, code):
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    gateway = _Capabilities(**options) if options is not None else None
+    with pytest.raises(ReviewRouteUnavailable) as refused:
+        _seat(gateway)
+    assert refused.value.code == code and "Default under Context" in str(refused.value)
+    if gateway is not None:
+        assert gateway.reads == ["controls", "operations"]
+
+
+def test_a_window_runs_identity_is_read_on_its_requested_harness():
+    from ouroboros.delegate_custody_usage import session_model_delta
+    from ouroboros.gateways.claudexor_identity import submitted_model_argument
+
+    label = "Gemini 4 Neon 1M Extra High"
+    attempt = {"model": label, "requested_model": WINDOW, "submitted_model": NATIVE}
+    for reported in (label, "Gemini 4 Neon 300K Extra High"):
+        delta = session_model_delta(WINDOW, {**attempt, "model": reported}, harness="cursor")
+        assert delta["reason"] == "context_native_differs"
+        assert (delta["submitted"], delta["effective"]) == (f"model {NATIVE}", f"model {reported}")
+        assert "could not be verified" in delta["note"]
+    assert session_model_delta(WINDOW, {**attempt, "observed_model_catalog_match": {"id": NATIVE}}, harness="cursor") is None
+    assert session_model_delta(WINDOW, {**attempt, "requested_model": "auto"}, harness="cursor")["reason"] == (
+        "context_request_differs")
+    assert session_model_delta(WINDOW, {"model": label, "requested_model": WINDOW}, harness="cursor")["reason"] == (
+        "context_native_not_recorded")
+    # The same string asked of Claude is its own model: compared as any native request is.
+    assert session_model_delta("context/foo", {"model": "context/foo"}, harness="claude") is None
+    assert session_model_delta("context/foo", {"model": "other"}, harness="claude")["reason"] == (
+        "session_route_resolves_its_own_model")
+    cursor = {"harness_id": "cursor", "processing": {"submittedNative": NATIVE}}
+    assert submitted_model_argument(cursor) == NATIVE
+    assert submitted_model_argument({**cursor, "processing": {"submittedNative": WINDOW}}) == "", "a selector, not a sent id"
+    assert submitted_model_argument({"harness_id": "agy", "processing": {"submittedNative": "context/foo"}}) == (
+        "context/foo"), "on Antigravity the string is the native id it sent"

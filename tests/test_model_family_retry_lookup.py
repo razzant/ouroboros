@@ -20,6 +20,8 @@ from ouroboros import delegate_custody as c
 from ouroboros.gateways import claudexor as cx
 from ouroboros.gateways import claudexor_metadata as metadata
 from tests._delegated_transport_shared import (  # noqa: F401 - autouse transport fixture
+    CURSOR_CONTEXT_CATALOG as DECLARED,
+    CURSOR_CONTEXT_SELECTOR as WINDOW,
     LOOKUPS,
     NEWER,
     OLDER,
@@ -36,7 +38,8 @@ from tests._review_session_route_shared import fake_route as __fake_route
 
 fake_route = __fake_route  # requested by name below
 _MALFORMED_MODELS = [{"method": "GET", "path": "/v2/harnesses/:id/models", "parameters": "view=accounts"}]
-_CATALOGS = {"newer": LOOKUPS + NEWER, "older": LOOKUPS + OLDER, "malformed": LOOKUPS + _MALFORMED_MODELS}
+_CATALOGS = {"newer": LOOKUPS + NEWER, "older": LOOKUPS + OLDER, "malformed": LOOKUPS + _MALFORMED_MODELS,
+             "context": LOOKUPS + DECLARED}
 
 
 class _FamilyEngine(Engine):
@@ -45,6 +48,10 @@ class _FamilyEngine(Engine):
     catalog = "newer"
 
     def __call__(self, request):
+        if self.catalog == "context" and request.url.path == "/v2/agent-capabilities":
+            self.paths.append((request.method, request.url.path))
+            return httpx.Response(200, json={"runControlKeys": ["strictModel"], "harnesses": [
+                {"id": "cursor", "enabled": True, "accessProfilesSupported": ["readonly"]}]})
         if request.url.path != "/v2/operations":
             return super().__call__(request)
         self.paths.append((request.method, request.url.path))
@@ -69,9 +76,9 @@ def asked(monkeypatch):
 
     calls, real = [], subagent_route_health.family_admission
 
-    def spy(gateway, model):
+    def spy(gateway, model, *rest, **named):
         calls.append(model)
-        return real(gateway, model)
+        return real(gateway, model, *rest, **named)
     monkeypatch.setattr(subagent_route_health, "family_admission", spy)
     monkeypatch.setattr(subagents, "family_admission", spy)
     return calls
@@ -160,6 +167,36 @@ def test_a_retry_the_lookup_cannot_find_replays_the_recorded_body_under_its_key_
     assert (key, store, body) == (token, "store-a", recorded) and body == first_body, "the exact body under its key"
     assert (body["model"], body["effort"], asked) == ("family/neon", "low", ["family/neon"])
     assert [key for _kind, key, _body in engine.lookups] == [token], "looked up before the replay"
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["lookup-miss", "accepted"])
+def test_explicit_retry_of_non_strict_cursor_window_is_lookup_only_even_when_supported(
+        tmp_path, monkeypatch, asked, accepted):
+    engine = _FamilyEngine(tmp_path)
+    engine.serve("context")  # the engine would accept a strict window and supports lookup in this store
+    monkeypatch.setattr(cx, "ClaudexorGateway", lambda *_a, **_k: engine.gateway())
+    registry, token = _delegate_registry(tmp_path, monkeypatch), "inv-old-window"
+    request = {"prompt": "Summarize.", "instructions": "Read only.", "authPreference": "subscription",
+               "mode": "ask", "access": "readonly", "scope": {"kind": "project", "root": str(tmp_path)},
+               "harnesses": ["cursor"], "primaryHarness": "cursor", "model": WINDOW, "effort": "xhigh"}
+    assert c.record_start_requested(tmp_path, run_id="", task_id="t-family", invocation_id=token,
+                                    idempotency_key=token, request=request, route="cursor", project_id="prj-existing",
+                                    project_owned=False, daemon_store_id=engine.store, store_identity_unproven=False)
+    if accepted:
+        engine.accept(token, request)  # the original wire send was accepted but its reply never reached this process
+    payload = _start(registry, retry_of=token)
+    record = c.invocation_record(tmp_path, token)
+    if accepted:
+        assert (payload["status"], payload["run_id"], payload["recovered_without_start"]) == ("started", "run-1", True)
+        assert record["state"] == "started" and not asked
+        assert ("GET", "/v2/agent-capabilities") not in engine.paths
+    else:
+        assert (payload["status"], payload["reason"], payload["pending_invocation_id"]) == (
+            "refused", "model_context_not_strict", token), payload
+        assert "stays pending and its outcome unknown" in payload["detail"]
+        assert "before starting another run" in payload["detail"]
+        assert record["state"] == "pending" and asked == [WINDOW]
+    assert engine.lookups == [("run", token, request)] and not engine.creates
 
 
 @pytest.mark.parametrize("catalog", ["older", "malformed"])

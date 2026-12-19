@@ -148,6 +148,7 @@
         "stateKey": "fallbackModel"
       }
     ],
+    "nativeSessionAccountScope": "owned",
     "providerFields": [
       {
         "group": "primary",

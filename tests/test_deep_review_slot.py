@@ -1117,3 +1117,32 @@ def test_a_family_session_row_never_reports_its_selector_as_the_model_that_ran(r
     assert usage.get("resolved_model", "") == reported
     assert f"model={shown}," in text and f"(model {shown})" in text
     assert "model=family/" not in text and "model=agy=family/" not in text
+
+
+@pytest.mark.parametrize("has_run_dir", [True, False], ids=["missing-file", "managed-no-run-dir"])
+def test_cursor_deep_review_reports_an_unobserved_window_as_unreported(
+        review_repo, review_drive, monkeypatch, fake_route, has_run_dir):
+    from ouroboros import claudexor_daemon
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_CATALOG, CURSOR_CONTEXT_SELECTOR
+
+    target = f"cursor={CURSOR_CONTEXT_SELECTOR}"
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", fake_route)
+    monkeypatch.setattr(fake_route, "operations", lambda self, **_kw: CURSOR_CONTEXT_CATALOG, raising=False)
+    monkeypatch.setattr(fake_route, "agent_capabilities", lambda self: {
+        "harnesses": [{**fake_route.catalog_entry, "id": "cursor"}], "runControlKeys": ["strictModel"],
+    })
+    fake_route.run_dir = None  # Do not let the double write any final-attempt telemetry.
+    fake_route.detail = _terminal_detail(_REPORT, model=CURSOR_CONTEXT_SELECTOR)
+    if has_run_dir:
+        fake_route.detail["summary"]["runDir"] = str(review_drive / "run-without-telemetry")
+
+    row = _row("agent_session", target, session_target=target, access="readonly")
+    text, usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
+                                       task_id="dsr-cursor-window", slot=row)
+
+    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    assert (body["primaryHarness"], body["model"], body["strictModel"]) == ("cursor", CURSOR_CONTEXT_SELECTOR, True)
+    assert text.endswith(_REPORT) and usage["delegated_run_id"] == "run-1"
+    assert usage["observed_attempt"] == {} and usage["resolved_model"] == ""
+    assert "model=unreported," in text and f"agent session {target} (model unreported)" in text
+    assert f"model={target}" not in text and f"model={CURSOR_CONTEXT_SELECTOR}" not in text

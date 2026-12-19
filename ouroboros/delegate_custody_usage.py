@@ -264,49 +264,73 @@ def model_identity_delta(requested: str, applied: str) -> Dict[str, Any]:
                     "not compared. A disclosure, not a failure."}
 
 
+# Each selector request's four records (``session_model_delta``): its reason code and note, by what the selector names.
+_SELECTOR_DELTAS = {
+    "family": {
+        "request_differs": ("family_request_differs", "The final attempt asked for another model, not this family; "
+                            "its model is not credited to the family. A disclosure, not a failure."),
+        "request_unknown": ("family_request_not_recorded", "The final attempt did not record what it asked for, so "
+                            "whether it ran this family was not checked. A disclosure, not a failure."),
+        "sent_unknown": ("family_member_not_recorded", "The engine did not record which listed member of the family "
+                         "it sent, so whether this model is one of them was not checked. A disclosure, not a failure."),
+        "sent_differs": ("family_member_differs", "The engine recorded sending this member of the family and the "
+                         "session named a different model; why (an alias, a substitution) was not established. "
+                         "A disclosure, not a failure."),
+    },
+    "context": {
+        "request_differs": ("context_request_differs", "The final attempt asked for another model, not this context "
+                            "window; its model is not credited to the window. A disclosure, not a failure."),
+        "request_unknown": ("context_request_not_recorded", "The final attempt did not record what it asked for, so "
+                            "whether it ran this context window was not checked. A disclosure, not a failure."),
+        "sent_unknown": ("context_native_not_recorded", "The engine did not record the model id it sent for this "
+                         "context window, so whether this model is that one was not checked. A disclosure, not a "
+                         "failure."),
+        "sent_differs": ("context_native_differs", "The session reported a different label from the model id sent. "
+                         "It may be a display name. The requested window could not be verified from the label alone."),
+    },
+}
+
+
 def session_model_delta(requested: str, attempt: Dict[str, Any] | None, *,
-                        exact: bool = False) -> Dict[str, Any] | None:
+                        exact: bool = False, harness: str = "") -> Dict[str, Any] | None:
     """The one model identity record of a delegated session (a review seat's, a delegate run's): the request
     against this run's final ``attempt`` (``final_attempt_facts``). A native request compares the observed model,
     normalized unless ``exact`` (the delegate run's literal reading). A ``family/<key>`` selector is never compared
     with an observation: the engine chose a member, so the member it recorded sending
     (``claudexor_identity.submitted_model_argument``) is compared with the observed model or, where the engine
     validated it for this attempt, that label's catalog id, and only for an attempt whose own ``requested_model`` is
-    the selector (a fallback names its own). The selector, the member and the raw observed label stay three separate
-    facts; an unrecorded member or request stays unknown, never assumed."""
+    the selector (a fallback names its own). A ``context/<window>/<model>`` offer on the requested ``harness``
+    (never a fallback's; elsewhere it is an ordinary id) is read the same way, the native
+    id the engine recorded sending standing for the member; no label is mapped to a window. The selector, what was
+    sent and the raw observed label stay three separate facts; an unrecorded one stays unknown, never assumed."""
     from ouroboros.provider_models import normalize_model_identity
-    from ouroboros.route_spec import is_model_family_selector
+    from ouroboros.route_spec import is_engine_model_selector, is_model_family_selector
 
     attempt = attempt if isinstance(attempt, dict) else {}
     applied = str(attempt.get("model") or "")
     same = (lambda a, b: a == b) if exact else (lambda a, b: normalize_model_identity(a) == normalize_model_identity(b))
-    if not is_model_family_selector(requested):
+    if not is_engine_model_selector(harness, requested):
         return model_identity_delta(requested, applied) if requested and applied and not same(requested, applied) else None
     if not applied:
         return None
+    words = _SELECTOR_DELTAS["family" if is_model_family_selector(requested) else "context"]
+
+    def record(case: str, *, sent: str = "", asked: str = "") -> Dict[str, Any]:
+        return {"kind": "capability_delta", "requested": f"model {requested}",
+                **({"submitted": f"model {sent}"} if sent else {}), "effective": f"model {applied}",
+                **({"attempt_requested": f"model {asked}"} if asked else {}),
+                "reason": words[case][0], "note": words[case][1]}
     asked = attempt.get("requested_model")
-    if asked != requested:  # a fallback asked for another model; its agreement proves nothing about the family
-        return {"kind": "capability_delta", "requested": f"model {requested}", "effective": f"model {applied}",
-                **({"attempt_requested": f"model {asked}", "reason": "family_request_differs",
-                    "note": "The final attempt asked for another model, not this family; its model is not credited "
-                            "to the family. A disclosure, not a failure."} if isinstance(asked, str) and asked else
-                   {"reason": "family_request_not_recorded",
-                    "note": "The final attempt did not record what it asked for, so whether it ran this family was "
-                            "not checked. A disclosure, not a failure."})}
+    if asked != requested:  # a fallback asked for another model; its agreement proves nothing about the selector
+        return record("request_differs", asked=asked) if isinstance(asked, str) and asked else record("request_unknown")
     member = str(attempt.get("submitted_model") or "")
     if not member:
-        return {"kind": "capability_delta", "requested": f"model {requested}", "effective": f"model {applied}",
-                "reason": "family_member_not_recorded",
-                "note": "The engine did not record which listed member of the family it sent, so whether this model "
-                        "is one of them was not checked. A disclosure, not a failure."}
+        return record("sent_unknown")
     match = attempt.get("observed_model_catalog_match")
     observed = str(match.get("id") or "") if isinstance(match, dict) else ""
     if same(member, observed or applied):
         return None
-    return {"kind": "capability_delta", "requested": f"model {requested}", "submitted": f"model {member}",
-            "effective": f"model {applied}", "reason": "family_member_differs",
-            "note": "The engine recorded sending this member of the family and the session named a different model; "
-                    "why (an alias, a substitution) was not established. A disclosure, not a failure."}
+    return record("sent_differs", sent=member)
 
 
 def session_attempt_id(session_id: str) -> str:

@@ -321,6 +321,49 @@ def test_blocked_session_bootstrap_terminals_unrun_with_alternatives(monkeypatch
     assert rows[-1]["host_fallback"] is False
 
 
+@pytest.mark.parametrize("declared,reason,explanation", [
+    ([], "model_context_capability_unread", "unknown; nothing was sent"),
+    ([{"method": "POST", "path": "/v2/runs", "parameters": []}],
+     "model_context_unsupported", "Update Claudexor"),
+])
+def test_scheduled_cursor_context_refusal_explains_the_remedy_without_another_engine_read(
+        monkeypatch, tmp_path, declared, reason, explanation):
+    from unittest.mock import Mock, call
+
+    from ouroboros import subagent_runtime as runtime
+    from ouroboros.agent_dispatch import _blocked_executor_terminal
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+    from ouroboros.subagent_dispatch_notes import _fill_executor_blocked_caps
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_SELECTOR
+
+    gateway = Mock(spec=["agent_capabilities", "operations", "close"])
+    gateway.agent_capabilities.return_value = {"runControlKeys": ["strictModel"]}
+    gateway.operations.return_value = declared
+    monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [])
+    start = Mock(side_effect=AssertionError("a pre-admission refusal must not start a run"))
+    monkeypatch.setattr(runtime, "exact_start", start)
+    row = _session_row(target=f"cursor={CURSOR_CONTEXT_SELECTOR}")
+    del row["effort"]  # The chosen window already names its level.
+    snapshot = _snapshot(_settings(row), "session-builder")
+    task = {"id": "cursor-blocked", "configured_subagent": snapshot, "budget_drive_root": str(tmp_path)}
+    ctx = SimpleNamespace(task_id=task["id"], drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
+
+    dispatch = runtime.resolve_configured_actor_dispatch(task, task_type="task")
+    assert dispatch.blocked and dispatch.executor_resolution.reason == reason
+    task.update(dispatch.record_fields())
+    assert bootstrap_before_context(ctx, task, dispatch) == ""
+    cap_info = {}
+    _fill_executor_blocked_caps(ctx, cap_info, dispatch, task)
+    text, usage, _trace = _blocked_executor_terminal(cap_info, task)
+
+    assert reason in text and explanation in text
+    assert "choose Default under Context in Settings › Agents" in text
+    assert usage["unavailable_reason"] == reason and usage["host_fallback"] is False
+    assert gateway.mock_calls == [call.agent_capabilities(), call.operations(), call.close()]
+    start.assert_not_called()
+
+
 def test_fence_outranks_the_blocked_terminal_and_carries_the_route_fact(
     monkeypatch, tmp_path,
 ):

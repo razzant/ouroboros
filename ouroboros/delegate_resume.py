@@ -36,7 +36,7 @@ _READ_ONLY_EXECUTION = ({}, {"isolation": "envelope", "delegated": False},
                         {"isolation": "envelope", "delegated": False, "auxiliaryWritableRoots": []})
 # Every other wire key (a thread or plan turn, a project, workspace, environment or resource input) proves nothing.
 _READ_ONLY_BODY_KEYS = frozenset({"prompt", "instructions", "authPreference", "mode", "scope", "harnesses",
-                                  "primaryHarness", "access", "execution", "model", "effort", "credentialProfileId",
+                                  "primaryHarness", "access", "execution", "model", "models", "effort", "credentialProfileId",
                                   "maxSeconds", "continueFrom", "continueCarrier", "processingPreference",
                                   "promptCacheTtl", "reasoningMode", "strictModel", "creditApproval"})
 _WRITE_BINDINGS = ("execution_root", "snapshot_id", "execution_binding_fingerprint", "capture_id", "snapshot_task_id",
@@ -445,6 +445,8 @@ def _read_only_link(record, body, granted):
         isinstance(body, dict)
         and (body.get("access"), body.get("mode")) == ("readonly", "ask")
         and set(body) <= _READ_ONLY_BODY_KEYS
+        and body.get("models", {}) == {}  # only the explicit engine-default override
+        and type(body.get("strictModel", False)) is bool
         and _read_only_credit_field(record, body)
         and body.get("execution", {}) in _READ_ONLY_EXECUTION
         and isinstance(scope, dict) and scope.get("kind") == "project"

@@ -97,7 +97,8 @@ def metadata_engine(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provisioned", [False, True])
-@pytest.mark.parametrize("query", ["", "?view=sources", "?source_id=codex&credential_profile_id=account-a"])
+@pytest.mark.parametrize("query", ["", "?view=sources", "?source_id=codex&credential_profile_id=account-a",
+    "?harness_id=cursor&contexts=1"])
 def test_catalog_get_cold_or_stopped_never_starts_engine(metadata_engine, monkeypatch, query, provisioned):
     from ouroboros.gateway import models
 
@@ -111,11 +112,15 @@ def test_catalog_get_cold_or_stopped_never_starts_engine(metadata_engine, monkey
     with TestClient(app) as client:
         payload = client.get("/api/model-catalog" + query).json()
     assert payload["items"] == [] and payload["model_sources"] == []
-    if provisioned or "source_id" in query:
+    if provisioned or "source_id" in query or "contexts=1" in query:
         assert payload["errors"][0]["code"] == (
             "daemon_unreachable" if provisioned else "daemon_not_discovered")
     else:
         assert payload["errors"] == [] and calls == []
+    if "contexts=1" in query:
+        row = payload["session_catalog"]
+        assert row["id"] == "cursor" and row["models"] == [] and row["model_contexts"] == "unread"
+        assert "context_account_scope" not in row
     assert sorted(str(path) for path in config_dir.rglob("*")) == before
     assert all(client.is_closed for client in clients)
 
@@ -601,3 +606,39 @@ def test_session_catalog_asks_for_families_only_when_declared(monkeypatch, decla
     assert "credentialProfileId=personal" in gateway.paths[0]
     catalog = result["session_catalog"]["model_catalog"]["accounts"][0]["catalog"]
     assert catalog["modelFamilies"] == [], "an advertised empty list reaches the page as itself"
+
+
+@pytest.mark.parametrize("contexts,declared", [(True, True), (True, False), (False, True)])
+def test_session_catalog_asks_for_context_offers_only_on_an_explicit_declared_read(monkeypatch, contexts, declared):
+    import contextlib
+
+    from ouroboros import claudexor_daemon
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    parameters = [("view", ["accounts"])] + ([("includeModelContexts", ["true"])] if declared else [])
+    gateway = _SessionGateway([_family_models_operation(*parameters)])
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda *a, **k: contextlib.nullcontext(gateway))
+    row = session_model_catalog("cursor", "personal", contexts)["session_catalog"]
+    assert ("includeModelContexts=true" in gateway.paths[0]) is (contexts and declared)
+    assert row.get("model_contexts") == (("declared" if declared else "undeclared") if contexts else None)
+    assert "context_account_scope" not in row
+
+
+@pytest.mark.parametrize("query,status,asked", [
+    ("harness_id=cursor&contexts=1", 200, True), ("harness_id=cursor", 200, False),
+    ("harness_id=cursor&contexts=1&credential_profile_id=personal", 200, True),
+    ("harness_id=agy&contexts=1", 400, None), ("harness_id=cursor&contexts=0", 400, None),
+    # contexts without harness_id=cursor (or riding another selector) never reaches any branch (CLIENT_CONTRACT §14).
+    ("contexts=1", 400, None), ("contexts=0", 400, None),
+    ("contexts=1&source_id=cursor", 400, None), ("contexts=1&provider_id=openrouter", 400, None),
+    ("contexts=1&view=sources", 400, None), ("processing_model=openrouter/x&contexts=1", 400, None),
+])
+def test_only_an_explicit_cursor_row_read_asks_for_context_offers(monkeypatch, query, status, asked):
+    from ouroboros.gateway import claudexor_accounts
+
+    seen = []
+    monkeypatch.setattr(claudexor_accounts, "session_model_catalog", lambda *args: seen.append(args) or {
+        "items": [], "model_sources": [], "errors": [], "session_catalog": {}})
+    with TestClient(Starlette(routes=[Route("/api/model-catalog", api_model_catalog)])) as client:
+        assert client.get(f"/api/model-catalog?{query}").status_code == status
+    assert [args[2] for args in seen] == ([] if asked is None else [asked])

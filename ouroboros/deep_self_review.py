@@ -882,12 +882,13 @@ def _run_retrieving_review(
     response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure
-    # A family request names no model that ran: its member stays unreported until the engine observes one.
-    from ouroboros.route_spec import is_model_family_selector
+    # A family or context request names no model that ran: what ran stays unreported until the engine observes it.
+    from ouroboros.route_spec import is_engine_model_selector
     from ouroboros.subagents import parse_subagent_harness
 
-    family = is_model_family_selector(sendable) or bool(row.session_target) and is_model_family_selector(
-        str(parse_subagent_harness(row.session_target).model or ""))
+    target = parse_subagent_harness(row.session_target) if row.session_target else None  # its harness reads it
+    family = is_engine_model_selector("", sendable) or bool(target) and is_engine_model_selector(
+        target.route_id, str(target.model or ""))
     if not usage.get("resolved_model") and not family:
         usage["resolved_model"] = sendable
     incomplete = _delivery_incomplete(delivery, usage)

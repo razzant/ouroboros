@@ -687,6 +687,13 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch
 
 async def api_model_catalog(_request: Request) -> JSONResponse:
     query = _request.query_params if _request is not None else {}
+    if "contexts" in query:
+        # The one row's explicit read of Cursor's window offers (CLIENT_CONTRACT §14): it travels with
+        # harness_id=cursor and nothing else, so the combination is refused before any branch dispatches —
+        # never a bare contexts=1 through the whole-catalog read, never one riding a source or provider selector.
+        if (query["contexts"] != "1" or str(query.get("harness_id") or "").strip() != "cursor"
+                or any(key in query for key in ("view", "provider_id", "source_id", "processing_model"))):
+            return json_error("contexts=1 reads the context offers of harness_id=cursor only", 400)
     if "processing_model" in query:  # one route's tiers (``pricing.route_processing``), never the catalogs
         if "source_id" in query or "credential_profile_id" in query:
             return json_error("processing_model takes no source_id or credential_profile_id", 400)
@@ -712,7 +719,9 @@ async def api_model_catalog(_request: Request) -> JSONResponse:
         harness_id = query["harness_id"].strip()
         if not harness_id or source_id:
             return json_error("harness_id must name one agent session without a subscription source", 400)
-        return JSONResponse(await asyncio.to_thread(session_model_catalog, harness_id, profile_id))
+        # A row's explicit read of Cursor's window offers rides here; the combination was validated above
+        # and the passive status pass never asks for it.
+        return JSONResponse(await asyncio.to_thread(session_model_catalog, harness_id, profile_id, "contexts" in query))
     if profile_id and not source_id:
         return json_error("credential_profile_id requires source_id or harness_id", 400)
     if source_id:
