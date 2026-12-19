@@ -366,6 +366,8 @@ def test_the_child_binds_only_a_tool_call_and_returns_its_refusal_beside_the_res
     payload = {"mode": mode, "skill_name": SKILL, "surface": "send", "drive_root": str(task_ctx.drive_root),
                "repo_dir": str(tmp_path), "result_path": str(tmp_path / "result.json"),
                "ctx": runner._tool_context_payload(task_ctx)}
+    if mode == "ws":  # a bound interaction names its publication's generation, payload and installation
+        payload.update(extension_generation="1", content_hash="0" * 64, installation="installation-1")
     (tmp_path / "input.json").write_text(json.dumps(payload), encoding="utf-8")
     runner._child_main(str(tmp_path / "input.json"))
     result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))

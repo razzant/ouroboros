@@ -436,6 +436,10 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # keeps the recorded identifier row's answer (delta A.1657); only the native pair is new to the harvest.
     "SERVICE_ALREADY_RUNNING": (True, "blocked"),
     "native:LEGACY_BLOCKED:SERVICE_ALREADY_RUNNING": (True, "blocked"),
+    # ``skill_exec`` refusing a skill use lease publishes native LEGACY_BLOCKED. The bare text keeps the
+    # recorded identifier row's answer; only the native pair is new to the harvest.
+    "SKILL_EXEC_BLOCKED": (True, "blocked"),
+    "native:LEGACY_BLOCKED:SKILL_EXEC_BLOCKED": (True, "blocked"),
     # #1657: containment failure is already an error through the legacy adapter
     # (LEGACY_TOOL_ERROR). Its new native TOOL_ERROR publication preserves that
     # outcome when wrapped by an authority-refusal message after a local commit.
