@@ -59,14 +59,16 @@ export function placeRoomEdges(bar, area) {
 }
 
 /** The page's layout facts move a bar's capsules without resizing it (the window's band, the layout, Telegram's row):
- * `place` follows those attributes, while `refreshLabels` also hears layout/pointer and host events. Returns the disposer. */
-export function watchRoomEdges(win, place, refreshLabels) {
+ * `place` follows those attributes, while `refreshLabels` also hears layout/pointer and host events. New host edges may
+ * change a bar's padding alone, or its row alone at the same height: the room's own `reflow` reads both. Returns the disposer. */
+export function watchRoomEdges(win, place, refreshLabels, reflow) {
     const offLayout = onLayoutChange(refreshLabels, { w: win });
-    win.addEventListener('ouro:host-chrome', refreshLabels);
+    const onHost = () => { reflow(); refreshLabels(); };
+    win.addEventListener('ouro:host-chrome', onHost);
     const watch = typeof win.MutationObserver === 'function' ? new win.MutationObserver(() => { place(); refreshLabels(); }) : null;
     watch?.observe(win.document.documentElement, { attributes: true,
         attributeFilter: ['data-window-chrome', 'data-layout', 'data-telegram-fullscreen', 'data-telegram-back', 'dir'] });
-    return () => { offLayout(); win.removeEventListener('ouro:host-chrome', refreshLabels); watch?.disconnect(); };
+    return () => { offLayout(); win.removeEventListener('ouro:host-chrome', onHost); watch?.disconnect(); };
 }
 
 /**

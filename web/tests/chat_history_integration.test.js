@@ -1442,6 +1442,7 @@ test('saved text painted on the proof after the first read failed says it is not
     proven = true;
     f.proveProfile();
     assert.equal(previewNode(f)?.children[0].textContent, 'Saved text preview · not current');
+    assert.ok(f.messages.firstElementChild === retry().parentNode, 'the late preview leaves Retry at the history edge');
 });
 
 // Astra 9: a room away hears no socket frame (room_retire.js roomSocket), the proof too. An opening that left before

@@ -37,7 +37,8 @@ ROOM_FACTS = """(scope) => {
     const root = scope === 'main' ? document.querySelector('#page-chat') : document.querySelector('#project-panel');
     // A room left stays whole with its own hidden control; the shown room's control is the visible one.
     const trigger = root?.querySelector('.rw-trigger:not([hidden])') || root?.querySelector('.rw-trigger');
-    const surface = trigger ? document.getElementById(trigger.getAttribute('aria-controls')) : null;  // the room's work Shade, never the chip's
+    // In Telegram the capsule also names the folded chip's Shade, after the work list.
+    const surface = trigger ? document.getElementById(trigger.getAttribute('aria-controls')?.split(' ')[0]) : null;
     const text = (el) => (el?.textContent || '').replace(/\\s+/g, ' ').trim();
     const shown = (el) => Boolean(el) && !el.hidden, markOf = (el) => (shown(el) ? `${el.dataset.shape} ${el.dataset.hue}` : '');
     const rows = [...(surface?.querySelectorAll('.rw-row') || [])].map((row) => {
