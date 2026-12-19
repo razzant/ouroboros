@@ -40,7 +40,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Op
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import reader_newest, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -150,7 +150,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
               for room in unnamed)
     getattr(label, "warm", lambda _rooms: None)([*unnamed, *(_conversation_chat(place) for place in places if place)])
     warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
-    newest_rows: List[Tuple[Dict[str, Any], Entry]] = []
+    newest_rows: List[Tuple[Dict[str, Any], List[Entry]]] = []
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
     for room in rooms:
@@ -230,7 +230,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                                 "newest": "",
                                 "last": max((entry[2] for entry in entries), default=-1)}
         if entries and room != str(spec.room_id):
-            newest_rows.append((item, max(entries, key=entry_reader_rank)))
+            newest_rows.append((item, entries))
         stated = _room_route(room, in_hand[room]) if place and engaged else ""
         if stated:
             item["via"] = stated  # its room line states the route once (``render_group``)
@@ -291,9 +291,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                 tasks.setdefault(task, []).append((entry, cls))
         item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
     # One batch for the other rooms' cutoffs. A later copy must not cut a page at the first copy.
-    first = chat_chain.first_copies(root, (entry for _, entry in newest_rows))
-    for item, entry in newest_rows:
-        item["newest"] = chat_chain.reader_address(entry, first)
+    named = reader_newest(store, root, {item["room_id"]: entries for item, entries in newest_rows})
+    for item, _entries in newest_rows:
+        item["newest"] = named[item["room_id"]]
     focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")

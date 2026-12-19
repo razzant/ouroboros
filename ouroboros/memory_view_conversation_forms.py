@@ -114,7 +114,7 @@ def fold_drawn(room):
         return []
     newest, earlier = held[-1], held[:-1]
     display = newest["from"], newest["to"]
-    first, last = newest.get("stored_bounds") or display
+    first, last = newest.get("reader_bounds") or newest.get("stored_bounds") or display
     span = row_range(*display)
     # The header makes every printed range a reader. Imported send times can reverse its bounds.
     if display != (first, last) or any(
@@ -125,7 +125,8 @@ def fold_drawn(room):
         span = [fold.get("stored_rank") or fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]
         low = earlier[min(range(len(earlier)), key=lambda n: span[n][0])]
         high = earlier[max(range(len(earlier)), key=lambda n: span[n][1])]
-        lo, hi = (low.get("stored_bounds") or (low["from"],))[0], (high.get("stored_bounds") or (None, high["to"]))[1]
+        lo = (low.get("reader_bounds") or low.get("stored_bounds") or (low["from"],))[0]
+        hi = (high.get("reader_bounds") or high.get("stored_bounds") or (None, high["to"]))[1]
         drawn.append((f"{len(earlier)} earlier folds of {sum(int(f['count']) for f in earlier)} words read and folded; "
                       f"memory_read(room_id='{room['room_id']}', rows=true, from='{lo}', to='{hi}')", (lo, hi)))
     return drawn

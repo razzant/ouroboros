@@ -227,6 +227,36 @@ def test_f1_and_composition_read_late_import_by_coordinate(tmp_path, monkeypatch
         assert delayed['text'] in observed and live['text'] in observed and excluded['text'] not in observed
 
 
+def test_a_works_range_ending_at_a_later_copy_of_its_first_row_reads_the_row_between(tmp_path):
+    """One work's host fact stored twice (one event delivered again), another of its facts between the copies. The row
+    address of the later copy reads back the first, so the work's range ends at the later copy as a reader names it
+    (``copy:``): its line and its earlier-task reader read the fact between, from a retained capture too, while
+    ``stored_bounds`` keep the row identities."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    twice = shared.msg('2026-11-29T00:01:00Z', 'The fact stored twice.', direction='system', type='task_summary',
+                       task_id='twice01', status='completed')
+    between = {**twice, 'ts': '2026-11-29T00:02:00Z', 'text': 'The fact between.'}
+    for row in (twice, between, twice):
+        ds.append(tmp_path, 'chat', dict(row))
+    first, later = [entry for entry in chat_chain.iter_room_rows(tmp_path, '1') if entry[1]['text'] == twice['text']]
+    start, end = chat_chain.format_address(first[0]), f"copy:{later[2]}#{later[0]['row_sha256']}"
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    snap = mv.snapshot_from_json(mv.snapshot_json(snap))
+    [task] = [item for item in snap.room['lane2'] if item['task'] == 'twice01']
+    assert task['stored_bounds'] == [start, start] and task['reader_bounds'] == [start, end]
+    assert f"{start}..{end}" in task['line']
+    level = mv.FloorLevel((('F1', (task['first'],)),))
+    count = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier task' in line)
+    observed, args = _read_unit(tmp_path, count)
+    assert args == {'room_id': '1', 'from': start, 'to': end}
+    assert twice['text'] in observed and between['text'] in observed
+
+
 def test_coalesced_notice_ranges_read_both_occurrences_after_an_interrupted_import(tmp_path, monkeypatch):
     from ouroboros import host_notice
     from ouroboros.memory_form_facts import memory_composition

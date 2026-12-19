@@ -642,7 +642,7 @@ def test_a_closer_that_read_part_of_the_room_seals_that_part_and_is_told_the_res
         f" The closing note is its room's page {page['id']}, sealing 1 open rows."
         f" {rest} rows stay open there (not shown to this writer whole or read), {addresses[0]} to {addresses[-2]}: "
         f"memory_read(room_id='{alpha}', rows=true, from='{addresses[0]}', to='{addresses[-2]}')."
-        " Reader ranges may include rows outside the selection."), said
+        + (" Reader ranges may include rows outside the selection." if rest > 1 else "")), said
     left = page["metadata"]["coverage_facts"]["left_open"]["not shown to this writer whole or read"]
     assert (left["count"], left["from"], left["to"]) == (rest, addresses[0], addresses[-2])
 

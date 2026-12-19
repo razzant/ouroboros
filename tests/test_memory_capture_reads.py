@@ -50,6 +50,29 @@ def test_main_view_reads_its_open_rows_a_page_at_a_time_and_reads_as_before(tmp_
     assert mv.capture_memory_view(tmp_path, made["task"], made["spec"]) == batched
 
 
+def test_the_views_cutoffs_name_first_and_later_copies_from_the_open_rows_alone(tmp_path, monkeypatch, healthy_main):
+    """With the frontier at the start every stored copy is an open row of the rooms that hold it. A room's newest is
+    its row address, or its ``copy:`` when an earlier copy is open there (the row address reads that one back); no
+    cutoff reads stored copies to say so, and a page up to the copy takes both copies and the rows between them."""
+    from ouroboros.tools import chronicle
+
+    made = shape.open_rows(tmp_path, 40, rooms=4)
+    ds.append(tmp_path, "chat", {"chat_id": 1000, "direction": "in", "text": "message 1"})  # row 1 delivered again
+    stored = list(cc.iter_room_rows(tmp_path, "1000"))
+    assert stored[-1][0]["row_sha256"] == stored[0][0]["row_sha256"] and stored[-1][2] > stored[0][2]
+    probes = _counted(monkeypatch, cc, "first_copies")
+    view = mv.capture_memory_view(tmp_path, made["task"], made["spec"])
+    rooms = {room["room_id"]: room for group in view.conversations for room in group["rooms"]}
+    assert rooms["1000"]["newest"] == f"copy:{stored[-1][2]}#{stored[-1][0]['row_sha256']}"
+    assert rooms["1001"]["newest"] == cc.format_address(list(cc.iter_room_rows(tmp_path, "1001"))[-1][0])
+    main = list(cc.iter_room_rows(tmp_path, str(shape.MAIN)))  # Main holds every row, both copies of row 1 too
+    assert [pos for address, _row, pos in main if address["row_sha256"] == stored[0][0]["row_sha256"]] == [stored[0][2], main[-1][2]]
+    assert view.room["newest"] == f"copy:{main[-1][2]}#{main[-1][0]['row_sha256']}"
+    assert probes == []
+    covered = chronicle._expand(tmp_path, "1000", {}, to_addr=rooms["1000"]["newest"])[0]["rows"]
+    assert set(covered) == {address["row_sha256"] for address, _row, _pos in stored}
+
+
 def test_a_view_enters_the_chronicle_index_for_its_activation_and_its_one_capture_only(tmp_path, monkeypatch):
     from ouroboros.chronicle_store import ChronicleStore
 

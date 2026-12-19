@@ -22,7 +22,7 @@ def _aggregate_source(source, room_id):
         result["gist_source"] = (_composition_source({"address": source["finish_address"]}, room_id)
                                  if source.get("finish_address") else {"read_gap": "Finish row address was not captured."})
     if room_id is not None and source.get("stored_bounds"):
-        first, last = source["stored_bounds"]
+        first, last = source.get("reader_bounds") or source["stored_bounds"]
         args = {"room_id": room_id, "rows": True, "from": first, "to": last}
         if task and not fold:
             args["task_id"] = task
