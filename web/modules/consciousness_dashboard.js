@@ -578,7 +578,10 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
 
     const onLanguage = () => {
         if (destroyed) return;
-        if (snapshot) { sayHeadAgain(); sayDetailsAgain(); }
+        if (snapshot) {
+            sayHeadAgain(); sayDetailsAgain();
+            if (held && !held.element.hidden) held.sayAgain(heldWakeView(snapshot, stateBody));
+        }
         if (statusPhrase) sayStatus(statusPhrase);
         for (const row of regions.wakes.querySelectorAll('[data-wake]')) {
             const signature = sayWakeRowAgain(row);
@@ -729,8 +732,10 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     body.addEventListener('click', onClick);
     body.addEventListener('toggle', onToggle, true);
     // Shown by its tab or its Settings row (it reads), or by returning to the list that shows it (it reads in a window in view).
-    const offShown = watchLivePage('consciousness', state, { hidden: rest,
-        shown: (how) => { if (how === 'opened') void refresh(); else if (shown()) void refresh({ auto: true }); } });
+    const offShown = watchLivePage('consciousness', state, { hidden: rest, shown(how) {
+        held?.sayAgain();  // the mounted body may have moved to another translation scope
+        if (how === 'opened') void refresh(); else if (shown()) void refresh({ auto: true });
+    } });
     // The window put away rests the page; brought back with the page on screen under either list, the page reads once.
     const onVisibility = () => { if (document.hidden) rest(); else if (livePageShown('consciousness')) void refresh({ auto: true }); };
     document.addEventListener('visibilitychange', onVisibility);

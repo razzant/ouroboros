@@ -99,9 +99,9 @@ TEMPLATE_FRAGMENTS = {
     ("supervisor/events_project_routing.py", "routing_refusal_notice", "cause"): (1, "Shared routing refusal wording; the unknown reason becomes a slot."),
     ("supervisor/events_runtime_controls.py", "_handle_toggle_evolution", "persisted"): (1, "Fixed persistence suffixes; the mode remains a slot."),
     ("supervisor/events_schedule_task.py", "_reject_schedule_task", "template"): (
-        1, "The original fallback pair supplied by the schedule refusal producers, before the custody suffix."),
+        1, "The producer's fixed fallback or a closed _UNRECORDED_ADMISSION cause, before the custody suffix."),
     ("supervisor/events_schedule_task.py", "_reject_schedule_task", "unrecorded.format('')"): (
-        1, "The fixed refusal suffix with the machine code removed; the full detail stays in the result."),
+        1, "The fixed refusal suffix without the machine code, which this unrecorded refusal carries in Details."),
     ("supervisor/events_task_done.py", "_finish_task_done_dispatch", "verb"): (1, "Closed terminal verbs; an unrecognized status uses the status slot."),
     ("supervisor/task_reaper.py", "request_finalization_grace", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; the raw reason is Details."),
     ("supervisor/task_reaper.py", "reap_timed_out_task", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; timeout and raw reason stay out of the key."),

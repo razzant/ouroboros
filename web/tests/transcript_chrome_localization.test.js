@@ -18,9 +18,14 @@ function language(t, entries) {
 
 test('budget and Resume use templates; amounts and server explanation never become translation keys', t => {
     language(t, { 'The total budget has {amount} left now: Resume continues it.': 'Осталось {amount}.',
+        'The total budget has less than {amount} left now: Resume continues it.': 'Осталось меньше {amount}.',
         'Resume accepted. {hold}': 'Принято. {hold}', 'Server explanation stays visible': 'SHOULD NOT APPEAR' });
     const { words } = totalBudgetNow({ remaining_known_usd: 12.34, limit_usd: 100 });
     assert.match(words, /^Осталось .*12/);
+    for (const [limit, left, amount] of [[100, 0.5, '$1'], [100.15, 0.005, '$0.01']]) {
+        assert.deepEqual(totalBudgetNow({ remaining_known_usd: left, limit_usd: limit }),
+            { room: true, words: `Осталось меньше ${amount}.` });
+    }
     const opaque = 'Server explanation stays visible';
     assert.equal(resumeAcceptedWords({ project_admission_hold: { explanation: opaque } }), `Принято. ${opaque}`);
     assert.equal(resumeRefusalWords({ body: { cause: 'unknown', message: opaque } }), opaque);

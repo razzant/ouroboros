@@ -52,6 +52,16 @@ from types import SimpleNamespace
 
 log = logging.getLogger(__name__)
 
+# A control can arrive at the put or during a contended store wait. Both paths
+# need the same owner sentence when the refusal itself could not be saved.
+_UNRECORDED_ADMISSION = {
+    "root_cancelled": "Subagent not scheduled: cancellation of its task tree has begun.",
+    "root_owner_paused": "Subagent not scheduled: this task tree is paused.",
+    "root_budget_fence": "Subagent not scheduled: the root budget is paused.",
+    "preparation_marker_unwritable": "Subagent not scheduled: its admission boundary could not be recorded.",
+    "preparation_interrupted_by_generation_exit": "Subagent not scheduled: workspace preparation stopped before admission.",
+}
+
 
 def _events():
     """The parent module, read at call time.
@@ -127,7 +137,7 @@ def _reject_schedule_task(
     A prepared child (``preparation``: its ``workspace_preparation`` claim) never
     crossed queue admission when refused here: its refusal is always attempted
     as the token-checked never-admitted receipt, which refuses to overwrite any
-    row that is not that token's own requested child. Only after the receipt is
+    row except the token's own request or unqueued receipt. Only after the receipt is
     that token's own copy disposed (then its child drive, both off the event
     loop); otherwise nothing is overwritten and the copy is freed only once
     another owner provably holds the row. A workspace child that never ran has
@@ -136,6 +146,7 @@ def _reject_schedule_task(
     """
     log.warning("Rejecting scheduled task %s: %s", tid, detail)
     template, values = fallback
+    notice_details = ""
     write_fields = {**result_fields, **(extra_fields or {})}
     if preparation is not None:
         write_fields.update(admission_outcome="never_admitted", artifact_status=ARTIFACT_STATUS_FAILED,
@@ -173,9 +184,18 @@ def _reject_schedule_task(
                 held = " Another owner now holds this request; nothing was overwritten."
                 unrecorded = " The refusal was not recorded{}; recovery keeps the request."
                 abandoned = preparation.abandon()
-                detail += held if abandoned else unrecorded.format(" (scheduled_result_authority_unknown)")
-                if template:  # the owner's sentence carries the same fact without the code
+                notice_details = "" if abandoned else "scheduled_result_authority_unknown"
+                if not template and not abandoned:
+                    template, values = _UNRECORDED_ADMISSION.get(reason_code, ""), {}
+                    if not template and preparation.crossed:
+                        # The admission recheck can also return a dynamic reason (e.g. a project fence).
+                        # Keep the evidence with the code, never in a generated translation key.
+                        template, values = "Subagent not scheduled.", {}
+                        notice_details = f"{detail}\n{notice_details}"
+                if template:
                     template += held if abandoned else unrecorded.format("")
+                else:  # pre-admission diagnostics with no owner sentence remain literal
+                    detail += held if abandoned else unrecorded.format(f" ({notice_details})")
     if refusal_confirmed and never_admitted:
         if preparation is not None:
             preparation.after_refusal(functools.partial(_remove_refused_child_drive, ctx, tid))
@@ -185,10 +205,9 @@ def _reject_schedule_task(
     # A torn-down notification bus must not escape into the supervisor loop.
     try:
         if chat_id is not None:
-            message, said = phrase("task_schedule_refused", template, **values) if template else ("", {})
+            message, said = phrase("task_schedule_refused", template, details=notice_details, **values) if template else ("", {})
             if delegation_role == "subagent":
-                # The stored result keeps ``detail`` for the parent model; the card
-                # shows the producer's owner sentence when it wrote one (#1403).
+                # Keep the owner's sentence on the card, with a lost receipt's code in Details.
                 recorded = stored if isinstance(stored, dict) else {}
                 _send_subagent_rejection(
                     ctx,

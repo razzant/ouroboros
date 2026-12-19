@@ -1,10 +1,10 @@
-import { tr, fmt, tx } from './i18n.js';
+import { tr, fmt, isEnglish, lookupString } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { taskPresentation } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { formatLimitUsd, formatUsd, number } from './storage_format.js';
+import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
 
 /** The same account stamp on wake and delivery rows; account names remain authored. */
 export function sendsAsHtml(sender) {
@@ -243,47 +243,56 @@ export const heldWake = (snapshot) => (snapshot?.enabled === true && snapshot.st
 export const allowanceHold = (snapshot) => Boolean(heldWake(snapshot)) && ALLOWANCE_HOLDS.has(snapshot.holdCause);
 
 /** The held wake's one mark (DESIGN "Status marks") and its status word, from the cause its records prove. */
-export function heldWakeState(snapshot) {
+export function heldWakeState(snapshot, translate = tr) {
     const cause = snapshot.holdCause;
-    if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: tr(...PAUSED) };
+    if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: translate(...PAUSED) };
     const [key, fallback] = HELD_WORDS[cause] || ['task.phase.unknown', 'State unknown'];
-    return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: tr(key, fallback) };
+    return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: translate(key, fallback) };
 }
+
+/** The block and Costs keep the English advice until its node has a scope. Static advice used to be
+ *  overlay text: honour those scoped words. Never look up a sentence with amounts filled in. */
+export const mountedAdvice = (template, params) => node => {
+    const exact = !params && !isEnglish() && lookupString(template, node);
+    return exact?.found ? exact.text : fmt(template, params);
+};
 
 /** Whether the total budget has room now, from the accounting one `/api/state` body carries (`remaining_known_usd`;
  *  the Resume door refuses only when nothing is left): `room` true or false with the line that says the next step, or
  *  null with no line when the body does not say. A wake held by the total budget keeps its pause after a raise, so
  *  this, not the pause's rail, decides whether raising it is still the step. */
-export function totalBudgetNow(accounting) {
+export function totalBudgetNow(accounting, say = fmt) {
     const left = accounting && accounting.available !== false ? accounting.remaining_known_usd : null;
     if (typeof left !== 'number' || !Number.isFinite(left)) return { room: null, words: '' };
-    return left > 0
-        ? { room: true, words: fmt('The total budget has {amount} left now: Resume continues it.', {
-            amount: formatLimitUsd(left, accounting.limit_usd, 'left'),
-        }) }
-        : { room: false, words: tx('The total budget has nothing left now: raise it in Costs, then Resume.') };
+    if (left <= 0) return { room: false, words: say('The total budget has nothing left now: raise it in Costs, then Resume.') };
+    const { amount, lessThan } = limitUsdParts(left, accounting.limit_usd, 'left');
+    return { room: true, words: say(lessThan ? 'The total budget has less than {amount} left now: Resume continues it.'
+        : 'The total budget has {amount} left now: Resume continues it.', { amount }) };
 }
+
+const COSTS_NEXT = 'the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
 
 /** What Resume of a wake held at its daily share may add, as the host estimates it now
  *  (`live_wake_hold.resume_additional_usd`, consciousness_api.js `holdAdditionalUsd`), in one action's money (`formatUsd`:
  *  cents, a sub-cent amount in its own digits): an estimate until the press, never a ceiling, for the grant its answer
  *  names may differ; none, or unknown. The total budget is its own limit beside the allowance and binds every send: what
  *  it leaves of the room (`holdAvailableUsd`) is said beside it when that is less, and an empty total budget is not the
- *  allowance spent. '' when the host gave no estimate; that proves nothing about a subsequent Resume. Costs and Main's
- *  card say it in these words. */
-export function wakeResumeRoomWords(snapshot) {
+ *  allowance spent. '' when the host gave no estimate, unless Costs also needs its own next steps. Compose that
+ *  entire Costs note before translation, so its estimate and actions fall back together. */
+export function wakeResumeRoomWords(snapshot, { costs = false, render = fmt } = {}) {
     const more = snapshot?.holdAdditionalUsd;
-    if (more === undefined) return '';
+    if (more === undefined) return costs ? render(`No spending estimate is available for Resume. Raising ${COSTS_NEXT}`) : '';
     const now = snapshot.holdAvailableUsd;
-    if (more === null) return now === 0 ? tx('Estimated room on Resume: none now, the total budget has nothing left')
-        : tx('Estimated room on Resume: unknown now');
-    if (more <= 0) return tx('Estimated room on Resume: none');
+    const say = (template, params) => render(costs ? `${template}; raising ${COSTS_NEXT}` : template, params);
+    if (more === null) return now === 0 ? say('Estimated room on Resume: none now, the total budget has nothing left')
+        : say('Estimated room on Resume: unknown now');
+    if (more <= 0) return say('Estimated room on Resume: none');
     if (typeof now === 'number' && now < more) {
-        return fmt('Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left', {
+        return say('Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left', {
             additional: formatUsd(more), available: formatUsd(now),
         });
     }
-    return fmt('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
+    return say('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
 }
 
 /** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the

@@ -7,10 +7,10 @@ import test from 'node:test';
 import { activityConsciousnessHtml, allowanceText, chipView, createConsciousnessStatus, wakeRows } from '../modules/consciousness_status.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { turnConsciousness } from '../modules/consciousness_switch.js';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, modelChromeOverlay, restoreDom } from './chat_dom_fixture.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
-import { applyPayload, createTranslator, flushMisses, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, createTranslator, flushMisses, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
 
 test('Activity shows saved On and startup detail without confirming that position', () => {
     const bg = { saved_enabled: true, enabled: null, status: 'starting',
@@ -700,8 +700,8 @@ test('keyboard opening skips a disabled or hidden toggle and lands on Dashboard'
 
 // ---- fix round 1: authority, expiry, the client's lines, presses and focus
 
-const openHeld = async (bg, { ws, fetchImpl, refreshState, read, confirmStop } = {}) => {
-    const env = installDom(fetchImpl);
+const openHeld = async (bg, { ws, fetchImpl, refreshState, read, confirmStop, windowEvents = false } = {}) => {
+    const env = installDom(fetchImpl, { windowEvents });
     const bar = document.createElement('div');
     env.mount.appendChild(bar);
     const status = createConsciousnessStatus({ bar, ws: ws || { send() {}, isConnected: () => true }, confirmStop,
@@ -823,6 +823,220 @@ test('the block says Resume\'s estimated room at an allowance and whether the to
         assert.equal(button('Costs').classList.contains('btn-primary'), true, 'the decided default: Costs leads');
         status.destroy();
     } finally {
+        restoreDom(env.prior);
+    }
+});
+
+test('the open Shade translates held-wake advice once and keeps the new words through a Resume press', async () => {
+    const key = 'Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left';
+    const english = 'Estimated room on Resume: $7.63 from the allowance, $3.21 available now because the total budget has less left';
+    const translated = 'Оценка: из $7.63 сейчас доступно $3.21.';
+    const input = heldBy('allowance', OFFERED, { live_wake_hold: { cause: 'allowance', ceiling_usd: 2.99,
+        started_at: at(13, 20), resume_additional_usd: 7.63, resume_available_usd: 3.21 } });
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const posts = [], seen = [];
+    let reads = 0, refreshes = 0, release = () => {}, status;
+    const reply = new Promise((resolve) => { release = resolve; });
+    const env = installDom(async (url, init) => {
+        posts.push([String(url), init?.method]);
+        await reply;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }, { windowEvents: true });
+    setMissTransport((payload) => { seen.push(...payload.items); return Promise.resolve(null); });
+    const change = (revision, entries) => applyPayload({ language: 'ru', english: false, revision, entries });
+    try {
+        const bar = document.createElement('div');
+        env.mount.append(bar);
+        status = createConsciousnessStatus({ bar, ws: { send() {}, isConnected: () => true },
+            refreshState: () => { refreshes += 1; },
+            read: async () => { reads += 1; return normalizeConsciousness({ recent_wakes: [] }); } });
+        status.update(input);
+        status.chip.click();
+        await tick();
+        const shade = status.shade;
+        const advice = shade.querySelector('.cx-held-advice');
+        const actions = shade.querySelector('.cx-held-actions');
+        const nodes = [...actions.children];
+        const resume = nodes.find((node) => node.textContent === 'Resume');
+        const stop = nodes.find((node) => node.textContent === 'Stop now');
+        const taskDoor = () => shade.querySelector('.cx-held-door').querySelector('[data-open-task]');
+        const door = taskDoor();
+        assert.ok(door);
+        // Let the real overlay walk this text as it would in the browser. The chat double omits attribute matching.
+        modelChromeOverlay(document, [], [advice]);
+        advice.closest = (selector) => selector.split(',').some((part) => /^\[data-i18n-[\w-]+\]$/.test(part)
+            && advice.hasAttribute(part.slice(1, -1))) ? advice : advice.parentElement?.closest(selector);
+        const overlay = createTranslator();
+        const check = (words) => {
+            overlay.applyTo(shade);
+            assert.equal(shade.querySelector('.cx-held-advice'), advice);
+            assert.equal(advice.textContent, words);
+            assert.equal(shade.querySelector('.cx-held-actions'), actions);
+            assert.deepEqual(actions.children.map((node, i) => node === nodes[i]), nodes.map(() => true));
+            assert.equal(taskDoor(), door);
+        };
+        resume.focus();
+        assert.equal(advice.textContent, english);
+
+        change(1, {});
+        status.update(input); // An ordinary state paint reports the missing English template.
+        check(english);
+        await flushMisses();
+        assert.deepEqual(seen.filter(({ key }) => key.startsWith('Estimated room on Resume:')).map(({ key, context }) =>
+            [key, context.params]), [[key, ['additional', 'available']]]);
+
+        change(2, { [key]: { text: 'Оценка: из {additional} сейчас доступно {available}.' },
+            [translated]: { text: 'Повторный перевод затёр суммы.' } });
+        check(translated);
+        assert.equal(document.activeElement, resume, 'a dictionary update keeps focus on Resume');
+        const pressed = press(resume);
+        await tick();
+        assert.equal(stop.disabled, true);
+        check(translated);
+        release();
+        await pressed;
+        await tick();
+        assert.equal(stop.disabled, false);
+        check(translated);
+        await flushMisses();
+        resume.focus();
+        change(3, { [english]: { text: 'Перевод старой строки без шаблона.' } });
+        check(english);
+        assert.equal(document.activeElement, resume, 'fallback keeps focus too');
+        await flushMisses();
+        assert.doesNotMatch(JSON.stringify(seen), /\$7\.63|\$3\.21|Оценка:|Повторный перевод/);
+        assert.deepEqual(posts, [[`/api/tasks/${WAKE}/resume`, 'POST']]);
+        assert.deepEqual([reads, refreshes], [1, 1], 'only opening the Shade and settling Resume read state');
+    } finally {
+        release();
+        status?.destroy();
+        applyPayload({ language: '', english: true, entries: {} });
+        setMissTransport(() => Promise.resolve(null));
+        restoreDom(env.prior);
+    }
+});
+
+test('advice with no amount in it takes its pin scoped to .cx-held-advice, and a global generated translation arriving later does not replace it', async () => {
+    const english = 'Estimated room on Resume: none';
+    const { env, status, block } = await openHeld(heldBy('allowance', OFFERED,
+        { live_wake_hold: { cause: 'allowance', ceiling_usd: 2.99, resume_additional_usd: 0 } }), { windowEvents: true });
+    setMissTransport(() => Promise.resolve(null));
+    try {
+        const advice = block.querySelector('.cx-held-advice');
+        // The chat double's `closest` never matches a node by class, itself or an ancestor; this node answers as a browser's does.
+        advice.closest = (selector) => (advice.matches(selector) ? advice : advice.parentElement?.closest?.(selector) ?? null);
+        assert.equal(advice.textContent, english);
+        const pin = { [`${english}${SCOPE_SEPARATOR}.cx-held-advice`]: { text: 'Оценка: нет', provenance: 'imported' } };
+        applyPayload({ language: 'ru', english: false, revision: 1, entries: pin });
+        assert.equal(advice.textContent, 'Оценка: нет', 'the pin of its own scope says it');
+        applyPayload({ language: 'ru', english: false, revision: 2,
+            entries: { ...pin, [english]: { text: 'Общая оценка: нет', provenance: 'generated' } } });
+        assert.equal(advice.textContent, 'Оценка: нет', 'the global generated words do not outrank the scoped pin');
+        assert.ok(block.querySelector('.cx-held-advice') === advice, 'the node stays');
+        applyPayload({ language: '', english: true, entries: {} });
+        assert.equal(advice.textContent, english);
+    } finally {
+        status.destroy();
+        applyPayload({ language: '', english: true, entries: {} });
+        restoreDom(env.prior);
+    }
+});
+
+for (const expired of [false, true]) {
+    const [label, code, german, french] = expired
+        ? ['Close', 'task.control.close_expired', 'Schließen', 'Fermer']
+        : ['Resume', 'task.control.resume', 'Fortsetzen', 'Reprendre'];
+    test(`the open Shade keeps ${label} focused through German and French without reporting old translations`, async () => {
+        const controls = expired ? [{ action: 'close', target: WAKE, close_expired: 'b'.repeat(64) }, OFFERED[1]] : OFFERED;
+        const input = heldBy('owner', controls, { live_wake_hold: { cause: 'owner', ceiling_usd: null } });
+        const { env, status, block, button } = await openHeld(input, { windowEvents: true });
+        const sent = [];
+        setMissTransport(({ items }) => { sent.push(...items.map(({ key }) => key)); return Promise.resolve(null); });
+        try {
+            const control = button(label), title = block.querySelector('.cx-held-name'), door = block.querySelector('[data-open-task]');
+            const fields = [[control, `code:${code}`, german, french],
+                [block.querySelector('.cx-held-word'), ...(expired
+                    ? ['code:task.status.deadline_expired', 'Frist abgelaufen', 'Délai dépassé']
+                    : ['code:task.phase.paused', 'Pausiert', 'En pause'])],
+                [button('Stop now'), 'Stop now', 'Jetzt stoppen', 'Arrêter maintenant']];
+            if (!expired) fields.push(
+                [block.querySelector('.cx-held-text'), 'code:Its own wake-up is held (owner).', 'Der Wecklauf wartet.', 'Le réveil attend.'],
+                [block.querySelector('.cx-held-note'), 'code:What follows from it.', 'Was daraus folgt.', 'Voici la suite.']);
+            const textNodes = [title, door, ...fields.map(([node]) => node)];
+            modelChromeOverlay(document, textNodes, textNodes);
+            // Supply the selectors the mounted DOM double lacks; applyPayload runs the real overlay before the repaint.
+            for (const node of textNodes) {
+                const closest = node.closest.bind(node);
+                node.closest = (selector) => selector.split(',').some((part) => {
+                    const attr = /^\[(data-i18n-[\w-]+)\]$/.exec(part.trim());
+                    return attr ? node.hasAttribute(attr[1]) : node.matches(part);
+                }) ? node : closest(selector);
+            }
+            const change = (language, index, extra, revision = index) => applyPayload({ language, english: false, revision, entries: {
+                ...Object.fromEntries(fields.map((field) => [field[1], { text: field[index] }])), ...extra,
+            } });
+            const imported = (text) => ({ text, provenance: 'imported' });
+            // Text keys spell what is shown: the door's keeps its arrow wherever the translator put it.
+            const scoped = { 'Own time': imported('Temps personnel'), [`Own time${SCOPE_SEPARATOR}.cx-held-name`]: imported('Temps propre'),
+                [`Open in Main ↗${SCOPE_SEPARATOR}.consciousness-inline-link`]: imported('↗ Ouvrir ici') };
+            control.focus();
+            assert.equal(title.textContent, 'Own time', 'no start clock was recorded');
+            change('de', 2, { 'Own time': imported('Eigenzeit') });
+            await flushMisses();
+            const firstTitle = title.textContent;
+            assert.deepEqual(fields.map(([node]) => node.textContent), fields.map((field) => field[2]));
+            assert.equal(button(german), control);
+            assert.equal(document.activeElement, control);
+
+            change('fr', 3, scoped);
+            await flushMisses();
+            assert.deepEqual(sent.filter((key) => [...fields.flatMap((field) => field.slice(2)), 'Eigenzeit', 'Temps propre']
+                .includes(key.split(SCOPE_SEPARATOR)[0])), [], 'rendered words never become translation requests');
+            assert.deepEqual(fields.map(([node]) => node.textContent), fields.map((field) => field[3]));
+            assert.equal(button(french), control);
+            assert.equal(document.activeElement, control);
+            assert.equal(block.querySelector('.cx-held-name'), title);
+            assert.deepEqual([firstTitle, title.textContent, door.textContent], ['Eigenzeit', 'Temps propre', '↗ Ouvrir ici']);
+
+            // A later revision of the same language adds generated code words: the imported scoped words stay.
+            const generated = (text, source) => ({ text, source, provenance: 'generated' });
+            const codes = { 'code:task.title.own_time': generated('Mon temps', 'Own time'),
+                'code:consciousness.open_main': generated('Ouvrir dans Main', 'Open in Main') };
+            change('fr', 3, { ...scoped, ...codes }, 4);
+            await flushMisses();
+            assert.deepEqual([title.textContent, door.textContent], ['Temps propre', '↗ Ouvrir ici'], 'scope and pin outrank code words');
+            assert.ok(block.querySelector('.cx-held-name') === title && block.querySelector('[data-open-task]') === door);
+            assert.equal(document.activeElement, control);
+            change('fr', 3, codes, 5);  // without the imports the code words apply, the door's with its arrow
+            assert.deepEqual([title.textContent, door.textContent], ['Mon temps', 'Ouvrir dans Main ↗']);
+        } finally {
+            status.destroy();
+            applyPayload({ language: '', english: true, entries: {} });
+            setMissTransport(() => Promise.resolve(null));
+            restoreDom(env.prior);
+        }
+    });
+}
+
+test('Costs and Stop taken out of the block during an English switch say English when they return', async () => {
+    const { env, status, block } = await openHeld(heldBy('allowance'), { windowEvents: true });
+    setMissTransport(() => Promise.resolve(null));
+    try {
+        const actions = block.querySelector('.cx-held-actions');
+        const controls = ['cx-held-costs', 'cx-held-stop'].map((name) => actions.children.find((node) => node.classList.contains(name)));
+        modelChromeOverlay(document, controls, controls);
+        const said = () => controls.map((node) => node.textContent);
+        applyPayload({ language: 'de', english: false, entries: { Costs: { text: 'Kosten' }, 'Stop now': { text: 'Anhalten' } } });
+        assert.deepEqual(said(), ['Kosten', 'Anhalten']);
+        status.update(heldBy('owner', []));
+        assert.deepEqual(controls.map((node) => actions.contains(node)), [false, false]);
+        applyPayload({ language: '', english: true, entries: {} });
+        assert.deepEqual(said(), ['Kosten', 'Anhalten'], 'the switch restores only the document');
+        status.update(heldBy('allowance'));
+        assert.deepEqual([...controls.map((node) => actions.contains(node)), ...said()], [true, true, 'Costs', 'Stop now']);
+    } finally {
+        status.destroy();
+        applyPayload({ language: '', english: true, entries: {} });
         restoreDom(env.prior);
     }
 });

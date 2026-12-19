@@ -27,17 +27,26 @@ export function formatUsd(value) {
  *  would round to nothing is said in words (`less than $1`, with cents `less than $0.01`). An amount that is not
  *  known is the dash, never $0. Thousands are grouped ($42,088). A task's or a call's cost is not this: `formatUsd`. */
 export function formatLimitUsd(value, limit, role = 'spent') {
-    if (value === null || value === undefined || value === '') return '—';
+    const { amount, lessThan } = limitUsdParts(value, limit, role);
+    return lessThan ? `less than ${amount}` : amount;
+}
+
+/** The formatted amount without prose, plus whether it is a strict upper bound. */
+export function limitUsdParts(value, limit, role = 'spent') {
+    if (value === null || value === undefined || value === '') return { amount: '—', lessThan: false };
     const amount = Number(value);
-    if (!Number.isFinite(amount)) return '—';
+    if (!Number.isFinite(amount)) return { amount: '—', lessThan: false };
     const cap = Number(limit);
     const unit = Number.isFinite(cap) && cap > 0 && !Number.isInteger(Math.round(cap * 100) / 100) ? 0.01 : 1;
     const steps = amount / unit;
     // A hair of float error (42087.99999…) is not a dollar of spend; `|| 0` keeps a rounded zero from reading -0.
     const rounded = ((role === 'left' ? Math.floor(steps + 1e-6) : role === 'limit' ? Math.round(steps) : Math.ceil(steps - 1e-6)) * unit) || 0;
-    if (amount > 0 && (rounded === 0 || (role === 'spent' && amount < unit))) return unit === 1 ? 'less than $1' : 'less than $0.01';
+    if (amount > 0 && (rounded === 0 || (role === 'spent' && amount < unit))) {
+        return { amount: unit === 1 ? '$1' : '$0.01', lessThan: true };
+    }
     const digits = unit === 1 ? 0 : 2;
-    return `$${rounded.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+    return { amount: `$${rounded.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`,
+        lessThan: false };
 }
 
 export const plural = (n, one, many) => (Number(n) === 1 ? fmt(one, { n }) : fmt(many, { n, count: number(n) }));
