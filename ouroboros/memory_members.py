@@ -51,6 +51,7 @@ one more index statement.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
 from math import inf
 from pathlib import Path
@@ -225,7 +226,9 @@ class _Lister:
             memory_inventory.open_room_rows(self.root, room, gaps=gaps, runs=runs, every=every)  # one read of the room
             index = _position_map(every)  # one map for this room read, passed to each of its runs
             apart = bool(gaps)  # a gap may hide a row between two observed ones: one reader per row
-            first = _first(self.root, [edge for run in runs for edge in _edges(run, every, index, apart)], self._whole)
+            keys = {chat_chain.row_slot(edge[1]) for run in runs for edge in _edges(run, every, index, apart)}
+            # Each edge with the rows of its key the read holds: a key it holds whole answers from its one key read.
+            first = _first(self.root, [entry for entry in every if chat_chain.row_slot(entry[1]) in keys], self._whole)
         except StoreError as exc:  # an interval still importing or unreadable is unknown, never "no untold rows"
             return head + f"; untold rows unknown: the dialogue store answered {type(exc).__name__}", entries
         if gaps:
@@ -363,7 +366,14 @@ class _Lister:
         unit = self._legacy_units().get(record["id"])
         rows = (f"{unit.rows} rows of room:{room} in it, {unit.uncovered} not sealed by a page" if unit is not None
                 else "its rows not counted")
-        first, last = (chat_chain.address_text(raw.get(key)) for key in ("first", "last"))
+        # An edge of this room's chat at its window position, as a reader names that occurrence (a later copy by its
+        # ``copy:``, which reads only in its own room): filed by the key its address records, one batched read for both.
+        ends = {key: (raw[key], {"chat_id": raw[key].get("chat_id"), "ts": raw[key].get("ts")}, at) for key, at in
+                (("first", raw["pos"][0]), ("last", raw["pos"][1] - 1))
+                if isinstance(raw.get(key), Mapping) and str(raw[key].get("chat_id")) == str(room)}
+        held = _first(self.root, list(ends.values()), self._whole)
+        first, last = (chat_chain.reader_address(ends[key], held) if key in ends else chat_chain.address_text(raw.get(key))
+                       for key in ("first", "last"))
         reader = (f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"
                   if str(room).lstrip("-").isdigit() else "the legacy room names no chat")
         return (f"positions {raw['pos'][0]}–{raw['pos'][1]} of the chat stream", [_Entry(
@@ -600,37 +610,81 @@ def _page_window(root: Path, covers: Mapping[str, Any], wanted: set
     return (lower, upper + 1), fences, (lower, upper), (low, high)
 
 
-def _requested_ranges(root: Path, request: Any, room: str) -> List[Tuple[int, int]]:
-    """The coordinate ranges a saved ``request`` (a telling's ``over.request``, a range page's ``covers.request``)
-    proves for its rows of ``room``: one per ``{from, to}`` selector that may hold rows of that room (a selector
-    naming no room may be its writer's own), kept apart, as a copy of a selected row can lie between two of them. A
-    ``{to}``, task or conversation selector may hold any copy, so none is proven; an unresolved or reversed bound
-    proves none either."""
-    ranges: List[Tuple[int, int]] = []
-    for item in request if isinstance(request, list) else ():
-        if not isinstance(item, Mapping) or not {"from", "to", "task_ids"} & set(item):
-            continue  # a record or a notes selector holds no row
-        if item.get("conversation"):
-            return []
-        if item.get("room_id") is not None and str(item["room_id"]).strip() not in ("", room):  # chat id 0 is a room
-            continue
-        if item.get("task_ids") is not None or not (item.get("from") and item.get("to")):
-            return []
-        try:
-            ranges.append((chat_chain._bound(root, item["from"], room), chat_chain._bound(root, item["to"], room)))
-        except (chat_chain.RowAddressError, ValueError):  # a bound that no longer resolves
-            return []
-    return [] if any(low > high for low, high in ranges) else sorted(ranges)
+def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool]]:
+    """A telling's saved request (``over.request``) as ``(from, to, conversation)`` per selector that took rows and
+    may hold rows of ``room`` (one naming no room may be its writer's own), in the order its writer took them; None
+    is an open edge: a task selector may hold any copy. One its write recorded as empty (``over.left.empty``) took
+    nothing."""
+    over = record.get("over") if record.get("kind") == "telling" and isinstance(record.get("over"), Mapping) else {}
+    left = over.get("left") if isinstance(over.get("left"), Mapping) else {}
+    empty = {item.get("selector") for item in left.get("empty") or () if isinstance(item, Mapping)}
+    return [(None, None, False) if item.get("task_ids") is not None else
+            (item.get("from"), item.get("to"), bool(item.get("conversation")))
+            for item in (over.get("request") if isinstance(over.get("request"), list) else ())
+            if isinstance(item, Mapping) and {"from", "to", "task_ids"} & set(item)  # records, notes: no row
+            and (item.get("conversation") or item.get("room_id") is None
+                 or str(item["room_id"]).strip() in ("", room))  # chat id 0 is a room
+            and json.dumps(item, ensure_ascii=False, sort_keys=True) not in empty]
+
+
+def _intervals(root: Path, room: str, asked: List[Tuple[Any, Any, bool]], known: Dict[str, Any]
+               ) -> List[Tuple[Optional[int], Optional[int]]]:
+    """Each selector of ``asked`` as the coordinates it held, None for an open edge: an edge's ``chat_chain._bound``,
+    each distinct one once (``known``: an address's coordinate, seeded from rows already read). A selector whose edge
+    no longer resolves, or whose edges are reversed, may have held any copy."""
+    def at(edge: Any, where: Optional[str]) -> Optional[int]:
+        if not edge:  # an empty edge is open, as its writer read it
+            return None
+        key = edge.strip() if isinstance(edge, str) else json.dumps(edge, sort_keys=True, default=str)
+        if key not in known:
+            known[key] = chat_chain._bound(root, edge, where)
+        return known[key]
+
+    held = []
+    for low, high, conversation in asked:
+        try:  # a conversation's bound is a row of any of its rooms
+            edges = at(low, room), at(high, None if conversation else room)
+        except (chat_chain.RowAddressError, ValueError):
+            edges = None, None
+        held.append(edges if None in edges or edges[0] <= edges[1] else (None, None))
+    return held
+
+
+def _contested(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int]) -> bool:
+    """Whether a read holds a row the record names no copy of twice, or only where its row address does not read."""
+    count = Counter(entry[0]["row_sha256"] for entry in matched)
+    return any(entry[0]["row_sha256"] not in named and (count[entry[0]["row_sha256"]] > 1 or entry[2] not in first)
+               for entry in matched)
+
+
+def _choose(copies: List[memory_inventory.Entry], intervals: List[Tuple[Optional[int], Optional[int]]],
+            at: Mapping[int, int], read: Optional[Tuple[int, int]], present: set) -> Optional[memory_inventory.Entry]:
+    """Of a row's ``copies`` (stored order) the one its released telling took: the first of its request's
+    ``intervals`` to hold one yielded its earliest. None where none holds one, or where an unsettled read (``read``:
+    its first and last coordinate) leaves a copy that may lie first in one: after it, or before it when the row's
+    first copy is not in it (``present``)."""
+    below = copies[0][0]["row_sha256"] not in present
+    for low, high in intervals:
+        inside = [entry for entry in copies if (low is None or at[entry[2]] >= low)
+                  and (high is None or at[entry[2]] <= high)]
+        if read is not None and (below and (low is None or low < read[0])
+                                 or not inside and (high is None or high > read[1])):
+            return None
+        if inside:
+            return inside[0]
+    return None
 
 
 def _reaching(root: Path, covers: Mapping[str, Any], room: str, edges: Tuple[Optional[int], Optional[int]],
               picked: Tuple[bool, bool]) -> Tuple[Optional[int], Optional[int]]:
     """A range page's ``edges``, each one the span alone chose moved out to the bound its request names: its writer
-    read from there (``_requested_ranges``)."""
-    ranges = _requested_ranges(root, [covers.get("request")], room)
-    if not ranges:
+    read from there (``_intervals``)."""
+    request = covers.get("request") if isinstance(covers.get("request"), Mapping) else {}
+    if not (request.get("from") and request.get("to")) or request.get("task_ids") is not None:
         return edges
-    (lower, upper), (first, last) = ranges[0], edges
+    [(lower, upper)], (first, last) = _intervals(root, room, [(request["from"], request["to"], False)], {}), edges
+    if lower is None:  # a bound that no longer resolves, or reversed ones
+        return edges
     if picked[0] and first is not None:
         first = min(first, lower)
     if picked[1] and last is not None:
@@ -653,36 +707,47 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     holds the copy each recorded digest takes, and every read keeps only the coordinates between the edges the page
     proves: an address reads a line that several archives share at its first copy, which can lie before an edge.
     When an edge the span alone chose leaves recorded rows out, the read reaches to the page's request there
-    (``_reaching``) and stands if it finds more. A telling keeps within the range its own request proves
-    (``_requested_ranges``), as its ``scope`` bounds may clip or reverse it. Other records can have clipped or reversed
-    legacy bounds: use their recorded ordinal span to recover misses, or search the same room once per answer when no
-    such span is known. Such a search finds digests only: it cannot tell a missing original from its identical copy
-    that no record names.
+    (``_reaching``) and stands if it finds more. A telling keeps within the ranges its own request proves, as its
+    ``scope`` bounds may clip or reverse them, and of a row it names no copy of takes the one that request took
+    (``_choose``), resolved where a read holds a copy it decides or recovers. Other records can have clipped or
+    reversed legacy bounds: use their recorded ordinal span to recover misses, or search the same room once per answer
+    when no such span is known. Such a search finds digests only: it cannot tell a missing original from its
+    identical copy that no record names.
     """
     first, last, named = _bounds(record, room)
     span, gaps = _recorded_span(record), set()
     covers = record.get("covers") or {}
     range_page = (record.get("kind") == "page" and isinstance(covers, Mapping)
                   and covers.get("mode") in ("range", "open_to"))
-    request = (record.get("over") or {}).get("request") if record.get("kind") == "telling" else None
-    ranges = _requested_ranges(root, request, room)
+    asked, known = _asked(record, room), {}  # a telling's request, resolved once on first need (``_intervals``)
     window, fences, edges, picked = (_page_window(root, covers, wanted) if range_page else
-                                     (None, False, (ranges[0][0], max(high for _low, high in ranges)) if ranges
-                                      else (None, None), (False, False)))
-    proof = ranges or ([edges] if edges != (None, None) else [])  # the intervals whose coordinates a read keeps
+                                     (None, False, (None, None), (False, False)))
+    proof = [edges] if edges != (None, None) else []  # the intervals whose coordinates a read keeps
+
+    def intervals() -> List[Tuple[Any, Any]]:
+        if "intervals" not in known:
+            known["intervals"] = _intervals(root, room, asked, known)
+        return known["intervals"]
 
     def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[Tuple[Any, Any]] = ()) -> tuple:
         matched = [entry for entry in entries if entry[0]["row_sha256"] in wanted
                    and (span is None or span[0] <= entry[2] <= span[1])]
-        if matched and proven:  # only coordinates inside an interval the record proves, not the gap between two
+        firsts, choice = _first(root, matched, whole), None
+        asking = bool(asked and matched and (settled or _contested(matched, firsts, named)))  # a recovery keeps them
+        if matched and (proven or asking):  # only coordinates inside an interval proven, not between two
             from ouroboros.dialogue_positions import chat_coordinates  # D15->D17 is lazy-only
 
-            at = chat_coordinates(root, [entry[2] for entry in matched])
+            ends = (entries[0], entries[-1]) if asking and not settled else ()
+            at = chat_coordinates(root, [entry[2] for entry in (*matched, *ends)])
+            if asking:
+                known.update((chat_chain.reader_address(entry, firsts), at[entry[2]]) for entry in matched)
+                proven = intervals()
+                choice = (proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
+                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts})
             matched = [entry for entry in matched if any((low is None or at[entry[2]] >= low)
                                                           and (high is None or at[entry[2]] <= high)
                                                           for low, high in proven)]
-        firsts = _first(root, matched, whole)
-        return (*_taken(matched, firsts, named, settled), firsts)
+        return (*_taken(matched, firsts, named, settled, choice), firsts)
 
     stored, index, where = [], None, "between the record's first and last row"
     if window is not None:
@@ -715,7 +780,8 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 whole[room] = entries, _position_map(entries), seen
             stored, index, read_gaps = whole[room]
             gaps, where = gaps | read_gaps, _SEARCHED[edges[0] is not None, edges[1] is not None]
-        if not range_page and edges != (None, None):
+        if not range_page and (any(all(pair[n] is not None for pair in intervals()) for n in (0, 1)) if asked
+                               else edges != (None, None)):
             where = "within the range its request names"
         held, copies, firsts = members(stored, True, proof)
     if any(picked) and len(held) < len(wanted) and (reach := _reaching(root, covers, room, edges, picked)) != edges:
@@ -729,11 +795,12 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                    sorted(wanted - {entry[0]["row_sha256"] for entry in held}), where, gaps)
 
 
-def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int], settled: bool
-           ) -> Tuple[List[memory_inventory.Entry], Dict[str, List[int]]]:
+def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int], settled: bool,
+           choice: Optional[tuple] = None) -> Tuple[List[memory_inventory.Entry], Dict[str, List[int]]]:
     """``(members, copies)``: of the copies of each recorded digest ``matched`` holds (in stored order), the one the
-    record took: the copy it names (``named``: a newer record's ``copies``, never another in its place), else the
-    copy its row address reads back (``first``), else, once the read settles it (fenced, or the last one), the
+    record took: the copy it names (``named``: a newer record's ``copies``, never another in its place), else the one
+    its saved request took (``choice``: ``_choose``'s facts) where a read holds another copy or not the first, else
+    the copy its row address reads back (``first``), else, once the read settles it (fenced, or the last one), the
     earliest found; ``copies``, the other copies found, by why no reader here returns them."""
     found: Dict[str, List[memory_inventory.Entry]] = {}
     for entry in matched:
@@ -741,7 +808,8 @@ def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str
     taken, copies = set(), {}
     for sha, entries in found.items():
         take = (next((entry for entry in entries if entry[2] == named[sha]), None) if sha in named else
-                next((entry for entry in entries if entry[2] in first), entries[0] if settled else None))
+                _choose(entries, *choice) if choice and (settled or len(entries) > 1 or entries[0][2] not in first)
+                else next((entry for entry in entries if entry[2] in first), entries[0] if settled else None))
         why = ("a row address reads the row's first copy" if take is not None and take[2] in first else
                "the record names the copy it took" if sha in named else
                "the record names rows by digest alone, so which copy it took is not recorded")

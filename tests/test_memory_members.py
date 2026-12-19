@@ -135,6 +135,32 @@ def test_untold_rows_are_the_one_open_row_computation(tmp_path, monkeypatch):
         line for line in listed(text) if f"from {addr(rows[0])} to {addr(rows[0])}" in line]
 
 
+def test_a_run_edge_sharing_its_time_with_a_captured_row_reads_no_positions(tmp_path, monkeypatch):
+    """Two different rows written at one time, then a third, all untold: one run whose ends are the first and the
+    third. The room's read holds every row of the first's key, so its reader names it from that one key read, never
+    reading the key's positions as if another row of it were unknown; the line reads as before."""
+    from ouroboros import dialogue_positions
+
+    ctx = ctx_for(tmp_path)
+    rows = [{"chat_id": 1, "direction": "in", "ts": ts(t), "text": text}
+            for t, text in ((0, "Same time, first."), (0, "Same time, second."), (1, "Later."))]
+    for row in rows:
+        dialogue_store.append(tmp_path, "chat", row)
+    write(ctx, kind="note", text="A note that activates the chronicle.")
+    real, choose, asked = dialogue_positions.ordinals_of, chat_chain.first_copies, []
+
+    def first_copies(*args, **kw):  # the positions it reads while it chooses: a contested key's
+        with monkeypatch.context() as inner:
+            inner.setattr(dialogue_positions, "ordinals_of", lambda *got, **more: asked.append(got) or real(*got, **more))
+            return choose(*args, **kw)
+
+    monkeypatch.setattr(chat_chain, "first_copies", first_copies)
+    text = members(ctx, room_id="1")
+    assert "untold rows: 3 in 1 run" in text.split("\n")[0]
+    assert f"memory_read(room_id='1', rows=true, from='{addr(rows[0])}', to='{addr(rows[2])}')" in text
+    assert asked == []
+
+
 def test_before_activation_a_room_names_the_gap_and_the_read_activates_nothing(tmp_path, monkeypatch):
     """The path is passive: it never imports the legacy memory, while every other memory_read does first."""
     from ouroboros import chronicle_import
@@ -262,6 +288,44 @@ def test_a_legacy_section_retells_a_positional_range_of_its_room(tmp_path):
     assert re.fullmatch(r"- range: positions 0–6; 4 rows of room:1 in it, 4 not sealed by a page; "
                         r"memory_read\(room_id='1', rows=true, from='row:1@\S+', to='row:\S+'\)", listed(text)[0])
     assert members(ctx, room_id="legacy").split("\n")[0].endswith("the legacy room names no chat, so no row stands in it")
+
+
+def test_a_legacy_range_ending_at_a_later_copy_of_its_first_row_reads_the_rows_between(tmp_path):
+    """The old memory's one block retells X, A, B and X again (one row stored twice). Its exact window ends at the
+    later copy, whose row address reads the first X back: the range's reader names that edge by its ``copy:`` and
+    reads A and B between, never X alone; its first edge, a first copy, keeps its row address."""
+    from ouroboros.utils import jsonl_generation_signature
+    from tests._dialogue import import_all
+
+    shared.projects(tmp_path)
+    opening, alpha, bravo = (shared.msg(f"2026-09-01T00:0{n}:00+00:00", text, client_message_id=key) for n, text, key in
+                             ((0, "XRAY the shared opening", "x"), (1, "ALPHA between", "a"), (2, "BRAVO between", "b")))
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_ONE, opening, alpha)
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_TWO, bravo, opening)
+    memory = tmp_path / "memory"
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / "dialogue_blocks.json").write_text(json.dumps([
+        {"ts": "2026-09-02T01:00:00+00:00", "type": "summary", "range": "2026-09-01 00:00 - 00:02",
+         "message_count": 4, "content": "### Block zero",
+         "rooms": [{"room_id": "1", "label": "Main", "message_count": 4, "content": "Main opened twice."}]}]),
+        encoding="utf-8")
+    (memory / "dialogue_meta.json").write_text(json.dumps(
+        {"chat_log_signature": jsonl_generation_signature(tmp_path / "archive" / shared.ARCHIVE_TWO),
+         "last_consolidated_offset": 2}), encoding="utf-8")
+    import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    rows = list(chat_chain.iter_room_rows(tmp_path, "1"))
+    assert [pos for _address, _row, pos in rows] == [0, 1, 2, 3] and rows[0][0]["row_sha256"] == rows[3][0]["row_sha256"]
+    ctx = ctx_for(tmp_path)
+    [ident] = [line.split(" ")[2] for line in listed(members(ctx, room_id="1")) if line.startswith("- legacy ")]
+    answer = members(ctx, node_id=ident)
+    assert len(listed(answer)) == 1, answer
+    [line] = listed(answer)
+    copy = f"copy:3#{rows[3][0]['row_sha256']}"
+    reader = f"memory_read(room_id='1', rows=true, from='{addr(opening)}', to='{copy}')"
+    assert line.startswith("- range: positions 0–4; ") and line.endswith(reader), answer
+    text = _memory_read(ctx, room_id="1", rows=True, **{"from": addr(opening), "to": copy})
+    assert "ALPHA between" in text and "BRAVO between" in text and text.count("XRAY the shared opening") == 2
 
 
 # --- arguments, paging and context levels -----------------------------------------------------------

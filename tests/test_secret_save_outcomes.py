@@ -324,8 +324,10 @@ def test_later_memory_attributes_secret_outcomes_to_the_host_and_names_them(env)
     """Later work's memory view read the answer row without its card, so a host form outcome printed as
     the owner's words: ``[…; Owner; row:…] [secret request …] secret_filled: …``."""
     from ouroboros import chat_chain, memory_view
+    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.memory_inventory import row_meta
+    from ouroboros.memory_view_work import Readers
 
     filled, cancelled = _ask(env), _ask(env)
     assert _save(env, filled, {"botToken": CANARY}).status_code == 200
@@ -334,7 +336,8 @@ def test_later_memory_attributes_secret_outcomes_to_the_host_and_names_them(env)
     outcomes = [row_class(meta, pos=pos) for _address, meta, pos in entries
                 if meta.get("type") in ("quiz_answer", "quiz_closed")]
     assert [cls["author"]["kind"] for cls in outcomes] == ["host", "host"], outcomes
-    lane1, lane2 = memory_view._lanes(env.root, entries, {})
+    names = Readers(ChronicleStore(env.root), env.root, {"1": entries}).of("1")  # the room's own reader names
+    lane1, lane2 = memory_view._lanes(env.root, entries, {}, {}, names)  # no lineage, no gists
     spoken = "\n".join(item["line"] for item in lane1)
     assert "secret request" not in spoken and "Owner" not in spoken
     [line] = [item["line"] for item in lane2 if item["task"] == TASK]

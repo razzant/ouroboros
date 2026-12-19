@@ -459,14 +459,10 @@ class _Row:
     address_only: bool = False  # a restricted result is supplied by address and never covered
 
 
-def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]],
-          positions: Dict[str, int]) -> List[_Row]:
+def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, Any], int]]) -> List[_Row]:
     lineage = row_lineage(root)  # one lineage lookup for the pass
     items = []
-    for address, row in read_rows:
-        pos = positions.get(address["row_sha256"])
-        if pos is None:
-            pos = chat_chain.stream_position_of(root, address)
+    for address, row, pos in read_rows:
         cls = row_class(row, pos=pos, **lineage)
         author = {"label": f"{cls['author'].get('kind')}: {cls['author'].get('label')}"}
         if program_source(row) == "late_result":
@@ -601,21 +597,24 @@ def _trimmed(root: pathlib.Path, covers: Dict[str, Any], kept: List[_Row]) -> Op
 
 def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, budget: Optional[int],
                 measure: Callable[[str], int]) -> Optional[WriterInput]:
-    from ouroboros.tools.chronicle import host_stamp, page_covers
+    from ouroboros.tools.chronicle import _expand, host_stamp
 
     def between(first: memory_inventory.Entry, last: memory_inventory.Entry):
-        # Two archives can share their opening line and hence its (generation, line) hint.
-        # Pin the selected occurrences on both reads, or the range can reach behind the frontier.
-        return page_covers(root, unit.room_id, from_addr=chat_chain._copy_address(first[2], first[0]),
-                           to_addr=chat_chain._copy_address(last[2], last[0]))
+        # Two archives can share their opening line and hence its (generation, line) hint. Pin the selected
+        # occurrences on both reads, or the range can reach behind the frontier, and keep the segment's own rows by
+        # position: a copy stored between them (that opening again) is no row of it.
+        covers, _facts, rows = _expand(root, unit.room_id, row_lineage(root),
+                                       from_addr=chat_chain._copy_address(first[2], first[0]),
+                                       to_addr=chat_chain._copy_address(last[2], last[0]))
+        return {"covers": covers, "rows": [entry for entry in rows if (entry[0]["row_sha256"], entry[2]) in chosen]}
 
     segment = unit.segment
+    chosen = {(entry[0]["row_sha256"], entry[2]) for entry in segment.rows}
     try:
         read = between(segment.rows[0], segment.rows[-1])
     except (LookupError, ValueError):
         return None
-    positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
-    items = _rows(root, read["rows"], positions)
+    items = _rows(root, read["rows"])
     owners = _owner_words(root, items)
     tail = ""
     if unit.record_id:
@@ -624,7 +623,8 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
             tail = ("## Earlier helper retelling of this period, not a source, may be wrong\n"
                     + _indented(retold["current_text"]))
     head, label = _head(root, _PAGE, _QUOTES), _room_label(root, unit.room_id)
-    full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
+    full = host_stamp(root, list(dict.fromkeys(item.task for item in items if item.task)),
+                      rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
     n, addressed, refs = _floor(items, budget, measure,
                                 lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))

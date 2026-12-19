@@ -176,19 +176,36 @@ def record_left(store: ChronicleStore, reading: Any, author: Any, found: Any, wa
     return {"id": found["id"], "kind": found["kind"], "reader": f"memory_read(node_id='{found['id']}'{at})"}
 
 
-def _held_copies(root: Path, picked: list, coordinates: Dict[int, int], facts: Any) -> Tuple[list, Dict[str, Any]]:
+def _held_copies(root: Path, picked: list, facts: Any, first: Optional[set] = None,
+                 coordinates: Optional[Dict[int, int]] = None) -> Tuple[list, Dict[str, Any]]:
     """``picked`` without the copies their room's own read does not hold, and the bodies read to decide, by digest. The
-    open-row projection shows every stored copy of an owner message a Project's binding names in that Project
-    (``memory_inventory.rooms_of_row`` by ``facts``, the projection's own); the Project reads the copies its rule admits
-    (``chat_chain.room_holds``: the first stored, each its probes reach). Only such bound copies are checked, with one
-    read of their bodies and one rule a Project; a body no longer of the copy's digest (revised) is not held."""
+    open-row projection (``memory_inventory.rooms_of_row`` by ``facts``, the projection's own) shows a Project every
+    stored copy of an owner message its binding names, and a room a row written elsewhere at once, though that room's
+    read reaches it through the row's derived appearance. A room reads the copies its rule admits (``chat_chain.room_holds``:
+    of a bound opening the first stored, any its probes reach). A first copy (``first``: the positions their row address
+    reads back, else one ``chat_chain.first_copies`` over these rows) holds; a later one is checked when a binding names
+    it, or it was written elsewhere while appearances are being derived (``room_appearances.pending_below``): one read of
+    their bodies and one rule a room. A body no longer of the copy's digest (revised) is not held."""
     from ouroboros import dialogue_store as ds
+    from ouroboros.dialogue_positions import chat_coordinates
+    from ouroboros.room_appearances import pending_below
 
-    suspects: Dict[str, Dict[int, int]] = {}  # Project room -> index in ``picked`` -> coordinate
-    for index, (_address, meta, pos, other) in enumerate(picked):
-        if any(other == str(chat) for key in meta.get("source_keys") or ()
-               for chat in facts.projects_by_source_key.get(tuple(key), ())):
-            suspects.setdefault(other, {})[index] = coordinates[pos]
+    bound = {index for index, (_address, meta, _pos, other) in enumerate(picked)
+             if any(other == str(chat) for key in meta.get("source_keys") or ()
+                    for chat in facts.projects_by_source_key.get(tuple(key), ()))}
+    doubtful = sorted(bound | {index for index, (address, *_rest, other) in enumerate(picked)
+                               if str(address.get("chat_id")) != other})
+    if first is None and doubtful:
+        first = chat_chain.first_copies(root, [picked[index][:3] for index in doubtful])
+    later = [index for index in doubtful if picked[index][2] not in first]
+    if later and coordinates is None:
+        coordinates = chat_coordinates(root, (picked[index][2] for index in later))
+    elsewhere = sorted(coordinates[picked[index][2]] for index in later if index not in bound)
+    deriving = bool(elsewhere) and pending_below(root, elsewhere[-1] + 1, elsewhere[0])
+    suspects: Dict[str, Dict[int, int]] = {}  # room -> index in ``picked`` -> coordinate
+    for index in later:
+        if index in bound or deriving:
+            suspects.setdefault(picked[index][3], {})[index] = coordinates[picked[index][2]]
     if not suspects:
         return picked, {}
     bodies = ds.rows_at(root, "chat", (seq for seqs in suspects.values() for seq in seqs.values()))
@@ -236,8 +253,8 @@ def _conversation_rows(root: Path, room: str, to_addr: Any) -> Tuple[str, List[T
                   if conversation_of(other, entries, [], facts.project_chat_ids)[0] == key
                   for address, meta, pos in entries]
     coordinates = chat_coordinates(root, (entry[2] for entry in candidates))
-    picked, read = _held_copies(root, [entry for entry in candidates if coordinates[entry[2]] <= cutoff], coordinates,
-                                facts)
+    picked, read = _held_copies(root, [entry for entry in candidates if coordinates[entry[2]] <= cutoff], facts,
+                                coordinates=coordinates)
     if copy and not any(coordinates[entry[2]] == cutoff and entry[0]["row_sha256"] == to_addr.strip().rpartition("#")[2]
                         for entry in picked):  # a revised text there is not this copy: ``_bound`` says row_mismatch
         rooms = dict.fromkeys([*memory_inventory.rooms_of_row(memory_inventory.row_meta(row), facts), room])
@@ -310,10 +327,10 @@ def _select_coverage(root: Path, room: str, lineage: Dict[str, Any], *, from_add
             rooms.setdefault(other, []).append(address["row_sha256"])
         rooms = {other: list(dict.fromkeys(refs)) for other, refs in rooms.items()}  # ``page_rows``: a ref once a room
         found, request, mode = [entry[:3] for entry in picked], {"to": to_addr, "conversation": True}, "conversation"
-    elif to_addr and not from_addr:  # "up to here": the room's open rows, as the view counts them, to the address
-        open_rows = {address["row_sha256"] for address, _meta, _pos in memory_inventory.open_room_rows(root, room)}
+    elif to_addr and not from_addr:  # "up to here": the room's open copies, as the view counts them, to the address
+        open_rows = {(address["row_sha256"], pos) for address, _meta, pos in memory_inventory.open_room_rows(root, room)}
         found = [entry for entry in chat_chain.iter_room_rows(root, room, to_addr=to_addr)
-                 if entry[0]["row_sha256"] in open_rows]
+                 if (entry[0]["row_sha256"], entry[2]) in open_rows]  # an older copy is not the open one past it
         request, mode = {"to": to_addr}, "open_to"
     else:
         if not from_addr or not to_addr:

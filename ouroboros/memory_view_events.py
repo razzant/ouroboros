@@ -31,8 +31,9 @@ def capture(spoken, name=None):
 
     Bounds use the common reader order of captured open and sealed arrivals the room's read holds, each with its
     ``reader`` where ``name`` (how that read names a row: ``memory_view_work.Readers.of``) is not its row address (a
-    later copy's ``copy:``). Counts and samples still use the recorded ordinals. A range reader can include
-    interleaved non-arrivals. Arrivals without a recorded author are counted here too (owner choice A).
+    later copy's ``copy:``). Counts and samples still use the recorded ordinals; a sample keeps that ``reader`` too. A
+    range reader can include interleaved non-arrivals. Arrivals without a recorded author are counted here too (owner
+    choice A).
     """
     first = last = first_text = last_known = first_unknown = last_unknown = None
     count = unknown_count = unknown_chars = 0
@@ -60,12 +61,17 @@ def capture(spoken, name=None):
                 first_unknown = (entry, cls["author"])
             if last_unknown is None or pos > last_unknown[2]:
                 last_unknown = entry
+
+    def named(entry):  # how the room's read names this occurrence where that is not its row address
+        reader = name(entry) if name else ""
+        return {"reader": reader} if reader and reader != chat_chain.format_address(entry[0]) else {}
+
     return {"count": count, "unknown_count": unknown_count,
             "bounds": [{"address": chat_chain.format_address(e[0]), "pos": e[2], "ts": str(e[1].get("ts") or ""),
-                        **({"reader": name(e)} if name and name(e) != chat_chain.format_address(e[0]) else {})}
-                       for e in (first, last) if e is not None],
+                        **named(e)} for e in (first, last) if e is not None],
             "unknown_chars": unknown_chars, "unknown_last": str(last_unknown[1].get("ts") or "") if last_unknown else "",
-            "_samples": {"first": first_text, "last": last_known, "unknown_first": first_unknown}}
+            "_samples": {key: pair and (*pair, named(pair[0])) for key, pair in
+                         (("first", first_text), ("last", last_known), ("unknown_first", first_unknown))}}
 
 
 def text_entries(event):
@@ -78,7 +84,7 @@ def finish_capture(event, texts):
         if pair is None:
             event[name] = None
             continue
-        entry, author = pair
+        entry, author, reader = pair
         row = texts.get(entry[0]["row_sha256"], {})
         program = bool(program_source(row or entry[1]))
         text = "" if program else str(row.get("text") or "").strip()
@@ -86,7 +92,7 @@ def finish_capture(event, texts):
                  else author.get("label", "author not recorded"))
         if author.get("via") == "own_account":
             label += " (account not confirmed as my human's)"
-        event[name] = {"address": chat_chain.format_address(entry[0]), "pos": entry[2],
+        event[name] = {"address": chat_chain.format_address(entry[0]), "pos": entry[2], **reader,
                        "ts": str(entry[1].get("ts") or ""), "author": label,
                        "opening": " ".join(text.splitlines()[:1])[:160]}
 
@@ -94,7 +100,8 @@ def finish_capture(event, texts):
 def _sample(sample, *, opening=False):
     if sample is None:
         return "author not recorded"
-    return f"[{sample['address']}; {sample['author']}]" + (f" «{sample['opening']}»" if opening and sample["opening"] else "")
+    where = sample.get("reader") or sample["address"]  # a later copy by its ``copy:``, as the room's read names it
+    return f"[{where}; {sample['author']}]" + (f" «{sample['opening']}»" if opening and sample["opening"] else "")
 
 
 def _unknown(event):

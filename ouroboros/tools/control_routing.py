@@ -954,7 +954,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         author, role = _signed_author(ctx, "page")
         if author is None:
             return f" No page: a {role} drafts no project's last page."
-        newest = chat_chain.reader_address_of(root, max(entries, key=entry_reader_rank))
+        newest = chat_chain.reader_address(max(entries, key=entry_reader_rank), chat_chain.first_copies(root, entries))
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
             reader=ctx, **chronicle_lead_metadata())

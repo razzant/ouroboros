@@ -622,8 +622,8 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     which every page names; imported earlier rows keep those positions here though the room's view and ``chat_history`` show them
     by send time. One row asked by itself (from = to, no task or period) that this room's selection does not hold is named as not
     returned by this reading, never lost or held elsewhere: its ``row:`` address names the chat it was written in, not always a room
-    showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact, and copies on one page are
-    told apart so a partial delivery credits only the positions it carried whole."""
+    showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact, and a copy no row address
+    reads back heads its line with the bound that does (``chat_chain.reader_address``): a partial delivery credits copies carried whole."""
     try:
         int(room)
     except ValueError as exc:
@@ -641,15 +641,10 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     offset = max(int(start or 0), 0)
     alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
     first_header = first_words = first_fingerprint = ""
-    seen: set[str] = set()
-    copies: Dict[str, dict] = {}  # what this one answer read of each row's slot (``chat_chain.first_copies``'s memo)
 
     def render(entry: Any) -> str:
         nonlocal first_header, first_words, first_fingerprint
         header, body = _row_line(*entry, lineage, root=root, addressed=alone)
-        if entry[0]["row_sha256"] in seen:
-            header = f"[copy at position {entry[2]}; {header[1:]}"
-        seen.add(entry[0]["row_sha256"])
         if not first_header:
             first_header, first_words = header, body
             if offset or fingerprint:
@@ -661,7 +656,11 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         return header + " " + body
 
     kept, texts, exhausted = _collect(source, render, limit)
-    texts = unanswered_row_facts(root, kept, texts)  # #5099: the host fact beside my human's words
+    first = chat_chain.first_copies(root, kept)  # one batch over the page: the copies their row address reads back
+
+    def pinned(k: int, header: str) -> str:  # a copy it does not: the bound that reads it, beside the identity quotes name
+        return header if kept[k][2] in first else f"[{chat_chain.reader_address(kept[k], first)}; {header[1:]}"
+    texts = unanswered_row_facts(root, kept, [pinned(k, text) for k, text in enumerate(texts)])  # #5099: the host fact
     if not kept and (offset or fingerprint):
         raise ValueError("row window no longer resolves; restart from start=0 without fingerprint")
     if gaps:
@@ -672,7 +671,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         head += f"; this reading of room {room} did not return that row"
 
     def address(k: int) -> str:
-        return chat_chain.reader_address(kept[k], chat_chain.first_copies(root, [kept[k]], copies))
+        return chat_chain.reader_address(kept[k], first)
 
     def continuation(k: int, done: bool) -> str:
         return (f"complete: no further rows ({_ROW_ORDER})" if done else
@@ -685,7 +684,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     if shown or not kept:
         return text
     first_fingerprint = first_fingerprint or row_window_fingerprint(room, kept[0], first_header + " " + first_words)
-    after = continuation(1, exhausted and len(kept) == 1)
+    first_header, after = pinned(0, first_header), continuation(1, exhausted and len(kept) == 1)  # bound as rendered
     resume = f"next: from={address(0)} start="
     suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
     marker = f"(chars {total}–{total} of {total}) "
@@ -1221,7 +1220,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "node_id": {"type": "string", "description": "One record: as it acts now — its coverage as counts, its text, the corrections and decisions under it, then the host stamp one line per task and its sources."},
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and the marks placed in it after this sequence (the previous page's next_after_seq)."},
-        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id, period and next: from= use stored order. Imported rows appear by send time in the room view and chat_history.'},
+        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id, period and next: from= use stored order. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
         **dict.fromkeys(("from", "to"), row_or_copy),
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",

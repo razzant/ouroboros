@@ -689,6 +689,31 @@ def test_a_projects_other_openings_are_not_read_for_a_period_or_a_pages_end(tmp_
     assert cc.last_room_position(tmp_path, str(room)) == max(pos for _address, _row, pos in _whole(tmp_path, room)) == 24
 
 
+def test_a_conversation_page_over_a_projects_unique_openings_resolves_no_binding_again(tmp_path, monkeypatch, decodes):
+    """Twenty-four tasks of a Project were opened from Main, each opening stored once. Each opening's row address reads
+    it back (one batched ``first_copies``), so the Project's own read holds it by its rule: a conversation page up to
+    the work takes them all without resolving any binding again (only its cutoff's identity is read) and without
+    reading their bodies to check them (75 decodes, 49 identity reads before)."""
+    from ouroboros.projects_registry import create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    project = create_project(tmp_path, "many-openings")
+    room = int(project["chat_id"])
+    openings = [_say(tmp_path, index, f"opening {index}", direction="in", client_message_id=f"opening-{index}")
+                for index in range(24)]
+    work = _say(tmp_path, 30, "the work", chat_id=room, task_id="t-0")
+    _bindings(tmp_path, project, {f"t-{index}": _owner_ref(opening) for index, opening in enumerate(openings)})
+    calls = {"identity": 0, "first_copies": 0}
+    real = (ds.rows_by_identity, cc.first_copies)
+    monkeypatch.setattr(ds, "rows_by_identity", lambda *a, **k: calls.update(identity=calls["identity"] + 1) or real[0](*a, **k))
+    monkeypatch.setattr(cc, "first_copies", lambda *a, **k: calls.update(first_copies=calls["first_copies"] + 1) or real[1](*a, **k))
+    decodes.clear()
+    talk = chronicle._expand(tmp_path, str(room), {}, to_addr=cc.format_address(cc.row_address(work)), conversation=True)[0]
+    assert talk["rows"] == [cc.source_row_id(row) for row in (*openings, work)]
+    assert calls == {"identity": 1, "first_copies": 1} and len(decodes) <= 51, (calls, len(decodes))
+
+
 @pytest.mark.parametrize("saved", ["exact", "client", "checksum"])
 def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_path, saved):
     """An archived opening's list time is written "[1]" but filed under "". The sole binding with an exact ref needs

@@ -329,7 +329,8 @@ def _write_lines(shown, event_rooms, texts, root, readers):
         heading = {**author, "label": author["in_room"]} if "in_room" in author else None
         word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
-            first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
+            where = earlier[1] or item["room_id"]  # the holding room's reader names the copy it shows
+            first = (earlier[1] and readers.of(where)(entry)) or chat_chain.format_address(earlier[0])
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
             word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
                         f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")

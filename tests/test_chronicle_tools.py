@@ -20,7 +20,7 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store, memory_view as mv
+from ouroboros import chat_chain, dialogue_store, memory_view as mv, room_appearances
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
@@ -31,6 +31,7 @@ from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
 from tests._store_shared import result_exists, seed_result
 from tests._chronicle_pages import read_everything
+from tests._memory_inventory_shared import MIND, msg
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
@@ -367,6 +368,22 @@ def test_a_page_up_to_an_address_seals_exactly_the_rooms_open_rows_to_it(tmp_pat
     late = write(ctx, kind="page", text="the late word", covers={"from": at[20], "to": at[20]})
     assert late["rows"] == 1 and store.get(late["node_id"])["covers"]["mode"] == "range" and open_main() == []
     assert "not both" in _chronicle_write(ctx, kind="page", text="x", covers={"to": at[20], "task_ids": ["t2"]})
+    # A reply of the era before the frontier is stored again after a new question: its only open copy lies past
+    # that question, so "up to" the question takes the question alone, though the old copy of the same words lies
+    # before it in the room's read; conversation=true agrees. The reply stays open until a page reaches its copy.
+    old = next(row for _address, row, pos in chat_chain.iter_rows(tmp_path) if pos == 1)
+    asked, again = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": "2026-09-03T00:11:00+00:00",
+                                    "text": "say it again", "client_message_id": "m-again"}, dict(old)])
+    assert open_main() == [21, 22]
+    from ouroboros.chronicle_import import row_lineage
+    from ouroboros.tools.chronicle_coverage import _expand
+
+    for conversation in (False, True):
+        covers = _expand(tmp_path, "1", row_lineage(tmp_path), to_addr=addr(asked), conversation=conversation)[0]
+        assert covers["rows"] == [sha(asked)], (conversation, covers)
+    reopened = write(ctx, kind="page", text="The question came again.", covers={"to": addr(asked)})
+    assert reopened["ok"] and reopened["rows"] == 1 and store.get(reopened["node_id"])["covers"]["rows"] == [sha(asked)]
+    assert open_main() == [22] and sha(again) == shas[1]
 
 
 def test_a_page_without_covers_refuses_unwritten_and_names_the_reader_of_real_addresses(tmp_path):
@@ -1734,3 +1751,148 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
                                                           "could not be read back (OSError)", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind
+
+
+# --- the bound a rows page prints reads its own row back (#5697) -------------------------------------
+
+from tests.test_chronicle_member_bounds import copied_room  # noqa: E402,F401  (stored A3, B1, A2, C4)
+
+_PRINTED = re.compile(r"^\[(?:(copy:\d+#[0-9a-f]{64}); )?[^\n]*?; (row:-?\d+@[^\s;\]]+#[0-9a-f]{12})\] ([^\n]*)", re.M)
+
+
+def test_a_later_copy_whose_first_copy_is_off_the_page_prints_the_bound_that_reads_it(copied_room, tmp_path):  # noqa: F811
+    """From the early answer B to the closing one C the page shows the delayed answer's later copy A2: its row
+    address reads its first copy A3, stored before B and off this page. Its header keeps that row identity for
+    quotes and prints beside it the copy's own bound, so B to that bound returns B and A2, the bound alone A2, and a
+    page over B to it seals them, where the row address made B..A an empty range. A first copy prints its row
+    address alone."""
+    _journal, (delayed, early, closing), _opening = copied_room
+    ctx = ctx_for(tmp_path)
+
+    def printed(first, last):
+        text = _memory_read(ctx, room_id="1", rows=True, **{"from": first, "to": last})
+        return [(found[1] or found[2], found[2], found[3]) for found in _PRINTED.finditer(text)]
+
+    b, a, c = printed(addr(early), addr(closing))
+    assert [line[1] for line in (b, a, c)] == [addr(early), addr(delayed), addr(closing)]
+    assert (b[0], a[0], c[0]) == (addr(early), f"copy:2#{sha(delayed)}", addr(closing))
+    assert delayed["text"] in a[2]
+    assert printed(b[0], a[0]) == [b, a] and printed(a[0], a[0]) == [a] and printed(a[0], c[0]) == [a, c]
+    assert printed(b[0], a[1]) == []  # A's row address reads A3, stored before B: the empty range of the old header
+    page = write(ctx, kind="page", text="The early answer, then the delayed one again.",
+                 covers={"from": b[0], "to": a[0]}, room_id="1")
+    assert page["ok"] and page["rows"] == 2, page
+
+
+# --- Main readers beside a Main appearance still being indexed (#5697) --------------------------------
+def _pending_bridge(tmp_path):
+    from ouroboros.projects_registry import create_project
+
+    room = create_project(tmp_path, "alpha")["chat_id"]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t1", current_chat_id=1)
+    a = msg("2026-11-01T10:00:00Z", "Main question")
+    b = msg("2026-11-01T10:01:00Z", "Unsealed bridge answer", chat_id=room, direction="out",
+            logical_room_chat_id=1, source="skill:telegram",
+            transport={"kind": "telegram", "conversation_id": str(room), "bot_id": "123"})
+    c = msg("2026-11-01T10:02:00Z", "Main follow-up")
+    gap = room_appearances.GAP_DETAILS[room_appearances.APPEARANCES_DERIVING]
+
+    def read_rows(first, last):
+        return _memory_read(ctx, room_id="1", rows=True, **{"from": first, "to": last})
+
+    def addresses(text):
+        return re.findall(r"; (row:\S+#[0-9a-f]{12})\]", text)
+
+    dialogue_store.append(tmp_path, "chat", a, appearances=None)
+    first, bridge, last = (chat_chain.format_address(chat_chain.row_address(row)) for row in (a, b, c))
+    ordinary = read_rows(first, first)
+    assert addresses(ordinary) == [first] and gap not in ordinary
+    # An older body writes the bridge under the Project's physical chat number without the Main key.
+    dialogue_store.append(tmp_path, "chat", b, appearances=None)
+    dialogue_store.append(tmp_path, "chat", c, appearances=None)
+    return ctx, (first, bridge, last), gap, read_rows, addresses, [chat_chain.source_row_id(row) for row in (a, c)]
+
+
+def test_main_page_readers_do_not_bridge_a_pending_telegram_appearance(tmp_path):
+    ctx, (first, bridge, last), gap, read_rows, addresses, expected = _pending_bridge(tmp_path)
+    covers = page_covers(tmp_path, "1", from_addr=first, to_addr=last)["covers"]
+    assert covers["rows"] == expected
+    covers.update(mode="conversation", rooms={"1": covers["rows"]}, request={"to": last, "conversation": True})
+    page = ChronicleStore(tmp_path).publish_page(room_id="1", text="Both Main remarks.", covers=covers, author=MIND)
+    assert page.ok
+    node = page.record["id"]
+
+    def readers():
+        listing = _memory_read(ctx, node_id=node, members=True)
+        document = _memory_read(ctx, node_id=node)
+        return ["\n".join(line for line in listing.splitlines() if line.startswith("- sealed rows of room:1:")),
+                document.split("\nRooms this page covers:\n", 1)[1].splitlines()[0]]
+
+    before = readers()
+    partial = read_rows(first, last)
+    assert addresses(partial) == [first, last]
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    full = read_rows(first, last)
+    assert addresses(full) == [first, bridge, last] and gap not in full
+
+    for line in [*before, *readers()]:
+        followed = [addr for start, end in re.findall(r"rows=true, from='([^']+)', to='([^']+)'", line)
+                    for addr in addresses(read_rows(start, end))]
+        assert followed == [first, last], line
+    assert gap in partial
+
+
+def test_untold_main_rows_beside_a_pending_telegram_appearance_each_have_their_own_reader(tmp_path):
+    """The bridge answer stays filed under its Project's chat number until its Main appearance is derived, so Main's
+    untold rows are read around it. While the read names that gap each untold row has its own reader, which returns
+    only that row before and after the bridge appears; once the gap ends a run is read by one reader."""
+    ctx, (first, bridge, last), gap, read_rows, addresses, _ = _pending_bridge(tmp_path)
+
+    def untold():
+        """The listing's head and the readers its one line of untold rows prints."""
+        listing = _memory_read(ctx, room_id="1", members=True)
+        lines = [line for line in listing.splitlines() if line.startswith("- untold rows of room:1:")]
+        assert len(lines) == 1, listing
+        return listing.splitlines()[0], re.findall(r"rows=true, from='([^']+)', to='([^']+)'", lines[0])
+
+    def follow(readers):
+        return [address for start, end in readers for address in addresses(read_rows(start, end))]
+
+    head, readers = untold()
+    assert f"; incomplete: {gap}" in head and head.endswith("; untold rows: 2 in 1 run"), head
+    assert readers == [(first, first), (last, last)] and follow(readers) == [first, last]
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    assert follow(readers) == [first, last]  # the readers printed during the gap still return one row each
+    head, derived = untold()
+    assert gap not in head and derived == [(first, last)] and follow(derived) == [first, bridge, last]
+
+
+def test_a_later_bridge_copy_waiting_for_its_main_appearance_bounds_nothing_in_main_until_derived(tmp_path):
+    """The bridge answer's Main appearance is derived; an older body then stores the same answer again after the
+    follow-up, under its Project's chat number without the Main key. The projection shows that copy in Main at once,
+    Main's own read only once its appearance is derived. Until then Main's newest row and a conversation page's
+    cutoff stay at the follow-up and the copy's address is refused there, as Main's reader refuses it; once derived,
+    the copy is Main's newest and bounds both."""
+    from ouroboros.tools.chronicle_coverage import _expand
+
+    _ctx, (first, bridge, last), _gap, read_rows, addresses, (opening, follow_up) = _pending_bridge(tmp_path)
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    answer = next(row for _address, row, pos in chat_chain.iter_rows(tmp_path) if pos == 1)
+    dialogue_store.append(tmp_path, "chat", dict(answer), appearances=None)
+    copy, main = f"copy:3#{sha(answer)}", {"id": "turn0001", "chat_id": 1}
+
+    def newest():
+        return mv.capture_memory_view(tmp_path, main, mv.view_spec_for_task(main, tmp_path)).room["newest"]
+
+    def conversation(to):
+        return _expand(tmp_path, "1", {}, to_addr=to, conversation=True)[0]["rows"]
+
+    assert newest() == last
+    assert "row_not_in_room" in read_rows(copy, copy)
+    for selector in ({"to_addr": copy}, {"to_addr": copy, "conversation": True}):
+        with pytest.raises(chat_chain.RowAddressError, match="row_not_in_room"):
+            _expand(tmp_path, "1", {}, **selector)
+    assert conversation(last) == [opening, sha(answer), follow_up]
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    assert newest() == copy and addresses(read_rows(copy, copy)) == [bridge]
+    assert conversation(copy) == [opening, sha(answer), follow_up]

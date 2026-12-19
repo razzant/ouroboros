@@ -933,3 +933,45 @@ def test_task_telling_left_reader_opens_both_rows_after_resumed_import(resumed_t
         over = chronicle.get(written["node_id"])["over"]
         assert over["rooms"] == {alpha: [chat_chain.source_row_id(row) for row in (live, imported)]}
         assert set(over["scope"]["rooms"][alpha].values()) == {left["from"], left["to"]}
+
+
+def test_a_closing_page_names_its_newest_row_without_reading_the_rows_that_share_its_time(room, monkeypatch):
+    """Four different messages reached the Project in the same second, the last its newest. The closing page names that
+    cutoff from the open rows in hand: each of the four is another row of that time, so naming it reads no position
+    and no body of the other three (it read their positions and three bodies when only the newest was asked)."""
+    from ouroboros import chat_chain, dialogue_positions
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    chat = registry.get_project(room, "alpha")["chat_id"]
+    rows = [shared.msg("2026-11-29T00:05:00Z", f"Said at once, {n}.", chat_id=chat, source="web") for n in range(4)]
+    for row in rows:
+        ds.append(room, "chat", row)
+    assert ChronicleStore(room).ensure_activated()["kind"] == "activation"
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda *_args, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    reads, inside = {"positions": 0, "bodies": 0}, []
+    real = (chat_chain.first_copies, dialogue_positions.ordinals_of, ds.rows_at)
+
+    def first_copies(root, entries, memo=None):
+        inside.append(True)
+        try:
+            return real[0](root, entries, memo)
+        finally:
+            inside.pop()
+
+    def counted(name, read):
+        def counting(root, stream, wanted):
+            wanted = list(wanted)
+            reads[name] += len(wanted) if inside else 0
+            return read(root, stream, wanted)
+        return counting
+
+    monkeypatch.setattr(chat_chain, "first_copies", first_copies)
+    monkeypatch.setattr(dialogue_positions, "ordinals_of", counted("positions", real[1]))
+    monkeypatch.setattr(ds, "rows_at", counted("bodies", real[2]))
+    ctx = read_everything(ToolContext(repo_dir=room, drive_root=room, task_id="closer01", current_chat_id=int(chat)))
+    said = _close_project(ctx, "alpha", "All four were answered.")
+    assert said.startswith("OK: project alpha is closed.") and said.endswith("sealing 4 open rows."), said
+    assert reads == {"positions": 0, "bodies": 0}, reads

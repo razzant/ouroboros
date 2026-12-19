@@ -252,6 +252,37 @@ def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_imp
     assert result.ok and covers['count'] == 1 and covers['rows'] == [chat_chain.source_row_id(unread)]
 
 
+def test_a_terminal_reader_ending_at_a_later_copy_of_its_first_row_reads_the_rows_between(tmp_path, monkeypatch):
+    """The writer's terminal rows older, newer and older again (one row delivered twice, after a resumed import put
+    older's first copy behind live rows): the line's reader ends at the later copy by its ``copy:``, so it reads the
+    rows between, never collapses to older..older, whose row address reads the first copy back."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.memory_sealing import terminal_links
+    from tests._dialogue import resume_import_behind_live_rows
+
+    first = shared.msg(_ts(1), 'Page opening.', direction='out')
+    older = _finish(2, '1', 'writer01')
+    middle = shared.msg(_ts(3), 'Between the terminal rows.', direction='out')
+    newer = _finish(4, '1', 'writer01', outcome='finished')
+    store = resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, newer])
+    ds.append(tmp_path, 'chat', dict(older))  # the same row delivered again: a second stored copy
+    entries = list(chat_chain.iter_room_rows(tmp_path, '1'))
+    assert [pos for _address, _row, pos in entries] == [0, 3, 1, 2, 4]
+    assert entries[1][0]['row_sha256'] == entries[4][0]['row_sha256']
+    writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
+    page = store.publish_page(room_id='1', text='The opening.', author=writer,
+                              covers={'rows': [chat_chain.source_row_id(first)], 'stream_span': [0, 0]})
+    assert page.ok
+    [line] = terminal_links(tmp_path, store.get(page.record['id']))
+    assert line.count('host summary (completed') == 3, line
+    match = re.search(r"memory_read\(room_id='1', rows=true, from='([^']+)', to='([^']+)'\)", line)
+    copy = f"copy:4#{chat_chain.source_row_id(older)}"
+    assert match and match.groups() == (_addr(older), copy)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id='h1', current_chat_id=1)
+    text = read(ctx, deliver=False, room_id='1', rows=True, **{'from': _addr(older), 'to': copy})
+    assert middle['text'] in text and text.count('Done.') == 3 and first['text'] not in text
+
+
 def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_path, monkeypatch):
     import ouroboros.tools.chronicle as chronicle
 

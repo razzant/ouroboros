@@ -49,8 +49,8 @@ class Readers:
     from the rows alone, and so is a sealed one in a room whose whole sealed history is in hand (``full``, the
     ``ordered_seals``); a sealed copy of any other room reads by its ``copy:``. Behind a later frontier one batched read
     over all these rows says (``first_copies``, one memo a capture). The view shows a Project each copy of an owner
-    message its binding names; its own read holds the first stored copy and each its probes reach (``_held_copies``,
-    the rule ``chat_chain._bound`` applies there).
+    message its binding names, and a room a row written elsewhere before that room's read reaches it; its own read
+    holds the first stored copy and each its probes reach (``_held_copies``, the rule ``chat_chain._bound`` applies there).
     """
 
     def __init__(self, store, root, by_room, sealed=None, full=()):
@@ -69,18 +69,14 @@ class Readers:
                 seen = set()
                 self.first.update(pos for address, _meta, pos in sorted(entries, key=entry_reader_rank)
                                   if not (address["row_sha256"] in seen or seen.add(address["row_sha256"])))
-        later = [(address, meta, pos, str(room)) for room, entries in named
-                 for address, meta, pos in entries if pos not in self.first and meta.get("source_keys")]
-        facts = memory_inventory.membership_facts(root) if later else None
-        doubt = [entry for entry in later if any(entry[3] == str(chat) for key in entry[1]["source_keys"]
-                                                 for chat in facts.projects_by_source_key.get(tuple(key), ()))]
+        later = [(address, meta, pos, str(room)) for room, entries in named for address, meta, pos in entries
+                 if pos not in self.first and (meta.get("source_keys") or str(address.get("chat_id")) != str(room))]
         self.dropped = set()
-        if doubt:
-            from ouroboros.dialogue_positions import chat_coordinates
+        if later:  # a later copy a binding names, or written elsewhere: does its room's own read hold it?
             from ouroboros.tools.chronicle_coverage import _held_copies
 
-            held = _held_copies(root, doubt, chat_coordinates(root, (entry[2] for entry in doubt)), facts)[0]
-            self.dropped = {entry[2:] for entry in doubt} - {entry[2:] for entry in held}
+            held = _held_copies(root, later, memory_inventory.membership_facts(root), self.first)[0]
+            self.dropped = {entry[2:] for entry in later} - {entry[2:] for entry in held}
 
     def of(self, room):
         """``room``'s reader name of one row: its row address or ``copy:``, "" for a copy that room does not hold."""

@@ -115,6 +115,49 @@ def test_rejected_fitted_page_reaches_untouched_row_suffix(tmp_path, monkeypatch
     assert store.get(first.record_id)["metadata"]["input_sha256"] != store.get(second.record_id)["metadata"]["input_sha256"]
 
 
+def test_a_rejected_prefix_leaves_a_tail_that_reads_no_copy_of_the_shared_opening(tmp_path, monkeypatch, light):
+    """Two archives open with one line, [X, A, B] and [X, C], and the old cursor covers nothing, so every row is open
+    and the second X is a copy of the first. Light's window holds two rows: X, A are drafted and rejected. The rest
+    is B and C, read between their own copies; the second X stored between them is no row of that rest, so the next
+    input holds B and C, never an X, and its draft seals exactly those two."""
+    shared.projects(tmp_path)
+    _consciousness(monkeypatch, False)
+    opening = shared.msg("2026-09-01T00:00:00+00:00", "XRAY the shared opening " + "x" * 700, client_message_id="x")
+    alpha, bravo, charlie = (shared.msg(f"2026-09-01T00:0{n}:00+00:00", f"{name} words of its own " + name[0] * 700,
+                                        client_message_id=name) for n, name in ((1, "ALPHA"), (2, "BRAVO"), (3, "CHARLIE")))
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_ONE, opening, alpha, bravo)
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_TWO, opening, charlie)
+    memory = tmp_path / "memory"
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / "dialogue_blocks.json").write_text("[]", encoding="utf-8")
+    (memory / "dialogue_meta.json").write_text(json.dumps(
+        {"chat_log_signature": jsonl_generation_signature(tmp_path / "archive" / shared.ARCHIVE_ONE),
+         "last_consolidated_offset": 0}), encoding="utf-8")
+    dialogue_test.import_all(tmp_path)
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()["kind"] == "activation"
+    shas = {pos: address["row_sha256"] for address, _row, pos in shared.cold(tmp_path, 0)}
+    assert shas[0] == shas[3] and len(set(shas.values())) == 4
+    trace = _shortage("1", 4, tmp_path)
+    unit = next(mf.candidate_units(tmp_path, store, mi.shortage_from_trace(trace), allow_legacy=False))
+    assert [pos for _address, _row, pos in unit.segment.rows] == [0, 1, 2, 4]
+    pair = mf.replace(unit.segment, rows=unit.segment.rows[:2], to_addr=dict(unit.segment.rows[1][0]))
+    two = mf.build_writer_input(tmp_path, store, mf.replace(unit, segment=pair), budget_tokens=None)
+    monkeypatch.setattr(mf, "_light_fit", lambda _: (len(two.prompt) + 40, len))
+    first = _run(tmp_path, _Light(), direct=True, trace=trace)
+    assert first.outcome == "published"
+    assert store.get(first.record_id)["covers"]["rows"] == [shas[0], shas[1]]
+    assert store.decide(first.record_id, False, shared.MIND, "The helper misread the opening.").ok
+    llm = _Light()
+    second = _run(tmp_path, llm, direct=True, trace=_shortage("1", 4, tmp_path))
+    assert second.outcome == "published", second
+    assert len(llm.prompts) == 1
+    assert "BRAVO" in llm.prompts[0] and "CHARLIE" in llm.prompts[0], llm.prompts[0]
+    assert "XRAY" not in llm.prompts[0] and "ALPHA" not in llm.prompts[0], llm.prompts[0]
+    covers = store.get(second.record_id)["covers"]
+    assert covers["rows"] == [shas[2], shas[4]] and covers["stream_span"] == [2, 4], covers
+
+
 def test_part_prefix_search_handles_later_terminal_stamp_reduction(tmp_path, monkeypatch, light):
     shared.world(tmp_path)
     _consciousness(monkeypatch, False)

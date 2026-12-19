@@ -476,13 +476,10 @@ def test_an_exact_copy_of_a_coalesced_notice_bounds_its_range_as_a_reader_names_
     assert middle['text'] in observed and outside['text'] not in observed
 
 
-@pytest.mark.parametrize('sealed', [False, True], ids=['open', 'copies-sealed'])
-def test_event_bounds_ending_at_a_redelivered_arrival_read_the_arrival_between(tmp_path, sealed):
+def _redelivered_arrivals(tmp_path, sealed):
     """A place's arrivals A, B and A again (delivered twice, no client id: a second stored copy) in a room I never
-    spoke in. The last bound is the later copy, whose row address reads A back: the events' range names it by its
-    ``copy:`` and reads B, whether the copies are open or sealed beside an open B."""
+    spoke in, the copies of A sealed beside an open B when ``sealed``; the capture of Main's view of it."""
     from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_form_facts import memory_composition
     from ouroboros.places import conversation_chat_id
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.tools.chronicle import page_covers
@@ -512,12 +509,123 @@ def test_event_bounds_ending_at_a_redelivered_arrival_read_the_arrival_between(t
                                   replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
     [room] = next(g for g in snap.conversations if g['key'] == 'slack:T1:C1')['rooms']
     assert not room['engaged'] and room['events']['count'] == 3
+    return room_id, (said, between), (start, copy), room, snap
+
+
+def _event_source(snap, room_id):
+    from ouroboros.memory_form_facts import memory_composition
+
+    parts = memory_composition(mv.snapshot_from_json(mv.snapshot_json(snap)), mv.FULL_VIEW)['blocks']['room']['parts']
+    return next(s for part in parts if part['kind'] == 'conversation_events' for s in part['sources']
+                if s['room_id'] == room_id)['events']
+
+
+@pytest.mark.parametrize('sealed', [False, True], ids=['open', 'copies-sealed'])
+def test_event_bounds_ending_at_a_redelivered_arrival_read_the_arrival_between(tmp_path, sealed):
+    """The last bound of A, B, A' is the later copy, whose row address reads A back: the events' range names it by its
+    ``copy:`` and reads B, whether the copies are open or sealed beside an open B."""
+    room_id, (said, between), (start, copy), room, snap = _redelivered_arrivals(tmp_path, sealed)
     assert [bound['address'] for bound in room['events']['bounds']] == [start, start]  # the row identities
-    snap = mv.snapshot_from_json(mv.snapshot_json(snap))
-    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
-    source = next(s for part in parts if part['kind'] == 'conversation_events' for s in part['sources']
-                  if s['room_id'] == room_id)['events']
-    reader = source['range_read']['arguments']
+    reader = _event_source(snap, room_id)['range_read']['arguments']
     assert reader == {'room_id': room_id, 'rows': True, 'from': start, 'to': copy}
     text = _memory_read(_ctx(tmp_path, 'reader01'), **reader)
     assert between['text'] in text and text.count(said['text']) == 2
+
+
+@pytest.mark.parametrize('sealed', [False, True], ids=['open', 'copies-sealed'])
+def test_an_event_sample_at_a_redelivered_arrival_reads_that_copy(tmp_path, sealed):
+    """The last sample of A, B, A' (its latest recorded arrival) is the later copy: the room line and the sample's
+    reader name it by its ``copy:``, as the last bound does, and read that one arrival, never the first copy alone;
+    the sample keeps its row identity, and the first sample, a first copy, keeps its row address."""
+    from ouroboros.memory_view_events import room_line
+
+    room_id, (said, _between), (start, copy), room, snap = _redelivered_arrivals(tmp_path, sealed)
+    first, last = room['events']['first'], room['events']['last']
+    assert (first['address'], first['pos'], 'reader' in first) == (start, 0, False)
+    assert (last['address'], last['pos'], last.get('reader')) == (start, 2, copy)  # identity kept, reader beside it
+    assert f"; last [{copy}; " in room_line(room) and f"first [{start}; " in room_line(room)
+    samples = _event_source(snap, room_id)['samples']
+    assert samples['first']['read']['arguments'] == {'room_id': room_id, 'rows': True, 'from': start, 'to': start}
+    reader = samples['last']['read']['arguments']
+    assert reader == {'room_id': room_id, 'rows': True, 'from': copy, 'to': copy}
+    assert _event_source(snap, room_id)['bounds'][-1]['read'] == samples['last']['read']
+    assert _memory_read(_ctx(tmp_path, 'reader01'), **reader).count(said['text']) == 1
+
+
+def test_a_gist_of_redelivered_replies_seen_from_another_room_reads_the_reply_between(tmp_path):
+    """My replies A, B and A again in Main, then the work's telling without a fold; a view from another room shows
+    Main's gist (F6g). The gist line's reply range and the holding unit's reader take each edge as the capture named
+    that occurrence, so both end at the later copy's ``copy:`` and read B between, never collapse to A..A."""
+    from ouroboros.memory_view_conversation_forms import _gist_lines, source_index
+
+    a, b = _redelivered_reply_room(tmp_path)
+    ds.append(tmp_path, 'chat', shared.msg('2026-11-29T00:05:00Z', 'Finished.', direction='system',
+              type='task_summary', task_id='speaker01', status='completed', wake_summary='Said, then between.',
+              summary_kind='terminal_root_projection', wake_summary_own=True))
+    captured = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                      replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    group = next(g for g in captured.conversations if any(r['room_id'] == '1' for r in g['rooms']))
+    start, copy = chat_chain.format_address(chat_chain.row_address(a)), f"copy:2#{chat_chain.source_row_id(a)}"
+    for snap in (captured, mv.snapshot_from_json(mv.snapshot_json(captured))):
+        group = next(g for g in snap.conversations if g['key'] == group['key'])
+        data = source_index(replace(snap, story=[], room=None, conversations=[group]))[group['key']]
+        [line] = _gist_lines(group, gists=data['gists'], replies=data['replies'])
+        assert line.startswith(f"[{start} → {copy}] «Said, then between.»"), line
+        level = mv.FloorLevel((('F6g', (group['key'],)),))
+        held = forms.holding_room(replace(snap, story=[], room=None, conversations=[group]), level)
+        [description] = [text for _n, text in held['largest'] if text.startswith('work gists,')]
+        observed, args = _read_unit(tmp_path, description)
+        assert args == {'room_id': '1', 'from': start, 'to': copy}, description
+        assert observed.count('Said. ') == 2 and 'Between. ' in observed
+
+
+def test_a_later_copy_another_room_holds_whole_is_named_there_by_that_rooms_reader(tmp_path):
+    """My human's message in Main that Alpha's binding names as its origin, stored twice: the second archive opens
+    with the first's line, and only the first archive is behind the frontier. Seen from a third room, Main holds the
+    open copy whole and Alpha names it as the same row as in room 1, by Main's reader of that occurrence: its
+    ``copy:``, never its row address, which reads the first copy behind the frontier back."""
+    import json
+
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.utils import jsonl_generation_signature
+    from tests._dialogue import import_all
+    from tests.test_memory_view_room import _view
+
+    rooms = shared.projects(tmp_path)  # Alpha's binding names my human's origin-a message in Main
+    alpha, beta = str(rooms['alpha']), str(rooms['beta'])
+    origin = shared.msg('2026-09-01T00:05:00+00:00', shared.ORIGIN, client_message_id='origin-a')
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_ONE, origin)
+    shared.append(tmp_path / 'archive' / shared.ARCHIVE_TWO, origin,
+                  shared.msg('2026-09-01T00:06:00+00:00', 'And the rest.', client_message_id='m1'))
+    memory = tmp_path / 'memory'
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / 'dialogue_blocks.json').write_text(json.dumps([
+        {'ts': '2026-09-01T01:00:00+00:00', 'type': 'summary', 'range': '00:05 - 00:05', 'message_count': 1,
+         'content': '### Block zero', 'rooms': [{'room_id': '1', 'label': 'Main', 'message_count': 1,
+                                                 'content': 'Main asked.'}]}]), encoding='utf-8')
+    (memory / 'dialogue_meta.json').write_text(json.dumps(
+        {'chat_log_signature': jsonl_generation_signature(tmp_path / 'archive' / shared.ARCHIVE_ONE),
+         'last_consolidated_offset': 1}), encoding='utf-8')
+    import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    for row in (shared.msg('2026-09-01T00:07:00+00:00', 'My answer in Main.', direction='out', task_id='root1'),
+                shared.msg('2026-09-01T00:08:00+00:00', 'My answer in Alpha.', chat_id=int(alpha), direction='out',
+                           task_id='ta1')):
+        ds.append(tmp_path, 'chat', row)
+    address, sha = chat_chain.format_address(chat_chain.row_address(origin)), chat_chain.source_row_id(origin)
+    found = [entry for entry in chat_chain.iter_room_rows(tmp_path, '1') if entry[0]['row_sha256'] == sha]
+    assert [entry[2] for entry in found] == [0, 1]
+    copy = f"copy:1#{sha}"
+    snapshot, _text = _view(tmp_path, {'id': 'betaroot', 'type': 'task', 'chat_id': int(beta)})
+    shown = {item['room_id']: word for group in snapshot.conversations for item in group['rooms']
+             for word in item['words'] if word['address'] == address}
+    assert set(shown) == {'1', alpha} and shown['1'].get('pos') == 1 and not shown['1'].get('again'), shown
+    assert shown[alpha]['again'] == copy and shown[alpha]['line'].endswith(
+        f"delivered again: the same row as in room 1: {copy}; "
+        f"memory_read(room_id='1', rows=true, from='{copy}', to='{copy}')"), shown[alpha]['line']
+    parts = memory_composition(snapshot, mv.FULL_VIEW)['blocks']['room']['parts']
+    [earlier] = [s['earlier']['read']['arguments'] for p in parts if p['kind'] == 'conversation_row'
+                 for s in p['sources'] if s['room_id'] == alpha and s.get('again')]
+    assert earlier == {'room_id': '1', 'rows': True, 'from': copy, 'to': copy}
+    assert shared.ORIGIN in _memory_read(_ctx(tmp_path, 'reader01'), **earlier)

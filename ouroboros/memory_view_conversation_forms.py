@@ -199,9 +199,9 @@ def _kind(word):
 
 
 def _sources(group):
-    from ouroboros.memory_view_work import row_range, word_reader_rank
+    from ouroboros.memory_view_work import row_range, stored_row_extents, word_reader_rank
     words, kinds, rooms, owners, ids = [], {}, {}, [], set()
-    replies, held = {}, {}  # a work's reply bounds per chat they were written in, and per room showing them
+    replies, held = {}, {}  # a work's replies per chat they were written in, and per room showing them
     untold = 0
     overheard_rooms, overheard_words = 0, []
     for room in group["rooms"]:
@@ -216,11 +216,8 @@ def _sources(group):
             key = word.get("work_id") or word.get("task_id")
             if word.get("kind") == "ouroboros" and key and word.get("gist"):
                 chat = word["address"].partition("@")[0]  # a range per written chat, as the gist line shows it
-                rank = word_reader_rank(word)
-                for spans, span in ((replies, (key, chat)), (held, (key, chat, room["room_id"]))):
-                    first, last = spans.get(span, (word, word))
-                    spans[span] = (word if rank < word_reader_rank(first) else first,
-                                   word if rank > word_reader_rank(last) else last)
+                replies.setdefault((key, chat), []).append(word)
+                held.setdefault((key, chat, room["room_id"]), []).append(word)
             if kind == "owner":
                 owners.append(word)
             elif kind == "untold":
@@ -230,10 +227,15 @@ def _sources(group):
             overheard_rooms += 1
             overheard_words.extend(parts["unread"])
     ranges, readers = {}, {}
-    for (key, _chat), (first, last) in sorted(replies.items(), key=lambda item: item[1][0]["pos"]):
-        ranges.setdefault(key, []).append(row_range(first["address"], last["address"]))
-    for (key, _chat, room_id), (first, last) in sorted(held.items(), key=lambda item: item[1][0]["pos"]):
-        readers.setdefault(key, []).append((room_id, first["address"], last["address"]))
+
+    def ends(span):  # each edge as the capture named that occurrence, a later copy by its ``copy:`` reader
+        (_, first), (_, last) = stored_row_extents(span)
+        return first, last
+
+    for (key, _chat), span in sorted(replies.items(), key=lambda item: min(item[1], key=word_reader_rank)["pos"]):
+        ranges.setdefault(key, []).append(row_range(*ends(span)))
+    for (key, _chat, room_id), span in sorted(held.items(), key=lambda item: min(item[1], key=word_reader_rank)["pos"]):
+        readers.setdefault(key, []).append((room_id, *ends(span)))
     return {"words": words, "kinds": kinds, "rooms": rooms,
             "replies": {key: ", ".join(spans) for key, spans in ranges.items()},
             # Each room's part of those replies, which that room's reader returns: membership, not the address's
