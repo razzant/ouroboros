@@ -548,26 +548,6 @@ def test_the_public_log_and_task_event_readers_hand_clients_the_whole_thread(tmp
     assert [served for served, _line in delta] == [row]
 
 
-def _resume_chat_import(root, monkeypatch, delayed, fresh):
-    """Reserve old coordinates, append live rows, then let the import assign ordinals."""
-    def interrupt(*_args):
-        raise SystemExit("interrupted")
-
-    dialogue_test.confirm_first_use(root)
-    di.cutover(root)
-    ds.append(root, "chat", {"chat_id": 1, "direction": "in", "ts": TS, "text": "before the downgrade"})
-    di.export_for_older_body(root)
-    dialogue_test.seed(root, live={"chat": delayed})
-    with monkeypatch.context() as stopped:
-        stopped.setattr(di, "import_segment", interrupt)
-        with pytest.raises(SystemExit, match="interrupted"):
-            di.cutover(root)
-    store.close_connections()
-    for row in fresh:
-        ds.append(root, "chat", row)
-    di.cutover(root)
-
-
 @pytest.mark.parametrize("seals", ["reply", "reply_and_old_finish", "crossing"],
                          ids=["two_open_stamps", "also_sealed_stamp", "crossed_seals"])
 def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrupted_import(
@@ -628,7 +608,7 @@ def test_place_rooms_and_finish_stamps_follow_stream_positions_after_an_interrup
     live_rows = [read_word, missed_word, other, older]
     if crossed:
         live_rows = [low_seal, *live_rows, open_reply, open_finish]
-    _resume_chat_import(tmp_path, monkeypatch, [imported_word, reply, latest], live_rows)
+    dialogue_test.resume_chat_import(tmp_path, monkeypatch, [imported_word, reply, latest], live_rows)
 
     # Witness that this is a genuine coordinate/ordinal inversion, using the same source the reader uses.
     chain = list(chat_chain.iter_rows(tmp_path))
@@ -718,7 +698,7 @@ def test_page_and_fallback_stamps_follow_ordinals_after_interrupted_import(tmp_p
     terminal, host = "terminal_root_projection", "host_task_facts"
     newer = [summary(tasks[0], terminal, 3, "completed"), summary(tasks[1], host, 4, "completed")]
     older = [summary(tasks[0], terminal, 1, "failed"), summary(tasks[1], host, 2, "failed")]
-    _resume_chat_import(tmp_path, monkeypatch, newer, older)
+    dialogue_test.resume_chat_import(tmp_path, monkeypatch, newer, older)
     opening, *entries = chat_chain.iter_room_rows(tmp_path, "1")
     assert opening[2] == 0 and [pos for _address, _row, pos in entries] == [3, 4, 1, 2]
     ref = chat_chain.format_address

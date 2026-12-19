@@ -57,11 +57,13 @@ import json
 import pathlib
 import re
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import islice, pairwise
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import chat_chain
+from ouroboros.chronicle_heads import fill_heads, tail_status
 from ouroboros.chronicle_import import legacy_frontier
 from ouroboros.chronicle_pages import FactPage, TASK_KEYS, ViewReadPlan
 from ouroboros.chronicle_store import ChronicleStore, capture, capture_memo, draft_signer, source_time_span
@@ -228,8 +230,11 @@ def _membership_facts(root: Any) -> MembershipFacts:
         key = _source_ref_identity(ref) if ref else None
         if key is not None:
             by_key.setdefault(key, set()).add(chat)
-    return MembershipFacts(projects, dict(all_task_bindings(root)),
-                           {key: frozenset(chats) for key, chats in by_key.items()}, RoomResolver(root))
+    facts = MembershipFacts(projects, dict(all_task_bindings(root)),
+                            {key: frozenset(chats) for key, chats in by_key.items()}, RoomResolver(root))
+    if proof := capture_memo(root, "membership_proof", lambda: None):
+        proof.enter_context(facts.rooms.defer_answers())
+    return facts
 
 
 def rooms_of_row(meta: Mapping[str, Any], facts: MembershipFacts, *, on_unreadable=None) -> FrozenSet[str]:
@@ -239,7 +244,7 @@ def rooms_of_row(meta: Mapping[str, Any], facts: MembershipFacts, *, on_unreadab
 
     chat = chat_chain._row_chat_id(meta)
     rooms = set(row_rooms(chat, meta, facts.project_chat_ids, facts.rooms, on_unreadable=on_unreadable))
-    if binding_origin_allowed(chat, meta):
+    if facts.projects_by_source_key and binding_origin_allowed(chat, meta):
         for key in meta.get("source_keys") or ():
             rooms.update(facts.projects_by_source_key.get(tuple(key), ()))
     return frozenset(str(room) for room in rooms)
@@ -290,19 +295,21 @@ def _entry(fact: List[Any]) -> Tuple[int, Dict[str, Any], Dict[str, Any], Option
     return pos, chat_chain.address_at(meta, seq, legacy, sha=sha), meta, terminal
 
 
-def tail_read_plan(seal_room=None, *, legacy_seals=False) -> ViewReadPlan:
+def tail_read_plan(seal_room=None, *, legacy_seals=False, heads=False) -> ViewReadPlan:
     """A capture that reads the current tail's metadata does not fetch a superseded projection."""
-    return ViewReadPlan(_META_VERSION, seal_room, legacy_seals)
+    return ViewReadPlan(_META_VERSION, seal_room, legacy_seals, heads)
 
 
-def view_capture_args(spec) -> dict:
-    """Keep record scope whole. A helper without other conversations reads its own seals and exact legacy units."""
+def view_capture_args(spec, *, heads=False) -> dict:
+    """Keep record scope whole. A helper without other conversations reads its own seals and exact legacy units.
+    ``heads``: a view of every room may group its stored rows by their heads (``chronicle_heads``)."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 
     tail = ("all" if spec.other_conversations else
             "terminal" if spec.story or spec.room_id is not None and spec.room_page else "none")
     narrow = spec.room_id is not None and not spec.other_conversations and spec.role in DELEGATED_FOCUS_ROLES
-    plan = tail_read_plan(str(spec.room_id) if narrow else None, legacy_seals=(spec.story or spec.room_page))
+    plan = tail_read_plan(str(spec.room_id) if narrow else None, legacy_seals=(spec.story or spec.room_page),
+                          heads=heads and tail == "all")
     return {"tail": tail, "view_plan": plan, "compact_pages": True}
 
 
@@ -435,20 +442,21 @@ _FILL_ROWS = 2_000  # rows per index transaction: bounds one publication-lock ho
 
 
 def tail_owed(root: Any) -> bool:
-    """Whether the stored tail facts wait for the fill: the chronicle is active and no complete prefix stands
-    for this dialogue store and frontier (none, unfinished, another source, or an anchor that no longer answers)."""
+    """The active chronicle owes a tail if its source or anchor changed, or its prefix is unfinished.
+    A complete tail can still owe ordinary heads. The due check needs only state and the anchor row."""
     store = ChronicleStore(root)
     frontier = _active_frontier(store)
     if frontier is None:
         return False
-    state = store.tail_state()
+    state, heads_due = tail_status(store)
     return not (isinstance(state, dict) and state.get("complete")
-                and state.get("source") == _tail_source(root, frontier) and _anchored(root, state))
+                and state.get("source") == _tail_source(root, frontier) and _anchored(root, state)
+                and not heads_due)
 
 
 def fill_tail(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
-    """The maintenance job ``memory_tail``: store the facts of every chat row after the legacy frontier,
-    ``_FILL_ROWS`` an index transaction, resuming an unfinished prefix of this source; a turn never pays it."""
+    """The ``memory_tail`` job builds or resumes the tail after the legacy frontier, ``_FILL_ROWS`` per transaction.
+    Finish any heads that tail still owes. Count facts and heads committed this run; an interactive turn never pays it."""
     from ouroboros import dialogue_store as ds
     from ouroboros.dialogue_positions import position_window
     from ouroboros.store import StoreMigrating
@@ -461,7 +469,7 @@ def fill_tail(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         source, end, state = _tail_source(root, frontier), ds.stream_end(root, "chat"), store.tail_state()
         resume = isinstance(state, dict) and state.get("source") == source and _anchored(root, state)
         if resume and state.get("complete"):
-            return {"state": "done", "items": 0}
+            return fill_heads(store, state, should_stop)  # the heads an older writer's rows lack, if any
         anchor = state.get("anchor") if resume else None
         first = source["frontier"]
         start = (anchor[0] if anchor else state["upper"]) if resume else position_window(root, first, upper=end)[0]
@@ -483,7 +491,11 @@ def fill_tail(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         done = {"source": source, "upper": end, "anchor": rows[-1][1:3] if rows else anchor, "complete": True}
         if not store.extend_tail(expected, rows, done, replace=replace, wait_sec=10):
             return {"state": "pending", "items": items}
-        return {"state": "done", "items": items + len(rows)}
+        items += len(rows)
+        if should_stop():
+            return {"state": "pending" if tail_owed(root) else "done", "items": items}
+        report = fill_heads(store, done, should_stop)
+        return {**report, "items": items + report["items"]}
     except StoreMigrating:  # positions settle with the archive import: the job before this one
         return {"state": "pending", "items": 0}
 
@@ -583,7 +595,7 @@ def _addressed_fact(fact):
 
 def _group_inputs(page):
     if isinstance(page, FactPage):
-        return ((fact[2], fact[4], fact[0], None, fact) for fact in page.rows())
+        return ((fact[2], fact[4], fact[0], None, fact) for fact in page.facts())
     return ((address["row_sha256"], meta, pos, (address, meta, pos), None) for address, meta, pos in page)
 
 
@@ -600,7 +612,7 @@ def _in_reader_order(entries: List[Entry]) -> List[Entry]:
 
 @timed_section("memory_view.open_rows")
 def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_rooms):
-    from ouroboros.memory_sealing import LocalSealFacts, materialize_seals
+    from ouroboros.memory_sealing import LocalSealFacts, WholeRows, materialize_seals
     from ouroboros.room_appearances import REPLY_TARGET_UNREADABLE  # D15->D17 is lazy-only
     from ouroboros.room_membership import capture_reply_targets, unknown_target_rooms
 
@@ -611,7 +623,7 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
         tasks.update(page.tasks() if isinstance(page, FactPage) else
                      (str(meta.get(key) or "") for _address, meta, _pos in page for key in TASK_KEYS))
     facts.rooms.warm(tasks - {""})
-    refs = {}
+    refs, whole = {}, WholeRows.of(store, pages)  # heads stand for the stored rows until their rows are read whole
     local_rooms = ({str(WEB_UI_CHAT_ID), *(str(chat) for chat in facts.project_chat_ids or ())}
                    if sealed_rooms is not None else set())
 
@@ -634,7 +646,7 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
                     held = sha in refs[room]
                     if not held or is_quiet:
                         if entry is None:
-                            entry = _addressed_fact(fact)
+                            entry = _addressed_fact(fact) if whole is None else whole.entry(fact)
                         if not held:
                             kept.append(_event_reader_rank(entry, rank) if sealed is not None else entry)
                         if is_quiet:
@@ -655,28 +667,33 @@ def _group_open(store, facts, pages, gaps, quiet, sealed, ordered_seals, sealed_
                                 gists.setdefault(room, []).append(row)
         return opened, considered, missing, last_place, closed, gists, local
 
-    opened, considered, missing, last_place, closed, gists, local = capture_reply_targets(facts.rooms, group)
-    for room in missing:
-        gaps.setdefault(str(room), set()).add(REPLY_TARGET_UNREADABLE)
-    for room, entries in considered.items():
-        quiet.setdefault(room, []).extend(entries)
-    # Preserve first appearance order: a gist with equal positions can appear in more than one room.
-    from_place = [room for room, place in last_place.items() if place and (room in closed or room in local)]
-    if from_place:
-        full = None
-        if sealed_rooms is not None:
-            full = ({*sealed_rooms, *(room for room, rows in opened.items() if rows),
-                     *(room for room, kinds in (gaps or {}).items() if kinds), *map(str, facts.bindings.values())}
-                    - local_rooms)
-        selected = {room: local[room].select(opened[room]) if room in local else
-                    (closed if full is None or room in full else gists).get(room)
-                    for room in from_place}
-        sealed.update(materialize_seals({room: rows for room, rows in selected.items() if rows}, ordered_seals, full))
-    timed = rooms_read_by_time(store.data_root, (meta for rows in opened.values() for _a, meta, _p in rows))
-    rooms = {room: in_reading_order(_in_reader_order(entries), timed, lambda entry: entry[1])
-             for room, entries in opened.items() if entries}
-    counted("rows_open", len({entry[0]["row_sha256"] for entries in rooms.values() for entry in entries}))
-    return rooms
+    # A failed widening retries from a new capture. Its first rows must not see answers learnt from later heads.
+    with facts.rooms.defer_answers() if whole is not None else nullcontext():
+        opened, considered, missing, last_place, closed, gists, local = capture_reply_targets(facts.rooms, group)
+        if whole is not None:  # one bulk read of the rows shown and the quiet finishes, before any owner-speech reading
+            opened, considered = whole.entries(opened, considered)
+        for room in missing:
+            gaps.setdefault(str(room), set()).add(REPLY_TARGET_UNREADABLE)
+        for room, entries in considered.items():
+            quiet.setdefault(room, []).extend(entries)
+        # Preserve first appearance order: a gist with equal positions can appear in more than one room.
+        from_place = [room for room, place in last_place.items() if place and (room in closed or room in local)]
+        if from_place:
+            full = None
+            if sealed_rooms is not None:
+                full = ({*sealed_rooms, *(room for room, rows in opened.items() if rows),
+                         *(room for room, kinds in (gaps or {}).items() if kinds), *map(str, facts.bindings.values())}
+                        - local_rooms)
+            selected = {room: local[room].select(opened[room]) if room in local else
+                        (closed if full is None or room in full else gists).get(room)
+                        for room in from_place}
+            sealed.update(materialize_seals({room: rows for room, rows in selected.items() if rows}, ordered_seals, full,
+                                            whole))
+        timed = rooms_read_by_time(store.data_root, (meta for rows in opened.values() for _a, meta, _p in rows))
+        rooms = {room: in_reading_order(_in_reader_order(entries), timed, lambda entry: entry[1])
+                 for room, entries in opened.items() if entries}
+        counted("rows_open", len({entry[0]["row_sha256"] for entries in rooms.values() for entry in entries}))
+        return rooms
 
 
 def _event_reader_rank(entry, rank):

@@ -19,6 +19,7 @@ class ViewReadPlan(NamedTuple):
     tail_version: int
     seal_room: str | None = None  # None holds every seal
     legacy_seals: bool = False  # a room page or story may need another room's legacy section
+    heads: bool = False  # the open-row grouping reads ordinary facts' heads, then its rows whole (``chronicle_heads``)
 
 
 SEALS_SQL = "SELECT CAST(group_concat(json_array(room,row_ref),char(30)) AS BLOB) FROM page_rows"
@@ -193,7 +194,8 @@ class FactPage:
         for fact in facts:
             (ordinary if fact[5] is None else terminal).append(fact)
             keys.update(str(fact[4].get(k) or "") for k in TASK_KEYS)
-        page = cls(json.dumps(ordinary, separators=(",", ":")).encode() if pack else None,
+        # One frame per fact, as the index frames them, so a few positions decode alone (``at_positions``).
+        page = cls(b"\x1e".join(json.dumps(fact, separators=(",", ":")).encode() for fact in ordinary) if pack else None,
                    None, len(facts), (facts[0][1], facts[-1][1]))
         page._terminal, page._tasks = terminal, keys
         page._live = True
@@ -207,12 +209,12 @@ class FactPage:
         return self._terminal
 
     def _ordinary(self):
-        if self._unpacked is not None:
-            return self._unpacked
-        if self._live:
-            # This JSON was only packed in-process; keep the values of the live projection.
-            return json.loads(self.blob)
-        return _load(self.blob)
+        return self._unpacked if self._unpacked is not None else self._decode(self.blob)
+
+    def _decode(self, frames):
+        if self._live:  # this JSON was only packed in-process; keep the values of the live projection
+            return json.loads(b"[" + frames.replace(b"\x1e", b",") + b"]")
+        return _load(frames)
 
     def rows(self):
         ordinary = self._ordinary()
@@ -220,6 +222,10 @@ class FactPage:
         if not self._live:
             ordinary.sort(key=_SEQ)
         return heapq.merge(ordinary, terminal, key=_SEQ) if ordinary and terminal else iter(ordinary or terminal)
+
+    def facts(self):
+        """The facts the open-row grouping reads, in ``rows`` order (a ``chronicle_heads.HeadPage`` gives heads)."""
+        return self.rows()
 
     def tasks(self):
         # A preliminary off-lock pass gives RoomResolver its original single lineage warm before any grouping.
@@ -229,8 +235,8 @@ class FactPage:
 
     def at_positions(self, wanted):
         """Revisit a sealed place's exact rows without rematerializing the other stored metadata in its page."""
-        ordinary = (self._ordinary() if self._live or len(wanted) == self.count else
-                    _load(b"\x1e".join(frame for frame in _frames(self.blob) if _frame_pos(frame) in wanted)))
+        ordinary = (self._ordinary() if self._unpacked is not None or len(wanted) == self.count else
+                    self._decode(b"\x1e".join(frame for frame in _frames(self.blob) if _frame_pos(frame) in wanted)))
         return (fact for rows in (ordinary, self.terminals()) for fact in rows if fact[0] in wanted)
 
 
@@ -262,5 +268,5 @@ def _repage(band, size):
                    for span in _frame_spans(blob, terminal))
     for start in range(0, len(spans), size):
         part = spans[start:start + size]
-        yield FactPage(_join_spans(part, False), _join_spans(part, True),
-                       len(part), (part[0][0], part[-1][0]))
+        yield type(band[0])(_join_spans(part, False), _join_spans(part, True),  # one capture reads one kind of page
+                            len(part), (part[0][0], part[-1][0]))

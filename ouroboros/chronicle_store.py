@@ -70,6 +70,8 @@ from operator import itemgetter
 from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import store, store_timing
+from ouroboros.chronicle_heads import (HEAD_PAGE_SQL, HEADS_AVAILABLE, HEADS_SCHEMA, TAIL_RESET, HeadPage, derive,
+                                      heads_enabled, page_keys, store_heads)
 from ouroboros.chronicle_pages import FactPage, TAIL_PAGE_SQL, coordinate_pages, read_seals, seal_pairs
 from ouroboros.chronicle_quotes import QuoteResolver, quote_refusal
 from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIEW_AVAILABLE, PAGE_VIEW_RESET,
@@ -119,10 +121,10 @@ _SCHEMA = """
     CREATE INDEX IF NOT EXISTS told_account ON told(account);
     CREATE TABLE IF NOT EXISTS held_by (member_id TEXT PRIMARY KEY, holder_id TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS held_by_holder ON held_by(holder_id);
-""" + PAGE_VIEW_SCHEMA
-_RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; DELETE FROM folded; "
-          "DELETE FROM tail_rows; DELETE FROM told; DELETE FROM held_by; DELETE FROM sqlite_sequence WHERE name='records'; "
-          f"PRAGMA user_version={SCHEMA_VERSION};")
+""" + PAGE_VIEW_SCHEMA + HEADS_SCHEMA
+_RESET = ("; ".join(TAIL_RESET) + "; DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; "
+          "DELETE FROM page_rows; DELETE FROM folded; DELETE FROM told; DELETE FROM held_by; "
+          f"DELETE FROM sqlite_sequence WHERE name='records'; PRAGMA user_version={SCHEMA_VERSION};")
 
 
 def _json(value: Any) -> str:
@@ -283,7 +285,7 @@ _TAIL_INSERT = ("INSERT OR IGNORE INTO tail_rows SELECT json_extract(value,'$[0]
                 "json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), "
                 "json_extract(value,'$[5]') FROM json_each(?)")
 _RECORD_PAGE = 2_000  # aggregate bytes a page at a time by sequence, one step per page (I/O size, not a limit)
-_STATE_SQL = f"SELECT json_group_array(json_array(key,value)), {PAGE_VIEW_AVAILABLE}{{tail_version}} FROM state"
+_STATE_SQL = f"SELECT json_group_array(json_array(key,value)), {PAGE_VIEW_AVAILABLE}, {HEADS_AVAILABLE}{{tail_version}} FROM state"
 _TAIL_VERSION_SQL = ", max(CASE WHEN key='tail' THEN json_extract(value,'$.source.meta') END)"
 _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
                  "SELECT json_group_array(json_array(sequence,room,scope,body)) FROM active_marks",
@@ -316,17 +318,18 @@ def _member_ids(folded: Any, held: Any) -> List[str]:
     return [str(member) for member in folded or ()] + [str(ref["id"]) for ref in held or ()]
 
 
-def _tail_rows(db, terminal_only: bool, after_pos=None) -> List[FactPage]:
-    """The stored tail facts captured in one step per page, with the empty page marking the end."""
-    sql = TAIL_PAGE_SQL.format(terminal=f" AND {_TERMINAL}" if terminal_only else "")
+def _tail_rows(db, terminal_only: bool, after_pos=None, heads=()) -> List[FactPage]:
+    """The stored tail facts captured in one step per page, with the empty page marking the end; with ``heads``
+    (``chronicle_heads.page_keys``) every row and each ordinary row's matching head (``HEAD_PAGE_SQL``)."""
+    sql = HEAD_PAGE_SQL if heads else TAIL_PAGE_SQL.format(terminal=f" AND {_TERMINAL}" if terminal_only else "")
     pages, after = [], -(1 << 63) if after_pos is None else max(-(1 << 63), after_pos)
     if after >= (1 << 63) - 1:
         return pages  # a persisted ordinal cannot be larger
     while True:
-        ordinary, terminals, last, first_seq, last_seq, count = db.execute(sql, (after, _TAIL_PAGE)).fetchone()
+        ordinary, terminals, last, first_seq, last_seq, count = db.execute(sql, (after, _TAIL_PAGE, *heads)).fetchone()
         if last is None:
             return pages
-        pages.append(FactPage(ordinary, terminals, count, (first_seq, last_seq)))
+        pages.append((HeadPage if heads else FactPage)(ordinary, terminals, count, (first_seq, last_seq)))
         after = last
 
 
@@ -485,7 +488,7 @@ def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = Fals
     terminal_only = _TAIL_SCOPES[tail]
     with (store._index(read_only=True) if read_only else store._index()) as db:
         scoped = view_plan is not None and terminal_only is not None
-        state, projected, *version = db.execute(_STATE_SQL.format(tail_version=_TAIL_VERSION_SQL if scoped else "")).fetchone()
+        state, projected, headed, *version = db.execute(_STATE_SQL.format(tail_version=_TAIL_VERSION_SQL if scoped else "")).fetchone()
         compact = bool(compact_pages and projected)
         record_sql = RECORD_PAGE_VIEW_SQL if compact else _RECORD_PAGE_SQL
         pages = [db.execute(record_sql, (-(1 << 63), _RECORD_PAGE)).fetchone()]  # (bytes, last sequence, size)
@@ -495,7 +498,8 @@ def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = Fals
                  for sql in _SNAPSHOT_SQL]
         seals = read_seals(db, view_plan)
         compatible = not scoped or version == [view_plan.tail_version]
-        held = () if terminal_only is None or not compatible else (_tail_rows(db, terminal_only),)
+        heads = page_keys(store, view_plan, bool(headed) and terminal_only is False)
+        held = () if terminal_only is None or not compatible else (_tail_rows(db, terminal_only, heads=heads),)
     pages.reverse()  # parsed in reading order from the end: linear in the pages
     records = [row for _held in range(len(pages)) for row in _decode_record_page(pages.pop()[0])]
     folded, marks, *rest = (json.loads(texts.pop(0) or "[]") for _ in range(len(texts)))
@@ -562,7 +566,7 @@ class ChronicleStore(RecordRules):
         with (closing(current) if current is not None else self._publishing()) as db:
             yield db
 
-    def _current(self, *, probe_lock: bool = True) -> Optional[sqlite3.Connection]:
+    def _current(self, *, probe_lock: bool = True, any_offset: bool = False) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
         if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path, probe=probe_lock):
             return None
@@ -577,8 +581,8 @@ class ChronicleStore(RecordRules):
             return None
         try:
             db.execute("BEGIN")  # the version, the offset and every read after them: one snapshot
-            if (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and self._state(db, "offset", 0)
-                    == (self.log_path.stat().st_size if self.log_path.exists() else 0)):
+            if (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and (any_offset or self._state(db, "offset", 0)
+                    == (self.log_path.stat().st_size if self.log_path.exists() else 0))):
                 return db
         except (sqlite3.Error, OSError, ValueError):
             pass
@@ -1298,9 +1302,9 @@ class ChronicleStore(RecordRules):
             pages = _tail_rows(db, terminal_only, after_pos)
         return state, coordinate_pages(pages, _TAIL_PAGE)
 
-    def tail_state(self) -> Any:
+    def tail_state(self, key: str = "tail") -> Any:
         with self._reading() as look:
-            return look.state("tail")
+            return look.state(key)
 
     def extend_tail(self, expected: Any, rows: Iterable[List[Any]], state: Dict[str, Any], *, replace: bool = False,
                     wait_sec: float = 0) -> bool:
@@ -1310,17 +1314,21 @@ class ChronicleStore(RecordRules):
         lock, a passive capture or a refused write leaves the rows for the next writer."""
         if self._passive_capture():
             return False
+        rows = list(rows)  # packed before the lock: the facts as stored and each ordinary row's head (``chronicle_heads``)
+        chunk = [[pos, seq, sha, None if legacy is None else _json(legacy), _json(meta), terminal]
+                 for pos, seq, sha, legacy, meta, terminal in rows]
+        packed, heads = _json(chunk) if chunk else None, derive(rows, chunk, state) if heads_enabled(self) else None
         try:
             with self._publishing(wait_sec) as db:
                 if self._state(db, "tail") != expected:
                     return False
                 if replace:
-                    db.execute("DELETE FROM tail_rows")
+                    for statement in TAIL_RESET:
+                        db.execute(statement)
                     db.execute(_TAIL_TERMINAL_INDEX)  # create on the empty replacement, never over the obsolete facts
-                chunk = [[pos, seq, sha, None if legacy is None else _json(legacy), _json(meta), terminal]
-                         for pos, seq, sha, legacy, meta, terminal in rows]
-                if chunk:
-                    db.execute(_TAIL_INSERT, (_json(chunk),))
+                store_heads(db, expected, state, heads, replace=replace)  # beside the rows it adds next
+                if packed:
+                    db.execute(_TAIL_INSERT, (packed,))
                 self._set_state(db, "tail", state)
                 db.commit()
                 return True
@@ -1330,8 +1338,9 @@ class ChronicleStore(RecordRules):
     # --- reads -------------------------------------------------------------------------------------
 
     @contextmanager
-    def _reading(self, *, pinned: bool = True, pages: bool = False, record_id: Optional[str] = None):
-        """Use the captured facts, or resolve missing coverage in one transaction at the pinned offset."""
+    def _reading(self, *, pinned: bool = True, pages: bool = False, record_id: Optional[str] = None,
+                 consistent: bool = False):
+        """Use captured facts or verify their offset for a wider read; ``consistent`` pins even a locked open."""
         snapshot = self._pinned()
         if snapshot is not None and pinned and not (self._exact_pages and snapshot.compact_pages and (
                 pages or record_id is not None and snapshot.by_id.get(record_id, (None, None, None))[2] == "page")):
@@ -1339,10 +1348,10 @@ class ChronicleStore(RecordRules):
             return
         with self._index() as db:
             look = _IndexLookups(db)
-            if snapshot is not None:
+            if snapshot is not None or consistent:
                 if not db.in_transaction:  # the publisher-locked read path may not have begun a transaction
                     db.execute("BEGIN")
-                if look.state("offset", 0) != snapshot.state("offset", 0):
+                if snapshot is not None and look.state("offset", 0) != snapshot.state("offset", 0):
                     raise OSError(f"The chronicle changed before the wider {'page' if pinned else 'seal'} read")
             yield look
 
