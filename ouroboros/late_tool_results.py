@@ -177,7 +177,7 @@ def late_settlement(roots: Iterable[pathlib.Path], task_id: str, tool: str, invo
 
 
 def late_call_ref(root: pathlib.Path, task_id: str, call_id: str, digest: str,
-                  *, admit: Optional[Callable[[pathlib.Path], None]] = None) -> dict:
+                  *, admit: Optional[Callable[[pathlib.Path], None]] = None, prefer_loose: bool = False) -> dict:
     """The manifest ref of ``call_id`` at exactly ``digest`` when it is the later settlement of one
     of ``task_id``'s timed-out invocations; ``OSError`` while neither record can be read now and
     ``PermissionError`` for anything else. An invocation's own result address that names no record (one that
@@ -190,11 +190,17 @@ def late_call_ref(root: pathlib.Path, task_id: str, call_id: str, digest: str,
     roots, unreadable = [root, *retained_task_roots(root, task_id)], []
     # Read lazily: an earlier pair is looked for only after every root was asked for the address itself.
     addresses = itertools.chain([call_id], _earlier_result_ids(roots, task_id, call_id, admit, unreadable))
-    for address, candidate in ((address, candidate) for address in addresses for candidate in roots):
+    # Policy-bound reads check every retained loose placement before a missing canonical file can
+    # redirect the read to an unrelated, possibly protected container.
+    phases = (True, False) if prefer_loose and len(roots) > 1 else (False,)
+    attempts = ((address, candidate, loose_only) for address in addresses
+                for loose_only in phases for candidate in roots)
+    for address, candidate, loose_only in attempts:
         ref = {"call_id": address, "sha256": digest, "path": str(call_manifest_path(candidate, task_id, address))}
         try:  # a loose original, its retained child placement or its exact retained version
             manifest = read_call_manifest_ref(root, ref, task_id=task_id, admit=admit,
-                                              max_bytes=_MANIFEST_BYTES, call_types=("tool_call",))
+                                              max_bytes=_MANIFEST_BYTES, call_types=("tool_call",),
+                                              prefer_loose=prefer_loose, loose_only=loose_only)
         except PermissionError:
             raise
         except (FileNotFoundError, ValueError):

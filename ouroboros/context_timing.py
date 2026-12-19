@@ -97,9 +97,11 @@ def host_step(name: str) -> None:
 def measured_sections() -> Iterator[None]:
     """Measure the marked sections and count the work of this block: one window, one receipt."""
     token, started, work = _SPANS.set({}), _STARTED.set((time.perf_counter(), time.thread_time())), _WORK.set(({}, set()))
+    steps = STEPS.set(None)  # only round_window binds steps to the new spans; a nested build must not inherit them
     try:
         yield
     finally:
+        STEPS.reset(steps)
         _WORK.reset(work)
         _STARTED.reset(started)
         _SPANS.reset(token)
@@ -143,6 +145,19 @@ def span_since(name: str, started: Tuple[float, float, int]) -> None:
     span = spans.setdefault(name, [0.0, 0.0])
     span[0] += time.perf_counter() - started[0]
     span[1] += time.thread_time() - started[1] if threading.get_ident() == started[2] else 0.0
+
+
+@contextlib.contextmanager
+def round_section(name: str) -> Iterator[None]:
+    """Measure this section only in the model round's own window, including failed attempts."""
+    if STEPS.get() is None:
+        yield
+        return
+    started = mark()
+    try:
+        yield
+    finally:
+        span_since(name, started)
 
 
 @contextlib.contextmanager

@@ -73,13 +73,14 @@ _SCHEMA_SQL = (
 
 
 @contextlib.contextmanager
-def _rollback_on_error(conn: sqlite3.Connection) -> Iterator[None]:
+def _rollback_on_error(conn: sqlite3.Connection, *, section=contextlib.nullcontext) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
         if conn.in_transaction:
             conn.execute(f"PRAGMA busy_timeout = {conn._source_commit_wait_ms}")
-            conn.execute("COMMIT")
+            with section("blobs.commit"):
+                conn.execute("COMMIT")
     except Exception:
         with contextlib.suppress(sqlite3.Error):
             if conn.in_transaction:
@@ -698,22 +699,27 @@ def put_source_file(
 
 def put_sources(
     drive_root: Any, task_id: str, rows: Iterable[Dict[str, Any]], *, container_path: Any = None,
+    section=contextlib.nullcontext,
 ) -> List[Dict[str, Any]]:
     """Store several sources (each ``{"path", "data", "category", "source_id"}``) under one container lock, in one
     transaction and one commit: all of them land or none. Each identical active row is reused as ``put_source``
-    reuses it. Returns one ``put_source`` result per row, in order."""
+    reuses it. Returns one ``put_source`` result per row, in order. A call-record writer may measure lock entry,
+    SQL setup and writes, and the batch COMMIT separately; journal and cleanup semantics do not change."""
     from ouroboros.task_custody import fence_publication
 
     items = [(_normalize_rel_path(row["path"]), bytes(row["data"]), row) for row in rows]
     db_path, now = _resolve_db_path(drive_root, task_id, container_path), _utc_now_iso()
-    with _writer_lock(db_path, create_parent=True) as deadline:
+    with contextlib.ExitStack() as stack:
+        with section("blobs.lock"):
+            deadline = stack.enter_context(_writer_lock(db_path, create_parent=True))
         fence_publication()
-        with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root, deadline=deadline)) as conn:
+        with section("blobs.sql"):
+            conn = stack.enter_context(contextlib.closing(_connect(db_path, create=True, drive_root=drive_root, deadline=deadline)))
             assert conn is not None
-            with _rollback_on_error(conn):
-                return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _iter_chunks(raw),
-                                   digest=hashlib.sha256(raw).hexdigest(), size=len(raw), category=row["category"],
-                                   source_id=row["source_id"], now=now) for norm_rel, raw, row in items]
+            stack.enter_context(_rollback_on_error(conn, section=section))  # COMMIT follows this SQL span
+            return [_write_row(conn, db_path, norm_rel, lambda raw=raw: _iter_chunks(raw),
+                               digest=hashlib.sha256(raw).hexdigest(), size=len(raw), category=row["category"],
+                               source_id=row["source_id"], now=now) for norm_rel, raw, row in items]
 
 
 def reuse_source_by_sha(

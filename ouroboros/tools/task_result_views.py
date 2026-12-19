@@ -169,12 +169,23 @@ def retained_call_source(ctx, root, data, task_id, call_id, digest, start, end):
     import re
 
     from ouroboros.artifacts import text_source_range_projection
-    from ouroboros.observability import call_manifest_path, read_blob_ref, read_call_manifest_ref
+    from ouroboros.evidence_packs import blob_ref_fields
+    from ouroboros.observability import (
+        OBSERVABILITY_DIR, call_body_name, call_manifest_path, read_blob_ref, read_call_manifest_ref,
+    )
+    from ouroboros.presence_authority import presence_ceiling_from_context
+    from ouroboros.protected_artifacts import retained_address_admission
     from ouroboros.tools.query_data import _read_refusal
 
-    def admit(path):
+    admit_address = retained_address_admission(ctx, root)
+    policy_bound = admit_address is not None or presence_ceiling_from_context(ctx) is not None
+    blob_dir = root / OBSERVABILITY_DIR / "blobs"
+
+    def admit(path, *, recorded=None):
         if refusal := _read_refusal(ctx, path):
             raise PermissionError(refusal)
+        if admit_address is not None and path.parent == blob_dir:
+            admit_address(path, recorded)
 
     dispatch = bool(re.fullmatch(r"tool_dispatch_[0-9a-f]{32}", call_id))
     if dispatch:
@@ -193,18 +204,23 @@ def retained_call_source(ctx, root, data, task_id, call_id, digest, start, end):
         else:  # else only the selected task's own timed-out call that settled later (#1376)
             from ouroboros.late_tool_results import late_call_ref
 
-            ref = late_call_ref(root, task_id, call_id, digest, admit=admit)
+            ref = late_call_ref(root, task_id, call_id, digest, admit=admit, prefer_loose=policy_bound)
     manifest = read_call_manifest_ref(
         root, ref, task_id=task_id, admit=admit, max_bytes=1024 * 1024,
         call_types=("tool_dispatch",) if dispatch else ("tool_call", "tool_timeout"),
+        prefer_loose=policy_bound,
     )
     projection = manifest.get("redacted_projection_ref")
     if not isinstance(projection, dict) or not projection:
         projection = manifest.get("full_payload_ref") if manifest.get("full_payload_redacted") is True else None
     if not isinstance(projection, dict) or not projection:
         raise FileNotFoundError("retained call has no redacted projection")
+    if policy_bound:
+        sha256, kind, _ = blob_ref_fields(projection)
+        admit(blob_dir / f"{call_body_name(sha256, kind)}.gz", recorded=projection.get("path"))
     raw = read_blob_ref(root, projection, expected_kind=str(projection.get("kind") or "json"),
-                        max_bytes=16 * 1024 * 1024, raw_bytes=True, admit=admit, task_id=task_id)
+                        max_bytes=16 * 1024 * 1024, raw_bytes=True, admit=admit, task_id=task_id,
+                        prefer_loose=policy_bound)
     source, reason = text_source_range_projection(
         raw.decode("utf-8"), kind="redacted_dispatch_projection" if dispatch else "redacted_call_projection",
         start_char=start, end_char=end,

@@ -23,6 +23,8 @@ import sys
 import threading
 import traceback
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -226,24 +228,509 @@ def test_admission_sees_every_physical_blob_source_and_its_refusal_is_never_a_mi
     assert obs.read_blob_ref(root, refs[0])["message"]["content"].startswith("answer")  # no callback: unchanged
 
 
-@pytest.mark.parametrize("case", ["missing", "retained", "damaged"])
-def test_a_kept_miss_or_damage_never_keeps_the_read_alive(root, case):
+@pytest.mark.parametrize("source", ["container", "loose", "shared", "pack"])
+def test_blob_witness_names_the_copy_that_verified_not_a_same_named_file(root, source):
+    from ouroboros import task_source_store as tss
+
+    task = "body-placement"
+    payload = {"messages": [{"role": "user", "content": "a saved request"}]}
+    raw = obs._json_bytes(payload)
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    container = tss.call_container_path(root, task)
+    loose = pathlib.Path(ref["path"])
+    if source == "loose":
+        _blob(root, raw)
+    else:
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.write_bytes(gzip.compress(b"corrupt contents"))
+    if source == "shared":
+        obs.write_shared_blob(root, payload, {})
+    if source == "pack":
+        legacy.write_pack(root, task, 1, [legacy.member(raw)])
+    if source != "container":
+        container.write_bytes(b"damaged SQLite container")
+
+    witness, admitted = [], []
+    assert packs.blob_bytes(root, ref, admit=admitted.append, _source_out=witness) == raw
+    expected = {"container": container, "loose": loose, "shared": packs.shared_placement_path(root, ref["sha256"]), "pack": None}
+    assert witness == [(root, expected[source], None, source == "loose")]
+    assert admitted[0] == container
+    if source == "container":
+        assert admitted == [container]
+    refused = PermissionError("test callback refuses the physical file")
+
+    def deny(path):
+        if path == admitted[-1]:
+            raise refused
+
+    witness.clear()
+    with pytest.raises(PermissionError) as caught:
+        packs.blob_bytes(root, ref, admit=deny, _source_out=witness)
+    assert caught.value is refused and witness == []
+
+
+@pytest.mark.parametrize("case", ["whole", "view", "child-whole", "child-view", "missing", "corrupt",
+                                  "unreadable", "private-part", "container-ref", "loose-refused",
+                                  "view-refused", "part-refused"])
+def test_checked_blob_selects_the_physical_copy_before_admission(root, monkeypatch, case):
+    from ouroboros import task_source_store as tss
+
+    task = "checked-placement"
+    payload = {"messages": [{"role": "user", "content": "saved request"}]}
+    raw, parts = obs._json_bytes(payload), {}
+    container_ref = obs.write_blob_bytes(root, raw, task_id=task)
+    container = tss.call_container_path(root, task)
+    drive = root
+    if case.startswith("child-"):
+        drive = root / "task_drives" / task
+        drive.mkdir(parents=True)
+        _result(root, task, child_drive_root=str(drive))
+        obs.write_blob_bytes(drive, b'{"unrelated": true}', task_id=task)
+    view = case in {"view", "child-view", "private-part", "view-refused", "part-refused"}
+    ref = obs.write_shared_blob(drive, payload, parts) if view else obs.write_blob_bytes(drive, raw)
+    assert ref["compressed_size"] > 0 and container_ref["compressed_size"] == 0
+    # An immutable or promoted ref may still claim SQLite, or have no hint at all.
+    ref = {**ref, "task_id": task, "compressed_size": 0}
+    if case.startswith("child-"):
+        del ref["compressed_size"]
+    options = {} if case == "container-ref" else {"prefer_loose": True}
+    loose = pathlib.Path(ref["path"])
+    physical = packs.shared_placement_path(drive, ref["sha256"]) if view else loose
+    if view:
+        assert len(parts) == 1 and physical.is_file() and not loose.exists()
+        part = drive / "observability" / "blobs" / f"{next(iter(parts))}.json.gz"
+    if case == "missing":
+        loose.unlink()
+    elif case == "corrupt":
+        loose.write_bytes(gzip.compress(b'wrong'))
+    elif case == "private-part":
+        obs.write_parts(root, {next(iter(parts)): gzip.decompress(part.read_bytes())}, task_id=task)
+        part.unlink()
+    elif case == "container-ref":
+        ref = container_ref
+        monkeypatch.setattr(packs, "read_loose_gzip", lambda *_: pytest.fail("read loose before admitting SQLite"))
+
+    # A denial that looks like a miss must still stop the lookup, including during a splice.
+    denied = (physical if case in {"loose-refused", "view-refused"} else part if case == "part-refused" else container)
+    denial = FileNotFoundError("fixture physical admission refusal")
+    opened, seen, witness = [], [], []
+    open_gzip = gzip.open
+
+    def admit(path):
+        seen.append(path)
+        if path == denied or path == tss.call_container_path(drive, task):
+            raise denial
+
+    def observe_open(path, *args, **kwargs):
+        opened.append(path)
+        assert path in seen
+        if case == "unreadable" and path == physical:
+            raise PermissionError(errno.EACCES, "fixture cannot open an admitted file")
+        return open_gzip(path, *args, **kwargs)
+
+    monkeypatch.setattr(gzip, "open", observe_open)
+    if case in {"whole", "view", "child-whole", "child-view"}:
+        assert packs.blob_bytes(root, ref, admit=admit, _source_out=witness, **options) == raw
+        assert witness == [(drive, physical, None, not view)]
+        assert opened == seen == ([physical, part] if view else [physical])
+    else:
+        with pytest.raises(FileNotFoundError) as caught:
+            packs.blob_bytes(root, ref, admit=admit, _source_out=witness, **options)
+        assert caught.value is denial and seen[-1] == denied and not witness
+        assert denied not in opened
+        expected_opens = [physical] if case in {"corrupt", "unreadable", "private-part", "part-refused"} else []
+        assert opened == expected_opens
+
+
+def test_generic_blob_admission_keeps_container_first_despite_a_positive_size_hint(root, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    task, raw = "generic-admission", b'{"result":"exact copy"}'
+    container_ref = obs.write_blob_bytes(root, raw, task_id=task)
+    ref = obs.write_blob_bytes(root, raw)
+    container = tss.call_container_path(root, task)
+    assert ref["sha256"] == container_ref["sha256"] and ref["compressed_size"] > 0
+    assert pathlib.Path(ref["path"]).is_file() and obs.container_blob_bytes(root, container_ref) == raw
+    refused, seen, witness = PermissionError("fixture service stops the read"), [], []
+
+    def admit(path):
+        seen.append(path)
+        if path == container:
+            raise refused
+
+    monkeypatch.setattr(packs, "read_loose_gzip", lambda *_a, **_kw: pytest.fail("loose read preceded the container"))
+    with pytest.raises(PermissionError) as caught:
+        packs.blob_bytes(root, ref, task_id=task, admit=admit, _source_out=witness)
+    assert caught.value is refused and seen == [container] and not witness
+    seen.clear()
+    assert packs.blob_bytes(root, ref, task_id=task, admit=seen.append, _source_out=witness) == raw
+    assert seen == [container] and witness == [(root, container, None, False)]
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["own-only", "own-and-index"])
+def test_reader_can_skip_own_sidecar_without_discarding_shared_index(root, monkeypatch, indexed):
+    task, raw = "packed-placement", b'{"part": "retained"}'
+    ref = {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "json", "encoding": "gzip", "size": len(raw)}
+    legacy.index(root, *legacy.write_pack(root, "unrelated", 1, [legacy.member(b'{}')]))
+    pack, sidecar = legacy.write_pack(root, task, 1, [legacy.member(raw)])
+    if indexed:
+        legacy.index(root, pack, sidecar)
+    witness = []
+    assert packs.blob_bytes(root, ref, task_id=task, _source_out=witness) == raw
+    assert witness == [(root, None, None, False)]
+    witness.clear()
+    monkeypatch.setattr(packs, "_own_placements", lambda *a, **kw: pytest.fail("visited a private sidecar"))
+    if indexed:
+        assert packs.blob_bytes(root, ref, task_id=task, _allow_own=False, _source_out=witness) == raw
+        assert witness == [(root, None, None, True)]
+    else:
+        with pytest.raises(FileNotFoundError):
+            packs.blob_bytes(root, ref, task_id=task, _allow_own=False, _source_out=witness)
+        assert not witness
+
+
+@pytest.mark.parametrize("lock", ["thread", "process"])
+@pytest.mark.parametrize("outcome", ["loose", "retry", "busy", "miss"])
+def test_container_contention_probes_other_copies_before_one_demand_retry(root, monkeypatch, lock, outcome):
+    from ouroboros import store, task_source_store as tss
+
+    task, raw = "contended-call", b'{"result": "saved"}'
+    obs.write_blob_bytes(root, raw, task_id=task)
+    raw = b'{"result": "unwritten"}' if outcome == "miss" else raw
+    ref = (_blob(root, raw) if outcome == "loose" else
+           {"sha256": hashlib.sha256(raw).hexdigest(), "kind": "json", "encoding": "gzip", "size": len(raw)})
+    container, waits = tss.call_container_path(root, task), []
+
+    def blocked(path, timeout):
+        if path != container:
+            return False
+        waits.append(timeout)
+        return timeout == 0 or outcome == "busy"
+
+    if lock == "thread":
+        real = tss._db_lock
+
+        @contextlib.contextmanager
+        def thread_lock(path, *, timeout_sec):
+            if blocked(path, timeout_sec):
+                raise tss.ContainerLockBusy(errno.EAGAIN, "fixture thread lock unavailable")
+            with real(path, timeout_sec=timeout_sec) as held:
+                yield held
+
+        monkeypatch.setattr(tss, "_db_lock", thread_lock)
+    else:
+        monkeypatch.setattr(tss, "_storage_tier", lambda *_: store.TIER_NAME)
+
+        @contextlib.contextmanager
+        def process_lock(path, *, create_parent, timeout_sec):
+            if blocked(path, timeout_sec):
+                raise tss.ContainerLockBusy(errno.EAGAIN, "fixture process lock unavailable")
+            yield True
+
+        monkeypatch.setattr(tss, "_container_lock", process_lock)
+
+    witness = []
+    with store.acquisition_budget(1):
+        if outcome == "busy":
+            with pytest.raises(packs.EvidenceUnavailable) as caught:
+                packs.blob_bytes(root, ref, task_id=task, _source_out=witness)
+            assert caught.value.reason == "busy" and packs.evidence_read_contended(caught.value)
+            assert not witness
+        elif outcome == "miss":
+            with pytest.raises(FileNotFoundError):
+                packs.blob_bytes(root, ref, task_id=task, _source_out=witness)
+            assert not witness
+        else:
+            assert packs.blob_bytes(root, ref, task_id=task, _source_out=witness) == raw
+            path = pathlib.Path(ref["path"]) if outcome == "loose" else container
+            assert witness == [(root, path, None, outcome == "loose")]
+    assert waits[0] == 0
+    if outcome == "loose":
+        assert len(waits) == 1
+    else:
+        assert len(waits) == 2 and 0 < waits[1] <= 1
+
+
+@pytest.mark.parametrize("mode", ["container-only", "both-copies", "damaged-loose", "default-blob", "default-call"])
+def test_opt_in_container_wait_prefers_verified_container_over_loose(root, monkeypatch, mode):
+    from ouroboros import store, task_source_store as tss
+
+    task, raw = "contended-call", b'{"result":"saved"}'
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    container, loose = tss.call_container_path(root, task), pathlib.Path(ref["path"])
+    if mode in ("both-copies", "default-blob", "default-call"):
+        _blob(root, raw)
+    elif mode == "damaged-loose":
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.write_bytes(gzip.compress(b'wrong'))
+
+    if mode == "default-call":
+        obs.write_call_manifest(root, task_id=task, call_id="earlier", manifest={"full_payload_ref": ref})
+    opt_in = not mode.startswith("default-")
+    waits, witness, admitted = [], [], []
+    entering, real_lock = threading.Event(), tss._db_lock
+
+    def observe_lock(path, *, timeout_sec):
+        assert path == container
+        waits.append(timeout_sec)
+        if opt_in:
+            assert 0 < timeout_sec <= 1
+        else:
+            assert timeout_sec == 0
+        entering.set()
+        return real_lock(path, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(tss, "_db_lock", observe_lock)
+    if opt_in:
+        for name in ("read_loose_gzip", "_shared_whole"):
+            monkeypatch.setattr(packs, name, lambda *a, **kw: pytest.fail("checked a loose copy while waiting"))
+
+    def read():
+        with store.acquisition_budget(1):
+            if mode == "default-call":
+                _, payload, _ = obs.read_call_payload(root, task_id=task, call_id="earlier")
+                assert payload == json.loads(raw)
+                return raw
+            return packs.blob_bytes(root, ref, admit=admitted.append, _source_out=witness,
+                                    **({"wait_container": True} if opt_in else {}))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with real_lock(container):
+            result = executor.submit(read)
+            if opt_in:
+                assert entering.wait(10), "reader did not reach the busy container"
+            else:
+                assert result.result(timeout=10) == raw, "default read owes no wait when loose answers"
+        assert result.result(timeout=10) == raw
+    assert len(waits) == 1
+    if mode != "default-call":
+        assert witness == [(root, container if opt_in else loose, None, not opt_in)]
+        assert admitted == ([container] if opt_in else [container, loose])
+
+
+def test_opt_in_container_wait_propagates_admission_refusal_before_waiting(root, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    task, raw = "contended-call", b'{"result":"saved"}'
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    _blob(root, raw)  # a valid alternate may not turn the refusal into a miss
+    refused = PermissionError("container read refused")
+    admitted, witness = [], []
+
+    def admit(path):
+        admitted.append(path)
+        raise refused
+
+    monkeypatch.setattr(tss, "_db_lock", lambda *a, **kw: pytest.fail("waited before admission"))
+    with pytest.raises(PermissionError) as caught:
+        packs.blob_bytes(root, ref, wait_container=True, admit=admit, _source_out=witness)
+    assert caught.value is refused
+    assert admitted == [tss.call_container_path(root, task)] and not witness
+
+
+@pytest.mark.parametrize(("loose_copy", "outer_deadline"), [
+    (False, None), (True, None), (False, 100.25),
+], ids=["busy-unanswered", "busy-loose-fallback", "caller-deadline"])
+def test_opt_in_container_wait_spends_one_budget_across_fallback(root, monkeypatch, loose_copy, outer_deadline):
+    import time
+
+    from ouroboros import store, store_access, store_connections, task_source_store as tss
+
+    task, raw = "contended-call", b'{"result":"saved"}'
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    if loose_copy:
+        _blob(root, raw)
+    packs.packs_dir(root).mkdir(exist_ok=True)  # the fallback reaches the index even though that index cannot answer
+    container, real_lock = tss.call_container_path(root, task), tss._db_lock
+    clock, waits, index_waits, witness = [100.0], [], [], []
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    for module in (store, store_access, store_connections):
+        monkeypatch.setattr(module, "time", fake_time)
+    real_name_lock = store.name_lock
+
+    def expire_lock(path, *, timeout_sec):
+        assert path == container and 0 < timeout_sec <= 1
+        waits.append(timeout_sec)
+        # Advance the clock to the budget boundary; the original lock still raises ContainerLockBusy.
+        clock[0] += timeout_sec
+        return real_lock(path, timeout_sec=0)
+
+    def observe_index(drive, name, *, timeout_sec, **kwargs):
+        if name == packs.INDEX_LOCK_NAME:
+            index_waits.append(timeout_sec)
+            # An index still unavailable after the container's whole allowance has been spent.
+            raise store.StoreBusy("fixture index lock is held", reason="contention", lock_name=name)
+        return real_name_lock(drive, name, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(tss, "_db_lock", expire_lock)
+    monkeypatch.setattr(store, "name_lock", observe_index)
+
+    def read():
+        deadline = store_access.acquisition_until(outer_deadline) if outer_deadline is not None else contextlib.nullcontext()
+        with store.acquisition_budget(1), deadline:
+            return packs.blob_bytes(root, ref, wait_container=True, _source_out=witness)
+
+    with ThreadPoolExecutor(max_workers=1) as executor, real_lock(container):
+        result = executor.submit(read)
+        if loose_copy:
+            assert result.result(timeout=10) == raw
+            assert witness == [(root, pathlib.Path(ref["path"]), None, True)] and index_waits == []
+        else:
+            with pytest.raises(packs.EvidenceUnavailable) as caught:
+                result.result(timeout=10)
+            assert caught.value.reason == "busy" and packs.evidence_read_contended(caught.value)
+            assert not witness and index_waits == [0]
+    assert waits == ([0.25] if outer_deadline is not None else [1.0])
+
+
+@pytest.mark.parametrize("copy", ["valid", "wrong-digest", "missing"])
+def test_opt_in_container_wait_keeps_absence_and_loose_integrity_distinct(root, copy):
+    from ouroboros import task_source_store as tss
+
+    task, raw = "contended-call", b'{"result":"saved"}'
+    ref = obs.write_blob_bytes(root, raw, task_id=task)
+    assert delete_source(root, task, obs.call_body_name(ref["sha256"], "json"),
+                         container_path=tss.call_container_path(root, task))
+    loose = pathlib.Path(ref["path"])
+    if copy == "valid":
+        _blob(root, raw)
+    elif copy == "wrong-digest":
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.write_bytes(gzip.compress(raw.replace(b"saved", b"other")))  # valid gzip and size, different digest
+
+    witness = []
+    if copy == "valid":
+        assert packs.blob_bytes(root, ref, wait_container=True, _source_out=witness) == raw
+        assert witness == [(root, loose, None, True)]
+    else:
+        with pytest.raises(packs.EvidenceCorrupt if copy == "wrong-digest" else FileNotFoundError) as caught:
+            packs.blob_bytes(root, ref, wait_container=True, _source_out=witness)
+        assert not packs.evidence_read_contended(caught.value) and not witness
+
+
+def test_opt_in_container_wait_does_not_report_contention_for_an_io_error(root, monkeypatch):
+    ref = obs.write_blob_bytes(root, b'{"result":"saved"}', task_id="contended-call")
+    io_error = OSError(errno.EIO, "container read failed")
+
+    def unreadable(*args, **kwargs):
+        raise io_error
+
+    witness = []
+    monkeypatch.setattr(obs, "container_blob_bytes", unreadable)
+    with pytest.raises(packs.EvidenceUnavailable) as caught:
+        packs.blob_bytes(root, ref, wait_container=True, _source_out=witness)
+    assert caught.value.reason == "unreadable" and caught.value.__cause__ is io_error
+    assert not packs.evidence_read_contended(caught.value) and not witness
+
+
+@pytest.mark.parametrize("refuse", [False, True], ids=["container-io", "admit"])
+def test_container_retry_keeps_an_unanswered_read_or_propagates_admit(root, monkeypatch, refuse):
+    from ouroboros import store, task_source_store as tss
+
+    task = "contended-call"
+    ref = obs.write_blob_bytes(root, b'{"result":"saved"}', task_id=task)
+    container, waits, witness = tss.call_container_path(root, task), [], []
+    unavailable = OSError(errno.EIO, "fixture read failed")
+    refused = PermissionError("fixture admission refused")
+
+    def admit(path):
+        if refuse and path == container and waits:
+            raise refused
+
+    @contextlib.contextmanager
+    def blocked(path, *, timeout_sec):
+        assert path == container
+        waits.append(timeout_sec)
+        if timeout_sec == 0:
+            raise tss.ContainerLockBusy(errno.EAGAIN, "fixture probe unavailable")
+        raise unavailable
+        yield  # pragma: no cover - context manager always refuses
+
+    monkeypatch.setattr(tss, "_db_lock", blocked)
+    with store.acquisition_budget(1), pytest.raises(OSError) as caught:
+        packs.blob_bytes(root, ref, admit=admit, _source_out=witness)
+    assert not witness and waits[0] == 0
+    if refuse:
+        assert caught.value is refused and len(waits) == 1
+    else:
+        assert type(caught.value) is packs.EvidenceUnavailable
+        assert caught.value.reason == "unreadable" and caught.value.__cause__ is unavailable
+        assert packs.evidence_read_contended(caught.value) and len(waits) == 2 and 0 < waits[1] <= 1
+
+
+def test_default_container_miss_shares_one_deadline_for_loose_view_parts(root, monkeypatch):
+    import time
+
+    from ouroboros import store, store_access, store_connections, task_source_store as tss
+
+    task = "miss-before-two-waits"
+    payload = {"messages": [{"content": text} for text in ("first busy part", "second busy part")]}
+    parts = {}
+    ref = obs.write_shared_blob(root, payload, parts)
+    for message in payload["messages"]:
+        obs.write_blob(root, message, task_id=task)
+    for digest in parts:
+        (root / "observability" / "blobs" / f"{digest}.json.gz").unlink()
+    clock, waits, probes = [100.0], [], []
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    for module in (store, store_access, store_connections):
+        monkeypatch.setattr(module, "time", fake_time)
+    lock = tss._db_lock
+    monkeypatch.setattr(tss, "_storage_tier", lambda *_: store.TIER_ENFORCED)
+
+    def sequential_contention(path, *, timeout_sec):
+        assert path == tss.call_container_path(root, task)
+        if timeout_sec:
+            waits.append(timeout_sec)
+            clock[0] += min(0.75, timeout_sec)  # first part consumes most of the view's allowance
+        else:
+            probes.append(path)
+            if len(probes) > 1:
+                raise tss.ContainerLockBusy(errno.EAGAIN, "part is busy at its nonblocking probe")
+        return lock(path, timeout_sec=0)
+
+    monkeypatch.setattr(tss, "_db_lock", sequential_contention)
+    with store.acquisition_budget(1):
+        assert packs.blob_bytes(root, ref, task_id=task) == obs._json_bytes(payload)
+    assert len(probes) == 3 and waits == [1.0, 0.25]
+
+
+@pytest.mark.parametrize("case", ["missing", "retained", "damaged", "container-io", "shared-admit"])
+def test_a_kept_miss_or_damage_never_keeps_the_read_alive(root, monkeypatch, case):
     """A miss or a damaged loose copy is kept while later candidates are tried, and its traceback holds
     the reader's frame; a frame still holding it is a cycle that keeps the caller's ``admit`` callback
     (and, through the callers' frames, their payloads) until a GC pass. With the collector off, every
     exit frees the callback with its last reference (the final raise; a pack or a retained root after a
-    miss; a pack after a damaged copy), and the raise is still the reader's own error with its traceback."""
+    miss; a pack after damage; loose after a wrapped container I/O failure), and the raise keeps its traceback."""
     drive = root / "task_drives" / "task-a" if case == "retained" else root
     drive.mkdir(parents=True, exist_ok=True)
     refs, _ = _task(drive, "task-a", blobs=1)
     raw = gzip.decompress(pathlib.Path(refs[0]["path"]).read_bytes())
     loose = root / "observability" / "blobs" / f"{refs[0]['sha256']}.json.gz"
+    options = {}
     if case == "missing":
         loose.unlink()  # nothing loose and no pack anywhere
         expected = [loose]
     elif case == "retained":
         _result(root, "task-a", child_drive_root=str(drive))  # this root misses; its retained child holds it
         expected = [loose, pathlib.Path(refs[0]["path"])]
+    elif case == "shared-admit":
+        payload = {"messages": [{"content": "a loose skeleton to refuse"}]}
+        refs[0] = obs.write_shared_blob(root, payload, {})
+        digest = refs[0]["sha256"]
+        expected = [root / "observability" / "blobs" / f"{digest}.json.gz", packs.shared_placement_path(root, digest)]
+    elif case == "container-io":
+        from ouroboros import task_source_store as tss
+
+        obs.write_blob_bytes(root, raw, task_id="task-a")
+        expected = [tss.call_container_path(root, "task-a"), loose]
+        options = {"task_id": "task-a", "wait_container": True}
+
+        def fail_lock(path, *, timeout_sec):
+            assert path == expected[0]
+            raise OSError(errno.EIO, "fixture container read failed")
+
+        monkeypatch.setattr(tss, "_db_lock", fail_lock)
     else:
         _run(root)  # the pack holds the bytes, the loose copy is gone
         if case == "damaged":
@@ -253,14 +740,18 @@ def test_a_kept_miss_or_damage_never_keeps_the_read_alive(root, case):
 
     def admit(path):
         admitted.append(path)
+        if case == "shared-admit" and path == expected[-1]:
+            raise PermissionError("fixture refuses the shared placement")
 
     watched, enabled = weakref.ref(admit), gc.isenabled()
     gc.disable()  # only reference counting frees now, so a cycle stays alive and visible
     try:
         try:
-            read = packs.blob_bytes(root, refs[0], admit=admit)
+            read = packs.blob_bytes(root, refs[0], admit=admit, **options)
         except FileNotFoundError as error:  # facts only: the error must not outlive this block
             read = (os.fspath(error.filename), {entry.name for entry in traceback.extract_tb(error.__traceback__)})
+        except PermissionError as error:
+            read = str(error), {entry.name for entry in traceback.extract_tb(error.__traceback__)}
         del admit
         freed = watched() is None
     finally:
@@ -269,6 +760,8 @@ def test_a_kept_miss_or_damage_never_keeps_the_read_alive(root, case):
     assert admitted == expected
     if case == "missing":  # the first miss itself, its traceback down to the reader intact
         assert read[0] == os.fspath(loose) and "read_loose_gzip" in read[1]
+    elif case == "shared-admit":
+        assert read[0] == "fixture refuses the shared placement" and "admit" in read[1]
     else:
         assert read == raw
     assert freed, "a kept error held the reader's frame and with it the caller's callback"
@@ -347,6 +840,41 @@ def test_call_blob_keeps_first_io_with_contention_in_a_nested_part_in_a_retained
         assert caught.value is first_error and packs.evidence_read_contended(caught.value)
         obs.write_blob(child, payload)  # the child's healthy whole is still tried after the first root's error
         assert obs.read_blob_ref(root, ref) == payload
+
+
+def test_retention_keeps_a_view_owed_when_its_nested_part_is_contended(root, monkeypatch):
+    from ouroboros.source_retention import retain_tree
+    from ouroboros.task_source_store import ContainerLockBusy
+
+    task = "task-a"
+    child = root / "task_drives" / task
+    child.mkdir(parents=True)
+    payload = {"messages": [{"role": "user", "content": "A retained request"}]}
+    parts = {}
+    ref = obs.write_shared_blob(child, payload, parts)
+    (part,) = parts
+    part_file = child / "observability" / "blobs" / f"{part}.json.gz"
+    read = packs.read_loose_gzip
+
+    def contended(path, max_bytes=None):
+        if path == part_file:
+            raise ContainerLockBusy(errno.EAGAIN, "nested part unavailable")
+        return read(path, max_bytes)
+
+    def walk_state():
+        return {"status": "complete", "promoted_ref_count": 0, "pending_refs": [], "unavailable_refs": []}
+
+    with monkeypatch.context() as fault:
+        fault.setattr(packs, "read_loose_gzip", contended)
+        state = walk_state()
+        assert retain_tree(ref, root, child, task, state) == ref
+        assert state["status"] == "incomplete" and not state["unavailable_refs"]
+        (pending,) = state["pending_refs"]
+        assert pending["sha256"] == ref["sha256"]
+    state = walk_state()
+    retained = retain_tree(ref, root, child, task, state)
+    assert state["status"] == "complete" and not state["pending_refs"] and not state["unavailable_refs"]
+    assert obs.read_blob_ref(root, retained) == payload
 
 
 @pytest.mark.parametrize(("reason", "diagnostic"), [("contention", "busy"), ("uninspectable", "unreadable")])

@@ -277,3 +277,90 @@ def test_the_post_batch_evidence_read_rides_the_next_rounds_receipt_beside_a_wai
     assert {"prologue.restore.tools", "prologue.delivery_evidence"} <= set(sections) and sections["prologue"] >= 7000
     with round_window(slot):
         assert not any(name.startswith("prologue") for name in round_receipt()["host_steps"]["sections_ms"])
+
+
+def test_round_blob_times_separate_write_phases_and_stay_in_their_round(tmp_path, monkeypatch):
+    """Drive real call persistence with known per-operation delays, including failed lock entry and loose fallback."""
+    import contextlib
+    import errno
+    from types import SimpleNamespace
+
+    from ouroboros import context_timing, observability as obs, task_source_store as tss
+    from ouroboros.llm_observability import round_receipt, round_window
+
+    tick = 0
+
+    def advance(ms):
+        nonlocal tick
+        tick += ms
+
+    def clock():
+        return tick / 1000
+
+    monkeypatch.setattr(context_timing, "time", SimpleNamespace(perf_counter=clock, thread_time=clock))
+    original_lock, original_connect = tss._writer_lock, tss._connect
+    original_write, original_publish = tss._write_row, obs._publish_blob_file
+
+    @contextlib.contextmanager
+    def lock(path, **kw):
+        if path.stem == "refused":
+            advance(3)
+            raise tss.ContainerLockBusy(errno.EAGAIN, "test container is busy")
+        with original_lock(path, **kw) as deadline:
+            advance(2)
+            yield deadline
+        advance(13)  # releasing the lock does not count as lock entry
+
+    class Connection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args):
+            advance({"BEGIN IMMEDIATE": 3, "COMMIT": 11}.get(sql, 0))
+            return self.conn.execute(sql, *args)
+
+        def close(self):
+            advance(17)
+            self.conn.close()
+
+    def connect(*args, **kwargs):
+        advance(5)
+        return Connection(original_connect(*args, **kwargs))
+
+    def write(*args, **kwargs):
+        advance(7)
+        return original_write(*args, **kwargs)
+
+    def publish(*args, **kwargs):
+        advance(23)
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(tss, "_writer_lock", lock)
+    monkeypatch.setattr(tss, "_connect", connect)
+    monkeypatch.setattr(tss, "_write_row", write)
+    monkeypatch.setattr(obs, "_publish_blob_file", publish)
+
+    def keep(task, call):
+        obs.persist_call(tmp_path, task_id=task, call_id=call, call_type="llm_response",
+                         payload={"text": call}, keep_raw=False)
+
+    with round_window():
+        keep("task", "first")
+        keep("task", "second")
+        keep("refused", "third")
+        # A write through the general storage API in the same window has no enclosing call-record span.
+        tss.put_sources(tmp_path, "unrelated", [dict(path="bytes", data=b"unrelated", category="test", source_id="x")])
+        with measured_sections():
+            keep("other-window", "fourth")
+            assert not any(key.startswith("blobs.") for key in section_spans()["sections_ms"])
+            assert round_receipt() == {}
+        sections = round_receipt()["host_steps"]["sections_ms"]
+        assert {k: v for k, v in sections.items() if k.startswith("blobs.")} == {
+            "blobs.lock": 7, "blobs.sql": 30, "blobs.commit": 22, "blobs.loose": 23}
+        assert sections["llm_response.blobs"] == 142  # includes both connection closes and writer-lock exits
+    with round_window():
+        assert set(round_receipt()["host_steps"]["sections_ms"]) == {"total"}
+    assert section_spans() == {}
