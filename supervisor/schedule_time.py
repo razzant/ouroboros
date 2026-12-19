@@ -90,6 +90,10 @@ def firing_point(record: Dict[str, Any], now_utc: datetime.datetime):
             due, error = once_due(trigger, tz, now)
             if due:
                 due_at = str(trigger.get("run_at") or "")
+    elif kind == "watch":  # an observed change not yet carried by an admitted run (supervisor.schedule_watch)
+        from supervisor.schedule_watch import due_at as watch_due
+
+        due_at = watch_due(record, now_utc)
     elif kind != "cron":
         error = f"unsupported trigger type: {kind}"
     elif not (expr := str(trigger.get("expr") or record.get("cron") or "").strip()):
@@ -119,12 +123,12 @@ def retention_time(record: Dict[str, Any]) -> Any:
 
 
 def prune_consumed_once_records(tasks: list, cutoff_epoch: float, *, work_settled=None) -> tuple[list, int]:
-    """``(kept, pruned_count)`` — drop CONSUMED one-shot records (``trigger.type ==
-    "once"`` + ``enabled=False`` + ``completed_at``) whose completion is older than
+    """``(kept, pruned_count)`` — drop CONSUMED one-shot and watch records (``trigger.type``
+    + ``enabled=False`` + ``completed_at``) whose completion is older than
     the unified GC retention cutoff (epoch seconds; ``retention.age_cutoff``). The
     caller's ``work_settled`` predicate keeps a consumed continuation as its
     task's binding/Restore row until that task settles (consumption alone is not
-    settlement); an independent one-shot is a durable receipt that ages out. ONLY one-shots are pruned: a
+    settlement); an independent one is a durable receipt that ages out. ONLY these are pruned: a
     disabled CRON row is a standing schedule the owner may re-enable, and is kept
     even if it carries a stray ``completed_at``. ENABLED records are never pruned,
     nor one whose occurrence has not settled (#1315); an unparseable ``completed_at``
@@ -135,7 +139,7 @@ def prune_consumed_once_records(tasks: list, cutoff_epoch: float, *, work_settle
                 and not record.get("delete_requested_at")
                 and record.get("completed_at") and not isinstance(record.get("occurrence"), dict)):
             trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
-            if str(trigger.get("type") or "") == "once":
+            if str(trigger.get("type") or "") in ("once", "watch"):  # a consumed watch is history too
                 done = parse_schedule_time(record.get("completed_at"), datetime.timezone.utc)
                 if done is not None and done.timestamp() < float(cutoff_epoch):
                     if work_settled is not None and not work_settled(record):
@@ -218,6 +222,7 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: flo
     from supervisor.followup_policy import relation_kind
     from supervisor.queue_schedules import _needs_outcome_scan
     from supervisor.schedule_lifecycle import needs_skill_adoption
+    from supervisor.schedule_watch import due_at as watch_due, note as note_watch
 
     utc, instants = datetime.timezone.utc, []
     retention = datetime.timedelta(seconds=retention_sec)
@@ -244,8 +249,11 @@ def note_pass(root: Any, data: Dict[str, Any], identity: Any, retention_sec: flo
             instants.append(parse_schedule_time(row.get("next_run_at"), tz) or now_utc)
         elif kind == "once" and not row.get("completed_at"):
             instants.append(parse_schedule_time(trigger.get("run_at"), tz))  # unreadable: its error is recorded
+        elif kind == "watch" and (observed := watch_due(row, now_utc)):
+            instants.append(parse_schedule_time(observed, utc))  # due now: the observation cadence retries it
     cutoff = now_utc.timestamp()
     due_times = [at.timestamp() for at in instants if at is not None]
     _WAKES[str(root)] = {"identity": identity, "at": cutoff,
                          "observe": observe or any(at <= cutoff for at in due_times),
                          "due_at": min((at for at in due_times if at > cutoff), default=None)}
+    note_watch(root, data, identity, now_utc)  # the watch reader's wake from the same table

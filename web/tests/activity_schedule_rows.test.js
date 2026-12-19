@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 globalThis.document = globalThis.document || { createElement: () => ({}) };
-const { scheduleInstantHtml, scheduleRowHtml } = await import('../modules/activity.js');
+const { scheduleRowHtml } = await import('../modules/activity.js');
+const { scheduleInstantHtml } = await import('../modules/activity_clock.js');
 const { activityConsciousnessHtml, chipView } = await import('../modules/consciousness_status.js');
 
 const standing = { id: 'daily', name: 'Daily check', enabled: true,

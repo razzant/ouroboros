@@ -57,6 +57,11 @@ _OWN_PARAMS = frozenset({"response_type", "client_id", "redirect_uri", "state", 
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
+def sole_eligible_account(keys: list[str]) -> str:
+    """Implicit sign-in is available only when exactly one account is eligible."""
+    return keys[0] if len(keys) == 1 else ""
+
+
 def certificate_refused(exc: BaseException):
     """The ``ssl.SSLCertVerificationError`` of a connection that failed verifying the server's certificate, else None:
     found in an ``httpx.ConnectError``'s chain (each link's cause, else the exception it was raised while handling:

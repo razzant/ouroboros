@@ -215,7 +215,7 @@ def policy_view(root, data, record, *, read_result=None):
     kind = relation_kind(record)
     if kind == "independent":
         return {"relation": kind, "controls": {}, "wait": ""}
-    controls, wait, busy = {}, "", False
+    controls, wait, busy, generation = {}, "", False, None
     released = record.get("followup_released")
     released = released if isinstance(released, dict) else {}
     bodies, stale = {}, False
@@ -268,17 +268,14 @@ def policy_view(root, data, record, *, read_result=None):
         root_id = str(origin.get("root_task_id") or "")
         fence = read_fence(root, root_id) if root_id else {}
         if fence_closed(fence):
-            root_row = read(root_id) or {}
             pause_key = "pause:" + root_id
-            if root_row.get("status") in _TRULY_TERMINAL_STATUSES:
-                # The old tree stays closed. Restore selects this schedule's
-                # exact hold through the existing release carrier only.
+            # Only a terminal origin leaves an exact hold for Restore; the old tree stays closed.
+            if (read(root_id) or {}).get("status") in _TRULY_TERMINAL_STATUSES:
                 controls[pause_key] = fence["fence_id"]
-                if released.get(pause_key) != fence["fence_id"]:
-                    wait = "origin_owner_paused"
-            else:
+            if pause_key not in controls or released.get(pause_key) != controls[pause_key]:
                 wait = "origin_owner_paused"
         if kind == "related":
+            generation = fence.get("generation") or 0  # released fences still name the Pause that happened
             relation = record["followup_relation"]
             binding = relation.get("billing_group") or {}
             if (not binding.get("billing_group_limit_source") or not binding.get("billing_group_limit_revision")
@@ -302,11 +299,9 @@ def policy_view(root, data, record, *, read_result=None):
     reason = ("relationship_unknown" if unknown_hold else "" if kind == "unknown" else
               "origin_stopped" if any(not key.startswith("pause:") for key in controls) else
               "origin_owner_paused" if controls else "")
-    hold = None
-    if reason:
-        hold = {"hold_id": _hold_id(record, controls),
-                "reason": reason, "controls": controls}
-    return {"relation": kind, "controls": controls, "wait": wait, "hold": hold, **({"busy": True} if busy else {})}
+    hold = {"hold_id": _hold_id(record, controls), "reason": reason, "controls": controls} if reason else None
+    return {"relation": kind, "controls": controls, "wait": wait, "hold": hold,
+            **({"pause_generation": generation} if generation is not None else {}), **({"busy": True} if busy else {})}
 
 
 def _hold_id(record, controls):
@@ -335,6 +330,7 @@ def current_hold(record):
 def observed_store(root, data):
     """Project current controls and their wait independently of assignment authorship, without writing."""
     from ouroboros.consciousness_authority import schedule_requires_own_time
+    from supervisor import schedule_watch
     from supervisor.consciousness_carriers import observe_own_time
     from supervisor.schedule_view import _is_consumed_once, apply_own_time_observation
 
@@ -342,6 +338,8 @@ def observed_store(root, data):
     own_time = None
     for row in out.get("tasks", []):
         view = policy_view(root, out, row)
+        if schedule_watch.pause_generation_changed(row, view.get("pause_generation")):
+            schedule_watch.restricted(row)  # the display's copy alone; preserve the previous observation timestamps
         durable = row.get("followup_hold")
         observed = view.get("hold") or current_hold(row)
         row.pop("followup_hold", None)
@@ -374,6 +372,7 @@ def scan_policy(root, snapshot, *, read_result=None, now=None):
     from ouroboros.store import StoreError, acquisition_budget
     from ouroboros.task_store import task_versions
     from ouroboros.task_status import SETTLED_STATUSES
+    from supervisor import schedule_watch
     from supervisor.schedule_lifecycle import needs_skill_adoption
     from supervisor.schedule_occurrence import contention
     from supervisor.schedule_time import firing_point, parse_schedule_time, timezone_for_schedule
@@ -386,7 +385,7 @@ def scan_policy(root, snapshot, *, read_result=None, now=None):
             continue
         if not row.get("enabled", True):
             legacy.add(tid)
-        elif (now is not None and row.get("next_run_at") and relation_kind(row) == "independent"
+        elif (now is not None and (row.get("next_run_at") or schedule_watch.is_watch(row)) and relation_kind(row) == "independent"
               and not (row.get("delete_requested_at") or row.get("followup_wait")
                        or row.get("followup_hold") or needs_skill_adoption(row))
               and firing_point(row, now) is None):
@@ -442,15 +441,18 @@ def confirm_policy_result(reads, tid):
 
 def restriction_change(record, view):
     """The proposed effective hold and whether it would change the durable restriction."""
+    from supervisor import schedule_watch
+
     hold = view.get("hold") or current_hold(record)
     changed = not view.get("busy") and (record.get("followup_hold") != hold
-                                        or record.get("followup_wait", "") != view["wait"])
+                                        or record.get("followup_wait", "") != view["wait"]
+                                        or schedule_watch.pause_generation_changed(record, view.get("pause_generation")))
     return hold, changed
 
 
 def refresh_policy(root, data, record, *, read_result=None):
     """Persist restrictions only through the table producer's audited write seam."""
-    from supervisor import queue_schedules as store
+    from supervisor import queue_schedules as store, schedule_watch
 
     view = policy_view(root, data, record, read_result=read_result)
     hold, changed = restriction_change(record, view)
@@ -461,6 +463,7 @@ def refresh_policy(root, data, record, *, read_result=None):
     after.pop("followup_hold", None)
     if hold:
         after["followup_hold"] = hold
+    schedule_watch.restricted(after)  # invalidates earlier answers, even for reads still under way
     audit = dict(drive_root=pathlib.Path(root), operation_id=uuid.uuid4().hex, actor="host",
                  task_id="", action="hold", schedule_id=str(record["id"]),
                  reason=hold.get("reason", "") if isinstance(hold, dict) and hold else view["wait"] or (
@@ -898,7 +901,7 @@ def task_binding(root, record):
 def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, task_id, reason,
                      writer_kind="consciousness", writer_metadata=None, agent=False):
     """Release precisely a durable, observed generation; never enable other holds."""
-    from supervisor import queue_schedules as store
+    from supervisor import queue_schedules as store, schedule_watch
     from supervisor.schedule_lifecycle import _declared_fact
     from supervisor.schedule_view import lifecycle_receipt_row
 
@@ -939,6 +942,7 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
         after["followup_released"] = {**(after.get("followup_released") or {}), **hold.get("controls", {})}
         after.pop("followup_hold", None)
         after["followup_wait"] = policy_view(root, data, after)["wait"]
+        schedule_watch.restricted(after)  # released: a watch reads again before anything it saw before starts
         current.clear()
         current.update(after)
         store._write_scheduled_tasks(data, root)

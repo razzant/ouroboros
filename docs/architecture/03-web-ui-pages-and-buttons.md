@@ -179,6 +179,8 @@ Settings and Dashboard share one body each for Consciousness, Evolution, Costs, 
 - **Storage** (`storage.js`, `storage_free.js`, `storage_removers.js`, `storage_deleted.js`, `storage_payloads.js`; DESIGN §5): Refresh sizes: stoppable low-I/O child. Free shows the listing stage; sizing optional. Send exact ids once; recheck at zero wait. Stop covers one operation (§9). Mixed groups and partial releases shown; scratch discard skips concurrent trash splits; stuck items stay. `free_storage` shares plan and proofs (CLIENT_CONTRACT §15).
 - **Evolution**: shared Start dialog (off in Light or without state), Pause, Run review; money-parked cycles point to Budget until Resume in Activity; `evolution_history.py` serves saved history.
 
+In Activity → Scheduled, `activity_clock.js` formats times. A watch row (`activity_watch.js`) shows condition, interval, task cap, triggered count and check times; Details adds tool, field and window limit. Only `trigger`/`watch_status` are public; `detail` is for API clients. Only active watches checked this boot show next and due times (last known on failure). Edits require a fresh check. Ended watches and those at their task or window limit move to history without Enable.
+
 #### Updates
 
 The sidebar version checks; the capsule opens Updates. `update_status.js` paints state; `update_announcement.js` claims a readable `toast.js` toast atomically in IndexedDB (32 builds plus the last per channel; page memory if storage fails). Each committed [background check](05-supervisor-loop.md#maintenance-and-custody) wakes open pages even on the same build.

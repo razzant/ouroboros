@@ -9,7 +9,7 @@ handlers check their fields by hand.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
@@ -1016,9 +1016,20 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class ScheduleTriggerRequest(TypedDict):
-    type: Literal["cron", "once"]
+    """A watch request edits an existing watch: a new label, longer interval or fewer runs.
+
+    Start from the listed public trigger; the bound read stays on the server.
+    """
+
+    type: Literal["cron", "once", "watch"]
     expr: NotRequired[str]  # cron: five fields
     run_at: NotRequired[str]  # once: an ISO 8601 instant
+    tool: NotRequired[str]
+    mode: NotRequired[Literal["change", "equals", "key", "windows"]]
+    interval_minutes: NotRequired[int]
+    max_runs: NotRequired[int]
+    label: NotRequired[str]
+    path: NotRequired[List[Union[str, int]]]
 
 
 class ScheduleTaskTemplate(TypedDict, total=False):

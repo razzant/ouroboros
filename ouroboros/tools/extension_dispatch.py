@@ -12,6 +12,7 @@ import threading
 import contextvars
 from typing import Any, Dict, Optional
 
+from ouroboros.tool_access_types import WatchDispatchRefused
 from ouroboros.tools.tool_context import ToolContext
 from ouroboros.tools.tool_result import (
     _HOST_NOTE_SEPARATOR,
@@ -443,12 +444,14 @@ def _dispatch_extension_tool_result(
     digest = _generation_digest_for(ext_tool)
     content_hash = str(ext_tool.get("content_hash") or "")
     from ouroboros.extension_late_result import with_call_ref
-
     from ouroboros.place_guard import owner_dm_call
+    from ouroboros.skill_token import in_watch_dispatch
 
     with with_call_ref(ctx), owner_dm_call(ctx):
-        result = _with_extension_report(ctx, ext_tool, _dispatch_extension_tool_untagged(
-            ctx, name, ext_tool, args, **({"handoff": handoff} if handoff is not None else {})))
+        result = _dispatch_extension_tool_untagged(
+            ctx, name, ext_tool, args, **({"handoff": handoff} if handoff is not None else {}))
+        if not in_watch_dispatch():
+            result = _with_extension_report(ctx, ext_tool, result)
     if (
         not isinstance(result, ToolResult)
         or not result.meta.get("physical_dispatch")
@@ -567,8 +570,10 @@ def _dispatch_extension_tool_untagged(
     from ouroboros.extension_late_result import bind_call_ref
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.skill_token import check_watch_dispatch, in_watch_dispatch
     from ouroboros.usage_accounting import UsageAccountingError
-    controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError)
+    controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError,
+                WatchDispatchRefused)
 
     if ext_tool.get("out_of_process"):
         try:
@@ -633,7 +638,13 @@ def _dispatch_extension_tool_untagged(
         if _wants and eligible(name, ext_tool, call_args):
             admit_tool_dispatch(ctx)
             bind_call_ref(ctx, name, ext_tool, call_args, proven=True)
-        result = run_tool_handler(ctx, handler, *((ctx,) if _wants else ()), **call_args)
+
+        def watched_handler(*args, **kwargs):
+            check_watch_dispatch()
+            return handler(*args, **kwargs)
+
+        result = run_tool_handler(ctx, watched_handler if in_watch_dispatch() else handler,
+                                  *((ctx,) if _wants else ()), **call_args)
     except controls:
         raise
     except Exception as exc:
@@ -671,6 +682,11 @@ def _dispatch_extension_tool_untagged(
 
         async def invoke():
             try:
+                try:
+                    check_watch_dispatch()
+                except BaseException:
+                    result.close()  # construction alone did not run this async handler
+                    raise
                 value = await await_stop_bound_call(result, ctx, handoff)
                 if not receipt.done():
                     text = str.__str__(value) if isinstance(value, str) else str(value)
@@ -720,7 +736,9 @@ def _dispatch_extension_tool_untagged(
                 handoff["settled"] = True
             release_runner()
             raise
-        thread.join(timeout=timeout + 2)
+        # The watch's outer observer owns its time limit and keeps this invocation
+        # until settlement. A live async handler must not look ready for its next poll.
+        thread.join(timeout=None if in_watch_dispatch() else timeout + 2)
         alive = thread.is_alive()
         if receipt.done():
             saved = receipt.result()

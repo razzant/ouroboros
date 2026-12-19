@@ -6,8 +6,10 @@ import copy
 import datetime
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
+from typing import Any
 from zoneinfo import ZoneInfo
 
 
@@ -556,6 +558,128 @@ def timezone_error(name: str) -> str:
         return ""
     except Exception as exc:
         return f"invalid timezone: {type(exc).__name__}: {exc}"
+
+
+WATCH_TRIGGER_KEYS = ("type", "tool", "mode", "interval_minutes", "max_runs", "label", "path")
+_WATCH_FIELDS = ("tool", "arguments", "label", "interval_minutes", "max_runs", "mode", "path", "equals")
+_WATCH_MODES = ("change", "equals", "key", "windows")
+_WATCH_TOOL = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_WATCH_EXAMPLE = ('{"tool": "<a read tool>", "arguments": {...}, "label": "What is watched", "interval_minutes": 15, '
+                  '"mode": "change"}')
+_WATCH_MAX_ARGS_BYTES = 8192
+_WATCH_MAX_INTERVAL, _WATCH_MAX_RUNS, _WATCH_MAX_PATH, _WATCH_SCALAR_CHARS = 43200, 10000, 16, 200
+
+
+def watch_json_key(value: Any) -> str:
+    """Stable key for exact watch arguments and the reader's persisted fingerprints."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=str)
+
+
+def _watch_count(value: Any, what: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"watch.{what} must be an integer from {low} to {high}")
+    return value
+
+
+def _watch_scalar(value: Any) -> bool:
+    return (value is None or isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value))
+            or (isinstance(value, str) and len(value) <= _WATCH_SCALAR_CHARS))
+
+
+def normalize_watch(spec: Any, current: Any = None, private: Any = None) -> dict[str, Any]:
+    """``{"trigger", "arguments", "equals"?, "rebind"}`` for a requested watch, or ValueError saying what to fix.
+
+    ``current``/``private`` are the row's present trigger and private part: a partial edit keeps what it does not
+    name. ``rebind`` is True when the read itself (tool or arguments) is new, which needs the owner's words."""
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError(f"watch must be an object, for example {_WATCH_EXAMPLE}")
+    if unknown := sorted(set(spec) - set(_WATCH_FIELDS)):
+        raise ValueError(f"watch has unknown field(s) {unknown}; allowed: {', '.join(_WATCH_FIELDS)}")
+    old = current if isinstance(current, dict) and current.get("type") == "watch" else {}
+    kept = private if old and isinstance(private, dict) else {}
+    if not old and (missing := [key for key in ("tool", "arguments", "label", "interval_minutes", "mode")
+                                if key not in spec]):
+        raise ValueError(f"a new watch needs {', '.join(missing)}, for example {_WATCH_EXAMPLE}")
+    if old and ("tool" in spec) != ("arguments" in spec):
+        raise ValueError("change watch.tool and watch.arguments together: the host binds that exact read")
+    tool, arguments = spec.get("tool", old.get("tool")), spec.get("arguments", kept.get("arguments"))
+    if not isinstance(tool, str) or not _WATCH_TOOL.fullmatch(tool):
+        raise ValueError("watch.tool must be the exact name of one skill or MCP read, as list_available_tools shows it")
+    if not isinstance(arguments, dict):
+        raise ValueError("watch.arguments must be an object with that tool's real argument values")
+    try:
+        size = len(watch_json_key(arguments).encode("utf-8"))
+    except (TypeError, ValueError):
+        raise ValueError("watch.arguments must be plain JSON") from None
+    if size > _WATCH_MAX_ARGS_BYTES:
+        raise ValueError(f"watch.arguments is {size} bytes; keep it within 8 KiB ({_WATCH_MAX_ARGS_BYTES} bytes)")
+    label = spec.get("label", old.get("label"))
+    if not isinstance(label, str) or not 3 <= len(label.strip()) <= 120 or "\n" in label.strip():
+        raise ValueError("watch.label must name the specific subject in 3-120 characters on one line")
+    mode = spec.get("mode", old.get("mode"))
+    if mode not in _WATCH_MODES:
+        raise ValueError(f"watch.mode must be one of {', '.join(_WATCH_MODES)}")
+    trigger = {"type": "watch", "tool": tool, "mode": mode,
+               "interval_minutes": _watch_count(spec.get("interval_minutes", old.get("interval_minutes")),
+                                                "interval_minutes", 1, _WATCH_MAX_INTERVAL),
+               "max_runs": _watch_count(spec.get("max_runs", old.get("max_runs", 1)), "max_runs", 0, _WATCH_MAX_RUNS),
+               "label": label.strip()}
+    # A supplied path is validated, never defaulted through falseness: 0, false, "" or {} would silently widen
+    # the watch to the whole answer. Only an omitted path (and a row that stored none) means the whole answer;
+    # [] and [0] stay the caller's explicit choices.
+    if "path" in spec:
+        path = spec["path"]  # supplied as-is, a null included: validation, never a quiet default
+    elif (path := old.get("path")) is None:
+        path = []
+    if not isinstance(path, list) or len(path) > _WATCH_MAX_PATH or not all(
+            (isinstance(step, str) and 0 < len(step) <= 128) or (type(step) is int and step >= 0) for step in path):
+        raise ValueError(f"watch.path must be a list of at most {_WATCH_MAX_PATH} keys (strings) or indexes (integers >= 0)")
+    if path:
+        trigger["path"] = list(path)
+    out = {"trigger": trigger, "arguments": copy.deepcopy(arguments),
+           "rebind": not old or tool != old.get("tool") or watch_json_key(arguments) != watch_json_key(kept.get("arguments"))}
+    if mode == "equals":
+        if "equals" not in spec and not (old.get("mode") == "equals" and "equals" in kept):
+            raise ValueError("watch.mode 'equals' needs watch.equals: the JSON value (string, number, true, false "
+                             "or null) the selected field must reach")
+        target = spec["equals"] if "equals" in spec else kept["equals"]
+        if not _watch_scalar(target):
+            raise ValueError(f"watch.equals must be a JSON scalar (strings up to {_WATCH_SCALAR_CHARS} characters)")
+        out["equals"] = target
+    elif "equals" in spec:
+        raise ValueError("watch.equals applies only to mode 'equals'")
+    return out
+
+
+def watch_definition_error(record: dict[str, Any]) -> str:
+    """Why a stored watch definition cannot run, or empty (the lifecycle writer's check)."""
+    trigger, private = record.get("trigger"), record.get("watch")
+    if not isinstance(trigger, dict) or set(trigger) - set(WATCH_TRIGGER_KEYS) or not isinstance(private, dict):
+        return "a watch trigger needs its private bound read"
+    try:
+        spec = {key: trigger[key] for key in _WATCH_FIELDS if key in trigger}
+        checked = normalize_watch({**spec, "arguments": private.get("arguments"),
+                                   **({"equals": private["equals"]} if "equals" in private else {})})
+    except ValueError as exc:
+        return str(exc)
+    if checked["trigger"] != trigger or not isinstance(private.get("binding"), dict) or not private["binding"]:
+        return "a watch trigger must be complete and bound by the host"
+    return ""
+
+
+def recorded_press(value: Any) -> list | None:
+    """The stable identity of one recorded choice — a press my human made — as the watch stores it in
+    ``bound_by`` (``tools.followup_trigger``): its accepted submission key, or the asking task and quiz.
+    ``None`` for anything that is not an identifiable press (a direct request, an answer with words)."""
+    from ouroboros.answer_facts import ANSWER_SUBMISSION, OWNER_PRESS
+
+    if not isinstance(value, dict) or value.get("source") != OWNER_PRESS:
+        return None
+    if key := value.get(ANSWER_SUBMISSION):
+        return ["submission", key]
+    if (asker := value.get("source_task_id")) and (quiz := value.get("quiz_id")):
+        return ["quiz", asker, quiz]
+    return None
 
 
 def owner_door_intent(project_id: object = "") -> dict:

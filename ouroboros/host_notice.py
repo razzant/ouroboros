@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 
 # The owner's next steps, one sentence each, said after the phrase. The translation generator fills them by code
 # (``ui_translation`` catalog ``notice.step``); a step uses the displayed name of a control or destination. A row
-# whose host has scheduled its own retry gets a ``retry_self`` step with the first producer that schedules one.
+# whose host has scheduled its own retry says ``retry_self``.
 STEPS: Dict[str, str] = {
     "restart": "Restart Ouroboros to recover.",
     "send_after_restart": "Send it again after Restart.",
@@ -70,6 +70,9 @@ STEPS: Dict[str, str] = {
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
                          "image, deploy a newer image."),
     "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
+    "retry_self": "Ouroboros keeps trying by itself.",  # a schedule's watch, whose next check is already set
+    "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
+    "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",
     "restore_saved_queue": ("With Ouroboros stopped, restore the task queue from a working backup and keep the current "
                             "file. Some work may not return."),
     "check_api_connection": ("Check this key's balance, permissions, or endpoint in Settings → Accounts and keys "

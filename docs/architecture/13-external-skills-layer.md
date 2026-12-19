@@ -64,6 +64,8 @@ Per-call children proxy tools, routes, WS, UI, settings and companions under scr
 
 `sign_in` lists providers/scopes. `service_sign_in` pins literal card scopes, imports exact granted ones, reads receipts locally. `oauth_engine` (also MCP) records one exchange and unmet scopes. Filing locks pending then account before cleanup. Disconnect is local; Revoke forgets only once the provider confirms every token. A skill gets only its scoped bearer (§12), consent-bound on request, never refresh/client secrets.
 
+A watch can poll a published `read` without a foreground context. Bind the exact arguments to the schema, directory identity, installation when known, bytes, grants, all settings the skill can read (operator defaults included) and declared sign-ins (§12). The dispatcher preserves isolation and the declared-read Safety path and checks withdrawal just before invoking the handler or starting its process. Polls require complete JSON and exclude model-provider grants. Loaded code is trusted to honor its declaration (§6.5).
+
 ### Live Conversation and provider packages
 
 `extension_registry_state.py` leases names across processes for Live setup and calls (feature, provider, renewals), tracked local script trees, bound stdio, companion launch, loading and child calls through stream and cleanup. Swaps and rollback try exclusive access (`skill_in_use`). Dispatch checks publication and installation. Panic never waits.

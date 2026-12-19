@@ -13,8 +13,8 @@ from ouroboros.gateway._helpers import (
 )
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
-    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, cron_error, owner_door_intent, schedule_id_error,
-    timezone_error,
+    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, WATCH_TRIGGER_KEYS, cron_error, owner_door_intent,
+    schedule_id_error, timezone_error,
 )
 
 
@@ -42,7 +42,12 @@ def _schedules_list(_request: Request) -> JSONResponse:
             # UNKNOWN, and the Activity section says so instead of showing empty.
             return json_error(str(exc), 503)
         from supervisor.followup_policy import observed_store
-        return JSONResponse(short_schedule_gists(schedule_activity_projection(observed_store(request_drive_root(_request), store))))
+        from supervisor.schedule_watch import unread_since_boot
+
+        view = observed_store(request_drive_root(_request), store)
+        for row in view.get("tasks") or []:
+            unread_since_boot(row)  # this process runs the watch reader, so only here is its boot known
+        return JSONResponse(short_schedule_gists(schedule_activity_projection(view)))
     except Exception as exc:
         return json_exception(exc)
 
@@ -70,8 +75,12 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             if instant is None:
                 return json_error("trigger.run_at must be a parseable ISO 8601 instant", 400)
             trigger = {"type": "once", "run_at": instant.isoformat()}
+        elif trigger_type == "watch":
+            # An existing watch's new label, rarer reads or fewer runs; the stored row alone holds its bound read, so
+            # a new watch or anything more is refused under the write lock (schedule_watch.settle).
+            trigger = {key: trigger[key] for key in WATCH_TRIGGER_KEYS if key in trigger}
         else:
-            return json_error("trigger.type must be cron or once", 400)
+            return json_error("trigger.type must be cron, once or watch", 400)
         task = body.get("task") if isinstance(body.get("task"), dict) else {}
         if reserved := RESERVED_TEMPLATE_FIELDS & task.keys():
             return json_error(f"scheduled task template contains host-owned fields: {', '.join(sorted(reserved))}", 400)
