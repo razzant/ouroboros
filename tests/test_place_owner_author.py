@@ -48,18 +48,29 @@ def _place_row(place_id, actor_id="anton", *, text="Ship the long answer, the en
 
 @pytest.mark.parametrize("when", ["confirmed", "revoked_after_hold", "revoked_before_hold"])
 def test_the_selected_place_opening_keeps_its_identity_without_stale_attribution(tmp_path, monkeypatch, place, when):
-    from ouroboros.owner_relay import held_owner_messages, owner_row_address, owner_row_source, retain_owner_message
-    from ouroboros.owner_words import carried_owner_corpus
+    from ouroboros import project_dialogue
+    from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
+    from ouroboros.owner_relay import held_owner_messages, owner_row_address, owner_row_source, quote_rows, retain_owner_message
+    from ouroboros.owner_words import _tree_words, carried_owner_corpus, owner_words_contain, safety_sources, task_owner_projection
+    from ouroboros.presence_admission import admit_presence_turn
+    from ouroboros.presence_runner import PresenceTurnEvent, capture_presence_event
+    from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
+    from ouroboros.safety_records import OwnerView, owner_rows_with_ids
     from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import read_document
     from ouroboros.tools.control import _start_task
     from supervisor.continuation_admission import admit_continuation
     from tests.test_continue_quiz_origin import _owner_turn, _resumed_reading
 
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
     _, workers, turn, _, _, _ = _owner_turn(tmp_path, monkeypatch, "words_and_file")
-    row = _place_row(place.place_id, text="Leave the green label beside the index.")
-    dialogue_store.append(tmp_path, "chat", row)
-    [physical] = [entry.row for entry in dialogue_store.rows_by_client_id(tmp_path, row["client_message_id"])]
+    admission = admit_presence_turn(drive_root=tmp_path, authenticated_transport_skill="bridge", binding_id=place.place_id,
+                                    provider="chat", account_id="qa", conversation_id="design")
+    event = PresenceTurnEvent("label-1", "chat", "qa", "design", "", "chat:qa:design:0",
+                              {"platform_actor_id": "anton", "display_name": "Anton"}, {}, {},
+                              "Leave the green label beside the index.")
+    capture_presence_event(admission, event, drive_root=tmp_path)
+    [physical] = [entry.row for entry in dialogue_store.rows_by_client_id(tmp_path, event.source_event_id)]
     address = owner_row_address(physical)
     ref, words = owner_row_source(physical)
     assert retain_owner_message(turn, physical)
@@ -75,14 +86,53 @@ def test_the_selected_place_opening_keeps_its_identity_without_stale_attribution
     if when == "revoked_after_hold":
         places.edit_place(tmp_path, place.place_id, "revoke_owner_account", **account)
     revoked = when != "confirmed"
+    quotes, refusal = quote_rows(reader, [address])
+    assert bool(quotes) is not revoked and bool(refusal) is revoked
+    digest = ref["row_sha256"]
+
+    # A new worker builds its quote handles before restoring the checkpoint's maps. The already read Place
+    # opening still supplies attribution when the parked map is empty, without giving the row a quote handle.
+    restarted = _resumed_reading(tmp_path, first)
+    held_owner_messages(restarted)
+    restore_held_rows(restarted, {"task_id": first["id"], **capture_held_rows(reader)})
+    assert (address in held_owner_messages(restarted)) is (when != "revoked_before_hold")
+
+    def no_opening_lookup(*args, **kwargs):
+        pytest.fail("Safety must use the opening the receiver already read")
+
+    with monkeypatch.context() as check:
+        check.setattr(project_dialogue, "owner_message_entry", no_opening_lookup)
+        for current in (reader, restarted):
+            assert any(item.get("row_sha256") == digest for item in _tree_words(current)[0]) is not revoked
+            assert owner_words_contain(current, words) is not revoked
+            view = OwnerView(current)
+            [reading] = [item for item in safety_sources(view, _private=True) if item.get("row_sha256") == digest]
+            assert reading["content"] == words
+            assert reading["source"] == (UNCONFIRMED_PLACE_MAIL if revoked else "origin_message")
+            assert any(item.get("row_sha256") == digest for item, _ in owner_rows_with_ids(view)) is not revoked
+
     inherited = carried_owner_corpus(reader, first["origin_message_text"])
-    assert any(item.get("row_sha256") == ref["row_sha256"] for item in inherited) is not revoked
+    assert any(item.get("row_sha256") == digest for item in inherited) is not revoked
 
     workers.PENDING.clear()
     write_task_result(tmp_path, first["id"], "cancelled", result="interrupted", chat_id=first["chat_id"],
                       root_task_id=first["id"], metadata=first["metadata"], origin_message_ref=ref,
                       origin_message_text=words, held_owner_messages=held, owner_mailbox={"read_complete": True, "rows": []},
                       cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    saved_task = read_document(tmp_path, first["id"])
+    with monkeypatch.context() as check:
+        fetch, reads = project_dialogue.owner_message_entry, []
+
+        def record_opening_lookup(root, ref, **kwargs):
+            reads.append(ref)
+            return fetch(root, ref, **kwargs)
+
+        check.setattr(project_dialogue, "owner_message_entry", record_opening_lookup)
+        owner_rows, _, _ = task_owner_projection(tmp_path, first["id"], task=saved_task, include_mailbox=False)
+        assert any(item.get("row_sha256") == digest for item in owner_rows) is not revoked
+        assert reads == ([ref] if when == "revoked_before_hold" else [])
+    assert read_document(tmp_path, first["id"]) == saved_task
+
     ack = admit_continuation(first["id"], action_nonce="continue-label-index")
     assert ack["ok"], ack
     [continued] = workers.PENDING

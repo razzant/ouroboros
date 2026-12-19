@@ -528,12 +528,13 @@ def carded(row: dict[str, Any], source: Any, root: Any = None) -> dict[str, Any]
     return row
 
 
-def selected_quiz_opening(original, physical, actual, saved, selected):
+def selected_quiz_opening(original, physical, actual, saved, selected, *, physical_kind=""):
     """Rejoin the start or Continue writer's first corpus row to its exact quiz opening.
 
     The caller already validated the origin and identified the physical row, if any. This is a
     comparison of retained readings; it reads no history. The bound input proves the answer's facts;
-    its matching corpus copy keeps the question, option details and recorded kind. An absent kind stays absent.
+    its matching corpus copy keeps the question and option details. An ordinary turn kept a late comment
+    as ``initial_user``; only its exact inbound row can supply the kind missing from that reading.
     """
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS, accepted_answer_stamp
     from ouroboros.owner_mailbox import KIND_OWNER_TEXT
@@ -541,8 +542,9 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
     from ouroboros.project_dialogue import _text_sha256, opening_words
 
     source = selected.get("source") if isinstance(selected, dict) else None
+    ordinary_comment = source == "initial_user"
     ref, words = original["origin_message_ref"], original.get("content")
-    if not (source in ("owner_mailbox", "owner_quiz_answer", OWNER_PRESS)
+    if not (source in ("initial_user", "owner_mailbox", "owner_quiz_answer", OWNER_PRESS)
             and ref.get("row_sha256") and selected.get("row_sha256") == ref["row_sha256"]
             and str(selected.get("chat_id")) == str(ref["chat_id"]) and selected.get("ts") == ref["ts"]
             and selected.get("client_message_id", "") == ref["client_message_id"]
@@ -554,6 +556,14 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
             and target.get("address") == f"quiz {quiz} of task {asker}" and not target.get("card_id")
             and isinstance(target.get("text"), str) and target["text"]):
         return {}
+    if ordinary_comment:
+        # The snapshot was bound by ingress, independently of the routed corpus. A generic initial_user
+        # row or a different reading of this same address cannot supply an answered card.
+        if (saved.get("source") != "owner_mailbox" or selected.get("mail_kind") or any(
+                saved.get(key) != selected.get(key) for key in
+                ("content", "source_task_id", "quiz_id", "pressed", ANSWER_ACCEPTED_AT))):
+            return {}
+        source = saved["source"]
     late = late_answer_ref(physical.get("late_answer")) if physical else None
     if physical and (physical.get("_owner_corpus_rebuilt") or "corpus_answer" in physical
                      or not actual.get("quiz_id") and (not late or (late["task_id"], late["quiz_id"]) != (asker, quiz))):
@@ -579,14 +589,16 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
             return {}
     bound = bool(proved.get("quiz_id"))
     stamp = accepted_answer_stamp(proved, retained=True) if bound else {}
-    if bound and (any(proved.get(key) != selected.get(key) for key in ("source", "content", "source_task_id", "quiz_id"))
+    if bound and (proved.get("source") != source
+                  or any(proved.get(key) != selected.get(key) for key in ("content", "source_task_id", "quiz_id"))
                   or selected.get(ANSWER_ACCEPTED_AT) not in (None, "", stamp.get(ANSWER_ACCEPTED_AT))
+                  or ordinary_comment and proved.get("pressed") != selected.get("pressed")
                   or source == OWNER_PRESS and proved.get("pressed") != words):
         return {}
+    kind = physical_kind if ordinary_comment and late else selected.get("mail_kind")
     return {"source": source, "content": words, "reply_to": target, "source_task_id": asker, "quiz_id": quiz, **stamp,
             **({"pressed": proved["pressed"]} if proved.get("pressed") else {}),
-            **({"mail_kind": KIND_OWNER_TEXT} if bound and source == "owner_mailbox"
-               and selected.get("mail_kind") == KIND_OWNER_TEXT else {})}
+            **({"mail_kind": KIND_OWNER_TEXT} if bound and source == "owner_mailbox" and kind == KIND_OWNER_TEXT else {})}
 
 
 def _valid_answered_quiz_block(row: Any) -> dict[str, Any]:
@@ -638,6 +650,25 @@ def _recorded_answered_quiz(drive_root: pathlib.Path, task_id: str, quiz_id: str
         if cleaned:
             return cleaned, row
     return {}, None
+
+
+def quotable_opening(ctx, root, ref):
+    """An opening read for quotation may still inform attribution when its place no longer confirms the writer."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_held_state import held_copy
+    from ouroboros.owner_relay import quotable_owner_row
+    from ouroboros.project_dialogue import resolve_owner_message_source
+    from ouroboros.store import StoreError
+
+    try:
+        row = resolve_owner_message_source(root, ref)
+    except StoreError:  # the archive is still importing; nothing to hold
+        return None
+    if quotable_owner_row(row, root):
+        return row
+    if row and ref.get("row_sha256") and row_provenance(row) == "place":
+        ctx._unheld_place_opening = held_copy(row, root)
+    return None
 
 
 def _recorded_row(drive: Any, row: Any, recorded: dict[str, Any]) -> bool:

@@ -312,20 +312,37 @@ def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
 def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
     from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines as _card_lines
     from ouroboros.owner_continue import owner_corpus_rows, work_order_text
+    from ouroboros.owner_words import FIELD, governing_words_for_schedule, render_owner_words
 
     # An earlier Continue could keep the selected label and detail without retaining the quiz's type.
     saved = answered_card({**PRESS, "computer_offer": "synthetic-program-fingerprint"}, "1. Publish it")
     assert saved and "computer_offer" not in saved
-    compact = {"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
-               "quiz_id": "q7", "card": saved}
+    flat = {"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker", "quiz_id": "q7",
+            "pressed": "1. Publish it", "answer_accepted_at": PRESS["answered_at"]}
+    compact = {**flat, "card": saved}
     with_card = _card_lines(compact)
     assert with_card[0].startswith("- Card q7 of task asker")
     assert "The label «Publish it» is text from the recorded card, as is its detail «Sends it now»" in with_card[2]
-    for block, author in ((None, "an unrecorded author"), (PRESS, "Ouroboros, task asker"),
-                          ({**PRESS, "computer_offer": True}, "Host program")):
-        row = {**compact, "reply_to": answered_card_reply(block, "asker")} if block else compact
-        [reading] = owner_corpus_rows({"later": [row]})
-        assert reading["reply_to"] == {**answered_card_reply(PRESS, "asker"), "author": author}
+    for row, author, label_author in (
+        (compact, "an unrecorded author", "text from the recorded card"),
+        ({**compact, "reply_to": answered_card_reply(PRESS, "asker")}, "Ouroboros, task asker", "the text of task asker"),
+        ({**compact, "reply_to": answered_card_reply({**PRESS, "computer_offer": True}, "asker")},
+         "Host program", "the program's text"),
+        (flat, None, "text from the recorded card"),
+    ):
+        corpus = owner_corpus_rows({"later": [row]})
+        [reading] = corpus
+        assert (reading["source"], reading["content"], reading["answer_accepted_at"]) == (
+            "owner_press", "1. Publish it", PRESS["answered_at"])
+        ctx = SimpleNamespace(task_id="successor", _owner_directives=corpus)
+        child = render_owner_words(governing_words_for_schedule(ctx)[FIELD], audience="child")
+        assert f"(host record: my human pressed «1. Publish it» and wrote no words; the label is {label_author})" in child
+        if author is None:
+            assert "reply_to" not in reading and "Sends it now" not in child
+        else:
+            assert reading["reply_to"] == {**answered_card_reply(PRESS, "asker"), "author": author}
+            assert f"[{author}: the message my human replied to" in child
+            assert "1. Publish it (Sends it now)" in child
     worded = _card_lines({"source": "owner_quiz_answer", "content": COMMENT, "source_task_id": "asker",
                           "card": answered_card(WORDED, COMMENT)})
     assert f"(«Publish it», text from the recorded card, as is its detail «Sends it now») and wrote: {COMMENT} (answered " in worded[2]

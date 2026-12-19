@@ -455,9 +455,11 @@ def press_record(shown: Any, asker: Any = "", *, who: str = "my human", card: An
     """The host's record of the act and its label. For a form, no quotable text does not imply no editing."""
     card = _mapping(card)
     wording = "; no quotable form text was recorded" if has_form_values(card) else " and wrote no words"
-    author = ("the program's text" if _program_card(card) else _RECORDED_CARD_TEXT
-              if card.get("quiz_id") and not _card_fields(card).get("author") and card.get("state") != "answered"
-              else text_owner(asker))
+    reply = _card_fields(card)
+    # A quiz Reply speaks for the label's authorship; a compact card knows only its publisher.
+    unattributed = (reply.get("author") != f"Ouroboros, task {asker}" if is_answered_card(reply)
+                    else card.get("quiz_id") and not reply.get("author") and card.get("state") != "answered")
+    author = "the program's text" if _program_card(card) else _RECORDED_CARD_TEXT if unattributed else text_owner(asker)
     return f"(host record: {who} pressed «{shown}»{wording}; the label is {author})"
 
 

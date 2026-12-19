@@ -547,15 +547,19 @@ def restore_original_opening(root, original, snapshot, held_messages, *, selecte
             except (OSError, StoreError):
                 pass  # retained text or a recorded placeholder still stands
         item = retained_card_input(row, row.get("_owner_source_root") or root) if row else {}
+        physical_kind = ""
         if row:
             address = owner_row_address(row)
-            if (not carried_opening and ref.get("row_sha256") and item.get("quiz_id") and item["content"] == content
+            if ((not carried_opening or isinstance(selected, dict) and selected.get("source") == "initial_user")
+                    and ref.get("row_sha256") and item.get("quiz_id") and item["content"] == content
                     and (kind := verified_chat_mail_kind(row, item["source"], item, opening=True)) and owner_row(row)):
-                item["mail_kind"] = kind  # a direct opening can take its kind from the exact inbound comment
+                physical_kind = kind
+                if not carried_opening:  # a routed copy still needs the full corpus comparison below
+                    item["mail_kind"] = kind
             if not item and not original.get("reply_to") and (target := corpus_reply_target(root, row.get("reply_to"))):
                 original["reply_to"] = target
         typed = opening_input(None, root, retained=snapshot.get("input"))
-        if quiz := selected_quiz_opening(original, row, item, typed, selected):
+        if quiz := selected_quiz_opening(original, row, item, typed, selected, physical_kind=physical_kind):
             item, address = quiz, address or format_address(ref)
         elif typed:
             if has_living_card(typed) or has_living_card(item):

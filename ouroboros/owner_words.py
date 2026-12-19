@@ -509,7 +509,7 @@ def _dated_directives(ctx: Any, *, unconfirmed=None):
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held else None
     if unconfirmed is None:
-        unconfirmed = unconfirmed_place_rows(held, root)
+        unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root)
     reference, by_digest = _door_ref(ctx), {}
     for index, item in enumerate(getattr(ctx, "_owner_directives", None) or []):
         if not isinstance(item, dict) or item.get("source") not in OWNER_SOURCES or item.get("row_sha256") in unconfirmed:
@@ -591,7 +591,9 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     origin = _mapping(metadata.get("origin_message_ref"))
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held or snapshot.get("projectable") is False else None
-    held = _with_named_place_opening(held, root, origin, snapshot) if source is None else held
+    held = _place_evidence(ctx, held)
+    if source is None:
+        held = _with_named_place_opening(held, root, origin, snapshot)
     unconfirmed = unconfirmed_place_rows(held, root)
     owner = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)
              and row.get("source") in OWNER_SOURCES and row.get("row_sha256") not in unconfirmed]
@@ -993,7 +995,7 @@ def _tree_words(ctx: Any, *, read: bool = False, also: Any = ()) -> Tuple[List[D
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held or read else None
     accounts = partial(owner_place_accounts, snapshots={})
-    unconfirmed = unconfirmed_place_rows(held, root, accounts=accounts)
+    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=accounts)
     rows = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0] + directive_owner_rows(
         ctx, unconfirmed=unconfirmed) + _held_words(
         held, root, str(getattr(ctx, "task_id", "") or ""), context=False, accounts=accounts, read=read, also=also)
@@ -1091,7 +1093,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
     fields = task_governing_words({"metadata": _ctx_metadata(ctx)})[0]
     held, root = _mapping(getattr(ctx, "_held_owner_messages", None)), _data_root(ctx)
     place_accounts = partial(owner_place_accounts, snapshots=getattr(ctx, "_safety_place_account_snapshots", {}))
-    unconfirmed = unconfirmed_place_rows(held, root, accounts=place_accounts)
+    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=place_accounts)
 
     def reaches(row: Any) -> bool:  # a held row that reached this work, not one held as context
         return isinstance(row, Mapping) and isinstance(row.get("carried"), dict) and not row["carried"].get("went_to")
@@ -1229,10 +1231,16 @@ def _held_place_status(held, root, accounts):
 
 
 def unconfirmed_place_rows(held, root, *, accounts=None) -> set[str]:
-    """Held physical rows whose place does not attest owner authorship in this operation's current snapshot."""
+    """Recheck held rows and the exact opening already read but not held for quotation against the current snapshot."""
     if accounts is None:
         accounts = partial(owner_place_accounts, snapshots={})
     return {digest for digest, _, current in _held_place_status(held, root, accounts) if not current}
+
+
+def _place_evidence(ctx, held):
+    """Use the same physical opening the worker read, for attribution only. Never add a quote handle."""
+    opening = getattr(ctx, "_unheld_place_opening", None)
+    return {**held, None: opening} if opening else held
 
 
 def _with_named_place_opening(held, root, origin, snapshot):
@@ -1474,13 +1482,15 @@ def task_owner_projection(drive_root: Any, task_id: str, *, task=None, include_m
     record = dict(task) if isinstance(task, Mapping) else _task_record(drive_root, task_id)
     limits, incomplete = stored_answer_context(record, task_id)
     accounts = partial(owner_place_accounts, snapshots={})
-    sources = _mapping(record.get("held_owner_messages"))
-    unconfirmed = unconfirmed_place_rows(sources, drive_root, accounts=accounts)
+    sources, nested = _mapping(record.get("held_owner_messages")), _mapping(record.get("metadata"))
+    evidence = _with_named_place_opening(sources, drive_root, _mapping(record.get("origin_message_ref") or nested.get("origin_message_ref")),
+                                         _mapping(nested.get("origin_message_snapshot")))
+    unconfirmed = unconfirmed_place_rows(evidence, drive_root, accounts=accounts)
     held = _held_words(sources, drive_root, task_id, accounts=accounts, read=True)
     rows, absent = task_governing_words(record)
     if not (rows or absent):
-        root_id = str(record.get("root_task_id") or _mapping(record.get("metadata")).get("root_task_id") or task_id or "")
-        basis = record if root_id == task_id else (_task_record(drive_root, root_id) or record)
+        root_id = str(record.get("root_task_id") or nested.get("root_task_id") or task_id or "")
+        basis = {**record, "held_owner_messages": evidence} if root_id == task_id else (_task_record(drive_root, root_id) or record)
         carriers = (_corpus_carrier, _origin_carrier, _binding_carrier, _annotation_carrier)
         rows = next((kept for carrier in ((*carriers, _mailbox_carrier) if include_mailbox else carriers)
                      if (kept := _deduped(carrier(drive_root, root_id, basis, accounts)))), [])

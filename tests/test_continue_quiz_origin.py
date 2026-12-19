@@ -1126,6 +1126,101 @@ def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp
                                         stop_source="server_shutdown")
 
 
+@pytest.mark.parametrize("carrier", ["exact-then-absent", "absent", "rival-reply"])
+def test_continue_keeps_an_ordinary_late_comment_started_without_source_selection(tmp_path, monkeypatch, carrier):
+    """A published quiz whose task ended opens an ordinary owner turn and then an independently drafted root."""
+    import server
+    from ouroboros import owner_words, project_dialogue, safety
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT
+    from ouroboros.owner_quiz import late_answer_model_text, quiz_states, reconcile_terminal
+    from ouroboros.safety_evidence import locate_safety_quote
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control import _start_task
+    from supervisor.continuation_admission import admit_continuation
+    from supervisor.events import _handle_promote_chat_to_task
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    bridge = _bridge(tmp_path, monkeypatch)
+    _pool_ready(monkeypatch, workers)
+    asker, qid = "palette-desk", CARD["quiz_id"]
+    words, detail = "Check the printed legend after lunch.", "For the printout only."
+    _live(tmp_path, workers, asker, {})
+    _ask(bridge, tmp_path, asker, qid, CARD["question"], CARD["options"], option_details=[detail, "", ""])
+    workers.RUNNING.pop(asker)
+    write_task_result(tmp_path, asker, "completed", result="Legend choices ready.")
+    reconcile_terminal(tmp_path, asker)
+    _answer(tmp_path, asker, qid, "late-legend-answer", option_index=0, comment=words)
+
+    opened = []
+    sup = _supervisor_ctx(tmp_path, workers)
+    intake = types.SimpleNamespace(
+        DRIVE_ROOT=tmp_path, PENDING=workers.PENDING, RUNNING=workers.RUNNING,
+        load_state=lambda: {"owner_id": 1, "owner_chat_id": 1, "session_id": "s-legend"},
+        update_state=lambda fn: fn({"owner_id": 1, "owner_chat_id": 1}),
+        consciousness=types.SimpleNamespace(inject_observation=lambda _text: None),
+        get_chat_agent=lambda: types.SimpleNamespace(_busy=False),
+        handle_chat_direct=lambda *_a, **kw: opened.append(kw["task_metadata"]),
+        send_with_budget=lambda *_a, **_kw: None,
+    )
+    server._process_bridge_updates(bridge, 0, intake)
+    [metadata] = opened
+    ref = metadata["origin_message_ref"]
+    accepted = quiz_states(tmp_path, asker)[qid]["answered_at"]
+    assert metadata["origin_message_snapshot"]["input"]["source"] == "owner_mailbox"
+    turn = _held_turn(tmp_path, "legend-head", metadata,
+                      late_answer_model_text(tmp_path, metadata["late_answer"], words),
+                      current_chat_id=1, is_direct_chat=True,
+                      event_queue=types.SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, sup)))
+    [first] = turn._owner_directives
+    assert first["source"] == "initial_user" and first["content"] == words
+    reply = first["reply_to"]
+    assert reply["author"] == f"Ouroboros, task {asker}" and detail in reply["text"]
+    assert _start_task(turn, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+    [root] = workers.PENDING
+    assert root["origin_message_ref"] == ref
+    assert root["metadata"]["owner_corpus"][0]["reply_to"] == reply
+    _run_interrupted_by_restart(tmp_path, monkeypatch, queue, workers, None, root, own_card=False)
+
+    resolve, held = project_dialogue.resolve_owner_message_source, owner_words._held_origin
+
+    def hide_source():  # the exact row can no longer be read on either of Continue's existing paths
+        monkeypatch.setattr(project_dialogue, "resolve_owner_message_source",
+                            lambda drive, address: None if address == ref else resolve(drive, address))
+        monkeypatch.setattr(owner_words, "_held_origin",
+                            lambda address, rows: None if address == ref else held(address, rows))
+
+    if carrier == "absent":
+        hide_source()
+    elif carrier == "rival-reply":
+        def change_reply(record):
+            record["metadata"]["owner_corpus"][0]["reply_to"]["text"] = reply["text"].replace(detail, "Every copy.")
+        _edit_result(tmp_path, root["id"], change_reply)
+
+    kind = KIND_OWNER_TEXT if carrier == "exact-then-absent" else None
+    for hop, nonce in enumerate((NONCE, "ordinary-late-second-hop")):
+        ack = admit_continuation(root["id"], action_nonce=nonce)
+        assert ack["ok"], ack
+        [root] = workers.PENDING
+        text = root["text"]
+        assert text.count(words) == text.count(detail) == 1 and "Every copy." not in text
+        assert f"Question from {reply['author']} ({reply['address']})" in text and reply["text"] in text
+        reader = _drain(tmp_path, root["id"], root["metadata"], text)
+        [reading] = [row for row in reader._owner_directives if row.get("row_sha256") == ref["row_sha256"]]
+        assert (reading["source"], reading["content"], reading["reply_to"]) == ("owner_mailbox", words, reply)
+        assert (reading["ts"], reading["answer_accepted_at"], reading["pressed"]) == (ref["ts"], accepted, CHOICE)
+        assert reading.get("mail_kind") == kind
+        prompt = safety._build_check_prompt("run_command", {"cmd": ["echo", "fixture"]}, ctx=reader)
+        evidence = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
+                              .split("\nProposed tool call:", 1)[0])
+        assert locate_safety_quote(words, evidence)["kind"] == ("owner" if kind else "unconfirmed")
+        assert locate_safety_quote(detail, evidence)["kind"] == "quoted_context"
+        if hop == 0:
+            if carrier == "exact-then-absent":
+                hide_source()  # a previously verified kind remains part of the matched reading
+            assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
+                                        stop_source="server_shutdown")
+
+
 @pytest.mark.parametrize("field, value", [
     ("row_sha256", "a" * 64), ("chat_id", "7"), ("client_message_id", "another-answer"),
     ("ts", "2024-04-10T10:14:00+00:00"), ("quiz_id", "another-quiz"), ("source_task_id", "another-asker"),

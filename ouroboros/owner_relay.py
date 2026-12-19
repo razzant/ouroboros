@@ -209,16 +209,12 @@ def held_owner_messages(ctx, *, defer_persist=False) -> dict:
             ctx._open_relays = copy.deepcopy(own["open_relays"] if own and "open_relays" in own
                                              else inherited.get("open_relays") or {})
         held.update(copy.deepcopy(inherited.get("held_owner_messages") or {}))
-        from ouroboros.project_dialogue import resolve_owner_message_source
+        from ouroboros.owner_source import quotable_opening
         from ouroboros.tool_access import canonical_data_root
         if ref := metadata.get("origin_message_ref"):
-            from ouroboros.store import StoreError
-            try:
-                row = resolve_owner_message_source(canonical_data_root(ctx), ref)
-            except StoreError:  # its archive is still importing: nothing held yet, never a failed turn
-                row = None
-            if quotable_owner_row(row, canonical_data_root(ctx)):
-                held[owner_row_address(row)] = _held_copy(row, canonical_data_root(ctx))
+            root = canonical_data_root(ctx)
+            if row := quotable_opening(ctx, root, ref):
+                held[owner_row_address(row)] = _held_copy(row, root)
         held.update(copy.deepcopy((own or {}).get("held_owner_messages") or {}))
         if owner_held_state.keep_restored_reply_state(ctx, held):
             return held
