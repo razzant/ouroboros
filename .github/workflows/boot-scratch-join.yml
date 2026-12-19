@@ -1,0 +1,277 @@
+name: Boot and session scratch BC45 integration
+'on':
+  push:
+    branches: ['qa/boot-scratch-join-84924404-78e9828c']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'razzant/ouroboros' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: '78e9828cacb3a6cda7433f2f0f9b25ed1b5d8572'
+      TIP: 'b62ca03ae185e9a916c2f7762d56e50762ad7b88'
+      TREE: 'a27583e1eab8064db548f116f785a6d0f3985ed7'
+    steps:
+      - name: Start evidence capture
+        id: evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/bc45-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'wrapper=%s\nbase=%s\nproduct=%s\ntree=%s\n' "$GITHUB_SHA" "$BASE" "$TIP" "$TREE" \
+            > "$RUNNER_TEMP/checks/composition.log"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the one-file wrapper and check out its exact product parent
+        id: compose
+        run: |
+          (
+            set -euo pipefail
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git show -s --format=%P HEAD)" = "$TIP"
+            test "$(git show -s --format=%P "$TIP")" = "$BASE 84924404d9315d8cef82222d85bca84a77f543fc"
+            test "$(git show -s --format=%P 84924404d9315d8cef82222d85bca84a77f543fc)" = "81f2e351cfb37d5f59bcb8cdc1489e4fdea73a56"
+            test "$(git merge-tree --write-tree "$BASE" 84924404d9315d8cef82222d85bca84a77f543fc)" = "$TREE"
+            test "$(git rev-parse 'HEAD^^')" = "$BASE"
+            test "$(git rev-parse "$TIP^{tree}")" = "$TREE"
+            test "$(git diff --no-renames --name-status HEAD^ HEAD)" = \
+              "$(printf 'A\t.github/workflows/boot-scratch-join.yml')"
+            git diff --check "$BASE" "$TIP"
+            git show -s --format='%H %P %T %s' HEAD HEAD^ "$BASE" "$BASE^"
+            git switch --detach HEAD^
+            test "$(git rev-parse HEAD)" = "$TIP"
+            test "$(git write-tree)" = "$TREE"
+            test -z "$(git status --porcelain)"
+          ) >> "$RUNNER_TEMP/checks/composition.log" 2>&1
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        id: setup_node
+        with:
+          node-version: '22'
+      - name: Verify the locked interpreter on the clean product tree
+        id: ready
+        run: |
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          py="$PWD/.venv/bin/python"
+          "$py" -c 'import pathlib, sqlite3, sys, pytest; assert pathlib.Path(sys.prefix).samefile(".venv"); print(sys.executable, sys.version.split()[0], sqlite3.sqlite_version, pytest.__version__)' \
+            2>&1 | tee "$RUNNER_TEMP/checks/interpreter.log"
+          printf 'QA_PYTHON=%s\n' "$py" >> "$GITHUB_ENV"
+      - name: Check 11 size and book limits against the actual public base
+        id: size
+        timeout-minutes: 6
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/size"
+          mkdir -p "$out"
+          env -i PATH="$PATH" HOME="$HOME" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+            OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block \
+            "$QA_PYTHON" -m pytest -v -o addopts='' -p no:cacheprovider -m size_ratchet --tb=short \
+            --ci-evidence-dir "$out" tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py \
+            2>&1 | tee "$out/pytest.log"
+      - name: Check the composed documentation and module ownership maps
+        id: structure
+        timeout-minutes: 6
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/structure"
+          mkdir -p "$out"
+          modules=(
+            tests/test_docs_sync.py tests/test_domain_manifest.py
+            tests/test_persistence_inventory.py tests/test_persistence_lifetimes.py
+            tests/test_architecture_facts.py tests/test_generated_inventories.py
+          )
+          printf '%s\n' "${modules[@]}" > "$out/selectors.log"
+          "$QA_PYTHON" -m pytest -o addopts='' --timeout=90 -ra --tb=short \
+            --ci-evidence-dir "$out" "${modules[@]}" 2>&1 | tee "$out/pytest.log"
+      - name: Check startup, Stop, Keep and the retained-source seam after integration
+        id: joint
+        timeout-minutes: 12
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/joint"
+          mkdir -p "$out"
+          selectors=(
+            tests/test_startup_terminal_files.py::test_saved_body_and_sources_precede_orphan_reader_and_actual_prune
+            tests/test_startup_terminal_files.py::test_real_supervisor_orders_custody_recovery_before_prune
+            tests/test_startup_terminal_files.py::test_repaired_read_gap_reaches_the_supervisors_real_script_sweep
+            tests/test_startup_terminal_files.py::test_unknown_startup_recovery_keeps_coarse_tree_and_temp_preservation
+            tests/test_startup_current_state.py::test_reconcile_prunes_keep_live_tree_and_wait_out_recovery_gaps
+            tests/test_startup_current_state.py::test_a_result_the_import_set_aside_is_no_recovery_gap_and_keeps_only_its_own_tree
+            tests/test_startup_current_state.py::test_a_failed_prune_step_spares_the_others_and_the_next_pass_runs_it_again
+            tests/test_cancel_queue_integration.py::test_http_cascade_before_saved_queue_restore
+            tests/test_cancel_queue_integration.py::test_cascade_waits_for_chatless_handoff
+            tests/test_cancel_queue_integration.py::test_restore_competing_cascade_claim
+            tests/test_g1_followup_policy.py
+            tests/test_schedule_patch.py
+            tests/test_schedule_occurrence.py
+            tests/test_schedule_transition_repair.py
+            tests/test_cancel_queue_integration.py::test_restore_crosses_missing_single_stop
+            tests/test_cancel_custody.py::test_cancel_on_miss_keeps_guard_and_publication_clock_separate
+            tests/test_presence_owner_stop.py::test_wrap_up_recovery_respects_presence_final_address
+            tests/test_scratch_teardown_answer.py::test_busy_preflight_payload_keeps_both_proofs_until_retry
+            tests/test_scratch_teardown_answer.py::test_aged_failed_preflight_respects_keep_before_git_and_payload
+            tests/test_scratch_teardown_answer.py::test_a_source_gap_inside_the_scratch_holds_a_failed_launch
+            tests/test_session_scratch_identity_hold.py::test_an_unverified_scratch_keeps_its_record_and_releases_its_proven_sibling
+            tests/test_child_scratch_custody.py::test_an_unaccepted_cancelled_childs_drive_outlives_early_session_scratch_release
+            tests/test_retention_repair_triggers.py::test_promotion_copies_the_body_that_verified_rather_than_its_damaged_namesake
+            tests/test_retention_repair_triggers.py::test_task_source_unavailable_memo_survives_absent_or_empty_wal_and_rewalks_on_repair
+            tests/test_source_retention_links.py::test_a_retry_after_the_parent_packed_its_copies_reads_each_member_once
+          )
+          printf '%s\n' "${selectors[@]}" > "$out/selectors.log"
+          "$QA_PYTHON" -m pytest -o addopts='' --timeout=120 -ra --tb=short \
+            --ci-evidence-dir "$out" "${selectors[@]}" 2>&1 | tee "$out/pytest.log"
+      - name: Install Chromium and WebKit for the two executor card scenarios
+        id: browsers_setup
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks/browsers"
+          timeout 420 "$QA_PYTHON" -m playwright install --with-deps chromium webkit \
+            2>&1 | tee "$RUNNER_TEMP/checks/browsers/browser-install.log"
+      - name: Check queued executor Stop and addressed retry detail in both engines
+        id: browsers
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.browsers_setup.outcome == 'success' }}
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_UI_EVIDENCE_DIR: ${{ runner.temp }}/checks/executor-screens
+        run: |
+          out="$RUNNER_TEMP/checks/browsers"
+          mkdir -p "$OUROBOROS_UI_EVIDENCE_DIR"
+          "$QA_PYTHON" -m pytest -o addopts='' --timeout=160 -ra --tb=short -m ui_browser \
+            --ci-evidence-dir "$out" \
+            tests/test_executor_card_browser.py::test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail \
+            tests/test_executor_card_browser.py::test_failed_child_retry_keeps_addressed_report \
+            2>&1 | tee "$out/pytest.log"
+      - name: Cost contract (ordinary post-merge k=30 lane)
+        id: cost
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/checks/cost"
+          mkdir -p "$out"
+          "$QA_PYTHON" -m pytest -q -o addopts='' -m 'scale and not integration' tests/test_cost_contract.py \
+            --ci-evidence-dir "$out" 2>&1 | tee "$out/pytest.log"
+      - name: Verify collection and visible pytest phases, including after a failed lane
+        id: verify_phases
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          "$QA_PYTHON" - "$RUNNER_TEMP/checks" <<'PY' 2>&1 | tee "$RUNNER_TEMP/checks/phases.log"
+          from collections import Counter, defaultdict
+          import json, re, sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          phases_ok = [('setup', 'passed'), ('call', 'passed'), ('teardown', 'passed')]
+          failures = []
+
+          def check(condition, message):
+              if not condition:
+                  failures.append(message)
+                  print(message)
+
+          for lane in ('size', 'structure', 'joint', 'browsers', 'cost'):
+              try:
+                  data = json.loads((root / lane / 'results.json').read_text(encoding='utf-8'))
+                  nodes = data['selected_nodeids']
+                  check(not data.get('collection_failures'), f'{lane}: collection failure')
+                  check(len(set(nodes)) == len(nodes) == data['tests_collected'] > 0,
+                        f'{lane}: empty or ambiguous collection')
+                  rows = defaultdict(list)
+                  for report in data['reports']:
+                      if not report['is_subtest']:
+                          rows[report['nodeid']].append(report)
+                  actual = {n: [(r['phase'], r['outcome']) for r in rows[n]] for n in nodes}
+                  print(f'{lane}: selected={len(nodes)} matched_pass_phases={sum(p == phases_ok for p in actual.values())}')
+                  if lane == 'cost':
+                      # Keep the native post-merge meanings of expected failures and skips.
+                      check(not any(re.search(r'\bk100\b', n) for n in nodes), 'cost: unexpectedly selected k100')
+                      check(any(re.search(r'\bk30\b', n) and actual[n] == phases_ok
+                                and not any(r.get('wasxfail') for r in rows[n]) for n in nodes),
+                            'cost: no ordinary passing k30 case')
+                      continue
+                  for n in nodes:
+                      check(actual[n] == phases_ok and not any(r.get('wasxfail') for r in rows[n]),
+                            f'{lane}: unconfirmed {n}: {actual[n]}')
+                  if lane == 'size':
+                      check(len(nodes) == 11, f'size: expected 11, observed {len(nodes)}')
+                  if lane in ('structure', 'joint'):
+                      for selector in (root / lane / 'selectors.log').read_text(encoding='utf-8').splitlines():
+                          check(any(n == selector or n.startswith(selector + ('[' if '::' in selector else '::'))
+                                    for n in nodes), f'{lane}: missing {selector}')
+                  if lane == 'joint':
+                      prefix = 'tests/test_cancel_queue_integration.py::'
+                      families = {
+                          prefix + 'test_http_cascade_before_saved_queue_restore': (
+                              '[before-restore]', '[during-restore]', '[restore-write-failed]', '[return-unconfirmed]'),
+                          prefix + 'test_cascade_waits_for_chatless_handoff': ('[false]', '[raises]'),
+                          prefix + 'test_restore_competing_cascade_claim': ('',),
+                          prefix + 'test_restore_crosses_missing_single_stop': ('',),
+                          'tests/test_presence_owner_stop.py::test_wrap_up_recovery_respects_presence_final_address': (
+                              '[undeclared]', '[tool-delivered]', '[project-after-read-gap]'),
+                      }
+                      for family, suffixes in families.items():
+                          observed = {n for n in nodes if n == family or n.startswith(family + '[')}
+                          check(observed == {family + s for s in suffixes}, f'joint: wrong variants for {family}: {observed}')
+                  if lane == 'browsers':
+                      prefix = 'tests/test_executor_card_browser.py::'
+                      queued = 'test_selected_model_from_queued_through_done_reload_and_missed_terminal_detail'
+                      retry = 'test_failed_child_retry_keeps_addressed_report'
+                      cases = Counter()
+                      for n in nodes:
+                          family, sep, suffix = n.removeprefix(prefix).partition('[')
+                          check(n.startswith(prefix) and sep and suffix.endswith(']'), f'browsers: unexpected ID {n}')
+                          cases[family, tuple(sorted(suffix[:-1].split('-')))] += 1
+                      wanted = Counter((queued, tuple(sorted((engine, theme))))
+                                       for engine in ('chromium', 'webkit') for theme in ('light', 'dark'))
+                      wanted.update((retry, (engine,)) for engine in ('chromium', 'webkit'))
+                      check(cases == wanted, f'browsers: expected the six engine/theme cases, got {cases}')
+              except (OSError, ValueError, KeyError, TypeError) as exc:
+                  check(False, f'{lane}: unreadable test evidence: {exc}')
+          sys.exit(bool(failures))
+          PY
+          test "$(git rev-parse HEAD)" = "$TIP"
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+      - name: Record step outcomes including failed and skipped
+        id: outcomes
+        if: ${{ always() }}
+        env:
+          STEP_OUTCOMES: >-
+            {"compose":"${{ steps.compose.outcome }}","ready":"${{ steps.ready.outcome }}",
+             "size":"${{ steps.size.outcome }}","structure":"${{ steps.structure.outcome }}",
+             "joint":"${{ steps.joint.outcome }}","browsers_setup":"${{ steps.browsers_setup.outcome }}",
+             "browsers":"${{ steps.browsers.outcome }}","cost":"${{ steps.cost.outcome }}",
+             "verify_phases":"${{ steps.verify_phases.outcome }}"}
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks"
+          printf '%s\n' "$STEP_OUTCOMES" > "$RUNNER_TEMP/checks/step-outcomes.json"
+      - name: Upload available synthetic evidence even on failure
+        id: upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boot-scratch-bc45-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/checks/*.log
+            ${{ runner.temp }}/checks/step-outcomes.json
+            ${{ runner.temp }}/checks/*/*.log
+            ${{ runner.temp }}/checks/*/results.json
+            ${{ runner.temp }}/checks/executor-screens/**/*.png
+            ${{ runner.temp }}/checks/executor-screens/**/selected-model-*.json
+          if-no-files-found: error
+          retention-days: 7
