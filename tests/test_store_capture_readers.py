@@ -496,3 +496,41 @@ def test_the_few_current_rows_cost_the_same_over_any_history_once_analyzed(tmp_p
         tags = ("held", "live", "health")
         steps[history] = {tag: meter.snapshot(tag)["counts"].get("vm_steps", 0) for tag in tags}
     assert all(steps[300][tag] - steps[10][tag] <= VM_STEP for tag in tags), steps
+
+
+def test_nonterminal_reads_one_body_batch_only_for_possible_retry_latches(tmp_path):
+    from ouroboros import obligations
+    from tests.test_store import publish
+
+    links = {"superseded_by": "replacement", "retry_task_id": "replacement"}
+    stamp = {"status_reconciled_from": "cancel_requested"}
+
+    def row(tid, status="interrupted", **facts):
+        return {"task_id": tid, "status": status, "_schema_version": 1, **facts}
+
+    unrelated = [row("running", "running", **links, **stamp), row("plain-interrupted"),
+                 row("mismatched-link", superseded_by="replacement", retry_task_id="different", **stamp),
+                 row("settled", "completed", **links, **stamp)]
+    keep = {"running", "plain-interrupted", "mismatched-link"}
+    for count in (0, 1, 32):
+        root = tmp_path / str(count)
+        retire = [row(f"retired-{i}", **links, **stamp) for i in range(count)]
+        uncertain = [row(f"retry-{case}", **links, **stamp) for case in ("corrupt", "id", "status", "successor", "missing")]
+        controls = [*uncertain, row("retry-no-stamp", **links)] if count > 1 else []
+        publish(root, *unrelated, *retire, *controls)
+        if controls:
+            with store.open_store(root, write=True) as txn:
+                # Leave the compact index untouched when injecting damaged or stale source bodies.
+                txn.conn.executemany("UPDATE task_bodies SET body=? WHERE task_id=?", [
+                    ("{broken", "retry-corrupt"),
+                    (json.dumps(row("other-id", **links, **stamp)), "retry-id"),
+                    (json.dumps(row("retry-status", "running", **links, **stamp)), "retry-status"),
+                    (json.dumps(row("retry-successor", superseded_by="different", **stamp)), "retry-successor"),
+                ])
+                txn.conn.execute("DELETE FROM task_bodies WHERE task_id='retry-missing'")
+        store.close_connections()
+        with CostMeter(root) as meter:
+            members = tagged("nonterminal", lambda: obligations.members(root, "nonterminal"))
+        assert set(members) == keep | {item["task_id"] for item in controls}
+        reads = meter.snapshot("nonterminal")["counts"].get("task_body_reads", 0)
+        assert reads == int(count > 0), (count, reads)

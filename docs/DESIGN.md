@@ -4085,8 +4085,10 @@ in an ellipsis, so its capsule keeps the bar's height (owner 2026-11-01, A·14; 
 whole name stays reachable: it is the title's hover text and accessible name, and the room's work list, which the
 title opens even in an empty Project, starts with it, wrapped. Where the room covers Main (a phone, a finger's docked
 column) a name still cut leaves the consciousness chip its brain and mark, its accessible name keeping the whole
-state; a desk's panel beside Main keeps the chip's word. Panic and ×
-never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
+state. Panic and × never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
+Beside Main on a desk only a name showing fewer than three letters and an ellipsis takes the chip's word, then, if
+needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and place (#5001; the three
+letters are an implementation choice).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
@@ -4166,8 +4168,8 @@ Running shows moving dots, never a breathing glyph; a held own wake its cause's 
 spending limit or a stop only the owner's Resume releases, two bars for a Pause, the still mark for a sleep or a queued
 wake, a ring when unproven: Dashboard › Consciousness), so Telegram's row never reads a limit as `Consciousness ‖`;
 unknown a ring,
-failure a red dot, amber only the owner's move (§4). The word stays visible at every width, except where the room covers Main (a phone, a
-finger's docked column) while a Project's one-line name is still cut, where the chip keeps its brain and mark (above).
+failure a red dot, amber only the owner's move (§4). The word stays visible except where a Project's name takes its place
+(above); a Project's chip also keeps it in its hover text, after the host sentence.
 Its accessible name and the Shade state use the host sentence without adding a clock.
 A press opens its own sheet of the work list's material (the Shade), hung under the
 capsules, and switches nothing: state, Start/Stop, `$X of $Y in the last 24 hours`, the held own wake's block with

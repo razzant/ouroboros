@@ -125,6 +125,9 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         return node;
     };
     const uid = `cx-${(sequence += 1)}`;
+    // A Project's chip may give up its word to the name (room_work.js fitWord): its hover text keeps that word, the
+    // viewer's clock, after the host's sentence, which names the server's zone (#5001).
+    const keepsWordInTitle = bar.classList?.contains?.('project-panel-bar') === true;
 
     // ---- the chip: a neutral capsule of the bar, like Panic
     const chip = element('button', 'chat-header-btn ui-chrome-control cx-chip');
@@ -238,7 +241,8 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         chip.dataset.evolving = view.evolving ? 'true' : 'false';
         paintStatusMark(mark, view.mark);
         chip.setAttribute('aria-label', view.said);
-        chip.setAttribute('title', view.said);
+        const clock = keepsWordInTitle && !view.evolving && !view.off ? view.word : '';
+        chip.setAttribute('title', clock ? `${view.said} · ${clock}` : view.said);
     }
 
     function paintShade({ languageOnly = false } = {}) {

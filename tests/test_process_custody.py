@@ -190,7 +190,7 @@ _LAUNCH_FUNCTIONS = {"ouroboros/process_custody.py::spawn_supervised",  # the sh
                      "ouroboros/startup_historical_audit.py::spawn_maintenance_job"}
 _PROCESS_KINDS = {
     "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
-    "ouroboros/extension_companion.py::CompanionSupervisor.start": "companion",
+    "ouroboros/extension_companion.py::CompanionSupervisor._start": "companion",
     "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
     "ouroboros/local_model.py::LocalModelManager._spawn": "local model",  # a start and its one processor start
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap

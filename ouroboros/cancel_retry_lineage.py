@@ -12,12 +12,19 @@ class CancelIntentLineageIndeterminate(RuntimeError):
 _RETRY_LINEAGE_MAX_HOPS = 32
 
 
+def retry_latch_candidate(status, superseded_by, retry_task_id):
+    """The indexed facts that warrant checking a predecessor for the discharge stamp."""
+    from ouroboros.task_results import STATUS_INTERRUPTED
+
+    return status == STATUS_INTERRUPTED and bool(superseded_by) and superseded_by == retry_task_id
+
+
 def discharged_retry_latch(row):
     """The boot writer's replaced physical attempt: no pending Stop and no right to relaunch it."""
-    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_INTERRUPTED
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED
 
-    return (bool(row.get("superseded_by")) and row.get("superseded_by") == row.get("retry_task_id")
-            and row.get("status") == STATUS_INTERRUPTED and row.get("status_reconciled_from") == STATUS_CANCEL_REQUESTED)
+    return (row.get("status_reconciled_from") == STATUS_CANCEL_REQUESTED
+            and retry_latch_candidate(row.get("status"), row.get("superseded_by"), row.get("retry_task_id")))
 
 
 def cancel_target_document(root, tid, *, txn=None):

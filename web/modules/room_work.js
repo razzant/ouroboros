@@ -886,10 +886,10 @@ export function createRoomWork({
 
     // DESIGN "Shell": drop a cut step, then the whole word, in one task before paint. The mark stays and the
     // control's name keeps the full status. Observe the capsule's width AFTER fitting to avoid a hide/show loop.
-    // A cut Project name drops the chip's word (not its accessible state) only where the room covers Main;
-    // on a desk the name ellipsizes. Panic never yields. In Telegram, if Main's title won't fit beside the mark,
-    // give the capsule to the status and retry its whole word.
-    let fittedInputs = [], fittedWidth = null, fitNeeded = false, narrow = false;
+    // A cut Project name takes the chip's word (not its accessible state) where the room covers Main; on a desk only a
+    // name showing no start does (showsStart), then the bar tightens if still needed (#5001). Panic never yields.
+    // In Telegram, if Main's title won't fit beside the mark, give the capsule to the status and retry its whole word.
+    let fittedInputs = [], fittedWidth = null, fitNeeded = false, narrow = false, prefixInk;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
     // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
@@ -904,14 +904,28 @@ export function createRoomWork({
         box.classList.remove('rw-measure-whole');
         return whole > given + 0.01;
     }
+    // Whether a cut name shows its first three characters and an ellipsis (a shorter name all of itself; three is an
+    // implementation choice), in its own font, as the composer measures a capsule's prefix (composer_owner_controls.js).
+    function showsStart(box) {
+        const style = globalThis.getComputedStyle?.(box);
+        const ink = prefixInk ??= doc.createElement('canvas').getContext?.('2d');
+        if (!style || !ink) return true;
+        ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const letters = Array.from(box.textContent.trim());
+        const start = letters.length > 3 ? `${letters.slice(0, 3).join('')}…` : letters.join('');
+        return box.getBoundingClientRect().width + 0.5 >= ink.measureText(start).width;
+    }
+    // A Project's consciousness chip in its bar (not the row it becomes in Telegram's shared row).
+    const barChip = () => name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
     function fitWord() {
         if (destroyed) return;
         fitNeeded = false;
         delete trigger.dataset.word;
         delete trigger.dataset.step;
         if (titleRow) delete titleRow.dataset.title;
-        const chip = name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
+        const chip = barChip();
         if (chip) delete chip.dataset.fit;
+        if (name) delete bar.dataset.fit;
         const cut = () => {
             // Measure the rendered word, not the English waiting for the overlay's next frame.
             if (statusBadge.statusTitle?.code) refreshScopedChrome(statusBadge);
@@ -930,9 +944,11 @@ export function createRoomWork({
             delete trigger.dataset.word;
             if (cut()) trigger.dataset.word = 'off';
         }
-        if (chip && roomCoversMain({ root: doc.documentElement }) && cuts(name)) {
-            chip.dataset.fit = 'mark';
-        }
+        // The chip yields first; the bar's smaller gaps and insets (room_work.css) only for a start the mark did not bring.
+        const covers = roomCoversMain({ root: doc.documentElement });
+        const yields = cuts(name) && (covers || !showsStart(name));
+        if (chip && yields) chip.dataset.fit = 'mark';
+        if (yields && !covers && !showsStart(name)) bar.dataset.fit = 'tight';
         fittedWidth = titleRow?.clientWidth;
         refreshTriggerWords();  // Keep the rendered word in its resulting scope as well as its source.
         fittedInputs = fitInputs();
@@ -1023,10 +1039,12 @@ export function createRoomWork({
         if (!listed && open) close({ restoreFocus: false });
     }
 
-    // Equal folded words can come from different sources or scopes and differ when unfolded.
+    // Equal folded words can come from different sources or scopes and differ when unfolded. So can the shown room's Project
+    // chip word, hidden for the name: its change (tomorrow's date dropped at midnight) moves no box a resize would report.
     const fitInputs = () => [chromeTextSource(statusBadge), statusBadge.statusTitle?.code, statusBadge.statusTitle?.source,
         statusBadge.textContent, statusBadge.className, statusBadge.dataset.step, statusBadge.dataset.tone,
-        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open, caret.hidden];
+        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open, caret.hidden,
+        !page.hidden && barChip()?.querySelector('.cx-chip-word')?.textContent];
     // The overlay doesn't watch the facts, disclosure or fit attributes; only a scoped source needs a recheck.
     function refreshTriggerWords() {
         for (const leaf of [statusBadge, waitNote]) { refreshScopedChrome(leaf); refreshScopedChrome(leaf, 'title'); }
@@ -1433,6 +1451,11 @@ export function createRoomWork({
         if (!away) { refreshTriggerWords(); fitWord(); paintTriggerTitle(); }
     }) : null;
     watcher?.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+    // A Project chip's word changes in place: the room shown fits again if it differs from the fitted one (fitInputs); a
+    // room away leaves the shared bar alone and fits on its return (above).
+    const chipWord = barChip()?.querySelector?.('.cx-chip-word');
+    const wordWatch = chipWord && typeof Observer === 'function' ? new Observer(() => !page.hidden && schedule()) : null;
+    wordWatch?.observe(chipWord, { childList: true, characterData: true, subtree: true });
     const Resize = globalThis.ResizeObserver;
     const sizer = bar && typeof Resize === 'function' ? new Resize((entries) => {
         if (entries.some(entry => entry.target === bar) || titleRow?.clientWidth !== fittedWidth) {
@@ -1482,6 +1505,7 @@ export function createRoomWork({
             clearTimeout(outsideClickTimer);
             if (outsideClick) doc.removeEventListener('click', outsideClick, true);
             watcher?.disconnect();
+            wordWatch?.disconnect();
             sizer?.disconnect();
             for (const dispose of disposers.splice(0)) dispose();
             uncover();

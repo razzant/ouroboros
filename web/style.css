@@ -2014,8 +2014,8 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { font-size: var(--ty
    Main's commands lie in the group as its own capsules. */
 :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) { gap: var(--space-2); }
 .chat-header-actions { display: contents; }
-/* On a phone, while a Project's one-line name is still cut, the chip shows its brain and mark alone (room_work.js
-   fitWord); its name says it all. */
+/* Where the room covers Main while a Project's one-line name is still cut, and on a desk while that name would show no
+   recognizable start, the chip shows its brain and mark alone (room_work.js fitWord); its name says it all. */
 .project-panel-bar > .app-page-trailing > .cx-chip[data-fit="mark"] .cx-chip-word { display: none; }
 
 .chat-page-header > * {

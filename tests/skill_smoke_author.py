@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 from devtools.benchmarks.common.server_runner import IsolatedServer, _api, alarm_deferred, seed_owner_state
 from ouroboros.process_containment import ProcessContainer
@@ -151,6 +152,8 @@ settled without any verdict (the reviewer's answer was empty or unreadable) is n
 opinion: you may spend the second paid cycle on one more review,
 skill_review(skill={name!r}, review_rebuttal=<one sentence: the previous review
 returned no verdict>), and say so. After any verdict there is no such retry.
+While a review is still running, read it with its exact review_reference at $0.
+A pending review does not qualify for the settled-no-verdict retry.
 A claim about a dependency's behaviour is not settled by the payload's own lines. A
 requirement range is not the resolved version. Accept only the exact source of the
 version actually resolved, or the exact documentation of that version, if it is already
@@ -327,14 +330,26 @@ def persist_author_evidence(root: Path, evidence: dict, credential: str) -> list
                     "group_id", "root_task_id", "paid", "review_contract_fingerprint", "rebuttal_sha256",
                     "attempt_root_task_id", "attempt_contract_fingerprint", "enforcement", "late_result_pending",
                     "fail_findings", "failure_signature"}
+
+    def arguments(args):
+        shown = {key: value for key, value in args.items()
+                 if key in {"skill", "review_rebuttal", "author_disposition", "author_rationale", "reviewers"}}
+        # A reference alone is a $0 read; dropped, it would export as a request for a new review.
+        reference = args.get("review_reference")
+        if reference is not None:
+            shown["review_reference"] = {key: reference[key] for key in ("record_id", "job_id", "content_hash")
+                                         if isinstance(reference, dict) and isinstance(reference.get(key), str)}
+        if args.get("continue_seats") is not None:  # with a reference this continues reviewers, it does not only read
+            shown["continue_seats"] = True
+        return shown
+
     review = evidence.get("review") or {}
     exported = {key: evidence.get(key) for key in (
         "task_id", "original_hash", "failure", "teardown_failure", "server_stopped",
         "author_answer", "author_trace", "evidence_errors")}
     exported["evidence_errors"] = list(evidence.get("evidence_errors") or []) + errors
     exported["review_calls"] = [
-        {"status": row.get("status"), "arguments": {key: value for key, value in (row.get("args") or {}).items()
-         if key in {"skill", "review_rebuttal", "author_disposition", "author_rationale", "reviewers"}}}
+        {"status": row.get("status"), "arguments": arguments(row.get("args") or {})}
         for row in evidence.get("author_tool_calls", []) if row.get("tool") == "skill_review"]
     exported["review_history"] = [
         {**{key: value for key, value in row.items() if key in history_keys},
@@ -354,6 +369,48 @@ def persist_author_evidence(root: Path, evidence: dict, credential: str) -> list
         diagnostics_incomplete(error, root)
         report_diagnostic(redact_known_values(error, [credential]))
     return errors
+
+
+def _drain_review_job(data: Path, name: str, task_id: str, content_hash: str, deadline: float) -> None:
+    """An author can finish before the review's original worker has finished setup (#5724)."""
+    from ouroboros.skill_review_runner import _running_job_interrupt_reason, read_review_job
+
+    job = read_review_job(data, name)
+    if job.get("status") != "running" or not job.get("wave_pending"):
+        return  # no detached lifecycle to drain; the ordinary evidence gate still decides
+    job_id, record_id = job.get("job_id"), job.get("record_id")
+    identity = {"job_id": job_id, "record_id": record_id, "task_id": task_id, "root_task_id": task_id,
+                "skill": name, "content_hash": content_hash, "source": "tool"}
+    assert job_id and record_id and all(job.get(k) == v for k, v in identity.items()), "pending review job identity mismatch"
+    record = review_ledger.load_record(data, record_id) or {}
+    subject = record.get("subject") or {}
+    lifecycle = (record.get("brief") or {}).get("skill") or {}
+    assert (record.get("record_id") == record_id and record.get("surface") == "skill"
+            and record.get("task_id") == record.get("root_task_id") == task_id
+            and lifecycle.get("job_id") == job_id and subject.get("skill") == name
+            and subject.get("tree_sha") == content_hash), "pending review record identity mismatch"
+
+    while job.get("status") == "running":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"pending/unknown review stays red: original author window expired for {job_id}")
+        reason = _running_job_interrupt_reason(job)
+        if not reason:
+            time.sleep(min(1.0, remaining))
+        job = read_review_job(data, name)
+        assert all(job.get(k) == v for k, v in identity.items()), "pending review job identity changed during drain"
+        # A normal worker exit can race the last checkpoint read; prefer its terminal receipt.
+        assert not reason or job.get("status") != "running", f"pending review {job_id} lost its lifecycle owner: {reason}"
+
+    # The ledger can settle before projection, grants and dependency setup. _on_finished publishes
+    # the terminal checkpoint after those steps. Neither checkpoint nor matching projection is a verdict.
+    assert (job.get("status") == "completed" and job.get("finished_at") and not job.get("wave_pending")
+            and not job.get("dispatch_refusal_code")), (
+        f"pending review {job_id} ended without completing setup: "
+        f"{job.get('dispatch_refusal_code') or job.get('terminal_reason') or job.get('status')}")
+    projection = json.loads((data / "state" / "skills" / name / "review.json").read_text(encoding="utf-8"))
+    assert (projection.get("record_id") == record_id and projection.get("content_hash") == content_hash), (
+        "late review projection identity mismatch")
 
 
 def run_author_review(*, candidate: CandidateCheckout, source_data: Path, root: Path, name: str,
@@ -395,6 +452,7 @@ def run_author_review(*, candidate: CandidateCheckout, source_data: Path, root: 
     teardown_failure = None
     try:
         server.start()
+        deadline = time.monotonic() + timeout_sec  # from submission; leave the existing result/teardown margin alone
         response = _api(server.base_url, "POST", "/api/tasks", {
             "description": author_prompt(name, original.content_hash),
             "memory_mode": "shared", "source": "skill-smoke-author",
@@ -405,6 +463,8 @@ def run_author_review(*, candidate: CandidateCheckout, source_data: Path, root: 
         task_id = str(response.get("task_id") or "")
         assert task_id, response
         result = server.wait_task(task_id, timeout=timeout_sec + 60)
+        if result.get("status") == "completed":
+            _drain_review_job(data, name, task_id, original.content_hash, deadline)
     except BaseException as exc:
         failure = exc
     finally:
