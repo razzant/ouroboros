@@ -936,8 +936,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     """S2: closing a project writes its room's last page from the closing note, over the room's open rows, as
     ``chronicle_write(kind='page', covers={'to': …})`` writes one (``tools.chronicle.publish_covered_page``), naming
     the delivery of the closure's System notice (``notice``, posted after it). The page meets the read floor every
-    page meets: it seals the open rows the closing focus was shown whole or read and names the rest with their exact
-    reader; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
+    page meets: it seals the open rows the closing focus was shown whole or read and names the rest with reader
+    ranges; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
     Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
     every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
@@ -954,7 +954,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         author, role = _signed_author(ctx, "page")
         if author is None:
             return f" No page: a {role} drafts no project's last page."
-        newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
+        newest = chat_chain.reader_address_of(root, max(entries, key=entry_reader_rank))
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
             reader=ctx, **chronicle_lead_metadata())
@@ -973,7 +973,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
 
 def _left_open(left: Dict[str, Any]) -> str:
     """What a closing page left open in its room, as the page's own coverage names it (``memory_coverage.bound``):
-    by reason, the count, the first and last address and the exact readers; '' when nothing was left."""
+    by reason, the count, the first and last address and the reader ranges; '' when nothing was left."""
     said = [f" {item['count']} rows stay open there ({reason}), {item['from']} to {item['to']}: {'; '.join(item['readers'])}."
             for reason, item in left.items() if isinstance(item, dict) and item.get("count")]
     notes = [ids for ids in left.values() if isinstance(ids, list) and ids]

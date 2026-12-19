@@ -11,7 +11,7 @@ into an exact set before the publication lock, in this order:
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
    through that work's gist when the gist was carried whole, and are recorded as such (``over.through_gist``),
    never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
-   and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
+   and named with its reader ranges (``over.left``); only when nothing at all is taken is the write refused.
 3. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
    with the host's recorded outcome, the revision of each record frozen as the author read it, and where the
    telling stands recorded while its rows are in hand (``over.scope``, ``_scope``): the conversations of what it
@@ -90,6 +90,7 @@ def _parse(over: Any, cite: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, A
 def _span(room: str, entries: List[Entry], first_copies: set, **more: Any) -> Dict[str, Any]:
     first, last = (chat_chain.reader_address(entry, first_copies) for entry in (entries[0], entries[-1]))
     return {"room": room, "count": len(entries), "from": first, "to": last, **more,
+            **({"scope": coverage.LEFT_RANGE} if len(entries) > 1 else {}),
             "reader": f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"}
 
 
@@ -112,10 +113,13 @@ def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = Tr
 
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
-           held: List[Mapping[str, Any]], quotes: List[Any]) -> Dict[str, Any]:
+           held: List[Mapping[str, Any]], quotes: List[Any], bounded: Mapping[str, List[Entry]],
+           first: set) -> Dict[str, Any]:
     """Facts of what was taken, read from the rows and records the write read; no verdict. ``by_author`` counts
     every speaker class; the facts named my human's count the rows the owner-speech rule names
-    (``dialogue_provenance.owner_speech``): in a place another participant's row is a person's, never my human's."""
+    (``dialogue_provenance.owner_speech``): in a place another participant's row is a person's, never my human's.
+    ``last_human`` uses the last taken row and later replies in coordinate order: a resumed import can invert
+    their stream positions."""
     classes = [(room, entry, (author := row_class(entry[1], pos=entry[2], **lineage)["author"]).get("kind"),
                 owner_speech(entry[1], author)) for room, entry in taken]
     mine = {(str(q.get("address")), str(q.get("text"))) for q in quotes if isinstance(q, Mapping)}
@@ -124,13 +128,10 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
             if isinstance(q, Mapping) and q.get("speaker") == "human"]
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
     marks = [mark.get("target_ref") if isinstance(mark.get("target_ref"), Mapping) else {} for mark in store.active_marks(None)]
-    last: Dict[str, Tuple[Entry, Any]] = {}
-    for room, entry, _kind, owner in classes:
-        if room not in last or entry[2] > last[room][0][2]:
-            last[room] = (entry, owner)
-    waiting = [room for room, (entry, owner) in sorted(last.items()) if owner and not any(
-        pos > entry[2] and row_class(row, pos=pos, **lineage)["author"].get("kind") == "ouroboros"
-        for _address, row, pos in chat_chain.iter_room_rows(root, room, from_addr=chat_chain.format_address(entry[0])))]
+    last = {room: entry for room, entry, _kind, owner in classes if owner and entry is bounded[room][-1]}
+    waiting = [room for room, entry in sorted(last.items()) if not any(
+        row_class(row, pos=pos, **lineage)["author"].get("kind") == "ouroboros"
+        for _address, row, pos in chat_chain.iter_room_rows(root, room, from_addr=chat_chain.reader_address(entry, first)))]
     return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
             "human_rows": sum(owner for _room, _entry, _kind, owner in classes),
             "human_rows_quoted": sum(owner and chat_chain.format_address(entry[0]) in quoted
@@ -230,7 +231,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
             return _answer(ctx, PublishResult(True, "unchanged", first), store)
         ident = hashlib.sha256(ident.encode("ascii")).hexdigest()[:32]  # withdrawn since: this call writes anew
     reading, lineage = record_of(ctx), row_lineage(root)
-    left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
+    left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its readers
     picked: Dict[Tuple[str, str], Dict[int, Entry]] = {}  # room and digest -> selected physical copies
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, set[str]] = {}  # a running task protects its opening in every room
@@ -275,17 +276,17 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     bounded = _by_room(taken, stream_order=False)  # each room's taken rows again, for its reader bounds (``_scope``)
     coverage.order_reader_groups(root, (*held_rows.values(), *bounded.values(), *(
         entries for rooms in left_rows.values() for entries in rooms.values())), position=lambda entry: entry[2])
-    held_rows = {key: _once(entries) for key, entries in held_rows.items()}  # a held row's first copy, as the left
-    spans = [*held_rows.values(), *(entries for rooms in left_rows.values() for entries in rooms.values())]
+    excluded = {(("held", holder), room): _once(entries) for (holder, room), entries in held_rows.items()}
+    excluded.update({((name, ""), room): entries for name, rooms in left_rows.items() for room, entries in rooms.items()})
+    spans = list(coverage.left_ranges(root, ((room, entry) for (room, _), copies in picked.items()
+                                             for entry in copies.values()), excluded))
     first = chat_chain.first_copies(root, [*(entry for _room, entry in taken), *(
-        entry for entries in spans for entry in (entries[0], entries[-1]))])  # a reader names any other by its copy
-    for (holder, room), entries in held_rows.items():
-        left.setdefault("held", []).append(_span(room, entries, first, holder=holder))
+        entry for _, _, entries in spans for entry in (entries[0], entries[-1]))])
+    for (name, holder), room, entries in spans:
+        left.setdefault(name, []).append(_span(room, entries, first, **({"holder": holder} if holder else {})))
     for room, note in notes:
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
-    for name, rooms in left_rows.items():
-        left.setdefault(name, []).extend(_span(room, entries, first) for room, entries in rooms.items())
     rooms_out: Dict[str, List[str]] = {room: [entry[0]["row_sha256"] for entry in entries]
                                        for room, entries in _by_room(taken).items()}
     busy = set()
@@ -388,7 +389,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     through = sorted({task for _room, entry in sorted_rows[coverage.GIST]
                       for task in (str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id"))
                       if task in gists})
-    facts = {**_facts(root, store, lineage, taken, held_records, quotes),
+    facts = {**_facts(root, store, lineage, taken, held_records, quotes, bounded, first),
              **receipts.telling_sizes(store, entries, [(m["id"], m.get("revision")) for m in members], root=root)}
     # Where its writer's later terminal rows begin, in its home room and each room it took rows in (``memory_sealing``).
     ends = {room: chat_chain.last_room_position(root, room) for room in sorted({home, *rooms_out}) if room != LEGACY_ROOM_ID}

@@ -4,8 +4,8 @@ One floor for every writer and every kind (``sort_rows``, ``knows``): a record t
 whole or read, a row of the author's own work (its own bound output) and the opening that work was delivered; a
 finished work's task rows and established replies it takes through that work's gist when the gist was carried whole
 (``record["gists"]``), kept apart from the rows read; everything else is left where it stood, and only a delegated
-author is kept from running work. ``bound`` applies it to a page's covers and names what stayed open with its exact
-readers; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
+author is kept from running work. ``bound`` applies it to a page's covers and names what stayed open with its reader
+ranges; ``restrict`` rebuilds covers over exactly what is kept; a telling sorts its own rows the same way
 (``tools.chronicle_telling``). ``foldable`` names the records a delegated part may not fold because they are another
 writer's.
 
@@ -149,6 +149,32 @@ def reader_ends(root: Any, rows: Sequence[Tuple[Any, Any, int]], *, ordered: boo
     return ends[0][0], ends[-1][0], [min(entry[2] for entry in rows), max(entry[2] for entry in rows)]
 
 
+LEFT_RANGE = "Reader ranges may include rows outside the selection."
+_Group = TypeVar("_Group")
+
+
+def left_ranges(root: Any, selected: Iterable[RoomEntry], groups: Mapping[Tuple[_Group, str], List[RowEntry]]
+                ) -> Iterable[Tuple[_Group, str, List[RowEntry]]]:
+    """Split each coordinate-ordered exclusion group at other selected occurrences, including discarded copies.
+    A selector can itself skip rows. Its readers cover the exclusions, without a second read of the whole room."""
+    rooms = {room for (_, room), entries in groups.items() if len(entries) > 1}
+    ordered: Dict[str, List[RowEntry]] = {}
+    if rooms:
+        for room, entry in selected:
+            if room in rooms:
+                ordered.setdefault(room, []).append(entry)
+        order_reader_groups(root, ordered.values(), position=lambda entry: entry[2])
+    rank = {(room, entry[2]): i for room, entries in ordered.items() for i, entry in enumerate(entries)}
+    for (reason, room), entries in groups.items():
+        start = 0
+        for i in range(1, len(entries)):
+            if rank[room, entries[i][2]] != rank[room, entries[i - 1][2]] + 1:
+                yield reason, room, entries[start:i]
+                start = i
+        if entries:
+            yield reason, room, entries[start:]
+
+
 def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room: Any, covers: Dict[str, Any],
           rows: List[Tuple[Dict[str, Any], Dict[str, Any], int]], lineage: Optional[Mapping[str, Any]] = None,
           opening: Iterable[str] = ()) -> Tuple[Dict[str, Any], List[Tuple[Any, Any, int]], Dict[str, Any]]:
@@ -158,7 +184,7 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     ``through_gist``, as a telling counts them, never as rows read), each in its own room, and the notes the writer
     knows (``knows``). A delegated writer keeps no row or note of running work, a row without a task included when
     its ``task_ids`` selector named a running task. ``left`` names, by reason, how many rows stayed open, their
-    first and last address and one exact reader a room; the notes left by id. Nothing kept raises ``NotShown``."""
+    first and last address and their reader ranges by room; the notes left by id. Nothing kept raises ``NotShown``."""
     from ouroboros import chat_chain
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.task_store import task_facts
@@ -177,18 +203,21 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
     if covers.get("mode") in STREAM_ORDER:  # their left-open readers need coordinate order, as the kept rows' bounds
         order_reader_groups(root, (items for _, items in reasons), position=lambda item: item[1][2])
-    by_reason: Dict[str, Dict[str, List[Any]]] = {}
+    excluded: Dict[Tuple[str, str], List[RowEntry]] = {}
     for reason, items in reasons:
         for where, entry in items:
-            by_reason.setdefault(reason, {}).setdefault(where, []).append(entry)
-    first = chat_chain.first_copies(root, [entry for by_room in by_reason.values() for held in by_room.values()
-                                           for entry in (held[0], held[-1])])
+            excluded.setdefault((reason, where), []).append(entry)
+    ranges = list(left_ranges(root, placed, excluded))
+    first = chat_chain.first_copies(root, [entry for _, _, run in ranges for entry in (run[0], run[-1])])
     for reason, items in reasons:
         if items:  # a copy no row address reads back is named by its copy address (``chat_chain.reader_address``)
             start, end = (chat_chain.reader_address(item[1], first) for item in (items[0], items[-1]))
-            left[reason] = {"count": len(items), "from": start, "to": end, "readers": [
-                f"memory_read(room_id='{where}', rows=true, from='{chat_chain.reader_address(held[0], first)}', "
-                f"to='{chat_chain.reader_address(held[-1], first)}')" for where, held in by_reason[reason].items()]}
+            left[reason] = {"count": len(items), "from": start, "to": end, "readers": []}
+    for reason, where, run in ranges:
+        lo, hi = (chat_chain.reader_address(entry, first) for entry in (run[0], run[-1]))
+        left[reason]["readers"].append(f"memory_read(room_id='{where}', rows=true, from='{lo}', to='{hi}')")
+        if len(run) > 1:
+            left[reason]["scope"] = LEFT_RANGE
     store = ChronicleStore(root) if notes else None
     found = {ref: store.get(ref[5:]) or {} for ref in notes}
     held = [ref for ref in notes if knows(record, author, {**found[ref], "id": ref[5:]})

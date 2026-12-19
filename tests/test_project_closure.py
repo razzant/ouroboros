@@ -747,19 +747,26 @@ def test_close_project_names_unread_rows_after_resumed_import(resumed_close_room
         entry[0]["row_sha256"] for entry in unread}
 
 
-def test_snapshot_to_bound_follows_coordinates_after_resumed_import(resumed_close_room):
+def _view_cutoffs(root, alpha):
     from dataclasses import replace
 
-    from ouroboros import chat_chain, memory_inventory, memory_view as mv
-    from ouroboros.tools.chronicle import _chronicle_write
-    from ouroboros.tools.registry import ToolContext
+    from ouroboros import memory_view as mv
 
-    root, chronicle, alpha, entries = resumed_close_room
     spec = mv.ROLE_DEFAULTS["integrator"]
     own = mv.capture_memory_view(root, {"id": "closer01", "chat_id": int(alpha)},
                                  replace(spec, room_id=alpha, other_conversations=False))
     elsewhere = mv.capture_memory_view(root, {"id": "closer01", "chat_id": 1}, replace(spec, room_id="1"))
     [other] = [item for group in elsewhere.conversations for item in group["rooms"] if item["room_id"] == alpha]
+    return own, other
+
+
+def test_snapshot_to_bound_follows_coordinates_after_resumed_import(resumed_close_room):
+    from ouroboros import chat_chain, memory_inventory
+    from ouroboros.tools.chronicle import _chronicle_write
+    from ouroboros.tools.registry import ToolContext
+
+    root, chronicle, alpha, entries = resumed_close_room
+    own, other = _view_cutoffs(root, alpha)
     assert own.room["newest"] == other["newest"] == chat_chain.format_address(entries[-1][0])
     assert other["last"] == entries[0][2]
 
@@ -770,6 +777,34 @@ def test_snapshot_to_bound_follows_coordinates_after_resumed_import(resumed_clos
     pages = chronicle.room_records(alpha, kinds=("page",))
     assert len(pages) == 1 and pages[0]["covers"]["count"] == len(entries), said
     assert memory_inventory.open_room_rows(root, alpha) == []
+
+
+def test_a_closing_page_and_the_views_newest_bound_name_the_newest_copy_not_the_first(resumed_close_room):
+    """Closing at the first copy of the repeated row would omit the live reply between the copies."""
+    from ouroboros import chat_chain, memory_inventory, memory_reading
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    tmp_path, journal, alpha, opened = resumed_close_room
+    ds.append(tmp_path, "chat", dict(opened[0][1]))
+    stored = list(chat_chain.iter_room_rows(tmp_path, alpha))
+    assert [row for _, row, _ in stored] == [opened[0][1], opened[1][1], opened[0][1]]
+    bound = f"copy:{stored[-1][2]}#{opened[0][0]['row_sha256']}"
+    own, other = _view_cutoffs(tmp_path, alpha)
+    assert own.room["newest"] == other["newest"] == bound
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="closer01", current_chat_id=int(alpha))
+    with invocation_scope({"tool_call_id": "close-read"}):
+        result = _memory_read(ctx, room_id=alpha, rows=True)
+    memory_reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "close-read", "content": result}])
+    said = _close_project(ctx, "alpha", "Finished: the repeated opening is settled.")
+    assert said.startswith("OK: project alpha is closed.") and "is its room's page" in said, said
+    [page] = journal.room_records(alpha, kinds=("page",))
+    assert page["covers"]["mode"] == "open_to" and page["covers"]["request"]["to"] == bound
+    assert set(page["covers"]["rows"]) == {entry[0]["row_sha256"] for entry in opened}
+    assert page["metadata"]["coverage_facts"]["left_open"] == {}
+    assert memory_inventory.open_room_rows(tmp_path, alpha) == []
 
 
 def test_conversation_page_cutoff_uses_coordinates_across_resumed_import_rooms(room, monkeypatch):

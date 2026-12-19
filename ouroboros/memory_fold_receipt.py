@@ -165,7 +165,7 @@ def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Opt
 
 
 def _left_lines(left: Mapping[str, Any]) -> List[str]:
-    """What a telling left where it stood, by reason: counts, first and last address, the holder, the exact reader."""
+    """What a telling left where it stood, by reason: counts, first and last address, holder and reader ranges."""
     lines = []
     for reason, label in (("unread", "not shown to me whole nor read"), ("held", "held by another acting record"),
                           ("running", "running work"), ("not_acting", "not acting"), ("empty", "named nothing")):
@@ -174,7 +174,7 @@ def _left_lines(left: Mapping[str, Any]) -> List[str]:
                     f"{_n(item['count'], item.get('unit', 'row'))} of room {item['room']}" if item.get("count") else
                     f"selector {item.get('selector')}")
             span = f", {item['from']} to {item['to']}" if item.get("from") else ""
-            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "reader") if item.get(key))
+            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "scope", "reader") if item.get(key))
             lines.append(f"left where it stood ({label}): {what}{span}{more}")
     return lines
 
@@ -182,7 +182,7 @@ def _left_lines(left: Mapping[str, Any]) -> List[str]:
 def telling_lines(record: Mapping[str, Any]) -> List[str]:
     """A telling, from its committed record alone (``over``, ``cite``, ``metadata.coverage_facts``), so a repeat of the
     write prints the same receipt: what it stands over by room, the works taken through their gist, what it left
-    and why with the exact readers, the facts about my human's words under it, and its own words beside the words it
+    and why with readers, the facts about my human's words under it, and its own words beside the words it
     stands over. Facts only: no verdict and no advice. An offer says first that it takes nothing yet."""
     over, facts = record["over"], (record.get("metadata") or {}).get("coverage_facts") or {}
     rows = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in over["rooms"].items()}

@@ -1,16 +1,11 @@
 """Memory tools over the chronicle: ``chronicle_write``, ``memory_read``, ``memory_mark``.
 
-The mind writes its own records; the host signs them (``focus_signature``) and
-expands what a page covers. A page names a range of its room (``from``/``to``
-row addresses), the room's open rows up to an address (``to`` alone: the rows
-the view counts as open, ``memory_inventory.open_room_rows``, so what pages
-already seal and what came after stay out) or a set of tasks; the host turns
-that request into the exact SET of the room's rows BEFORE the publication
-lock (the lock is not re-entrant
-and reading the chain needs none), adds the room's notes of those tasks,
-counts each row's source class, stamps every covered task with the host's own
-facts and verifies the quotes the writer chose. A refusal names the current
-revision or room head and the conflicting ids, never their text.
+The mind writes; the host signs (``focus_signature``). Before the publication lock (not re-entrant; reading
+needs none), the host expands the page selectors in ``chronicle_tools`` into the exact set of rows. A lone
+``to`` stops at that address, skipping sealed rows as in the view (``memory_inventory.open_room_rows``).
+The host adds the covered tasks' notes, counts rows by source class, stamps each covered task with its own
+facts and verifies the writer's quotes. A refusal names the current revision or room head and conflicting
+ids, never their text.
 
 An ``account`` is the mind's own text connecting experience of several rooms,
 based on exact source versions (``sources``: each ``{id, revision?}``; the host
@@ -33,7 +28,7 @@ over records other than legacy sections and its own drafts.
 One read floor binds every writer of every kind (``memory_coverage``): a page seals the
 rows and notes its author was shown whole or read (its own work's rows and opening, and a
 finished work's rows through that work's gist carried whole, included), leaves the rest
-open and names it with exact readers; a part, an account and a shown selection are
+open and names it with reader ranges; a part, an account and a shown selection are
 refused ``not_read`` with the readers when they name a record their author has not read.
 Hiding an account and every withdrawal need no re-read. Records already written keep
 their reading.
@@ -623,9 +618,12 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> Tuple[st
 
 def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None,
                fingerprint: str = "") -> str:
-    """One room's rows in stored order, including from/to (``chat_chain.iter_room_rows``). A row address
-    names its written chat, not necessarily the room showing it. Name gaps and absent singletons; distinguish
-    copies on one page so a partial delivery credits only the positions it carried whole."""
+    """One room's chat rows in stored order: from/to and ``next: from=`` take stored positions (``chat_chain.iter_room_rows``),
+    which every page names; imported earlier rows keep those positions here though the room's view and ``chat_history`` show them
+    by send time. One row asked by itself (from = to, no task or period) that this room's selection does not hold is named as not
+    returned by this reading, never lost or held elsewhere: its ``row:`` address names the chat it was written in, not always a room
+    showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact, and copies on one page are
+    told apart so a partial delivery credits only the positions it carried whole."""
     try:
         int(room)
     except ValueError as exc:
@@ -644,6 +642,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
     first_header = first_words = first_fingerprint = ""
     seen: set[str] = set()
+    copies: Dict[str, dict] = {}  # what this one answer read of each row's slot (``chat_chain.first_copies``'s memo)
 
     def render(entry: Any) -> str:
         nonlocal first_header, first_words, first_fingerprint
@@ -672,10 +671,12 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     if alone and not kept:  # one row asked by itself, absent from this room's selection (not from the page)
         head += f"; this reading of room {room} did not return that row"
 
+    def address(k: int) -> str:
+        return chat_chain.reader_address(kept[k], chat_chain.first_copies(root, [kept[k]], copies))
+
     def continuation(k: int, done: bool) -> str:
-        if done:
-            return f"complete: no further rows ({_ROW_ORDER})"
-        return f"next: from={chat_chain.reader_address_of(root, kept[k])} (same room and filters; {_ROW_ORDER})"
+        return (f"complete: no further rows ({_ROW_ORDER})" if done else
+                f"next: from={address(k)} (same room and filters; {_ROW_ORDER})")
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
     total = len(first_words)
@@ -683,10 +684,9 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
               window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
     if shown or not kept:
         return text
-    address = chat_chain.reader_address_of(root, kept[0])  # one row larger than a page: its words by character window
     first_fingerprint = first_fingerprint or row_window_fingerprint(room, kept[0], first_header + " " + first_words)
     after = continuation(1, exhausted and len(kept) == 1)
-    resume = f"next: from={address} start="
+    resume = f"next: from={address(0)} start="
     suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
     marker = f"(chars {total}–{total} of {total}) "
     room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
@@ -1174,6 +1174,7 @@ def chronicle_tools() -> List[ToolEntry]:
     string = {"type": "string"}
     room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
     address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
+    row_or_copy = {**string, "description": "row:<chat_id>@<ts>#<sha12> or copy:<pos>#<sha256> as printed by the reader."}
     source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
     quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],
@@ -1185,8 +1186,8 @@ def chronicle_tools() -> List[ToolEntry]:
         "room_id": room,
         "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
-                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (by the same read and work credits as over) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
-                   "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
+                   "description": "page: {from, to} bounds (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (by the same read and work credits as over) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
+                   "properties": {"from": row_or_copy, "to": row_or_copy, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
         "over": {"type": "array", "description": "telling: what it stands over. Each item is a record id or {id, revision} (an earlier page, part, legacy section, account or telling), {tellings_of: {room_id}} (that room's records nothing holds), or a row selector for any room as covers takes them: {room_id, to}, {room_id, from, to}, {room_id, to, conversation: true}, {room_id, task_ids}, {room_id, note_ids}. The host takes what I was shown whole or read (my own work's rows; a finished work's rows through its gist when I was shown it whole) and no other record holds; the receipt names what it left, why and each reader. To take what is held I stand over its holder.",
@@ -1221,7 +1222,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and the marks placed in it after this sequence (the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id, period and next: from= use stored order. Imported rows appear by send time in the room view and chat_history.'},
-        **dict.fromkeys(("from", "to"), {**string, "description": "row:<chat_id>@<ts>#<sha12> or copy:<pos>#<sha256> as printed by the reader."}),
+        **dict.fromkeys(("from", "to"), row_or_copy),
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},

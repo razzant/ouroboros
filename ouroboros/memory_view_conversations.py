@@ -150,6 +150,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
               for room in unnamed)
     getattr(label, "warm", lambda _rooms: None)([*unnamed, *(_conversation_chat(place) for place in places if place)])
     warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
+    newest_rows: List[Tuple[Dict[str, Any], Entry]] = []
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
     for room in rooms:
@@ -221,14 +222,15 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         latest = str(facts.get("latest") or "")
         group["latest"] = max(group["latest"], latest)
         group["running"] = sorted({*group["running"], *running.get(room, ())})
-        newest = max(entries, key=entry_reader_rank, default=None)
         item: Dict[str, Any] = {"room_id": room, "label": label(room, sample), "engaged": engaged, "facts": facts,
                                 "running_tasks": list(running.get(room, ())),
                                 "overheard": overheard,
                                 "first": lowest if lowest is not None else -1,
                                 "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
-                                "newest": chat_chain.format_address(newest[0]) if newest else "",
+                                "newest": "",
                                 "last": max((entry[2] for entry in entries), default=-1)}
+        if entries and room != str(spec.room_id):
+            newest_rows.append((item, max(entries, key=entry_reader_rank)))
         stated = _room_route(room, in_hand[room]) if place and engaged else ""
         if stated:
             item["via"] = stated  # its room line states the route once (``render_group``)
@@ -288,6 +290,10 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             if cls["lane"] == 2 and task:
                 tasks.setdefault(task, []).append((entry, cls))
         item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
+    # One batch for the other rooms' cutoffs. A later copy must not cut a page at the first copy.
+    first = chat_chain.first_copies(root, (entry for _, entry in newest_rows))
+    for item, entry in newest_rows:
+        item["newest"] = chat_chain.reader_address(entry, first)
     focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")

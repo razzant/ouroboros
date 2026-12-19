@@ -839,7 +839,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "legacy": [], "under_parts": [], "notes": [], "origins": [], "since": "",
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
-        facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
+        facts["newest"] = chat_chain.reader_address_of(root, max(entries, key=entry_reader_rank))
     counts, facts["sealed_by"] = room_seals(store, room, label)
     facts["facts"].update(counts)
     if spec.room_page:

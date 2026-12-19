@@ -462,7 +462,9 @@ def test_a_task_page_takes_the_copies_of_an_opening_the_projects_own_read_takes(
     """An owner message stored twice (one event delivered again) opened a Project. The Project's own read holds, of a row
     only its binding names, the first stored copy: with the frontier between the copies the message is not open, and a
     task page does not take it. A copy that read takes by itself (written in the Project, or reached by the Project's
-    probes though the rule puts it in Main) is open after the frontier, and the page takes the message."""
+    probes though the rule puts it in Main) is open after the frontier, and the page takes the message. A conversation
+    page takes the same rows, each once in its room, and its cutoff can name the second copy as a reader prints it:
+    refused as no row of the room where the Project's read does not hold that copy."""
     from ouroboros import memory_inventory
     from ouroboros.projects_registry import create_project
 
@@ -488,12 +490,45 @@ def test_a_task_page_takes_the_copies_of_an_opening_the_projects_own_read_takes(
     assert _same(found, whole)
     monkeypatch.setattr(ChronicleStore, "sealed_row_refs", lambda self, room: set())
     shas = [cc.source_row_id(opening), cc.source_row_id(work)]
-    for frontier, expected in ((0, shas), (1, shas[1:] if only_bound else shas), (2, shas[1:])):
+    to_work, twin = cc.format_address(cc.row_address(work)), f"copy:1#{shas[0]}"  # how a reader names the second copy
+    for frontier, expected in ((1, shas[1:] if only_bound else shas), (0, shas), (2, shas[1:])):
         monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store, at=frontier: {"pos": at})
         still_open = {address["row_sha256"] for address, _meta, _pos in memory_inventory.open_room_rows(tmp_path, str(room))}
         assert memory_inventory.open_candidate_rows(tmp_path, str(room), found) == [
             entry for entry in found if entry[0]["row_sha256"] in still_open], frontier
         assert chronicle._expand(tmp_path, str(room), {}, task_ids=["t-keep"])[0]["rows"] == expected, frontier
+        talk = chronicle._expand(tmp_path, str(room), {}, to_addr=to_work, conversation=True)[0]
+        assert (talk["rows"], talk["rooms"]) == (expected, {str(room): expected}), frontier
+        if only_bound:
+            with pytest.raises(cc.RowAddressError, match="row_not_in_room"):
+                chronicle._expand(tmp_path, str(room), {}, to_addr=twin, conversation=True)
+        elif frontier < 2:
+            assert chronicle._expand(tmp_path, str(room), {}, to_addr=twin, conversation=True)[0]["rows"] == shas[:1]
+
+
+def test_a_conversation_page_bounds_by_a_copy_another_thread_prints_even_sealed_there(tmp_path, monkeypatch):
+    """One event reached a place conversation's second thread twice; that thread's reader prints the second copy. A page
+    in the first thread bounds the conversation by it while the copy is open there and after it is sealed, when that
+    thread has no open row left. A Project bounds only by a copy its own read holds (the test above)."""
+    from ouroboros import memory_inventory
+
+    def place(chat, minute, text):  # no client id: the second delivery is a second stored copy
+        transport = {"provider": "github", "account_id": "me", "conversation_id": "repo.1", "thread_id": f"t{chat}"}
+        return {"chat_id": chat, "direction": "in", "ts": f"2026-09-06T01:{minute:02d}:00+00:00", "text": text,
+                "source": "presence:github", "transport": transport}
+
+    _dialogue.confirm_first_use(tmp_path)
+    first, twice, later = place(501, 1, "first thread"), place(502, 2, "second thread"), place(501, 3, "after the bound")
+    for row in (first, twice, twice, later):
+        ds.append(tmp_path, "chat", dict(row))
+    shas = [cc.source_row_id(first), cc.source_row_id(twice)]
+    twin = cc.reader_address_of(tmp_path, list(cc.iter_room_rows(tmp_path, "502"))[1])
+    assert twin == f"copy:2#{shas[1]}"
+    monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": 0})
+    for sealed in (set(), {shas[1]}):
+        monkeypatch.setattr(ChronicleStore, "sealed_row_refs", lambda self, room, held=sealed: held if room == "502" else set())
+        covers = chronicle._expand(tmp_path, "501", {}, to_addr=twin, conversation=True)[0]
+        assert covers["rooms"] == {"501": shas[:1], **({} if sealed else {"502": shas[1:]})}, sealed
 
 
 def test_a_resumed_import_keeps_the_rooms_greatest_position(tmp_path, monkeypatch):

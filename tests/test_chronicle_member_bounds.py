@@ -482,6 +482,65 @@ def test_a_room_search_keeps_the_range_edge_the_record_still_proves(tmp_path):
     _assert_printed_sources(ctx, listing, {_ROOM: (first, last)})
 
 
+def test_a_shared_line_is_credited_at_the_copy_inside_the_proven_edge_never_before_it(tmp_path):
+    """An older range page kept its answer at the second archive's copy. Three archives open with one line and the
+    first two repeat the answer's line, so the first edge's address reads the earlier copy, before the page; two rows
+    of the last edge's slot leave the page no window. The first edge still proves the later copy: the read takes
+    that one, names it by its copy address and lists no copy of the answer as left over."""
+    from ouroboros import dialogue_import
+
+    def archived(minute, text):
+        return shared.msg(f'2026-10-01T00:{minute:02d}:00+00:00', text, direction='out')
+
+    opening, answer, other, second, final, aside = (
+        archived(0, 'Opening line of every archive.'), archived(1, 'An answer both early archives hold.'),
+        archived(2, 'Third line of the first archive.'), archived(3, 'Answer saved in the second archive.'),
+        archived(3, 'Answer saved in the third archive.'), archived(4, 'Second line of the third archive.'))
+    _dialogue.confirm_first_use(tmp_path)
+    _dialogue.seed(tmp_path, archives={'chat_20261001T000000.jsonl': [opening, answer, other],
+                                       'chat_20261002T000000.jsonl': [opening, answer, second],
+                                       'chat_20261003T000000.jsonl': [opening, aside, final]})
+    dialogue_import.cutover(tmp_path)
+    _dialogue.import_all(tmp_path)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    stored = {pos: address for address, _row, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)}
+    assert [chat_chain.format_address(stored[pos]) for pos in sorted(stored)] == list(map(_address, (
+        opening, answer, other, opening, answer, second, opening, aside, final)))
+    assert {'gen', 'line'} <= stored[4]['hint'].keys() and chat_chain.row_slot(second) == chat_chain.row_slot(final)
+    assert chat_chain.stream_position_of(tmp_path, stored[4]) == 1  # the address reads the copy before the page
+    covers = {'mode': 'range', 'rows': [stored[pos]['row_sha256'] for pos in (4, 5, 8)], 'first': stored[4],
+              'last': stored[8], 'stream_span': [4, 8], 'count': 3}  # as an older body saved it: no copies named
+    page = journal.publish_page(room_id=_ROOM, text='The answers it kept from the second archive on.', covers=covers,
+                                author=shared.MIND)
+    assert page.ok, page
+    ctx = _context(tmp_path)
+    listing = _memory_read(ctx, node_id=page.record['id'], members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert f"from='{_copy(answer, 4)}'" in listing, listing
+    assert 'which no reader here returns' not in listing, listing
+    _assert_printed_sources(ctx, listing, {_ROOM: (answer, second, final)})
+
+
+def test_a_confirmed_window_bounds_its_read_without_asking_for_coordinates(tmp_path, monkeypatch):
+    """Both edges of this page prove their rows, so its stored window already holds exactly its rows: members of it
+    ask the store for no row coordinates, which only a read without a window spends on the edges it proves."""
+    rows = [_row(minute, f'Said at minute {minute}.', direction='out') for minute in (1, 2, 3)]
+    for row in rows:
+        dialogue_store.append(tmp_path, 'chat', row)
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    covers = chronicle.page_covers(tmp_path, _ROOM, from_addr=_address(rows[0]), to_addr=_address(rows[-1]))['covers']
+    page = journal.publish_page(room_id=_ROOM, text='Three messages in a row.', covers=covers, author=shared.MIND)
+    assert page.ok, page
+    asked, real = [], dialogue_positions.chat_coordinates
+    monkeypatch.setattr(dialogue_positions, 'chat_coordinates',
+                        lambda root, positions: asked.append(positions) or real(root, positions))
+    listing = _memory_read(_context(tmp_path), node_id=page.record['id'], members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert asked == []
+
+
 def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monkeypatch):
     """Six one-row pages, each over its own row stored at the same time, folded into one part. A row's address reads
     it back only when no row stored before it under that time holds the same words, so listing the part reads that
@@ -665,3 +724,60 @@ def test_a_long_later_copy_keeps_its_position_across_character_windows(tmp_path,
     assert out['first'] == out['last'] == copy
     assert f'{copy} – {copy}' in _memory_read(ctx, node_id=out['node_id'])
     _assert_members(ctx, out['node_id'], {_ROOM: (row,)})
+
+
+@pytest.mark.parametrize('kind', ['page', 'telling'])
+def test_exclusion_readers_split_at_the_taken_answer_and_its_neighbouring_copy(copied_room, tmp_path, kind):
+    journal, (delayed, early, closing), _ = copied_room
+    writer = _context(tmp_path, task='reader02')
+    _credit(writer, row=early)
+    selection = {'task_ids': [_WORK]}
+    if kind == 'page':
+        receipt = _write(writer, kind, covers=selection)
+        left = receipt['coverage_facts']['left_open'][memory_coverage.UNREAD_LEFT]
+        assert left['count'] == 2
+        readers = left['readers']
+    else:
+        receipt = _write(writer, kind, over=[selection])
+        spans = receipt['left']['unread']
+        assert sum(span['count'] for span in spans) == 2
+        readers = [span['reader'] for span in spans]
+    assert [_returned(_context(tmp_path), *_ROW_ARGS.search(reader).groups()) for reader in readers] == [
+        [_address(delayed)], [_address(closing)]]
+    assert set(journal.sealed_row_refs(_ROOM)) == {chat_chain.source_row_id(early)}
+
+
+def test_oversized_later_copy_reads_its_rival_once_for_the_continuation(tmp_path, monkeypatch):
+    row = _row(3, 'Later copy. ' + 'a' * 3400, direction='out')
+    _resume_import(tmp_path, monkeypatch, row, [_row(4, 'Outside.'), dict(row)])
+    rival = dialogue_positions.row_at_position(tmp_path, 3).seq
+    reads, original = [], dialogue_store.rows_at
+
+    def counted(root, stream, seqs):
+        result = original(root, stream, seqs)
+        if stream == 'chat' and rival in result:
+            reads.append(rival)
+        return result
+
+    monkeypatch.setattr(dialogue_store, 'rows_at', counted)
+    copy = _copy(row, 2)
+    page = chronicle._read_rows(tmp_path, _ROOM, {'from': copy, 'to': copy}, 0, 1100)
+    assert f'next: from={copy} start=' in page, page
+    assert len(reads) <= 1, reads
+
+
+@pytest.mark.parametrize('delayed_reply', [True, False])
+def test_telling_receipt_checks_the_last_question_and_the_reply_in_stored_order(tmp_path, monkeypatch, delayed_reply):
+    question = _row(32, 'Will the box ship today?')
+    reply = _row(31, 'It will ship on Friday.', direction='out', task_id=_WORK, root_task_id=_WORK, delegation_role='root')
+    # Either a delayed answer followed by its copy and the question, or a delayed question followed by the answer.
+    journal = _resume_import(tmp_path, monkeypatch, reply if delayed_reply else question,
+                             [dict(reply), question] if delayed_reply else [reply])
+    assert [pos for _, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)] == (
+        [0, 3, 1, 2] if delayed_reply else [0, 2, 1])
+    writer = _context(tmp_path, task=_WORK)
+    _credit(writer, row=question)
+    result = _write(writer, 'telling', over=[{'to': _address(question), 'conversation': True}])
+    facts = journal.get(result['node_id'])['metadata']['coverage_facts']
+    assert facts['last_human'] == ([_ROOM] if delayed_reply else [])
+    assert ("rooms whose last taken row is my human's with no reply of mine after it: 1" in result['effect']) == delayed_reply

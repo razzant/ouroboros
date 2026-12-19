@@ -223,7 +223,8 @@ class _Lister:
             runs: List[List[memory_inventory.Entry]] = []
             memory_inventory.open_room_rows(self.root, room, gaps=gaps, runs=runs, every=every)  # one read of the room
             index = _position_map(every)  # one map for this room read, passed to each of its runs
-            first = _first(self.root, [edge for run in runs for edge in _edges(run, every, index)], self._whole)
+            apart = bool(gaps)  # a gap may hide a row between two observed ones: one reader per row
+            first = _first(self.root, [edge for run in runs for edge in _edges(run, every, index, apart)], self._whole)
         except StoreError as exc:  # an interval still importing or unreadable is unknown, never "no untold rows"
             return head + f"; untold rows unknown: the dialogue store answered {type(exc).__name__}", entries
         if gaps:
@@ -232,7 +233,7 @@ class _Lister:
             head += "".join(f"; incomplete: {GAP_DETAILS.get(kind, kind)}" for kind in sorted(gaps))
         head += (f"; untold rows: {sum(len(run) for run in runs)} in {_n(len(runs), 'run')}" if runs else
                  "; untold rows: none observed" if gaps else "; untold rows: none")
-        return head, entries + [_Entry(self._run_line("untold", room, run, every, index, first),
+        return head, entries + [_Entry(self._run_line("untold", room, run, every, index, first, apart),
                                        run=("untold", room, run)) for run in runs]
 
     def _sealing_pages(self, room: str) -> set:
@@ -513,9 +514,9 @@ def _slices(run: List[memory_inventory.Entry], stored: List[memory_inventory.Ent
 
 
 def _edges(run: List[memory_inventory.Entry], stored: List[memory_inventory.Entry],
-           index: Mapping[int, int]) -> List[memory_inventory.Entry]:
+           index: Mapping[int, int], apart: bool = False) -> List[memory_inventory.Entry]:
     """The rows a run's line names: its ends in reading order and each reader's bounds (``_slices``)."""
-    return [run[0], run[-1], *(entry for pair in _slices(run, stored, index) for entry in pair)]
+    return [run[0], run[-1], *(entry for pair in _slices(run, stored, index, apart) for entry in pair)]
 
 
 def _readers(room: str, rows: List[memory_inventory.Entry], stored: List[memory_inventory.Entry],
@@ -608,10 +609,11 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
 
     A range page's confirmed coordinate window remains its fence even if an edge's old text is gone, and so does a
     read between its edges unless an edge's hint is contested (``_page_window``). Any other read stands only when it
-    holds the copy each recorded digest takes. Other records can have clipped or reversed legacy bounds: use their
-    recorded ordinal span to recover misses, or search the same room once per answer when no such span is known,
-    keeping each edge the page proves. Such a search finds digests only: it cannot tell a missing original from its
-    identical copy that no record names.
+    holds the copy each recorded digest takes, and every read keeps only the coordinates between the edges the page
+    proves: an address reads a line that several archives share at its first copy, which can lie before an edge.
+    Other records can have clipped or reversed legacy bounds: use their recorded ordinal span to recover misses, or
+    search the same room once per answer when no such span is known. Such a search finds digests only: it cannot
+    tell a missing original from its identical copy that no record names.
     """
     first, last, named = _bounds(record, room)
     span, gaps = _recorded_span(record), set()
@@ -643,8 +645,9 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
             stored = []
 
     # For an address-only range, a resolved window still fences its interior; do not replace a missing interior row.
+    # Without a window each edge the page proves bounds this first read too: a window already clipped ``stored``.
     fenced = window is not None or (fences and bool(stored))
-    held, copies, firsts = members(stored, fenced)
+    held, copies, firsts = members(stored, fenced, (None, None) if window is not None else edges)
     if not fenced and {entry[0]["row_sha256"] for entry in held} != wanted:
         if span is not None:
             stored = memory_inventory._room_entries(root, store, room, (span[0], span[1] + 1), gaps, crossings=set())
