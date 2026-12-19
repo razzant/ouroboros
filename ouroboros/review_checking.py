@@ -508,7 +508,7 @@ def _frozen_evidence_views(source: Mapping[str, Any]) -> List[tuple]:
 
 
 def bound_directory_source(folder: Any, *, data_root: Any, expected_hash: str, content_hash_of: Any,
-                           copy: Any = None) -> Dict[str, Any]:
+                           copy: Any = None, view_revision: str = "") -> Dict[str, Any]:
     """A retained folder view whose content hash is the one the review packs were
     built from (a skill payload at loader hash H): a payload that moved to H2
     meanwhile is never handed to a seat that reviews H.
@@ -516,8 +516,8 @@ def bound_directory_source(folder: Any, *, data_root: Any, expected_hash: str, c
     Without ``copy`` the view is the whole folder — dependencies, links, modes and
     empty folders — named by its stat digest: a writable seat's checking baseline.
     With ``copy`` (a skill's loader inventory, for read-only seats) it is named by the
-    folder and H and checked before it is published, so metadata or dependency-cache
-    churn that leaves H unchanged reuses the same view instead of copying again."""
+    folder and H (and ``view_revision`` when supplied) and checked before publication;
+    irrelevant metadata and cache churn reuse the view."""
     moved = {"unavailable": "the payload changed after its review packs were built"}
     try:
         folder = pathlib.Path(folder).resolve()
@@ -530,7 +530,8 @@ def bound_directory_source(folder: Any, *, data_root: Any, expected_hash: str, c
             if not matches(view):
                 return moved
         else:
-            identity = hashlib.sha256(f"{folder}\0{expected_hash}".encode("utf-8", "surrogateescape")).hexdigest()
+            material = f"{folder}\0{expected_hash}" + (f"\0{view_revision}" if view_revision else "")
+            identity = hashlib.sha256(material.encode("utf-8", "surrogateescape")).hexdigest()
             view = _retained_view(folder, data_root, payload=True, name=f"inventory-{identity[:24]}",
                                   copy=copy, accept=matches)
     except _ViewRejected:

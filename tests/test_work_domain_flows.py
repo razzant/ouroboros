@@ -19,6 +19,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ import tempfile
 import time
 import zipfile
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -737,6 +739,15 @@ def _installed_skill(env, monkeypatch, root: pathlib.Path, name: str, script: st
     return ToolContext(repo_dir=env.root / "repo", drive_root=drive), drive
 
 
+def _managed_skill_flow(env, monkeypatch, staging, state):
+    # Keep the fake CLI's shebang short even if the project's venv path is long.
+    fixture_python = env.root / "python"
+    fixture_python.symlink_to(sys.executable)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", str(fixture_python))
+        return _managed(env, monkeypatch, staging_root=str(staging), skill_state_root=str(state))
+
+
 def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_dependencies_built_there(
         env, monkeypatch, tmp_path):
     """An installed skill under the service's data (outside every mapping), managed: the one dependency owner
@@ -752,7 +763,7 @@ def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_depende
     installed = tmp_path / "installed-skills"
     ctx, drive = _installed_skill(env, monkeypatch, installed, "probe", script, dependencies=["ouroprobe"])
     staging, state = env.work / "staging", env.work / "skill-state"
-    docker = _managed(env, monkeypatch, staging_root=str(staging), skill_state_root=str(state))
+    docker = _managed_skill_flow(env, monkeypatch, staging, state)
     wheels = env.work / "wheelhouse"
     wheels.mkdir()
     _wheel(wheels)
@@ -774,6 +785,186 @@ def test_an_installed_script_skill_runs_from_its_verified_work_copy_with_depende
     assert again["stdout"].split()[0] == "from-the-work-venv" and not (home / "scripts" / "planted.py").exists()
     assert (installed / "probe" / "scripts" / "run.py").read_text() == script  # the installed payload: untouched
     assert not docker.records()
+
+
+@pytest.mark.parametrize("change", ["executable", "directory"])
+def test_managed_script_runs_the_layout_of_an_activated_same_release(env, monkeypatch, change):
+    from ouroboros import capability_evidence, skill_lifecycle_queue
+    from ouroboros.skill_loader import find_skill
+    from ouroboros.tools import skill_exec
+    from tests._skill_candidate_activation_shared import SEATS, _activate, _receipt, _review
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    drive = env.root / "drive"
+    script = ("import os\nfrom pathlib import Path\nfrom stat import S_IXUSR\n"
+              "assert os.environ['IN_FAKE_CONTAINER'] == '1'\n"
+              "print(bool(Path(__file__).stat().st_mode & S_IXUSR), Path('assets/empty').is_dir())\n")
+    ctx, drive = _installed_skill(env, monkeypatch, drive / "skills" / "external", "probe", script)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    monkeypatch.setattr(skill_lifecycle_queue, "_send_progress", lambda *_a, **_kw: None)
+    probe = capability_evidence.probe
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **kw: probe(*a, **{**kw, "allow_fetch": False}))
+    set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"seat-{i}", route) for i, route in enumerate(SEATS))))
+    staging = env.work / "staging"
+    docker = _managed_skill_flow(env, monkeypatch, staging, env.work / "skill-state")
+    workspace = env.work / "workspace"
+    workspace.mkdir()
+    installed = find_skill(drive, "probe")
+    assert installed and not installed.load_error
+    live, digest = installed.skill_dir, installed.content_hash
+    assert not work_domain.is_work(live)
+    source = workspace / "replacement"
+    shutil.copytree(live, source)
+    if change == "executable":
+        (source / "scripts" / "run.py").chmod(0o755)
+    else:
+        (source / "assets" / "empty").mkdir(parents=True)
+
+    def run_script():
+        raw = skill_exec._handle_skill_exec(ctx, skill="probe", script="run.py", args=[])
+        result = json.loads(raw)
+        assert result["exit_code"] == 0, result
+        return result["stdout"].split()
+
+    assert run_script() == ["False", "False"]
+    home = staging / "skills" / "probe" / digest
+    assert (home / "scripts" / "run.py").is_file()  # The old installation already has a cached work copy.
+    dependency_marker = home / ".ouroboros_env" / "built-marker.txt"
+    dependency_marker.parent.mkdir()
+    dependency_marker.write_bytes(b"built dependencies stay")
+    writer = _registry(env, workspace, task_id="candidate-writer")
+    writer._ctx.workspace_mode = "external_workspace"
+    candidate = {"root": "active_workspace", "path": source.name}
+    world = SimpleNamespace(live=live, writer=writer, sent=[], candidate=candidate)
+    old = live.stat().st_ino
+    review = _review(world, monkeypatch)
+    assert review["content_hash"] == digest
+    assert _receipt(_activate(world, review))["ok"]
+    assert live.stat().st_ino != old
+    expected = ["True", "False"] if change == "executable" else ["False", "True"]
+    assert [str(bool((live / "scripts" / "run.py").stat().st_mode & stat.S_IXUSR)),
+            str((live / "assets" / "empty").is_dir())] == expected
+    assert run_script() == expected
+    assert dependency_marker.read_bytes() == b"built dependencies stay"
+
+    with monkeypatch.context() as patch:
+        def no_recopy(*_args):
+            pytest.fail("an unchanged admitted work copy should be reused")
+
+        patch.setattr(work_domain, "import_tree", no_recopy)
+        assert run_script() == expected
+
+    if change == "executable":
+        (home / "scripts" / "run.py").chmod(0o644)
+    else:
+        (home / "assets" / "empty").rmdir()
+    assert run_script() == expected  # Same installation and bytes: the changed work copy is repaired.
+    assert dependency_marker.read_bytes() == b"built dependencies stay"
+    assert not docker.records()
+
+
+@pytest.mark.parametrize("bucket", ["external", "ouroboroshub"])
+def test_managed_script_activation_reports_and_runs_a_ready_replacement(env, monkeypatch, bucket):
+    from ouroboros import capability_evidence, skill_lifecycle_queue, work_skill_payloads
+    from ouroboros.marketplace import isolated_deps
+    from ouroboros.marketplace.install_specs import install_specs_hash
+    from ouroboros.skill_loader import find_skill, skill_state_dir
+    from ouroboros.skill_readiness import skill_readiness_for_execution
+    from ouroboros.tools import skill_exec
+    from tests._skill_candidate_activation_shared import SEATS, _activate, _receipt, _review
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    drive = env.root / "drive"
+    ctx, drive = _installed_skill(env, monkeypatch, drive / "skills" / bucket, "probe", "print('old')\n")
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    monkeypatch.setattr(skill_lifecycle_queue, "_send_progress", lambda *_a, **_kw: None)
+    probe = capability_evidence.probe
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **kw: probe(*a, **{**kw, "allow_fetch": False}))
+    set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"seat-{i}", route) for i, route in enumerate(SEATS))))
+    docker = _managed_skill_flow(env, monkeypatch, env.work / "staging", env.work / "skill-state")
+    installed = find_skill(drive, "probe")
+    assert installed and not installed.load_error and not work_domain.is_work(installed.skill_dir)
+    live = installed.skill_dir
+    note = ".ouroboroshub.json"
+    workspace = env.work / "workspace"
+    workspace.mkdir()
+    source = workspace / "replacement"
+    shutil.copytree(live, source)
+    if bucket == "ouroboroshub":
+        (live / note).write_text('{"source":"ouroboroshub","slug":"probe"}', encoding="utf-8")
+    manifest = source / "SKILL.md"
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+        "scripts:\n", "dependencies:\n  npm:\n    - fixture-package\nscripts:\n"), encoding="utf-8")
+    (source / "scripts" / "run.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "assert os.environ['IN_FAKE_CONTAINER'] == '1'\n"
+        "assert not Path('.ouroboroshub.json').exists()\n"
+        "print('new', Path('.ouroboros_env/built-marker.txt').read_text())\n", encoding="utf-8")
+    builds = []
+
+    def record_synthetic_build(root, name, home, specs, *, review_dir):
+        assert root == drive and name == "probe" and review_dir == live and work_domain.is_work(home)
+        assert [(spec["kind"], spec["package"]) for spec in specs] == [("npm", "fixture-package")]
+        builds.append(home)
+        dep_dir = isolated_deps.isolated_env_dir(home)
+        dep_dir.mkdir()
+        (dep_dir / "built-marker.txt").write_text("synthetic", encoding="utf-8")
+        record = {"status": "installed", "specs_hash": install_specs_hash(specs), "work_dir": str(home)}
+        for path in (dep_dir / isolated_deps.FINGERPRINT_FILENAME,
+                     skill_state_dir(drive, name) / isolated_deps.DEPS_STATE_FILENAME):
+            path.write_text(json.dumps(record), encoding="utf-8")
+
+    monkeypatch.setattr(isolated_deps, "install_isolated_dependencies", record_synthetic_build)
+
+    def run_script():
+        raw = skill_exec._handle_skill_exec(ctx, skill="probe", script="run.py", args=[])
+        assert raw.startswith("{"), raw
+        return json.loads(raw)
+
+    writer = _registry(env, workspace, task_id="candidate-writer")
+    writer._ctx.workspace_mode = "external_workspace"
+    world = SimpleNamespace(live=live, writer=writer, sent=[],
+                            candidate={"root": "active_workspace", "path": source.name})
+    review = _review(world, monkeypatch)
+    assert run_script()["stdout"].strip() == "old" and not builds
+    receipt = _receipt(_activate(world, review))
+    assert receipt["ok"], receipt
+    assert receipt["readiness_blockers"] == [], receipt
+    assert receipt["activation"] == "active", receipt
+    assert receipt["deps_status"] == "installed" and len(builds) == 1, receipt
+    current = find_skill(drive, "probe")
+    home = work_skill_payloads.deps_home(drive, current)
+    assert home == builds[0] and not (live / ".ouroboros_env").exists()
+    assert (live / note).is_file() == (bucket == "ouroboroshub")
+    assert note not in work_skill_payloads.recorded_copy(drive, "probe")["entries"]
+
+    def no_recopy(*_args):
+        pytest.fail("readiness and execution reuse the existing work copy")
+
+    monkeypatch.setattr(work_domain, "import_tree", no_recopy)
+    assert skill_readiness_for_execution(drive, current).ready
+    ran = run_script()
+    assert ran["exit_code"] == 0 and ran["stdout"].strip() == "new synthetic", ran
+    (isolated_deps.isolated_env_dir(home) / isolated_deps.FINGERPRINT_FILENAME).unlink()
+    readiness = skill_readiness_for_execution(drive, current)
+    assert not readiness.ready and readiness.blockers == ["deps_not_ready:missing"]
+    assert not docker.records()
+
+
+def test_managed_script_keeps_a_marketplace_filename_outside_its_install_bucket(env, monkeypatch):
+    from ouroboros import work_skill_payloads
+    from ouroboros.skill_loader import find_skill
+
+    installed_root = env.root / "external"
+    _, drive = _installed_skill(env, monkeypatch, installed_root, "probe", "print('unused')\n")
+    note = installed_root / "probe" / ".ouroboroshub.json"
+    note.write_text("ordinary payload\n", encoding="utf-8")
+    _managed_skill_flow(env, monkeypatch, env.work / "staging", env.work / "skill-state")
+    loaded = find_skill(drive, "probe")
+    home = work_skill_payloads.materialize_skill(drive, loaded, loaded.content_hash)
+    assert (home / note.name).read_bytes() == note.read_bytes()
 
 
 def _clean_filter_witness(env, repo):

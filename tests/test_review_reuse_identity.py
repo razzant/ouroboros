@@ -44,6 +44,7 @@ from ouroboros.tools import (
     review_synthesis,
 )
 from ouroboros.tools import review as review_facade
+from ouroboros import skill_review_packs
 from ouroboros.tools import review_change as review_change_mod
 from ouroboros.tools.review_change import run_review_change
 from tests import _contributor_packet_shared as shared
@@ -72,7 +73,8 @@ SURFACES = {"change": {"subject": "index", "goal": "Bump", "scope": "app.py"},
 
 # The modules that own a request's text (a constant or a builder); "nav" names a ``NAVIGATION_WORDS`` entry as
 # "layer.delivery".
-OWNERS = {"skill": review_skill, "result": review_result, "multi": review_multi_model, "text": review_prompt_text,
+OWNERS = {"skill": review_skill, "skill_packs": skill_review_packs,
+          "result": review_result, "multi": review_multi_model, "text": review_prompt_text,
           "admission": review_admission, "coupling": review_brief_coupling, "helpers": review_helpers,
           "synthesis": review_synthesis, "history": review_history, "session": review_session_preparation,
           "native": review_native_episode, "checking": review_checking, "execution": review_execution,
@@ -317,6 +319,101 @@ def test_guidance_edits_reuse_the_settled_skill_record_and_the_gate_keeps_its_ve
     assert (again.reused, again.paid, again.record_id, len(h.sends)) == (True, False, first.record_id, 1), again.error
     assert _judged(review_ledger.load_record(h.drive, first.record_id)) == judged
     assert (_state(h).record_id, _state(h).status) == (first.record_id, "clean")
+
+
+@pytest.mark.parametrize("changed", ["exec", "empty_directory"])
+def test_ordinary_skill_review_reuses_only_the_same_layout(harness, changed):
+    import os
+    import re
+    import shutil
+
+    from ouroboros import review_substrate
+    from ouroboros.skill_loader import compute_content_hash
+    from tests.test_review_skill import _capturing_seam
+
+    if changed == "exec" and os.name == "nt":
+        pytest.skip("POSIX owner execute bit")
+    h = harness
+    briefs = {}
+    h.monkeypatch.setattr(review_substrate.ReviewCoordinator, "_run_slot", _capturing_seam(h.sends, h.answers, briefs))
+    script = "scripts/hello.py"
+    (h.skill_dir / "old-empty").mkdir()
+    first = _review(h, reviewers=["t1"], reason=REASON)
+    assert first.paid and first.status == "clean", first.error
+    assert _review(h, reviewers=["t1"], reason=REASON).record_id == first.record_id and len(h.sends) == 1
+
+    displaced = h.drive / "displaced"
+    h.skill_dir.rename(displaced)
+    shutil.copytree(displaced, h.skill_dir)
+    if changed == "exec":
+        (h.skill_dir / script).chmod(0o755)
+    else:
+        (h.skill_dir / "old-empty").rename(h.skill_dir / "new-empty")
+    assert compute_content_hash(h.skill_dir) == first.content_hash
+
+    second = _review(h, reviewers=["t1"], reason=REASON)
+    assert second.paid and second.record_id != first.record_id and len(h.sends) == 2, second.error
+    assert _state(h).record_id == second.record_id
+    reused = _review(h, reviewers=["t1"], reason=REASON)
+    assert reused.reused and not reused.paid and reused.record_id == second.record_id and len(h.sends) == 2
+    old, new = [review_ledger.load_record(h.drive, outcome.record_id)["subject"] for outcome in (first, second)]
+    assert old["files"] == new["files"] and old["diff_sha"] != new["diff_sha"]
+    assert old["payload_layout"] == {"owner_executable_files": [], "empty_directories": ["old-empty"]}
+    expected_dir = "old-empty" if changed == "exec" else "new-empty"
+    assert new["payload_layout"] == {"owner_executable_files": [script] if changed == "exec" else [],
+                                     "empty_directories": [expected_dir]}
+    shown = re.search(r"^## Installed layout\n.*?\n```json\n([^\n]+)\n```", briefs["t1"], re.M | re.S)
+    assert shown and json.loads(shown.group(1)) == new["payload_layout"]
+    assert old["checkout"] != new["checkout"]
+    for subject in (old, new):
+        view = Path(subject["checkout"])
+        assert compute_content_hash(view) == first.content_hash
+        assert all((view / name).is_dir() for name in subject["payload_layout"]["empty_directories"])
+        if os.name != "nt":
+            assert bool((view / script).stat().st_mode & 0o100) == bool(subject["payload_layout"]["owner_executable_files"])
+
+    # A nominally matching retained address is not trusted after a bytes-only or layout-only discrepancy.
+    view = Path(new["checkout"])
+    if changed == "exec":
+        (view / script).chmod(0o644)
+    else:
+        (view / script).write_bytes(b"Drift in the retained body\n")
+    assert _review(h, reviewers=["t1"], reason=REASON).record_id == second.record_id and len(h.sends) == 2
+    assert (view / script).read_bytes() == (h.skill_dir / script).read_bytes()
+    if changed == "exec":
+        assert (view / script).stat().st_mode & 0o100
+
+
+def test_installed_review_freezes_current_clawhub_note_but_ignores_cache_churn(harness):
+    import shutil
+
+    from ouroboros.skill_loader import compute_content_hash, load_skill
+
+    h = harness
+    package = h.drive / "skills" / "clawhub" / "fixture"
+    shutil.copytree(h.skill_dir, package)
+    sidecar = package / ".clawhub.json"
+    sidecar.write_text('{"version":"1.0"}', encoding="utf-8")
+    digest = compute_content_hash(package)
+
+    def freeze():
+        skill = load_skill(package, h.drive)
+        return review_skill.skill_subject(h.ctx, skill, digest, drive_root=h.drive, governance_root=h.system)
+
+    first = freeze()
+    (package / ".ouroboros_env" / "nested-cache").mkdir(parents=True)
+    assert freeze().diff_sha == first.diff_sha
+    installed = load_skill(package, h.drive)
+    assert skill_review_packs.installed_review_digest(package, installed, first.payload_layout, first.install_notes) == digest
+    sidecar.write_text(json.dumps({"version": "1.0", "local_replacement_digest": digest}), encoding="utf-8")
+    changed = freeze()
+    assert first.tree_sha == changed.tree_sha == compute_content_hash(package)
+    assert changed.diff_sha != first.diff_sha and changed.checkout != first.checkout
+    assert "local_replacement_digest" in changed.payload_text and "local_replacement_digest" not in first.payload_text
+    assert not (Path(changed.checkout) / ".ouroboros_env").exists()
+    assert freeze().diff_sha == changed.diff_sha
+    assert skill_review_packs.installed_review_digest(package, installed, first.payload_layout, first.install_notes) == ""
+    assert skill_review_packs.installed_review_digest(package, installed, changed.payload_layout, changed.install_notes) == digest
 
 
 # --- operative instructions are the contract ---------------------------------------------------------------------
@@ -631,8 +728,9 @@ def test_the_commit_gate_and_a_change_review_of_the_body_see_one_contract(staged
 
 
 @pytest.mark.parametrize("module, owner, rendered", [
-    ("skill", "_PREAMBLE", True), ("skill", "_INSTALL_ORIGIN_RULE", False), ("skill", "_AUTHOR_WORDS", False), ("skill", "_PACKET_NOT_DELIVERED", False),
-    ("skill", "_install_origin_text", False), ("skill", "_REREVIEW_RULES[diff_cut]", False),
+    ("skill", "_PREAMBLE", True), ("skill_packs", "_INSTALL_ORIGIN_RULE", False),
+    ("skill", "_AUTHOR_WORDS", False), ("skill", "_PACKET_NOT_DELIVERED", False),
+    ("skill_packs", "install_origin_text", False), ("skill", "_REREVIEW_RULES[diff_cut]", False),
 ])
 def test_a_changed_skill_instruction_buys_one_new_wave_and_the_new_contract_then_replays_free(harness, module, owner,
                                                                                              rendered):

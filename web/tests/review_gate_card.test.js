@@ -71,6 +71,16 @@ test('a skill left on over its review is its own part: its own headline alone, o
     assert.equal(again.reviewGateLine, 'Review: skill "weather" left on over review problems');
 });
 
+test('Details names the local replacement that was left on over its review', () => {
+    const record = { groupId: 'work-1', items: [] };
+    assert.equal(syncReviewGateItem(record, { review_overrides: {
+        skills: skills(1, 'weather', 'review_problems', 'candidate_activate'),
+    } }), true);
+    assert.equal(record.reviewGateLine, 'Review: skill "weather" left on over review problems');
+    assert.equal(record.items[0].body,
+        'Ouroboros installed a local replacement for skill "weather" and left it on although its review found problems.');
+});
+
 test('a skill left on again is ordered by its repeat count, whatever its clock read', () => {
     // review_overrides.note_skill_over_review counts each repeat of a seen skill in `again`, in the same write. The
     // times are what a coarse clock gives (one tick for every write) and a clock stepped back afterwards.

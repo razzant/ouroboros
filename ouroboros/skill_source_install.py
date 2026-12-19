@@ -37,6 +37,9 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.skill_install_record import (
+    ACTIVATION_UNSETTLED,
+    SkillInstallError,
+    activation_pending,
     clear_install_record,
     discard_update_snapshot,
     drop_starter_publication,
@@ -47,6 +50,7 @@ from ouroboros.skill_install_record import (
     keep_previous_payload,
     own_publication,
     published_starter_claim,
+    settle_before_replacement,
     settle_pending_update,
     restore_update_snapshot,
     retain_update_snapshot,
@@ -70,19 +74,6 @@ log = logging.getLogger(__name__)
 
 BUCKETS = {"builtin": "native", "hub": "ouroboroshub", "git": "ouroboroshub"}
 REGISTRY_BUCKET = "clawhub"  # where a registry install lands (``marketplace.install``)
-
-
-class SkillInstallError(RuntimeError):
-    """A typed refusal; ``payload()`` is the HTTP/tool answer."""
-
-    def __init__(self, code: str, message: str, status: int = 409, **facts: Any) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status = status
-        self.facts = facts
-
-    def payload(self) -> Dict[str, Any]:
-        return {"ok": False, "code": self.code, "error": str(self), **self.facts}
 
 
 def _note(progress: Optional[Callable[[str], None]], message: str) -> None:
@@ -680,7 +671,7 @@ def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: 
                            install_record=record, registry_url=row.get("url") or None,
                            expected_digest=str(expected_digest or ""))
     if not result.ok:
-        codes = {"name_taken", "landing_pending", "owner_uninstalled", "uninstall_source_unknown"}
+        codes = {"name_taken", "landing_pending", "activation_unsettled", "owner_uninstalled", "uninstall_source_unknown"}
         code = result.error_code if result.error_code in codes else "registry_install_failed"
         raise SkillInstallError(code, result.error or "install failed", int(result.error_status or 400))
     plan["name"] = result.sanitized_name  # the adapter decides the local name (it may avoid a clash)
@@ -700,8 +691,8 @@ def accept_and_turn_on(drive_root: pathlib.Path, name: str, *, repo_path: Option
     """
     from ouroboros.config import REPO_DIR
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
-    from ouroboros.skill_lifecycle_actions import reconcile_turn_on_when_ready
     from ouroboros.skill_dependencies import ensure_skill_dependencies
+    from ouroboros.skill_lifecycle_actions import _reload_accepted, reconcile_turn_on_when_ready
     from ouroboros.skill_loader import auto_grant_if_enabled, find_skill
     from ouroboros.skill_review import run_acceptance_preflight
 
@@ -732,36 +723,6 @@ def accept_and_turn_on(drive_root: pathlib.Path, name: str, *, repo_path: Option
     else:
         out["turn_on"] = "not_ready"
     return out
-
-
-def _reload_accepted(drive: pathlib.Path, skill: Any, repo_path: Optional[str]) -> Dict[str, Any]:
-    """Reconcile the extension to the bytes just accepted (issue #2785).
-
-    Landing unloaded a live extension, and ``already_on`` (or an owner's own Enable without
-    turn-on-when-ready) is the owner's intent, not a registration. The ordinary reconcile loads only
-    what the current gates permit, so an Off, a missing grant or unready packages stay as they are and
-    keep their reason. It never writes the enabled choice: a load failure is reported beside the files
-    that did land, and the next accepted release starts without a new Enable.
-    """
-    from ouroboros import extension_loader
-    from ouroboros.config import load_settings
-
-    if not skill.manifest.is_extension() and skill.name not in extension_loader.snapshot()["extensions"]:
-        return {}
-    try:
-        state = extension_loader.reconcile_extension(skill.name, drive, load_settings, repo_path=repo_path,
-                                                     retry_load_error=True)
-    except Exception as exc:
-        log.warning("%s was accepted but its extension could not be reconciled", skill.name, exc_info=True)
-        state = {"action": None, "reason": "reconcile_failed", "load_error": f"{type(exc).__name__}: {exc}"}
-    facts = {"extension_action": state.get("action"), "extension_reason": state.get("reason"),
-             # A worker loads its own copy and only asks the server to follow (the reconcile's receipt).
-             "extension_process": str(state.get("process") or ""),
-             "extension_server_reconcile": str(state.get("server_reconcile") or "")}
-    if state.get("action") == "extension_load_error" or state.get("reason") == "reconcile_failed":
-        error = str(state.get("load_error") or "it did not load")
-        facts.update(load_error=error, setup_error=f"It could not start: {error.splitlines()[0][:200]}")
-    return facts
 
 
 def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callable[[], Any], *,
@@ -882,14 +843,17 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
 def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
     """At startup, in the lane: settle each kept update, then what a restart left of the secret form's allows (a
     claimed grant step is recorded unknown and never runs again; an unclaimed consent whose exact files are already
-    admitted finishes once; a known result is published to its card)."""
+    admitted finishes once; a known result is published to its card). An interrupted activation settles first."""
+    from ouroboros.skill_candidate_activation import settle_activations_at_startup
     from ouroboros.skill_grant_follow import consents_to_recover, recover_consent
 
+    recovered = settle_activations_at_startup(drive_root)
     root = pathlib.Path(drive_root) / "state" / "skills"
     for path in sorted(root.glob("*/update_backup.json")):
         name = path.parent.name
         try:
-            run_in_lane(drive_root, "update_settle", name, lambda name=name: settle_pending_update(drive_root, name))
+            run_in_lane(drive_root, "update_settle", name, lambda name=name: (
+                None if activation_pending(drive_root, name) else settle_pending_update(drive_root, name)))
         except Exception:
             log.warning("Pending update settlement failed for %s; kept evidence at %s", name, path, exc_info=True)
     for name in consents_to_recover(drive_root):
@@ -897,19 +861,10 @@ def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
             run_in_lane(drive_root, "grant", name, lambda name=name: recover_consent(drive_root, name))
         except Exception:
             log.warning("The allow a restart left for %s was not settled", name, exc_info=True)
+    if recovered:
+        from ouroboros.skill_builtin import _dependency_pass
 
-
-def settle_before_replacement(drive_root: pathlib.Path, name: str) -> None:
-    """A later explicit replacement first returns an unfinished candidate to its kept base."""
-    from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
-
-    with _lifecycle_lock_for(name):
-        if refusal := realtime_load_refusal(name):
-            raise SkillInstallError(refusal, "A live call is using this skill; retry after it ends.")
-        result = settle_pending_update(drive_root, name, force=True)
-    if result["status"] == "restore_failed":
-        raise SkillInstallError("restore_failed", f"The previous update of {name} could not be restored; "
-                                                 "its payload and state evidence were kept.")
+        _dependency_pass(drive_root, recovered, log)  # the earlier startup pass may have skipped these names
 
 
 # --- the operations ----------------------------------------------------------------------------------
@@ -940,10 +895,23 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     if starter_name_check is not None and replace:
         raise SkillInstallError("name_taken", "A starter selection cannot replace an installed skill.")
     starter_reset_id = starter_reset_id if actor == "owner" else ""
-    plan = plan_install(drive_root, item_id, replace=replace, rows=rows, repo_dir=repo_dir,
-                        expected_source_key=expected_source_key, expected_digest=expected_digest,
-                        starter_reset_id=starter_reset_id, starter_adopt=bool(starter_adopt and starter_reset_id),
-                        starter_builtin=starter_name_check is not None)
+    def plan_now() -> Dict[str, Any]:
+        return plan_install(drive_root, item_id, replace=replace, rows=rows, repo_dir=repo_dir,
+                            expected_source_key=expected_source_key, expected_digest=expected_digest,
+                            starter_reset_id=starter_reset_id, starter_adopt=bool(starter_adopt and starter_reset_id),
+                            starter_builtin=starter_name_check is not None)
+
+    from ouroboros.deployment_extensions import install_refusal
+
+    plan = plan_now()
+    if plan["name"] and activation_pending(drive_root, plan["name"]):
+        if not replace:
+            raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
+        if managed := install_refusal(drive_root, plan["name"]):
+            raise SkillInstallError("managed_by_deployment", managed, 403)
+        _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, cyber=cyber)
+        settle_before_replacement(drive_root, plan["name"], activation_only=True)
+        plan = plan_now()  # the previous installed folder may only now be visible
     row, item = plan["row"], plan["item"]
     base = {"ok": True, "id": item["id"], "source": _source_fields(row), "basis": plan["basis"],
             "official": bool(item.get("official"))}
@@ -960,8 +928,6 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
         raise SkillInstallError(code, "The removed copy's source is unknown. To install this skill, use Extensions › "
                                       "Skills." if code == "uninstall_source_unknown" else "The owner uninstalled "
                                 "this skill; the Reset does not install it again.")  # before anything lands
-    from ouroboros.deployment_extensions import install_refusal
-
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
         raise SkillInstallError("managed_by_deployment", managed, 403)
     if starter_name_check is not None and row["kind"] == "builtin" and not (plan.get("retained") or plan.get("own_landing")):
@@ -1123,6 +1089,10 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
 
     if mode != "keep" and (managed := change_refusal(name, "update")):  # Keep only records a skipped release
         raise SkillInstallError("managed_by_deployment", managed, 403)
+    if activation_pending(drive_root, name):
+        if mode != "replace":
+            raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
+        settle_before_replacement(drive_root, name, activation_only=True)
     record = read_install_record(pathlib.Path(drive_root), name)
     loaded = find_skill(pathlib.Path(drive_root), name, repo_path=get_skills_repo_path())
     if record is None or loaded is None:
@@ -1212,6 +1182,8 @@ def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool =
 
     if managed := change_refusal(name, "uninstall"):  # before the unload and the removal
         raise SkillInstallError("managed_by_deployment", managed, 403)
+    if activation_pending(drive_root, name):
+        raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
     loaded = find_skill(pathlib.Path(drive_root), name, repo_path=get_skills_repo_path())
     if loaded is None:
         raise SkillInstallError("not_installed", f"{name} is not installed.", 404)
@@ -1264,5 +1236,5 @@ def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool =
 
 __all__ = [
     "BUCKETS", "SkillInstallError", "accept_and_turn_on", "install_item", "plan_install", "run_in_lane",
-    "start_review", "uninstall_installed", "update_installed",
+    "settle_before_replacement", "start_review", "uninstall_installed", "update_installed",
 ]

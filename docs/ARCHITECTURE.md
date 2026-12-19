@@ -33,7 +33,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [PERSISTENCE.md](PERSISTENCE.md) — data-root entities, schemas, writers, retention and deletion effects.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: ordering, outcomes, identities, cards.
 - [WIDGET_HOST_PROTOCOL.md](WIDGET_HOST_PROTOCOL.md) — host side of reviewed module widgets.
-- [CREATING_SKILLS.md](CREATING_SKILLS.md) — skill authoring, review, grants and enablement.
+- [CREATING_SKILLS.md](CREATING_SKILLS.md) — author, review, replace, grant and enable skills.
 - [CHECKLISTS.md](CHECKLISTS.md) and [CHECKLISTS_ARCHIVE.md](CHECKLISTS_ARCHIVE.md) — reviewer questions and standing disclosures.
 - [code-navigation.md](code-navigation.md) — `query_code` operations, architecture facts and coverage limits.
 - [DELEGATED_ADMISSION.md](DELEGATED_ADMISSION.md) — delegated admission, enforcement and disclosure.

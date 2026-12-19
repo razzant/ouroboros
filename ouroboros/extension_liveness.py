@@ -73,7 +73,7 @@ def _extension_runtime_state(
     ))
     if not any(peer.name == skill.name for peer in peers):
         peers.append(skill)
-    conflict = skill_conflict_status(skill, peers)
+    conflict = skill_conflict_status(skill, peers, drive_root=drive_root)
     grant_status = grant_status_for_skill(pathlib.Path(drive_root), skill)
     grants_usable = bool(grant_status.get("usable", True))
     reason = "ready"

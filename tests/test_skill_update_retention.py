@@ -470,7 +470,7 @@ def test_startup_returns_before_slow_update_settlement_finishes(tmp_path, monkey
 @pytest.mark.parametrize("trust,auto_review", [("review", False), ("trusted", False), ("review", True)])
 def test_registry_update_uses_new_trust_and_retains_review_rollback(tmp_path, monkeypatch, trust, auto_review):
     from ouroboros.marketplace.clawhub import ClawHubSkillSummary
-    from tests.test_marketplace_api import _patch_clawhub_install_pipeline
+    from tests._clawhub_install import _patch_clawhub_install_pipeline
 
     drive = tmp_path / "data"
     row = {"id": "registry", "name": "Registry", "kind": "registry", "url": "http://127.0.0.1:38481/api/v1",
@@ -527,7 +527,7 @@ def test_registry_update_uses_new_trust_and_retains_review_rollback(tmp_path, mo
 def test_a_direct_registry_install_records_its_actual_origin_not_an_unrelated_row(tmp_path, monkeypatch):
     from ouroboros.marketplace.provenance import read_provenance
     from ouroboros.skill_sources import effective_registry_url
-    from tests.test_marketplace_api import _patch_clawhub_install_pipeline
+    from tests._clawhub_install import _patch_clawhub_install_pipeline
 
     drive = tmp_path / "data"
     other = {"id": "other", "name": "Other", "kind": "registry", "url": "http://127.0.0.1:38482/api/v1",

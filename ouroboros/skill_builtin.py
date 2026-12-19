@@ -186,10 +186,12 @@ def install_builtin_skill(
     """
     from ouroboros.config import DATA_DIR
     from ouroboros.skill_acceptance import carry_grants_to_current
-    from ouroboros.skill_install_record import read_install_record
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending, read_install_record
     from ouroboros.skill_loader import auto_grant_if_enabled, discover_skill_identity, load_skill
 
     drive = pathlib.Path(drive_root or DATA_DIR)
+    if activation_pending(drive, name):
+        return {"ok": False, "name": name, "code": "activation_unsettled", "error": ACTIVATION_UNSETTLED}
     seed_root = pathlib.Path(seed_dir or bundled_skills_dir())
     seed = seed_root / name
     if not _is_seed(seed):
@@ -627,7 +629,7 @@ def automatic_name_check(drive: pathlib.Path) -> Callable[[str, str], str]:
     """Check a local name and its selected source in one settings read; empty source id means an upgrade offer."""
     from ouroboros.settings_integrity import skill_settings
     from ouroboros.skill_identity import _RACY_NS, _change_key
-    from ouroboros.skill_install_record import update_backup_path
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending, update_backup_path
     from ouroboros.skill_loader import _sanitize_skill_name
     from ouroboros.skill_source_install import SkillInstallError
     from ouroboros.skill_sources import load_sources, source_by_id, sources_problem
@@ -650,6 +652,8 @@ def automatic_name_check(drive: pathlib.Path) -> Callable[[str, str], str]:
     def check(source_id: str, name: str) -> str:
         try:
             canonical = _sanitize_skill_name(name)
+            if activation_pending(drive, canonical):
+                raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
 
             def matches(physical: str) -> bool:
                 other = _sanitize_skill_name(physical)
@@ -746,7 +750,7 @@ def new_builtin_publication(drive: pathlib.Path, target: pathlib.Path, check_nam
 
 def _offer_default_builtins(drive: pathlib.Path, seed_root: pathlib.Path, logger: Any, failures: List[str]) -> None:
     """An existing install gets each default-on built-in once (a new install's starter presents them)."""
-    from ouroboros.skill_install_record import read_install_record, write_install_record
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending, read_install_record, write_install_record
     from ouroboros.skill_loader import skill_state_dir_path
     from ouroboros.skill_source_install import SkillInstallError
     from ouroboros.skill_starter import _start_state, _writable_marker, record_defaults_offered
@@ -774,6 +778,8 @@ def _offer_default_builtins(drive: pathlib.Path, seed_root: pathlib.Path, logger
             continue
         target = native / name
         try:
+            if activation_pending(drive, name):
+                raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
             state_dir = skill_state_dir_path(drive, name)
             if target.exists():
                 if (target / SEED_MARKER).is_file():
@@ -817,7 +823,10 @@ def _wants_lifecycle_work(drive: pathlib.Path, skill: Any) -> bool:
     """An installed skill that should run (on, or asked to turn on) whose exact bytes the review
     gate admits: its packages are readied at startup and a requested turn-on finished.
     The installed source does not change that intent."""
-    if skill is None or skill.load_error or not skill.review.gate_for(skill.content_hash)["executable_review"]:
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    if (skill is None or skill.load_error or activation_blocks_setup(drive, skill.name)
+            or not skill.review.gate_for(skill.content_hash)["executable_review"]):
         return False
     return bool(skill.enabled) or _requested_on(drive, skill)
 

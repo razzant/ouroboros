@@ -104,6 +104,10 @@ def queue_supervisor(monkeypatch):
         def companion_ownership(self, skill_name, names):
             return [name for name in names if f"{skill_name}:{name}" not in self.runtimes], {}
 
+        def repair_host_service_bindings(self, drive, skill, names):
+            # This supervisor has no Host Service credentials to rotate.
+            return None
+
         def retained_companions(self, _skill_name, _skill_dir):
             return {}  # this fake always stops synchronously
 

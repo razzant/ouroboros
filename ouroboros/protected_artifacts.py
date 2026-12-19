@@ -298,17 +298,21 @@ def block_reason_for_path(
     *,
     entry: bool = False,
     _logical: tuple[pathlib.Path, ...] = (),
+    subtree: bool = False,
 ) -> str:
     """The policy refusal for one target, or "". An ``entry`` target is a directory entry read as itself:
     it is never followed, and a policy path naming that entry (a symlink included) still covers it.
-    ``_logical`` adds spellings without following them, even if the directory has disappeared."""
+    ``_logical`` adds spellings without following them, even if the directory has disappeared.
+    ``subtree`` tests overlap with declared paths, including a directory yet to be renamed into place."""
     # A re-anchored READ (a capture or source opened where its writer kept it) keeps the policy of the address it
     # asked for as well as of the target it opened (``ResolvedResourceBinding.requested_path``). The asked address
     # moved because nothing exists there, so a protected directory covers it lexically.
     asked = getattr(binding, "requested_path", None)
     targets = [(pathlib.Path(target), False)] + ([(pathlib.Path(asked), True)] if asked is not None and pathlib.Path(
         target) == getattr(binding, "target_path", None) else [])
-    for record in _artifact_records(ctx):
+    records = _artifact_records(ctx)
+    directory = pathlib.Path(target).resolve(strict=False) if subtree and records else None
+    for record in records:
         if not _operation_denied(record, operation):
             continue
         for raw_path in record.get("paths") or []:
@@ -323,11 +327,13 @@ def block_reason_for_path(
                 or bool(protected_spellings & _backend_spellings_for_host_path(ctx, candidate, entry=entry))
                 for candidate, lexical in targets
             )
-            if _logical and not matched:
+            if (_logical or directory is not None) and not matched:
                 mapped = _mapped_policy_paths(ctx, str(raw_path))
                 lexical = pathlib.Path(normpath(configured)) if configured is not None else None
-                matched = any(address.is_relative_to(path) for path in (lexical, protected_path, *mapped)
-                              if path is not None for address in _logical)
+                matched = any(
+                    any(address.is_relative_to(path) for address in _logical)
+                    or directory is not None and (path.is_relative_to(directory) or directory.is_relative_to(path))
+                    for path in (lexical, protected_path, *mapped) if path is not None)
             if matched:
                 artifact_id = str(record.get("id") or pathlib.Path(str(raw_path)).name or "protected artifact")
                 return (

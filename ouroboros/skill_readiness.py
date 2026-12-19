@@ -32,7 +32,7 @@ class SkillReadiness:
 _SKILL_PAYLOAD_EDIT_TOOLS = frozenset({
     "write_file", "edit_text", "run_command", "run_script", "delegate_start",
 })
-_SKILL_FOLLOWUP_TOOLS = _SKILL_PAYLOAD_EDIT_TOOLS | {"skill_review", "toggle_skill"}
+_SKILL_FOLLOWUP_TOOLS = _SKILL_PAYLOAD_EDIT_TOOLS | {"skill_review", "toggle_skill", "skill_update"}
 _SKILL_PAYLOAD_SELECTOR_KEYS = {
     "run_command": "cwd", "run_script": "cwd", "delegate_start": "root",
 }
@@ -69,8 +69,10 @@ def _skill_tool_identity_mapping() -> Dict[str, str]:
     from ouroboros.tools.skill_exec import _EXEC_SCHEMA, _REVIEW_SCHEMA, _TOGGLE_SCHEMA, _OWNER_ACTION_SCHEMA
     from ouroboros.tools.skill_preflight import _PREFLIGHT_SCHEMA
     from ouroboros.tools.skill_publish import _PUBLISH_SCHEMA
+    from ouroboros.tools.skill_source_tools import _schema
 
-    schemas = (_REVIEW_SCHEMA, _PREFLIGHT_SCHEMA, _EXEC_SCHEMA, _TOGGLE_SCHEMA, _PUBLISH_SCHEMA, _OWNER_ACTION_SCHEMA)
+    schemas = (_REVIEW_SCHEMA, _PREFLIGHT_SCHEMA, _EXEC_SCHEMA, _TOGGLE_SCHEMA, _PUBLISH_SCHEMA, _OWNER_ACTION_SCHEMA,
+               _schema("skill_update"))
     return {
         str(schema["name"]): str(schema["parameters"]["required"][0])
         for schema in schemas
@@ -244,7 +246,7 @@ def changed_skills_notice(drive_root: pathlib.Path, llm_trace: Dict[str, Any], c
 
 
 def skill_names_for_followup(llm_trace: Dict[str, Any]) -> List[str]:
-    """Subjects named by an attempted edit, review or toggle, not evidence of an effect."""
+    """Installed subjects of attempted edits, reviews, toggles or activation, not evidence of an effect."""
     calls = [call for call in llm_trace.get("tool_calls") or []
              if isinstance(call, dict) and str(call.get("tool") or "") in _SKILL_FOLLOWUP_TOOLS]
     return skill_names_touched_by_trace({"tool_calls": calls})
@@ -270,6 +272,17 @@ def skill_names_touched_by_trace(llm_trace: Dict[str, Any]) -> List[str]:
             continue
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
         if tool in identity_keys:
+            if tool == "skill_review":
+                from ouroboros.skill_review import skill_review_reference_only
+                from ouroboros.tools.tool_resolution import BindingRefused
+
+                try:
+                    if args.get("candidate") is not None or skill_review_reference_only(**args):
+                        continue  # neither detached review nor record retrieval changes the installation
+                except BindingRefused:
+                    continue  # a rejected combination never selected installed files
+            if tool == "skill_update" and args.get("mode") != "activate":
+                continue
             named = str(args.get(identity_keys[tool]) or "").strip()
             if named and named not in names:
                 names.append(named)
@@ -371,6 +384,7 @@ def _skill_names_from_review_history(
     """The skills this root task reviewed, named by the review ledger's bounded hot index (one row per
     ``surface="skill"`` record, its skill in ``subject.skill``), never by full records or histories."""
     from ouroboros import review_ledger as ledger
+    from ouroboros.skill_candidate import is_candidate_review
 
     source_ref = {"kind": "review_ledger_index", "path": f"state/{ledger.LEDGER_SUBDIR}/{ledger.INDEX_NAME}",
                   "reader": "read_file"}
@@ -392,6 +406,8 @@ def _skill_names_from_review_history(
             if not cutoff or not rotated or cutoff <= rotated:
                 gaps.add("tail_bytes_truncated")
     for row in rows:
+        if is_candidate_review(row):
+            continue
         row_ts = str(row.get("ts") or "").replace("Z", "+00:00")
         if cutoff and row_ts and row_ts < cutoff:
             continue
@@ -419,6 +435,10 @@ def skill_readiness_for_execution(
     require_grants: bool = True,
     skills: Optional[List[Any]] = None,
 ) -> SkillReadiness:
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    if activation_blocks_setup(drive_root, skill.name):
+        return SkillReadiness(ready=False, blockers=["activation_unsettled"])
     blockers: List[str] = []
     agent_fixable: List[str] = []
     owner_action: List[str] = []
@@ -451,7 +471,7 @@ def skill_readiness_for_execution(
     from ouroboros.skill_loader import discover_skills, skill_conflict_status
 
     peers = skills if skills is not None else discover_skills(pathlib.Path(drive_root))
-    conflict = skill_conflict_status(skill, peers) or {}
+    conflict = skill_conflict_status(skill, peers, drive_root=drive_root) or {}
     if conflict:
         names = list(conflict.get("skills") or [])
         suffix = f":{','.join(names)}" if names else ""
@@ -482,26 +502,17 @@ def skill_readiness_for_execution(
             next_actions.append({"phase": "grants", "tool": "skill_owner_action", "reason": reason})
 
     try:
-        from ouroboros.marketplace.install_specs import install_specs_hash
-        from ouroboros.marketplace.isolated_deps import read_deps_state
         from ouroboros.skill_dependencies import (
-            auto_install_specs_for_skill,
             manual_install_specs_for_skill,
+            skill_deps_not_ready,
         )
 
-        auto_specs = auto_install_specs_for_skill(pathlib.Path(drive_root), skill)
-        if auto_specs:
-            deps_state = read_deps_state(pathlib.Path(drive_root), skill.name, skill.skill_dir)
-            deps_status = str(deps_state.get("status") or "pending")
-            if deps_status != "installed":
-                msg = f"deps_not_ready:{deps_status}"
-                blockers.append(msg)
-                agent_fixable.append(msg)
-                next_actions.append(dict(_DEPENDENCY_ACTION))
-            elif deps_state.get("specs_hash") != install_specs_hash(auto_specs):
-                blockers.append("deps_stale")
-                agent_fixable.append("deps_stale")
-                next_actions.append(dict(_DEPENDENCY_ACTION))
+        deps_status, reason = skill_deps_not_ready(pathlib.Path(drive_root), skill, strict=True)
+        if reason:
+            msg = "deps_stale" if reason == "fingerprint" else f"deps_not_ready:{deps_status}"
+            blockers.append(msg)
+            agent_fixable.append(msg)
+            next_actions.append(dict(_DEPENDENCY_ACTION))
         # G3 (capinv-447) third readiness state: manually-installed dependencies
         # are DISCLOSED, not silently dropped from the dependency list. They do
         # not hard-block (the owner may have installed them system-wide, and no

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
@@ -9,6 +10,7 @@ import queue
 import sys
 import types
 import typing
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -145,7 +147,8 @@ def test_unbound_identity_is_the_previous_formula_and_bound_identity_follows_the
     plain = mcp_client.normalize_server_config({"id": "files", "transport": "stdio", "command": "npx", "args": ["-y"]})
     fields = dataclasses.asdict(plain)
     for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
-                "task_session", "browser_policy", "skill", "skill_revision", "skill_settings", "skill_error"):
+                "task_session", "browser_policy", "skill", "skill_revision", "skill_settings", "skill_error",
+                "skill_installation"):
         fields.pop(key)
     assert mcp_catalog.identity(plain) == hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
     bound = mcp_client.normalize_server_config(_bound_row())
@@ -615,11 +618,23 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
         [*saved["MCP_SERVERS"], plain], settings=saved))
     assert cfg.skill_error == "" and {"fixture-value", "witness-secret-0123"} <= set(cfg.secret_values)
     assert "undeclared-secret-4567" not in cfg.secret_values and skill_mcp.bind_config(cfg) == cfg  # stable rebind
-    monkeypatch.setattr(mcp_client, "_stdio_with_diagnostics", lambda params, *_: params)
+
+    @asynccontextmanager
+    async def prepared(params, *_):
+        yield params
+
+    monkeypatch.setattr(mcp_client, "_stdio_with_diagnostics", prepared)
     host = {mcp_browser_guard.ADDRESS_ENV: "http://127.0.0.1:9/guard", "OUROBOROS_SKILL_STATE_DIR": "/elsewhere"}
-    params = mcp_client._transport_factory(cfg, host)
-    seen = json.loads(subprocess.check_output([params.command, *params.args], cwd=params.cwd, text=True,
-                                              env={**get_default_environment(), **params.env}))
+
+    async def opened(target, inspect=lambda params: params.env):
+        async with mcp_client._transport_factory(target, host) as params:
+            return inspect(params)
+
+    def run_fixture(params):
+        return json.loads(subprocess.check_output([params.command, *params.args], cwd=params.cwd, text=True,
+                                                  env={**get_default_environment(), **params.env}))
+
+    seen = asyncio.run(opened(cfg, run_fixture))
     assert seen == {
         "WITNESS_VALUE": "fixture-value", "WITNESS_SECRET": "witness-secret-0123", "UNDECLARED_SECRET": None,
         "ROW_VALUE": "row", "OWNER_PICK": "owner-secret-7890", "OUROBOROS_SKILL_NAME": "env_witness",
@@ -634,11 +649,10 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
                        lambda: types.SimpleNamespace(reviewed_node=lambda prepared=False: driver))
         pinned.delenv(node_runtime.PLAYWRIGHT_NODE_ENV, raising=False)
         pinned.delenv(node_runtime.SELECTED_DRIVER_NODE_ENV, raising=False)
-        assert mcp_client._transport_factory(unbound, host).env == {
+        assert asyncio.run(opened(unbound)) == {
             **plain, node_runtime.PLAYWRIGHT_NODE_ENV: driver, node_runtime.SELECTED_DRIVER_NODE_ENV: driver}
         pinned.setenv(node_runtime.PLAYWRIGHT_NODE_ENV, "/operator/node")
-        assert mcp_client._transport_factory(unbound, host).env == {
-            **plain, node_runtime.PLAYWRIGHT_NODE_ENV: "/operator/node"}
+        assert asyncio.run(opened(unbound)) == {**plain, node_runtime.PLAYWRIGHT_NODE_ENV: "/operator/node"}
     masked = _redact_error_text("echo witness-secret-0123 fixture-value owner-secret-7890 undeclared-secret-4567", cfg)
     assert not {"witness-secret-0123", "fixture-value", "owner-secret-7890"} & set(masked.split())
     assert "undeclared-secret-4567" in masked  # neither granted nor referenced: never sent, so never masked
@@ -668,18 +682,18 @@ def test_a_real_start_gets_its_skill_scripts_environment_and_nothing_undeclared(
     # A start racing the owner's toggle-off or an edit after binding starts nothing, here as under a managed domain.
     save_enabled(drive, loaded.name, False, actor="owner_ui")
     with pytest.raises(work_domain.WorkDomainRefused, match="MCP_SKILL_UNAVAILABLE.*skill_disabled") as refused:
-        mcp_client._transport_factory(rotated, host)
+        asyncio.run(opened(rotated))
     assert refused.value.mcp_unsent_joined is True  # refused before any transport: a proven no-send
     save_enabled(drive, loaded.name, True, actor="owner_ui")
     reviewed = (skill_dir / "server.cjs").read_text()
     (skill_dir / "server.cjs").write_text(reviewed + "// edited after the binding\n")
     with pytest.raises(work_domain.WorkDomainRefused, match="changed since it was bound"):
-        mcp_client._transport_factory(rotated, host)
+        asyncio.run(opened(rotated))
     (skill_dir / "server.cjs").write_text(reviewed)
     monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *_a: {
         "missing_keys": ["WITNESS_SECRET"], "granted_keys": ["WITNESS_VALUE"]})  # revoked since the binding
     with pytest.raises(work_domain.WorkDomainRefused, match="MCP_SKILL_UNAVAILABLE") as refused:
-        mcp_client._transport_factory(rotated, host)
+        asyncio.run(opened(rotated))
     assert refused.value.mcp_unsent_joined is True
 
 

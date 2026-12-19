@@ -16,6 +16,7 @@ import shutil
 import stat
 import uuid
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.force_remove import force_rmtree
@@ -100,7 +101,7 @@ class UninstallResult:
     ok: bool
     sanitized_name: str
     error: str = ""
-    code: str = ""  # ``still_connected`` while another program's settings may still run the skill
+    code: str = ""  # e.g. ``still_connected`` or ``activation_unsettled``
 
 
 @dataclass
@@ -340,6 +341,7 @@ def _has_repairable_clawhub_partial(drive_root: pathlib.Path, skill_name: str, t
             or (target / ".clawhub.json").is_file()):
         return False
     from ouroboros.skill_install_record import read_install_record, update_backup_path
+    from ouroboros.skill_identity import is_release_digest
 
     record = read_install_record(drive_root, skill_name) or {}
     if record.get("pending_update") or update_backup_path(drive_root, skill_name).exists():
@@ -347,6 +349,8 @@ def _has_repairable_clawhub_partial(drive_root: pathlib.Path, skill_name: str, t
     durable = read_provenance(drive_root, skill_name) or {}
     wanted = {"source": "clawhub", "slug": slug, "sanitized_name": skill_name, "version": version}
     sidecar = read_json_dict(target / ".clawhub.json") or {}
+    if is_release_digest(sidecar.get("local_replacement_digest")):
+        return False  # candidate activation retained the source identity; missing packages do not make it a partial download
     for marks in (sidecar, durable):
         if any(str(marks.get(key) or "") not in ("", str(value or "")) for key, value in wanted.items()):
             return False
@@ -605,6 +609,15 @@ def _landing_refusal(drive_root: pathlib.Path, name: str, target_dir: pathlib.Pa
     return None
 
 
+def _report_progress(callback: Optional[Callable[[str], None]], failure_message: str, stage: str) -> None:
+    """Report a stage without letting the progress observer interrupt the lifecycle."""
+    if callback is not None:
+        try:
+            callback(stage)
+        except Exception:
+            log.debug(failure_message, exc_info=True)
+
+
 def install_skill(
     drive_root: pathlib.Path,
     repo_dir: pathlib.Path,
@@ -634,12 +647,7 @@ def install_skill(
     must stay cheap/non-throwing.
     """
 
-    def _progress(stage: str) -> None:
-        if progress_callback is not None:
-            try:
-                progress_callback(stage)
-            except Exception:
-                log.debug("install_skill progress callback raised", exc_info=True)
+    _progress = partial(_report_progress, progress_callback, "install_skill progress callback raised")
     fail = lambda error, sanitized_name="", **kwargs: InstallResult(ok=False, sanitized_name=sanitized_name, error=error, **kwargs)
 
     _progress("Resolving registry…")
@@ -707,32 +715,36 @@ def install_skill(
         return fail(f"Adapter raised: {type(exc).__name__}: {exc}", summary=summary, archive=archive, staged=staged)
 
     package = {"summary": summary, "archive": archive, "staged": staged, "adapter": adapter_result}
-    if not adapter_result.ok:
+
+    def reject_package(error: str, **kwargs: Any) -> InstallResult:
         staged.cleanup()
-        return fail(
-            "Adapter rejected the package: " + "; ".join(adapter_result.blockers),
-            sanitized_name=adapter_result.sanitized_name,
-            **package,
-        )
+        return fail(error, sanitized_name=adapter_result.sanitized_name, **package, **kwargs)
+
+    if not adapter_result.ok:
+        return reject_package("Adapter rejected the package: " + "; ".join(adapter_result.blockers))
 
     _progress("Landing into data plane…")
     target_dir = _resolve_install_target(drive_root, staged, adapter_result, target_name_override)
     starter = bool((install_record or {}).get("starter_reset_id"))
     if refusal := _landing_refusal(drive_root, adapter_result.sanitized_name, target_dir, require_empty=starter):
-        staged.cleanup()
-        return fail(sanitized_name=adapter_result.sanitized_name, **refusal, **package)
+        return reject_package(**refusal)
+    from ouroboros.skill_install_record import (
+        ACTIVATION_UNSETTLED, activation_pending, keep_previous_payload, restore_update_snapshot,
+        retain_update_snapshot, update_backup_path,
+    )
     from ouroboros.skill_sources import source_key
     from ouroboros.skill_uninstall_state import starter_folder_uninstall_code
 
     landing_source = install_record.get("source") if starter else None
+    needs_activation_settlement = activation_pending(drive_root, adapter_result.sanitized_name)
+    if needs_activation_settlement and (not overwrite or starter):
+        return reject_package(ACTIVATION_UNSETTLED, error_code="activation_unsettled", error_status=409)
     if starter and (code := starter_folder_uninstall_code(
             drive_root, target_dir.parent.name, target_dir.name, str(install_record["starter_reset_id"]),
             source_key(landing_source) if isinstance(landing_source, dict) else None, entry=cleaned_slug)):
-        staged.cleanup()
         reason = ("The removed copy's registry is unknown. To install this skill, use Extensions › Skills."
                   if code == "uninstall_source_unknown" else "The owner uninstalled this skill; setup will skip it.")
-        return fail(reason, sanitized_name=adapter_result.sanitized_name, error_code=code,
-                    error_status=409, **package)
+        return reject_package(reason, error_code=code, error_status=409)
     auto_specs = list((adapter_result.provenance.get("install_specs") or {}).get("auto") or [])
     repair_partial_existing = False
     if not starter and target_dir.exists() and not overwrite and auto_specs:
@@ -764,8 +776,6 @@ def install_skill(
         repair_partial_existing = _has_repairable_clawhub_partial(
             drive_root, adapter_result.sanitized_name, target_dir, slug=cleaned_slug, route_url=route_url,
             version=target_version, sha256=archive.sha256, digest=expected_digest)
-    from ouroboros.skill_install_record import (
-        keep_previous_payload, restore_update_snapshot, retain_update_snapshot, update_backup_path)
 
     landed_record: Dict[str, Any] = {}
     rollback_snapshot = None
@@ -782,19 +792,20 @@ def install_skill(
                                                  slug=cleaned_slug, version=target_version, record=install_record,
                                                  route_url=route_url)
         if expected_digest and landed_record["release"]["digest"] != expected_digest:
-            staged.cleanup()
-            return fail("ClawHub now offers different bytes; look at the release again.",
-                        sanitized_name=adapter_result.sanitized_name, error_code="candidate_changed",
-                        error_status=409, candidate=landed_record["release"], **package)
-        if overwrite and not retain_update and not starter and update_backup_path(
-                drive_root, adapter_result.sanitized_name).exists() and (
-                refused := _settle_kept_update(drive_root, adapter_result.sanitized_name)):
-            staged.cleanup()
-            return refused  # an explicit replacement first ends the kept update of this name, as an update does
+            return reject_package("ClawHub now offers different bytes; look at the release again.",
+                                  error_code="candidate_changed", error_status=409, candidate=landed_record["release"])
+        if needs_activation_settlement or (overwrite and not retain_update and not starter and update_backup_path(
+                drive_root, adapter_result.sanitized_name).exists()):
+            if refused := _replacement_refusal(drive_root, adapter_result.sanitized_name):
+                staged.cleanup()
+                return refused
+        if needs_activation_settlement and (refusal := _landing_refusal(
+                drive_root, adapter_result.sanitized_name, target_dir)):
+            return reject_package(**refusal)
         if not starter and target_dir.exists() and not (overwrite or repair_partial_existing):
-            staged.cleanup()  # an occupied folder is declined before its snapshot touches the folder or its state
-            return fail(f"Could not land skill into data plane: Target {target_dir} already exists — use "
-                        "overwrite=True to replace", sanitized_name=adapter_result.sanitized_name, **package)
+            # Decline an occupied folder before taking a snapshot that could touch its files or state.
+            return reject_package(f"Could not land skill into data plane: Target {target_dir} already exists — use "
+                                  "overwrite=True to replace")
         rollback_snapshot = snapshot_payload_state(drive_root, adapter_result.sanitized_name, target_dir,
                                                    include_state_provenance=True)
         if starter:
@@ -805,10 +816,8 @@ def install_skill(
                 rollback_snapshot = None  # exclusive publication failed; the current target belongs to someone else
                 if not isinstance(exc, FileExistsError):
                     raise
-                staged.cleanup()
-                return fail(f"The folder for {adapter_result.sanitized_name} is already taken.",
-                            sanitized_name=adapter_result.sanitized_name, error_code="name_taken",
-                            error_status=409, **package)
+                return reject_package(f"The folder for {adapter_result.sanitized_name} is already taken.",
+                                      error_code="name_taken", error_status=409)
         else:
             if retain_update:
                 retain_update_snapshot(rollback_snapshot, landed_record)
@@ -984,19 +993,14 @@ def _packages_after_review(drive_root: pathlib.Path, name: str, target_dir: path
     return ("pending_review" if status == "not_admitted" else status), error, {}
 
 
-def _settle_kept_update(drive_root: pathlib.Path, name: str) -> Optional[InstallResult]:
-    """An explicit replacement first ends the kept update of ``name`` (``settle_before_replacement``); the refusal."""
-    from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
-    from ouroboros.skill_install_record import settle_pending_update
+def _replacement_refusal(drive_root: pathlib.Path, name: str) -> Optional[InstallResult]:
+    """Project the shared replacement door's refusal onto marketplace's result type."""
+    from ouroboros.skill_install_record import SkillInstallError, settle_before_replacement
 
-    with _lifecycle_lock_for(name):
-        if refusal := realtime_load_refusal(name):
-            return InstallResult(False, name, error="A live call is using this skill; retry after it ends.",
-                                 error_code=refusal, error_status=409)
-        settlement = settle_pending_update(drive_root, name, force=True)
-    if settlement.get("status") == "restore_failed":
-        return InstallResult(False, name, error="The previous update could not be restored; its evidence was kept.",
-                             error_code="restore_failed", error_status=409)
+    try:
+        settle_before_replacement(drive_root, name)
+    except SkillInstallError as exc:
+        return InstallResult(False, name, error=str(exc), error_code=exc.code, error_status=exc.status)
     return None
 
 
@@ -1061,6 +1065,7 @@ def uninstall_skill(
     required ``.clawhub.json`` sidecar proving marketplace ownership.
     """
     from ouroboros.deployment_extensions import change_refusal
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending
     from ouroboros.skill_loader import _sanitize_skill_name
 
     if managed := change_refusal(sanitized_name, "uninstall"):  # before the unload and the removal
@@ -1080,6 +1085,8 @@ def uninstall_skill(
             "invalid sanitized_name — must round-trip through _sanitize_skill_name and contain no path separators",
         )
 
+    if activation_pending(drive_root, cleaned):
+        return UninstallResult(False, sanitized_name, ACTIVATION_UNSETTLED, "activation_unsettled")
     root = _clawhub_skills_root(drive_root).resolve()
     target = (root / cleaned).resolve()
     try:
@@ -1165,18 +1172,22 @@ def update_skill(
     replace the old ones. ``auto_review=False`` leaves the review to the caller. ``registry_url``
     (the record's source ``url``) is passed to the reinstall as its registry origin."""
     from ouroboros.deployment_extensions import change_refusal
+    from ouroboros.skill_install_record import (
+        activation_pending, install_basis_fields, read_install_record, settle_pending_update,
+    )
     from ouroboros.skill_loader import _skill_location_conflict_error
 
     if managed := change_refusal(sanitized_name, "update"):  # before any download, snapshot or landing
         return InstallResult(False, sanitized_name, error=managed, error_code="managed_by_deployment", error_status=403)
+    if activation_pending(drive_root, sanitized_name) and (refused := _replacement_refusal(drive_root, sanitized_name)):
+        return refused  # only then read the installed provenance the interrupted landing may have replaced
     expected_target = _clawhub_skills_root(drive_root) / sanitized_name
-    identity_error = _skill_location_conflict_error(
+    if identity_error := _skill_location_conflict_error(
         drive_root,
         name=sanitized_name,
         location="clawhub",
         target_dir=expected_target,
-    )
-    if identity_error:
+    ):
         return InstallResult(
             False,
             sanitized_name,
@@ -1184,12 +1195,7 @@ def update_skill(
         )
     record = read_provenance(drive_root, sanitized_name)
 
-    def _progress(stage: str) -> None:
-        if progress_callback is not None:
-            try:
-                progress_callback(stage)
-            except Exception:
-                log.debug("update_skill progress callback raised", exc_info=True)
+    _progress = partial(_report_progress, progress_callback, "update_skill progress callback raised")
 
     if not record:
         return InstallResult(
@@ -1200,10 +1206,9 @@ def update_skill(
     slug = str(record.get("slug") or "").strip()
     if not slug:
         return InstallResult(False, sanitized_name, error="provenance is missing slug")
-    from ouroboros.skill_install_record import read_install_record, settle_pending_update
     from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
 
-    if refused := _settle_kept_update(drive_root, sanitized_name):
+    if refused := _replacement_refusal(drive_root, sanitized_name):
         return refused
 
     previous = read_install_record(drive_root, sanitized_name) or {}
@@ -1220,8 +1225,6 @@ def update_skill(
 
         row = next((r for r in load_sources() if r["id"] == carried["source"].get("id")), None)
         carried["basis"] = row["trust"] if row else str(previous.get("basis") or "review")
-    from ouroboros.skill_install_record import install_basis_fields
-
     try:
         carried.update(install_basis_fields(str(carried.get("basis") or "review"), **(acceptance_options or {})))
     except ValueError as exc:

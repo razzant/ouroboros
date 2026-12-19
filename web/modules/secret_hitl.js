@@ -158,6 +158,7 @@ const ALLOW_REASON = {
     installation_changed: ['secret.allow_reason_installation', 'it is not the installation the form showed'],
     installation_ended: ['secret.allow_reason_ended', 'the installation it was for ended'],
     update_rolled_back: ['secret.allow_reason_rolled_back', 'the update was rolled back'],
+    activation_unsettled: ['secret.allow_reason_activation_unsettled', 'its replacement had not settled. Try granting access in Skills after the replacement finishes or is rolled back'],
     not_started: ['secret.allow_reason_not_started', 'its grant step did not start'],
 };
 const ENABLE_REASON = {

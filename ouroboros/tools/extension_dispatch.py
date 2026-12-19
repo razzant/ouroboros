@@ -463,18 +463,21 @@ def _dispatch_extension_tool_result(
 
 
 def _replaced_since_bound(name: str, ext_tool: Dict[str, Any]) -> bool:
-    """Whether an out-of-process descriptor's payload is no longer the live one.
+    """Whether an out-of-process descriptor's payload or proven install is no longer the live one.
 
     Its child loads the live payload, which the liveness read just matched to the live publication, so the bound
-    descriptor's declaration describes that code only while both name one payload. In process, the bound handler
-    itself runs and needs no such check."""
+    descriptor's declaration describes that code only while both name the same payload and any proven installation.
+    In process, the bound handler itself runs and needs no such check."""
     try:
         from ouroboros.extension_loader import get_tool as _ext_get_tool
+        from ouroboros.tool_effects import bound_tool_installation
 
         live = _ext_get_tool(name) or {}
     except Exception:
         return True
-    return str(live.get("content_hash") or "") != str(ext_tool.get("content_hash") or "")
+    installation = bound_tool_installation(ext_tool)
+    return (str(live.get("content_hash") or "") != str(ext_tool.get("content_hash") or "")
+            or bool(installation and installation != bound_tool_installation(live)))
 
 
 def _dispatch_extension_tool_untagged(
@@ -504,6 +507,11 @@ def _dispatch_extension_tool_untagged(
     if skill_name and callable(_ext_is_live) and not _ext_is_live(skill_name, capability_root, repo_path=repo_path):
         if callable(_ext_unload):
             _ext_unload(skill_name)
+            if ext_tool.get("extension_generation"):
+                from ouroboros.extension_reconcile_queue import remember_activation_deferral
+
+                # A rename and rollback can both finish before the next dispatch probe, leaving the same generation.
+                remember_activation_deferral(capability_root, skill_name)
         text = f"⚠️ TOOL_ERROR ({name}): extension {skill_name!r} is not allowed to dispatch right now."
         return _extension_result("unavailable", "EXTENSION_UNAVAILABLE", text)
     if ext_tool.get("out_of_process") and _replaced_since_bound(name, ext_tool):
@@ -566,7 +574,7 @@ def _dispatch_extension_tool_untagged(
         try:
             from ouroboros.extension_process_runner import (
                 ARG_ERROR,
-                PAYLOAD_REPLACED,
+                _INTERACTION_REFUSALS,
                 ExtensionProcessError,
                 dispatch_extension_tool_subprocess,
                 extension_child_was_spawned,
@@ -588,9 +596,11 @@ def _dispatch_extension_tool_untagged(
                     "error", "TOOL_ARG_ERROR", text, dispatched=extension_child_was_spawned(exc))))
             text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             timed_out = kind == "timeout"
-            # The child refused a payload other than the bound one before any handler ran (typed, retryable).
-            status, code = {"timeout": ("timeout", "EXTENSION_TIMEOUT"),
-                            PAYLOAD_REPLACED: ("unavailable", "EXTENSION_UNAVAILABLE")}.get(kind, ("error", "EXTENSION_ERROR"))
+            # A child admission refusal precedes invoking the bound handler.
+            if kind in _INTERACTION_REFUSALS:
+                status, code = "unavailable", "EXTENSION_UNAVAILABLE"
+            else:
+                status, code = ("timeout", "EXTENSION_TIMEOUT") if timed_out else ("error", "EXTENSION_ERROR")
             return _keep_override(_refused_failure(ctx, handoff, _extension_result(
                 status,
                 code,

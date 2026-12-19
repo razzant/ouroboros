@@ -41,7 +41,8 @@ from ouroboros.contracts.plugin_api import (
 )
 from ouroboros.event_bus import VALID_TOPICS as VALID_EVENT_TOPICS, get_global_event_bus
 from ouroboros.deployment_extensions import discloses_failure
-from ouroboros.extension_companion import companion_spawn_env, CompanionDescriptor, get_global_supervisor, is_server_process
+from ouroboros.extension_companion import (CompanionDescriptor, CompanionLaunchDeferred, companion_launch_scope,
+                                           companion_spawn_env, get_global_supervisor, is_server_process)
 from ouroboros.extension_isolated_deps import (
     async_isolated_site_dirs_scope,
     isolated_site_dirs_scope,
@@ -153,7 +154,8 @@ class SkillTokenHashUnavailableError(ExtensionRegistrationError):
     computed and no previously issued token exists to reuse."""
 
 
-def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Optional[pathlib.Path]) -> str:
+def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Optional[pathlib.Path], *,
+                     verified_hash: str = "") -> str:
     """Read or rotate the per-skill Host Service token, bound to the content hash.
 
     Shared by the in-process PluginAPI (``get_skill_token``), the out-of-process
@@ -169,8 +171,8 @@ def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Option
     token_path = pathlib.Path(state_dir) / AUTH_TOKEN_FILENAME
     payload = read_json_dict(token_path) or {}
     token = str(payload.get("token") or "")
-    content_hash = ""
-    if skill_dir is not None:
+    content_hash = verified_hash
+    if skill_dir is not None and not content_hash:
         try:
             content_hash = compute_content_hash(pathlib.Path(skill_dir))
         except Exception as exc:
@@ -1010,7 +1012,8 @@ class PluginAPIImpl:
         import_root: Optional[str] = None,
         module: Any = None,
         require_live_generation: Optional[str] = None,
-    ) -> None:
+        repo_path: str | None = None, runtime_identity: str = "",
+    ) -> list[str]:
         """Atomically publish the staged registration snapshot (ABI-9).
 
         validate -> SWAP -> attach under ONE registry-lock hold. The definitive
@@ -1035,8 +1038,7 @@ class PluginAPIImpl:
         vanished bundle or a different generation raises a typed
         ``ExtensionStaleRecoveryError`` before any mutation (the whole companion
         env included — state dir, auth token and settings-derived values
-        materialize into the staged descriptors only in the post-swap attach
-        below, never during the purely computational descriptor build), and
+        materialize only at the post-swap start, never during descriptor build), and
         recovery never creates a bundle, so a completed unload/reload cannot be
         resurrected.
 
@@ -1085,6 +1087,7 @@ class PluginAPIImpl:
                 bundle.installation = installation or ""
             if import_root is not None or content_hash is not None:
                 bundle.import_root = import_root
+                bundle.runtime_identity = runtime_identity or (pathlib.Path(import_root).name if import_root else "")
             bundle.plugin_api_generation = self._plugin_api_generation
             if self._loaded_skill is not None:
                 bundle.loaded_skill = self._loaded_skill
@@ -1142,22 +1145,6 @@ class PluginAPIImpl:
             # PROCESSES, which start after the lock is released (below).
             companion_spawns = list(staged.companion_spawns)
             try:
-                if companion_spawns:
-                    # The env and the auth token materialize only HERE, after
-                    # the generation fence admitted this publication (a mint
-                    # during descriptor build would let a stale recovery rotate
-                    # auth_token.json before its typed refusal); the pre-fence
-                    # build is pure — see ``extension_companion.companion_spawn_env``.
-                    self._state_dir.mkdir(parents=True, exist_ok=True)
-                    token = mint_skill_token(self._state_dir, self._skill, self._skill_dir)
-                    for spawn in staged.companion_spawns:
-                        spawn.descriptor.skill_dir = bundle.skill_dir
-                        spawn.descriptor.env.clear()
-                        spawn.descriptor.env.update(companion_spawn_env(
-                            spawn.spec, token, env_allow=self._env_allow, granted_upper=self._granted_upper,
-                            skill=self._skill, skill_dir=self._skill_dir, state_dir=self._state_dir,
-                            drive_root=self._drive_root,
-                        ))
                 bus = get_global_event_bus()
                 for sub in staged.event_subscriptions:
                     bus.subscribe(self._skill, sub.topic, sub.handler, sub_id=sub.sub_id)
@@ -1184,14 +1171,25 @@ class PluginAPIImpl:
         # a spawn under it stalled the whole surface (the Telegram wedge). The
         # names are already on the bundle, so a start failure routes to the
         # same dispose+unload path as a mid-attach failure.
+        started = []
         for spawn in companion_spawns:
             try:
+                spawn.descriptor.skill_dir = bundle.skill_dir
+                build_env = functools.partial(self._companion_env, spawn.spec)
+                if self._loaded_skill is None:
+                    spawn.descriptor.env = build_env(self._granted_upper)
+                else:
+                    spawn.descriptor.launch_scope = companion_launch_scope(self, bundle, build_env, repo_path)
                 if not companion_supervisor.start(spawn.descriptor):  # workers did not stage a spawn
                     raise ExtensionRegistrationError(f"companion {spawn.descriptor.name!r} start was declined")
+                started.append(spawn.name)
+            except CompanionLaunchDeferred:
+                continue  # queued for re-observation; this is not a failed attach
             except Exception:
                 log.warning("extension %s companion %s failed to start; disposed through "
                             "the standard unload path", self._skill, spawn.descriptor.name, exc_info=discloses_failure(self._skill))
                 raise
+        return started
 
     def _close_runtime_access(self) -> None:
         with _lock:
@@ -1315,13 +1313,28 @@ class PluginAPIImpl:
         if not self._published_and_open():
             return "access_closed", frozenset()
         from ouroboros.extension_liveness import runtime_state_for_skill_name
+        from ouroboros.skill_install_record import activation_blocks_setup
 
+        if activation_blocks_setup(self._drive_root, self._skill):
+            return "not_desired", frozenset()
         state = runtime_state_for_skill_name(self._skill, self._drive_root)
         if not state.get("desired_live"):
             reason = str(state.get("reason") or "")
             return (reason if reason in {"disabled", "missing_grants"} else "not_desired"), frozenset()
+        if not state.get("loaded_matches_current"):
+            return "not_desired", frozenset()
         granted = {str(key).strip().upper() for key in (state.get("grant_status") or {}).get("granted_keys") or []}
         return "", frozenset(self._granted_upper & granted)  # a revoked grant is gone at once; nothing is widened
+
+    def _companion_env(self, spec, granted, *, spawn=True):
+        settings = skill_settings(self._settings_reader, strict=True)
+        # Settings comparison is read-only. Token minting belongs to the held launch of an admitted publication.
+        digest = self._loaded_skill.content_hash if self._loaded_skill is not None else ""
+        token = mint_skill_token(self._state_dir, self._skill, self._skill_dir, verified_hash=digest) if spawn else ""
+        return companion_spawn_env(
+            spec, token, env_allow=self._env_allow, granted_upper=granted,
+            skill=self._skill, skill_dir=self._skill_dir, state_dir=self._state_dir, settings=settings,
+            drive_root=self._drive_root)
 
     def refresh_companion_process(self, name: str, expected: Optional[Mapping[str, Any]] = None, *,
                                   only_if_differs: bool = False) -> str:
@@ -1376,12 +1389,7 @@ class PluginAPIImpl:
                 return admitted["refusal"]
 
         def build_env() -> Dict[str, str]:
-            settings = skill_settings(self._settings_reader, strict=True)
-            token = mint_skill_token(self._state_dir, self._skill, self._skill_dir)
-            return companion_spawn_env(
-                spec, token, env_allow=self._env_allow, granted_upper=admitted["granted"],
-                skill=self._skill, skill_dir=self._skill_dir, state_dir=self._state_dir, settings=settings,
-                drive_root=self._drive_root)
+            return self._companion_env(spec, admitted["granted"], spawn=self._loaded_skill is None)
 
         try:
             outcome = supervisor.refresh(self._skill, clean_name, build_env, compare_keys=compare_keys,

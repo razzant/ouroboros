@@ -122,7 +122,7 @@ One pool, many subjects:
 | the body's live worktree before a commit | `commit_reviewed(preflight_reviewer=…)` / `preflight_review(reviewer=…)` — the author | one enabled catalog row, same two parts by delivery; informs, never gates |
 | any root's `index` / `worktree` / `base..head` | `review_change` — the mind, by judgment | same two parts under root's layer; `coupling_only` critics answer `[coupling]` (`review_ledger.seat_parts`) outside quorum |
 | an intention | `plan_task` | Plan Review Checklist; `ask='council'` (full pool) or `ask=[ids]`; body plan first ask names a marked row (reason when narrowed) |
-| a skill payload | `skill_review` | Skill Review Checklist; pool or named rows with reason |
+| an installed skill or staged replacement (§13) | `skill_review` | Skill Review Checklist; pool or named rows with reason |
 | a task result | `review_change(subject="result")` (mind, or host at Required delivery) | one result question (Required narrows with reason, host floor `chosen_by=host`); no coupling |
 | the running system | `/review` — `review_change(subject=system, surface=system)` | deep self-review report from one enabled row (default Main); no verdict |
 

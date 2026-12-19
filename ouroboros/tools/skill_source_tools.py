@@ -16,6 +16,8 @@ import time
 from typing import Any, Dict, List
 
 from ouroboros.reviewer_slot_config import PanelCompositionError
+from ouroboros.skill_candidate import CANDIDATE_SCHEMA
+from ouroboros.skill_review import CANDIDATE_REVIEW_REFERENCE_SCHEMA
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import truncate_review_artifact
@@ -425,13 +427,19 @@ def _handle_skill_install(ctx: ToolContext, id: str = "", reason: str = "", repl
 
 
 def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", digest: str = "", local_digest: str = "",
-                         check: str = "review", check_notes: str = "", reviewers: List[str] | None = None, reason: str = "", **_kw: Any) -> str:
+                         check: str = "", check_notes: str = "", reviewers: List[str] | None = None, reason: str = "",
+                         candidate: Any = None, review_reference: Any = None, **_kw: Any) -> str:
     from ouroboros.skill_source_install import SkillInstallError, run_in_lane, start_review, update_installed
 
     skill = str(name or "").strip()
+    if mode == "activate" or candidate is not None or review_reference is not None:
+        return _activate_reviewed(ctx, skill, mode, candidate, review_reference, digest=digest,
+                                  local_digest=local_digest, reason=reason,
+                                  mixed=bool(check or check_notes or reviewers is not None))
+    check = check or "review"
     if not skill or mode not in {"replace", "keep", "merge"}:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="⚠️ SKILL_UPDATE_ERROR: name and mode (replace, keep or merge) are required."))
+            text="⚠️ SKILL_UPDATE_ERROR: name and mode (replace, keep, merge or activate) are required."))
     drive = _drive(ctx)
     try:
         panel = _skill_panel(reviewers, reason) if check == "review" and mode != "keep" else None
@@ -457,6 +465,33 @@ def _handle_skill_update(ctx: ToolContext, name: str = "", mode: str = "", diges
     if result.get("needs_review"):
         start_review(drive, skill, digest=result.get("digest", ""), panel=panel, chosen_by="ouroboros", ctx=ctx,
                      expected_update=update)
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump(result)))
+
+
+def _activate_reviewed(ctx: ToolContext, skill: str, mode: str, candidate: Any, review_reference: Any, *,
+                       digest: Any, local_digest: Any, reason: Any, mixed: bool) -> str:
+    """mode='activate': land the replacement its settled candidate review judged, at no new review
+    (``skill_candidate_activation``); the installed copy stays until every check passes."""
+    from ouroboros.skill_candidate_activation import activate_candidate
+    from ouroboros.skill_source_install import SkillInstallError, run_in_lane
+
+    if mode != "activate" or not skill or candidate is None or review_reference is None or mixed:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "⚠️ SKILL_UPDATE_ERROR: activate takes name, candidate and the review_reference its candidate review "
+            "returned (digest, local_digest and reason optional), never check, check_notes or reviewers; replace, "
+            "keep and merge take neither candidate nor review_reference.")))
+    drive = _drive(ctx)
+    cyber = False if _cyber() and not _is_cyber(ctx) else None
+    try:
+        result = run_in_lane(drive, "update", skill, lambda: activate_candidate(
+            ctx, drive, skill, candidate, review_reference, digest=str(digest or ""),
+            local_digest=str(local_digest or ""), reason=str(reason or ""), cyber=cyber),
+            message=f"Ouroboros activates the reviewed replacement of {skill}",
+            chat_id=int(getattr(ctx, "current_chat_id", 0) or 0))
+    except SkillInstallError as exc:
+        status, code = ("blocked", "ACCESS_BLOCKED") if exc.code == "candidate_access" else ("error", "TOOL_ERROR")
+        return _publish_tool_result(ctx, ToolResult(status=status, code=code,
+            text="⚠️ SKILL_UPDATE_REFUSED: " + _dump(exc.payload())))
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=_dump(result)))
 
 
@@ -533,17 +568,22 @@ _SCHEMAS = {
     },
     "skill_update": {
         "description": (
-            "Update one installed skill to a release found by skill_search. Modes: replace replaces local edits "
-            "(the previous copy is kept as .previous), keep skips "
-            "this release, merge merges it into local changes. digest names the release you saw; local_digest "
-            "detects edits since you looked. From a review source the configured review decides (Cyber Pro: your own check)."
+            "Update one installed skill. For skill_search releases: replace local edits (keeps .previous), keep to skip, "
+            "or merge into local changes. Pin digest and local_digest to detect changes. Review sources use the configured "
+            "review (Cyber Pro: your own check). For a local replacement, activate with the same candidate and settled "
+            "skill_review review_reference; no new review. On failure, restored=true confirms rollback; "
+            "on restore_failed preserve the copies and journal for recovery."
         ),
         "properties": {
             "name": {"type": "string"},
-            "mode": {"type": "string", "enum": ["replace", "keep", "merge"]},
-            "reason": {"type": "string", "description": "Why these reviewers; required for a narrowed panel outside Cyber Pro."},
-            "digest": {"type": "string", "description": "The candidate release digest from skill_search."},
+            "mode": {"type": "string", "enum": ["replace", "keep", "merge", "activate"]},
+            "reason": {"type": "string", "description": "Why these reviewers; required for a narrowed panel outside "
+                                                         "Cyber Pro. activate: why it runs over the verdict, if it does."},
+            "digest": {"type": "string", "description": "The candidate release digest from skill_search "
+                                                         "(activate: the reviewed content_hash)."},
             "local_digest": {"type": "string", "description": "The installed copy's local_digest from skill_search."},
+            "candidate": CANDIDATE_SCHEMA,
+            "review_reference": CANDIDATE_REVIEW_REFERENCE_SCHEMA,
             **_CHECK_PROPERTIES,
         },
         "required": ["name", "mode"],

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
+import { fillFindingsOnOpen, installedSkillCardElement, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
+import { installCardDom } from './helpers/card_dom.js';
 
 test('skill card shows the current review round over the runner-bounded ten-row window', () => {
     const history = Array.from({ length: 10 }, (_, idx) => ({
@@ -70,6 +71,20 @@ test('a bounded history window names the exact omitted remainder in its label', 
     assert.match(html, /Review history \(10 of 24\)/);
 });
 
+for (const [hash, label] of [['old-files', 'Earlier files'], ['new-files', 'Last in-place review']]) {
+    test(`distinguish the replacement verdict from the installed job for ${hash}`, () => {
+        const job = { content_hash: hash, review_round: 2, review_status: 'clean', lifecycle_status: 'succeeded' };
+        const html = renderInstalledSkillCard({
+            name: 'alpha', type: 'instruction', version: '2.0.0', description: 'test', source: 'external', enabled: true,
+            content_hash: 'new-files', review_status: 'blockers', review_gate: { executable_review: false },
+            review_findings: [], permissions: [], grants: {}, skill_review: { current: job, history: [job] },
+        });
+        assert.match(html, /Review found problems; it doesn’t run until you decide\./);
+        assert.ok(html.includes(`${label} · Skill review round 2 — snapshot ${hash} (attempt 1) · clean</div>`));
+        assert.deepEqual(historyOutcomes(html), [{ line: 'clean', reason: null }]);
+    });
+}
+
 function reviewCard(skillReview) {
     return renderInstalledSkillCard({
         name: 'alpha', type: 'instruction', version: '1.0.0', description: 'test',
@@ -83,7 +98,7 @@ const REASON_ROW = '(?:<div class="skills-review-reason"( title="[^"]*")?>Reason
 // The current run reads as one meta line in Details (no bold title, no hover title on a long reason).
 
 function currentOutcome(html) {
-    const match = html.match(new RegExp(`<div class="skills-review-current">Skill review round [^<]*? · ([^<]*)</div>${REASON_ROW}`));
+    const match = html.match(new RegExp(`<div class="skills-review-current">Last in-place review · Skill review round [^<]*? · ([^<]*)</div>${REASON_ROW}`));
     assert.ok(match, 'current review line is rendered');
     return { line: match[1], reason: match[3] ?? null, title: match[2] ?? null };
 }
@@ -220,4 +235,93 @@ test('a recorded reason is escaped and bounded after the outcome it explains', (
     const record = html.slice(html.indexOf('skills-review-block'));
     assert.ok(record.indexOf(UNAVAILABLE_FAILED) < record.indexOf('ModuleNotFoundError'));
     assert.match(historyOutcomes(html)[0].reason, /…\[truncated\]$/);
+});
+
+// A card in the DOM double, ready to be patched the way a refresh patches it.
+function mountedReviewCard(t, skill) {
+    const dom = installCardDom();
+    t.after(() => dom.restore());
+    const card = installedSkillCardElement(dom.doc, skill, new Set(), new Set(), {}, {});
+    dom.doc.body.appendChild(card);
+    return { card, block: card.querySelector('.skills-review-block') };
+}
+
+const reviewRun = (extra = {}) => ({
+    job_id: 'job-2', content_hash: 'bytes-v2', group_id: 'manual:alpha', review_round: 3, snapshot_attempt: 1,
+    lifecycle_status: 'running', review_status: 'pending', status: 'running', source: 'tool', ...extra,
+});
+
+function reviewSkill(review, findings = []) {
+    return {
+        name: 'alpha', type: 'instruction', version: '1.0.0', description: 'Demo.', source: 'external', enabled: false,
+        content_hash: 'bytes-v2', review_status: 'pending', review_gate: { executable_review: false },
+        permissions: [], grants: {}, review_findings: findings, skill_review: review,
+    };
+}
+
+// The double reads one compound selector at a time, so the findings block is sought inside the review block.
+const findingsBlock = (block) => block.querySelector('[data-skill-findings="alpha"]');
+
+test('a recorded ending arriving for an older run rewrites the review block that shows it', (t) => {
+    const running = { job_id: 'job-1', content_hash: 'bytes-v1', group_id: 'manual:alpha', review_round: 2,
+        snapshot_attempt: 1, job_status: 'running', status: 'pending', source: 'tool' };
+    const ended = { ...running, snapshot_attempt: 2, job_status: 'succeeded', status: 'clean' };
+    const current = reviewRun();
+    const skill = reviewSkill({ current, history: [running, current], history_omitted: 0 });
+    const { card, block } = mountedReviewCard(t, skill);
+    assert.ok(block, 'Details carries the review block');
+    assert.match(block.textContent, /round 2 — snapshot bytes-v1 \(attempt 1\) · pending/);
+
+    // The same installed job, the same bytes, the same findings count: only the older run's recorded ending landed.
+    skill.skill_review = { current, history: [ended, current], history_omitted: 0 };
+    patchInstalledSkillEnrichment(card, skill, new Set(), new Set(), {}, {});
+
+    assert.equal(card.querySelector('.skills-review-block'), block, 'the block is patched in place, the card is not rebuilt');
+    assert.match(block.textContent, /round 2 — snapshot bytes-v1 \(attempt 2\) · clean/);
+    assert.doesNotMatch(block.textContent, /round 2 — snapshot bytes-v1 \(attempt 1\)/);
+});
+
+test('a reworded finding replaces the list the reader already opened', (t) => {
+    const current = reviewRun();
+    const skill = reviewSkill({ current, history: [current], history_omitted: 0 },
+        [{ verdict: 'blocker', item: 'Paths', reason: 'reads outside its own folder' }]);
+    const { card, block } = mountedReviewCard(t, skill);
+    const opened = findingsBlock(block);
+    assert.ok(opened, 'the findings block is drawn with its count');
+    opened.open = true;
+    assert.equal(fillFindingsOnOpen(opened, [skill]), true, 'the list is built from the row already in memory');
+    assert.match(opened.textContent, /reads outside its own folder/);
+
+    // One finding before and after, the same job and bytes: only the reviewer's words changed.
+    skill.review_findings = [{ verdict: 'blocker', item: 'Paths', reason: 'writes into the shared data root' }];
+    patchInstalledSkillEnrichment(card, skill, new Set(), new Set(), {}, {});
+
+    assert.doesNotMatch(block.textContent, /reads outside its own folder/, 'stale finding words do not survive the refresh');
+    const fresh = findingsBlock(block);
+    assert.equal(fresh, opened);
+    assert.equal(fresh.open, true, 'the reader can see the correction without reopening the list');
+    assert.equal(fillFindingsOnOpen(fresh, [skill]), false);
+    assert.match(fresh.textContent, /writes into the shared data root/);
+});
+
+test('a refresh that changes nothing the block shows keeps its open findings list and its nodes', (t) => {
+    const current = reviewRun();
+    const skill = reviewSkill({ current, history: [current], history_omitted: 0 },
+        [{ verdict: 'warning', item: 'Words', reason: 'says a secret out loud' }]);
+    const { card, block } = mountedReviewCard(t, skill);
+    const opened = findingsBlock(block);
+    opened.open = true;
+    assert.equal(fillFindingsOnOpen(opened, [skill]), true);
+    const row = opened.querySelector('li');
+
+    // A listing learned a new title for the skill: the heading follows, the review block keeps the reader's place.
+    skill.catalog_title = 'Renamed by its source';
+    patchInstalledSkillEnrichment(card, skill, new Set(), new Set(), {}, {});
+
+    assert.equal(card.querySelector('.skills-review-block'), block);
+    assert.equal(findingsBlock(block), opened, 'the opened disclosure keeps its identity');
+    assert.equal(opened.open, true);
+    assert.equal(opened.querySelector('li'), row, 'its built list is not rewritten');
+    assert.match(opened.textContent, /says a secret out loud/);
+    assert.match(card.querySelector('.skills-card-name').textContent, /Renamed by its source/);
 });

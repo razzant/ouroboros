@@ -566,19 +566,6 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
     return ""
 
 
-def skill_review_reference_only(*, review_reference=None, continue_seats=None, author_disposition="",
-                                author_rationale="", review_rebuttal=None, reviewers=None, reason=None, **_args) -> bool:
-    """Distinguish a free history read from a request for a new panel."""
-    if review_reference is None and continue_seats is None:
-        return False
-    if review_rebuttal is not None or reviewers is not None or reason is not None:
-        raise BindingRefused(ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "To read the recorded review at $0, pass review_reference alone with the skill name. "
-            "To request a new review with review_rebuttal, reviewers or reason, omit review_reference.")))
-    return review_reference is not None and continue_seats is None and not (
-        str(author_disposition or "").strip() or str(author_rationale or "").strip())
-
-
 def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, checked_entries=frozenset()) -> Any:
     """Build the one private physical-target carrier for a builtin call."""
 
@@ -594,13 +581,16 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
 
         return prepare_task_cost_cap(ctx, args)
     if name in _SKILL_LIFECYCLE_TARGET_TOOLS:
+        if name == "skill_review":
+            from ouroboros.skill_review import bind_skill_review
+
+            return bind_skill_review(ctx, args, bind=_registry().build_resolved_resource_binding)
         return _registry().build_resolved_resource_binding(
             ctx,
             root="skill_payload",
             operation="review",
             path=".",
             skill_name=str(args.get("skill") or ""),
-            review_reference_only=name == "skill_review" and skill_review_reference_only(**args),
         )
     if name in _PROCESS_TARGET_TOOLS or name == "verify_and_record":
         return _registry().build_resolved_resource_binding(

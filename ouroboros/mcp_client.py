@@ -134,6 +134,7 @@ class MCPServerConfig:
     skill_revision: str = ""
     skill_settings: str = ""  # digest of the granted settings its start receives (never their values)
     skill_error: str = ""
+    skill_installation: str = ""
 
     def has_auth(self) -> bool:
         return bool(self.auth_token.strip())
@@ -662,16 +663,14 @@ async def _http_with_guards(cfg: MCPServerConfig):
 def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] = None):
     if cfg.transport in ("streamable_http", "sse"):
         return _http_with_guards(cfg)
-    if cfg.transport == "stdio":
-        # Leaving env/cwd unset uses the SDK's small cross-platform default
-        # environment and its context-managed process shutdown sequence.
-        # The SDK merges a plain dict onto its defaults. Windows env names are
-        # case-insensitive: canonical names prevent a second Path/PATH entry.
-        from ouroboros.execution_domain import attached_launch
-        from ouroboros.node_runtime import forward_playwright_node
-        from ouroboros.process_scope import installation_scope_entries
-        from ouroboros.skill_mcp import work_start  # a skill-bound server: its skill's environment and work copy
+    if cfg.transport != "stdio":
+        raise RuntimeError(f"Unsupported transport: {cfg.transport!r}")
+    from ouroboros.execution_domain import attached_launch
+    from ouroboros.node_runtime import forward_playwright_node
+    from ouroboros.process_scope import installation_scope_entries
+    from ouroboros.skill_mcp import leased_stdio, work_start
 
+    def transport():  # Unset env/cwd keep SDK defaults; canonical Windows keys prevent a second Path/PATH entry.
         try:  # a managed domain runs the server in its pinned executor, never here
             argv, cwd, start_env = work_start(cfg, {**cfg.env, **(host_env or {})})
             launch = attached_launch(argv, cwd, start_env)
@@ -692,7 +691,7 @@ def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] 
                                         env={**installation_scope_entries(), **launch.env}) if launch is not None
                   else StdioServerParameters(command=argv[0], args=argv[1:], **selected))
         return _stdio_with_diagnostics(params, cfg, launch)  # every server's stderr: masked, bounded, kept for a failure
-    raise RuntimeError(f"Unsupported transport: {cfg.transport!r}")
+    return leased_stdio(cfg, transport) if cfg.skill else transport()
 
 
 @asynccontextmanager
@@ -1011,7 +1010,7 @@ class MCPManager:
                 self._tool_timeout_sec = 60
             self._configuration_errors = []
             from ouroboros.skill_mcp import bind_config  # a skill-bound row launches only what its skill derives now
-            new_configs = [bind_config(cfg) for cfg in parse_servers(
+            new_configs = [bind_config(cfg, previous=self.server_config(cfg.id)) for cfg in parse_servers(
                 settings.get("MCP_SERVERS"), settings=settings, errors=self._configuration_errors)]
             self._servers = {cfg.id: self._runtime_for(cfg) for cfg in new_configs}
             from ouroboros.mcp_task_session import retire_changed  # a changed or disabled server ends its sessions
@@ -1098,7 +1097,7 @@ class MCPManager:
                     {"id": rt.config.id, "detail": mcp_catalog.catalog_notice(rt)}
                     for rt in self._servers.values() if rt.config.enabled and (
                         not rt.catalog or not rt.catalog.get("complete") or rt.catalog["latest_attempt"].get("partial")
-                        or rt.last_error or rt.publication_error)]
+                        or rt.config.skill_error or rt.last_error or rt.publication_error)]
 
     # -- introspection ------------------------------------------------------
 
@@ -1130,7 +1129,7 @@ class MCPManager:
             return [{"id": rt.config.id, "last_error": ""} for rt in self._servers.values()
                     if rt.config.enabled and rt.catalog and rt.catalog["complete"] and not rt.catalog["items"]
                     and rt.catalog["latest_attempt"].get("ok") is True
-                    and not rt.catalog["latest_attempt"].get("partial")]
+                    and not rt.catalog["latest_attempt"].get("partial") and not rt.config.skill_error]
 
     def server_records(self) -> Dict[str, Any]:
         """Whether MCP is on, every configured server's ``(config, adopted envelope)`` and the Settings rows that do
@@ -1145,7 +1144,8 @@ class MCPManager:
         with self._lock:
             return {rt.config.id: {"name": rt.config.name, "schemas_at_start": rt.config.schemas_at_start,
                                    "transport": rt.config.transport, "task_session": rt.config.task_session,
-                                   "instructions": _redact_error_text((rt.catalog or {}).get("instructions", ""), rt.config)}
+                                   "instructions": "" if rt.config.skill_error else _redact_error_text(
+                                       (rt.catalog or {}).get("instructions", ""), rt.config)}
                     for rt in self._servers.values() if self._enabled and rt.config.enabled}
 
     def list_tools_for_registry(self) -> List[Dict[str, Any]]:
@@ -1156,7 +1156,7 @@ class MCPManager:
             results: List[Dict[str, Any]] = []
             for runtime in self._servers.values():
                 cfg = runtime.config
-                if not cfg.enabled:
+                if not cfg.enabled or cfg.skill_error:
                     continue
                 allowed = set() if mode_has_unrestricted_agency(get_runtime_mode()) else set(cfg.allowed_tools)
                 for tool in runtime.tools:
@@ -1348,11 +1348,7 @@ class MCPManager:
         from ouroboros.skill_mcp import bind_config
         cfg = bind_config(cfg)
         if cfg.skill_error:
-            return {
-                "ok": False,
-                "code": "MCP_SKILL_UNAVAILABLE",
-                "error": cfg.skill_error,
-            }
+            return {"ok": False, "code": "MCP_SKILL_UNAVAILABLE", "error": cfg.skill_error}
         timeout = self._tool_timeout_sec
         try:
             with mcp_oauth.drafting():  # the draft never replaces a saved server's sign-in
@@ -1425,7 +1421,7 @@ class MCPManager:
 
         with self._lock:
             runtime = self._servers.get(cfg.id) if self._enabled else None
-            if runtime is None or session_identity(runtime.config) != session_identity(cfg):
+            if runtime is None or runtime.config.skill_error or session_identity(runtime.config) != session_identity(cfg):
                 return False
             if register is not None:
                 register()

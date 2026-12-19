@@ -23,10 +23,10 @@ from ouroboros.skill_dependencies import skill_deps_not_ready
 from ouroboros.skill_install_record import read_install_record
 from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state
 from ouroboros.skill_review import SkillReviewOutcome
+from tests._clawhub_install import _patch_clawhub_install_pipeline
 from tests._shared import current_python_env
 from tests.test_marketplace_api import (
     _BodyRequest,
-    _patch_clawhub_install_pipeline,
     _run_lifecycle_inline,
     _stub_marketplace_roots,
 )

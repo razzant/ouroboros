@@ -16,7 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_OWNER_STATE_FILENAMES,
-    is_skill_owner_state_target as _is_skill_owner_state_target,
+    is_skill_owner_state_read_blocked,
+    is_skill_owner_state_target as _is_skill_owner_state_target,  # noqa: F401 (core re-export)
 )
 from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path
 from ouroboros.project_facts import filter_out_project_store as _filter_out_project_store
@@ -42,6 +43,7 @@ log = logging.getLogger(__name__)
 
 
 _SKILL_OWNER_STATE_FILENAMES = SKILL_OWNER_STATE_FILENAMES
+_OWNER_STATE_READ_REFUSAL = "⚠️ DATA_READ_BLOCKED: skill owner state is not readable through generic data tools."
 
 
 def _skill_owner_state_read_allowed(ctx: ToolContext) -> bool:
@@ -75,9 +77,8 @@ def _runtime_data_read_check(ctx: ToolContext, *, listing: bool = False, root: s
                 continue
             if reason := _project_store_access_block(relative) or peer_state(given, target, root=data_root):
                 return str(reason)
-            if (owner_state_blocked and _is_skill_owner_state_target(target, data_root)
-                    and target.name.lower() != "review.json"):
-                return "⚠️ DATA_READ_BLOCKED: skill owner state is not readable through generic data tools."
+        if owner_state_blocked and is_skill_owner_state_read_blocked(target, roots):
+            return _OWNER_STATE_READ_REFUSAL
         return ""
 
     return check
@@ -666,7 +667,7 @@ def _data_read(
         else pathlib.Path(ctx.drive_root)
     )
     if (not _skill_owner_state_read_allowed(ctx)
-            and _is_skill_owner_state_target(target, state_root) and target.name.lower() != "review.json"):
+            and is_skill_owner_state_read_blocked(target.resolve(strict=False), [state_root.resolve(strict=False)])):
         # Owner item A.20: this refusal was the one in the family that shipped WITHOUT
         # the warning marker, so the adapter read a policy denial as a successful read
         # and the model was handed the refusal as if it were file content. The marker
@@ -674,7 +675,7 @@ def _data_read(
         return _publish_tool_result(ctx, ToolResult(
             status="blocked",
             code="DATA_BLOCKED",
-            text="⚠️ DATA_READ_BLOCKED: skill owner state is not readable through generic data tools.",
+            text=_OWNER_STATE_READ_REFUSAL,
         ))
     try:
         content = _read_source_text(target, extent)

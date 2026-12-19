@@ -222,6 +222,10 @@ def ensure_skill_dependencies(drive_root: pathlib.Path, loaded: Any, *, progress
     the administrator's sentence (``deployment_extensions.dependency_refusal``).
     """
     try:
+        from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
+
+        if activation_blocks_setup(drive_root, loaded.name):
+            return "not_admitted", ACTIVATION_UNSETTLED
         from ouroboros.marketplace.install_specs import install_specs_hash
         from ouroboros.marketplace.isolated_deps import install_isolated_dependencies, read_deps_state, rebind_python_env
         from ouroboros.work_skill_payloads import deps_home

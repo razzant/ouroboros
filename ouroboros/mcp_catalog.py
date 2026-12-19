@@ -48,12 +48,12 @@ def identity(cfg: Any) -> str:
 
     Call-lifetime choices (``task_session``, ``browser_policy``) never change a listing:
     discovery starts its own process either way, so toggling them keeps the catalog. A
-    skill-bound server is identified by its skill, payload revision and the digest of the
-    settings its start receives (``skill_mcp.bind_config``): an accepted update or a
-    changed granted value is listed anew, while a relocated
-    runtime binary, the derived command and the refusal text are not part of it."""
+    skill-bound server is identified by its installation, payload revision and the digest of the
+    settings its start receives (``skill_mcp.bind_config``). A new installation or grant value
+    is listed anew; the derived command, runtime location and refusal text are not part of it."""
     fields = asdict(cfg)
-    derived = ("command", "args", "cwd") if fields.get("skill") else ("skill", "skill_revision", "skill_settings")
+    derived = (("command", "args", "cwd") if fields.get("skill")
+               else ("skill", "skill_revision", "skill_settings", "skill_installation"))
     for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
                 "task_session", "browser_policy", "skill_error", *derived):
         fields.pop(key, None)

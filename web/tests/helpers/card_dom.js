@@ -89,6 +89,7 @@ export class Element {
     removeAttribute(name) { this.attrs.delete(name); }
     toggleAttribute(name, force = !this.attrs.has(name)) { if (force) this.attrs.set(name, ''); else this.attrs.delete(name); return force; }
     get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+    get childElementCount() { return this.children.length; }
     get firstChild() { return this.childNodes[0] || null; }
     get firstElementChild() { return this.children[0] || null; }
     get nextSibling() { const list = this.parentNode?.childNodes || []; return list[list.indexOf(this) + 1] || null; }

@@ -271,10 +271,14 @@ def test_extension_dispatch_surfaces_disclose_once(kind, tmp_path, monkeypatch):
     repo_dir.mkdir()
     skill_dir = tmp_path / "skill"
     skill_dir.mkdir()
-    skill = SimpleNamespace(name="alpha", skill_dir=skill_dir)
+    skill = SimpleNamespace(name="alpha", skill_dir=skill_dir, content_hash="release")
     monkeypatch.setattr(extension_runner, "_skill_for_dispatch", lambda *_args, **_kwargs: skill)
     monkeypatch.setattr(extension_runner, "_base_env_for_skill", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(extension_runner, "_extension_has_model_credentials", lambda *_args: True)
+    monkeypatch.setattr("ouroboros.extension_registry_state.live_publication", lambda name: {
+        "generation": "generation", "content_hash": "release", "installation": "test-install"})
+    monkeypatch.setattr("ouroboros.skill_grant_follow.installation_token", lambda *_: "test-install")
+    publication = {"extension_generation": "generation", "content_hash": "release"}
 
     def fake_run(_payload, **kwargs):
         callback = kwargs["on_spawn"]
@@ -321,7 +325,7 @@ def test_extension_dispatch_surfaces_disclose_once(kind, tmp_path, monkeypatch):
         expected_source = "extension_tool:alpha:echo"
     elif kind == "route":
         response = extension_runner.dispatch_extension_route_subprocess(
-            {"skill": "alpha", "path": "/hello", "skills_repo_path": str(tmp_path)},
+            {"skill": "alpha", "path": "/hello", "skills_repo_path": str(tmp_path), **publication},
             {},
             drive_root=drive_root,
             repo_dir=repo_dir,
@@ -333,7 +337,7 @@ def test_extension_dispatch_surfaces_disclose_once(kind, tmp_path, monkeypatch):
         expected_source = "extension_route:alpha:/hello"
     else:
         extension_runner.dispatch_extension_ws_subprocess(
-            {"skill": "alpha", "type": "alpha.ping", "skills_repo_path": str(tmp_path)},
+            {"skill": "alpha", "type": "alpha.ping", "skills_repo_path": str(tmp_path), **publication},
             {},
             drive_root=drive_root,
             repo_dir=repo_dir,
@@ -611,6 +615,13 @@ def _isolate_companion_platform(monkeypatch, *, windows: bool, honours_kill: lis
     return spawned, jobs
 
 
+def _synthetic_spawn_env(settings_env):
+    """Only the settings-derived part of the spawn env is synthetic. As in ``companion_spawn_env``, each launch carries
+    the Host Service token minted for it; a was-live reconcile refreshes a companion that lacks the skill's current
+    token (``repair_host_service_bindings``)."""
+    return lambda _spec, token, **_kwargs: {**settings_env, "HOST_SERVICE_TOKEN": token}
+
+
 def _join_companion_monitors():
     for thread in threading.enumerate():
         if thread.name.startswith("companion-monitor-"):
@@ -711,7 +722,7 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
                                                 ledger=ledger)
     # Only the spawn env is synthetic (model-capable); the registration and rollback are real.
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
-                        lambda *_args, **_kwargs: {"OPENROUTER_API_KEY": "test-provider-key"})
+                        _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
     loaded, repo, drive_root = _prepare_extension(
         tmp_path, "unmetered", "def register(api):\n    api.register_companion_process('daemon')\n",
         permissions=["companion_process"],
@@ -794,7 +805,7 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
     spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, False, True],
                                                 ledger=ledger)
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
-                        lambda *_args, **_kwargs: {"OPENROUTER_API_KEY": "test-provider-key"})
+                        _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
     # Reconcile's health stamp and the journal's would run git through the patched spawn seam.
     for stamp in ("code_stamp", "fresh_code_stamp"):
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
@@ -818,7 +829,8 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
 
     try:
         assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root,
-                                               _force_in_process=True) is None
+                                               repo_path=str(repo_root), _force_in_process=True) is None
+        assert supervisor.snapshot()["restarted:daemon"]["pid"] == 20001
         assert reconcile() == "already_running"  # healthy counterpart
         known_good = listed()["last_known_good"]
         first_monitors = [t for t in threading.enumerate() if t.name.startswith("companion-monitor-")]
@@ -881,6 +893,8 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
         assert supervisor.snapshot() == {} and len(spawned) == 3
         assert jobs["closed"] == jobs["created"] == (["job-0", "job-1", "job-2"] if windows else [])
     finally:
+        # Withdraw restart ownership before forcing the synthetic exits, even if an early assertion fails.
+        supervisor.stop_skill(loaded.name)
         for proc in spawned:
             proc.exited.set()
         _join_companion_monitors()
@@ -905,7 +919,7 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
     clean_extension_runtime_state()
     spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
                                                 ledger={"down": False})
-    monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", _synthetic_spawn_env({}))
     for stamp in ("code_stamp", "fresh_code_stamp"):  # git would run through the patched spawn seam
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
     loaded, repo_root, drive_root = _prepare_extension(
@@ -923,7 +937,8 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
 
     try:
         assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root,
-                                               _force_in_process=True) is None
+                                               repo_path=str(repo_root), _force_in_process=True) is None
+        assert supervisor.snapshot()["switched:daemon"]["pid"] == 20001
         save_enabled(drive_root, loaded.name, False)
         state = extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
         waiting = {"daemon": "stop requested"}
@@ -949,6 +964,7 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
         assert supervisor.snapshot() == {} and len(spawned) == 1 and "retained_companions" not in listed()
         assert jobs["closed"] == jobs["created"] == (["job-0"] if windows else [])
     finally:
+        supervisor.stop_skill(loaded.name)
         for proc in spawned:
             proc.exited.set()
         _join_companion_monitors()

@@ -12,7 +12,7 @@ invocation before typing the result.
 
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 import asyncio
 import base64
@@ -41,6 +41,7 @@ from ouroboros.platform_layer import (
 )
 from ouroboros.process_containment import seconds_left
 from ouroboros.skill_loader import find_skill, grant_status_for_skill, skill_state_dir
+from ouroboros.tool_effects import bound_tool_installation
 from ouroboros.tools.process_facts import publish_process_facts
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
@@ -70,8 +71,11 @@ class ExtensionProcessError(RuntimeError):
         self.failure_kind = failure_kind
 
 
-# A tool call's child found another payload than the one its host bound (descriptor ``content_hash``); no handler ran.
+# The call found another reviewed payload or installation than the one its host bound; no handler ran.
 PAYLOAD_REPLACED = "payload_replaced"
+_BOUND_INTERACTIONS = {"route", "ws"}
+_INTERACTION_REFUSALS = (PAYLOAD_REPLACED, "activation_unsettled", "skill_replacement_in_progress",
+                         "live_coordination_unavailable")
 # Call-boundary argument mismatch before the extension handler body executes (classified as TOOL_ARG_ERROR).
 ARG_ERROR = "arg_error"
 
@@ -571,6 +575,8 @@ def _child_process(
         # The existing pre-spawn cleanup owns that partial file too.
         _write_private_bytes(input_path, _protocol_json(payload))
         from ouroboros.owner_pause import operation_start
+        if payload.get("mode") in _BOUND_INTERACTIONS and "extension_generation" in payload:
+            _interaction_publication(str(payload["skill_name"]), str(payload["extension_generation"]))
         confirmed = external_handoff("extension_process")
         with tracked_start() as publish, operation_start():
             proc = contained_popen(subprocess.Popen, cmd, **kwargs)  # noqa: S603 - argv is host-constructed
@@ -709,7 +715,7 @@ def _run_child(
                              skill_name=str(payload.get("skill_name") or ""))
         if result.get("ok") is not True:
             raw_kind = result.get("failure_kind")
-            kind = raw_kind if raw_kind in (PAYLOAD_REPLACED, ARG_ERROR) else "error"
+            kind = raw_kind if raw_kind == ARG_ERROR or raw_kind in _INTERACTION_REFUSALS else "error"
             raise ExtensionProcessError(str(result.get("error") or "extension child failed"), failure_kind=kind)
         return dict(result)
 
@@ -868,7 +874,6 @@ def catalog_extension_surfaces(skill: Any, *, drive_root: pathlib.Path, repo_dir
     reconcile, enable, reload) runs the child and replaces the record, which is how a registration reading past the key
     is run anew. Concurrent loads share one run. A run is recorded only when it loaded the key's bytes with Host Service
     access; a failed run leaves no earlier result to take, and a busy record or a load without identity runs its own."""
-    from contextlib import ExitStack, suppress
 
     from ouroboros.context_timing import counted
     from ouroboros.extension_import_staging import extension_cache_lock
@@ -962,6 +967,7 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
             "repo_dir": str(repo_dir),
             "skills_repo_path": str(ext_tool.get("skills_repo_path") or repo_dir),
             "content_hash": str(ext_tool.get("content_hash") or ""),
+            "installation": bound_tool_installation(ext_tool),
         },
         skill_dir=skill.skill_dir,
         drive_root=dispatch_drive_root,
@@ -986,9 +992,55 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
     return str(result["result"] or "")
 
 
-def dispatch_extension_route_subprocess(spec: Dict[str, Any], request_payload: Dict[str, Any], *, drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Response:
+def _interaction_publication(name: str, generation: str) -> Dict[str, str]:
+    from ouroboros.extension_registry_state import live_publication
+
+    live = live_publication(name)
+    if not live or not generation or live["generation"] != generation:
+        raise ExtensionProcessError(f"extension {name!r} changed after this call was bound; call it again",
+                                    failure_kind=PAYLOAD_REPLACED)
+    return live
+
+
+def _require_settled_interaction(drive_root: pathlib.Path, name: str) -> None:
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    if activation_blocks_setup(drive_root, name):
+        raise ExtensionProcessError(f"extension {name!r} activation is still settling; try again after it settles",
+                                    failure_kind="activation_unsettled")
+
+
+def _interaction_target(spec: Dict[str, Any], drive_root: pathlib.Path, repo_dir: pathlib.Path):
+    """Only the publication that supplied the descriptor may name the child's target."""
+    name, generation = str(spec.get("skill") or ""), str(spec.get("extension_generation") or "")
+    live = _interaction_publication(name, generation)
+    content_hash, installation = live["content_hash"], live["installation"]
+    runtime_identity = live["runtime_identity"] if not installation else ""
+    if not content_hash or not (installation or runtime_identity):
+        raise ExtensionProcessError(f"extension {name!r} publication has no proven payload and installation",
+                                    failure_kind=PAYLOAD_REPLACED)
+    _require_bound_payload(name, content_hash, spec.get("content_hash"))
+    _require_settled_interaction(drive_root, name)
     skills_repo_path = pathlib.Path(str(spec.get("skills_repo_path") or repo_dir))
-    skill = _skill_for_dispatch(str(spec.get("skill") or ""), pathlib.Path(drive_root), skills_repo_path)
+    skill = _skill_for_dispatch(name, drive_root, skills_repo_path)
+    _require_bound_installation(skill, drive_root, content_hash, installation, runtime_identity)
+    return skill, skills_repo_path, {"content_hash": content_hash, "installation": installation,
+                                    "runtime_identity": runtime_identity, "extension_generation": generation}
+
+
+def _interaction_refusal(name: str, exc: ExtensionProcessError) -> JSONResponse:
+    from ouroboros.deployment_extensions import failure_words
+
+    return JSONResponse({"error": failure_words(name, exc, typed=False), "code": exc.failure_kind}, status_code=409)
+
+
+def dispatch_extension_route_subprocess(spec: Dict[str, Any], request_payload: Dict[str, Any], *, drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Response:
+    try:
+        skill, skills_repo_path, binding = _interaction_target(spec, pathlib.Path(drive_root), repo_dir)
+    except ExtensionProcessError as exc:
+        if exc.failure_kind not in _INTERACTION_REFUSALS:
+            raise
+        return _interaction_refusal(str(spec.get("skill") or ""), exc)
     env = _base_env_for_skill(skill, pathlib.Path(drive_root), pathlib.Path(repo_dir))
     model_capable = _extension_has_model_credentials(skill, pathlib.Path(drive_root))
     dispatch_id = f"extension:route:{uuid.uuid4().hex}"
@@ -1005,6 +1057,7 @@ def dispatch_extension_route_subprocess(spec: Dict[str, Any], request_payload: D
             "drive_root": str(drive_root),
             "repo_dir": str(repo_dir),
             "skills_repo_path": str(skills_repo_path),
+            **binding,
         },
         skill_dir=skill.skill_dir,
         drive_root=pathlib.Path(drive_root),
@@ -1026,8 +1079,7 @@ def dispatch_extension_route_subprocess(spec: Dict[str, Any], request_payload: D
 
 
 def dispatch_extension_ws_subprocess(spec: Dict[str, Any], msg: Dict[str, Any], *, drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Any:
-    skills_repo_path = pathlib.Path(str(spec.get("skills_repo_path") or repo_dir))
-    skill = _skill_for_dispatch(str(spec.get("skill") or ""), pathlib.Path(drive_root), skills_repo_path)
+    skill, skills_repo_path, binding = _interaction_target(spec, pathlib.Path(drive_root), repo_dir)
     env = _base_env_for_skill(skill, pathlib.Path(drive_root), pathlib.Path(repo_dir))
     model_capable = _extension_has_model_credentials(skill, pathlib.Path(drive_root))
     dispatch_id = f"extension:ws:{uuid.uuid4().hex}"
@@ -1041,6 +1093,7 @@ def dispatch_extension_ws_subprocess(spec: Dict[str, Any], msg: Dict[str, Any], 
             "drive_root": str(drive_root),
             "repo_dir": str(repo_dir),
             "skills_repo_path": str(skills_repo_path),
+            **binding,
         },
         skill_dir=skill.skill_dir,
         drive_root=pathlib.Path(drive_root),
@@ -1067,8 +1120,37 @@ def _skill_for_dispatch(skill_name: str, drive_root: pathlib.Path, skills_repo_p
     return skill
 
 
-def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: pathlib.Path, skills_repo_path: pathlib.Path, *, operator_settings: dict | None = None, catalog_settings: dict | None = None, expected_content_hash: str = "") -> Any:
-    """Load the skill in this child; a bound tool call (``expected_content_hash``) loads only that payload."""
+def _require_bound_installation(skill, drive_root, content_hash, installation, runtime_identity):
+    _require_bound_payload(skill.name, content_hash, skill.content_hash)
+    if installation:
+        from ouroboros.skill_grant_follow import installation_token
+
+        _require_bound_payload(skill.name, installation, installation_token(drive_root, skill.name, skill.skill_dir))
+    if runtime_identity:
+        from ouroboros.extension_import_staging import extension_import_identity
+
+        _require_bound_payload(skill.name, runtime_identity, extension_import_identity(skill))
+
+
+@contextmanager
+def _child_import_lease(drive_root, name, payload, *, bound_interaction):
+    """Shared lease from discovery until the call, its response and unload end; lazy imports read this folder."""
+    from ouroboros.extension_registry_state import skill_use_lease
+
+    if bound_interaction and (not payload.get("extension_generation") or not payload.get("content_hash")
+                              or not (payload.get("installation") or payload.get("runtime_identity"))):
+        raise ExtensionProcessError(f"extension {name!r} call has no bound payload and installation",
+                                    failure_kind=PAYLOAD_REPLACED)
+    with skill_use_lease(drive_root, name) as refusal:
+        if refusal:
+            raise ExtensionProcessError(f"extension {name!r} could not acquire its installation for dispatch",
+                                        failure_kind=refusal)
+        _require_settled_interaction(drive_root, name)
+        yield
+
+
+def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: pathlib.Path, skills_repo_path: pathlib.Path, *, operator_settings: dict | None = None, catalog_settings: dict | None = None, expected_content_hash: str = "", expected_installation: str = "", expected_runtime_identity: str = "") -> Any:
+    """A bound call loads the reviewed bytes from the same installation."""
     from ouroboros.config import load_settings
     from ouroboros.extension_loader import load_extension
     from ouroboros.settings_integrity import settings_read_environ
@@ -1087,7 +1169,9 @@ def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: p
     skill = next((item for item in skills if item.name == skill_name), None)
     if skill is None:
         raise ExtensionProcessError(f"extension skill {skill_name!r} is missing")
-    _require_bound_payload(skill_name, expected_content_hash, skill.content_hash)  # nothing of a replacement imported
+    # Nothing of a replacement is imported before these checks.
+    _require_bound_installation(skill, drive_root, expected_content_hash, expected_installation,
+                                expected_runtime_identity)
     err = load_extension(
         skill,
         settings_reader,
@@ -1097,8 +1181,13 @@ def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: p
     )
     if err:
         raise ExtensionProcessError(err)
-    if expected_content_hash:  # the hash the load itself computed, review-gated and published, before any handler
-        _require_bound_payload(skill_name, expected_content_hash, _loaded_content_hash(skill_name))
+    if expected_content_hash or expected_installation or expected_runtime_identity:
+        from ouroboros.extension_registry_state import live_publication
+
+        published = live_publication(skill_name) or {}
+        _require_bound_payload(skill_name, expected_content_hash, published.get("content_hash"))
+        _require_bound_payload(skill_name, expected_installation, published.get("installation"))
+        _require_bound_payload(skill_name, expected_runtime_identity, published.get("runtime_identity"))
     return skill
 
 
@@ -1251,6 +1340,7 @@ async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root:
                       repo_dir: pathlib.Path, skill: Any, channel: Any) -> None:
     from ouroboros.extension_loader import list_routes
     from ouroboros.extension_isolated_deps import async_isolated_site_dirs_scope
+    from ouroboros.extension_registry_state import route_methods
     from ouroboros.skill_dependencies import auto_install_specs_for_skill
 
     channel.bind()
@@ -1258,6 +1348,10 @@ async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root:
     if not spec or not callable(spec.get("handler")):
         raise ExtensionProcessError(f"extension route {surface!r} is not registered")
     request = await _request_from_payload(request_payload, drive_root, repo_dir, channel.receive)
+    if request.method not in (allowed := route_methods(spec)):
+        await JSONResponse({"error": f"method {request.method} not allowed; allowed={sorted(allowed)}"},
+                           status_code=405)(request.scope, request.receive, channel.send)
+        return
     result = await _run_maybe_async(spec["handler"](request))
     if not isinstance(result, Response):
         result = JSONResponse(_json_safe(result)) if isinstance(result, (dict, list)) else Response(str(result))
@@ -1284,6 +1378,11 @@ def _child_failure(skill_name: str, exc: BaseException) -> Dict[str, Any]:
             **({"failure_kind": exc.failure_kind} if isinstance(exc, ExtensionProcessError) else {})}
 
 
+async def _send_route_load_refusal(channel, skill_name: str, exc: ExtensionProcessError) -> None:
+    channel.bind()
+    await _interaction_refusal(skill_name, exc)({"type": "http"}, channel.receive, channel.send)
+
+
 def _child_main(input_path: str) -> None:
     from ouroboros.extension_plugin_api import (
         await_stop_bound_call,
@@ -1304,11 +1403,26 @@ def _child_main(input_path: str) -> None:
         from ouroboros.extension_route_stream import ChildResponseChannel
         channel = ChildResponseChannel(skill_name)
     _bootstrap_quiet_child_crash_reporting()
+    # A catalog runs under its parent's lease (an activation writer's exclusive one); the rest hold their own.
+    lease = ExitStack()
     try:
-        skill = _load_child_extension(skill_name, drive_root, repo_dir, skills_repo_path,
-                                      operator_settings=payload.get("operator_settings"),
-                                      catalog_settings=payload.get("catalog_settings") if mode == "catalog" else None,
-                                      expected_content_hash=str(payload.get("content_hash") or "") if mode == "tool" else "")
+        try:
+            bound_interaction = mode in _BOUND_INTERACTIONS
+            if bound_interaction or mode == "tool":
+                lease.enter_context(_child_import_lease(drive_root, skill_name, payload,
+                                                        bound_interaction=bound_interaction))
+            skill = _load_child_extension(
+                skill_name, drive_root, repo_dir, skills_repo_path,
+                operator_settings=payload.get("operator_settings"),
+                catalog_settings=payload.get("catalog_settings") if mode == "catalog" else None,
+                expected_content_hash=str(payload.get("content_hash") or ""),
+                expected_installation=str(payload.get("installation") or ""),
+                expected_runtime_identity=str(payload.get("runtime_identity") or ""))
+        except ExtensionProcessError as exc:
+            if channel is None or exc.failure_kind not in _INTERACTION_REFUSALS:
+                raise
+            asyncio.run(_send_route_load_refusal(channel, skill_name, exc))
+            return
         if mode == "catalog":
             result = _surface_catalog(skill_name)
         elif mode == "tool":
@@ -1356,6 +1470,9 @@ def _child_main(input_path: str) -> None:
                     channel.error(exc)
                 except OSError:
                     pass
+        # Released before the end is reported, so a finished call never refuses the next activation.
+        with suppress(OSError):  # an unlock failure still closes the descriptor
+            lease.close()
         failures = take_child_ws_relay_failures()
         if channel is not None:
             try:

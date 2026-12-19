@@ -900,6 +900,7 @@ _ALLOW_REASON_WORDS = {
     "installation_ended": "the installation it was for ended", "not_admitted": "its files were not admitted yet",
     "unsupported": "this skill type receives no Settings keys", "not_requested": "its manifest no longer requested these keys",
     "consent_unrecorded": "the consent could not be recorded", "update_rolled_back": "the update was rolled back",
+    "activation_unsettled": "its activation is still settling; retry after it settles",
     "not_started": "the grant step did not start", "grant_unconfirmed": "the grant step gave no confirmed answer",
 }
 _ENABLE_REASON_WORDS = {
