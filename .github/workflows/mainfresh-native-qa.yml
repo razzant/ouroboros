@@ -1,0 +1,30 @@
+# Temporary carrier only. Install as .github/workflows/mainfresh-native-qa.yml.
+name: Main return in native WKWebView (temporary pair)
+'on':
+  push:
+    branches: ['qual/main-fresh-v5']
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qual/main-fresh-v5' && github.repository == 'razzant/ouroboros'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Compare the two content trees in one Aqua session
+        run: |
+          umask 077
+          python3 -IB .github/qualification/mainfresh/native/pair.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: mainfresh-native-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mainfresh-evidence/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 1
