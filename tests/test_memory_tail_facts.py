@@ -376,13 +376,19 @@ def test_after_the_index_is_lost_a_view_reads_live_until_the_job_refills_it(tmp_
     assert "memory_tail" not in maintenance.due(tmp_path)
 
 
-def test_each_focus_holds_in_its_one_capture_the_stored_rows_its_view_shows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("heads", [False, True], ids=["full", "heads"])
+def test_each_focus_holds_in_its_one_capture_the_stored_rows_its_view_shows(tmp_path, monkeypatch, heads):
     """A view with live rooms holds every stored row (their open rows); one without them, the terminal rows its
     pages link (presence, a child, a nanny's own room): the view it would read holding every row, with the
-    chronicle entered twice (activation and the capture), never again for a row the capture lacks."""
+    index entered twice (activation and the capture), never again to widen the snapshot. On the two-pass path,
+    a head counts at its original position; whole facts needed later have their own proof read."""
     from ouroboros import chronicle_store, memory_view as mv
+    from ouroboros.chronicle_heads import HeadPage
+    from ouroboros.platform_layer import kernel_file_locks_enforced
 
     rooms = shared.world(tmp_path)
+    if heads and not kernel_file_locks_enforced(ChronicleStore(tmp_path).lock_path):
+        pytest.skip("two-pass capture requires enforced kernel locks")
     assert _fill(tmp_path)["state"] == "done"
     writer = {"kind": "mind", "task_id": "t2", "focus": {"role": "root", "task_id": "t2"}}
     sealed = next(address for address, _meta, pos in mi.open_room_rows(tmp_path, "1") if pos == 11)
@@ -390,9 +396,12 @@ def test_each_focus_holds_in_its_one_capture_the_stored_rows_its_view_shows(tmp_
                                                  covers={"rows": [sealed["row_sha256"]], "stream_span": [11, 11]})
     assert page.ok, page  # its writer's later terminal row (16) stands under it
     held, init = [], chronicle_store._Snapshot.__init__
-    monkeypatch.setattr(chronicle_store._Snapshot, "__init__", lambda self, texts, scope, *memo, **kwargs:
-                        init(self, texts, scope, *memo, **kwargs)
-                        or held.append((scope, [row[0] for page in self.tail_pages for row in page.rows()])))
+
+    def observe(self, texts, scope, *memo, **kwargs):
+        init(self, texts, scope, *memo, **kwargs)
+        held.append((scope, self.tail_pages))
+
+    monkeypatch.setattr(chronicle_store._Snapshot, "__init__", observe)
     entered, index = [], ChronicleStore._index
     monkeypatch.setattr(ChronicleStore, "_index", lambda self: entered.append(1) or index(self))
     task, scoped = {"id": "turn0001", "chat_id": 1}, mv.capture
@@ -402,8 +411,13 @@ def test_each_focus_holds_in_its_one_capture_the_stored_rows_its_view_shows(tmp_
         monkeypatch.setattr(mv, "capture", scoped)
         held.clear()
         entered.clear()
-        view = mv.capture_memory_view(tmp_path, task, spec)
-        assert held == [(scope, list(range(10, 20)) if scope == "all" else [16])] and len(entered) == 2, role
+        view = mv.capture_memory_view(tmp_path, task, spec, heads=heads)
+        assert len(held) == 1 and len(entered) == 2, role
+        [(held_scope, pages)] = held
+        assert held_scope == scope and pages, role
+        assert all(isinstance(page, HeadPage) == (heads and scope == "all") for page in pages), role
+        positions = [row[0] for page in pages for row in page.facts()]
+        assert positions == (list(range(10, 20)) if scope == "all" else [16]), role
         monkeypatch.setattr(mv, "capture", lambda root, **_kwargs: chronicle_store.capture(root, tail="all"))
         assert mv.capture_memory_view(tmp_path, task, spec) == view, role
         assert any(entry.get("terminal_links") for entry in [*view.story, *(view.room or {}).get("under_parts", ())]
