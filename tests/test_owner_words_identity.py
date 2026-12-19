@@ -457,7 +457,7 @@ def test_a_selected_source_and_the_door_keep_their_own_identities_for_two_genera
 
 
 @pytest.mark.parametrize("carrier", ["verified-answer", "legacy-reading-only", "bound-snapshot-only",
-                                     "rival-binding", "rival-detail", "rebuilt-row"])
+                                     "rival-binding", "rival-detail", "rebuilt-row", "missing-kind"])
 def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monkeypatch, carrier):
     """Selection and Continue keep the bound question and comment; only an attested kind supplies a Safety cite."""
     from ouroboros.loop_messages import _initialize_owner_directives
@@ -500,6 +500,7 @@ def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monk
     emitted = []
     monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
                         lambda _ctx, event, **_kw: (emitted.append(event) or "test", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     assert control_routing._start_task(teller, "Check the chart legend", title="Legend", workspace="none",
                                        owner_source=owner_row_address(row)).startswith("OK: task")
     [event] = emitted
@@ -536,6 +537,10 @@ def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monk
     elif carrier == "rebuilt-row":
         held[owner_row_address(row)] = {**row, "_owner_corpus_rebuilt": True}
         kind = None
+    elif carrier == "missing-kind":
+        selected, *rest = metadata["owner_corpus"]
+        metadata["owner_corpus"] = [{k: v for k, v in selected.items() if k != "mail_kind"}, *rest]
+        kind = None
     _interrupted(drive, predecessor, chat_id=1, metadata=metadata, origin_message_ref=ref,
                  origin_message_text=comment, owner_mailbox={"read_complete": True, "rows": []}, held_owner_messages=held)
     for nonce in (NONCE, "press-0002-abcdef"):
@@ -556,6 +561,15 @@ def test_a_selected_late_quiz_comment_keeps_only_proven_mail_kind(tmp_path, monk
         assert seen.get("mail_kind") == kind
         assert locate_safety_quote(comment, continued)["kind"] == ("owner" if kind else "unconfirmed")
         assert locate_safety_quote(detail, continued)["kind"] == "quoted_context"
+        if carrier in {"verified-answer", "rival-binding", "rival-detail", "missing-kind"}:
+            ctx.current_chat_id = 1
+            emitted.clear()
+            assert control_routing._start_task(ctx, "Check the printed legend", title="Print", workspace="none").startswith("OK: task")
+            [inherited] = emitted
+            assert inherited["source_ref"] == ref
+            first = inherited["owner_corpus"][0]
+            assert (first["row_sha256"], first["content"], first["reply_to"]) == (ref["row_sha256"], comment, reading["reply_to"])
+            assert first.get("mail_kind") == kind
         predecessor = successor["id"]
         workers.PENDING.clear()
         write_task_result(drive, predecessor, "cancelled", result="interrupted",

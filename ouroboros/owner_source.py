@@ -533,7 +533,7 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
 
     The caller already validated the origin and identified the physical row, if any. This is a
     comparison of retained readings; it reads no history. The bound input proves the answer's facts;
-    its matching corpus copy keeps the question and option details. Neither a label nor an alias is proof.
+    its matching corpus copy keeps the question, option details and recorded kind. An absent kind stays absent.
     """
     from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, OWNER_PRESS, accepted_answer_stamp
     from ouroboros.owner_mailbox import KIND_OWNER_TEXT
@@ -586,7 +586,7 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
     return {"source": source, "content": words, "reply_to": target, "source_task_id": asker, "quiz_id": quiz, **stamp,
             **({"pressed": proved["pressed"]} if proved.get("pressed") else {}),
             **({"mail_kind": KIND_OWNER_TEXT} if bound and source == "owner_mailbox"
-               and KIND_OWNER_TEXT in (proved.get("mail_kind"), selected.get("mail_kind")) else {})}
+               and selected.get("mail_kind") == KIND_OWNER_TEXT else {})}
 
 
 def _valid_answered_quiz_block(row: Any) -> dict[str, Any]:

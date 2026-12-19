@@ -520,7 +520,7 @@ def _bound_origin_snapshot(root, task_id, metadata, origin_ref, gaps):
     return {**snapshot, "input": bound["source_input"]} if bound.get("source_ref") == origin_ref and bound.get("source_input") else snapshot
 
 
-def restore_original_opening(root, original, snapshot, held_messages, *, selected=None):
+def restore_original_opening(root, original, snapshot, held_messages, *, selected=None, carried_opening=False):
     """Restore the address, files and accepted reading. Return (has opening, address, physical row)
     so the current Place check can use this same read. A file placeholder contributes no words."""
     from ouroboros.chat_chain import format_address
@@ -549,9 +549,9 @@ def restore_original_opening(root, original, snapshot, held_messages, *, selecte
         item = retained_card_input(row, row.get("_owner_source_root") or root) if row else {}
         if row:
             address = owner_row_address(row)
-            if (ref.get("row_sha256") and item.get("quiz_id") and item["content"] == content
+            if (not carried_opening and ref.get("row_sha256") and item.get("quiz_id") and item["content"] == content
                     and (kind := verified_chat_mail_kind(row, item["source"], item, opening=True)) and owner_row(row)):
-                item["mail_kind"] = kind  # the exact inbound quiz comment, not a flat answer reading
+                item["mail_kind"] = kind  # a direct opening can take its kind from the exact inbound comment
             if not item and not original.get("reply_to") and (target := corpus_reply_target(root, row.get("reply_to"))):
                 original["reply_to"] = target
         typed = opening_input(None, root, retained=snapshot.get("input"))
@@ -565,6 +565,8 @@ def restore_original_opening(root, original, snapshot, held_messages, *, selecte
             elif typed.get("quiz_id") and (typed["quiz_id"], typed.get("source_task_id")) == (original.get("quiz_id"), original.get("source_task_id")):
                 for key, value in accepted_answer_stamp(typed, retained=True).items():
                     original.setdefault(key, value)
+        if carried_opening and (item.get("quiz_id") or original.get("quiz_id")):
+            original.pop("mail_kind", None)  # only the matched projection can supply the carried kind
         if (fields := opening_form_fields(original, item)) is not None:
             original.update(fields)
         elif item and (item["source"] != OWNER_CARD_INPUT or original.get("input_source") in (None, OWNER_CARD_INPUT)):
@@ -828,11 +830,11 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
         gaps.append("opening_owner_message_conflict")  # the producer never writes both
     snapshot = _bound_origin_snapshot(root, task_id, metadata, origin_ref, gaps)
     corpus, author = metadata.get("owner_corpus"), metadata.get("objective_author")
-    selected = (corpus[0] if not schedule and (original or {}).get("origin_message_ref") == origin_ref
-                and isinstance(corpus, list) and corpus and isinstance(author, dict)
-                and author.get("kind") in ("task", "continuation") else None)
+    carried_opening = isinstance(author, dict) and author.get("kind") in ("task", "continuation")
+    selected = (corpus[0] if carried_opening and not schedule and (original or {}).get("origin_message_ref") == origin_ref
+                and isinstance(corpus, list) and corpus else None)
     has_opening, original_address, opening_row = restore_original_opening(
-        root, original, snapshot, result.get("held_owner_messages"), selected=selected)
+        root, original, snapshot, result.get("held_owner_messages"), selected=selected, carried_opening=carried_opening)
     if not (schedule or has_opening):
         if chained_kind:  # a Continue of a Continue keeps the opening it was admitted on
             openings[chained_kind] = _retained_opening(chained_kind, chained[chained_kind], gaps)
