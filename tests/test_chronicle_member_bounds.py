@@ -105,6 +105,31 @@ def _assert_members(ctx, node, rooms, *, notes=None):
         assert f'room:{room} {count} recorded, {count} found, 0 missing' in listing, listing
 
 
+def _follow(ctx, room, first, last):
+    """Run one printed reader, record its delivered result as a work's read, and return the rows it returned."""
+    token = _ACTIVE_CALL.set({'tool_call_id': first})
+    try:
+        text = _read_rows(ctx, room, first, last)
+    finally:
+        _ACTIVE_CALL.reset(token)
+    memory_reading.note_view(ctx, messages=[{'role': 'tool', 'tool_call_id': first, 'content': text}])
+    return [ref for ref, _words in _read_items(text, room)]
+
+
+def _follow_all(ctx, listing):
+    """Follow every reader a members listing prints: the rows they return, and the stream positions then read."""
+    opened = []
+    for args in _CALL.findall(listing):
+        match = _ROW_ARGS.fullmatch(args)
+        assert match, listing
+        opened.extend(_follow(ctx, *match.groups()))
+    return opened, memory_reading.record_of(ctx)['rooms'][_ROOM]['read']
+
+
+def _reader(first, last):
+    return f"room_id='{_ROOM}', rows=true, from='{first}', to='{last}'"
+
+
 @pytest.fixture
 def reordered_room(tmp_path, monkeypatch):
     work = {'task_id': _WORK, 'root_task_id': _WORK}
@@ -416,14 +441,25 @@ def test_rows_another_record_holds_are_left_with_a_reader_that_runs_forward(copi
     _assert_members(second, receipt['node_id'], {_ROOM: (closing,)})
 
 
-@pytest.mark.parametrize('name', [memory_coverage.READ, memory_coverage.GIST, memory_coverage.UNREAD,
-                                  memory_coverage.RUNNING])
-def test_every_coverage_group_keeps_the_first_copy_by_coordinate(copied_room, tmp_path, name):
-    """Copies under one name coalesce to the first by physical coordinate whatever the name, so the bounds and
-    readers printed over each group run forward: the delayed answer stays at position 3, before the early answer."""
-    entries = sorted(chat_chain.iter_room_rows(tmp_path, _ROOM), key=lambda entry: entry[2])[1:]  # in stream order
-    groups = memory_coverage._representatives(tmp_path, [(name, _ROOM, entry) for entry in entries])
-    assert [entry[2] for _room, entry in groups[name]] == [1, 3, 4]
+def test_a_row_under_two_coverage_names_keeps_the_stronger_and_a_tie_the_first_copy_by_coordinate(copied_room,
+                                                                                                 tmp_path):
+    """Copies under one name coalesce to the first by physical coordinate, so a group's bounds and readers run
+    forward (the delayed answer stays at position 3, before the early answer); of two names the stronger keeps its
+    own copy, wherever it stands."""
+    entries = sorted(chat_chain.iter_room_rows(tmp_path, _ROOM), key=lambda entry: entry[2])[1:]  # positions 1..4
+
+    def kept(*names):
+        classified = [(name, _ROOM, entry) for name, entry in zip(names, entries, strict=True)]
+        groups = memory_coverage._representatives(tmp_path, classified)
+        return {name: [entry[2] for _room, entry in rows] for name, rows in groups.items() if rows}
+
+    assert kept(*[memory_coverage.UNREAD] * 4) == {memory_coverage.UNREAD: [1, 3, 4]}
+    for strong, weak in ((memory_coverage.RUNNING, memory_coverage.READ),
+                         (memory_coverage.READ, memory_coverage.GIST),
+                         (memory_coverage.GIST, memory_coverage.UNREAD)):
+        # The delayed answer's two copies are the entries at positions 2 and 3.
+        assert kept(weak, strong, weak, weak) == {strong: [2], weak: [1, 4]}
+        assert kept(weak, weak, strong, weak) == {strong: [3], weak: [1, 4]}
 
 
 def test_the_fallback_writer_names_the_copies_it_keeps_and_leaves(copied_room, tmp_path):
@@ -520,6 +556,142 @@ def test_a_shared_line_is_credited_at_the_copy_inside_the_proven_edge_never_befo
     assert f"from='{_copy(answer, 4)}'" in listing, listing
     assert 'which no reader here returns' not in listing, listing
     _assert_printed_sources(ctx, listing, {_ROOM: (answer, second, final)})
+
+
+# --- records a released body wrote, which name no copy (#5697) ----------------------------------------
+
+
+@pytest.mark.parametrize(('by_task', 'taken', 'unread'), [(False, 2, 3), (True, 3, 2)], ids=['range', 'range-and-task'])
+def test_a_released_telling_is_read_within_the_range_its_request_proves(copied_room, tmp_path, by_task, taken, unread):
+    """A released telling (6ceeed551d5f) kept its request, and the least and greatest position of the rows it took as
+    its span, naming no copy. A request of {from, to} selectors alone proves where those rows stood: the delayed
+    answer is read at its copy inside that range, not at the first copy, which its span also holds. A request that
+    also took rows by task proves no range, so the first copy the task selector took is read, as before."""
+    journal, (delayed, early, closing), _opening = copied_room
+    ranged = {'from': _address(closing if by_task else early), 'to': _address(closing)}
+    request = [ranged, {'task_ids': [_WORK]}] if by_task else [ranged]
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='Told over what was asked.', author=shared.MIND, request=request,
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in (early, delayed, closing)]},
+        scope={'rooms': {_ROOM: {'from': _address(early), 'to': _address(closing)}}, 'stream_span': [1, 4]})
+    assert saved.ok, saved
+    before = journal.log_path.read_bytes()
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=saved.record['id'], members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    runs = [(delayed, early), (closing, closing)] if by_task else [(early, closing)]
+    assert _CALL.findall(listing) == [_reader(_address(a), _address(b)) for a, b in runs], listing
+    opened, read = _follow_all(ctx, listing)
+    assert Counter(opened) == Counter(map(_address, (early, delayed, closing))), listing
+    assert memory_reading.inside(read, taken) and not memory_reading.inside(read, unread), read
+    assert journal.log_path.read_bytes() == before
+
+
+def test_a_copy_between_two_requested_ranges_is_not_a_tellings_source(copied_room, tmp_path):
+    journal, (delayed, early, closing), opening = copied_room
+    request = [{'from': _address(a), 'to': _address(b)} for a, b in ((opening, opening), (early, closing))]
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='Two separate ranges.', author=shared.MIND, request=request,
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in (opening, early, delayed, closing)]},
+        scope={'rooms': {_ROOM: {'from': _address(opening), 'to': _address(closing)}}, 'stream_span': [0, 4]})
+    assert saved.ok, saved
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=saved.record['id'], members=True)
+    opened, read = _follow_all(ctx, listing)
+    assert Counter(opened) == Counter(map(_address, (opening, early, delayed, closing))), listing
+    assert memory_reading.inside(read, 2) and not memory_reading.inside(read, 3), read
+
+
+def _shared_openings(root):
+    """Two archives open with one line, so its (gen, line) address names both openings: the positions hold the opening,
+    a second line, the opening again and another second line."""
+    from ouroboros import dialogue_import
+
+    rows = tuple(shared.msg(f'2026-10-01T00:00:0{n}+00:00', f'Archived line {n}.', direction='out') for n in (1, 2, 3))
+    opening, saved, later = rows
+    _dialogue.confirm_first_use(root)
+    _dialogue.seed(root, archives={'chat_20261001T000000.jsonl': [opening, saved],
+                                   'chat_20261002T000000.jsonl': [opening, later]})
+    dialogue_import.cutover(root)
+    _dialogue.import_all(root)
+    journal = ChronicleStore(root)
+    journal.ensure_activated()
+    stored = {pos: address for address, _row, pos in chat_chain.iter_room_rows(root, _ROOM)}
+    assert [chat_chain.format_address(stored[pos]) for pos in sorted(stored)] == list(map(_address, (
+        opening, saved, opening, later)))
+    return journal, stored, rows
+
+
+def _released_range_page(journal, stored):
+    """A range page as a released fallback writer (6ceeed551d5f) saved it: its request the two addresses it read
+    between, its rows the first copies read there, its span the positions it held for the first and last of them,
+    [2, 3]: the later opening's for the first."""
+    covers = {'mode': 'range', 'request': {'from': stored[0], 'to': stored[3]}, 'first': stored[0], 'last': stored[3],
+              'rows': [stored[pos]['row_sha256'] for pos in (0, 1, 3)], 'stream_span': [2, 3], 'count': 3}
+    page = journal.publish_page(room_id=_ROOM, text='Both archives, read as one range.', covers=covers,
+                                author=shared.MIND)
+    assert page.ok, page
+    return page.record['id']
+
+
+def test_a_released_range_page_reads_the_row_its_span_picked_opening_would_fence_out(tmp_path):
+    """The released fallback writer read from the first opening but kept the later copy's position for it, so its
+    span, [2, 3], starts past the row after that opening. The opening's hint names both copies and the span picks
+    the later one: the page's request still names where the writer read from, so the row between is read."""
+    journal, stored, (opening, saved, later) = _shared_openings(tmp_path)
+    node = _released_range_page(journal, stored)
+    before = journal.log_path.read_bytes()
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=node, members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert 'at position 2: a copy of a recorded row, which no reader here returns' in listing, listing
+    assert _CALL.findall(listing) == [_reader(_address(opening), _address(saved)),
+                                      _reader(_address(later), _address(later))], listing
+    opened, read = _follow_all(ctx, listing)
+    assert opened == list(map(_address, (opening, saved, later))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(4)] == [True, True, False, True], read
+    assert journal.log_path.read_bytes() == before
+
+
+def test_a_released_range_page_keeps_its_window_when_reaching_to_its_request_finds_no_more(tmp_path):
+    """The second line is revised and a copy of its old words is stored after the range. Reading from the request's
+    bound finds no more of the page's rows, so the stored window stays: the row is named as not found, and the late
+    copy is never read."""
+    journal, stored, (opening, saved, later) = _shared_openings(tmp_path)
+    node = _released_range_page(journal, stored)
+    original = next(entry.seq for entry in dialogue_store.iter_rows(tmp_path, 'chat')
+                    if entry.row.get('text') == saved['text'])
+    dialogue_store.append(tmp_path, 'chat', dict(saved))
+    dialogue_store.revise_text(tmp_path, 'chat', original, 'Revised second line.')
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=node, members=True)
+    assert f'room:{_ROOM} 3 recorded, 2 found, 1 missing' in listing, listing
+    assert (f"not found within the record's stored row bounds: 1 recorded row: "
+            f"{chat_chain.source_row_id(saved)[:12]}") in listing, listing
+    assert _CALL.findall(listing) == [_reader(_copy(opening, 2), _address(later))], listing
+    opened, read = _follow_all(ctx, listing)
+    assert opened == list(map(_address, (opening, later))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [False, False, True, True, False], read
+
+
+def test_records_of_one_answer_share_a_rooms_read_at_their_recorded_positions(reordered_room, tmp_path, monkeypatch):
+    """Two tellings whose reversed bounds hold nothing recover their rows at the same recorded positions: one read of
+    those positions, kept for the answer, serves both."""
+    from ouroboros import memory_inventory, memory_members
+
+    journal, (delayed, middle, last), _tail = reordered_room
+    scope = {'rooms': {_ROOM: {'from': _address(middle), 'to': _address(delayed)}}, 'stream_span': [2, 6]}
+    records = [journal.publish_telling(room_id=_ROOM, text='A retained telling.', author=shared.MIND, scope=scope,
+                                       rooms={_ROOM: [chat_chain.source_row_id(row) for row in rows]}).record
+               for rows in ((delayed,), (middle, last))]
+    spans, real = [], memory_inventory._room_entries
+    monkeypatch.setattr(memory_inventory, '_room_entries',
+                        lambda *args, **kwargs: spans.append(args[3]) or real(*args, **kwargs))
+    whole: dict = {}
+    listed = [memory_members.sealed_readers(tmp_path, journal, record, _ROOM, record['over']['rooms'][_ROOM], whole)[1]
+              for record in records]
+    assert spans == [(2, 7)], listed
+    assert [len(_CALL.findall(text)) for text in listed] == [1, 2], listed
 
 
 def test_a_confirmed_window_bounds_its_read_without_asking_for_coordinates(tmp_path, monkeypatch):
@@ -664,19 +836,9 @@ def test_the_copy_read_in_a_range_opens_at_that_position(copied_room, tmp_path, 
     """Read B..C in physical A,B,A,C. The first A was outside that range."""
     journal, (delayed, early, closing), _ = copied_room
     first, last = _address(early), _address(closing)
-
-    def follow(ctx, room, start, end):
-        token = _ACTIVE_CALL.set({'tool_call_id': start})
-        try:
-            text = _read_rows(ctx, room, start, end)
-        finally:
-            _ACTIVE_CALL.reset(token)
-        memory_reading.note_view(ctx, messages=[{'role': 'tool', 'tool_call_id': start, 'content': text}])
-        return [ref for ref, _ in _read_items(text, room)]
-
     writer = _context(tmp_path, task='reader02')
     want = [first, _address(delayed), last]
-    assert follow(writer, _ROOM, first, last) == want
+    assert _follow(writer, _ROOM, first, last) == want
     selection = {'from': first, 'to': last}
     args = {'covers': selection} if kind == 'page' else {'over': [selection]}
     node = _write(writer, kind, **args)['node_id']
@@ -684,14 +846,9 @@ def test_the_copy_read_in_a_range_opens_at_that_position(copied_room, tmp_path, 
     follower = _context(tmp_path, task='reader03')
     listing = _memory_read(follower, node_id=node, members=True)
     assert 'room:1 3 recorded, 3 found, 0 missing' in listing
-    opened = []
-    for args in _CALL.findall(listing):
-        match = _ROW_ARGS.fullmatch(args)
-        assert match, listing
-        opened.extend(follow(follower, *match.groups()))
-    credited = memory_reading.record_of(follower)['rooms'][_ROOM]
+    opened, read = _follow_all(follower, listing)
     assert Counter(opened) == Counter(want), listing
-    assert memory_reading.inside(credited['read'], 2) and not memory_reading.inside(credited['read'], 3), credited
+    assert memory_reading.inside(read, 2) and not memory_reading.inside(read, 3), read
     assert journal.log_path.read_bytes() == saved
 
 

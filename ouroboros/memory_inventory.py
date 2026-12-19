@@ -1306,7 +1306,7 @@ def place_room_index(root: Any) -> List[Dict[str, Any]]:
 class OpenSegment:
     """The oldest run of one room's open rows with no sealed row inside: what one page may seal."""
     room_id: str
-    from_addr: Dict[str, Any]  # with ``to_addr``, the inclusive bounds ``tools/chronicle.page_covers`` takes
+    from_addr: Dict[str, Any]  # first and last identities; Light pins the corresponding occurrences in ``rows``
     to_addr: Dict[str, Any]
     # ``(address, row_meta, pos)`` in physical order, one per distinct row; texts are read by address.
     rows: Tuple[Entry, ...]

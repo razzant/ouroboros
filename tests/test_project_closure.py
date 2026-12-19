@@ -599,7 +599,7 @@ def test_a_closer_shown_its_projects_open_rows_whole_seals_all_of_them(tmp_path,
 def test_a_closer_that_read_nothing_of_the_room_closes_the_project_without_a_page_and_is_told_what_stays_open(
         tmp_path, monkeypatch):
     """A close from Main by a focus that read none of the project's open rows: the project is closed all the same,
-    no page is written by status alone, and the reply names how many rows stay open there and their exact reader."""
+    no page is written by status alone, and the reply names the count and scope of the reader for open rows."""
     from ouroboros import chat_chain, memory_inventory as mi, memory_view as mv
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.tools.registry import ToolContext
@@ -612,7 +612,8 @@ def test_a_closer_that_read_nothing_of_the_room_closes_the_project_without_a_pag
     assert said.endswith(
         " No page: nothing open in its room was shown to me whole or read."
         f" {len(opened)} rows stay open there (not shown to this writer whole or read), {first} to {last}: "
-        f"memory_read(room_id='{alpha}', rows=true, from='{first}', to='{last}')."), said
+        f"memory_read(room_id='{alpha}', rows=true, from='{first}', to='{last}')."
+        " Reader ranges may include rows outside the selection."), said
     assert ChronicleStore(tmp_path).room_records(alpha, kinds=("page",)) == []
     assert registry.get_project(tmp_path, "alpha")["closed"]["note"] == "Finished: the export works."
     assert len(mi.open_room_rows(tmp_path, alpha)) == len(opened)  # nothing was sealed
@@ -640,7 +641,8 @@ def test_a_closer_that_read_part_of_the_room_seals_that_part_and_is_told_the_res
     assert said.startswith("OK: project alpha is closed.") and said.endswith(
         f" The closing note is its room's page {page['id']}, sealing 1 open rows."
         f" {rest} rows stay open there (not shown to this writer whole or read), {addresses[0]} to {addresses[-2]}: "
-        f"memory_read(room_id='{alpha}', rows=true, from='{addresses[0]}', to='{addresses[-2]}')."), said
+        f"memory_read(room_id='{alpha}', rows=true, from='{addresses[0]}', to='{addresses[-2]}')."
+        " Reader ranges may include rows outside the selection."), said
     left = page["metadata"]["coverage_facts"]["left_open"]["not shown to this writer whole or read"]
     assert (left["count"], left["from"], left["to"]) == (rest, addresses[0], addresses[-2])
 
@@ -737,6 +739,7 @@ def test_close_project_names_unread_rows_after_resumed_import(resumed_close_room
     start, end = (chat_chain.format_address(entry[0]) for entry in (unread[0], unread[-1]))
     assert f"{len(unread)} rows stay open there (not shown to this writer whole or read)" in said, said
     assert f"memory_read(room_id='{alpha}', rows=true, from='{start}', to='{end}')" in said, said
+    assert ("Reader ranges may include rows outside the selection." in said) == (len(unread) > 1)
     pages = chronicle.room_records(alpha, kinds=("page",))
     if read_first:
         [page] = pages

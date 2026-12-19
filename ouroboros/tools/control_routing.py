@@ -972,9 +972,9 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
 
 
 def _left_open(left: Dict[str, Any]) -> str:
-    """What a closing page left open in its room, as the page's own coverage names it (``memory_coverage.bound``):
-    by reason, the count, the first and last address and the reader ranges; '' when nothing was left."""
+    """Render ``memory_coverage.bound``'s groups, ranges and their scope; '' when nothing was left."""
     said = [f" {item['count']} rows stay open there ({reason}), {item['from']} to {item['to']}: {'; '.join(item['readers'])}."
+            + (f" {item['scope']}" if item.get("scope") else "")
             for reason, item in left.items() if isinstance(item, dict) and item.get("count")]
     notes = [ids for ids in left.values() if isinstance(ids, list) and ids]
     return "".join(said) + "".join(f" Notes left unsealed: {', '.join(ids)}." for ids in notes)

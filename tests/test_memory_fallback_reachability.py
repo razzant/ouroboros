@@ -3,14 +3,87 @@ import json
 
 import pytest
 
+from ouroboros import chat_chain
 from ouroboros import memory_fallback as mf
 from ouroboros import memory_inventory as mi
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.utils import jsonl_generation_signature
+from tests import _dialogue as dialogue_test
 from tests import _memory_inventory_shared as shared
 from tests.test_memory_fallback import _consciousness, _Light, _mind_page, _run, _shortage
 from tests.test_memory_fallback import light as _light
 
 light = _light
+
+
+def _ambiguous_frontier_world(tmp_path):
+    """Two imported generations that start with the same byte-identical row, so their first-line
+    signatures — and that row's stored (gen, line) hints — agree, while B and C stay distinct. The
+    old cursor covers the first archive only, leaving the shared row's second copy, C and one live
+    row open past the frontier."""
+    shared.projects(tmp_path)
+    shared_row = shared.msg("2026-09-01T00:00:00+00:00", "the shared opening", client_message_id="a-dup")
+    first_only = shared.msg("2026-09-01T00:01:00+00:00", "only in the first archive " + "b" * 400,
+                            client_message_id="b-one")
+    second_only = shared.msg("2026-09-01T00:02:00+00:00", "only in the second archive " + "c" * 400,
+                             client_message_id="c-two")
+    live = shared.msg("2026-09-01T00:03:00+00:00", "a later live row", client_message_id="live-1")
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_ONE, shared_row, first_only)
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_TWO, shared_row, second_only)
+    shared.append(tmp_path / "logs" / "chat.jsonl", live)
+    memory = tmp_path / "memory"
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / "dialogue_blocks.json").write_text(json.dumps(
+        [{"ts": "2026-09-02T01:00:00+00:00", "type": "summary", "range": "2026-09-01 00:00 - 00:01",
+          "message_count": 2, "content": "### Block zero"}]), encoding="utf-8")
+    (memory / "dialogue_meta.json").write_text(json.dumps(
+        {"chat_log_signature": jsonl_generation_signature(tmp_path / "archive" / shared.ARCHIVE_ONE),
+         "last_consolidated_offset": 2}), encoding="utf-8")
+    dialogue_test.import_all(tmp_path)
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()["kind"] == "activation"
+    return store
+
+
+def _frontier_page_unit(tmp_path, store):
+    trace = _shortage("1", 4, tmp_path)
+    unit = next(mf.candidate_units(tmp_path, store, mi.shortage_from_trace(trace), allow_legacy=False))
+    assert unit.kind == "page" and unit.room_id == "1"
+    return unit
+
+
+def test_frontier_page_covers_only_the_selected_copies_of_an_ambiguous_row(tmp_path):
+    store = _ambiguous_frontier_world(tmp_path)
+    unit = _frontier_page_unit(tmp_path, store)
+    shas = {pos: address["row_sha256"] for address, _row, pos in shared.cold(tmp_path, 0)}
+    # The frontier leaves the shared row's second copy, C and the live row open; both copies of the
+    # shared row carry the same (gen, line) hint, and its own address reads back the first copy.
+    assert [pos for _addr, _row, pos in unit.segment.rows] == [2, 3, 4]
+    assert shas[0] == shas[2] and shas[1] != shas[2] and shas[3] != shas[2]
+    assert chat_chain.stream_position_of(tmp_path, unit.segment.from_addr) == 0
+    draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
+    assert draft.covers["rows"] == [shas[2], shas[3], shas[4]]
+    assert draft.covers["stream_span"] == [2, 4]
+    assert draft.covers["request"] == {"from": f"copy:2#{shas[2]}", "to": f"copy:4#{shas[4]}"}
+    assert draft.covers["copies"] == {shas[2]: 2}
+    assert "the shared opening" in draft.prompt
+    assert "only in the first archive" not in draft.prompt
+
+
+def test_fitted_page_prefix_pins_its_verified_copy_too(tmp_path):
+    store = _ambiguous_frontier_world(tmp_path)
+    unit = _frontier_page_unit(tmp_path, store)
+    shas = {pos: address["row_sha256"] for address, _row, pos in shared.cold(tmp_path, 0)}
+    opening = mf.replace(unit.segment, rows=unit.segment.rows[:1], to_addr=dict(unit.segment.rows[0][0]))
+    one = mf.build_writer_input(tmp_path, store, mf.replace(unit, segment=opening), budget_tokens=None)
+    budget = len(one.prompt) + 10
+    draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=budget, measure=len)
+    assert draft.covers["rows"] == [shas[2]]
+    assert draft.covers["stream_span"] == [2, 2]
+    assert draft.covers["request"] == {"from": f"copy:2#{shas[2]}", "to": f"copy:2#{shas[2]}"}
+    assert draft.covers["copies"] == {shas[2]: 2}
+    assert draft.fitted_to["row_sha256"] == shas[2]
+    assert "only in the first archive" not in draft.prompt
 
 
 def test_rejected_fitted_page_reaches_untouched_row_suffix(tmp_path, monkeypatch, light):

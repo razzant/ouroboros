@@ -25,8 +25,9 @@ A run is shown in reading order, but rows=true reads stored order, so each run's
 stored-contiguous slices, a record's rows one apiece when its read names a gap: following them returns exactly the
 run's rows. A bound is a row's address when that reads the row back, else its copy address
 (``chat_chain.reader_address``). ``_read_sealed`` reads a record's exact digests in its room, within confirmed
-physical page bounds or recorded ordinal bounds where available, takes one copy of each (``_taken``) and recovers
-once when a recorded digest has none there. It names the other copies, missing rows and read gaps.
+physical page bounds, its saved request's bounds or recorded ordinal bounds where available, takes one copy of
+each (``_taken``) and recovers when a recorded digest has none there. It names the other copies, missing rows
+and read gaps.
 
 Each record line carries its kind and id, its status (a helper's draft, an accepted draft, a candidate, a
 withdrawn record), its author as the store records it (``memory_inventory.record_byline``), its period, its
@@ -194,7 +195,7 @@ class _Lister:
         self.root, self.store = root, store
         self.lineage = row_lineage(root)
         self._units: Optional[Dict[str, Any]] = None
-        self._whole: Dict[str, Any] = {}  # each room read whole for this answer (``_read_sealed``), once; ``_first``
+        self._whole: Dict[str, Any] = {}  # this answer's reads: ``_read_sealed``'s rooms and spans, ``_first``
 
     # --- addresses ------------------------------------------------------------------------------------
 
@@ -543,58 +544,98 @@ class _Sealed(NamedTuple):
     gaps: set  # what the room's rows read so may lack (``chat_chain.room_rows``)
 
 
-def _page_edge(root: Path, address: Mapping[str, Any], span: Any) -> Tuple[Optional[int], bool]:
+def _page_edge(root: Path, address: Mapping[str, Any], span: Any) -> Tuple[Optional[int], bool, bool]:
     """Recover an original range edge, without resolving its old digest to a later copy: ``(its coordinate or None,
-    whether its hint names rows of its slot)``.
+    whether its hint names rows of its slot, whether the span alone chose it among several)``.
 
     A text revision preserves the row's coordinate and address metadata. An edge with a different digest must
     still name that slot and fall within the saved edge ordinals (legacy) or ordinal extrema. This corroborates
     the fence only: the current text still needs its recorded full digest to count. Ambiguous hints prove no edge,
-    and a hint that names rows of its slot yet proves none leaves its address to whichever copy answers it.
+    and a hint that names rows of its slot yet proves none leaves its address to whichever copy answers it. The span
+    can name another copy than the write read: the fallback writer's positions came from its segment.
     """
     from ouroboros import dialogue_positions, dialogue_store  # D15->D17 is lazy-only
 
     hint = address.get("hint")
     if not isinstance(hint, Mapping):
-        return None, False
+        return None, False, False
     if type(seq := hint.get("seq")) is int:
         rows = dialogue_store.rows_at(root, "chat", [seq]).values()
     elif isinstance(gen := hint.get("gen"), str) and type(line := hint.get("line")) is int:
         rows = dialogue_store.legacy_candidates(root, gen, line)
     else:
-        return None, False
+        return None, False, False
     slot = {key: value for key, value in hint.items() if key not in ("seq", "gen", "line")}
     matches = {row.seq: current["row_sha256"] == address["row_sha256"] for row in rows
                if (current := chat_chain.row_address(row.row))["chat_id"] == address.get("chat_id")
                and current["ts"] == address.get("ts") and current["hint"] == slot}
     if len(matches) == 1 and any(matches.values()):
-        return next(iter(matches)), True
+        return next(iter(matches)), True, False
     if not matches:
-        return None, False
+        return None, False, False
     if not (isinstance(span, list) and len(span) == 2 and all(type(pos) is int for pos in span)):
-        return None, True
+        return None, True, False
     lo, hi = sorted(span)  # legacy range edges can be reversed; this is not an interior membership test
     inside = [seq for seq, order in dialogue_positions.ordinals_of(root, "chat", matches).items()
               if order.pos is not None and lo <= order.pos <= hi]
-    return (inside[0] if len(inside) == 1 else None), True
+    return (inside[0], True, len(matches) > 1) if len(inside) == 1 else (None, True, False)
 
 
 def _page_window(root: Path, covers: Mapping[str, Any], wanted: set
-                 ) -> Tuple[Optional[Tuple[int, int]], bool, Tuple[Optional[int], Optional[int]]]:
+                 ) -> Tuple[Optional[Tuple[int, int]], bool, Tuple[Optional[int], Optional[int]], Tuple[bool, bool]]:
     """Physical bounds of a range or open_to page, whether a read between its edges fences it (not when an edge's
-    hint names rows of its slot yet proves none, ``_page_edge``), and the coordinates of the edges it does prove,
-    which a search of the room keeps (none of two reversed ones). An old ordinal span can clip or reverse that
-    window."""
+    hint names rows of its slot yet proves none, ``_page_edge``), the coordinates of the edges it does prove, which a
+    search of the room keeps (none of two reversed ones), and whether the span alone chose each of the two. An old
+    ordinal span can clip or reverse that window."""
     first, last = covers.get("first"), covers.get("last")
     edges = (first,) if first == last else (first, last)
     proved = [_page_edge(root, edge, covers.get("stream_span"))
-              if isinstance(edge, Mapping) and isinstance(edge.get("row_sha256"), str) else (None, False)
+              if isinstance(edge, Mapping) and isinstance(edge.get("row_sha256"), str) else (None, False, False)
               for edge in edges]
-    fences = not any(seq is None and named for seq, named in proved)
-    (lower, _named), (upper, _named) = proved[0], proved[-1]
+    fences = not any(seq is None and named for seq, named, _picked in proved)
+    (lower, _named, low), (upper, _also_named, high) = proved[0], proved[-1]
     if lower is None or upper is None or lower > upper or not all(edge["row_sha256"] in wanted for edge in edges):
-        return None, fences, ((None, None) if None not in (lower, upper) and lower > upper else (lower, upper))
-    return (lower, upper + 1), fences, (lower, upper)
+        bounds = (None, None) if None not in (lower, upper) and lower > upper else (lower, upper)
+        return None, fences, bounds, (low, high)
+    return (lower, upper + 1), fences, (lower, upper), (low, high)
+
+
+def _requested_ranges(root: Path, request: Any, room: str) -> List[Tuple[int, int]]:
+    """The coordinate ranges a saved ``request`` (a telling's ``over.request``, a range page's ``covers.request``)
+    proves for its rows of ``room``: one per ``{from, to}`` selector that may hold rows of that room (a selector
+    naming no room may be its writer's own), kept apart, as a copy of a selected row can lie between two of them. A
+    ``{to}``, task or conversation selector may hold any copy, so none is proven; an unresolved or reversed bound
+    proves none either."""
+    ranges: List[Tuple[int, int]] = []
+    for item in request if isinstance(request, list) else ():
+        if not isinstance(item, Mapping) or not {"from", "to", "task_ids"} & set(item):
+            continue  # a record or a notes selector holds no row
+        if item.get("conversation"):
+            return []
+        if item.get("room_id") is not None and str(item["room_id"]).strip() not in ("", room):  # chat id 0 is a room
+            continue
+        if item.get("task_ids") is not None or not (item.get("from") and item.get("to")):
+            return []
+        try:
+            ranges.append((chat_chain._bound(root, item["from"], room), chat_chain._bound(root, item["to"], room)))
+        except (chat_chain.RowAddressError, ValueError):  # a bound that no longer resolves
+            return []
+    return [] if any(low > high for low, high in ranges) else sorted(ranges)
+
+
+def _reaching(root: Path, covers: Mapping[str, Any], room: str, edges: Tuple[Optional[int], Optional[int]],
+              picked: Tuple[bool, bool]) -> Tuple[Optional[int], Optional[int]]:
+    """A range page's ``edges``, each one the span alone chose moved out to the bound its request names: its writer
+    read from there (``_requested_ranges``)."""
+    ranges = _requested_ranges(root, [covers.get("request")], room)
+    if not ranges:
+        return edges
+    (lower, upper), (first, last) = ranges[0], edges
+    if picked[0] and first is not None:
+        first = min(first, lower)
+    if picked[1] and last is not None:
+        last = max(last, upper)
+    return first, last
 
 
 _SEARCHED = {(False, False): "anywhere in the room", (True, True): "between the record's first and last row",
@@ -611,26 +652,35 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     read between its edges unless an edge's hint is contested (``_page_window``). Any other read stands only when it
     holds the copy each recorded digest takes, and every read keeps only the coordinates between the edges the page
     proves: an address reads a line that several archives share at its first copy, which can lie before an edge.
-    Other records can have clipped or reversed legacy bounds: use their recorded ordinal span to recover misses, or
-    search the same room once per answer when no such span is known. Such a search finds digests only: it cannot
-    tell a missing original from its identical copy that no record names.
+    When an edge the span alone chose leaves recorded rows out, the read reaches to the page's request there
+    (``_reaching``) and stands if it finds more. A telling keeps within the range its own request proves
+    (``_requested_ranges``), as its ``scope`` bounds may clip or reverse it. Other records can have clipped or reversed
+    legacy bounds: use their recorded ordinal span to recover misses, or search the same room once per answer when no
+    such span is known. Such a search finds digests only: it cannot tell a missing original from its identical copy
+    that no record names.
     """
     first, last, named = _bounds(record, room)
     span, gaps = _recorded_span(record), set()
     covers = record.get("covers") or {}
     range_page = (record.get("kind") == "page" and isinstance(covers, Mapping)
                   and covers.get("mode") in ("range", "open_to"))
-    window, fences, edges = _page_window(root, covers, wanted) if range_page else (None, False, (None, None))
+    request = (record.get("over") or {}).get("request") if record.get("kind") == "telling" else None
+    ranges = _requested_ranges(root, request, room)
+    window, fences, edges, picked = (_page_window(root, covers, wanted) if range_page else
+                                     (None, False, (ranges[0][0], max(high for _low, high in ranges)) if ranges
+                                      else (None, None), (False, False)))
+    proof = ranges or ([edges] if edges != (None, None) else [])  # the intervals whose coordinates a read keeps
 
-    def members(entries: List[memory_inventory.Entry], settled: bool, proven: Tuple[Any, Any] = (None, None)) -> tuple:
+    def members(entries: List[memory_inventory.Entry], settled: bool, proven: Iterable[Tuple[Any, Any]] = ()) -> tuple:
         matched = [entry for entry in entries if entry[0]["row_sha256"] in wanted
                    and (span is None or span[0] <= entry[2] <= span[1])]
-        if matched and proven != (None, None):  # only coordinates between the edges a page proves
+        if matched and proven:  # only coordinates inside an interval the record proves, not the gap between two
             from ouroboros.dialogue_positions import chat_coordinates  # D15->D17 is lazy-only
 
             at = chat_coordinates(root, [entry[2] for entry in matched])
-            matched = [entry for entry in matched if (proven[0] is None or at[entry[2]] >= proven[0])
-                       and (proven[1] is None or at[entry[2]] <= proven[1])]
+            matched = [entry for entry in matched if any((low is None or at[entry[2]] >= low)
+                                                          and (high is None or at[entry[2]] <= high)
+                                                          for low, high in proven)]
         firsts = _first(root, matched, whole)
         return (*_taken(matched, firsts, named, settled), firsts)
 
@@ -647,11 +697,17 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
     # For an address-only range, a resolved window still fences its interior; do not replace a missing interior row.
     # Without a window each edge the page proves bounds this first read too: a window already clipped ``stored``.
     fenced = window is not None or (fences and bool(stored))
-    held, copies, firsts = members(stored, fenced, (None, None) if window is not None else edges)
+    held, copies, firsts = members(stored, fenced, [] if window is not None else proof)
     if not fenced and {entry[0]["row_sha256"] for entry in held} != wanted:
         if span is not None:
-            stored = memory_inventory._room_entries(root, store, room, (span[0], span[1] + 1), gaps, crossings=set())
-            where = f"at the record's positions {span[0]}–{span[1]}"
+            key = f"(span) {room}"  # one span read per room is kept, so spans never pile up overlapping windows
+            if key not in whole or whole[key][0] != span:
+                lacks: set = set()
+                entries = memory_inventory._room_entries(root, store, room, (span[0], span[1] + 1), lacks,
+                                                         crossings=set())
+                whole[key] = span, entries, _position_map(entries), lacks
+            _span, stored, index, read_gaps = whole[key]
+            gaps, where = gaps | read_gaps, f"at the record's positions {span[0]}–{span[1]}"
         else:
             if room not in whole:
                 seen: set = set()
@@ -659,7 +715,16 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
                 whole[room] = entries, _position_map(entries), seen
             stored, index, read_gaps = whole[room]
             gaps, where = gaps | read_gaps, _SEARCHED[edges[0] is not None, edges[1] is not None]
-        held, copies, firsts = members(stored, True, edges)
+        if not range_page and edges != (None, None):
+            where = "within the range its request names"
+        held, copies, firsts = members(stored, True, proof)
+    if any(picked) and len(held) < len(wanted) and (reach := _reaching(root, covers, room, edges, picked)) != edges:
+        more: set = set()
+        rows = list(chat_chain.iter_room_rows(root, room, lower=reach[0] or 0,
+                                              upper=None if reach[1] is None else reach[1] + 1, gaps=more))
+        if len((again := members(rows, True))[0]) > len(held):
+            stored, index, (held, copies, firsts) = rows, None, again
+            gaps, where = gaps | more, "within the range its request names"
     return _Sealed(stored, _position_map(stored) if index is None else index, held, firsts, copies,
                    sorted(wanted - {entry[0]["row_sha256"] for entry in held}), where, gaps)
 

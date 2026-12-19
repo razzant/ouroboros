@@ -603,9 +603,15 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
                 measure: Callable[[str], int]) -> Optional[WriterInput]:
     from ouroboros.tools.chronicle import host_stamp, page_covers
 
+    def between(first: memory_inventory.Entry, last: memory_inventory.Entry):
+        # Two archives can share their opening line and hence its (generation, line) hint.
+        # Pin the selected occurrences on both reads, or the range can reach behind the frontier.
+        return page_covers(root, unit.room_id, from_addr=chat_chain._copy_address(first[2], first[0]),
+                           to_addr=chat_chain._copy_address(last[2], last[0]))
+
     segment = unit.segment
     try:
-        read = page_covers(root, unit.room_id, from_addr=segment.from_addr, to_addr=segment.to_addr)
+        read = between(segment.rows[0], segment.rows[-1])
     except (LookupError, ValueError):
         return None
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
@@ -627,7 +633,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
         return None
     covers = read["covers"]
     if n < len(items):
-        covers = page_covers(root, unit.room_id, from_addr=items[0].entry[0], to_addr=items[n - 1].entry[0])["covers"]
+        covers = between(items[0].entry, items[n - 1].entry)["covers"]
     trimmed = _trimmed(root, covers, kept)
     if trimmed is None:
         return None
