@@ -1461,6 +1461,8 @@ def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_ex
     reviewed payload's verified work copy with the container's node, that copy as its folder and the row's variables,
     and a copy the work domain changed is replaced first. A domain naming no staging_root, and a skill changed since
     its binding, start nothing anywhere. The faked Docker CLI stands in for the container: no daemon runs here."""
+    import asyncio
+    import contextlib
     import shutil
 
     from ouroboros import config, mcp_client, skill_mcp, work_domain
@@ -1510,7 +1512,20 @@ def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_ex
     assert not docker.records() and not list(docker.tmp.glob("*.pid"))  # every group confirmed ended, then retired
     seen, real, scope = [], domain.attached_launch, "OURO_TASK_SCOPE_" + "b" * 32
     monkeypatch.setattr(domain, "attached_launch", lambda *args: seen.append(args) or real(*args))
-    mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})  # a task session's start, not entered
+
+    @contextlib.asynccontextmanager
+    async def no_process(*_args):
+        yield None
+
+    async def task_start():  # a task session's start: prepared under the skill's lease, never spawned
+        transport = mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})
+        assert seen == []  # constructing the transport must not prepare a launch before entering the lease
+        async with transport:
+            pass
+
+    with monkeypatch.context() as unspawned:  # later starts use the real transport again
+        unspawned.setattr(mcp_client, "_stdio_with_diagnostics", no_process)
+        asyncio.run(task_start())
     (argv, cwd, started), = seen  # the row's variables and the task's marker over its skill's script environment
     assert (argv, cwd) == (["node", str(home / "scripts" / "server.mjs")], str(home))
     assert {key: started[key] for key in ("WITNESS", scope, "OUROBOROS_SKILL_NAME", "OUROBOROS_SKILL_STATE_DIR")} == {
