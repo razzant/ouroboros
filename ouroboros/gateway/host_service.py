@@ -393,7 +393,7 @@ async def _bounded_host_read(ctx: HostServiceContext, operation: Callable[[], An
 
 
 async def _authenticated(
-    ctx: HostServiceContext, raw_token: str, permission: str = "",
+    ctx: HostServiceContext, raw_token: str, permission: str = "", *, allow_watch_sign_in: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     """Resolve the request's skill (and one grant) off the event loop.
 
@@ -404,6 +404,15 @@ async def _authenticated(
     """
 
     def resolve() -> tuple[str, Dict[str, Any]]:
+        from ouroboros.skill_token import is_watch_token, watch_sign_in_scope
+
+        if is_watch_token(token := str(raw_token or "").strip()):
+            scope = watch_sign_in_scope(token) if allow_watch_sign_in and not permission else None
+            if scope is None or scope.root != ctx.data_dir.resolve():
+                raise HostServiceAuthError("invalid watch sign-in token for this endpoint")
+            ctx._assert_active_token(scope.skill, {"content_hash": scope.content_hash})
+            scope.require_current()
+            return scope.skill, {"watch_sign_in": scope}
         skill_name, token_payload = ctx.authenticate_token_payload(raw_token)
         if permission:
             ctx.require_permission(skill_name, token_payload, permission)
@@ -444,9 +453,13 @@ def _identity_facts(ctx: HostServiceContext) -> tuple[str, str]:
 
 
 async def _api_identity(request: Request) -> JSONResponse:
+    from ouroboros.skill_token import WatchDispatchRefused
+
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        await _authenticated(ctx, request.headers.get("x-skill-token", ""))
+        await _authenticated(ctx, request.headers.get("x-skill-token", ""), allow_watch_sign_in=True)
+    except WatchDispatchRefused:
+        return _json_error("watch sign-in is no longer authorized", 403)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     name, description = await asyncio.to_thread(_identity_facts, ctx)

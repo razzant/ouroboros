@@ -61,10 +61,10 @@ supervisor/ — background thread inside server.py (§5)
   queue_publication.py, park_confirmation.py — revisioned snapshots, exact parks and independent Activity receipts (§5)
   queue_snapshot.py, queue_timeouts.py — re-exported by `supervisor.queue`: snapshot/restore; activity timeouts (§5)
   queue_transitions.py, task_ownership.py — root seal (`acceptance_fences`), Resume, evolution stop, fenced Project delete; ownership reads precede queue lock (§6)
-  queue_schedules.py, schedule_lifecycle.py, followup_policy.py — re-exported by `supervisor.queue`: schedules, lifecycle, `followup_relation` (§5)
-  schedule_time.py, schedule_occurrence.py — cron/tz parsing; at most one root per occurrence
-  schedule_notes.py — due `kind:"notify"` → signed `reminder` System row (no model, no retry)
-  schedule_view.py — pure schedule facts and digest
+  queue_schedules.py, schedule_lifecycle.py, followup_policy.py — `queue` exports: schedules, edits, `followup_relation` (§5)
+  schedule_time.py, schedule_occurrence.py — cron/tz; at most one root per occurrence
+  schedule_notes.py — due `notify` → signed `reminder` System row (no model/retry)
+  schedule_watch.py, schedule_view.py — watch reads and triggers; pure facts and digest (§5)
   work_stop_migration.py — one-time boot conversion of legacy stops by `work_stop_format` (no execution authority) (§5)
   restart_retention.py, restart_returns.py — stop retention and queue return (§9)
   cognitive_operations.py — operation leases/wait marks (`wait_for_tasks` picks responsible parent); no durable ledger (§6)
@@ -234,6 +234,7 @@ ouroboros/ — agent core and shared runtime (§6)
   upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
   local_model.py, local_model_autostart.py, local_model_launch.py, local_model_probe.py — built-in llama-cpp server (§3)
   mcp_client.py, mcp_discovery.py — MCP identity/masks/launch admission; manager-owned joinable listing/settle (§6 MCP)
+  watch_reader.py — pin skill/MCP reads (§5)
   mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
   mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine
   mcp_headers.py, mcp_import.py — origin-bound headers; draft import
@@ -370,7 +371,7 @@ ouroboros/ — agent core and shared runtime (§6)
   plan_intention_ledger.py — ask `intention` record; never a verdict
   plan_record.py — per-task plan record (schema 3) (§6 Plan construction and review)
   provider_models.py, provider_connections.py — kind table, route grammar, connection rows and revisions; `ACTIVE_MODEL_SETTING_KEYS` excludes Heavy (§7)
-  schedule_contract.py — 5-field cron/IANA tz SSOT (§5)
+  schedule_contract.py — 5-field cron, IANA zones and watch definitions (§5)
   repo_remotes.py — Git fetch URLs (`managed` read/update-only official vs `origin` personal; §8)
   betterleaks_runtime.py — pinned Betterleaks across six platforms (§8)
   server_auth.py — non-localhost `OUROBOROS_NETWORK_PASSWORD` gate (warns unset), recall peer (§4; §8)
@@ -600,7 +601,7 @@ ouroboros/ — agent core and shared runtime (§6)
     presence.py — `configure_presence`, `presence_cancel_work` (§12)
     peer_delegate.py, peer_letter.py — `delegate_to_ouroboros`, `message_ouroboros`, `ask_sender` (§6, §12)
     task_tree.py — `tree_note`/`tree_read`
-    followup.py — `manage_schedules` (list/get for any task; changes root-only, audited), `schedule_followup` (`notify=true` note; `state/scheduled_tasks.json`; §5)
+    followup.py, followup_trigger.py — `manage_schedules` (all read, roots edit with audit), `schedule_followup` (§5)
     join_ledger.py — direct-child dispositions, `peek_task`, `discard_child_result` (§6)
     control.py — restart, timeout, scheduling, review, chat history, model switch, `schedule_subagent` (§6 Delegated subagents)
     control_delegation.py — delegation-budget affordances, `move_to_project` (§6 Project placement)

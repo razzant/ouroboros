@@ -70,6 +70,10 @@ class ToolAccessDecision:
     guard: str = ""
 
 
+class WatchDispatchRefused(ValueError):
+    """A local watch dispatch gate refused; the ordinary handler did not run at that boundary."""
+
+
 @dataclass(frozen=True)
 class ResolvedResourceBinding:
     """One dispatch-selected logical root and its exact physical target."""

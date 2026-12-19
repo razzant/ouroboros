@@ -41,6 +41,9 @@ from ouroboros.platform_layer import (
 )
 from ouroboros.process_containment import seconds_left
 from ouroboros.skill_loader import find_skill, grant_status_for_skill, skill_state_dir
+from ouroboros.skill_token import (
+    WatchSettings, WatchSettingsChanged, check_watch_dispatch, in_watch_dispatch, watch_settings_scope,
+)
 from ouroboros.tool_effects import bound_tool_installation
 from ouroboros.tools.process_facts import publish_process_facts
 from ouroboros.tools.registry import ToolContext
@@ -78,6 +81,7 @@ _INTERACTION_REFUSALS = (PAYLOAD_REPLACED, "activation_unsettled", "skill_replac
                          "live_coordination_unavailable")
 # Call-boundary argument mismatch before the extension handler body executes (classified as TOOL_ARG_ERROR).
 ARG_ERROR = "arg_error"
+WATCH_SETTINGS_CHANGED = "watch_settings_changed"
 
 
 def _require_bound_payload(skill_name: str, expected: str, found: Any) -> None:
@@ -579,6 +583,7 @@ def _child_process(
             _interaction_publication(str(payload["skill_name"]), str(payload["extension_generation"]))
         confirmed = external_handoff("extension_process")
         with tracked_start() as publish, operation_start():
+            check_watch_dispatch()
             proc = contained_popen(subprocess.Popen, cmd, **kwargs)  # noqa: S603 - argv is host-constructed
             publish(proc)
     except BaseException as exc:
@@ -702,7 +707,7 @@ def _run_child(
 
             stderr_text = stderr.decode("utf-8", errors="replace").strip()
             safe_stderr = (sanitize_tool_result_for_log(stderr_text)[-2000:] if stderr_text else ""
-                           ) if discloses_failure(payload.get("skill_name")) else WITHHELD
+                           ) if not in_watch_dispatch() and discloses_failure(payload.get("skill_name")) else WITHHELD
             code_detail = _format_child_returncode(int(proc.returncode or 0))
             detail = f"{code_detail}; {safe_stderr}" if safe_stderr else code_detail
             raise ExtensionProcessError(f"extension child exited abnormally: {detail}")
@@ -715,6 +720,8 @@ def _run_child(
                              skill_name=str(payload.get("skill_name") or ""))
         if result.get("ok") is not True:
             raw_kind = result.get("failure_kind")
+            if raw_kind == WATCH_SETTINGS_CHANGED and payload.get("watch_settings") is not None:
+                raise WatchSettingsChanged("Watch extension settings changed during the read.")
             kind = raw_kind if raw_kind == ARG_ERROR or raw_kind in _INTERACTION_REFUSALS else "error"
             raise ExtensionProcessError(str(result.get("error") or "extension child failed"), failure_kind=kind)
         return dict(result)
@@ -812,17 +819,37 @@ def _readable_settings(skill: Any, drive_root: pathlib.Path, settings: Dict[str,
     return api.get_settings(skill.manifest.env_from_settings)
 
 
-def _operator_settings_for_child(skill: Any, drive_root: pathlib.Path) -> dict | None:
+def _operator_settings_for_child(skill: Any, drive_root: pathlib.Path, *, watch: bool = False) -> dict | None:
     """Inside a task, the operator's own variables for the skill's permitted settings keys (``skill_environ``),
     forwarded in the existing private call payload: the child's environment is scrubbed, so they would not reach
     it otherwise. Never a document value: the child reads the document itself on every read, so a save during a
-    long call reaches its next read. Grants filter here and in the child."""
+    long call reaches its next read. Grants filter here and in the child.
+    Outside a task the same forward belongs to a watch read alone: a watch pins the effective document
+    (``skill_settings`` — the task's own variables inside a task, the operator's outside one), so without this
+    payload an isolated watch would lose a permitted operator-only input that an ordinary task read still
+    delivers; unrelated taskless callers keep nothing. A watch projects its payload without the PluginAPI read
+    below: inside a watch that read pins its scope against this partial operator mapping and would refuse the
+    dispatch before the child spawns, and its one-reader claim is not ours to make on a mapping that is not a
+    document; the shared ``readable_settings_keys`` selection on the effective document keeps the same
+    allowlist, grant and document-held-secret rule the child's own read applies."""
     from ouroboros.config import SETTINGS_DEFAULTS
     from ouroboros.settings_integrity import _TASK_SETTINGS, skill_environ
 
-    if _TASK_SETTINGS.get() is None:
+    if _TASK_SETTINGS.get() is None and not watch:
         return None
     environ = {key: value for key, value in skill_environ().items() if key in SETTINGS_DEFAULTS}
+    if watch:
+        from ouroboros.extension_plugin_api import readable_settings_keys
+        from ouroboros.settings_integrity import skill_settings
+
+        declared = list(skill.manifest.env_from_settings or [])
+        if "read_settings" not in {str(item).strip() for item in skill.manifest.permissions or []}:
+            return {}
+        grants = grant_status_for_skill(drive_root, skill)
+        document = skill_settings(strict=True)
+        keys = readable_settings_keys(declared, document, env_allow=declared,
+                                      granted_upper=grants.get("granted_keys") or [])
+        return WatchSettings.readable(keys, environ)  # the operator's GITHUB_REPO for a declared github_repo too
     return _readable_settings(skill, drive_root, environ, grant_status_for_skill(drive_root, skill))
 
 
@@ -955,10 +982,11 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
     env = _base_env_for_skill(skill, dispatch_drive_root, repo_dir)
     model_capable = _extension_has_model_credentials(skill, dispatch_drive_root)
     dispatch_id = f"extension:tool:{uuid.uuid4().hex}"
+    watched = watch_settings_scope(skill_state_dir(dispatch_drive_root, skill.name), skill.name)
     result = _run_child(
         {
             "mode": "tool",
-            "operator_settings": _operator_settings_for_child(skill, dispatch_drive_root),
+            "operator_settings": _operator_settings_for_child(skill, dispatch_drive_root, watch=watched is not None),
             "skill_name": skill.name,
             "surface": str(ext_tool.get("name") or ""),
             "args": dict(args or {}),
@@ -968,6 +996,7 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
             "skills_repo_path": str(ext_tool.get("skills_repo_path") or repo_dir),
             "content_hash": str(ext_tool.get("content_hash") or ""),
             "installation": bound_tool_installation(ext_tool),
+            **({"watch_settings": (watched.keys, watched.digest)} if watched is not None else {}),
         },
         skill_dir=skill.skill_dir,
         drive_root=dispatch_drive_root,
@@ -1149,7 +1178,10 @@ def _child_import_lease(drive_root, name, payload, *, bound_interaction):
         yield
 
 
-def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: pathlib.Path, skills_repo_path: pathlib.Path, *, operator_settings: dict | None = None, catalog_settings: dict | None = None, expected_content_hash: str = "", expected_installation: str = "", expected_runtime_identity: str = "") -> Any:
+def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: pathlib.Path, skills_repo_path: pathlib.Path, *,
+                          operator_settings: dict | None = None, catalog_settings: dict | None = None,
+                          expected_content_hash: str = "", expected_installation: str = "",
+                          expected_runtime_identity: str = "", watch_settings: WatchSettings | None = None) -> Any:
     """A bound call loads the reviewed bytes from the same installation."""
     from ouroboros.config import load_settings
     from ouroboros.extension_loader import load_extension
@@ -1163,7 +1195,10 @@ def _load_child_extension(skill_name: str, drive_root: pathlib.Path, repo_dir: p
         # The document as it reads now; the dispatching task's operator variables stand in where it is unset.
         # ``strict`` (``get_settings_state``): a present document that cannot be read is unknown, never defaults.
         with settings_read_environ({**os.environ, **(operator_settings or {})}):
-            return load_settings(strict=True) if strict else load_settings()
+            document = load_settings(strict=True) if strict or watch_settings is not None else load_settings()
+        if watch_settings is not None:
+            watch_settings.require(document)
+        return document
 
     skills = discover_skill_identity(drive_root, skill_name, repo_path=str(skills_repo_path))
     skill = next((item for item in skills if item.name == skill_name), None)
@@ -1398,6 +1433,8 @@ def _child_main(input_path: str) -> None:
     skill_name = str(payload["skill_name"])
     take_child_ws_relay_failures()
     mode = str(payload.get("mode") or "")
+    scoped_settings = payload.get("watch_settings") if mode == "tool" else None
+    watch_settings = WatchSettings(*scoped_settings) if scoped_settings is not None else None
     channel = call = outcome = None
     if mode == "route":
         from ouroboros.extension_route_stream import ChildResponseChannel
@@ -1415,6 +1452,7 @@ def _child_main(input_path: str) -> None:
                 skill_name, drive_root, repo_dir, skills_repo_path,
                 operator_settings=payload.get("operator_settings"),
                 catalog_settings=payload.get("catalog_settings") if mode == "catalog" else None,
+                watch_settings=watch_settings,
                 expected_content_hash=str(payload.get("content_hash") or ""),
                 expected_installation=str(payload.get("installation") or ""),
                 expected_runtime_identity=str(payload.get("runtime_identity") or ""))
@@ -1461,6 +1499,8 @@ def _child_main(input_path: str) -> None:
     finally:
         # Ended before unload (an on_unload callback is no step of the call); a refusal survives the call's raise.
         step_stop = release_child_tool_call(call)
+        if watch_settings is not None and watch_settings.changed.is_set():
+            outcome = {"ok": False, "failure_kind": WATCH_SETTINGS_CHANGED}
         try:
             from ouroboros.extension_loader import unload_extension
             unload_extension(skill_name)

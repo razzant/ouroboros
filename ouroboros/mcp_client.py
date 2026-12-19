@@ -551,11 +551,8 @@ def parse_servers(
                            "configured_count": len(entries), "tool_count": 0, "last_error": message, "code": "MCP_ID_AMBIGUOUS"})
     return out
 
-# Async transport.
-
-
 @contextmanager
-def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
+def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str, *, pinned: bool = False):
     """Project this connection's SDK log records through ``_redact_error_text``.
 
     Invalid server JSON makes the transport logger record a validation traceback,
@@ -570,6 +567,8 @@ def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
 
     def project_log(record: logging.LogRecord) -> bool:
         if _SDK_DIAGNOSTIC_CONFIG.get() is cfg:
+            if pinned:
+                return False  # a background read does not publish raw wire diagnostics
             message = record.getMessage()
             if record.exc_info:
                 message += "\n" + logging.Formatter().formatException(record.exc_info)
@@ -589,10 +588,10 @@ def _redacted_sdk_logs(cfg: MCPServerConfig, logger_name: str):
 
 
 @asynccontextmanager
-async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any = None):
+async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any = None, *, pinned: bool = False):
     # SDK stderr otherwise goes straight to the host console, outside masking.
-    with _redacted_sdk_logs(cfg, "mcp.client.stdio"):
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr:
+    with _redacted_sdk_logs(cfg, "mcp.client.stdio", **({"pinned": True} if pinned else {})):
+        with (open(os.devnull, "w") if pinned else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")) as stderr:
             if launch is not None:  # a managed domain's server: its container side is the executor's record first
                 try:
                     launch.require_cli()  # the only positive proof that nothing can start: nothing adopted either
@@ -607,7 +606,7 @@ async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any
                 # Any failure after adoption may follow the CLI's spawn (the SDK can raise attaching its pipes), so
                 # the container side is settled, never abandoned: an unconfirmed end keeps the executor's record.
                 settled = launch is None or await asyncio.to_thread(launch.settle)
-                diagnostic = _stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_TAIL_BYTES)
+                diagnostic = "" if pinned else _stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_TAIL_BYTES)
                 if diagnostic:
                     log.warning("MCP stdio stderr (%s): %s", cfg.id, diagnostic)
                     heard_from_server(_stderr_diagnostic(stderr, cfg, MCP_STDIO_STDERR_NOTE_BYTES))
@@ -620,7 +619,7 @@ async def _stdio_with_diagnostics(params: Any, cfg: MCPServerConfig, launch: Any
 
 
 @asynccontextmanager
-async def _http_with_guards(cfg: MCPServerConfig):
+async def _http_with_guards(cfg: MCPServerConfig, *, pinned: bool = False):
     """One HTTP/SSE connection: the SDK transport behind the origin guard, with redacted SDK logs.
 
     Configured headers are the client's defaults and go as written, except names the
@@ -634,7 +633,8 @@ async def _http_with_guards(cfg: MCPServerConfig):
     """
     from ouroboros.mcp_oauth import StoredBearer, applies
 
-    guard, bearer = _CredentialOriginGuard(cfg), (StoredBearer(cfg) if applies(cfg) else None)
+    guard = _CredentialOriginGuard(cfg, pinned=True) if pinned else _CredentialOriginGuard(cfg)
+    bearer = StoredBearer(cfg) if not pinned and applies(cfg) else None
 
     def bearer_client(headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
         client = guard.client(headers=headers, timeout=timeout, auth=auth)
@@ -643,7 +643,7 @@ async def _http_with_guards(cfg: MCPServerConfig):
 
     client_factory = bearer_client if bearer is not None else guard.client
     sse = cfg.transport == "sse"
-    with _redacted_sdk_logs(cfg, "mcp.client.sse" if sse else "mcp.client.streamable_http"):
+    with _redacted_sdk_logs(cfg, "mcp.client.sse" if sse else "mcp.client.streamable_http", **({"pinned": True} if pinned else {})):
         opened = mcp_catalog.http_transport(sse_client if sse else streamablehttp_client)(  # notes its own 404 stand-ins
             cfg.url, headers=cfg.wire_headers(), httpx_client_factory=client_factory, auth=bearer)
         try:
@@ -660,9 +660,9 @@ async def _http_with_guards(cfg: MCPServerConfig):
             raise
 
 
-def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] = None):
+def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] = None, *, pinned: bool = False):
     if cfg.transport in ("streamable_http", "sse"):
-        return _http_with_guards(cfg)
+        return _http_with_guards(cfg, pinned=True) if pinned else _http_with_guards(cfg)
     if cfg.transport != "stdio":
         raise RuntimeError(f"Unsupported transport: {cfg.transport!r}")
     from ouroboros.execution_domain import attached_launch
@@ -690,18 +690,18 @@ def _transport_factory(cfg: MCPServerConfig, host_env: Optional[Dict[str, str]] 
         params = (StdioServerParameters(command=launch.argv[0], args=launch.argv[1:],
                                         env={**installation_scope_entries(), **launch.env}) if launch is not None
                   else StdioServerParameters(command=argv[0], args=argv[1:], **selected))
-        return _stdio_with_diagnostics(params, cfg, launch)  # every server's stderr: masked, bounded, kept for a failure
+        return _stdio_with_diagnostics(params, cfg, launch, **({"pinned": True} if pinned else {}))  # only foreground calls retain masked stderr
     return leased_stdio(cfg, transport) if cfg.skill else transport()
 
 
 @asynccontextmanager
-async def _session(cfg: MCPServerConfig):
+async def _session(cfg: MCPServerConfig, *, pinned: bool = False):
     """One fresh client session over ``cfg``'s transport; leaving it joins both contexts."""
     if not _MCP_SDK_AVAILABLE:  # raised before any transport exists: a proven no-send
         missing = RuntimeError("MCP client SDK not installed. Add `mcp>=1.30,<2.0` to the runtime.")
         missing.mcp_unsent_joined = True
         raise missing
-    async with _transport_factory(cfg) as streams:  # every transport yields (read, write, ...)
+    async with (_transport_factory(cfg, pinned=True) if pinned else _transport_factory(cfg)) as streams:
         async with ClientSession(streams[0], streams[1]) as session:
             yield session
 
@@ -756,9 +756,11 @@ async def _list_tools_async(cfg: MCPServerConfig, *, timeout_sec: int) -> List[D
 
 
 async def _call_tool_async(
-    cfg: MCPServerConfig, tool_name: str, arguments: Dict[str, Any], *, timeout_sec: int
+    cfg: MCPServerConfig, tool_name: str, arguments: Dict[str, Any], *, timeout_sec: int, keep_raw: bool = False,
+    before_call: Optional[Callable[[Any], Awaitable[Callable[..., Awaitable[Any]]]]] = None,
+    before_transport: Callable[[], None] | None = None,
 ) -> ToolResult:
-    """Open a fresh session and preserve the SDK-owned error bit."""
+    """One session; an optional host read proof supplies the checked sender for that session."""
     from ouroboros.owner_pause import submit_async_operation, submit_async_preparation, OwnerPauseRefused, _TOOL_OPERATION
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -770,23 +772,25 @@ async def _call_tool_async(
 
     async def _do() -> ToolResult:
         nonlocal unsent_joined, returned, used
+        if before_transport is not None:
+            before_transport()
         refusal = None
-        async with _session(cfg) as session:
+        async with (_session(cfg, pinned=True) if before_call is not None else _session(cfg)) as session:
             used = session  # whether its call was answered outlives a timeout in the SDK's own checks
             try:
                 await session.initialize()
+                send = await before_call(session) if before_call is not None else session.call_tool
             except BaseException as exc:
-                # Includes timeout cancellation before tools/call. Keep the
-                # original exception, but join both contexts before proof.
+                # Retain even a pre-call timeout; join both contexts before proving no send.
                 refusal = exc
             else:
                 try:
-                    pending = submit_async_operation(None, session.call_tool, tool_name, arguments)
+                    pending = submit_async_operation(None, send, tool_name, arguments)
                 except (OwnerPauseRefused, ModelWaitInterrupted, PhysicalDispatchInterrupted, UsageAccountingError, StoreError) as exc:
                     refusal = exc
                 else:
                     result = await pending  # any error here may follow a send
-                    returned = with_returned(_tool_result_from_call_result(result), result)
+                    returned = with_returned(_tool_result_from_call_result(result), result, keep_raw=keep_raw)
         if refusal is not None:
             # Failed/unfinished cleanup never reaches this positive phase fact.
             unsent_joined = True
@@ -834,9 +838,6 @@ def _tool_result_from_call_result(result: Any) -> ToolResult:
         text=_stringify_call_result(result),
         meta={"mcp_is_error": is_error},
     )
-
-
-# Sync wrapper.
 
 
 def _run_async(coro_factory: Callable[[], Awaitable[Any]], *, join_timeout: Optional[int] = None,

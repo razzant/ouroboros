@@ -1,6 +1,8 @@
-// How long Activity says a task has run, in words; a queue row's two clocks said as one while they read the same.
-// The clocks are the queue read's wall time since its start and counted execution time, whether or not a limit is set (CLIENT_CONTRACT).
+// How Activity says time. How long a task has run, in words, a queue row's two clocks said as one while they read the
+// same (the queue read's wall time since its start and counted execution time, whether or not a limit is set,
+// CLIENT_CONTRACT); and a schedule's stored instant for the owner.
 import { fmt } from './i18n.js';
+import { escapeHtmlAttr as esc } from './ui_primitives.js';
 
 /** How long a task has run, in words (DESIGN §2): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
  * «1700s» or «90 h 28 min». A duration the row does not carry is '' — unknown is never «0s». */
@@ -39,4 +41,19 @@ export function queueClockWords(elapsed, execution = null) {
     return budget > wall
         ? fmt('{elapsed} elapsed · {execution} counted as execution, including earlier runs', { elapsed: tightSpent, execution: tightCharged })
         : fmt('{elapsed} elapsed · {execution} counted as execution', { elapsed: tightSpent, execution: tightCharged });
+}
+
+/** A stored UTC schedule instant for the owner in ONE zone: the schedule's own (`timeZone`, the zone its cadence is
+ * said in), else this viewer's. One fixed English format inside the English line (never the browser's locale, which
+ * mixed two languages in one line); the exact UTC instant stays in `datetime`/`title`. Records stay UTC; an
+ * unparseable value is shown raw rather than guessed. */
+export function scheduleInstantHtml(value, { timeZone, includeYear = false } = {}) {
+    const raw = String(value || '');
+    const parsed = new Date(raw);
+    if (!raw || Number.isNaN(parsed.getTime())) return esc(raw);
+    // Storage's sentence shape ("16 Oct at 18:10", storage_format.whenLabel), in the given zone.
+    const date = parsed.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(includeYear ? { year: 'numeric' } : {}), timeZone });
+    const time = parsed.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
+    const exact = parsed.toISOString().replace('.000Z', 'Z');
+    return `<time datetime="${esc(exact)}" title="${esc(exact)}">${esc(fmt('{date} at {time}', { date, time }))}</time>`;
 }

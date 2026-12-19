@@ -25,7 +25,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence
 
 from ouroboros.contracts.plugin_api import (
     ExecutionMode,
@@ -94,7 +94,7 @@ from ouroboros.skill_loader import (
     compute_content_hash,
     requested_core_setting_keys,
 )
-from ouroboros.skill_token import SkillToken
+from ouroboros.skill_token import SkillToken, watch_host_token, watch_settings_scope
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -168,6 +168,8 @@ def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Option
     later takes the token the earlier wrote instead of replacing it, which the
     Host Service would then refuse to the earlier caller.
     """
+    if scoped := watch_host_token(pathlib.Path(state_dir), skill_name):
+        return scoped
     token_path = pathlib.Path(state_dir) / AUTH_TOKEN_FILENAME
     payload = read_json_dict(token_path) or {}
     token = str(payload.get("token") or "")
@@ -1206,25 +1208,7 @@ class PluginAPIImpl:
         log.log(level_no, "[ext %s] %s %s", self._skill, message, fields or "")
 
     def _readable_settings_keys(self, keys: Sequence[str], settings: Dict[str, Any]) -> list[str]:
-        """The settings keys a request may see in ``settings``, the document its values come from: allowlisted,
-        and a core key, or a custom secret that document holds, only with its owner grant."""
-        protected_upper = {k.upper() for k in FORBIDDEN_SKILL_SETTINGS}
-        protected_upper.update(requested_core_setting_keys(list(self._env_allow), settings))
-        readable: list[str] = []
-        for raw_key in keys or ():
-            key = str(raw_key).strip()
-            canonical = key.upper()
-            if not key:
-                continue
-            if canonical in protected_upper and canonical not in self._granted_upper:
-                # Do not reveal forbidden/core key presence without a grant.
-                continue
-            if key not in self._env_allow and canonical not in self._env_allow_upper:
-                continue
-            settings_key = canonical if canonical in protected_upper else key
-            if settings_key not in readable:
-                readable.append(settings_key)
-        return readable
+        return readable_settings_keys(keys, settings, env_allow=self._env_allow, granted_upper=self._granted_upper)
 
     def _runtime_unloading(self) -> bool:
         with _lock:
@@ -1242,12 +1226,15 @@ class PluginAPIImpl:
             if "read_settings" not in self._permissions:
                 # Missing permission fails closed without leaking key presence.
                 return {}
-            document = self._current_settings()
+            scope = watch_settings_scope(self._state_dir, self._skill)
+            document = self._current_settings() if scope is None else skill_settings(self._settings_reader, strict=True)
             if self._runtime_unloading():
                 return {}
             if validate is not None:
                 validate(document)
             settings = session_settings(self, document)
+            if scope is not None:
+                scope.require(settings)
             from ouroboros.telegram_owner_bot import hand_settings  # one bot, one local reader (its docstring)
             return hand_settings(self._skill, {key: settings[key] for key in self._readable_settings_keys(keys, document)
                                                if key in settings}, self._drive_root, claim=self._claim_bot_on_read)
@@ -1286,6 +1273,8 @@ class PluginAPIImpl:
             if self._runtime_unloading():
                 return closed
             readable, settings = self._readable_settings_keys(keys, document), session_settings(self, document)
+            if (scope := watch_settings_scope(self._state_dir, self._skill)) is not None:
+                scope.require(settings)
             from ouroboros.telegram_owner_bot import hand_settings
             values = hand_settings(self._skill, {key: settings[key] for key in readable
                                                  if settings.get(key) is not None and str(settings.get(key)).strip() != ""},
@@ -1416,7 +1405,8 @@ class PluginAPIImpl:
         return root
 
     def get_skill_token(self) -> SkillToken:
-        return SkillToken(mint_skill_token(self._state_dir, self._skill, self._skill_dir))
+        return SkillToken(mint_skill_token(self._state_dir, self._skill, self._skill_dir),
+                          skill=self._skill, state_dir=self._state_dir)
 
     def read_memory(self, operation: str, parameters: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         """``memory_reader.read_memory`` over this host's data root (``drive_root``), never a payload-named path;
@@ -1471,6 +1461,32 @@ class PluginAPIImpl:
 
 class StalePublicationError(RuntimeError):
     """A write bound to a publication that is no longer its skill's live one: nothing was written."""
+
+
+def readable_settings_keys(keys: Sequence[str], settings: Dict[str, Any], *, env_allow: Iterable[str],
+                           granted_upper: Iterable[str]) -> list[str]:
+    """The settings keys a request may see in ``settings``, the document its values come from: allowlisted,
+    and a core key, or a custom secret that document holds, only with its owner grant. One rule for a skill's
+    ``get_settings``/``get_settings_state`` and the settings a watch pins (``watch_reader``)."""
+    env_allow = frozenset(env_allow)
+    env_allow_upper, granted_upper = frozenset(k.upper() for k in env_allow), frozenset(granted_upper)
+    protected_upper = {k.upper() for k in FORBIDDEN_SKILL_SETTINGS}
+    protected_upper.update(requested_core_setting_keys(list(env_allow), settings))
+    readable: list[str] = []
+    for raw_key in keys or ():
+        key = str(raw_key).strip()
+        canonical = key.upper()
+        if not key:
+            continue
+        if canonical in protected_upper and canonical not in granted_upper:
+            # Do not reveal forbidden/core key presence without a grant.
+            continue
+        if key not in env_allow and canonical not in env_allow_upper:
+            continue
+        settings_key = canonical if canonical in protected_upper else key
+        if settings_key not in readable:
+            readable.append(settings_key)
+    return readable
 
 
 def commit_while_published(api: Any, commit: Callable[[], Any]) -> Any:

@@ -21,7 +21,7 @@ from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import build_task_contract, normalize_allowed_resources
 from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
 from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS as RESERVED_TEMPLATE_FIELDS
-from ouroboros.schedule_contract import without_place_carrier
+from ouroboros.schedule_contract import WATCH_TRIGGER_KEYS as _WATCH_KEYS, without_place_carrier
 from ouroboros.utils import atomic_write_json, in_worker_process, read_json_dict, utc_now_iso
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from supervisor.schedule_time import (
@@ -69,6 +69,7 @@ _RUNTIME_OWNED_FIELDS: tuple[str, ...] = (
     "last_outcome", "previous_run_open",
     # The occurrence protocol's host facts (supervisor/schedule_occurrence.py).
     "occurrence", "hold", "continuation_of", "delete_requested_at", "delete_requested_by", "delete_reason",
+    "watch_state",  # what a watch's reader observed (supervisor/schedule_watch.py)
 )
 # Audit only lifecycle and assignment facts, never the private task template.
 _AUDIT_ROW_KEYS: tuple[str, ...] = (
@@ -308,6 +309,8 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
                    if trigger.get("expr") is not None else {}),
                 **({"run_at": _bounded_projection_text(trigger.get("run_at"), _SCHEDULE_FIELD_CHARS)}
                    if trigger.get("run_at") is not None else {}),
+                **({name: _bounded_projection_text(trigger[name], 128) if isinstance(trigger[name], str) else trigger[name]
+                    for name in _WATCH_KEYS[1:] if name in trigger} if trigger.get("type") == "watch" else {}),
             }
         elif key in {"id", "last_task_id", "skill"}:
             # Identities are selectors, not display previews. Truncating one can
@@ -364,7 +367,7 @@ def _schedule_projection_row(raw: Dict[str, Any]) -> Dict[str, Any]:
         row["occurrence"] = {key: str(occurrence.get(key) or "") for key in ("phase", "task_id", "due_at")}
     facts = decorate(raw, datetime.datetime.now(datetime.timezone.utc))
     for key in ("display_name", "kind", "timezone", "destination", "outcome", "previous_run_open", "waiting_detail",
-                "withdrawal", "author", "requires_consciousness"):
+                "withdrawal", "author", "requires_consciousness", "watch_status"):
         if key in facts:
             row[key] = facts[key]
     row.update({key: _bounded_projection_text(raw[key], 16) for key in ("own_time_wait", "own_time_observation")

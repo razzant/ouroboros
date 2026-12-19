@@ -210,7 +210,7 @@ def doors(tmp_path, monkeypatch):
     assert host_sign_in._authenticated is host_service._authenticated
     who = {"skill": "telegram-bot", "official": True, "checked": []}
 
-    async def authenticated(_ctx, token, permission=""):
+    async def authenticated(_ctx, token, permission="", *, allow_watch_sign_in=False):
         if not token:
             raise host_service.HostServiceAuthError("missing skill token")
         assert permission in {"", "presence"}  # /identity asks none; every feed door asks presence

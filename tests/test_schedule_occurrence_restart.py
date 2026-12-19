@@ -2,16 +2,150 @@
 from __future__ import annotations
 
 import copy
+import datetime
 
 import pytest
 
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue_schedules
 from supervisor import schedule_occurrence as occurrence
+from supervisor import schedule_watch
 from tests import test_schedule_occurrence as fixtures
+from tests import test_schedule_watch as watch
 from tests._store_shared import delete_result, unreadable_result
+from tests.test_schedule_transition_repair import _api
+from tests.test_schedule_watch import feed  # noqa: F401
 
 _row, _rows, q = fixtures._row, fixtures._rows, fixtures.q
+
+
+def _accepted_before_row_write(q, monkeypatch, sid):
+    original = queue_schedules._write_scheduled_tasks
+
+    def interrupted(data, *args, **kwargs):
+        if any(row["id"] == sid and (row.get("occurrence") or {}).get("phase") == "admitted" for row in data["tasks"]):
+            return False
+        return original(data, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_schedules, "_write_scheduled_tasks", interrupted)
+        q.queue.check_scheduled_tasks()
+    claim = watch.stored(q, sid)["occurrence"]
+    receipt = load_task_result(q.root, claim["task_id"])["schedule_admission"]
+    assert not q.pending and claim["phase"] == "claimed"
+    assert (receipt["token"], receipt["dispatch"]) == (claim["token"], "none")
+    return claim, receipt
+
+
+def _replayed(q, claim, receipt):
+    # The first recovery advances the row; lose its in-memory queue before dispatch and recover again.
+    for _ in range(2):
+        q.pending.clear()
+        q.queue.check_scheduled_tasks()
+        [task] = q.pending
+        assert task["id"] == claim["task_id"] and task["text"] == receipt["task"]["text"]
+        assert task["metadata"]["schedule_occurrence"] == receipt["task"]["metadata"]["schedule_occurrence"]
+
+
+def _edit_trigger(q, sid, trigger, writer):
+    if writer == "tool":
+        answer = watch.edit(q, {"trigger": trigger}, sid=sid)
+        assert answer["status"] == "updated", answer
+        return answer
+    row = watch.stored(q, sid)
+    return _api(q, {**row, "trigger": trigger})["schedule"]
+
+
+def test_clock_receipt_recovery_does_not_spend_new_watch_limit(q, feed, monkeypatch):  # noqa: F811
+    _row(q, cron=True, intent={"kind": "system_repo"})
+    before = watch.stored(q, "s1")
+    claim, receipt = _accepted_before_row_write(q, monkeypatch, "s1")
+    # Only the cited task-tool path can turn a clock into a watch; the form never binds a read.
+    assert watch._change(watch._root(q), watch.SPEC, "Follow Ann's letters", sid="s1")["ok"]
+    for answer in ("baseline", "changed"):
+        watch.look(q, feed, answer, sid="s1")
+    edited = watch.stored(q, "s1")
+    _replayed(q, claim, receipt)
+    after = watch.stored(q, "s1")
+    assert after["enabled"] and not after.get("completed_at") and after["last_task_id"] == claim["task_id"]
+    assert after["watch_state"] == edited["watch_state"] and schedule_watch.status(after)["runs"] == 0
+    assert after["task"] == before["task"] and after.get("writer_origin") == before.get("writer_origin")
+    watch.finish(q)
+    q.queue.check_scheduled_tasks()
+    [new] = q.pending
+    assert new["id"] != claim["task_id"] and new["metadata"]["schedule_occurrence"]["watch"]["count"] == 1
+
+
+@pytest.mark.parametrize("writer", ["tool", "form"])
+def test_watch_receipt_recovery_keeps_a_clock_even_at_the_same_time(q, feed, monkeypatch, writer):  # noqa: F811
+    watch.put(q)
+    watch.look(q, feed, "baseline")
+    watch.look(q, feed, "changed")
+    claim, receipt = _accepted_before_row_write(q, monkeypatch, "w")
+    trigger = {"type": "once", "run_at": claim["due_at"]}
+    _edit_trigger(q, "w", trigger, writer)
+    _replayed(q, claim, receipt)
+    after = watch.stored(q)
+    assert after["trigger"] == trigger and after["enabled"] and not after.get("completed_at")
+    assert after["watch_state"]["runs"] == 1 and "watch" not in after
+    assert after["last_task_id"] == claim["task_id"]
+    watch.finish(q)
+    q.queue.check_scheduled_tasks()
+    [new] = q.pending
+    assert new["id"] != claim["task_id"] and "watch" not in new["metadata"]["schedule_occurrence"]
+
+
+def test_watch_receipt_recovery_keeps_new_read_observations(q, feed, monkeypatch):  # noqa: F811
+    watch.put(q, mode="windows", max_runs=3)
+    observed = datetime.datetime.now(watch.UTC) - datetime.timedelta(seconds=1)
+    watch.look(q, feed, watch.ready((watch.K1, 0, 60), observed=observed))
+    claim, receipt = _accepted_before_row_write(q, monkeypatch, "w")
+    # A new read can report the same window key with another time before recovery.
+    assert watch._change(watch._root(q), {"tool": "read_feed", "arguments": {"box": "other"}},
+                         "Follow Ann's letters")["ok"]
+    watch.look(q, feed, watch.ready((watch.K1, 0, 70), (watch.K2, 0, 70), observed=observed))
+    new_state = watch.stored(q)["watch_state"]
+    _replayed(q, claim, receipt)
+    after = watch.stored(q)["watch_state"]
+    assert after["pending"] == new_state["pending"] and after["next_check_at"] == new_state["next_check_at"]
+    assert after["runs"] == 1 and after["admitted"] == [schedule_watch._digest(watch.K1)]
+
+
+@pytest.mark.parametrize(("writer", "limit"), [("tool", 2), ("form", 1)])
+def test_lowering_watch_limit_consumes_but_replays_owed_receipt(q, feed, monkeypatch, writer, limit):  # noqa: F811
+    from supervisor.schedule_time import prune_consumed_once_records
+
+    watch.put(q, mode="windows", max_runs=5)
+    observed = datetime.datetime.now(watch.UTC) - datetime.timedelta(seconds=1)
+    for key in (watch.K1, watch.K2):
+        watch.look(q, feed, watch.ready((key, 0, 60), observed=observed))
+        q.queue.check_scheduled_tasks()
+        assert len(q.pending) == 1
+        watch.finish(q)
+    watch.look(q, feed, watch.ready((watch.K3, 0, 60), observed=observed))
+    claim, receipt = _accepted_before_row_write(q, monkeypatch, "w")
+    watch.rewrite(q, lambda row: occurrence.set_hold(row, "receipt_failed", retry_sec=0))
+    before = watch.stored(q)
+    reply = _edit_trigger(q, "w", {**before["trigger"], "max_runs": limit}, writer)
+    after = watch.stored(q)
+    assert reply["completed_at"] == after["completed_at"] and reply["enabled"] is False
+    assert after["occurrence"] == claim and after["hold"] == before["hold"]
+    assert after["watch_state"]["admitted"] == before["watch_state"]["admitted"]
+    assert after["watch_state"]["runs"] == 2 and not after["watch_state"]["next_check_at"]
+    refusal = watch.act(q, "restore")
+    assert refusal["status"] == "consumed_not_rearmed" and not refusal["changed"] and refusal["audit"] == "recorded"
+    _replayed(q, claim, receipt)
+    recovered = watch.stored(q)
+    assert recovered["completed_at"] == after["completed_at"] and recovered["watch_state"]["runs"] == 3
+    aged = datetime.datetime.now(watch.UTC).timestamp() + 60
+    assert prune_consumed_once_records([recovered], aged) == ([recovered], 0)
+    watch.finish(q)
+    q.queue.check_scheduled_tasks()
+    assert prune_consumed_once_records([watch.stored(q)], aged) == ([], 1)
+    assert watch._change(watch._root(q), {"max_runs": 4}, "Follow Ann's letters")["ok"]
+    rearmed = watch.stored(q)
+    assert rearmed["enabled"] and not rearmed.get("completed_at") and rearmed["watch_state"]["runs"] == 3
+    assert rearmed["last_task_id"] == claim["task_id"] and len(rearmed["watch_state"]["admitted"]) == 3
 
 
 

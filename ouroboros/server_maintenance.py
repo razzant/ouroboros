@@ -18,6 +18,7 @@ from ouroboros.server_process import DATA_DIR, _restart_requested, _supervisor_s
 from ouroboros import display_projections, host_notice
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from ouroboros.utils import utc_now_iso
+from supervisor import schedule_watch
 
 
 def _installed_skill_names():
@@ -333,8 +334,8 @@ def _periodic_supervisor_maintenance(
     last_custody_reap: list, last_review_reconcile: list, *, stop_event: Any = None, ctx: Any = None,
 ) -> None:
     """Throttled upkeep on the supervisor tick, nothing history-sized inline (INV-24).
-    A tick starts the schedule duty when a pass is due (``schedule_time.pass_due``)
-    and its previous pass ended; the 20 s cadence independently starts cancel, delivery,
+    A tick starts schedule admission and watch reads independently when due and the prior pass has ended
+    (``schedule_time.pass_due``, ``schedule_watch.reads_due``); the 20 s cadence starts cancel, delivery,
     question, notice, usage and synthesis duties and the WAL checkpoint lane's look, plus the
     held-Continue re-check while a pending Continue waits under its writer hold and the archive
     recovery while a queued row's archive read is owed, and owes the
@@ -352,7 +353,7 @@ def _periodic_supervisor_maintenance(
     if _stop_requested(stop_event):
         return
     now = time.time()
-    from supervisor import queue
+    from supervisor import queue, schedule_time
     from ouroboros import custody_owed
     from ouroboros.dialogue_retry import bind_wake
 
@@ -435,16 +436,15 @@ def _periodic_supervisor_maintenance(
     from ouroboros.maintenance import child as maintenance_child
     if maintenance_child.owed():  # a process's first look, or a job scheduled since: reserve the owed lanes only
         _tick_maintenance_child()
-    # When a pass has something new to decide (a due instant, a table write, rows waiting on other
-    # facts: ``schedule_time.pass_due``), never merely per tick; a pass still running skips this one.
-    from supervisor.schedule_time import pass_due
-    if not pass_due(queue.DRIVE_ROOT, now):
-        pass
-    elif _SCHEDULE_SWEEP_LOCK.acquire(blocking=False):
-        _start_maintenance_thread(_SCHEDULE_SWEEP_LOCK, "schedule-admission", _run_schedule_duty,
-                                  (stop_event, _SCHEDULE_SWEEP_LOCK))
-    else:
-        _duty_busy(_SCHEDULE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
+    for duty, due, stalled in (
+            (HostDuty("schedule-admission", _SCHEDULE_SWEEP_LOCK, _run_schedule_duty),
+             schedule_time.pass_due, BODY_MAINTENANCE_INTERVAL_SEC),
+            (host_duty("schedule-watch"), schedule_watch.reads_due, CUSTODY_SWEEP_SEC)):
+        if due(queue.DRIVE_ROOT, now):  # something new to decide, never merely per tick; a running pass skips this one
+            if duty.latch.acquire(blocking=False):  # independent lanes: a long watch read never blocks admission
+                _start_maintenance_thread(duty.latch, duty.name, duty.run, (stop_event, duty.latch))
+            else:
+                _duty_busy(duty.latch, stalled)
     dispatch_display_projections(ctx)
 
 
@@ -1246,6 +1246,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("schedule-admission", _SCHEDULE_SWEEP_LOCK, _run_schedule_duty),
     HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
     HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
+    HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
 )
 TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
