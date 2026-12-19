@@ -13,7 +13,7 @@ import {
     paintWakeRows, spendDetails, summaryDetailsHtml, summaryHtml, wakeRowHtml, wakesCardHtml,
 } from '../modules/consciousness_dashboard.js';
 import { consciousnessMark, wakeCheckChip, wakeCheckText, wakeCostText } from '../modules/consciousness_words.js';
-import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, createTranslator, flushMisses, pendingMisses, SCOPE_SEPARATOR, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
@@ -1031,6 +1031,8 @@ test('a held own wake is its own block under the headline, its controls those of
 
 test('the Dashboard block keeps the last confirmed controls, disabled, across a retired read, and follows a newer state', async () => {
     const env = installDom();
+    let reword = () => {};
+    window.addEventListener = (type, listener) => { if (type === 'ouro:language-changed') reword = listener; };
     const mount = fakeMount();
     const holder = document.createElement('div');
     mount.regions.set('[data-cx-held]', holder);
@@ -1040,7 +1042,7 @@ test('the Dashboard block keeps the last confirmed controls, disabled, across a 
     const STOP = { action: 'stop', target: WAKE, scope: 'cascade' };
     const held = { enabled: true, status: 'wake_paused', position: 'Also on its own and in places', live_wake_task_id: WAKE,
         live_wake_held: true, detail: 'Its own wake-up stopped at its allowance ($2.99).',
-        live_wake_hold: { cause: 'allowance', ceiling_usd: 2.99 } };
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 2.99, resume_additional_usd: 7 } };
     const body = (bg, controls) => ({ bg_consciousness_enabled: true, bg_consciousness_state: bg, works: [work(controls)] });
     let latest = body(held, [RESUME, STOP]);
     let gates = 0;
@@ -1064,6 +1066,25 @@ test('the Dashboard block keeps the last confirmed controls, disabled, across a 
         latest = null;
         tell();
         assert.deepEqual(controls(), ['Resume (disabled)', 'Stop now (disabled)', 'Costs']);
+        const advice = block.querySelector('.cx-held-advice');
+        const resume = block.querySelector('[data-resume-run]');
+        const door = block.querySelector('[data-open-task]');
+        const readsAtHold = reads;
+        assert.equal(advice.textContent, 'Estimated room on Resume: $7.00');
+        door.focus();
+        applyPayload({ language: 'fr', english: false, entries: {
+            'Estimated room on Resume: {amount}': { text: 'Estimation : {amount}' },
+            'code:consciousness.open_main': { text: 'Ouvrir dans Main' },
+        } });
+        reword();
+        assert.equal(advice.textContent, 'Estimation : $7.00');
+        assert.ok(advice.hasAttribute('data-i18n-fmt'));
+        assert.equal(door.textContent, 'Ouvrir dans Main ↗');
+        assert.equal(block.querySelector('[data-open-task]'), door);
+        assert.equal(document.activeElement, door);
+        assert.equal(block.querySelector('[data-resume-run]'), resume);
+        assert.equal(resume.disabled, true);
+        assert.deepEqual([reads, gates], [readsAtHold, 1]);
         // A newer body that no longer offers Resume removes it.
         latest = body(held, [STOP]);
         tell();
@@ -1075,11 +1096,14 @@ test('the Dashboard block keeps the last confirmed controls, disabled, across a 
         latest = body({ ...held, status: 'thinking', live_wake_held: false, detail: 'Wake-up runs.' }, [STOP]);
         tell();
         assert.equal(block.hidden, true);
+        reword();
+        assert.equal(block.hidden, true, 'a dictionary cannot revive the stale wake');
         await new Promise((resolve) => setTimeout(resolve, 0));
         assert.deepEqual([reads, gates], [before + 1, 2], 'the tab re-reads consciousness and asks for the state once');
     } finally {
         controller.destroy();
         restoreDom(env.prior);
+        applyPayload({ language: '', english: true, entries: {} });
     }
 });
 
@@ -1190,9 +1214,8 @@ test('a language change says the headline, coverage and list names again in plac
     assert.deepEqual(window.events.get('ouro:language-changed'), [], 'the tab owns the listener');
 });
 
-// A tab mounted on the bookkeeping DOM for a language change, its words in text nodes (`orderedText`). The overlay's walk
-// finds nothing here, so whatever is said in the new words was said by the tab's producers; `sent` collects every key
-// reported for translation.
+// A tab mounted on the bookkeeping DOM for a language change, its words in text nodes (`orderedText`). The overlay's
+// automatic walk finds nothing here, so new words come from the tab's producers; `sent` collects the translation misses.
 async function languageTab(t, options) {
     orderedText(t);
     const cleanups = [];
@@ -1207,17 +1230,102 @@ async function languageTab(t, options) {
     t.after(() => { delete NodeStub.prototype.getBoundingClientRect; });
     env.document.documentElement = new NodeStub('html');
     env.document.createTreeWalker = () => ({ nextNode: () => null });
-    setMissTransport((payload) => { sent.push(...payload.items.map((item) => item.key)); return Promise.resolve(null); });
+    setMissTransport((payload) => { sent.push(...payload.items); return Promise.resolve(null); });
     controller = initConsciousnessDashboard({ mount: env.mount, state: { activePage: 'chat' },
         readPlacesFn: async () => ({ places: [] }), ...options });
     await controller.refresh();
-    const speak = (revision, entries) => {
-        applyPayload({ language: revision ? 'ru' : '', english: !revision, revision,
+    const speak = (revision, entries, language = revision ? 'ru' : '') => {
+        applyPayload({ language, english: !revision, revision,
             entries: Object.fromEntries(Object.entries(entries).map(([key, text]) => [key, { text }])) });
         env.window.dispatchEvent({ type: 'ouro:language-changed' });
     };
-    return { ...env, controller, speak, keys: () => [...sent, ...pendingMisses()] };
+    return { ...env, controller, speak, sent, keys: () => [...sent.map((item) => item.key), ...pendingMisses()] };
 }
+
+test('Resume repaints the held wake advice in the current language before its read returns', async (t) => {
+    const taskId = 'held-language', key = 'Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left';
+    const snapshot = normalizeConsciousness({ enabled: true, status: 'wake_paused', live_wake_task_id: taskId,
+        live_wake_held: true, live_wake_hold: { cause: 'allowance', resume_additional_usd: 7.25, resume_available_usd: 3.5 } });
+    const latest = { works: [{ work_id: taskId, room: 1, episode: { task_id: taskId, live: true }, confirmed: true,
+        controls: [{ action: 'resume', target: taskId }] }] };
+    let reads = 0, resolveRead;
+    const reply = new Promise((resolve) => { resolveRead = resolve; });
+    const { mount, routes, calls, speak, sent, keys } = await languageTab(t, { ws: { send() {}, isConnected: () => true },
+        stateSnapshots: { latest: () => latest }, read: () => ++reads === 1 ? Promise.resolve(snapshot) : reply });
+    const advice = mount.querySelector('.cx-held-advice');
+    const resume = mount.querySelector('.cx-held-actions').children.find((node) => node.dataset.resumeRun);
+    const path = `/api/tasks/${taskId}/resume`;
+    routes.set(path, { ok: true, status: 200, json: async () => ({ ok: true }) });
+    const overlay = createTranslator();
+    const isAdvice = (key) => /Estimated room on Resume|Оценка:|Geschätzt:/.test(key);
+    const see = (text) => {
+        const leaf = advice.firstChild;
+        // The text double exposes `data`; the browser's overlay reads the same value through `nodeValue`.
+        Object.defineProperty(leaf, 'nodeValue', { configurable: true, get: () => leaf.data, set: (value) => { leaf.data = value; } });
+        overlay.applyTo(leaf);
+        assert.ok(mount.querySelector('.cx-held-advice') === advice);
+        assert.equal(advice.textContent, text);
+    };
+    try {
+        speak(1, { [key]: 'Оценка: сейчас {available} из {additional}' });
+        assert.equal(reads, 1, 'changing language reads nothing');
+        assert.equal(advice.textContent, 'Оценка: сейчас $3.50 из $7.25');
+        assert.equal(resume.disabled, false);
+        resume.dispatchEvent({ type: 'click', target: resume, stopPropagation() {} });
+        assert.equal(resume.disabled, true, 'the press repaints before the read returns');
+        see('Оценка: сейчас $3.50 из $7.25');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual([calls.filter((url) => url === path).length, reads], [1, 2], 'one Resume, with its second read still pending');
+        assert.deepEqual(keys().filter(isAdvice), [], 'the translated advice never becomes a key');
+
+        speak(2, {}, 'de');
+        see('Estimated room on Resume: $7.25 from the allowance, $3.50 available now because the total budget has less left');
+        await flushMisses();
+        assert.deepEqual(sent.filter(({ key }) => isAdvice(key)).map(({ key, context }) => [key, context.source, context.params]),
+            [[key, key, ['additional', 'available']]], 'only the English advice template and its parameter names are reported');
+        speak(3, { [key]: 'Geschätzt: {additional}; verfügbar: {available}' }, 'de');
+        see('Geschätzt: $7.25; verfügbar: $3.50');
+        assert.deepEqual(keys().filter(isAdvice), [key]);
+    } finally {
+        resolveRead(snapshot);
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+});
+
+test('the held wake\'s task door moves with its body to Settings and says that list\'s scoped label before the read answers', async (t) => {
+    const snapshot = normalizeConsciousness({ enabled: true, status: 'wake_paused', live_wake_task_id: 'held-moving',
+        live_wake_held: true, live_wake_hold: { cause: 'owner' } });
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'consciousness' };
+    const level = new NodeStub('section');
+    level.className = 'settings-live-page';  // the class of Settings' own host (settings.js `liveLevel`)
+    let reads = 0, out = null, answer;  // `out`: the read the move starts, answered when the test says
+    const { mount, speak } = await languageTab(t, { state,
+        read: () => { reads += 1; return out ?? Promise.resolve(snapshot); } });
+    mount.className = 'dashboard-panel';
+    hostLivePage('consciousness', level);
+    // The one body stands under whichever list shows it: look where it is.
+    const door = () => [mount, level].map((host) => host.querySelector('.cx-held-door')).find(Boolean).querySelector('[data-open-task]');
+    speak(1, { [`Open in Main ↗${SCOPE_SEPARATOR}.dashboard-panel`]: 'Ici ↗',
+        [`Open in Main ↗${SCOPE_SEPARATOR}.settings-live-page`]: 'Là ↗' }, 'fr');
+    const first = door();
+    assert.equal(first.textContent, 'Ici ↗', 'said under the Dashboard');
+    out = new Promise((resolve) => { answer = resolve; });
+    try {
+        const before = reads;
+        Object.assign(state, { activePage: 'settings', settingsPath: 'consciousness' });
+        settingsShows('consciousness', 'opened');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(reads, before + 1, 'its read is out');
+        assert.ok(door() === first && level.contains(first), 'the same door, in the hosted body');
+        assert.equal(first.textContent, 'Là ↗', 'said in the new list\'s scope while the read is still out');
+        answer(snapshot);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(door() === first && first.textContent === 'Là ↗', 'and after the answer');
+    } finally {
+        answer(snapshot);
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+});
 
 test('the Dashboard headline keeps a selected literal reason when the wording changes', async (t) => {
     const reason = 'E_DEMO "paper" & <literal>', key = 'Wake failed ({reason}); retry later.', picked = 'pape';

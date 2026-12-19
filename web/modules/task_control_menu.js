@@ -49,8 +49,8 @@ const resumeReads = new Set();
 // (`taskControlBusy`, which a menu reads) or the reconciling read its answered Resume still awaits.
 export const resumePending = (taskId) => taskControlBusy(taskId) || resumeReads.has(String(taskId || '').trim());
 export const resumeEligible = (taskId, canResume) => Boolean(canResume?.()) && !resumePending(taskId);
-export const taskResumeLabel = () => tr('task.control.resume', 'Resume');
-export const taskCloseLabel = () => tr('task.control.close_expired', 'Close');
+export const taskResumeLabel = (translate = tr) => translate('task.control.resume', 'Resume');
+export const taskCloseLabel = (translate = tr) => translate('task.control.close_expired', 'Close');
 
 // The direct button and the menu use the same request owner. Only a work's Resume control enables this door
 // (the server offers it where the Resume door accepts now); the caller re-checks that control on click.

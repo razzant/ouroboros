@@ -139,7 +139,6 @@ function makePluralRules(tag) {
 /** `{map: {"0": "other", …}, period, categories}` for a tag, as the memory stores it so Python
  *  (which has no Intl) can select the same plural form. Null when the engine does not know the tag. */
 export function pluralSelectMap(tag) {
-    if (!engineKnowsLocale(tag)) return null;
     const rules = makePluralRules(tag);
     if (!rules) return null;
     const map = {};
@@ -373,19 +372,12 @@ export function tr(code, english = '', missing = english, { passive = false } = 
     if (state.english) return english;
     const entry = state.entries[CODE_PREFIX + code];
     const text = entryText(entry);
-    if (passive && typeof text !== 'string') return missing;
-    if (typeof text === 'string') {
-        // A generated entry remembers the English it translated; a reworded source is a stale
-        // miss and the English shows until the generator catches up. An owner's or an import's
-        // pin keeps rendering whatever the English says: a pin survives an upstream reword.
-        if (staleCatalog(entry, english)) {
-            if (passive) return missing;
-            noteMiss(CODE_PREFIX + code, { source: english, stale: true });
-            return missing;
-        }
-        return unsigned(text, english);
-    }
-    noteMiss(CODE_PREFIX + code, { source: english });
+    // A generated entry remembers the English it translated; a reworded source is a stale
+    // miss and the English shows until the generator catches up. An owner's or an import's
+    // pin keeps rendering whatever the English says: a pin survives an upstream reword.
+    const stale = typeof text === 'string' && staleCatalog(entry, english);
+    if (typeof text === 'string' && !stale) return unsigned(text, english);
+    if (!passive) noteMiss(CODE_PREFIX + code, { source: english, ...(stale ? { stale: true } : {}) });
     return missing;
 }
 
@@ -580,6 +572,14 @@ export function chromeTextSource(el) {
     if (el.__ouroCodeText) return el.__ouroCodeText.english;
     const node = el.firstChild;
     return node?.nodeType === TEXT_NODE && node === el.lastChild ? textSource(node) : el.textContent;
+}
+
+/** Resolve a mounted label and report the catalog miss. Text keys include the sign; catalog words gain it. */
+export function catalogLabel(el, code, source, sign = '') {
+    if (state.english) return source + sign;
+    const words = tr(code, source, null);
+    const catalog = words === null ? null : { text: words + sign, provenance: state.entries[CODE_PREFIX + code].provenance };
+    return lookupRenderedString(source + sign, el, state.entries, '', catalog).text;
 }
 
 function chromeOverride(source, el, code) {
@@ -943,10 +943,11 @@ export function applyPayload(payload) {
     return state;
 }
 
-/** Chrome put under <body> and measured at once (a menu placed against its row): the overlay translates it now
- *  instead of at its next frame, and keeps it as its own, so another language or dictionary rewrites it in place. */
-export function translateNow(root) {
+/** Chrome put under <body> and measured at once (a menu placed against its row): the overlay translates it now, as its own,
+ *  not at the next frame. A `returning` control also takes back what an English switch missed while it was out. */
+export function translateNow(root, { returning = false } = {}) {
     if (!state.english && translator && root) translator.applyTo(root);
+    else if (returning && translator && root) translator.restore(root);
 }
 
 /** Recheck a small mounted control whose scope can change without a mutation the overlay observes. */

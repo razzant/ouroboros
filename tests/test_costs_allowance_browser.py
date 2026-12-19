@@ -318,6 +318,143 @@ def _overlay(page, change) -> None:
     page.route("**/api/state*", state)
 
 
+def _check_resume_advice(page, engine, url):
+    """Check the active dictionary and the next revision in a fresh context on the same allowance server."""
+    from playwright.sync_api import expect
+
+    estimate = ("Estimated room on Resume: {additional} from the allowance, {available} available now because "
+                "the total budget has less left")
+    advice = (estimate + "; raising the limit alone resumes nothing. "
+              "Stop now on its card ends it and frees the clock for its next check.")
+    amounts = {"additional": "$7.00", "available": "$3.00"}
+    english = advice.format(**amounts)
+    short_pin = "Оценка без совета: {additional}, доступно {available}"
+    translated = ("Сейчас доступно {available} из {additional}. Повышение лимита не возобновляет задачу. "
+                  "Остановка на карточке освободит часы для следующей проверки.")
+    door_selector = '[data-open-task="wake-held"]'
+    english_door = "Open in Main ↗"
+    costs_door = "Открыть задачу из расходов ↗"
+    held_door = "Открыть задачу пробуждения ↗"
+    # Legacy imports have the typed arrow in the source. Neither entry supplies the catalog code.
+    imported_doors = {f"{english_door}\x1f#costs-allowance-state": costs_door,
+                      f"{english_door}\x1f.cx-held": held_door}
+
+    # Project a held wake using the host producer; leave the isolated server's switch untouched.
+    _overlay(page, lambda bg: _held({**bg, "enabled": True, "allowance_room_after": ""}, {
+        "resume_additional_usd": 7.0, "resume_available_usd": 3.0,
+    }))
+    dictionary = {"language": "en", "english": True, "revision": 0, "entries": {}}
+    page.add_init_script("window.addEventListener('ouro:language-changed', "
+                         "event => { window.testDictionaryRevision = event.detail.revision; });")
+
+    def read_dictionary(route):
+        if dictionary["revision"] < 2:
+            dictionary["revision"] += 1
+        route.fulfill(json=dictionary)
+
+    page.route("**/api/ui/i18n", read_dictionary)
+    # Page-specific reads; the shell's independent /api/state poll stays out of this comparison.
+    data_reads = []
+    page.on("request", lambda request: data_reads.append(request.url)
+            if request.url.partition("?")[0].endswith(("/api/consciousness", "/api/cost-breakdown")) else None)
+    page.goto(url + "/", wait_until="domcontentloaded")
+    # Both the boot read and the first socket-open dictionary refresh must settle before the test switches.
+    page.wait_for_function("window.testDictionaryRevision === 2", timeout=30_000)
+    page.evaluate("""async () => {
+        const i18n = await import('/static/modules/i18n.js');
+        window.testAdviceMisses = [];
+        i18n.setMissTransport(({items}) => { window.testAdviceMisses.push(...items); });
+    }""")
+
+    def apply_dictionary(language, entries, *, imports=None, generated_door=False):
+        dictionary.update(language=language, english=language == "en", revision=dictionary["revision"] + 1,
+                          entries={key: {"text": text, "provenance": "owner"} for key, text in entries.items()}
+                          | {key: {"text": text, "provenance": "imported"} for key, text in (imports or {}).items()})
+        if generated_door:
+            dictionary["entries"]["code:consciousness.open_main"] = {
+                "source": "Open in Main", "text": "Открыть в главном чате", "provenance": "generated"}
+        page.evaluate("""async payload => {
+            (await import('/static/modules/i18n.js')).applyPayload(payload);
+        }""", dictionary)
+        expect(page.locator("html")).to_have_attribute("lang", language)
+
+    def check_misses():
+        # Sample after the overlay's observer and before the next dictionary clears pending misses.
+        items = page.evaluate("""async () => {
+            const i18n = await import('/static/modules/i18n.js');
+            await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+            await i18n.flushMisses();
+            return window.testAdviceMisses.splice(0);
+        }""")
+        rendered = (*amounts.values(), "Оценка без совета:", "Сейчас доступно")
+        assert not [item for item in items if any(value in item["key"] for value in rendered)]
+        return [item["context"] for item in items if item["key"] == advice]
+
+    def capture(label, target):
+        if (shot := _evidence(f"{engine}-held-{label}.png")) is not None:
+            target.screenshot(path=str(shot))
+
+    # Main's shorter estimate has a translation; a freshly opened Costs card must still show all-English advice.
+    apply_dictionary("ru", {estimate: short_pin})
+    _costs(page, url, load=False)
+    line = page.locator("#costs-allowance-state .costs-allowance-line").filter(has=page.locator(door_selector))
+    note, door = line.locator(".costs-allowance-note"), line.locator(door_selector)
+    expect(note).to_be_visible()
+    capture("costs-partial", line)
+    expect(note).to_have_text(english)
+    expect(door).to_have_text(english_door)
+    (missing,) = check_misses()
+    assert missing["source"] == advice and sorted(missing["params"]) == sorted(amounts)
+    original_note, original_door = note.element_handle(), door.element_handle()
+    door.focus()
+    expect(door).to_be_focused()
+    reads_before = list(data_reads)
+    assert any(request.partition("?")[0].endswith("/api/consciousness") for request in reads_before)
+
+    # A newly generated catalog entry must not displace the scoped import already on the button.
+    for language, generated in (("ru", False), ("ru", True), ("en", False)):
+        russian = language == "ru"
+        apply_dictionary(language, {estimate: short_pin, advice: translated} if russian else {},
+                         imports=imported_doors if russian else None, generated_door=generated)
+        expected = translated.format(**amounts) if russian else english
+        expect(note).to_have_text(expected)
+        expect(door).to_have_text(costs_door if language == "ru" else english_door)
+        assert not check_misses()
+        assert data_reads == reads_before, data_reads
+        assert note.evaluate("(current, original) => current === original", original_note)
+        assert door.evaluate("(current, original) => current === original", original_door)
+        expect(door).to_be_focused()
+        capture("costs-generated" if generated else f"costs-{language}", line)
+
+    # The same snapshot is shown with just the estimate on the tab and in the open Shade.
+    for surface, selector in [("dashboard", "[data-cx-held] .cx-held"), ("shade", "#page-chat .cx-shade .cx-held")]:
+        if surface == "dashboard":
+            page.locator("[data-costs-consciousness]").click()
+        else:
+            _nav(page, "chat")
+            page.locator("#page-chat .cx-chip").click()
+        block = page.locator(selector)
+        advice_line = block.locator(".cx-held-advice")
+        expect(advice_line).to_have_text(estimate.format(**amounts), timeout=30_000)
+        link = block.locator(door_selector)
+        expect(link).to_have_text(english_door)
+        link.focus()
+        original = link.element_handle()
+        apply_dictionary("ru", {estimate: short_pin}, imports=imported_doors, generated_door=True)
+        expect(advice_line).to_have_text(short_pin.format(**amounts))
+        expect(link).to_have_text(held_door)
+        check_misses()
+        expect(link).to_be_focused()
+        assert link.evaluate("(current, old) => current === old", original)
+        capture(surface, block)
+        apply_dictionary("en", {})
+        expect(advice_line).to_have_text(estimate.format(**amounts))
+        expect(link).to_have_text(english_door)
+        expect(link).to_be_focused()
+        assert link.evaluate("(current, old) => current === old", original)
+    assert page.errors.unexpected() == [], page.errors.report()
+
+
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
 def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_with_data, engine):
     """The facts under the field in every state the owner can meet, each looked at on a desktop and a phone in both
@@ -337,6 +474,11 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
+            page = _page(browser, engine, **({"width": 390, "height": 844, "theme": "dark"} if engine == "webkit" else {}))
+            try:
+                _check_resume_advice(page, engine, url)
+            finally:
+                page.context.close()
             pages = {combo: _page(browser, engine, width=combo[0], height=combo[1], theme=combo[2]) for combo in COMBOS}
             _switch(pages[COMBOS[0]], url, True)
 

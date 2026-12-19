@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { applyPayload, CODE_PREFIX, createTranslator, pendingMisses } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, createTranslator, pendingMisses, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -1498,6 +1499,162 @@ test('Costs reads the allowance from the consciousness snapshot, /api/state when
     assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
     await card.fire('click', { target: mount.querySelector('[data-costs-consciousness]') });
     assert.deepEqual(tabs, ['consciousness']);
+});
+
+test('Costs rewords the whole Resume note and its focused task door without reading or remounting', async (t) => {
+    const { mount, routes, window, document, calls } = setup(t);
+    const short = 'Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left';
+    const suffix = '; raising the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
+    const dictionary = (entries) => loadDictionary({ language: 'fr', english: false, entries });
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    dictionary({ [short]: { text: 'Seulement {available} sur {additional}' } });
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, spent_24h_usd: 20, daily_usd: 20, allowance_status: 'exhausted',
+        model_route: { value: 'local', local: true, layer: 'consciousness' },
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 20, resume_additional_usd: 7, resume_available_usd: 3 } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const host = mount.querySelector('#costs-allowance-state');
+        const note = () => host.querySelectorAll('.costs-allowance-line').find(line => line.querySelector('[data-open-task]'))
+            .querySelector('.costs-allowance-note');
+        const button = () => host.querySelector('[data-open-task]');
+        const [heldNote, door] = [note(), button()];
+        assert.match(host.textContent, /Local model/);
+        assert.equal(heldNote.textContent, short.replace('{available}', '$3.00').replace('{additional}', '$7.00') + suffix);
+        assert.ok(heldNote.hasAttribute('data-i18n-fmt'));
+        assert.ok(pendingMisses().includes(short + suffix));
+        assert.ok(pendingMisses().includes(CODE_PREFIX + 'consciousness.open_main'));
+        assert.ok(!pendingMisses().some(key => key.includes('Resume') && /\$(7|3)\.00/.test(key)));
+        door.focus();
+        const reads = calls.length;
+        dictionary({ [short + suffix]: { text: 'Disponibles : {available} sur {additional}. La reprise est manuelle.' },
+            [CODE_PREFIX + 'consciousness.open_main']: { text: 'Ouvrir dans Main' },
+            [CODE_PREFIX + 'consciousness.model.local']: { text: 'Modèle local' } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(calls.length, reads);
+        const kept = () => {
+            assert.ok(note() === heldNote, 'the held note stayed mounted');
+            assert.ok(button() === door && document.activeElement === door, 'the original door kept focus');
+            assert.equal(door.textContent, 'Ouvrir dans Main ↗');
+            assert.equal(heldNote.textContent, 'Disponibles : $3.00 sur $7.00. La reprise est manuelle.');
+        };
+        kept();
+        window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
+        await settle(); await settle(); await settle();
+        assert.equal(calls.filter(url => url === '/api/consciousness').length, 2);
+        assert.match(host.textContent, /Modèle local/, 'the read really changed the row beside the focused link');
+        kept();
+        const opened = [];
+        window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+        await mount.querySelector('.costs-meters').fire('click', { target: door });
+        assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
+    } finally { costs.destroy(); }
+});
+
+test('Costs switches the focused total-budget wake door to the catalog label and back', async (t) => {
+    const { mount, routes, window, document, calls } = setup(t);
+    const english = { language: '', english: true, entries: {} };
+    t.after(() => loadDictionary(english));
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, live_wake_hold: { cause: 'total_budget' } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const button = () => mount.querySelector('#cost-total-state').querySelector('[data-open-task]');
+        const door = button();
+        assert.equal(door.textContent, 'Open in Main ↗');
+        door.focus();
+        const reads = calls.length;
+        const french = { language: 'fr', english: false,
+            entries: { [CODE_PREFIX + 'consciousness.open_main']: { text: 'Ouvrir dans Main' } } };
+        for (const [dictionary, label] of [[french, 'Ouvrir dans Main ↗'], [english, 'Open in Main ↗']]) {
+            loadDictionary(dictionary);
+            window.dispatchEvent({ type: 'ouro:language-changed' });
+            assert.equal(button(), door);
+            assert.equal(document.activeElement, door);
+            assert.equal(door.textContent, label);
+            assert.equal(calls.length, reads);
+        }
+    } finally { costs.destroy(); }
+});
+
+test('Costs moved between the Dashboard and Settings says its wake door in the new list\'s scope at once, not when the read that follows the move answers', async (t) => {
+    const { mount, routes, window, calls } = setup(t);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'costs' };
+    const level = new NodeStub('section');
+    level.className = 'settings-live-page';  // the class of Settings' own host (settings.js `liveLevel`)
+    mount.className = 'dashboard-panel';
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const held = response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1', live_wake_held: true,
+        live_wake_hold: { cause: 'total_budget' } });
+    let out = null;  // the read a move starts, answered when the test says
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', () => out?.promise ?? held);
+    // The one body stands under whichever list shows it: look where it is.
+    const door = () => [mount, level].map((host) => host.querySelector('#cost-total-state')).find(Boolean).querySelector('[data-open-task]');
+    const costs = initCosts({ mount, state });
+    try {
+        hostLivePage('costs', level);
+        loadDictionary({ language: 'fr', english: false, entries: Object.fromEntries([['dashboard-panel', 'Ici ↗'], ['settings-live-page', 'Là ↗']]
+            .map(([scope, text]) => [`Open in Main ↗${SCOPE_SEPARATOR}.${scope}`, { text, provenance: 'imported' }])) });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const first = door();
+        assert.equal(first.textContent, 'Ici ↗', 'loaded under the Dashboard');
+        const moves = [
+            ['Settings', 'Là ↗', () => { Object.assign(state, { activePage: 'settings', settingsPath: 'costs' }); settingsShows('costs', 'opened'); }],
+            ['the Dashboard', 'Ici ↗', () => { state.activePage = 'dashboard'; window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } })); }],
+        ];
+        for (const [list, words, move] of moves) {
+            let answer;
+            out = { promise: new Promise((resolve) => { answer = resolve; }) };
+            const reads = calls.filter((url) => url === '/api/consciousness').length;
+            move();
+            await settle(); await settle();
+            assert.equal(calls.filter((url) => url === '/api/consciousness').length, reads + 1, `${list}: its read is out`);
+            assert.ok(door() === first, 'the same door');
+            assert.equal(door().textContent, words, `${list}: said in its scope while the read is still out`);
+            answer(held);
+            out = null;
+            await settle(); await settle(); await settle();
+            assert.ok(door() === first && door().textContent === words, `${list}: and after the answer`);
+        }
+    } finally { costs.destroy(); }
+});
+
+test('Costs says its no-estimate Resume sentence in its pin scoped to .costs-allowance-note, before and after a global generated translation arrives', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const sentence = 'No spending estimate is available for Resume. Raising the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, spent_24h_usd: 20, daily_usd: 20, allowance_status: 'exhausted',
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 20 } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const note = mount.querySelector('[data-costs-wake-advice]');
+        assert.equal(note.textContent, sentence);
+        const pin = { [`${sentence}${SCOPE_SEPARATOR}.costs-allowance-note`]: { text: 'Pas d’estimation.', provenance: 'imported' } };
+        loadDictionary({ language: 'fr', english: false, entries: pin });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(note.textContent, 'Pas d’estimation.');
+        loadDictionary({ language: 'fr', english: false, revision: 2,
+            entries: { ...pin, [sentence]: { text: 'Estimation générale.', provenance: 'generated' } } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(note.textContent, 'Pas d’estimation.', 'the global generated words do not outrank the scoped pin');
+        assert.ok(mount.querySelector('[data-costs-wake-advice]') === note, 'the node stays');
+    } finally { costs.destroy(); }
 });
 
 test('Costs reads the window once more when the room time it gave passes, and only then', async (t) => {

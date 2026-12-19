@@ -641,20 +641,21 @@ class PreparationClaim:
     def abandon(self) -> bool:
         """Leave the row unwritten; free this token's copy only once another owner holds the row.
 
-        Returns whether another owner provably holds it. A row still this token's
-        (an unwritten refusal) or unreadable keeps the copy for recovery.
+        Returns whether another owner provably holds it. A row still this token's (an unwritten refusal: its requested
+        child, or its ``admitting`` receipt the queue owns nowhere else) or unreadable keeps the copy for recovery.
         """
         from supervisor import queue
-        from supervisor.task_admission import own_requested_child
+        from supervisor.task_admission import own_requested_child, own_unput_receipt, queue_owned_elsewhere
 
         with queue._queue_lock:
             reserved = queue.ADMISSION_RESERVATIONS.get(self.task_id)
+            elsewhere = queue_owned_elsewhere(self.ctx, self.task_id, None, admission_token=self.token)
         self.release()
         try:
             row = load_task_result(self.ctx.DRIVE_ROOT, self.task_id, strict=True) or {}
         except Exception:
             return False
-        if own_requested_child(row, self.token, reserved):
+        if own_requested_child(row, self.token, reserved) or (not elsewhere and own_unput_receipt(row, self.token)):
             return False
         if self.resource and not _row_references(row, self.resource):
             self.dispose()

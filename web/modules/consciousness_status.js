@@ -241,7 +241,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         chip.setAttribute('title', view.said);
     }
 
-    function paintShade() {
+    function paintShade({ languageOnly = false } = {}) {
         if (!view) return;
         const { snapshot, headline } = view;
         const heldView = heldWakeView(snapshot, lastData);
@@ -257,7 +257,8 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         writeTextInPlace(stateNote, heldView && headline.position ? ''
             : [headline.position ? headline.text : '', headline.note].filter(Boolean).join(' '));
         stateNote.hidden = !stateNote.textContent;
-        held.paint(heldView);
+        if (languageOnly) held.sayAgain(heldView);
+        else held.paint(heldView);
         const allowance = allowanceText(snapshot);
         writeTextInPlace(money, allowance);
         money.hidden = !allowance;
@@ -457,7 +458,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     if (globalThis.window) listen(globalThis.window, 'ouro:language-changed', () => {
         label.textContent = tr('consciousness.row', 'Consciousness');
         if (view) { view = chipView(lastFacts); paintChip(); }
-        if (open && view) paintShade();
+        if (open && view) paintShade({ languageOnly: true });
         if (open) paintCoverage();
         sayWakesAgain();
     });

@@ -713,6 +713,11 @@ def test_current_generation_job_that_could_not_record_its_outcome_is_recovered_t
         assert env.gen.wait_idle(_WAIT_SEC)
     assert env.row("unw1")["status"] == STATUS_REQUESTED and env.phase("unw1") == "ready"
     assert "unw1" not in env.pending_ids()
+    (text, meta), = [(text, kw["progress_meta"]) for _, text, kw in env.ctx.sent
+                     if kw.get("progress_meta", {}).get("subagent_task_id") == "unw1"]
+    assert "admission boundary" in text and "recovery keeps the request" in text
+    assert text == "⚠️ " + meta["error"] and "scheduled_result_authority_unknown" not in text
+    assert meta["notice"]["details"] == "scheduled_result_authority_unknown"
     report = prep.recover_interrupted_preparations(env.data)
     assert report["settled"] == ["unw1"], report
     assert env.row("unw1")["reason_code"] == "preparation_marker_unwritable"
@@ -848,6 +853,7 @@ def test_entry_claim_and_marker_never_wait_for_storage_on_the_event_loop(env, mo
 @pytest.mark.parametrize("busy", ["marker", "marker_and_refusal"])
 def test_busy_store_at_entry_is_typed_and_starts_no_preparation(env, monkeypatch, busy):
     from ouroboros import headless
+    from ouroboros.host_notice import mind_text, stored
     from ouroboros.store import StoreBusy
     from supervisor import task_admission
     from tests._store_shared import result_signature
@@ -874,15 +880,20 @@ def test_busy_store_at_entry_is_typed_and_starts_no_preparation(env, monkeypatch
     assert meta["subagent_event"] == "rejected" and meta["notice"]["code"] == "task_schedule_refused"
     assert meta["error"] == meta["notice"]["template"]
     assert text == "⚠️ " + meta["error"] and "scheduled_result_authority_unknown" not in text
+    notice = stored(meta)
     recovery = "The refusal was not recorded; recovery keeps the request."
     if busy == "marker":
         assert recovery not in text
+        assert "details" not in notice
+        assert mind_text({"notice": notice}) == ""
         assert row["status"] == "failed" and row["reason_code"] == "preparation_marker_unwritable"
         assert row["admission_outcome"] == "never_admitted" and row["artifact_status"] == "failed"
         assert drive_cleanup == ["workspace-preparation"]  # refusal cleanup left the event thread
     else:
         assert result_signature(env.data, "busy1") == before and "workspace_preparation" not in row
         assert text.endswith(recovery)
+        assert notice.get("details") == "scheduled_result_authority_unknown"
+        assert mind_text({"notice": notice}) == "\n[Details: scheduled_result_authority_unknown]"
         assert drive_cleanup == []
 
 

@@ -20,7 +20,7 @@ Tick: liveness, log rotation, worker health, events, bridge intake, `enforce_due
 
 ### Admission and addressing
 
-Headless addressing fixes at admission (`log_addressing.ingress_chat_id`). A registered Project's explicit `chat_id` must match its thread (else typed 400 so Main cards never detach); Project-less API tasks default to `HIDDEN_CHAT_ID` (0). Confirmed browser Publish requests Main via `source="web"`/`WEB_UI_CHAT_ID` (caller-declared, not auth); other non-Project addresses refuse. Main gets host-stamped completion only for work addressed/bound there; other work stays hidden (silent in chat; readable via the terminal, `--result-json-out`, Logs, `GET /api/tasks/<id>`). Inactive reserved Projects keep their chat for lifecycle refusal.
+Admission fixes headless addressing (`log_addressing.ingress_chat_id`). An explicit Project `chat_id` must match its thread (typed 400 prevents detached Main cards); without a Project the API defaults to `HIDDEN_CHAT_ID` (0). Confirmed browser Publish requests Main via `source="web"`/`WEB_UI_CHAT_ID` (caller-declared, not auth); other non-Project addresses refuse. Only work addressed/bound to Main gets host-stamped completion there; hidden work stays readable via terminal, `--result-json-out`, Logs, `GET /api/tasks/<id>`. Inactive reserved Projects retain chat for lifecycle refusal.
 
 Admission names use no model; `task_named` never titles by status. Authored `title` (`ouroboros run --title`/contract/schedule) sets `title`/`suggested_name` (`metadata.title`/`metadata.project_id` get 400); first-line fallback sets `suggested_name` only. `start_task` requires a root title for separate new work.
 
@@ -28,7 +28,7 @@ Admission names use no model; `task_named` never titles by status. Authored `tit
 
 `_claim_worker_launch` reserves row and slot under Q; the lane checks schedules and commits marks before put (`_commit_launch`; restore never replays `possible`). Contention keeps row/attempt/marks. Refusal frees reservations, not dead-slot custody; mail runs off Q (§6.2). Dispatch, release and expiry read `governing_continuation`; chooser, mark and readback check source, prior attempt and outbox (§6). No-put proof grants neither expiry nor retry; the reaper checks mark or unchanged predecessor. New Pause keeps its park across result gaps and Close on readback. A fresh app-stop hold beats its predecessor's RUNNING replica; real starts and terminals stand. `task_status.execution_observation` separates activity from lifecycle; orphan inference is pooled-only. Accepted/sealed descendants stay fenced except exact pauses.
 
-`new_task_id` mints 16 random lowercase hex digits. `workspace_preparation` admits off-loop without re-put, retries contended refusal receipts and settles proven nonadmission (§10.19). Admission gaps reuse unchanged result signatures and retire on proven unreserved absence. Child-count prechecks pass unknowns to `schedule_delegation_refusal`; `forward_to_worker` reaches requested children.
+`new_task_id`: 16 random lowercase hex digits. `workspace_preparation` admits off-loop without re-put, retries contended refusal receipts and settles proven nonadmission (§10.19). Claim-backed refusals kept for recovery carry the code in fixed notice Details. Admission gaps reuse unchanged result signatures and retire on proven unreserved absence. Child-count prechecks pass unknowns to `schedule_delegation_refusal`; `forward_to_worker` reaches requested children.
 
 ### Schedules and follow-ups
 

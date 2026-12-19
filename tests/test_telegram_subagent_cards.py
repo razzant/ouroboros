@@ -711,7 +711,7 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
     refusal = Mock(side_effect={"saved": None, "failed": OSError("store unavailable"),
                                 "busy": StoreBusy("current store busy: database is locked", reason="contention")}[persistence])
     monkeypatch.setattr(task_admission, "persist_never_admitted_refusal", refusal)
-    preparation = SimpleNamespace(token="claim-1", refusal_fields=lambda: {},
+    preparation = SimpleNamespace(token="claim-1", crossed=False, refusal_fields=lambda: {},
                                   abandon=Mock(return_value=abandoned), after_refusal=Mock(),
                                   store_gate=lambda operation, **_kwargs: operation())
     sent = []
@@ -739,6 +739,21 @@ def test_rejection_preserves_persistence_qualification(tmp_path, monkeypatch, ow
         assert "scheduled_result_authority_unknown" not in text, "owner words carry no internal code"
     assert chat_id == 42 and text == "⚠️ " + expected
     assert fields["role"] == "system"
+    notice = fields["progress_meta"].get("notice")
+    if owner_sentence:
+        expected_template = fallback[0] + (owner_addendum if failed else "")
+        expected_notice = {"code": "task_schedule_refused", "template": expected_template, "values": fallback[1]}
+        if failed and not abandoned:
+            expected_notice["details"] = "scheduled_result_authority_unknown"
+        assert notice == expected_notice
+        if delegation_role == "subagent" and notice.get("details"):
+            plugin, api = _setup(tmp_path, monkeypatch)
+            frame = {"chat_id": chat_id, "text": text, **fields, **fields["progress_meta"]}
+            asyncio.run(plugin._make_outbound(api)(frame))
+            card = _Rec.sent[0][1]
+            assert "recovery keeps the request" in card and notice["details"] not in card
+    else:
+        assert notice is None
     if delegation_role == "subagent":
         assert fields["system_type"] == "subagent_admission_notice"
         assert fields["progress_meta"]["error"] == expected, "the web card reads this public error field"
