@@ -125,6 +125,45 @@ def test_restart_marker_temporarily_fences_but_does_not_hold_healthy_schedules(w
     assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
 
 
+def test_idle_independent_watch_previews_settled_history_without_loading_its_body(world, monkeypatch):
+    from supervisor import schedule_watch
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    _, root, _ = world
+    rows = []
+    for status in ("completed", "scheduled"):
+        tid = f"prior-{status}"
+        write_task_result(root, tid, status)
+        row = {"id": status, "enabled": True, "next_run_at": "", "last_task_id": tid,
+               "last_outcome": {"task_id": tid, "report_only": False},
+               "task": {"type": "task", "text": "Follow a change in this example"},
+               "watch": {"arguments": {}, "binding": {"grant": "fixture"}},
+               "trigger": {"type": "watch", "mode": "change", "label": status, "interval_minutes": 15,
+                           "tool": "read_feed", "max_runs": 0},
+               "followup_relation": {"kind": "independent"}}
+        schedule_watch.observe(row, "baseline")
+        rows.append(row)
+    schedules._write_scheduled_tasks({"tasks": rows}, root)
+
+    bodies, load = [], TaskOwnershipRead.load
+
+    def watch_load(self, tid):
+        bodies.append(tid)
+        return load(self, tid)
+
+    monkeypatch.setattr(TaskOwnershipRead, "load", watch_load)
+    queue.check_scheduled_tasks()
+    assert "prior-scheduled" in bodies  # unresolved status still gets a full receipt read
+    assert "prior-completed" not in bodies
+
+    # The settled body is skipped only while idle; a fresh firing needs its ordinary full receipt path.
+    schedule_watch.observe(rows[0], "change")
+    schedules._write_scheduled_tasks({"tasks": rows}, root)
+    bodies.clear()
+    queue.check_scheduled_tasks()
+    assert "prior-completed" in bodies
+
+
 @pytest.mark.parametrize(('top', 'nested'), [
     pytest.param({}, {'allowed_resources': {'network': False}}, id='metadata-resources'),
     pytest.param({'constraints': 'Read only'}, {'objective': 'Old assignment'}, id='metadata-objective'),
@@ -617,3 +656,54 @@ def test_independent_retry_cancel_origin_still_holds_followup(world, copy_proof)
     queue.check_scheduled_tasks()
     assert not pending
     assert row(root, sid)['followup_hold']['controls'] == {'stop:' + physical: 'legacy-stop'}
+
+
+def test_a_watch_answer_from_before_a_stop_starts_nothing_after_its_exact_release(world):
+    """Kernel r3 #16: the persisted Stop hold and the owner's exact release each move a watch's revision in that same
+    write, so an answer read before the Stop starts nothing after the release; a fresh read after it does."""
+    import datetime
+
+    from ouroboros.schedule_contract import normalize_watch
+    from supervisor import schedule_watch as watch
+    from supervisor.followup_policy import refresh_policy
+
+    _, root, _ = world
+    sid = register(world)['id']
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def answer(observed):
+        return {'state': 'ready', 'observed_at': observed.isoformat(),
+                'valid_until': (observed + datetime.timedelta(minutes=5)).isoformat(),
+                'windows': [{'key': '1' * 32, 'due_at': (now - datetime.timedelta(minutes=1)).isoformat(),
+                             'not_after': (now + datetime.timedelta(hours=1)).isoformat()}]}
+
+    def change(edit):
+        data = schedules.load_schedule_store(root)
+        edit(next(r for r in data['tasks'] if r['id'] == sid))
+        schedules._write_scheduled_tasks(data, root)
+
+    def as_watch(record):
+        wanted = normalize_watch({'tool': 'read_feed', 'arguments': {'box': 'b'}, 'label': 'Meetings to prepare for',
+                                  'interval_minutes': 15, 'mode': 'windows', 'max_runs': 0})
+        record.update(trigger=wanted['trigger'], watch={'arguments': wanted['arguments'], 'binding': {'grant': 'g'}},
+                      next_run_at='')
+        watch.observe(record, answer(now - datetime.timedelta(seconds=1)))
+
+    def refresh():
+        data = schedules.load_schedule_store(root)
+        refresh_policy(root, data, next(r for r in data['tasks'] if r['id'] == sid))
+
+    change(as_watch)
+    assert watch.due_at(row(root, sid)), 'a window read before the Stop is due'
+    stop(root)
+    refresh()
+    held = row(root, sid)
+    assert held['followup_hold'] and held['watch_state']['control'] == 1 and not watch.due_at(held)
+    assert restore(root, sid, held['followup_hold']['hold_id'])['status'] == 'hold_released'
+    released = row(root, sid)
+    assert not released.get('followup_hold') and released['watch_state']['control'] == 2
+    assert not watch.due_at(released), 'the answer read before the Stop starts nothing after its release'
+    refresh()
+    assert row(root, sid)['watch_state']['control'] == 2, 'an unchanged restriction writes nothing'
+    change(lambda record: watch.observe(record, answer(datetime.datetime.now(datetime.timezone.utc))))
+    assert watch.due_at(row(root, sid)), 'a fresh read after the release counts'

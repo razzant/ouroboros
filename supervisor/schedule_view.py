@@ -11,6 +11,7 @@ from ouroboros.schedule_contract import (CORPUS_TEXT, SHARED_SOURCE, SOURCE_RECI
                                          without_schedule_facts, words_came_with_text)
 from ouroboros.utils import strip_markdown
 from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
+from supervisor.schedule_watch import public as without_watch_read, status as watch_status
 
 _LEGACY_NAME = re.compile(r"^(Follow-up|Reminder) of task \S+$")
 
@@ -23,9 +24,10 @@ def authored_name(record: dict[str, Any]) -> str:
 
 
 def _is_consumed_once(record: dict[str, Any]) -> bool:
-    """A one-shot that already fired: a durable receipt, not a standing schedule."""
+    """A one-shot that already fired, or a watch its last run or its source ended: a durable receipt, not a
+    standing schedule."""
     trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
-    return str(trigger.get("type") or "") == "once" and bool(record.get("completed_at"))
+    return str(trigger.get("type") or "") in ("once", "watch") and bool(record.get("completed_at"))
 
 
 def apply_own_time_observation(row: dict[str, Any], observation: str | None) -> None:
@@ -104,8 +106,8 @@ def cadence_words(expr: str) -> str:
 
 
 def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
-    """Add display facts without changing the definition or reading task stores."""
-    out = dict(row)
+    """Add display facts without changing the definition or reading task stores; a watch's private read stays out."""
+    out = without_watch_read(row, now)
     note = row.get("kind") in {"notify", "note"}
     template = row.get("notification" if note else "task")
     template = template if isinstance(template, dict) else {}
@@ -154,8 +156,9 @@ def decorate(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
 
 
 def schedule_display_definition(record, *, agent_audience=None):
-    """The owner's global view, or an agent's definition for its (recipient, installation) only."""
-    out = dict(record)
+    """The owner's global view, or an agent's definition for its (recipient, installation) only; a watch without
+    its private read, with ``watch_status``."""
+    out = without_watch_read(record)
     out.pop("prior_owner_corpus", None)
     out.pop(CORPUS_TEXT, None)
     task = out.get("task")
@@ -234,6 +237,8 @@ def lifecycle_receipt_row(record: dict, *, agent: bool) -> dict:
     from supervisor.queue_schedules import _audit_row
 
     row = _audit_row(record)
+    if (watched := watch_status(record)) is not None:
+        row["watch_status"] = watched  # as it stood under this write; the read itself stays private
     if not agent:
         return row
     note = record.get("kind") in ("note", "notify")
@@ -272,7 +277,12 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
     entry = {"id": row.get("id"), "name": view["display_name"][:96], "status": schedule_lifecycle_status(row),
              "timezone": view["timezone"] or "local", "next_run_at": row.get("next_run_at") or ""}
     once = trigger.get("type") == "once"
-    entry["run_at" if once else "cron"] = trigger.get("run_at" if once else "expr", "")
+    if trigger.get("type") == "watch":  # what is read and how it stands; the read's arguments stay private
+        facts = {**trigger, **view["watch_status"]}
+        entry["watch"] = {key: facts[key] for key in ("tool", "mode", "label", "interval_minutes", "max_runs", "state",
+                                                      "due_at", "runs", "reason") if key in facts}
+    else:
+        entry["run_at" if once else "cron"] = trigger.get("run_at" if once else "expr", "")
     if row.get("last_run_at"):
         entry["last_run_at"] = _moment(row["last_run_at"], row)
     if view.get("outcome"):  # the last run's own outcome only: another run's cached one reads as pending observation
@@ -324,7 +334,7 @@ def _run_in_flight(row: dict[str, Any]) -> bool:
 
 
 def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -> dict[str, Any]:
-    """Every enabled standing (cron) row, each with its last run; every other row whose occurrence is held, under
+    """Every enabled standing (cron or watch) row, each with its last run; every other row whose occurrence is held, under
     attention (``_held``: owed work that cannot start is never reduced to a count); and, within one bound shared with
     the one-shots, the other rows with an outstanding effect (a switched-off standing row also while a run of it is in
     flight, ``_run_in_flight``). A switched-off standing row with nothing outstanding is counted beside the reader;
@@ -335,12 +345,13 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -
         if not isinstance(row, dict):
             continue
         trigger = row.get("trigger") or {}
-        cron = trigger.get("type", "cron") == "cron"
-        if cron and row.get("enabled", True) and not row.get("delete_requested_at"):
+        kind = trigger.get("type", "cron")
+        standing = kind == "cron" or (kind == "watch" and not row.get("completed_at"))
+        if standing and row.get("enabled", True) and not row.get("delete_requested_at"):
             group = "standing"
-        elif any(row.get(key) for key in _OUTSTANDING) or (cron and _run_in_flight(row)):
+        elif any(row.get(key) for key in _OUTSTANDING) or (standing and _run_in_flight(row)):
             group = "attention"
-        elif cron:
+        elif standing:
             inactive += 1
             continue
         elif trigger.get("type") == "once" and (not row.get("completed_at") or row.get("delete_requested_at")):

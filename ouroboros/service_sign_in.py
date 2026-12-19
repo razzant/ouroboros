@@ -678,8 +678,8 @@ def _pick(skill: str, service: declaration.Service, account: str) -> oauth_engin
         if not any(doc["account"]["key"] == account for doc in rows):
             raise SignInNotFound(f"no account {account!r} for {skill}/{service.id}", "unknown_account")
         return _grant(skill, service.id, account)
-    if len(eligible) == 1:
-        return _grant(skill, service.id, eligible[0]["account"]["key"])
+    if picked := oauth_engine.sole_eligible_account([doc["account"]["key"] for doc in eligible]):
+        return _grant(skill, service.id, picked)
     if not eligible and len(rows) == 1:
         # Explain why there is no eligible grant without selecting it for a provider call.
         raise _for_account(SignInRequired(_account_problem(rows[0], service)), rows[0])

@@ -16,7 +16,7 @@ def client(focus, monkeypatch):
     from tests.conversation_carrier_support import host_lane, join_host_lane_carriers
 
     host_lane(monkeypatch, focus[0])  # its Host serves alone over the focus root: no supervisor queue of its own
-    async def authenticated(*_args):
+    async def authenticated(*_args, allow_watch_sign_in=False):
         return 'bridge', {}
     monkeypatch.setattr(host_service, '_authenticated', authenticated)
     with TestClient(host_service.create_host_service_app(focus[0])) as value:

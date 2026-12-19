@@ -17,13 +17,14 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
 
 class ScheduledTasksResponse(TypedDict):
     """GET /api/schedules. Every row carries its lifecycle word in ``status``:
-    ``active``, ``disabled``, ``consumed`` (a one-shot that already fired),
-    ``held``/``waiting`` (a follow-up or Consciousness control) or ``delete_pending`` (withdrawn;
+    ``active``, ``disabled``, ``consumed`` (a one-shot that already fired, a watch
+    that used its runs or whose source ended), ``held``/``waiting`` (a follow-up or Consciousness control) or ``delete_pending`` (withdrawn;
     future dispatch stopped, kept until accepted work settles and retention
     expires — ``delete_pending`` is also a boolean).
     ``retained`` marks history rather than a standing schedule; only
     ``restorable`` can come back. Row ``author`` (``own``, ``owner``, ``peer`` or ``unknown``)
-    is separate from its dispatch rule, ``requires_consciousness``. An unreadable table
+    is separate from its dispatch rule, ``requires_consciousness``. A watch adds
+    ``watch_status``, never its read's arguments or values. An unreadable table
     is an error here, never an empty list — "no schedules" is a claim."""
 
     schema_version: int

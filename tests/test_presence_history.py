@@ -65,7 +65,7 @@ def room(tmp_path, monkeypatch, lone_host_world):  # its Hosts serve alone over 
                         lambda _root: {"status": "available", "remaining_usd": 2})
     monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, allow_watch_sign_in=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     runs = []

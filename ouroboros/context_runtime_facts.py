@@ -42,16 +42,17 @@ def task_schedule_fact(task: Dict[str, Any]) -> Dict[str, Any]:
 
     Lateness is for the mind to judge. A missing legacy date stays unknown;
     the schedule's next firing point cannot supply this occurrence's due time.
+    ``watch``: what a watch had observed when it started this work, as labelled data.
     """
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     occurrence = metadata.get("schedule_occurrence")
     if not isinstance(occurrence, dict):
         return {}
-    fact = {
-        key: occurrence.get(key) for key in ("schedule_id", "due_at", "claimed_at")
-    }
+    fact = {key: occurrence.get(key) for key in ("schedule_id", "due_at", "claimed_at")}
     if "previous" in occurrence:
         fact["previous"] = occurrence["previous"]
+    if isinstance(watch := occurrence.get("watch"), dict):
+        fact["watch"] = {key: value for key, value in watch.items() if key != "seq"}
     return {"schedule_occurrence": fact}
 
 

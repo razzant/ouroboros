@@ -44,6 +44,14 @@ class PublishResult(NamedTuple):
     detail: str = ""
 
 
+class ChronicleWriteUnconfirmed(OSError):
+    """Publication may have left journal rows. The store can check them by id."""
+
+    def __init__(self, records):
+        super().__init__("Chronicle write was not confirmed. Check its record ids with memory_read(node_id=…) before retrying.")
+        self.record_ids = tuple(record["id"] for record in records)
+
+
 def refuse(reason: str, detail: str = "", **fields: Any) -> PublishResult:
     return PublishResult(False, reason, detail=detail, **fields)
 

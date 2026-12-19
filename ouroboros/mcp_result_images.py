@@ -78,11 +78,11 @@ class ReturnedResult(ToolResult):
     returned: Any = dataclasses.field(default=None, repr=False, compare=False)
 
 
-def with_returned(result: ToolResult, raw: Any) -> ToolResult:
-    """``result`` itself, unless ``raw`` holds an image or embedded blob."""
+def with_returned(result: ToolResult, raw: Any, *, keep_raw: bool = False) -> ToolResult:
+    """Keep the SDK value for binary projection or a private structured reader."""
     try:
-        if not any(_is_image(part) or _is_resource_blob(part)
-                   for part in (_part(item) for item in getattr(raw, "content", None) or [])):
+        if not keep_raw and not any(_is_image(part) or _is_resource_blob(part)
+                                   for part in (_part(item) for item in getattr(raw, "content", None) or [])):
             return result
     except Exception:  # noqa: BLE001 - the remote call is complete; the ordinary result still holds its answer
         log.warning("MCP response could not be inspected for binary content; the ordinary projection is used", exc_info=True)

@@ -652,6 +652,21 @@ def companions(root: pathlib.Path) -> Dict[str, Callable[[], str]]:
                 "pending_rolling_sha256": hashlib.sha256(data).hexdigest()}))
         return "a returned successor still owed its rolling checkpoint's archive read"
 
+    def watched_read() -> str:
+        """A watch never read yet. Its binding names no real access, so the adapter refuses it without reading
+        anything: the pass records that typed failure, the one table write any answer costs."""
+        queue.upsert_scheduled_task(
+            {"id": "live-watch", "name": "Watched", "enabled": True, "source": "task_followup",
+             "trigger": {"type": "watch", "tool": "read_file", "mode": "change", "interval_minutes": 60, "max_runs": 1,
+                         "label": "A watched file"},
+             "task": {"type": "task", "text": "tell what changed", "chat_id": MAIN,
+                      "metadata": {"resource_intent": {"kind": "system_repo"}}}},
+            writer_kind="owner", writer_metadata={},
+            host_followup={"followup_relation": {"kind": "independent"}, "followup_origin": {"task_id": "", "root_task_id": ""}},
+            host_watch={"arguments": {}, "binding": {"companion": "no access"}})
+        return "a watch whose first read is due"
+
     return {"owner_pause_settlement": fence, "cold-custody": cold_request, "schedule-admission": due_schedule,
             "held_continuation_recheck": held_continue, "pause_notice_replay": owed_notice,
-            "post_task_synthesis_recovery": owed_synthesis, "archive_recovery": owed_archive_read}
+            "post_task_synthesis_recovery": owed_synthesis, "archive_recovery": owed_archive_read,
+            "schedule-watch": watched_read}

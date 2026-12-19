@@ -959,8 +959,7 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
             invocation = validate_producer_invocation(root, token, expected, payload, outcome, error_source=suffix == "error")
         if outcome.get("operation_id") != operation or outcome.get("slot_id") != slot.slot_id:
             raise ValueError("producer actor identity mismatch")
-        actor = ReviewActorRecord(**outcome)
-        actor.error_event_unconfirmed = payload.get("error_event_unconfirmed") is True
+        actor = ReviewActorRecord(**{**outcome, "error_event_unconfirmed": payload.get("error_event_unconfirmed") is True})
         message = payload.get("message")
         actor.raw_text = str(message.get("content") or "") if isinstance(message, dict) else ""
         actor.usage = recovered_producer_usage(payload, invocation)

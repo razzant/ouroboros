@@ -18,13 +18,16 @@ from ouroboros.schedule_contract import (
     ADDRESSED_REPLY, CORPUS_TEXT, NOTE_DESTINATION, PLACE_FACTS, PREVIOUS_OBJECTIVE, SCHEDULE_PLACE, SCOPED_EXCERPT_REFS,
     SHARED_SOURCE, SOURCE_INSTALL, SOURCE_RECIPIENT, _citation_source_matches, _source_aliases, addressed_reply_descriptions,
     assignment_destination, assignment_excerpt, assignment_history_addresses, assignment_history_refs, assignment_snapshot_key,
-    assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, scoped_excerpt_refs,
-    uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
+    assignment_source_in_scope, assignment_value_key, earlier_source_items, keep_corpus_text, recorded_press,
+    scoped_excerpt_refs, uncited_sources, with_schedule_answer, without_schedule_facts, words_came_with_text,
     PLACE_CAPTURE_SHA,
 )
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
 from supervisor.schedule_view import lifecycle_receipt_row
+from supervisor.schedule_watch import (
+    finish_exhausted, is_watch, over as watch_over, press_digest, revive as revive_watch, settle as settle_watch,
+)
 from supervisor.queue_schedules import (
     SCHEDULE_ACTIONS, ScheduleLockTimeout, ScheduleRefused, ScheduleStoreUnreadable, _RUNTIME_OWNED_FIELDS,
     _is_consumed_once, _schedule_next_run, _write_scheduled_tasks, load_schedule_store, schedule_table_transaction,
@@ -110,7 +113,7 @@ def _adopt_stored_row(root, data, record) -> dict | None:
             "adoption_audit": "recorded" if recorded else "incomplete"}
 
 
-def _merge_onto_current(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+def _merge_onto_current(existing: dict, incoming: dict, host_watch: Optional[dict]) -> dict:
     """Merge an owner-authored record onto the CURRENT row, under the write lock.
 
     Only the fields a caller actually authors win; provenance, run history, the
@@ -121,38 +124,28 @@ def _merge_onto_current(existing: Dict[str, Any], incoming: Dict[str, Any]) -> D
     from supervisor.schedule_occurrence import remember_claim_basis
 
     remember_claim_basis(existing)
-    trigger_changed = dict(existing.get("trigger") or {}) != dict(incoming.get("trigger") or {})
-    timezone_changed = str(existing.get("timezone") or "") != str(incoming.get("timezone") or "")
-    consumed = _is_consumed_once(existing)
     merged = {**existing, **incoming}
-    for key in (*_RUNTIME_OWNED_FIELDS, *_ASSIGNMENT_FIELDS):
+    for key in (*_RUNTIME_OWNED_FIELDS, *_ASSIGNMENT_FIELDS, "completed_at", "next_run_at"):
         if key in existing:
             merged[key] = existing[key]
         else:
             merged.pop(key, None)
-    if trigger_changed:
-        # A new firing point is a new one-shot: the consumed receipt goes with
-        # the instant that earned it, and the next run is recomputed.
+    settle_watch(existing, merged, host_watch)
+    trigger_changed = any(existing.get(key) != merged.get(key) for key in ("trigger", "watch"))
+    consumed = _is_consumed_once(existing)
+    if trigger_changed and (not (consumed and is_watch(merged)) or revive_watch(existing, merged)):
         merged.pop("completed_at", None)
-        merged["next_run_at"] = _schedule_next_run(merged)
-    else:
-        if consumed and bool(incoming.get("enabled")):
-            raise ScheduleRefused(
-                "consumed_not_rearmed",
+    elif consumed:
+        if incoming.get("enabled"):
+            raise ScheduleRefused("consumed_not_rearmed", watch_over(merged) or (
                 "this one-shot schedule already fired; re-arming it requires a new "
-                "trigger.run_at (a fresh run_at clears completed_at)")
-        if "completed_at" in existing:
-            # A timezone-only edit re-reads the SAME instant in another zone; it
-            # is not a new firing point and must not resurrect a fired row.
-            merged["completed_at"] = existing["completed_at"]
-        if timezone_changed:
-            merged["next_run_at"] = _schedule_next_run(merged)
-        elif "next_run_at" in existing:
-            merged["next_run_at"] = existing["next_run_at"]
-        if consumed:
-            merged["enabled"] = False
+                "trigger.run_at (a fresh run_at clears completed_at)"))
+        merged["enabled"] = False
+    if trigger_changed or str(existing.get("timezone") or "") != str(merged.get("timezone") or ""):
+        merged["next_run_at"] = _schedule_next_run(merged)
     if merged.get("delete_requested_at"):
         merged["enabled"] = False
+    finish_exhausted(merged)
     return merged
 
 
@@ -185,9 +178,10 @@ def _collapse_description_copies(record):
             template.pop("description", None)
 
 
-# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``),
-# considered only when the objective/context actually changes.
-_PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus"})
+# ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``), considered only
+# when the objective/context actually changes. ``watch`` is the host's bound read (``tools.followup_trigger``).
+_PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus",
+                           "watch"})
 # Who supplied each text field of a task template, and when: the host's record, beside the text it describes.
 TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
 
@@ -244,8 +238,8 @@ def _patched_definition(current, patch):
     incoming = copy.deepcopy(current)
     note = incoming.get("kind") == "notify"
     for key, value in patch.items():
-        if key == "owner_corpus":
-            continue  # joined below, once the new assignment is known
+        if key in ("owner_corpus", "watch"):
+            continue  # joined below, once the new assignment and trigger are known
         if key != "trigger" and not isinstance(value, str):
             raise ScheduleRefused("invalid_template", f"{key} must be a string")
         if key == "objective":
@@ -268,7 +262,8 @@ def _patched_definition(current, patch):
         raise ScheduleRefused("invalid_template", "trigger must be an object")
     kind = trigger.get("type")
     expected = {"type", "run_at"} if kind == "once" else {"type", "expr"}
-    if kind not in {"once", "cron"} or set(trigger) != expected:
+    settle_watch(current, incoming, **(patch.get("watch") or {}))
+    if kind != "watch" and (kind not in {"once", "cron"} or set(trigger) != expected):
         raise ScheduleRefused("invalid_template", "trigger must be a complete once/run_at or cron/expr object")
     if error := timezone_error(incoming.get("timezone", "")):
         raise ScheduleRefused("invalid_template", error)
@@ -278,7 +273,7 @@ def _patched_definition(current, patch):
             raise ScheduleRefused("invalid_template", "trigger.run_at must be a parseable ISO 8601 instant")
         if "trigger" in patch:
             incoming["trigger"] = {"type": "once", "run_at": instant.isoformat()}
-    elif error := cron_error(trigger.get("expr")):
+    elif kind == "cron" and (error := cron_error(trigger.get("expr"))):
         raise ScheduleRefused("invalid_template", error)
     preserve_followup_origin(current, incoming)
     template = normalize_template(incoming)
@@ -289,17 +284,16 @@ def _patched_definition(current, patch):
             refresh_assignment_text(incoming)
     changed = sorted(key for key in patch if key != "owner_corpus"
                      and _patch_value(current, key) != _patch_value(incoming, key))
-    if "trigger" in changed or "timezone" in changed:
+    if {"trigger", "timezone", "watch"} & set(changed):
         old = current.get("trigger") or {}
-        # A fired one-shot given a new instant or a cron is a live promise again.
+        # A fired one-shot given a new instant or a cron is a live promise again; a watch by its own rule.
         if _is_consumed_once(current) and "trigger" in patch and (
+                revive_watch(current, incoming) if kind == "watch" else
                 kind == "cron" or instant != parse_deadline_ts(str(old.get("run_at") or ""))):
             incoming.pop("completed_at", None)
             incoming["enabled"] = True
-        if kind == "once":
-            incoming["next_run_at"] = ""  # a one-shot is due at its run_at, as on creation
-        else:
-            incoming["next_run_at"] = _schedule_next_run(incoming)
+        incoming["next_run_at"] = _schedule_next_run(incoming)
+        finish_exhausted(incoming)
     return incoming, changed
 
 
@@ -519,6 +513,12 @@ def _replace_assignment_words(current, incoming, carried, basis, *, declare=Fals
     uncited = min(uncited, len(prior))
     if basis and assignment_destination(incoming) != audience:
         audience = None
+    # Check the pre-edit read: one fresh choice can still renew it and replace the assignment together.
+    if (mark := press_digest(basis)) is not None:
+        bound = (current.get("watch") or {}).get("bound_by") or {}
+        used = (current.get("watch_state") or {}).get("used_presses") or ()
+        if mark in used or bound.get("press") == recorded_press(basis):
+            raise ScheduleRefused("owner_basis_not_separate", "The earlier recorded choice does not authorize this replacement.")
     shared = _shared_source_index(basis, prior, history, audience, earlier, assigned, uncited) if basis else None
     for row in carried if not declare else ():
         if row.get("source") == PRIOR_ASSIGNMENT_SOURCE or (shared is not None and _citation_source_matches(row, basis) is True):
@@ -669,7 +669,7 @@ def patch_scheduled_task(schedule_id: str, patch: dict, *, reason: str, actor: s
                 letter_step = relationship == "related" and letter_origin(current.get("writer_origin")) is not None
                 stamp_schedule_writer(incoming, writer_kind, writer_metadata, started_root=relationship == "independent",
                                       agent=agent, declare=declare, same_work=letter_step or not new_assignment)
-                if fingerprint(before) != fingerprint(incoming):
+                if fingerprint(before) != fingerprint(incoming) and not (is_watch(incoming) and _is_consumed_once(incoming)):
                     incoming.pop("hold", None)
                     occ = current.get("occurrence") or {}
                     if occ.get("phase") == "claimed":
@@ -715,7 +715,8 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                           new_resource_intent: Optional[Dict[str, Any]] = None,
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
                           text_supplier: Optional[Dict[str, Any]] = None, declare: bool = False,
-                          default_task_text: str | None = None) -> Dict[str, Any]:
+                          default_task_text: str | None = None,
+                          host_watch: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Create or replace a scheduled task record.
 
     Returns the stored row plus an ``audit`` field: ``recorded`` when every
@@ -730,6 +731,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     the text (the owner's Schedules door: ``schedule_api``); without it the
     template's host-written authors stand (``tools.followup``).
     ``new_resource_intent`` is the Schedules door's default for a new row.
+    Only the host follow-up tool may bind a private ``host_watch`` read.
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
     from supervisor.schedule_occurrence import OCCURRENCE_FIELDS, fingerprint
@@ -739,7 +741,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     )
 
     incoming = {key: value for key, value in dict(record).items()
-                if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA)}
+                if key not in (*OCCURRENCE_FIELDS, "manual_override", "skill_content_hash", PLACE_CAPTURE_SHA, "watch", "watch_state")}
     schedule_id = str(incoming.get("id") or "").strip() or uuid.uuid4().hex[:8]
     incoming["id"] = schedule_id
     replacement = (incoming.get("task") or {}) if text_supplier is not None else {}
@@ -749,9 +751,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
         for key in HOST_FIELDS:
             incoming.pop(key, None)
         if existing is not None:
-            for key in HOST_FIELDS:
-                if key in existing:
-                    incoming[key] = copy.deepcopy(existing[key])
+            incoming.update({key: copy.deepcopy(existing[key]) for key in HOST_FIELDS if key in existing})
             preserve_followup_origin(existing, incoming)
         elif host_followup is not None:
             incoming.update(copy.deepcopy(host_followup))
@@ -768,6 +768,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                                                                           "an independent schedule")):
             raise ScheduleRefused("letter_work_starts_no_separate_schedule", refusal)
         if existing is None:
+            settle_watch(None, incoming, host_watch)
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
         incoming["task"] = normalize_template(incoming)
@@ -808,7 +809,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                   audit_receipt={**refusal.audit_receipt, **(adoption or {})}) from refusal
         if existing is not None:
             try:
-                incoming = _merge_onto_current(existing, incoming)
+                incoming = _merge_onto_current(existing, incoming, host_watch)
             except ScheduleRefused as refusal:
                 # Every announced intent gets an outcome, including a refusal: a dangling intent reads as unaccounted.
                 recorded = _store._audit_schedule_mutation(phase="outcome", result=refusal.status, before=existing, **audit)
@@ -821,7 +822,8 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
         if existing is None and isinstance(continuation_of, dict):
             incoming["continuation_of"] = dict(continuation_of)
         _collapse_description_copies(incoming)
-        if existing is not None and fingerprint(existing) != fingerprint(incoming):
+        if (existing is not None and fingerprint(existing) != fingerprint(incoming)
+                and not (is_watch(incoming) and _is_consumed_once(incoming))):
             incoming.pop("hold", None)
         if existing is None:  # this writer's own citation, not one its run carried from earlier work
             keep_corpus_text(incoming, 0 if isinstance(writer_metadata, dict) and writer_metadata.get("owner_basis") else None)
@@ -835,9 +837,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             incoming["followup_wait"] = view["wait"]
         if not incoming.get("next_run_at"):
             incoming["next_run_at"] = _schedule_next_run(incoming)
-        tasks = [item for item in tasks if str(item.get("id") or "") != schedule_id]
-        tasks.append(incoming)
-        data["tasks"] = tasks
+        data["tasks"] = [item for item in tasks if str(item.get("id") or "") != schedule_id] + [incoming]
         _write_scheduled_tasks(data, root)
         stored = _store._audit_schedule_mutation(phase="outcome", result="stored", before=existing, after=incoming, **audit)
         if not stored:
@@ -954,9 +954,8 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                 detail = "removed after the retention window once its work has settled"
             elif _is_consumed_once(current) and not current.get("delete_requested_at"):
                 status = "consumed_not_rearmed"
-                detail = "a one-shot that already fired is history; schedule a new run_at instead"
-                if adoption:
-                    detail += ". " + _ADOPTION_SAVED
+                detail = watch_over(current) or "a one-shot that already fired is history; schedule a new run_at instead"
+                detail += f". {_ADOPTION_SAVED}" if adoption else ""
             else:
                 # A new explicit Restore may cancel a still-pending deletion;
                 # exact hold releases return above and never change this intent.

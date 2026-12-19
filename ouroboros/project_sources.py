@@ -213,9 +213,12 @@ def require_durable_folder(path: Any, *, drive_root: Any) -> None:
         raise TemporaryCopyRefused(reason)
 
 
+_PROJECTS_FOLDER_SETTING = "Settings → Agents → More: subagent limits and folders → Folder for new projects"
+
+
 def _allocation_refusal(cause: str) -> WorkRootUnavailable:
     return WorkRootUnavailable(
-        f"{cause}. Choose a separate location in Settings → Folder for new projects, "
+        f"{cause}. Choose a separate location in {_PROJECTS_FOLDER_SETTING}, "
         "or ask the deployment operator to set one."
     )
 
@@ -305,7 +308,7 @@ def project_allocation_root(configured: Any = None) -> pathlib.Path:
     try:
         configured = configured or get_subagent_projects_root()
     except WorkRootUnavailable as exc:
-        raise WorkRootUnavailable(f"Choose Folder for new projects in Settings. {exc}") from exc
+        raise WorkRootUnavailable(f"Choose a folder in {_PROJECTS_FOLDER_SETTING}: {exc}") from exc
     try:
         root = work_domain.settle(pathlib.Path(configured).expanduser())
         if work_domain.managed():

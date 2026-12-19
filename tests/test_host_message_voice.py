@@ -1228,6 +1228,7 @@ HOST_ROW_CLASSES = {
     "skill_lifecycle": ("card_row", 2),
     "skill_lifecycle_pointer": ("owner_act_receipt", 1),
     "sign_in_connected": ("owner_act_receipt", 1),  # a sign-in the owner finished, said once where it was offered
+    "schedule_watch_notice": ("runtime_state", 1),  # a watch not checked when it came due, or without its access; once per outage
     "safety_notice": ("signed_words", 1),  # the Supervisor's own row when a re-issue goes ahead over a DANGEROUS or owner-marked flag
     "skill_notice": ("signed_words", 1),
     "project_notice": ("signed_words", 1),

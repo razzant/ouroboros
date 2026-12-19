@@ -79,7 +79,7 @@ from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIE
                                         acting_page_text, backfill_page_views, decode_record_page as _decode_record_page,
                                         store_page_view)
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
-                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
+                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, ChronicleWriteUnconfirmed, PublishResult, RecordRules,
                                        is_late_review_mark, mapping, offers, refuse)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
@@ -125,12 +125,6 @@ _SCHEMA = """
 _RESET = ("; ".join(TAIL_RESET) + "; DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; "
           "DELETE FROM page_rows; DELETE FROM folded; DELETE FROM told; DELETE FROM held_by; "
           f"DELETE FROM sqlite_sequence WHERE name='records'; PRAGMA user_version={SCHEMA_VERSION};")
-
-
-class ChronicleWriteUnconfirmed(OSError):
-    def __init__(self, records):
-        super().__init__("Chronicle write was not confirmed. Check its record ids with memory_read(node_id=…) before retrying.")
-        self.record_ids = tuple(record["id"] for record in records)
 
 
 def _json(value: Any) -> str:
@@ -996,17 +990,15 @@ class ChronicleStore(RecordRules):
             identities.setdefault(record["id"], record)
         new = [r for r in identities.values() if not db.execute("SELECT 1 FROM records WHERE id=?", (r["id"],)).fetchone()]
         scan = self._state(db, "scan", {})
-        changed = scan_state is not None and {**scan, **scan_state} != scan
         last = next(reversed(identities.values()), None)
-        if not new and not changed:
+        if not new and (scan_state is None or {**scan, **scan_state} == scan):
             return PublishResult(True, "unchanged", self._get(db, last["id"]) if last else None)
         if not db.in_transaction:  # lock-free readers drain BEFORE the authority append: busy refuses here, not after it
             db.execute("BEGIN EXCLUSIVE")
         refusal = (pre() if pre is not None and new else None) or self._trial(db, new, quotes_verified)
         if refusal is not None:
             return refusal
-        tx = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}
-        outcome = {}
+        tx, outcome = {"kind": "transaction", "schema": 1, "records": new, "scan_state": scan_state}, {}
         try:
             if not append_jsonl(self.log_path, tx, ensure_record_boundary=True, require_lock=True, outcome=outcome):
                 raise OSError("chronicle transaction append failed")

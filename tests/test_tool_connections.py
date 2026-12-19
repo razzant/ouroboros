@@ -772,16 +772,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # #5430 changes only free_storage in Main's three Low/Max maps.
 # Only Main Low/Max: commit test choices and, where available, pr_merge cost evidence.
 # Only Main's three Low/Max maps: the shorter escalate lead and memory_mark's anchor sentence.
+# Main's three Low/Max maps take the manage_project_folder (#5578), skill_review and skill_update (#5742)
+# descriptions through 275a31a5, then the manage_schedules and schedule_followup watch descriptions (308d9ff0).
 BASE_MAPS = {
-    "main": ("51bd57ebe5c5753dbdc6fc1246857ede1d16c86ef5fd84d9c75df7a8a80232b3",
+    "main": ("5e94867f100b7adae63cb896a184f95bdcd59c50a3eb46ecf86494313c1a564c",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("17552e386534c16607fe50e03365e3b198904f9a4b6b837ea4f29acbe30bc8cc",
+    "main without list_available_tools": ("b37f04e28bd8182232f5a828175588f581ae91a5575fc11bc5c730bfae502eed",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("5c005553ce75e4fb3ffdd147e277d99461a43e5a428de4ad196c026a610658d8",
+    "main without enable_tools": ("660edb7a7d79421d30b4fc56f87c2fe0af160018060053d4b50075568c44675c",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

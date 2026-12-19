@@ -2407,7 +2407,9 @@ A declaration carries no credentials (`client_id`/`client_secret` are refused): 
 `scope_spellings` lists alternate response words for one declared permission. The card shows each literal before
 consent; only primary words are requested. This is not permission to widen an earlier grant. `skill_preflight`
 reports invalid entries (`sign_in_schema`). Each skill and account has its own grant. A new sign-in and its return need the skill's current bytes admitted as the Host Service admits them (executable review in any mode, enabled); leaving one never does.
-The Host Service routes take the skill from `x-skill-token`, never from the body:
+In a scheduled watch, return complete JSON. The host treats `complete: false`, true `partial`, `truncated` or `has_more`, or nonempty `omitted`, `next_cursor` or `nextCursor` at the top level as incomplete. Nest application fields with these meanings under a data key instead.
+
+The Host Service identifies the skill by `x-skill-token`. During a scheduled watch read, keep work in the handler's context (propagate it to any threads); its token works only for `/identity`, `/sign-in/accounts` and `/sign-in/token` and expires when the handler returns:
 
 - `GET /sign-in/accounts` → `{ok, services: [{id, label, accounts: [{key, label, subject, verified, state, reason?,
   scope, client_label, via, consent, legacy_generation?, connection_id?}]}]}`. A store that cannot be read answers `SIGN_IN_UNAVAILABLE` (503), never an empty list; `legacy_generation` comes from the saved grant. A confirmed account's opaque `connection_id` stays through refreshes and its subject's later consent (any client); a sign-in after Disconnect gets another. A missing one proves nothing.

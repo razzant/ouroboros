@@ -24,6 +24,10 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _json_error
+from ouroboros.skill_token import (
+    WatchDispatchRefused, WatchSettingsChanged, WatchSignIn, WatchSignInEnded, implicit_account_from_rows,
+    sign_in_account_pins,
+)
 
 log = logging.getLogger(__name__)
 
@@ -48,17 +52,44 @@ def _busy() -> JSONResponse:
     return JSONResponse({"ok": False, "code": "SIGN_IN_UNAVAILABLE", "reason": "sign_in_busy"}, status_code=503)
 
 
+class _WatchAccountChanged(WatchDispatchRefused):
+    """A checked account pin differed; the reason is a static Host Service code."""
+
+
+# A watch's sign-in answer that changes what the owner must do: re-bind for these, sign in again for the rest.
+_SELECTION_CHANGES = frozenset({"connection_changed", "consent_changed", "account_selection_required"})
+
+
+def _note_watch_loss(watch: WatchSignIn | None, reason: str) -> None:
+    """Keep the kind of a watch's sign-in refusal on its own scope (``watch_reader`` classifies a failed read by it)."""
+    if watch is not None and reason != "min_valid_unmet":  # the skill's own request, not a lost sign-in
+        watch.note_lost("binding_changed" if reason in _SELECTION_CHANGES else "access_lost")
+
+
+def _watch_dispatch_refusal(exc: WatchDispatchRefused, watch: WatchSignIn | None = None) -> JSONResponse:
+    if isinstance(exc, _WatchAccountChanged):
+        return _watch_refused(str(exc), watch)
+    if (isinstance(exc, (WatchSignInEnded, WatchSettingsChanged))
+            or getattr(exc, "code", "") in ("access_lost", "binding_changed")):
+        return _json_error("watch sign-in is no longer authorized", 403)
+    # A closed schedule gate may be contended or inconclusive. It proves no account change.
+    return JSONResponse({"ok": False, "code": "SIGN_IN_UNAVAILABLE", "reason": "watch_verification_unavailable"},
+                        status_code=503)
+
+
 async def _caller(request: Request, *, handover: bool = False):
-    """``(skill, body, None)`` for an authenticated request with a JSON object body, else ``(.., .., refusal)``. Only a
+    """``(skill, body, watch scope, None)`` for an authenticated JSON object request, else a refusal. Only a
     handover the rate limit turns away before its body is read says ``handover_started: false``: a fact of that request."""
     ctx = request.app.state.host_service_context
     try:
-        skill, _payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""))
+        skill, payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), allow_watch_sign_in=not handover)
+    except WatchDispatchRefused as exc:
+        return "", {}, None, _watch_dispatch_refusal(exc)
     except HostServiceAuthError as exc:
-        return "", {}, _json_error(str(exc), 403)
+        return "", {}, None, _json_error(str(exc), 403)
     if not ctx.rate_limiter.allow(f"{skill}:sign_in"):
-        return skill, {}, JSONResponse({"ok": False, "error": "rate limit exceeded",
-                                        **({"handover_started": False} if handover else {})}, status_code=429)
+        return skill, {}, None, JSONResponse({"ok": False, "error": "rate limit exceeded",
+                                              **({"handover_started": False} if handover else {})}, status_code=429)
     body: Any = {}
     if request.method == "POST":
         try:
@@ -66,34 +97,46 @@ async def _caller(request: Request, *, handover: bool = False):
         except Exception:
             body = None
         if not isinstance(body, dict):
-            return skill, {}, _json_error("the body must be a JSON object", 400)
-    return skill, body, None
+            return skill, {}, None, _json_error("the body must be a JSON object", 400)
+    watch = payload.get("watch_sign_in")
+    return skill, body, watch if isinstance(watch, WatchSignIn) else None, None
 
 
-def _view(skill: str, data_dir: pathlib.Path) -> list:
+def _view(skill: str, data_dir: pathlib.Path, watch: WatchSignIn | None = None) -> list:
     from ouroboros import service_sign_in
     from ouroboros import service_sign_in_declaration as declaration
     from ouroboros.skill_loader import find_skill
 
     keep = ("key", "label", "subject", "verified", "state", "reason", "via", "consent", "legacy_generation", "connection_id")
-    return [{"id": service.id, "label": service.label, "accounts": [
-        {**{k: row[k] for k in keep if k in row}, "scope": " ".join(row["scope"]), "client_label": row["client"]["label"]}
-        for row in service_sign_in.accounts(skill, service)]}
-        for service in declaration.declared(find_skill(data_dir, skill)).values()]
+    result = []
+    for service in declaration.declared(find_skill(data_dir, skill)).values():
+        if watch is not None and service.id not in watch.accounts:
+            continue
+        rows = service_sign_in.accounts(skill, service)
+        if watch is not None and sign_in_account_pins(rows) != watch.accounts[service.id]:
+            raise _WatchAccountChanged("connection_changed")
+        result.append({"id": service.id, "label": service.label, "accounts": [
+            {**{k: row[k] for k in keep if k in row}, "scope": " ".join(row["scope"]), "client_label": row["client"]["label"]}
+            for row in rows]})
+    if watch is not None:
+        watch.require_current()
+    return result
 
 
 async def api_sign_in_accounts(request: Request) -> JSONResponse:
-    """List the authenticated skill's accounts. A store read failure is not an empty account list."""
+    """List the authenticated skill's accounts. An unreadable store or unverified watch returns 503, never an empty list."""
     from ouroboros import service_sign_in
     from ouroboros.oauth_engine import SignInRequired
 
-    skill, _body, refused = await _caller(request)
+    skill, _body, watch, refused = await _caller(request)
     if refused is not None:
         return refused
     data_dir = request.app.state.host_service_context.data_dir
     with service_sign_in.at_data_dir(data_dir):
         try:
-            return JSONResponse({"ok": True, "services": await asyncio.to_thread(_view, skill, data_dir)})
+            return JSONResponse({"ok": True, "services": await asyncio.to_thread(_view, skill, data_dir, watch)})
+        except WatchDispatchRefused as exc:
+            return _watch_dispatch_refusal(exc, watch)
         except SignInRequired as exc:
             return JSONResponse({"ok": False, "code": "SIGN_IN_UNAVAILABLE", "reason": exc.reason}, status_code=503)
 
@@ -102,20 +145,70 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _watch_refused(reason: str = "connection_changed", watch: WatchSignIn | None = None) -> JSONResponse:
+    """The account listing's short refusal; ``POST /sign-in/token`` answers in its full form (``_required_response``)."""
+    _note_watch_loss(watch, reason)
+    return JSONResponse({"ok": False, "code": "SIGN_IN_REQUIRED", "reason": reason}, status_code=409)
+
+
+def _implicit_loss(skill: str, service: str, pins: dict) -> tuple[str, str]:
+    """``(reason, account)`` when a watch's implicit choice names no eligible account now: the one pinned account's own
+    recorded requirement (an expired sign-in without renewal), else a selection to make again. Host codes only."""
+    from ouroboros import service_sign_in
+    from ouroboros.oauth_engine import SIGNED_IN
+
+    if len(pins) > 1:
+        return "account_selection_required", ""
+    if not pins:
+        return "connection_changed", ""
+    [account] = pins
+    declaration = service_sign_in.declared_service(skill, service)
+    row = next((row for row in (service_sign_in.accounts(skill, declaration) if declaration is not None else [])
+                if row["key"] == account), None)
+    if row is None or sign_in_account_pins([row])[account] != pins[account]:
+        return "connection_changed", account
+    if row.get("state") == SIGNED_IN:  # eligible again, yet no longer the only one
+        return "account_selection_required", account
+    return str(row.get("reason") or "not_signed_in"), account
+
+
+def _check_watch_bearer(watch: WatchSignIn, service: str, account: str, answer: dict, *, implicit: bool) -> None:
+    from ouroboros import service_sign_in
+
+    declaration = service_sign_in.declared_service(watch.skill, service)
+    expected = watch.accounts[service][account]
+    returned = (answer.get("connection_id"), answer.get("consent"), tuple(sorted(set(answer["scope"].split()))))
+    # A Disconnect or new consent can arrive after refresh and before the HTTP
+    # reply. Recheck just this service; a retired or widened bearer stays in the host.
+    rows = service_sign_in.accounts(watch.skill, declaration) if declaration is not None else []
+    current = sign_in_account_pins(rows).get(account)
+    connection_id, consent, scopes = expected
+    if (answer["account"]["key"] != account or current is None
+            or any(conn != connection_id or have != scopes for conn, _consent, have in (returned, current))):
+        raise _WatchAccountChanged("connection_changed")
+    if returned[1] != consent or current[1] != consent:
+        raise _WatchAccountChanged("consent_changed")
+    if implicit and implicit_account_from_rows(rows) != account:
+        raise _WatchAccountChanged("account_selection_required")
+    watch.require_current()
+
+
 async def api_sign_in_token(request: Request) -> JSONResponse:
     """``{service, account?, rejected?, required_scope?, min_valid?, connection_id?, consent?}`` → ``200 {ok, access_token,
     token_type, expires_at, scope, account: {key, label}, connection_id?, consent?}`` (an expected ``connection_id`` the account
     lacks: ``409 connection_changed``; an expected ``consent`` it no longer has, sent with explicit ``account`` and
-    ``connection_id``: ``409 consent_changed``); ``409 SIGN_IN_REQUIRED`` with ``reason``, ``note`` (the
-    skill's own words for that reason) and ``hint`` (one sentence for the mind); ``503 SIGN_IN_UNAVAILABLE``
-    (the provider did not answer, a saved list cannot be read, or another sign-in step held the account's lock past its wait:
-    ``sign_in_busy``; the grant is kept); ``404`` with ``reason`` and ``hint`` when there is
+    ``connection_id``: ``409 consent_changed``); ``409 SIGN_IN_REQUIRED`` with ``reason``, ``service``, ``account``,
+    ``note`` (the skill's own words for that reason) and ``hint`` (one sentence for the mind; a watch's names no
+    provider code); ``503 SIGN_IN_UNAVAILABLE``
+    (the provider did not answer, a saved list cannot be read, ``sign_in_busy`` for account lock contention, or
+    ``watch_verification_unavailable`` when the watch could not verify its current authority; the grant is kept);
+    ``404`` with ``reason`` and ``hint`` when there is
     no account to use (an undeclared service, an unknown account, none or several signed in)."""
     from ouroboros import service_sign_in
     from ouroboros.oauth_engine import SignInRequired
     from ouroboros.store import StoreBusy
 
-    skill, body, refused = await _caller(request)
+    skill, body, watch, refused = await _caller(request)
     if refused is not None:
         return refused
     service, account = str(body.get("service") or ""), str(body.get("account") or "")
@@ -126,39 +219,73 @@ async def api_sign_in_token(request: Request) -> JSONResponse:
     consent = body.get("consent")
     if "consent" in body and (not isinstance(consent, str) or not consent or not account or not body.get("connection_id")):
         return _json_error("consent must be a nonempty string with explicit account and connection_id", 400)
+    connection = str(body.get("connection_id") or "")
+    implicit = not account
+    pins, refusal = {}, ""
+    if watch is not None:
+        pins = watch.accounts.get(service) or {}
+        if implicit:
+            account = watch.implicit_accounts.get(service, "")
+        connection_pin, consent_pin, _scope_pin = pins.get(account, ("", "", ()))
+        if not connection_pin or not consent_pin or (connection and connection != connection_pin):
+            refusal = "implicit" if not account else "connection_changed"
+        elif consent is not None and consent != consent_pin:
+            refusal = "consent_changed"
+        else:
+            connection, consent = connection_pin, consent_pin  # checked by token() under the account's own lock
+
+    async def get_token() -> dict:
+        if watch is not None:
+            watch.require_current()
+        return await service_sign_in.token(
+            skill, service, account, rejected=body.get("rejected") or None,
+            required_scope=str(body.get("required_scope") or ""), min_valid=min_valid,
+            connection_id=connection, consent=consent)
+
     ctx = request.app.state.host_service_context
     if not ctx._enter_inflight(skill):
         return _json_error("too many sign-in requests in flight", 429)
     try:
         with service_sign_in.at_data_dir(ctx.data_dir):
+            def refuse(reason: str):  # a watch's refusal in the full form, its kind kept on the watch's scope
+                return asyncio.to_thread(_required_response, skill, service, account, SignInRequired(reason), watch=watch)
+
             try:
-                answer = await asyncio.to_thread(asyncio.run, service_sign_in.token(
-                    skill, service, account, rejected=body.get("rejected") or None,
-                    required_scope=str(body.get("required_scope") or ""), min_valid=min_valid,
-                    connection_id=str(body.get("connection_id") or ""), consent=consent))
+                if refusal == "implicit":
+                    refusal, account = await asyncio.to_thread(_implicit_loss, skill, service, pins)
+                if refusal:
+                    return await refuse(refusal)
+                answer = await asyncio.to_thread(asyncio.run, get_token())
+                if watch is not None:
+                    await asyncio.to_thread(_check_watch_bearer, watch, service, account, answer, implicit=implicit)
                 return JSONResponse({"ok": True, **answer})
+            except WatchDispatchRefused as exc:
+                return await refuse(str(exc)) if isinstance(exc, _WatchAccountChanged) else _watch_dispatch_refusal(exc)
             except service_sign_in.SignInNotFound as exc:
-                return await asyncio.to_thread(_not_found, skill, service, exc)
+                return await refuse("connection_changed") if watch is not None else await asyncio.to_thread(
+                    _not_found, skill, service, exc)
             except SignInRequired as exc:
-                return await asyncio.to_thread(_required_response, skill, service, account, exc)
+                return await asyncio.to_thread(_required_response, skill, service, account, exc, watch=watch)
             except StoreBusy:
                 return _busy()
             except ValueError as exc:
-                return _json_error(_masked(str(exc)), 400)
+                return _json_error("invalid sign-in request" if watch is not None else _masked(str(exc)), 400)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (408, 429) or exc.response.status_code >= 500:
-                    return _unreachable(skill, service, exc)
+                    return _unreachable(skill, service, exc, disclose=watch is None)
+                if watch is not None:
+                    return await refuse("provider_refused")
                 return await asyncio.to_thread(_provider_refused, skill, service, account, exc)
             except httpx.HTTPError as exc:
-                return _unreachable(skill, service, exc)
+                return _unreachable(skill, service, exc, disclose=watch is None)
     finally:
         ctx._leave_inflight(skill)
 
 
-def _unreachable(skill: str, service: str, exc: Exception) -> JSONResponse:
+def _unreachable(skill: str, service: str, exc: Exception, *, disclose: bool = True) -> JSONResponse:
     log.info("sign-in token for %s/%s: provider unreachable (%s)", skill, service, type(exc).__name__)
     return JSONResponse({"ok": False, "code": "SIGN_IN_UNAVAILABLE", "reason": "provider_unreachable",
-                         "error": _masked(f"{type(exc).__name__}: {exc}")}, status_code=503)
+                         **({"error": _masked(f"{type(exc).__name__}: {exc}")} if disclose else {})}, status_code=503)
 
 
 def _provider_refused(skill: str, service: str, account: str, exc: Any) -> JSONResponse:
@@ -168,23 +295,29 @@ def _provider_refused(skill: str, service: str, account: str, exc: Any) -> JSONR
 
     declared = service_sign_in.declared_service(skill, service)
     code = oauth_engine._refusal_code(exc.response)
-    label = declared.label if declared else service
-    hint = (f"{label} refused this renewal ({code}): an administrator's policy or the client's settings at the provider "
-            f"block it, and repeating will not help. The owner can check the skill's card in {CARD_PLACE} and sign in "
-            "again once the provider allows the client.")
+    hint = _refused_hint(declared.label if declared else service, code)
     return JSONResponse({"ok": False, "code": "SIGN_IN_REQUIRED", "reason": "provider_refused", "service": service,
                          "account": getattr(exc, "account", "") or account, "error": code,
                          "note": declared.notes.get("refused", "") if declared else "", "hint": hint}, status_code=409)
 
 
-def _required_response(skill: str, service: str, account: str, exc: Any) -> JSONResponse:
+def _refused_hint(label: str, code: str = "") -> str:
+    return (f"{label} refused this renewal{f' ({code})' if code else ''}: an administrator's policy or the client's "
+            f"settings at the provider block it, and repeating will not help. The owner can check the skill's card in "
+            f"{CARD_PLACE} and sign in again once the provider allows the client.")
+
+
+def _required_response(skill: str, service: str, account: str, exc: Any, *,
+                       watch: WatchSignIn | None = None) -> JSONResponse:
     from ouroboros import service_sign_in
 
     if exc.reason in ("sign_in_storage_unavailable", "sign_in_busy"):  # temporary: the grant is kept
         return JSONResponse({"ok": False, "code": "SIGN_IN_UNAVAILABLE", "reason": exc.reason}, status_code=503)
+    _note_watch_loss(watch, exc.reason)
     declared = service_sign_in.declared_service(skill, service)
     label = getattr(exc, "account_label", "") or account or "the account"
-    note = declared.notes.get("refresh_rejected", "") if declared and exc.reason == "refresh_rejected" else ""
+    own = {"refresh_rejected": "refresh_rejected", "provider_refused": "refused"}.get(exc.reason)
+    note = declared.notes.get(own, "") if declared and own else ""
     fixes = {
         "provider_scope_mismatch": "Review permissions and sign in again on the skill's card. If the provider still returns extra permissions, choose a separate approved client.",
         "provider_scope_unconfirmed": "The provider's permissions are not known. Sign in again on the skill's card.",
@@ -193,6 +326,11 @@ def _required_response(skill: str, service: str, account: str, exc: Any) -> JSON
         "connection_changed": "This account is no longer the connection you expected: read GET /sign-in/accounts and follow its current connection_id.",
         "consent_changed": "The sign-in has changed since this operation began. Confirm a new operation with its current consent.",
     }
+    if watch is not None and getattr(declared, "accounts", "many") != "one":
+        fixes["account_selection_required"] = ("Choose the account for this watch from GET /sign-in/accounts "
+                                               "and bind it again with that account key.")
+    if exc.reason == "provider_refused":  # a watch's: the provider's own code stays in the host
+        fixes["provider_refused"] = _refused_hint(declared.label if declared else service)
     hint = fixes.get(exc.reason) or (
         "The token cannot be shown to last that long. Ask for a shorter min_valid interval."
         if exc.reason == "min_valid_unmet" else _HINT.format(
@@ -236,7 +374,7 @@ async def api_sign_in_handover(request: Request) -> JSONResponse:
     from ouroboros.skill_loader import find_skill
     from ouroboros.store import StoreBusy
 
-    skill, body, refused = await _caller(request, handover=True)
+    skill, body, _watch, refused = await _caller(request, handover=True)
     if refused is not None:
         return refused
     if "receipt" in body:

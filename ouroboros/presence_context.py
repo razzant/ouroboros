@@ -155,11 +155,11 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
     from supervisor.queue_schedules import load_schedule_store, presence_promise_store, schedule_tool_projection
     from supervisor.schedule_view import schedule_lifecycle_status
 
-    focused = isinstance(value.get("place"), Mapping)
-    hint = ("" if focused else "Where your tools include it, ") + (
+    hint = ("" if isinstance(value.get("place"), Mapping) else "Where your tools include it, ") + (
         "manage_schedules(action=\"get\", schedule_id=…) reads one in full and action=\"delete\" withdraws its "
-        "future runs. To change one from here, withdraw it and schedule it anew: action=\"update\" is refused in a "
-        "Presence conversation. Work a promise already started keeps running until cancel_task stops it.")
+        "future runs. Work a promise already started keeps running until cancel_task stops it. "
+        "In a Presence conversation action=\"update\" is refused. To change a timed follow-up from here, withdraw it "
+        "and schedule it anew. To edit a watch, ask the owner to make the change in their private root work.")
     title = "## Follow-ups related to this place (host-authored facts)\n\n"
     try:  # building a turn must not fail on its listing: unknown is said, never shown as empty
         own = observed_store(drive_root, presence_promise_store(load_schedule_store(drive_root), binding))
@@ -176,8 +176,14 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
         carrier = metadata.get("presence") or {}
         key = str((carrier.get("event") or {}).get("conversation_key") or "") if isinstance(carrier, Mapping) else ""
         trigger = row.get("trigger") or {}
-        when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
-                else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
+        if trigger.get("type") == "watch":
+            watch = row.get("watch_status") or {}
+            facts = {key: trigger[key] for key in ("label", "tool", "mode", "interval_minutes") if key in trigger}
+            facts.update({key: watch[key] for key in ("state", "runs", "reason") if key in watch})
+            when = f"watch {json.dumps(facts, ensure_ascii=False)}"
+        else:
+            when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
+                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
         waiting = row.get("waiting") or {}
         state = f"waiting: {waiting.get('reason')} since {waiting.get('since')}" if waiting.get("reason") else row["status"]
         lines.append(f"- {row['id']} [{state}; {when}" + (f"; next {row['next_run_at']}" if row.get("next_run_at") else "")

@@ -229,14 +229,15 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
     if kind not in _CONTRACT_KINDS:
         return ("⚠️ TOOL_ARG_ERROR (verify_and_record): "
                 f"contract_kind must be one of {', '.join(_CONTRACT_KINDS)}.")
+    # A forbidden kind needs neither command preparation nor a Safety assessment.
+    if refusal := _readonly_verification_refusal(ctx, kind):
+        return refusal
     # Before Settings selection, caller text that would need masking cannot be echoed.
     echo = not (args.get("env_from_settings") or args.get(SETTINGS_FILE_FIELD))
-    error = _verification_command(kind, args.get("check"), echo_check=echo)[1]
-    if error:
-        return _readonly_verification_refusal(ctx, kind) or error
+    if error := _verification_command(kind, args.get("check"), echo_check=echo)[1]:
+        return error
     match_mode = str(args.get("expected_match") or "substring").strip().lower() or "substring"
-    metric_error = _explicit_metric_expected_error(kind, match_mode, args.get("expected"))
-    return (_readonly_verification_refusal(ctx, kind) or metric_error) if metric_error else ""
+    return _explicit_metric_expected_error(kind, match_mode, args.get("expected"))
 
 
 def _json_strict_equal(left: Any, right: Any) -> bool:
