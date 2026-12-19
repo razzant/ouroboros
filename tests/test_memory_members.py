@@ -368,6 +368,73 @@ def test_a_legacy_section_reads_its_own_rooms_rows_where_another_room_holds_the_
         assert f"rows: memory_read(members=true, node_id='{ident}')" in _memory_read(ctx, node_id=ident)
 
 
+@pytest.mark.parametrize("gapped", [False, True])
+def test_a_legacy_range_names_its_readers_as_a_rooms_runs_do(tmp_path, monkeypatch, gapped):
+    """One block retells A, B, C and D, the last two said in the same minute. Its range's edges come with the rows of
+    their keys the window read holds, so a key it holds whole answers from its one key read (no position, no body);
+    a window read that names a gap (``gapped``) may lack a row between two it holds, so each row is its own reader."""
+    from ouroboros import dialogue_positions
+    from ouroboros.room_appearances import APPEARANCES_DERIVING, GAP_DETAILS
+    from ouroboros.utils import jsonl_generation_signature
+    from tests._dialogue import import_all
+
+    shared.projects(tmp_path)
+    said = [shared.msg(f"2026-09-01T00:0{minute}:00+00:00", f"{word} retold", client_message_id=word)
+            for minute, word in ((0, "ALPHA"), (1, "BRAVO"), (2, "CHARLIE"), (2, "DELTA"))]
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_ONE, *said[:2])
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_TWO, *said[2:])
+    memory = tmp_path / "memory"
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / "dialogue_blocks.json").write_text(json.dumps([
+        {"ts": "2026-09-02T01:00:00+00:00", "type": "summary", "range": "2026-09-01 00:00 - 00:02",
+         "message_count": 4, "content": "### Block zero",
+         "rooms": [{"room_id": "1", "label": "Main", "message_count": 4, "content": "Main said four things."}]}]),
+        encoding="utf-8")
+    (memory / "dialogue_meta.json").write_text(json.dumps(
+        {"chat_log_signature": jsonl_generation_signature(tmp_path / "archive" / shared.ARCHIVE_TWO),
+         "last_consolidated_offset": 2}), encoding="utf-8")
+    import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    assert [pos for _address, _row, pos in chat_chain.iter_room_rows(tmp_path, "1")] == [0, 1, 2, 3]
+    ctx = ctx_for(tmp_path)
+    [ident] = [line.split(" ")[2] for line in listed(members(ctx, room_id="1")) if line.startswith("- legacy ")]
+    if gapped:
+        window = memory_inventory._room_entries
+
+        def gapped_window(root, store, room, pos_range=None, gaps=None, **kwargs):
+            stored = window(root, store, room, pos_range, gaps, **kwargs)
+            if gaps is not None:  # the read of the range's window names a gap
+                gaps.add(APPEARANCES_DERIVING)
+            return stored
+
+        monkeypatch.setattr(memory_inventory, "_room_entries", gapped_window)
+    reads, inside, real = {"positions": [], "bodies": []}, [], chat_chain.first_copies
+
+    def first_copies(*args, **kwargs):
+        inside.append(True)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            inside.pop()
+
+    def counted(name, read):
+        def counting(root, stream, wanted):
+            wanted = list(wanted)
+            reads[name] += wanted if inside else []
+            return read(root, stream, wanted)
+        return counting
+
+    monkeypatch.setattr(chat_chain, "first_copies", first_copies)
+    monkeypatch.setattr(dialogue_positions, "ordinals_of", counted("positions", dialogue_positions.ordinals_of))
+    monkeypatch.setattr(dialogue_store, "rows_at", counted("bodies", dialogue_store.rows_at))
+    [line] = listed(members(ctx, node_id=ident))
+    ends = [(row, row) for row in said] if gapped else [(said[0], said[-1])]
+    expected = [f"memory_read(room_id='1', rows=true, from='{addr(a)}', to='{addr(b)}')" for a, b in ends]
+    expected += [f"incomplete: {GAP_DETAILS[APPEARANCES_DERIVING]}"] if gapped else []
+    assert line.startswith("- range: positions 0–4; ") and line.split("; ")[2:] == expected, line
+    assert reads == {"positions": [], "bodies": []}, reads
+
+
 # --- arguments, paging and context levels -----------------------------------------------------------
 
 def test_no_address_and_other_modes_are_argument_errors(tmp_path):
@@ -1071,8 +1138,9 @@ def test_a_read_with_a_gap_gives_each_sealed_row_its_own_reader_in_a_listing_and
 def test_first_copies_reads_positions_and_bodies_only_where_an_earlier_copy_can_stand(tmp_path, monkeypatch):
     """A printed address reads its row's first copy, and every copy is filed under one (chat, time) key. A key holding
     only the selected rows, two different rows sharing a time included, answers from the one indexed read; for a key
-    holding more, only its rows' positions and the bodies stored before its last selected row are read, never a
-    later copy's, and two selected copies of one row are told apart by their positions alone."""
+    holding more, only the bodies stored before its last selected row are read, never a later copy's, and two
+    selected copies of one row are told apart by the coordinates their addresses print alone. A selected row whose
+    address prints none (an imported row's names its legacy line) has its key's positions read instead, once."""
     from ouroboros import dialogue_positions
 
     copied = {"chat_id": 1, "direction": "out", "ts": ts(9), "text": "Said three times.", "task_id": "taskA001"}
@@ -1092,12 +1160,21 @@ def test_first_copies_reads_positions_and_bodies_only_where_an_earlier_copy_can_
 
     monkeypatch.setattr(dialogue_positions, "ordinals_of", counted(reads["ordinals"], dialogue_positions.ordinals_of))
     monkeypatch.setattr(dialogue_store, "rows_at", counted(reads["bodies"], dialogue_store.rows_at))
-    ordinary = [entries[seq] for seq in seqs[1:6]]  # the plain rows and both twins
-    assert chat_chain.first_copies(tmp_path, ordinary) == {entry[2] for entry in ordinary}
-    assert reads == {"ordinals": [], "bodies": []}
-    assert chat_chain.first_copies(tmp_path, ordinary + [entries[seqs[6]]]) == {entry[2] for entry in ordinary}
-    assert reads == {"ordinals": [sorted([seqs[0], seqs[6], seqs[7]])], "bodies": [[seqs[0]]]}
-    for log in reads.values():
-        log.clear()
-    assert chat_chain.first_copies(tmp_path, [entries[seqs[0]], entries[seqs[6]]]) == {entries[seqs[0]][2]}
-    assert reads == {"ordinals": [sorted([seqs[0], seqs[6], seqs[7]])], "bodies": []}
+
+    def unprinted(entry):  # the same row, its address naming no coordinate
+        address, row, pos = entry
+        return {**address, "hint": {key: value for key, value in address["hint"].items() if key != "seq"}}, row, pos
+
+    for form, positions in ((lambda entry: entry, []), (unprinted, [sorted([seqs[0], seqs[6], seqs[7]])])):
+        ordinary = [form(entries[seq]) for seq in seqs[1:6]]  # the plain rows and both twins
+        assert chat_chain.first_copies(tmp_path, ordinary) == {entry[2] for entry in ordinary}
+        assert reads == {"ordinals": [], "bodies": []}
+        assert chat_chain.first_copies(tmp_path, ordinary + [form(entries[seqs[6]])]) == {entry[2] for entry in ordinary}
+        assert reads == {"ordinals": positions, "bodies": [[seqs[0]]]}
+        for log in reads.values():
+            log.clear()
+        both = [form(entries[seqs[0]]), form(entries[seqs[6]])]  # the row's first copy and its second
+        assert chat_chain.first_copies(tmp_path, both) == {entries[seqs[0]][2]}
+        assert reads == {"ordinals": positions, "bodies": []}
+        for log in reads.values():
+            log.clear()

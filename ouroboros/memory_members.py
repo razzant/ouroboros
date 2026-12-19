@@ -363,12 +363,10 @@ class _Lister:
         room = str(record["room_id"])
         if raw.get("status") != "exact" or not raw.get("pos"):
             return "a positional range of its room that is not established (raw_range unknown)", []
-        unit = self._legacy_units().get(record["id"])
+        unit, span = self._legacy_units().get(record["id"]), f"positions {raw['pos'][0]}–{raw['pos'][1]}"
         rows = (f"{unit.rows} rows of room:{room} in it, {unit.uncovered} not sealed by a page" if unit is not None
                 else "its rows not counted")
-        readers = self._legacy_readers(room, *raw["pos"])
-        return (f"positions {raw['pos'][0]}–{raw['pos'][1]} of the chat stream", [_Entry(
-            f"- range: positions {raw['pos'][0]}–{raw['pos'][1]}; {rows}; {readers}")])
+        return f"{span} of the chat stream", [_Entry(f"- range: {span}; {rows}; {self._legacy_readers(room, *raw['pos'])}")]
 
     def _legacy_readers(self, room: str, lo: int, hi: int) -> str:
         """The readers of this room's own rows at positions ``lo``–``hi``, never the window's stored endpoints
@@ -387,9 +385,10 @@ class _Lister:
                 return f"its rows unknown: the dialogue store answered {type(exc).__name__}"
             self._whole[key] = stored, [entry for entry in stored if entry[2] not in crossings], gaps
         stored, inside, gaps = self._whole[key]
-        index = _position_map(stored)
-        first = _first(self.root, [entry for pair in _slices(inside, stored, index) for entry in pair], self._whole)
-        readers = _readers(room, inside, stored, index, first) or [f"no row of room:{room} stands at these positions"]
+        index, apart = _position_map(stored), bool(gaps)  # a gap may hide a row between two observed: one reader a row
+        keys = {chat_chain.row_slot(edge[1]) for pair in _slices(inside, stored, index, apart) for edge in pair}
+        first = _first(self.root, [entry for entry in stored if chat_chain.row_slot(entry[1]) in keys], self._whole)
+        readers = _readers(room, inside, stored, index, first, apart) or [f"no row of room:{room} stands at these positions"]
         if gaps:
             from ouroboros.room_appearances import GAP_DETAILS  # D15->D17 is lazy-only
 
@@ -533,8 +532,7 @@ def _slices(run: List[memory_inventory.Entry], stored: List[memory_inventory.Ent
     places = sorted(index[entry[2]] for entry in run if entry[2] in index)
     slices, begin = [], None
     for at, place in enumerate(places):
-        if begin is None:
-            begin = place
+        begin = place if begin is None else begin
         if apart or at + 1 == len(places) or places[at + 1] != place + 1:
             slices.append((stored[begin], stored[place]))
             begin = None
@@ -631,15 +629,17 @@ def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool, O
     """A released record's selectors as ``(from, to, conversation, tasks)``, in the order its writer took them: a
     telling's saved request (``over.request``) per selector that took rows and may hold rows of ``room`` (one naming
     no room may be its writer's own), less one its write recorded as empty (``over.left.empty``); a task page's own
-    (``covers.request``, else the tasks its ``covers`` name). None is an open edge; ``tasks``, a task selector's ids."""
+    (``covers.request``, else the tasks its ``covers`` name), a conversation page's ``{to}`` (``covers.request``). None
+    is an open edge; ``tasks``, a task selector's ids."""
     def tasks(ids: Any) -> frozenset:
         return frozenset(str(task) for task in ids) if isinstance(ids, (list, tuple)) else frozenset()
 
     if record.get("kind") == "page":
         covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
         request = covers.get("request") if isinstance(covers.get("request"), Mapping) else {}
-        own = tasks(request.get("task_ids")) or tasks(covers.get("task_ids"))
-        return [(None, None, False, own)] if covers.get("mode") == "tasks" and own else []
+        own, mode = tasks(request.get("task_ids")) or tasks(covers.get("task_ids")), covers.get("mode")
+        return ([(None, None, False, own)] if mode == "tasks" and own else
+                [(None, request["to"], True, None)] if mode == "conversation" and request.get("to") else [])
     over = record.get("over") if record.get("kind") == "telling" and isinstance(record.get("over"), Mapping) else {}
     left = over.get("left") if isinstance(over.get("left"), Mapping) else {}
     empty = {item.get("selector") for item in left.get("empty") or () if isinstance(item, Mapping)}

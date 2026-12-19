@@ -302,6 +302,37 @@ def test_a_retained_task_page_reads_each_recorded_answer_once_despite_the_copy_w
     assert journal.log_path.read_bytes() == saved
 
 
+@pytest.mark.parametrize('surface', ['members', 'node'])
+def test_a_retained_conversation_page_reads_the_copy_its_writer_took_first_in_the_stream(copied_room, tmp_path,
+                                                                                         surface):
+    """A conversation page's writer (``_conversation_rows``) took the conversation's rows in stream order up to its
+    ``to`` and kept the first copy of each there, as a task page's writer did: a page released without ``copies``
+    took A's copy at position 2, never the one A's row address reads (position 3), and its readers return that one."""
+    journal, (delayed, early, closing), _opening = copied_room
+    addresses = {pos: address for address, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)}
+    refs = [addresses[pos]['row_sha256'] for pos in (1, 2, 4)]
+    covers = {'mode': 'conversation', 'request': {'to': _address(closing), 'conversation': True}, 'rows': refs,
+              'first': addresses[1], 'last': addresses[4], 'stream_span': [1, 4], 'count': 3,
+              'conversation': 'main', 'rooms': {_ROOM: refs}}
+    page = journal.publish_page(room_id=_ROOM, text='The conversation, retained across the resumed import.',
+                                covers=covers, author=shared.MIND)
+    assert page.ok, page
+    node, saved = page.record['id'], journal.log_path.read_bytes()
+    ctx = _context(tmp_path)
+    listing = _memory_read(ctx, node_id=node, members=True)
+    if surface == 'node':  # the page's own reading names its rooms' readers the same way
+        listing = _memory_read(ctx, node_id=node).partition('Rooms this page covers:\n')[2]
+    else:
+        assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    assert 'at position 3: a copy of a recorded row' in listing, listing
+    assert 'at position 2' not in listing, listing
+    assert _CALL.findall(listing) == [_reader(_address(early), _address(closing))], listing
+    opened, read = _follow_all(ctx, listing)
+    assert opened == list(map(_address, (early, delayed, closing))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [False, True, True, False, True], read
+    assert journal.log_path.read_bytes() == saved
+
+
 @pytest.mark.parametrize('kind', ['page', 'telling'])
 def test_new_task_coverage_by_a_second_reader_credits_each_read_row_without_its_neighbours(
         copied_room, tmp_path, kind):
@@ -865,7 +896,10 @@ def test_a_confirmed_window_bounds_its_read_without_asking_for_coordinates(tmp_p
 def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monkeypatch):
     """Six one-row pages, each over its own row stored at the same time, folded into one part. A row's address reads
     it back only when no row stored before it under that time holds the same words, so listing the part reads that
-    time's rows, their positions and the bodies stored before each listed row: each once for the whole answer."""
+    time's rows and the bodies stored before each listed row: each once for the whole answer. Each row's address
+    prints its coordinate, so no position is read."""
+    import sys
+
     rows = [shared.msg('2026-09-05T11:00:00+00:00', f'Said at the same moment, {n}.', direction='out')
             for n in range(6)]
     seqs = [dialogue_store.append(tmp_path, 'chat', row).seq for row in rows]
@@ -881,7 +915,7 @@ def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monke
                                 expected_sequence=journal.room_head(_ROOM))
     assert part.ok, part
     reads, inside = {'calls': 0, 'keys': 0, 'positions': [], 'bodies': []}, []
-    real = (chat_chain.first_copies, dialogue_store.stream_end, dialogue_positions.ordinals_of, dialogue_store.rows_at)
+    real = (chat_chain.first_copies, dialogue_store.transaction, dialogue_positions.ordinals_of, dialogue_store.rows_at)
 
     def first_copies(root, entries, memo=None):
         reads['calls'] += 1
@@ -891,9 +925,9 @@ def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monke
         finally:
             inside.pop()
 
-    def stream_end(root, stream, **kwargs):
-        reads['keys'] += bool(inside)  # inside first_copies, the bound of its one indexed read of the keys
-        return real[1](root, stream, **kwargs)
+    def transaction(*args, **kwargs):
+        reads['keys'] += sys._getframe(1).f_code.co_name == 'first_copies'  # its one indexed read of the keys
+        return real[1](*args, **kwargs)
 
     def counted(name, read):
         def counting(root, stream, wanted):
@@ -903,7 +937,7 @@ def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monke
         return counting
 
     monkeypatch.setattr(chat_chain, 'first_copies', first_copies)
-    monkeypatch.setattr(dialogue_store, 'stream_end', stream_end)
+    monkeypatch.setattr(dialogue_store, 'transaction', transaction)
     monkeypatch.setattr(dialogue_positions, 'ordinals_of', counted('positions', real[2]))
     monkeypatch.setattr(dialogue_store, 'rows_at', counted('bodies', real[3]))
     listing = _memory_read(_context(tmp_path), node_id=part.record['id'], members=True)
@@ -911,8 +945,7 @@ def test_records_sharing_a_time_read_its_rows_once_in_one_answer(tmp_path, monke
         assert f'\nunder page {page}:\n' in listing, listing
         assert f"rows=true, from='{_address(row)}', to='{_address(row)}')" in listing, listing
     assert 'copy of a recorded row' not in listing, listing
-    assert reads['calls'] >= len(rows) and reads['keys'] == 1, reads
-    assert sorted(reads['positions']) == sorted(seqs), reads
+    assert reads['calls'] >= len(rows) and reads['keys'] == 1 and reads['positions'] == [], reads
     # Bodies already supplied by earlier pages need no reread, even in a different expansion order.
     assert len(reads['bodies']) == len(set(reads['bodies'])) and set(reads['bodies']) <= set(seqs[:-1]), reads
 

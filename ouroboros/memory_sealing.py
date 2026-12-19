@@ -238,25 +238,25 @@ def terminal_starts(records):
 
 
 def writer_terminal_rows(root, starts):
-    """``capture_terminal_rows`` for the writers' ``terminal_starts``: all it reads besides the pages. Read from the
-    frontier, the rows hold every copy of a row a writer stored again (each is that writer's terminal row), so a later
-    copy is marked ``later_copy``: its row address reads the first copy back (``chat_chain.resolve_row``)."""
+    """``capture_terminal_rows`` for the writers' ``terminal_starts``: all it reads besides the pages, the terminal
+    rows after the earliest start alone. A copy among them whose row address reads another copy back is marked
+    ``later_copy``: one batched ``chat_chain.first_copies`` over them all finds the first copy wherever it is stored,
+    among these rows, before the page or before the chronicle's activation, where no terminal fact is kept."""
     if not starts:
         return {}
-    tasks, first, seen, chosen = {task_id for _room, task_id in starts}, min(starts.values()), set(), []
-    for address, meta, pos, status in memory_inventory.terminal_rows(root, tasks=tasks):  # in coordinate order
-        if pos > first:
-            chosen.append((address, meta, pos, status, {"later_copy": True} if address["row_sha256"] in seen else {}))
-        seen.add(address["row_sha256"])
+    tasks, first = {task_id for _room, task_id in starts}, min(starts.values())
+    chosen = memory_inventory.terminal_rows(root, tasks=tasks, after_pos=first)  # in coordinate order
+    held = chat_chain.first_copies(root, [entry[:3] for entry in chosen], capture_memo(root, "first_copies", dict))
     facts, grouped = memory_inventory.membership_facts(root), {}
     # The terminal rows' task lineages in one read a generation, then their rooms.
-    facts.rooms.warm({str(meta.get(key) or "") for _address, meta, *_rest in chosen
+    facts.rooms.warm({str(meta.get(key) or "") for _address, meta, _pos, _status in chosen
                       for key in ("task_id", "parent_task_id", "root_task_id")} - {""})
-    for address, meta, pos, status, later in chosen:
+    for address, meta, pos, status in chosen:
         task_id = str(meta["task_id"])
         for room in memory_inventory.rooms_of_row(meta, facts):
             if (room, task_id) in starts and pos > starts[(room, task_id)]:
                 finality = {key: meta[key] for key in _FINALITY_FACTS if key in meta}
+                later = {} if pos in held else {"later_copy": True}
                 grouped.setdefault((room, task_id), []).append(
                     (address, {"type": meta.get("type"), "status": status, **finality, **later}, pos))
     return grouped
@@ -348,8 +348,8 @@ def terminal_links(root, record, cache=None):
 def _terminal_line(task_id, room, captured, end, what):
     """One line over ``captured``'s rows after ``end`` (``(address, row, pos)``, coordinate order). Its reader takes
     each edge as the room's reader names that occurrence: a terminal row stored again (one row delivered twice, before
-    the page or among these rows) has its later copy (``later_copy``) read by its ``copy:``, never its row address,
-    which reads the first copy back."""
+    the page, before the chronicle's activation or among these rows) has its later copy (``later_copy``) read by its
+    ``copy:``, never its row address, which reads the first copy back."""
     rows = [entry for entry in captured if entry[2] > end]
     if not rows:
         return []

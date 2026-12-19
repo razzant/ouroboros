@@ -313,6 +313,63 @@ def test_a_terminal_reader_ending_at_a_later_copy_of_a_row_stored_before_the_pag
     assert text.count('Done.') == 2 and between['text'] in text and opening['text'] not in text, text
 
 
+@pytest.mark.parametrize('unrelated', [0, 5_000])
+def test_a_terminal_reader_ending_at_a_later_copy_of_a_row_from_before_the_chronicle_reads_its_rows(
+        tmp_path, monkeypatch, unrelated):
+    """As above, with A0 behind the legacy frontier, where no terminal fact is kept, and ``unrelated`` other works'
+    host summaries in the stored tail before the page. The page's node view still ends the line at A4 by its
+    ``copy:`` (A4's row address reads A0 back: B2..A0 would read nothing), and it reads the stored terminal facts
+    after the page alone, never the tail's whole history."""
+    import sys
+    from collections import Counter
+
+    from ouroboros import chronicle_store, memory_inventory
+    from ouroboros import dialogue_store as ds
+    from tests._dialogue import confirm_first_use, import_all, seed
+
+    older, opening = _finish(1, '1', 'writer01'), shared.msg(_ts(2), 'Page opening.', direction='out')
+    newer, between = _finish(3, '1', 'writer01', outcome='finished'), shared.msg(_ts(4), 'Between the terminal rows.')
+    others = [{**_finish(0, '1', f'other{n:04d}'), 'ts': f'2026-09-04T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}Z'}
+              for n in range(unrelated)]
+    confirm_first_use(tmp_path)
+    seed(tmp_path, live={'chat': [older, *others, opening, newer, between, dict(older)]})
+    import_all(tmp_path)  # one import, not a write transaction a row
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()['kind'] == 'activation'
+    assert store.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 1}}).ok  # A0 stands behind it
+    memory_inventory.fill_tail(tmp_path, lambda: False)
+    at = unrelated + 1  # the opening's stream position
+    assert [pos for _address, row, pos in chat_chain.iter_room_rows(tmp_path, '1')
+            if row.get('task_id') in ('writer01', None)] == [0, at, at + 1, at + 2, at + 3]
+    writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
+    page = store.publish_page(room_id='1', text='The opening.', author=writer,
+                              covers={'rows': [chat_chain.source_row_id(opening)], 'stream_span': [at, at]})
+    assert page.ok
+    scanned, transactions, tail_rows, transaction = [], [], chronicle_store._tail_rows, ds.transaction
+
+    def counted_tail(db, terminal_only, after_pos=None, heads=()):
+        pages = tail_rows(db, terminal_only, after_pos, heads)
+        scanned.append(sum(fact_page.count for fact_page in pages))
+        return pages
+
+    def counted_transaction(*args, **kwargs):
+        transactions.append(sys._getframe(1).f_code.co_name)
+        return transaction(*args, **kwargs)
+
+    monkeypatch.setattr(chronicle_store, '_tail_rows', counted_tail)
+    monkeypatch.setattr(ds, 'transaction', counted_transaction)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id='h1', current_chat_id=1)
+    document = _memory_read(ctx, node_id=page.record['id'])
+    # B2 and A4, the stored facts after the page, read once; the dialogue's reads do not grow with the tail either.
+    assert scanned == [2] and len(transactions) <= 7, (scanned, Counter(transactions))
+    copy = f"copy:{at + 3}#{chat_chain.source_row_id(older)}"
+    [line] = [line for line in document.splitlines() if line.startswith('- Later terminal rows of task writer01')]
+    assert line.count('host summary (completed') == 2, line
+    assert line.endswith(f"memory_read(room_id='1', rows=true, from='{_addr(newer)}', to='{copy}')"), line
+    text = read(ctx, deliver=False, room_id='1', rows=True, **{'from': _addr(newer), 'to': copy})
+    assert text.count('Done.') == 2 and between['text'] in text and opening['text'] not in text, text
+
+
 def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_path, monkeypatch):
     import ouroboros.tools.chronicle as chronicle
 

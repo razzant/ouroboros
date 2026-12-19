@@ -906,52 +906,52 @@ def first_copies(root: Any, entries: Iterable[tuple], memo: Optional[Dict[str, d
     """The stream positions of ``entries`` (``(address, row, pos)``) that their printed address reads back:
     ``resolve_row`` takes the first row of an identity, and every copy is filed under its row's key (``row_slot``).
     One read finds each key's rows; a key holding only its entries, each a different row (as rows sharing a time
-    are), answers there. Only a contested key, with more rows than entries or two entries of one row, has its rows'
-    positions read, then the bodies of its other rows stored before its last entry, where an earlier copy stands.
+    are), answers there. A contested key, with more rows than entries or two entries of one row, takes each entry's
+    coordinate from its address (``address_at`` prints it) when that names one of the key's rows, else has its rows'
+    positions read; then the bodies of its other rows stored before its last entry, where an earlier copy stands.
     An entry given twice counts once. ``memo``, one answer's own (never kept past it), holds what was read of each
     key, so many records sharing a time read each key, position and body once."""
     mine: Dict[tuple, list] = {}
     for address, row, pos in {entry[2]: entry for entry in entries}.values():
-        mine.setdefault(row_slot(row), []).append((pos, address["row_sha256"]))
+        mine.setdefault(row_slot(row), []).append((pos, address["row_sha256"], address["hint"].get("seq")))
     memo = {} if memo is None else memo
-    held, seq_of, pending, earliest = (memo.setdefault(name, {}) for name in ("slots", "seq", "pending", "first"))
+    held, seq_of, pending, earliest, placed = (memo.setdefault(name, {}) for name in (
+        "slots", "seq", "pending", "first", "placed"))
     slots = [slot for slot in mine if slot not in held]
     if slots:
-        upper = ds.stream_end(root, "chat")
-        with ds.transaction(root, write=False) as conn:
+        with ds.transaction(root, write=False) as conn:  # no row stored later is an earlier copy of an entry
             filed = conn.execute("SELECT json_group_array(json_array(slot.key, seq))" + _AT_SLOTS,
-                                 (json.dumps(slots), 0, upper)).fetchone()[0]
+                                 (json.dumps(slots), 0, ds._bound(None))).fetchone()[0]
         held.update((slot, []) for slot in slots)
         for index, seq in json.loads(filed or "[]"):
             held[slots[index]].append(seq)
     contested = {slot for slot, listed in mine.items()
-                 if len(held[slot]) > len(listed) or len({sha for _pos, sha in listed}) < len(listed)}
-    first = {pos for slot, listed in mine.items() if slot not in contested for pos, _sha in listed}
+                 if len(held[slot]) > len(listed) or len({sha for _pos, sha, _seq in listed}) < len(listed)}
+    first = {pos for slot, listed in mine.items() if slot not in contested for pos, *_ in listed}
     if not contested:
         return first
+    seq_of.update((pos, seq) for slot in contested for pos, _sha, seq in mine[slot] if seq in held[slot])
+    unplaced = [slot for slot in contested - placed.keys() if any(pos not in seq_of for pos, *_ in mine[slot])]
+    if unplaced:
+        at = dp.ordinals_of(root, "chat", [seq for slot in unplaced for seq in held[slot]])
+        seq_of.update((order.pos, seq) for seq, order in at.items() if order.pos is not None)
+        placed.update(dict.fromkeys(unplaced))
     # Consume each contested key's coordinates in order, only as far as this request needs. Later records
     # at the same time can extend the prefix or look up an earlier result without walking it again.
-    new = contested - pending.keys()
-    if new:
-        at = dp.ordinals_of(root, "chat", [seq for slot in new for seq in held[slot]])
-        seq_of.update((order.pos, seq) for seq, order in at.items() if order.pos is not None)
-        pending.update((slot, sorted(held[slot], reverse=True)) for slot in new)
+    pending.update((slot, sorted(held[slot], reverse=True)) for slot in contested - pending.keys())
     rivals = {}
     for slot in contested:
-        own = {seq_of[pos]: sha for pos, sha in mine[slot] if pos in seq_of}
-        last = max(own, default=-1)
-        rest = pending[slot]
+        own = {seq_of[pos]: sha for pos, sha, _seq in mine[slot] if pos in seq_of}
+        last, rest = max(own, default=-1), pending[slot]
         while rest and rest[-1] <= last:
-            seq = rest.pop()
-            if seq in own:
+            if (seq := rest.pop()) in own:
                 earliest.setdefault((slot, own[seq]), seq)
             else:
                 rivals[seq] = slot
-    if rivals:
-        for seq, entry in ds.rows_at(root, "chat", rivals).items():
-            key = (rivals[seq], source_row_id(entry.row))
-            earliest[key] = min(seq, earliest.get(key, seq))
-    return first | {pos for slot in contested for pos, sha in mine[slot]
+    for seq, entry in (ds.rows_at(root, "chat", rivals) if rivals else {}).items():
+        key = (rivals[seq], source_row_id(entry.row))
+        earliest[key] = min(seq, earliest.get(key, seq))
+    return first | {pos for slot in contested for pos, sha, _seq in mine[slot]
                     if pos in seq_of and earliest.get((slot, sha)) == seq_of[pos]}
 
 
