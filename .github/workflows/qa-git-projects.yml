@@ -1,0 +1,166 @@
+name: Project working-folder verification
+on:
+  push:
+    branches: [qa/git-project-folders-6c1d]
+permissions:
+  contents: read
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify qualification-only child and product baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          qa=$(git rev-parse --verify 'HEAD^{commit}')
+          product=$(git rev-parse --verify "${qa}^1^{commit}")
+          size_base=$(git rev-parse --verify "${product}^1^{commit}")
+          test "$qa" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 "$qa")" = "$qa $product"
+          test "$(git rev-list --parents -n 1 "$product")" = "$product $size_base"
+          test "$(git diff --no-renames --name-status "$product" "$qa")" = "$(printf 'A\t%s\n' .github/git_project_worker_witness.py .github/workflows/qa-git-projects.yml)"
+          test "$(git log -1 --format=%s "$product")" = 'Validate managed project folders before creation and protect legacy rooms'
+          test -z "$(git status --porcelain)"
+          git show "$qa:.github/git_project_worker_witness.py" > "$RUNNER_TEMP/git_project_worker_witness.py"
+          git checkout --detach "$product"
+          test "$(git rev-parse HEAD)" = "$product"
+          test -z "$(git status --porcelain)"
+          printf 'PRODUCT=%s\nOURO_SIZE_RATCHET_BASE_REF=%s\n' "$product" "$size_base" >> "$GITHUB_ENV"
+          printf 'BASE %s\nPRODUCT %s\nQA %s\n' "$size_base" "$product" "$qa"
+          git log -3 --first-parent --format='%H %T' "$qa"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: First task in a new clone and a repaired room
+        id: worker
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT"
+          file=tests/system_e2e/test_git_project_worker_witness.py
+          test ! -e "$file"
+          cp "$RUNNER_TEMP/git_project_worker_witness.py" "$file"
+          trap 'rm -- "$file"' EXIT
+          sudo unshare --net bash -c '
+            ip link set lo up || exit 1
+            exec runuser -u "$1" -- "${@:2}"
+          ' witness "$(id -un)" env GITHUB_ACTIONS=true OUROBOROS_E2E_DEEP=mock \
+            PATH="$PATH" QA_GIT_PROJECT_PRODUCT="$PRODUCT" \
+            "$(command -v python)" -m pytest tests/system_e2e/test_git_project_worker_witness.py \
+            -o addopts='' -q -s --tb=short -rs -o junit_family=xunit2 --junitxml="$RUNNER_TEMP/worker.xml"
+      - name: Offline project, admission and tool checks against the product commit
+        id: focused
+        if: ${{ !cancelled() && steps.worker.outcome != 'cancelled' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner=(bash -se)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            runner=(sudo unshare --net bash -c '
+              ip link set lo up || exit 1
+              exec runuser -u "$1" -- env PATH="$2" CI=true GITHUB_ACTIONS=true bash -se "${@:3}"
+            ' qualification "$(id -un)" "$PATH")
+          else
+            # Windows: redirect proxy-aware HTTP traffic to dead loopback.
+            # This does not isolate sockets or programs that ignore proxies.
+            export HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
+            export NO_PROXY=localhost,127.0.0.1,::1
+            export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" all_proxy="$ALL_PROXY" no_proxy="$NO_PROXY"
+            export GIT_ALLOW_PROTOCOL=file
+          fi
+          "${runner[@]}" -- "$PRODUCT" "$OURO_SIZE_RATCHET_BASE_REF" "$RUNNER_OS" "$RUNNER_TEMP" <<'QUALIFICATION'
+          set -euo pipefail
+          product=$1
+          export OURO_SIZE_RATCHET_BASE_REF=$2
+          runner_os=$3
+          reports=$4
+          test "$(git rev-parse HEAD)" = "$product"
+          test "$(git rev-parse 'HEAD^1')" = "$OURO_SIZE_RATCHET_BASE_REF"
+          git diff --exit-code HEAD
+          python -c 'from importlib.util import find_spec; from pathlib import Path; import sqlite3, sys; assert sys.platform != "win32" or sys.version_info[:2] == (3, 12); assert Path(find_spec("ouroboros").origin).resolve() == Path("ouroboros/__init__.py").resolve(); print("Qualification: Python", sys.version.split()[0], "SQLite", sqlite3.sqlite_version, "local checkout imports")'
+          # Activate the existing opt-in fixture without altering the product test.
+          focused_status=0
+          python - -q --tb=short -rs -o addopts='' -o junit_family=xunit2 --junitxml="$reports/focused.xml" \
+            -m 'not browser and not ui_browser and not integration and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet' \
+            tests/test_v6590_projects_entry.py tests/test_v6613_project_room_lens.py tests/test_project_folder.py tests/test_project_allocation_volume.py \
+            tests/test_workspace_authority_process_consumers.py tests/test_first_input_selection_context.py \
+            tests/test_presence_private_start.py tests/test_launch_roots.py tests/test_project_folder_names.py \
+            tests/test_project_admission_repair.py tests/test_project_semantic_admission.py tests/test_promote_chat_flow.py \
+            tests/test_promote_event_transport.py tests/test_promote_records_explicit_workspace.py tests/test_tool_access_extraction.py tests/test_unindexed_copies.py \
+            tests/test_chat_model_choice.py tests/test_github_project_target.py tests/test_update_quiz_project_admission.py \
+            tests/test_execution_domain.py tests/test_workspace_preparation.py tests/test_acting_subagents.py tests/test_events_extraction.py \
+            tests/test_v647_megacommit.py tests/test_orphan_apply_authority.py tests/test_project_admission_mapped.py \
+            tests/test_delegated_directory.py tests/test_delegated_run_accounting.py tests/test_helper_start_folder.py \
+            tests/test_delegated_run_isolation.py tests/test_delegate_input_files_admission.py tests/test_review_change_tool.py tests/test_review_body_fact.py tests/test_isolated_copy_corrections.py \
+            tests/test_session_design_navigation.py tests/test_mapped_workspace_consumers.py tests/test_headless_task_api.py \
+            tests/test_verification_check_facts.py tests/test_verify_artifact_lifecycle.py tests/test_body_consumer_boundaries.py <<'PYTEST' || focused_status=$?
+          import sys
+          import pytest
+
+          @pytest.fixture(autouse=True)
+          def first_input_catalog_offline(request):
+              if request.path.name == "test_first_input_selection_context.py":
+                  request.getfixturevalue("provider_catalog_offline")
+
+          raise SystemExit(pytest.main(sys.argv[1:], plugins=[sys.modules[__name__]]))
+          PYTEST
+          if [[ "$runner_os" == Linux ]]; then
+            python -m pytest -o addopts='' -q --tb=short -m size_ratchet tests/ --junitxml="$reports/size.xml" || focused_status=1
+            python -m pytest -o addopts='' -q --tb=short -rs --junitxml="$reports/manifests.xml" tests/test_domain_manifest.py tests/test_domain_report.py tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_docs_sync.py || focused_status=1
+            python scripts/context_gate.py || focused_status=1
+          fi
+          exit "$focused_status"
+          QUALIFICATION
+      - name: Report JUnit execution counts (no raw reports)
+        if: ${{ always() }}
+        shell: bash
+        env:
+          WORKER_OUTCOME: ${{ steps.worker.outcome }}
+          FOCUSED_OUTCOME: ${{ steps.focused.outcome }}
+        run: |
+          python - "$RUNNER_TEMP" "$RUNNER_OS" <<'PYTHON'
+          from collections import Counter
+          import os
+          from pathlib import Path
+          import sys
+          from xml.etree import ElementTree as ET
+
+          def counts(rows):
+              return Counter(next((state for state in ("error", "failure", "skipped")
+                                   if row.find(state) is not None), "passed") for row in rows)
+
+          root, platform = Path(sys.argv[1]), sys.argv[2]
+          print(f"Producer outcomes: worker={os.environ['WORKER_OUTCOME']} focused={os.environ['FOCUSED_OUTCOME']}")
+          ok = True
+          reports = ("worker", "focused", "size", "manifests") if platform == "Linux" else ("focused",)
+          for name in reports:
+              try:
+                  rows = list(ET.parse(root / f"{name}.xml").iter("testcase"))
+              except (OSError, ET.ParseError) as exc:
+                  print(f"{name}: execution unconfirmed ({type(exc).__name__})")
+                  ok = False
+                  continue
+              found = counts(rows)
+              print(f"{name}: total={len(rows)} " + " ".join(
+                  f"{key}={found[key]}" for key in ("passed", "skipped", "failure", "error")))
+              ok &= found["passed"] > 0 and not (found["failure"] or found["error"])
+              if name == "worker":
+                  ok &= len(rows) == found["passed"] == 1
+              if name == "focused":
+                  cases = counts(row for row in rows if row.get("classname", "").split(".")[-1]
+                                 == "test_project_allocation_volume")
+                  print(f"allocation-volume: passed={cases['passed']} skipped={cases['skipped']}")
+                  ok &= cases["passed"] > 0
+          raise SystemExit(0 if ok else 1)
+          PYTHON
