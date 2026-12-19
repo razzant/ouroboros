@@ -182,9 +182,10 @@ class _ContinuingEngine(_Engine):
         self.run_id, self.starts = run_id, calls
 
     def agent_capabilities(self, **_kw):
-        return {"runControlKeys": ["continueFrom"], "harnesses": [{
-            "id": "some-route", "enabled": True, "status": "ok",
-            "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]}
+        return {"runControlKeys": ["continueFrom", "strictModel"], "harnesses": [{
+            "id": harness, "enabled": True, "status": "ok",
+            "accessProfilesSupported": ["readonly", "workspace_write", "full"]}
+            for harness in ("some-route", "cursor", "claude")]}
     def register_project(self, root): return "prj-new"
     def remove_project(self, project_id): return {}
     def ensure_full_access(self, root): return {}
@@ -193,13 +194,13 @@ class _ContinuingEngine(_Engine):
         return {"runId": self.run_id, "runDir": f"/tmp/{self.run_id}"}
 
 
-def _exact_start(tmp_path, monkeypatch, catalog, run_id, **spec):
+def _exact_start(tmp_path, monkeypatch, catalog, run_id, *, target="some-route=family/neon:low", **spec):
     import ouroboros.tools.delegate as delegate
     from ouroboros import subagent_runtime, subagents
     from ouroboros.gateways import claudexor as gw
 
     calls = []
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=family/neon:low")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", target)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snap_root"))
     monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _ContinuingEngine(catalog, run_id, calls))
     monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
@@ -223,6 +224,36 @@ def test_continue_from_sends_a_family_only_to_an_engine_that_declares_it(tmp_pat
     calls, payload = _exact_start(tmp_path, monkeypatch, NEWER, "run-next", continue_from="run-first")
     assert payload["status"] == "started", payload
     assert (calls[-1]["continueFrom"], calls[-1]["model"], calls[-1]["effort"]) == ("run-first", "family/neon", "low")
+
+
+@pytest.mark.parametrize("target,harness,routing", [
+    pytest.param("cursor:low", "cursor", {"models": {}, "strictModel": False, "effort": "low"}, id="engine-default"),
+    pytest.param("cursor=auto:low", "cursor", {"model": "auto", "strictModel": False, "effort": "low"}, id="explicit-auto"),
+    pytest.param("claude:low", "claude", {"models": {}, "strictModel": False, "effort": "low"}, id="other-harness-default"),
+    pytest.param("claude=another-model:low", "claude", {"model": "another-model", "strictModel": False, "effort": "low"},
+                 id="other-harness-pinned"),
+    pytest.param(f"cursor={WINDOW}", "cursor", {"model": WINDOW, "strictModel": True, "effort": "xhigh"},
+                 id="same-window"),
+    pytest.param(f"cursor={WINDOW.replace('/1m/', '/300k/')}", "cursor", {
+        "model": WINDOW.replace("/1m/", "/300k/"), "strictModel": True, "effort": "xhigh"}, id="different-window"),
+])
+def test_continue_from_a_chosen_window_sends_the_successors_routing(tmp_path, monkeypatch, target, harness, routing):
+    first_calls, first = _exact_start(tmp_path, monkeypatch, DECLARED, "run-first", target=f"cursor={WINDOW}")
+    assert first["status"] == "started", first
+    assert _model_routing(first_calls[0]) == {"model": WINDOW, "effort": "xhigh", "strictModel": True}
+    assert custody.emit(tmp_path, custody.SETTLED, {"run_id": "run-first", "task_id": "t-nanny",
+                                                    "route": "cursor", "state": "failed"})
+    calls, successor = _exact_start(tmp_path, monkeypatch, DECLARED, "run-next", target=target,
+                                    continue_from="run-first")
+    assert successor["status"] == "started", successor
+    [sent] = calls
+    assert (sent["continueFrom"], sent["harnesses"], sent["primaryHarness"]) == ("run-first", [harness], harness)
+    assert _model_routing(sent) == routing
+    assert custody.invocation_record(tmp_path, successor["invocation_id"])["request"] == sent
+
+
+def _model_routing(body):
+    return {key: body[key] for key in ("model", "models", "strictModel", "effort", "efforts") if key in body}
 
 
 def _declare(fake_route, monkeypatch, catalog):

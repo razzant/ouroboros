@@ -882,6 +882,75 @@ def test_work_context_catalog_refusal_never_reads_owned_store(env, monkeypatch, 
 
 
 @posix_host
+@pytest.mark.parametrize("declares_route", [True, False], ids=["route-scoped", "older-engine"])
+def test_auto_context_offers_read_scopes_a_mixed_roster_to_session_accounts(env, monkeypatch, declares_route):
+    """A mixed Cursor roster's api-key account never answers the opted offers read (the engine keeps its rows
+    generation-free), so Auto would never confirm every subscription's windows. Where the serving operation
+    declares the ``route`` filter, the unpinned read asks ``local_session`` and the key account's row is gone; an
+    engine without the declaration keeps today's mixed answer, and a pinned read stays unscoped either way."""
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    env.manage(section(env))
+    (env.admin / "work-engine.token").write_text("work-token", encoding="utf-8")
+    (env.admin / "work-engine.json").write_text(json.dumps(
+        {"host": "127.0.0.1", "port": WORK_PORT, "tokenPath": str(env.admin / "work-engine.token")}),
+        encoding="utf-8")
+    asked = []
+    model_path = "/v2/harnesses/cursor/models"
+
+    def offer(profile, *, key=False):
+        return {"credentialProfileId": profile, "availability": "unknown" if key else "available",
+                "catalog": (None if key else {"models": [{"id": "native-model"}], "modelContexts": [
+                    {"selector": "context/1m/native-model-xhigh", "context": "1m",
+                     "modelId": "native-model-xhigh", "effort": "xhigh"}]}),
+                **({"problem": {"code": "model_catalog_unavailable"}} if key else {})}
+
+    def answer(request):
+        path, params = request.url.path, dict(request.url.params)
+        asked.append((path, params))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION}, "servingMode": "normal", "storeId": STORE})
+        if path == "/v2/operations":
+            parameters = [{"name": "view", "location": "query", "enum": ["accounts"]},
+                          {"name": "includeModelContexts", "location": "query", "enum": ["true"]}]
+            if declares_route:
+                parameters.append({"name": "route", "location": "query", "enum": ["local_session", "api_key"]})
+            return httpx.Response(200, json={"operations": [{"method": "GET",
+                "path": "/v2/harnesses/:id/models", "parameters": parameters}]})
+        if path == model_path:
+            assert params["view"] == "accounts"
+            if pin := params.get("credentialProfileId"):
+                return httpx.Response(200, json={"harnessId": "cursor", "partial": False,
+                    "accounts": [offer(pin)]})
+            profiles = ["same-id"] if params.get("route") == "local_session" else ["same-id", "key"]
+            return httpx.Response(200, json={"harnessId": "cursor", "partial": False,
+                "accounts": [offer(profile, key=profile == "key") for profile in profiles]})
+        pytest.fail(f"Unexpected engine request: {request.method} {path}")
+
+    client = httpx.Client
+    monkeypatch.setattr(wire.httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(answer)))
+    monkeypatch.setattr("ouroboros.harness_program_facts.engine_ready", lambda _: None)
+
+    auto = session_model_catalog("cursor", "", contexts=True)
+    assert not auto["errors"] and auto["session_catalog"]["model_contexts"] == "declared"
+    accounts = auto["session_catalog"]["model_catalog"]["accounts"]
+    assert [account["credentialProfileId"] for account in accounts] == (
+        ["same-id"] if declares_route else ["same-id", "key"])
+    assert {model["id"] for model in auto["session_catalog"]["models"]} == {"native-model"}
+
+    pinned = session_model_catalog("cursor", "same-id", contexts=True)
+    assert not pinned["errors"]
+    assert [account["credentialProfileId"] for account in pinned["session_catalog"]["model_catalog"]["accounts"]] == [
+        "same-id"]
+
+    reads = [params for path, params in asked if path == model_path]
+    assert reads[0] == {"view": "accounts", "includeModelContexts": "true",
+                        **({"route": "local_session"} if declares_route else {})}
+    assert reads[1] == {"view": "accounts", "credentialProfileId": "same-id", "includeModelContexts": "true"}
+
+
+@posix_host
 def test_review_seats_start_on_the_work_engine_and_recover_on_their_own(env, monkeypatch):
     from ouroboros import claudexor_daemon
 

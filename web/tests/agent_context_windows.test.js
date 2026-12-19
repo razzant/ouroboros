@@ -345,6 +345,47 @@ test('a managed chooser can use models from a partial account read and accepts a
     assert.equal(urls.length, windows().length, 'the managed editor never reads the ordinary (owned) Model catalog');
 });
 
+test('a complete Auto keeps a pin the work engine itself answered for a confirmed Account choice', async (t) => {
+    // Auto answers with the work engine's subscription rotation (its unpinned read is `route=local_session`-scoped;
+    // the pinned read is unfiltered), so a saved pin the rotation does not carry can still be the engine's own.
+    const rotation = { ...cursorSession(), context_account_scope: 'work',
+        model_catalog: { partial: false, accounts: [cursorSession().model_catalog.accounts[0]] } };
+    const keyed = { credentialProfileId: 'keyed', availability: 'available', problem: null, catalog: { models: [] } };
+    const run = async (pin, reply) => {
+        const row = { ...agent(`${NEON}-xhigh`, pin), subagent_id: 'pinned' };
+        const twin = { ...agent(`${NEON}-xhigh`, ''), subagent_id: 'auto' };
+        const { catalog, state, windows } = catalogWith(t, [row, twin], (url) =>
+            url.includes(`credential_profile_id=${pin}&`) ? ok(reply) : ok(rotation), true);
+        Object.assign(state, { nativeSessionAccountScope: 'work', catalogKnown: true, snapshot: accounts(),
+            sessionSources: catalog.sessionSources, cursorCatalog: catalog.cursorEditor, contextOffers: catalog.contexts });
+        catalog.read(twin);
+        catalog.read(row);
+        await settle();
+        return { windows, editor: catalog.cursorEditor(row), markup: () => availableSubagentRowMarkup(row, state) };
+    };
+    // The unfiltered pinned answer names the saved pin beside the rotation's own rows and an api-key row.
+    const pinned = { ...cursorSession(), context_account_scope: 'work',
+        model_catalog: { source: 'cursor', accounts: [...cursorSession().model_catalog.accounts, keyed] } };
+    const confirmed = await run('work', pinned);
+    assert.deepEqual([confirmed.editor.profiles, confirmed.editor.accountsKnown, confirmed.editor.canDiscoverAccounts],
+        [['personal', 'work'], true, false], 'the pin the rotation hides stays a choice beside it');
+    assert.deepEqual(optionValues(confirmed.markup(), 'account', 'data-subagent-field'), ['', 'personal', '[work]']);
+    assert.match(confirmed.markup(), /<option value="work" selected>work \(pinned\)<\/option>/, 'confirmed, not "not in discovery"');
+    assert.doesNotMatch(confirmed.markup(), /keyed/, 'the unfiltered answer\'s other accounts join no menu');
+    assert.equal(confirmed.windows().length, 2, 'the menu asks for nothing beyond the reads the form already made');
+    // An ordinary matching id is already a rotation row: offered once, not twice.
+    const ordinary = await run('personal', pinned);
+    assert.deepEqual(ordinary.editor.profiles, ['personal']);
+    assert.deepEqual(optionValues(ordinary.markup(), 'account', 'data-subagent-field'), ['', '[personal]']);
+    // A pin no work answer names keeps its undiscovered state, and another engine's reply at the pin confirms nothing.
+    const unconfirmed = await run('spare', pinned);
+    assert.deepEqual(unconfirmed.editor.profiles, ['personal']);
+    assert.match(unconfirmed.markup(), /<option value="spare" selected>spare \(not in discovery\)<\/option>/);
+    const foreign = await run('work', cursorSession());  // the owned service answered at this pin, not the work engine
+    assert.deepEqual(foreign.editor.profiles, ['personal']);
+    assert.match(foreign.markup(), /<option value="work" selected>work \(not in discovery\)<\/option>/);
+});
+
 test('a blank managed Model shows its pending read and offers Read again if the partial reply has no choices', async (t) => {
     const row = agent('', ''), session = { ...cursorSession(), context_account_scope: 'work' };
     const { catalog, state } = catalogWith(t, [row], () => ({ ...ok({ ...session, models: [], model_catalog: {

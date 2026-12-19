@@ -104,9 +104,19 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
         // therefore offers only the saved pin and manual Model until there is applicable evidence.
         const session = workSession(query), auto = workSession(CURSOR_CONTEXTS)?.model_catalog;
         const accounts = auto?.accounts ?? session?.model_catalog?.accounts;
-        const profiles = Array.isArray(accounts) ? accounts.map(account => account?.credentialProfileId).filter(Boolean) : [];
+        let profiles = Array.isArray(accounts) ? accounts.map(account => account?.credentialProfileId).filter(Boolean) : [];
+        // A complete Auto is the work engine's subscription rotation: the host scopes its unpinned read
+        // (`route=local_session`); the pinned read is unfiltered. A pin the rotation does not carry stays a
+        // confirmed choice when the work engine answered for the pin itself — the pin's own availability alone,
+        // never the unfiltered answer's other accounts; a pin no work answer names keeps its undiscovered state.
+        const pin = contextPin(query);
+        if (auto?.partial === false && pin && session && !profiles.includes(pin)
+            && Array.isArray(session.model_catalog?.accounts)
+            && session.model_catalog.accounts.some(account => account?.credentialProfileId === pin)) {
+            profiles = [...profiles, pin];
+        }
         return { session, profiles, accountsKnown: auto?.partial === false,
-            canDiscoverAccounts: expectsWork() && Boolean(contextPin(query)) && auto?.partial !== false };
+            canDiscoverAccounts: expectsWork() && Boolean(pin) && auto?.partial !== false };
     }
     const scoped = createScopedModelCatalog({ supportsScopes, legacyCatalog: () => saved ? modelCatalog.catalog() : state.modelCatalog,
         fetchCatalog: (url, init) => (readApiCatalog && new URLSearchParams(url.split('?')[1]).has('provider_id') ? readApiCatalog : fetchJson)(url, init),

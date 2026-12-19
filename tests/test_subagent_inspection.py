@@ -253,3 +253,39 @@ def test_exact_subjects_still_answer_and_auto_keeps_unprofiled_windows(monkeypat
         result = inspect_subagent("builder")
     assert result["availability"]["state"] == state
     assert [row["subject"]["subject_id"] for row in result["engine"]["snapshots"]] == subjects
+
+
+# -- a managed deployment's session rows: the work engine serves their runs, never this Mac's owned engine ----
+
+@pytest.mark.parametrize("policy", ["managed", "unread"], ids=["work-engine-serves-it", "unread-policy"])
+def test_managed_session_row_never_answers_from_the_owned_engine(monkeypatch, policy):
+    """A managed deployment's session runs are served by its work engine (``execution_domain``); this Mac's owned
+    engine must not answer in its place, not even under an equal profile id, and an inspection adds no engine
+    request to reach the work engine. A policy this process cannot use places no session either."""
+    from ouroboros import execution_domain
+    from ouroboros.gateway import claudexor_passive
+    monkeypatch.setattr(claudexor_passive, "_quota_payload",
+                        lambda **kw: pytest.fail("the owned engine never answers a work-engine session row"))
+
+    def current():
+        if policy == "unread":
+            from ouroboros.deployment_policy import DeploymentPolicyError
+            raise DeploymentPolicyError("The deployment policy cannot be used: fixture")
+        return object()  # a domain: its work engine serves every native run, its descriptor aside
+
+    monkeypatch.setattr(execution_domain, "current", current)
+    with task_settings_scope(_snapshot("cursor=auto")):
+        result = inspect_subagent("builder")
+    assert result["availability"] == {"state": "unknown", "reason": "work_engine_unobserved"}
+    assert "engine" not in result and "computer" not in result
+
+
+def test_managed_api_model_row_keeps_the_owned_engine_read(monkeypatch):
+    """A raw model route still uses the service engine's passive observations."""
+    from ouroboros import execution_domain
+    from ouroboros.gateway import claudexor_passive
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **kw: deepcopy(_unified_payload()))
+    monkeypatch.setattr(execution_domain, "current", lambda: object())
+    with task_settings_scope(_snapshot("claudexor::cursor=auto", kind="api_model")):
+        result = inspect_subagent("builder")
+    assert "engine" in result and result["availability"]["scope"] == "quota_only"

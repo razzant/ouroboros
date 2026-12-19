@@ -648,8 +648,10 @@ one question left that a floor cannot answer:
   a continued review turn, a seat's recovery resend, the sweep's same-key replay) and refuses typed
   before the POST: `model_{family,context}_unsupported`, or `…_capability_unread` for a catalog
   unread, empty, or malformed (an unreadable answer is not kept, so the next read asks again). A
-  lookup that finds the accepted run sends nothing and asks nothing; a native model is never read
-  or restricted. A raw `claudexor::agy|cursor=…` API model keeps its native reading.
+  lookup that finds the accepted run sends nothing and asks nothing. When a new helper continuation
+  leaves a Cursor window, it clears inherited `strictModel` and names the successor model (`models: {}`
+  for the engine default). A retry replays the recorded body unchanged. This gate neither reads nor
+  restricts native models. A raw `claudexor::agy|cursor=…` API model keeps its native reading.
 
 An engine between the two floors serves read-only delegation and refuses mutating delegation.
 Keeping the marker floor separate preserves that serving read-only lane.

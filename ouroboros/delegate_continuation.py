@@ -62,6 +62,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 from ouroboros.delegate_shared import SubagentSelectionError
+from ouroboros.route_spec import is_model_context_selector
 
 log = logging.getLogger(__name__)
 
@@ -755,6 +756,14 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         inherit_source_obligations(entry, source_binding)
         record.update(capture_id=invocation_id, snapshot_task_id=entry.snapshot_task_id or entry.task_id)
     request = {"continueFrom": token, **({"continueCarrier": preference} if preference else {})}
+    if (is_model_context_selector(entry.route_id, entry.model)
+            and not is_model_context_selector(route.route_id, route.model)):
+        # Claudexor 6.8.0 inherits model/models and strictModel as separate groups.
+        # Leaving a chosen window clears its strictness. An empty map explicitly
+        # selects the engine default instead of inheriting the old model or effort.
+        request["strictModel"] = False
+        if not route.model:
+            request["models"] = {}
     if authority.access == "readonly" and entry.access != "readonly":
         from ouroboros.workspace_preflight import _route_row, route_grants_auxiliary_roots
 

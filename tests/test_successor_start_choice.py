@@ -132,7 +132,8 @@ def _strict_cursor_body():
     (None, None),
     (None, CREDIT_FIELD),
     (_strict_cursor_body(), _strict_cursor_body()),
-], ids=["subscription", "credit-approval", "strict-cursor"])
+    (_strict_cursor_body(), {"harnesses": ["cursor"], "primaryHarness": "cursor", "models": {}, "strictModel": False}),
+], ids=["subscription", "credit-approval", "strict-cursor", "engine-default-after-strict"])
 def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_path, monkeypatch, head_body, lost_body):
     from ouroboros.delegate_resume import LOOKUP_ONLY, StartHeld, _admit_start
     from ouroboros.task_results import load_task_result
@@ -631,6 +632,7 @@ def test_the_write_takes_a_successor_choice_only_over_its_own_lineage_and_never_
 
 @pytest.mark.parametrize("case", [
     "omitted", "empty", "explicit", "explicit-no-aux", "old-writer", "prior-body-unavailable", "strict-not-boolean",
+    "arbitrary-model-map",
 ])
 def test_old_start_proof_does_not_infer_a_whole_group_override(tmp_path, monkeypatch, case):
     """The saved transport's build is unproven: the read-only chain must stand even if it inherited execution."""
@@ -646,6 +648,8 @@ def test_old_start_proof_does_not_infer_a_whole_group_override(tmp_path, monkeyp
     if case == "strict-not-boolean":
         head["body"] = _strict_cursor_body()
         lost["body"].update({**_strict_cursor_body(), "strictModel": 1})
+    if case == "arbitrary-model-map":
+        lost["body"]["models"] = {"cursor": "another-model"}
     _queue, _workers, successor = _held_continue(tmp_path, monkeypatch, head=head, lost=lost)
     if case == "prior-body-unavailable":
         materialize = delegate_pending.request_body

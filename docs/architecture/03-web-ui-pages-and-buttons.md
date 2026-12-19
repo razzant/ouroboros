@@ -214,7 +214,7 @@ Connect (`harness_login_cards.js`) handles `credential_profile_required`/`add_na
 
 Exact model pins reopen unchanged. An engine-listed `family/<key>` uses the chosen effort; an unlisted family is Not checked until all scoped accounts answer and needs a newer Claudexor if undeclared. An empty account pin uses rotation. Auto effort follows the work within the chat range; a named level updates in place, is read-only and clears the effort pin. Other fields: session Access (captured at start), Description (`recommended_use`, the only prose field), Processing and Details & history.
 
-Cursor Context (`agent_reasoning_facets.js`): open or Read again (even before choosing a model) for a pin’s windows or Auto’s common ones. No polling. Managed Cursor choices and status use only work evidence (CLIENT_CONTRACT §14). Save needs a matching level; filtering back to it keeps `context/<window>/<level id>`.
+Cursor Context (`agent_reasoning_facets.js`): open or Read again for a pin’s windows or Auto’s common offers. No polling. Managed: work subscriptions plus the queried pin (CLIENT_CONTRACT §14). Save needs a matching level; reselecting it keeps `context/<window>/<level id>`.
 
 The pool follows catalog order (§7, `GET /api/review-pool` §4). Delegation Off says review stays on; disabling a row drops it from the pool. API rows show delivery and measured cost/tariff. Reviewer Auto uses the top of the chat range. Below the rows, repeat seats are priced in runs, not distinct reviewers; **Keep one per model** keeps the first. Saving a nonempty roster without reviewers needs owner confirmation (`allow_empty_review_pool`, never stored); Main then reviews alone. The same checker vets edits; saves retire `OUROBOROS_REVIEWER_SLOTS` (§11.4).
 

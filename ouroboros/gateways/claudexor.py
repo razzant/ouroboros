@@ -1229,15 +1229,19 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return [row for row in (models or []) if isinstance(row, dict)]
 
     def harness_model_catalog(self, harness_id: str, *, credential_profile_id: Optional[str] = None,
-                              view: Optional[str] = None, include_model_families: bool = False,
+                              view: Optional[str] = None, route: Optional[str] = None,
+                              include_model_families: bool = False,
                               include_model_contexts: bool = False) -> Dict[str, Any]:
-        """Keep the catalog envelope; request families and windows only where the operation declares them."""
+        """Keep the catalog envelope; request families and windows and name a credential ``route`` (local_session or
+        api_key, models foreign to it hidden) only where the operation declares each of them."""
         path = f"/v2/harnesses/{quote(str(harness_id), safe='')}/models"
         query = {}
         if view is not None:
             query["view"] = view
         if credential_profile_id is not None:
             query["credentialProfileId"] = credential_profile_id
+        if route is not None:
+            query["route"] = route
         for name, asked in (("includeModelFamilies", include_model_families),
                             ("includeModelContexts", include_model_contexts)):
             if asked:

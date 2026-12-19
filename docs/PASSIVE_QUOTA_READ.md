@@ -134,8 +134,12 @@ The tool works without any quota skill and never selects or starts an actor.
 Resolution uses the offered catalog's reachable Main fallback, retaining disabled
 saved rows; model-named effort is reported by the same owner as dispatch.
 
-Managed routes send the literal model/kind to the same passive reader and filter
-subjects locally. A strict account pin, `<harness>-default` included, matches only
+A local native session served by a deployment's work engine has unknown availability
+(`work_engine_unobserved`): the service engine cannot speak for it even if both
+have the same account ID. After settings load, a policy error while checking
+the execution domain also leaves availability unknown. A failure to load
+settings can stop inspection earlier. For owned routes, inspection sends the literal model/kind to
+its passive reader and filters subjects locally. A strict account pin, `<harness>-default` included, matches only
 its exact subject: never a healthy sibling or an unprofiled null window, which Auto
 still sees. Only the engine judges applicability, freshness and `quota_block`;
 the host matches no model aliases and infers no verdict from ratios or money.

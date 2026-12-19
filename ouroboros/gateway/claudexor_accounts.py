@@ -745,13 +745,14 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
     return payload
 
 
-def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread", contexts=""):
+def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread", contexts="", route=""):
     """The native program inventory for one agent session, on Auto or its exact credential. ``families`` is the
     serving catalog's ``model_families_declaration``, returned as the row's ``model_families``: only ``declared``
     asks each account catalog for the ``family/<key>`` selectors the engine resolves for it (``[]`` = none, an
     account without the field = not read); ``undeclared`` is an engine without families; ``unread`` says nothing.
     ``contexts`` is ``model_contexts_declaration``, given only by an explicit read of the context offers: its
-    ``declared`` asks for ``modelContexts`` the same way."""
+    ``declared`` asks for ``modelContexts`` the same way. ``route`` narrows the accounts view to one credential route
+    (``local_session`` hides the api-key accounts' rows): the caller negotiates that declaration first."""
     from ouroboros.gateway.models import account_catalog_models
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -761,6 +762,7 @@ def _harness_models(gateway, harness_id, per_account, profile_id="", families="u
         return {"models": gateway.harness_models(harness_id), "model_families": families}
     catalog = gateway.harness_model_catalog(harness_id, view="accounts",
                                            **({"credential_profile_id": profile_id} if profile_id else {}),
+                                           **({"route": route} if route else {}),
                                            **({"include_model_families": True} if families == "declared" else {}),
                                            **({"include_model_contexts": True} if contexts == "declared" else {}))
     models = [
@@ -776,11 +778,16 @@ def _harness_models(gateway, harness_id, per_account, profile_id="", families="u
 def session_model_catalog(harness_id, profile_id, contexts=False):
     """Read one native session inventory on demand, without asking other programs or waking the engine. ``contexts``
     reads the account-scoped offers on the engine that serves local native runs; ordinary discovery stays on the
-    owned engine. A work-scope answer must not be joined with the owned account roster, even for equal profile IDs."""
+    owned engine. A work-scope answer must not be joined with the owned account roster, even for equal profile IDs.
+    The unpinned offers read is route-scoped to ``local_session`` where the serving operation declares the filter:
+    a mixed roster's api-key account never answers that read (the engine reads its rows generation-free), so its row
+    alone would leave every subscription's windows unconfirmed in Auto. A pinned read stays unscoped: its pin names
+    the one account asked."""
     from ouroboros import execution_domain
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.gateways.claudexor_metadata import (
         HARNESS_MODELS_PATH, account_catalog_supported, model_contexts_declaration, model_families_declaration,
+        operation_query_supported,
     )
 
     row = {"id": harness_id, "model_families": "unread", **({"model_contexts": "unread"} if contexts else {})}
@@ -799,8 +806,11 @@ def session_model_catalog(harness_id, profile_id, contexts=False):
             row["model_families"] = model_families_declaration(operations)
             if contexts:
                 row["model_contexts"] = model_contexts_declaration(operations)
+            route = ("local_session" if not profile_id and row.get("model_contexts") == "declared"
+                     and operation_query_supported(operations, method="GET", path=HARNESS_MODELS_PATH,
+                                                   name="route", value="local_session") else "")
             row.update(_harness_models(gateway, harness_id, account_catalog_supported(operations, HARNESS_MODELS_PATH),
-                                       profile_id, row["model_families"], row.get("model_contexts", "")))
+                                       profile_id, row["model_families"], row.get("model_contexts", ""), route))
             if row.get("model_catalog", {}).get("partial"):
                 result["partial"] = True
     except Exception as exc:
