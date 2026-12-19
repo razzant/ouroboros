@@ -206,16 +206,17 @@ def delete_local_skill(
     }
 
 
-def reconcile_after_aborted_change(drive_root: pathlib.Path, name: str) -> None:
+def reconcile_after_aborted_change(drive_root: pathlib.Path, name: str, *, retry_load_error: bool = False) -> None:
     """Reconcile an extension unloaded for a change that did not happen (a removal the last look refused, a landing
     undone) against the owner's current choice and live calls; a failure is logged and never replaces the error.
     It lives here, where the registry remover, Delete and the installer all reach it, so neither this module nor the
-    registry adapter imports the install orchestration (``skill_source_install``)."""
+    registry adapter imports the install orchestration (``skill_source_install``). A rollback may retry the
+    restored copy once: a layout-only replacement's load error can match its content hash and installed path."""
     try:
         from ouroboros.config import load_settings
         from ouroboros.extension_loader import reconcile_extension
 
-        reconcile_extension(name, pathlib.Path(drive_root), load_settings)
+        reconcile_extension(name, pathlib.Path(drive_root), load_settings, retry_load_error=retry_load_error)
     except Exception:
         log.warning("%s was unloaded for a change that did not happen and still needs reconciliation", name,
                     exc_info=True)

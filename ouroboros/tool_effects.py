@@ -160,6 +160,11 @@ def bound_declaration(ext_tool: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def bound_tool_installation(ext_tool: Any) -> str:
+    """The installation the host read with this descriptor, if proven at publication."""
+    return str((bound_declaration(ext_tool) or {}).get("installation") or "")
+
+
 # A dispatched call's declaration rides in its result facts (``result_meta``, so its trace row) under this key.
 RETAINED_DECLARATION = "bound_declaration"
 _DECLARATION_KEYS = ("name", "effect", "target", "conversation", "thread", "message", "text", "sends", "touches")

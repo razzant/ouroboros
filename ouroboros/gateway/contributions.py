@@ -2,7 +2,9 @@
 
 The transport-free TypedDicts are re-exported by gateway.contracts. Extension
 rows come from one locked registry snapshot; instruction rows use the installed
-catalog's enabled/review gate. No GET loads code, reconciles, writes or fetches.
+catalog's enabled/review gate. A live name whose installed release stopped being
+an extension keeps its superseded rows out of the view until the server queue
+reconciles them away. No GET loads code, reconciles, writes or fetches.
 """
 from __future__ import annotations
 
@@ -91,28 +93,53 @@ def _uninstalled_builtin_offers(installed: set) -> List[Dict[str, Any]]:
     return rows
 
 
-def contribution_catalog(drive_root, repo_path=None, *, skills=None, live=None) -> dict:
+def contribution_catalog(drive_root, repo_path=None, *, skills=None, live=None, activation_revision=()) -> dict:
+    """Reuse a prefetched view of the same journal revision (implicitly before the first activation)."""
+    from ouroboros.skill_install_record import read_skill_activation_projection
+
+    def capture(revision):
+        reuse = revision == activation_revision
+        return _contribution_catalog(drive_root, repo_path, skills=skills if reuse else None, live=live if reuse else None)
+
+    return read_skill_activation_projection(drive_root, capture)
+
+
+def _contribution_catalog(drive_root, repo_path, *, skills, live) -> dict:
     from ouroboros.deployment_extensions import trust_gap
     from ouroboros.extension_contributions import project_contributions
     from ouroboros.extension_registry_state import live_contribution_problems, live_contribution_projection
     from ouroboros.extension_ui_validation import CONTRIBUTION_ICONS, validate_contributions
     from ouroboros.gateway.ui_preferences import DEFAULT_UI_PREFERENCES, _stored_preferences
+    from ouroboros.skill_install_record import activation_blocks_setup
     from ouroboros.skill_loader import discover_skills, skill_conflict_status
 
     if skills is None:
         skills = discover_skills(drive_root, repo_path=repo_path)
     rows = live_contribution_projection() if live is None else list(live.get("contributions", []))
-    live_names = {row["skill"] for row in rows}
+    checked = {row["skill"] for row in rows}
+    held = {name for name in checked if activation_blocks_setup(drive_root, name)}
+    # A replacement whose activation settled before the server queue picked it up leaves the
+    # superseded bundle live here. Once the installed release of a live name stopped being an
+    # extension, hold its rows back: the replacement's own rows join below from the installed
+    # manifest, and one skill never shows two publications as if both were current.
+    installed = {skill.name: skill for skill in skills
+                 if not skill.load_error and not skill.identity_collision}
+    superseded = {name for name in checked - held
+                  if name in installed and not installed[name].manifest.is_extension()}
+    rows = [row for row in rows if row["skill"] not in held and row["skill"] not in superseded]
+    live_names = checked - held - superseded
     problems, offers = live_contribution_problems(), []
     for skill in skills:
         if skill.load_error or skill.identity_collision:
             continue
         clean, warnings = validate_contributions(skill.manifest)
+        if skill.name in held or (clean and skill.name not in checked and activation_blocks_setup(drive_root, skill.name)):
+            continue
         if warnings:
             problems[skill.name] = list(dict.fromkeys(problems.get(skill.name, []) + warnings))
         if (skill.manifest.is_instruction() and skill.enabled
                 and skill.review.gate_for(skill.content_hash)["executable_review"]
-                and not skill_conflict_status(skill, skills)):
+                and not skill_conflict_status(skill, skills, drive_root=drive_root)):
             rows.extend(project_contributions(skill.name, clean, skill.content_hash, skill.manifest.name))
             live_names.add(skill.name)
         if skill.source == "native" and skill.name not in live_names and not (
@@ -141,8 +168,12 @@ async def api_ui_contributions(request: Request) -> Response:
     from starlette.responses import JSONResponse
     from ouroboros.config import get_skills_repo_path
     from ouroboros.gateway._helpers import request_drive_root
+    from ouroboros.skill_install_record import SkillActivationObservationError
 
-    payload = await asyncio.to_thread(contribution_catalog, request_drive_root(request), get_skills_repo_path())
+    try:
+        payload = await asyncio.to_thread(contribution_catalog, request_drive_root(request), get_skills_repo_path())
+    except SkillActivationObservationError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503, headers={"Cache-Control": "no-store"})
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 

@@ -1,19 +1,12 @@
 # Creating Skills for Ouroboros
 
-Before writing a new skill from scratch, check whether your connected sources already offer one with `skill_search` (and inspect candidates with `skill_search(id="<source>/<name>")`).
+Before writing a skill, search connected sources with `skill_search`;
+preview a result with `skill_search(id="<source>/<name>")`.
 
-This is the practical guide for **writing your own skills** that
-Ouroboros can install, review, enable, and execute. It is the
-single place where the manifest schema, the `PluginAPI`, the review
-checklist, the lifecycle (install → review → enable → execute), the
-widget render schemas, skill sources and publishing are explained
-together.
-
-If you are looking for the *runtime* architecture (how the loader
-imports plugins, how the review pipeline is wired, etc.),
-read [`docs/ARCHITECTURE.md`](ARCHITECTURE.md). If you want to know
-exactly what a reviewer model is asked to check, read the "Skill
-Review Checklist" section of [`docs/CHECKLISTS.md`](CHECKLISTS.md).
+This guide covers manifests, PluginAPI, widgets and the lifecycle from
+authoring through publication. See [Architecture](ARCHITECTURE.md) for the
+runtime and [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist)
+for review criteria.
 
 ## What is a skill?
 
@@ -24,9 +17,9 @@ review or acceptance before they run. Disk copies use the configured review;
 source installs also support trusted-source acceptance and, in Cyber Pro only,
 Ouroboros's recorded self-check (see "Sources and publishing"). Skills authored by the current Ouroboros agent session carry
 both payload-local `.self_authored.json` and owner-state
-`data/state/skills/<name>/self_authored.json` markers for provenance
-only: they are admitted like any other disk copy, by the review the current
-mode requires (see **Review** under the lifecycle below).
+`data/state/skills/<name>/self_authored.json`. These markers and install history
+record provenance. The same admission rules apply as for any other disk copy
+(see **Review** under the lifecycle below).
 
 **Owner attestation (Skip review / Turn on anyway).** For a skill from any
 origin, the OWNER may skip the expensive LLM review of its exact bytes via the
@@ -441,16 +434,15 @@ flowchart LR
   `data/state/skills/<name>/install.json`, outside the payload. ClawHub
   installs also keep their `.clawhub.json` sidecar; skills installed from the
   hub by earlier versions keep `.ouroboroshub.json`.
-- **Review** uses `skill_review` → `review_change(subject="skill")` (`tools/review_skill.py`).
-  Panel composition, verdicts and author acceptance follow the [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist),
-  not a separate skill policy. A `surface="skill"` ledger record projects into `review.json`, bound to all runtime-reachable
-  payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
-  readable, and judges the whole skill. Authors may finish through
-  `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes.
-  Passed alone as `review_reference`, a returned reference reads that version at $0, even after edits or uninstall; only the task
-  it was returned to, or its recorded Continue, can read it, and the read runs no lifecycle step.
-  `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
+- **Review** uses `skill_review` → `review_change(subject="skill")` under the
+  [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist). The panel judges
+  the whole skill, with unchanged files readable during change-focused review.
+  For an installed payload, the originating job projects the ledger verdict into
+  `review.json` and resumes setup only for matching bytes. Edits stale it.
+  Authors can finish with `author_disposition="accepted"`, `author_rationale`
+  and current preflight. A returned `review_reference` with the skill name
+  reads the record at $0, even after edits or uninstall, without running setup;
+  only its recipient task or recorded Continue can read it.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
   in `data/state/skills/<name>/deps.json`. On the app's host Python specs install with the app's own pip, at least
@@ -483,6 +475,55 @@ flowchart LR
   through the in-process loader; extensions with reviewed isolated deps are
   cataloged and dispatched in short-lived child processes so a dependency crash
   or Rust/C abort cannot crash the server.
+
+### Review a local replacement before switching
+
+Use an ordinary top-level task. Name the local External, OuroborosHub or ClawHub
+skill by its installed directory. Put the complete replacement in a separate
+folder under `active_workspace`, `task_drive`, `artifact_store`, `user_files`
+or `deliverables` and give its readable relative path. Include exactly one
+root manifest (`SKILL.md` or `skill.json`); limits are 32 MiB, 2,048 entries
+and 32 levels. Omit links (including hard links), special files, VCS metadata,
+host state, caches and environments. Built-ins, deployment-managed skills,
+connected folders and installed Git trees are excluded. Activation with
+loadable native executables requires Cyber Pro.
+
+1. Review the staged copy while the installed version stays in place:
+   ```text
+   skill_review(skill="weather", candidate={"root": "active_workspace", "path": "release/weather"})
+   ```
+   Reviewers get the frozen files and a list of empty directories and POSIX
+   owner-executable files. `Replacement preview` lists keys, permissions, dependencies and possible
+   downtime. Even a byte-identical replacement can need new grants for keys
+   allowed through a secret form, or a dependency rebuild. Save the whole
+   `Review reference:` JSON as `ref`, including
+   `job_id` when present. Read it at $0 with
+   `skill_review(skill="weather", review_reference=ref)`. Wait for a settled
+   independent verdict. At least one responding, counted reviewer must have received
+   the full payload brief or a usable path to the frozen copy. A remote session needs
+   the full brief inline. Readback reports `candidate_review_evidence`.
+2. To switch, use the same package and returned reference:
+   ```text
+   skill_update(name="weather", mode="activate",
+                candidate={"root": "active_workspace", "path": "release/weather"},
+                review_reference=ref)
+   ```
+   Activation needs payload write access. It reruns preflight and applies the
+   current review gate without ordering a panel. Review again if either package
+   changed, including an executable flag or empty folder. Let pending reviews and source
+   updates finish. On `skill_in_use`, retry after the Live call, script tree, skill-bound
+   MCP session, extension load or child request (including any stream) ends. The volume
+   must support a native rename that refuses to replace an existing folder.
+3. Read `activation` and `readiness_blockers`. Off stays Off; if the result is
+   `installed_awaiting_grants`, use **Grant access** for those files. If it is
+   `installed_blocked` (for example, a conflicting skill is on), resolve the
+   named blocker. Check `extension_peer_reconcile` for affected extensions.
+   When server reconciliation was requested or failed, check
+   `list_skills(name="weather")` and try the skill once ready. `previous_kept`
+   names the previous folder when found, usually `.rollback/<name>.previous`.
+   With `restored: true`, fix the cause and retry using the same reference if
+   both inputs still match. On `restore_failed`, keep the reported copies and
+   journal in place for recovery.
 
 ## Data layout for stateful skills
 
@@ -2114,27 +2155,18 @@ Project returns `409`; invalid input returns `400`.
 
 ## Iterative skill development
 
-The recommended closed-loop workflow is:
+Edit the installed payload (see [paths](#top-level-short-form-authoring-including-light-mode)),
+or [stage a replacement](#review-a-local-replacement-before-switching) to keep the
+installed version serving. For installed edits, run `skill_preflight(skill="<name>")` then
+`skill_review(skill="<name>")`; read a running result by reference when it settles.
+A new review after an edit or inconclusive wave may dispatch another paid panel.
+Fix critical findings. Fix advisory findings or record why you accept them.
+Review the resulting bytes, resolve setup and grants, then enable if needed.
 
-1. Edit the skill payload under `data/skills/external/<name>/`,
-   `data/skills/clawhub/<name>/`, or `data/skills/ouroboroshub/<name>/`.
-2. Run `skill_preflight(skill="<name>")` for cheap syntax/manifest checks.
-3. Run `skill_review(skill="<name>")`. If it returns a running reference, read it with
-   `skill_review(skill="<name>", review_reference=…)` when the wave settles. Reading is free.
-   A fresh review after an inconclusive wave or an edit may dispatch another paid panel.
-4. Address critical findings. Fix advisory findings or record why you accept them.
-   After edits, review the new files before enabling them.
-5. Check the skill’s state after setup finishes. Grant any outstanding keys or permissions
-   and enable it if needed, then run `skill_exec`.
-6. Read stdout/stderr and `skill_exec_finished` / `skill_exec_failed` events,
-   fix the payload, and repeat until the skill works.
-7. For a visible widget or Settings change, after enablement open at least one
-   relevant real consumer flow in an available browser and inspect the rendered
-   evidence with vision. A saved screenshot that was not viewed is not
-   verification. Choose states, viewports, and additional engines by risk;
-   mobile/WebKit are not a universal matrix. If evidence you
-   judge necessary is unavailable, report the result as degraded/best-effort
-   and name the gap.
+Run the skill, inspect stdout/stderr and `skill_exec_finished` / `skill_exec_failed`,
+and iterate. For widget or Settings changes, open a real browser flow after
+enablement and inspect the rendered result yourself. Choose states, viewports
+and engines by risk. Report degraded/best-effort if necessary evidence is missing.
 
 ## PluginAPI reference
 
@@ -3266,19 +3298,16 @@ until the owner skips the review. The basis a skill was
 installed under is recorded in `data/state/skills/<name>/install.json` and does
 not change when the source's trust changes later.
 
-For `skill_install` and `skill_update` from a source that reviews each skill,
-the configured review decides (`check: "review"`, the default): the skill runs
-when the reviewers leave no blockers, and outside Cyber Pro only the owner skips
-a review. In Cyber Pro, where Ouroboros acts on its own judgment, it may instead
-record its own check (`check: "self"` after reading the exact release, with
-`check_notes` of 1–2000 characters explaining why it may run). The record holds
-`basis: "self_check"`; an edit invalidates it, and outside Cyber Pro that basis
-admits nothing. A trusted source ignores this choice and says so in the result.
-Every acceptance path keeps preflight, the owner's auto-grant setting,
-dependencies and readiness. Who reviews follows the review pool: Ouroboros may name
-`reviewers` (one or more pool rows) and must state why when it narrows the panel;
-outside Cyber Pro at least one counted; a review the owner starts
-uses the whole pool. Unmarked rows it adds are advisers: heard, never counted.
+For source `skill_install` and `skill_update`, `check: "review"` is the default
+under review trust; blockers need owner Skip outside Cyber Pro. Cyber Pro may
+choose `check: "self"` after reading the exact release, with `check_notes`
+(1–2000 characters); `basis: "self_check"` admits only those bytes and only in
+Cyber Pro. Trusted sources report this choice as ignored. All acceptance paths
+keep preflight, auto-grant policy, dependencies and readiness. Panel composition
+follows the [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist): name
+enabled `reviewers` with a reason when narrowing, and at least one counted row
+outside Cyber Pro. Owner-started reviews use the whole pool; unticked advisers
+do not count.
 
 Add source takes any Git address (`https://`, `ssh://`, `git@host:path`,
 `file://`) or a folder on the computer running Ouroboros. A repository is read at
@@ -3331,25 +3360,22 @@ its update offers replace (the previous payload is kept as `.previous`), keep, o
 to merge**, which merges three-way when the original release can still be
 fetched.
 
-A review-basis replacement stays off while reviewed and keeps the previous
-payload, lifecycle state and install record durably. Executable new bytes keep
-the update; blockers (`review_blockers`), preflight failure (`preflight_failed`),
-an interrupted review (`review_unfinished`), or files/dependencies that could
-not be installed (`landing_failed`) restore the previous copy and its state,
-recording `update_rejected` with that reason. Files changed after the update
-landed stay only if those exact bytes are accepted on their own, such as by a
-Repair; otherwise nothing is set up or turned on for them, they move whole to
-the bucket's `.rollback/<name>.changed-<id>` (`update_rejected.changed_files`)
-and the previous copy returns. A folder counts as unchanged only while its
-release digest matches and it holds nothing that digest leaves out (an editor,
-VCS or package folder such as `.vscode`, `.git` or `node_modules`, or a link);
-the host's caches and file modes are not compared, so a change of permissions
-alone is not kept. An explicit replacement (Replace, a ClawHub overwrite, or a
-catalog install from any source but ClawHub over a folder whose manifest is
-gone) first ends such an update the same way. An owner Skip during
-review accepts the new bytes. After a rejection, **Update without review**
-(`skip_review: true`, replace only) installs that release with exact-digest
-`owner_skip` acceptance; preflight still runs. A later update clears the rejection.
+A source replacement under review trust lands first and stays off pending its
+review. Keep the old skill serving with [local replacement review](#review-a-local-replacement-before-switching)
+instead. Source updates retain the previous files, lifecycle and install record.
+Blockers (`review_blockers`), failed preflight (`preflight_failed`), interrupted
+review (`review_unfinished`) or landing/dependency failure (`landing_failed`)
+restore them and record `update_rejected`. Edits made since landing stay only
+with their own exact-byte acceptance (for example, from Repair). Otherwise the
+edited folder moves to `.rollback/<name>.changed-<id>` (reported as
+`update_rejected.changed_files`) without setup or enablement, then the previous
+copy returns. A digest match counts as unchanged only without omitted entries
+such as editor, VCS or package folders or links; host caches and file modes are
+not compared. Replace, a ClawHub overwrite, or another source's install over a
+missing manifest ends a pending update by the same rule. Owner Skip accepts
+the new bytes; after rejection **Update without review** (`skip_review: true`,
+replace only) records exact-digest `owner_skip` after preflight. A later update
+clears the rejection.
 
 Builds set `OUROBOROS_STARTER_SKILLS` to catalog ids from any source. Only an
 absent value or `""` selects the defaults; `[]` and `"[]"` select none.

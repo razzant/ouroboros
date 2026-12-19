@@ -57,7 +57,7 @@ def loaded_feature(key):
 @contextmanager
 def feature_configuration(key):
     """A configure callback is loaded code too; guard its complete invocation."""
-    from ouroboros.extension_registry_state import extension_work_scope
+    from ouroboros.extension_registry_state import extension_work_scope, live_call_work_lease
 
     spec = loaded_feature(key)
 
@@ -65,7 +65,7 @@ def feature_configuration(key):
         def cancel(self):
             pass  # synchronous reader completes before its work scope exits
 
-    with extension_work_scope(spec, Read()):
+    with live_call_work_lease(spec), extension_work_scope(spec, Read()):
         config = spec["configure"]()
         if not isinstance(config, LiveConfig):
             raise RealtimeSetupError("configuration", "the feature must return LiveConfig")
@@ -107,6 +107,7 @@ class LiveConversationTurn(RealtimeTurn):
         self.catalog_model = provider["catalog"].model(config.model)
         self.supports_images = self.catalog_model.vision  # read by the call-open admission reply (gateway/call_ws.py)
         self.route, self._generation = provider["route"], provider["extension_generation"]
+        self._provider_publication = provider
         self.native_model = self.catalog_model.id
         self.model = self.route.model_prefix + self.native_model
         self.spec, self.engine = replace(spec, model=self.native_model), provider["catalog"].label  # its owner-facing name
@@ -124,7 +125,7 @@ class LiveConversationTurn(RealtimeTurn):
 
     def run(self, ctx, messages, tools, *, task, initial_effort, incoming_messages=None, event_queue=None):
         from ouroboros.call_peers import close_hub, get_hub
-        from ouroboros.extension_registry_state import extension_work_scope
+        from ouroboros.extension_registry_state import extension_work_scope, live_call_work_lease
         from ouroboros.llm_observability import standard_retry_marker, work_attempt
         from ouroboros.tool_access_paths import optional_canonical_data_root
         from ouroboros.usage_accounting import BudgetExceeded
@@ -208,12 +209,15 @@ class LiveConversationTurn(RealtimeTurn):
                                  and presence.get("binding_id") == self.spec.presence_binding_id)
             if not ctx.is_direct_chat or not (task.get("origin_message_ref") or admitted_presence):
                 raise RealtimeSetupError("owner_ingress", "call requires a canonical admitted owner turn")
-            host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
-            host.incoming, host.event_queue = incoming_messages, event_queue
-            ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
-                                                             drive_root=optional_canonical_data_root(ctx))
-            host.warm()  # catalog I/O finishes before the audio loop exists
-            asyncio.run(owned())
+            # The provider's hold spans sequential renewals as well as overlapping sessions. Registry scopes
+            # still handle local cancellation; the kernel leases fence a replacement in another process.
+            with live_call_work_lease(self.feature, self._provider_publication):
+                host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
+                host.incoming, host.event_queue = incoming_messages, event_queue
+                ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
+                                                                 drive_root=optional_canonical_data_root(ctx))
+                host.warm()  # catalog I/O finishes before the audio loop exists
+                asyncio.run(owned())
         except BudgetExceeded:
             reason, status = "budget_exhausted", "failed"
             raise

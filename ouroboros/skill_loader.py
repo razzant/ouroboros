@@ -321,6 +321,7 @@ def _iter_payload_files(
     *,
     manifest_entry: str = "",
     manifest_scripts: Optional[List[Dict[str, Any]]] = None,
+    directories: Optional[set[pathlib.Path]] = None,
 ) -> List[pathlib.Path]:
     """List regular runtime payload files, excluding cache trees and symlink escapes.
 
@@ -329,6 +330,7 @@ def _iter_payload_files(
     stay listed (reviewers see them); the release digest leaves them out
     (skill_identity). A credential-like name refuses or hides nothing: ``.env``,
     ``credentials.json`` or ``id_rsa`` is payload, hashed and reviewed in every mode.
+    A review can collect ordinary directories during the same walk.
     """
     out: List[pathlib.Path] = []
     seen: set[pathlib.Path] = set()
@@ -363,6 +365,8 @@ def _iter_payload_files(
                 if path.name in _SKILL_DIR_CACHE_NAMES:
                     continue
                 if path.is_dir() and not path.is_symlink():
+                    if directories is not None:
+                        directories.add(path)
                     pending.append(path)
                 else:
                     paths.append(path)

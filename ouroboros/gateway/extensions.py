@@ -13,7 +13,9 @@ from typing import Any, Dict
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ouroboros.extension_registry_state import EXPECTED_GENERATION_HEADER, list_routes, publication_matches, snapshot
+from ouroboros.extension_registry_state import (
+    EXPECTED_GENERATION_HEADER, list_routes, publication_matches, route_methods, snapshot,
+)
 from ouroboros.deployment_extensions import discloses_failure, failure_words
 from ouroboros.gateway.contributions import contribution_catalog
 from ouroboros.gateway._helpers import (
@@ -230,8 +232,9 @@ def _build_extensions_index(drive_root, repo_path):
     """Threaded, request-scope-free body for ``GET /api/extensions``."""
     from ouroboros.extension_liveness import retained_companions_for_directory
     from ouroboros.extension_loader import extension_name_prefix, runtime_state_for_loaded_skill
+    from ouroboros.skill_install_record import activation_directory_revision
 
-    live_snapshot = snapshot()
+    activation_revision, live_snapshot = activation_directory_revision(drive_root), snapshot()
     from ouroboros.skill_source_catalog import (
         add_search_names,
         listing_install_fields,
@@ -242,7 +245,6 @@ def _build_extensions_index(drive_root, repo_path):
     source_snapshots = listing_snapshots(drive_root)  # cached catalogs only, never a fetch
     widget_titles = live_widget_titles()  # one registry read: each row binds its own folder's headers
     local_walk: dict = {}  # each connected folder's packages are enumerated once for the whole listing
-    # Scan data plane plus optional external checkout; bootstrap copies native refs.
     skills = discover_skills(drive_root, repo_path=repo_path)
     unique_skills = [
         skill for skill in skills
@@ -431,7 +433,7 @@ def _build_extensions_index(drive_root, repo_path):
                 s, github_token_configured=_gh_token_configured,
             ),
             **listing_install_fields(drive_root, s, source_snapshots, live=widget_titles, local_walk=local_walk),
-            "conflict": skill_conflict_status(s, skills),
+            "conflict": skill_conflict_status(s, skills, drive_root=drive_root),
             "load_error": runtime.get("load_error", s.load_error),
             "desired_live": runtime.get("desired_live", False),
             "live_loaded": runtime.get("live_loaded", False),
@@ -506,7 +508,7 @@ def _build_extensions_index(drive_root, repo_path):
     return {"skills": catalog, "live": live_snapshot,
             **({"deployment": {"when_unmet": when_unmet(), "required": list(requirements.values())}}
                if requirements else {}),
-            **contribution_catalog(drive_root, repo_path, skills=skills, live=live_snapshot)}
+            **contribution_catalog(drive_root, repo_path, skills=skills, live=live_snapshot, activation_revision=activation_revision)}
 
 
 async def api_extension_manifest(request: Request) -> JSONResponse:
@@ -656,9 +658,7 @@ async def api_extension_dispatch(request: Request) -> Response:
         return (json_error(f"no extension route registered for {mount!r}", 404) if spec is None else
                 json_error(f"extension {skill!r} is not the publication this request names", 409))
     method = request.method.upper()
-    allowed = {m.upper() for m in spec.get("methods", ("GET",))}
-    if "GET" in allowed:
-        allowed.add("HEAD")
+    allowed = route_methods(spec)
     if method not in allowed:
         return json_error(f"method {method} not allowed; allowed={sorted(allowed)}", 405)
     if spec.get("out_of_process"):
@@ -669,7 +669,7 @@ async def api_extension_dispatch(request: Request) -> Response:
                 body = await _read_child_dispatch_body(request)
             except ValueError as exc:
                 return json_error(str(exc), 413)
-            if not _names_live_publication(request, mount):
+            if not publication_matches(list_routes().get(mount) or {}, str(spec.get("extension_generation") or "")):
                 return json_error(f"extension {skill!r} is not the publication this request names", 409)
             headers = [
                 (key, value)

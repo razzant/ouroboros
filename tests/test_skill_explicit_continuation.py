@@ -62,11 +62,18 @@ def test_the_recorded_bytes_are_projected_and_a_wrong_reference_gains_nothing(tm
     assert load_review_state(drive_root, "alpha").record_id == outcome.record_id
 
 
-def test_a_payload_changed_since_its_review_gains_no_projection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["content", "layout"])
+def test_a_payload_changed_since_its_review_gains_no_projection(tmp_path, monkeypatch, change):
     ctx, skill_dir, drive_root, outcome = _reviewed(tmp_path, monkeypatch)
+    if change == "content":
+        (skill_dir / "scripts" / "run.py").write_text("print('changed after review')\n", encoding="utf-8")
+        assert compute_content_hash(skill_dir) != outcome.content_hash
+    else:
+        (skill_dir / "empty").mkdir()
+        assert compute_content_hash(skill_dir) == outcome.content_hash
+        replaced = review_skill(ctx, "alpha")
+        assert replaced.status == "clean" and replaced.record_id != outcome.record_id
     before = load_review_state(drive_root, "alpha")
-    (skill_dir / "scripts" / "run.py").write_text("print('changed after review')\n", encoding="utf-8")
-    assert compute_content_hash(skill_dir) != outcome.content_hash
     _collected(monkeypatch, [])
     continued = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id,
                                                                "content_hash": outcome.content_hash},

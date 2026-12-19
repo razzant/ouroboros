@@ -312,14 +312,19 @@ class ConfinedDirectory:
             verify(os.stat(name, dir_fd=self.handle, follow_symlinks=False))
             os.rename(name, slot, src_dir_fd=self.handle, dst_dir_fd=target.handle)
 
-    def entries(self, *, include_links: bool = False) -> list[tuple[str, bool]]:
+    def entries(self, *, include_links: bool = False, limit: int | None = None) -> list[tuple[str, bool]]:
         """Directories and regular files with directory hints; opens recheck kind. Links,
         FIFOs, sockets and devices are no walk's material. Metadata can observe them all."""
+        from itertools import islice
+
+        if limit == 0:
+            return []
         if self.api:
-            return self.api.entries(self.handle, include_links=include_links)
+            return self.api.entries(self.handle, include_links=include_links, **({"limit": limit} if limit is not None else {}))
         with os.scandir(self.handle) as entries:
-            return [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
-                    if include_links or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)]
+            rows = ((entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries
+                    if include_links or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False))
+            return list(rows if limit is None else islice(rows, limit))
 
 
 def real_directory(path: Any) -> bool:
@@ -641,7 +646,7 @@ class _Win32Files:
         return (info.volume, (info.index_high << 32) | info.index_low,
                 ((info.times[5] << 32) | info.times[4]) * 100)
 
-    def entries(self, handle: int, *, include_links: bool = False) -> list[tuple[str, bool]]:
+    def entries(self, handle: int, *, include_links: bool = False, limit: int | None = None) -> list[tuple[str, bool]]:
         """FileDirectoryInformation through the held handle; never FindFirstFile(path)."""
         import struct
 
@@ -667,8 +672,11 @@ class _Win32Files:
                 if length % 2 or offset + 64 + length > len(raw):
                     raise OSError("invalid directory name extent")
                 name = raw[offset + 64:offset + 64 + length].decode("utf-16-le", "surrogatepass")
-                if native_name(name) and (include_links or not attributes & self.ATTRIBUTE_REPARSE_POINT):
-                    result.append((name, bool(attributes & self.ATTRIBUTE_DIRECTORY)))
+                reparse = bool(attributes & self.ATTRIBUTE_REPARSE_POINT)
+                if native_name(name) and (include_links or not reparse):
+                    result.append((name, not reparse and bool(attributes & self.ATTRIBUTE_DIRECTORY)))
+                    if limit is not None and len(result) >= limit:
+                        return result
                 if not following:
                     break
                 if following < 64 + length or offset + following >= len(raw):

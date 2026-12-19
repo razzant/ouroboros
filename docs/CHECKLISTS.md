@@ -660,9 +660,9 @@ separate future topic from the browser-sandboxed `.wasm` above.
 A skill runs through `skill_exec` only when its exact current bytes are accepted
 (by a fresh executable review verdict or by one of the exact-byte bases below) and
 it is enabled (by the owner, by an install's turn-on-when-ready request, or once by the
-review job of a self-authored skill, below; never over an explicit Off). Skill review output is persisted
-to `~/Ouroboros/data/state/skills/<name>/review.json` with a content
-hash so an edit to the skill invalidates the previous verdict.
+review job of a self-authored skill, below; never over an explicit Off). Installed review projects its
+content-hash-bound result into `~/Ouroboros/data/state/skills/<name>/review.json`; an edit stales it.
+A staged replacement's output stays on its own review record until activation.
 Skill owner state (grants and the host receipt included) is listed in [PERSISTENCE](PERSISTENCE.md).
 Only its lifecycle owners write it, not generic agent/browser file tools.
 
@@ -871,13 +871,12 @@ earn and say why the answer does not resolve it.
 
 ### Marketplace-installed skill review (ClawHub provenance)
 
-When a skill's directory carries a `.clawhub.json` provenance sidecar,
-its source is the ClawHub marketplace (v4.50). The review pack will
-also contain a `SKILL.openclaw.md` file — that is the **original**
-publisher-authored manifest, preserved by the marketplace adapter
-(`ouroboros/marketplace/adapter.py`) before it wrote the translated
-`SKILL.md` that the runtime executes. Reviewers MUST cross-check the
-two manifests as part of items 2 (`permissions_honesty`) and 5
+In a ClawHub installation, `local_replacement_digest` in the host's
+`.clawhub.json` marks a local replacement. Review its actual manifest,
+effects, keys and dependencies directly; no publisher translation is expected.
+For a marketplace translation, `ouroboros/marketplace/adapter.py` preserves
+the publisher's `SKILL.openclaw.md` beside the translated `SKILL.md`.
+Reviewers MUST cross-check both for items 2 (`permissions_honesty`) and 5
 (`env_allowlist`) without adding extra JSON checklist entries:
 
 1. **Permissions parity** — confirm the translated `permissions` list
@@ -942,8 +941,7 @@ These are **separate surfaces** with separate prompts and state, drawn from the 
 - Skill review protects the external skills repo. Its record is a
   `surface="skill"` entry of the same `data/state/review_ledger/`, keyed by a
   content hash of the skill's manifest + payload files;
-  `data/state/skills/<name>/review.json` is the run gate's projection of that
-  record.
+  `data/state/skills/<name>/review.json` projects the review for installed bytes.
 
 ---
 

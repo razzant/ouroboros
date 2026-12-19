@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Optional
@@ -88,6 +89,7 @@ SKILL_OWNER_STATE_FILENAMES = frozenset({
 })
 
 SKILL_GRANT_RECEIPTS_FILENAME = "skill_grant_receipts.json"
+_SKILL_ACTIVATION_JOURNAL_DIRNAME = "skill_activations"
 
 # The files under the person's home where a skill's connections write entries of their own into other programs'
 # settings, by skill and connection. The only source of such paths: the skill writes by it, and before the host removes
@@ -242,6 +244,11 @@ def skill_state_dir_path(data_root: Path, name: str) -> Path:
 def skill_grant_receipts_path(data_root: Path) -> Path:
     """Host-only grant continuity ledger outside the state handed to any one skill."""
     return Path(data_root) / "state" / SKILL_GRANT_RECEIPTS_FILENAME
+
+
+def skill_activation_journal_dir(data_root: Path) -> Path:
+    """Host-only replacement transaction journals, outside each skill's state."""
+    return Path(data_root) / "state" / _SKILL_ACTIVATION_JOURNAL_DIRNAME
 
 
 def _is_grant_receipts_filename(name: str) -> bool:
@@ -499,18 +506,19 @@ def is_skill_payload_control_filename(path_text: str) -> bool:
 
 
 def is_skill_owner_state_target(target: Path, data_root: Path) -> bool:
-    """Return True for the host receipt store, sign-in state and protected per-skill state files."""
+    """Protect host lifecycle and sign-in state, including whole reserved subtrees."""
     target_path = Path(target)
     raw_root = Path(data_root)
     root = raw_root.resolve(strict=False)
     resolved_target = target_path.resolve(strict=False)
-    sign_in_pairs = [(target_path, raw_root), (target_path, root), (resolved_target, root)]
+    reserved = {"sign_in", _SKILL_ACTIVATION_JOURNAL_DIRNAME}
+    subtree_pairs = [(target_path, raw_root), (target_path, root), (resolved_target, root)]
     if target_path.name not in ("", ".", ".."):
-        sign_in_pairs.append((target_path.parent.resolve(strict=False) / target_path.name, root))
-    for candidate, base in sign_in_pairs:
+        subtree_pairs.append((target_path.parent.resolve(strict=False) / target_path.name, root))
+    for candidate, base in subtree_pairs:
         with suppress(OSError, ValueError):
             parts = candidate.relative_to(base).parts
-            if ".." not in parts and len(parts) >= 2 and parts[0].lower() == "state" and parts[1].lower() == "sign_in":
+            if ".." not in parts and len(parts) >= 2 and parts[0].lower() == "state" and parts[1].lower() in reserved:
                 return True
     for candidate in (target_path, resolved_target):
         if _is_grant_receipts_filename(candidate.name):
@@ -544,13 +552,24 @@ def _is_skill_grant_receipts_alias(target: Path, root: Path) -> bool:
     return False
 
 
+def _is_activation_journal_hardlink(target: Path, root: Path) -> bool:
+    with suppress(OSError):
+        info = target.stat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            for entry in skill_activation_journal_dir(root).iterdir():
+                with suppress(OSError):
+                    if target.samefile(entry):
+                        return True
+    return False
+
+
 def is_skill_owner_state_alias(target: Path, data_root: Path) -> bool:
     """Return True for hardlinks/aliases to owner state files."""
     target_path = Path(target)
     root = Path(data_root).resolve(strict=False)
     if not target_path.exists():
         return False
-    if _is_skill_grant_receipts_alias(target_path, root):
+    if _is_skill_grant_receipts_alias(target_path, root) or _is_activation_journal_hardlink(target_path, root):
         return True
     skills_state_root = root / "state" / "skills"
     if not skills_state_root.is_dir():
@@ -564,11 +583,28 @@ def is_skill_owner_state_alias(target: Path, data_root: Path) -> bool:
     return False
 
 
+def is_skill_owner_state_read_blocked(target: Path, data_roots: list[Path]) -> bool:
+    """For a resolved generic read, exempt only the canonical per-skill review projection."""
+    for root in data_roots:
+        if target.is_relative_to(root) and is_skill_owner_state_target(target, root):
+            parts = target.relative_to(root).parts
+            if len(parts) != 4 or target != skill_state_dir_path(root, parts[2]) / "review.json":
+                return True
+    # The canonical address is insufficient if it names another owner-state inode. Check linked
+    # files only, including copies named under ordinary project or user-file roots.
+    with suppress(OSError):
+        info = target.stat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            return any(is_skill_owner_state_alias(target, root) for root in data_roots)
+    return False
+
+
 def is_skill_control_plane_path(target: Path, data_root: Path) -> bool:
     """Return True for skill owner/provenance files blocked from generic writes."""
     target_path = Path(target)
     root = Path(data_root).resolve(strict=False)
-    if is_skill_owner_state_target(target_path, root) or _is_skill_grant_receipts_alias(target_path, root):
+    if (is_skill_owner_state_target(target_path, root) or _is_skill_grant_receipts_alias(target_path, root)
+            or _is_activation_journal_hardlink(target_path, root)):
         return True
 
     payload_candidates = [target_path]
@@ -798,6 +834,7 @@ __all__ = [
     "CONNECTION_LOCK",
     "skill_state_dir_path",
     "skill_grant_receipts_path",
+    "skill_activation_journal_dir",
     "SKILL_OWNER_STATE_STEMS",
     "PRESENCE_PROFILE_STATE_FILENAME",
     "PRESENCE_PROFILE_STATE_STEM",
@@ -808,6 +845,7 @@ __all__ = [
     "decide_payload_short_form",
     "is_skill_control_plane_path",
     "is_skill_owner_state_alias",
+    "is_skill_owner_state_read_blocked",
     "is_skill_owner_state_target",
     "is_skill_payload_control_filename",
     "is_skill_payload_path",

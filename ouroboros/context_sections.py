@@ -316,7 +316,7 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "", *
     if skills is None:  # a discovery that answers None (an injected or older one): the same failure line
         raise OSError("skill discovery failed")
     summary = summarize_skills(pathlib.Path(env.drive_root), skills)
-    always_on = {skill.name for skill in always_in_context_skills(skills)}
+    always_on = {skill.name for skill in always_in_context_skills(skills, pathlib.Path(env.drive_root))}
 
     def _field(value: object, limit: int = 220) -> str:
         from ouroboros.utils import truncate_review_artifact

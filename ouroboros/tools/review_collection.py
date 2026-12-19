@@ -291,19 +291,19 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key, recheck_unreadabl
 
 
 def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lifecycle=False):
-    """Join original operations without freezing, testing, applying or buying another attempt. Saved results cost $0;
-    a first send of a carried start stamps its original reservation (``collect_wave``). ``continue_seats`` (or a
-    recorded continuation this collection finds unsent) sends
-    chosen successors first, in this task's own wave (a skill lifecycle job keeps its settlement, ``skill_lifecycle``);
-    ``read`` and a predecessor's record send nothing (``attached_collection``, ``record_read``); a code result carries
-    its allowance. A left skill wave's notice names its own reader from the record
-    (``review_pause._skill_read_instruction``); every other wave's, the shared one."""
+    """Rejoin reserved operations without freezing, testing, applying or buying another attempt; saved results cost $0.
+    In the author's own wave, collect_wave stamps a carried start's first send on its original reservation and sends
+    chosen successors first, including unsent recorded choices; skill_lifecycle keeps settlement with its job.
+    Read mode, predecessors and candidates send nothing. Code results include their allowance. Left notices name
+    skill_review (review_pause._skill_read_instruction) or the shared reader review_change(read=True), at $0."""
     from ouroboros.review_cycles import allowance_field
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import replay_look_head
+    from ouroboros.skill_candidate import is_candidate_review
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     root, attempt, record = resolve_reference(ctx, reference)
+    read = read or is_candidate_review(record)
     own = record["task_id"] == str(ctx.task_id)
     if continue_seats is not None and (read or not own or attempt is None):
         raise ValueError("continue_seats continues this task's own review over its kept attempt row only; nothing was decided or sent")

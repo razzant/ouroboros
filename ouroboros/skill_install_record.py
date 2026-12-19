@@ -14,7 +14,8 @@ release digest (``skill_identity.release_digest_from_files``) and base are exact
 not, so its record says the original version is unknown (``legacy: true`` with an empty base).
 Legacy installs keep the basis they ran under (``review``, marked ``converted_from``, which keeps
 their earlier Advisory behaviour in the gate): an old "official" label never becomes a trusted
-basis by conversion. The sidecars themselves stay where they are.
+basis by conversion. The sidecars themselves stay where they are. Source and registry installers
+settle earlier landings here before either replaces a payload.
 """
 
 from __future__ import annotations
@@ -28,8 +29,12 @@ import re
 import shutil
 import stat
 import uuid
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
+from ouroboros.contracts.skill_manifest import canonical_skill_name
+from ouroboros.contracts.skill_payload_policy import skill_activation_journal_dir
 from ouroboros.skill_loader import skill_state_dir, skill_state_dir_path
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
@@ -43,6 +48,95 @@ INSTALL_RECORD_SCHEMA_VERSION = 1
 # Ouroboros on the owner's instruction) changed them; cyber: Cyber Pro judgment.
 INSTALL_BASES = frozenset({"trusted", "review", "self_check", "owner_skip", "owner_edit", "cyber"})
 LEGACY_HUB_SOURCE_ID = "ouroboroshub-legacy"
+ACTIVATION_UNSETTLED = ("Finish or roll back the skill replacement, then retry. "
+                        "If it was interrupted, restart Ouroboros to resume recovery.")
+_activation_setup: ContextVar[pathlib.Path | None] = ContextVar("activation_setup", default=None)
+
+
+class SkillInstallError(RuntimeError):
+    """A typed skill installation refusal; ``payload()`` is the HTTP/tool answer."""
+
+    def __init__(self, code: str, message: str, status: int = 409, **facts: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.facts = facts
+
+    def payload(self) -> Dict[str, Any]:
+        return {"ok": False, "code": self.code, "error": str(self), **self.facts}
+
+
+def activation_journal_path(drive_root: pathlib.Path, name: str) -> pathlib.Path:
+    return skill_activation_journal_dir(pathlib.Path(drive_root)) / f"{canonical_skill_name(name)}.json"
+
+
+def activation_pending(drive_root: pathlib.Path, name: str) -> bool:
+    """Reserve this name, including an unreadable journal or a finished one's owed cleanup."""
+    try:
+        activation_journal_path(drive_root, name).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+@contextmanager
+def activation_setup(drive_root: pathlib.Path, name: str):
+    """The activation itself may validate and set up its landed bytes before committing the landing."""
+    token = _activation_setup.set(activation_journal_path(drive_root, name).absolute())
+    try:
+        yield
+    finally:
+        _activation_setup.reset(token)
+
+
+def activation_blocks_setup(drive_root: pathlib.Path, name: str) -> bool:
+    """Ambient setup awaits the landing, not cleanup of a proved finished activation."""
+    own = _activation_setup.get()
+    if own is not None and own == activation_journal_path(drive_root, name).absolute():
+        return False
+    if not activation_pending(drive_root, name):
+        return False
+    from ouroboros.skill_candidate_activation import _read_journal
+
+    journal = _read_journal(drive_root, canonical_skill_name(name))
+    return journal.get("phase") != "done" if journal else activation_pending(drive_root, name)
+
+
+_Projection = TypeVar("_Projection")
+
+
+class SkillActivationObservationError(OSError):
+    """A passive view could not establish one coherent activation observation."""
+
+
+def activation_directory_revision(drive_root: pathlib.Path) -> tuple[int, ...] | None:
+    """Observe the directory changed by journal creation, atomic replacement and retirement, not a payload hash."""
+    try:
+        info = skill_activation_journal_dir(drive_root).stat()
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_skill_activation_projection(drive_root: pathlib.Path,
+                                     read: Callable[[tuple[int, ...]], _Projection]) -> _Projection:
+    """Read ambient authority across one stable journal observation; retry one changed observation.
+
+    `read` also checks the selected names with `activation_blocks_setup`. Per-name checks alone can miss a landing
+    rolled back entirely inside discovery; the directory changes even if both reads see no journal for that name.
+    The callback is read-only. Persistently moving or unreadable state is a gap, not permission to publish it.
+    """
+    for _ in range(2):
+        if (revision := activation_directory_revision(drive_root)) is None:
+            break
+        value = read(revision)
+        if revision == activation_directory_revision(drive_root):
+            return value
+    raise SkillActivationObservationError("Skill activations could not be observed consistently")
 
 
 def install_basis_fields(trust: str, *, check: str = "review", check_notes: str = "", task_id: str = "",
@@ -468,6 +562,27 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
     return {"status": "restored" if restored else "restore_failed", "reason": reason}
 
 
+def settle_before_replacement(drive_root: pathlib.Path, name: str, *, activation_only: bool = False) -> None:
+    """In the lifecycle lane, settle earlier landings before an already authorized replacement chooses its base."""
+    from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
+
+    with _lifecycle_lock_for(name):
+        if refusal := realtime_load_refusal(name):
+            raise SkillInstallError(refusal, "A live call is using this skill; retry after it ends.")
+        if activation_pending(drive_root, name):
+            from ouroboros.skill_candidate_activation import settle_interrupted_activation
+
+            settle_interrupted_activation(drive_root, name)
+            if activation_pending(drive_root, name):
+                raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
+        if activation_only:
+            return
+        result = settle_pending_update(drive_root, name, force=True)
+    if result["status"] == "restore_failed":
+        raise SkillInstallError("restore_failed", f"The previous update of {name} could not be restored; "
+                                                 "its payload and state evidence were kept.")
+
+
 def _legacy_hub_source(catalog_url: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     from ouroboros.skill_sources import repo_from_catalog_url
 
@@ -539,6 +654,9 @@ def convert_legacy_records(drive_root: pathlib.Path, rows: Optional[List[Dict[st
                 if published_starter_claim(pathlib.Path(drive_root), payload) is not None:
                     # A Reset's own publication that stopped before its record: only that choice's recovery
                     # finishes it, with the exact record its journal holds; a legacy record here would hide it.
+                    report.setdefault("deferred", []).append(name)
+                    continue
+                if activation_pending(drive_root, name):
                     report.setdefault("deferred", []).append(name)
                     continue
                 if bucket == "ouroboroshub":
@@ -615,8 +733,8 @@ def drop_starter_publication(drive_root: pathlib.Path, target: pathlib.Path) -> 
 
 
 __all__ = [
-    "INSTALL_BASES", "INSTALL_RECORD_FILENAME", "LEGACY_HUB_SOURCE_ID", "clear_install_record",
+    "INSTALL_BASES", "INSTALL_RECORD_FILENAME", "LEGACY_HUB_SOURCE_ID", "SkillInstallError", "clear_install_record",
     "convert_legacy_records", "drop_starter_publication", "install_record_path", "journal_starter_publication",
     "landing_of", "legacy_hub_record", "own_publication", "published_starter_claim", "read_install_record",
-    "starter_landing_paths", "update_install_record", "write_install_record",
+    "settle_before_replacement", "starter_landing_paths", "update_install_record", "write_install_record",
 ]

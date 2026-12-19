@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros import dialogue_store, skill_review_history
 from ouroboros.config import get_skills_repo_path, load_settings
+from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
 from ouroboros.skill_lifecycle_queue import (
     DuplicateLifecycleJobError,
     JobProgressTarget,
@@ -721,8 +722,6 @@ def _can_persist_review_outcome(
     expected_job_id: str = "",
 ) -> bool:
     data = _read_review_job(review_job_state_path(pathlib.Path(drive_root), skill_name))
-    if not data:
-        return True
     status = str(data.get("status") or "")
     job_hash = str(data.get("content_hash") or "")
     job_id = str(data.get("job_id") or "")
@@ -738,6 +737,8 @@ def _can_persist_review_outcome(
         )
         return False
 
+    if activation_blocks_setup(drive_root, skill_name):
+        return _skip(ACTIVATION_UNSETTLED)
     if expected_job_id and job_id and job_id != expected_job_id:
         return _skip("review job id no longer matches lifecycle owner")
     if job_hash and job_hash != content_hash:
@@ -907,6 +908,10 @@ class _InstallReviewSuperseded(Exception):
     """The release for which this review was requested no longer occupies the lane."""
 
 
+class _ReviewActivationUnsettled(Exception):
+    """A previous lane owner left provisional files or lifecycle state."""
+
+
 def _on_started(
     drive_root: pathlib.Path,
     skill_name: str,
@@ -923,6 +928,9 @@ def _on_started(
     reviewed_content_hash: str = "",
 ) -> Callable[[LifecycleJob], None]:
     def _callback(job: LifecycleJob) -> None:
+        if activation_blocks_setup(drive_root, skill_name):
+            raise _ReviewActivationUnsettled(ACTIVATION_UNSETTLED)
+        mark_stale_review_job_interrupted(drive_root, skill_name, current_content_hash=content_hash)
         now = utc_now_iso()
         provenance_data = dict(provenance or {})
         group_id = str(provenance_data.get("group_id") or f"manual:{skill_name}")
@@ -1409,7 +1417,6 @@ def run_skill_review_lifecycle_blocking(
         if running.get("pid") != os.getpid() and running.get("status") == "running" and not _running_job_interrupt_reason(running):
             # Across processes the file is the one shared owner; a poll never acquires its lane.
             return duplicate(running)
-    mark_stale_review_job_interrupted(drive_root, skill_name, current_content_hash=content_hash)
     # The panel lends the lane while keeping its sole reservation for this skill.
     dedupe_key = f"review:{skill_name}" + (":owner_attestation" if owner_attestation else "")
     started_monotonic: Dict[str, float] = {}
@@ -1452,6 +1459,9 @@ def run_skill_review_lifecycle_blocking(
                         or reviewed.load_error or reviewed.content_hash != outcome.content_hash):
                     raise RuntimeError("The skill or review job changed. Its recorded verdict applies only to the reviewed files.")
                 outcome = project_settled_skill_review(setup_ctx, reviewed, drive_root, record, outcome, job_id)
+            if activation_blocks_setup(drive_root, skill_name):  # the panel lent the lane
+                outcome.error = ACTIVATION_UNSETTLED
+                return outcome
             if getattr(outcome, "reused", False) and outcome.record_id:
                 # The tool call and its result issue the grant while this job holds the lane: after the lane is
                 # released and before on_finished, another process can replace the skill's checkpoint.
@@ -1506,6 +1516,8 @@ def run_skill_review_lifecycle_blocking(
             )
         except _InstallReviewSuperseded as exc:
             return {"skill": skill_name, "status": "pending", "superseded": True, "error": str(exc)}
+        except _ReviewActivationUnsettled as exc:
+            return _outcome_payload(unsent_review_outcome(skill_name, str(exc), code="LEGACY_BLOCKED"), deps_status="not_run")
         except _ReviewAlreadyRunning as exc:
             return duplicate(exc.job)
         except DuplicateLifecycleJobError as exc:

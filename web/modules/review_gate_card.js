@@ -23,12 +23,13 @@ const decisionWords = (latest, limit = QUOTED) => {
 // Twins of `review_overrides._SKILL_OVER` and `_SKILL_EITHER`: what a skill was left on over, in the line's words.
 const SKILL_OVER = { review_problems: 'over review problems', no_review_verdict: 'with no review verdict' };
 const SKILL_EITHER = 'over review problems or no verdict';
-// How it came to be left on, for Details: the mind's own switch, the end of its review, or its author's acceptance.
+// How it came to be left on, for Details; the door names an event, not present readiness.
 const SKILL_WHY = { review_problems: 'its review found problems', no_review_verdict: 'no review passed its current files' };
 const SKILL_DOOR = {
     turned_on: (name, why) => `Ouroboros turned on skill ${name} although ${why}`,
     after_review: (name, why) => `Skill ${name} was left on although ${why}`,
     author_finish: (name, why) => `Skill ${name} stayed on because Ouroboros accepted it as its author, although ${why}`,
+    candidate_activate: (name, why) => `Ouroboros installed a local replacement for skill ${name} and left it on although ${why}`,
 };
 const skillName = (skills) => `"${skills?.latest?.skill || 'unknown'}"`;
 

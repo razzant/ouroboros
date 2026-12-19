@@ -591,10 +591,12 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
         return None
     from ouroboros.review_continuation import continued_operations
     from ouroboros.review_waiting import ReviewRecordUnreadable, save_wait, skill_review_read_args
+    from ouroboros.skill_candidate import is_candidate_review
     from ouroboros.tool_access_paths import canonical_data_root
 
     task_id, drive_root = str(getattr(ctx, "task_id", "") or ""), pathlib.Path(ctx.drive_root)
     wave = _left_record({"canonical_root": canonical_data_root(ctx), "record_id": record_id})
+    skill_setup = bool(wave and not is_candidate_review(wave))
     continued = continued_operations(wave)
     skill_args = skill_review_read_args(wave) if surface == "skill" else {}
     identity = (f"{surface}\0{task_id}\0{retry_key}\0{int(attempt or 0)}\0{record_id}"
@@ -649,7 +651,7 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
         text = (f"{status} {subject}"
                 + (f"; durable revision {record.get('revision')} reads {verdict}" if verdict else "") + ". ")
         if surface == "skill":
-            text += f"{_SKILL_SETUP} {_skill_read_instruction(skill_args)}"
+            text += (_SKILL_SETUP + " " if skill_setup else "") + _skill_read_instruction(skill_args)
         elif surface == "commit":
             text += f"That review call committed or applied nothing. {commit_collection_terms(reissue)} Or choose another course."
         else:
@@ -1316,12 +1318,14 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
              + (f"per-seat attempt details are unavailable ({gap}), and the saved ledger outcome is retained." if gap and (outcome or {}).get("verdict")
                 else f"its record could not be read ({gap}), so every seat's outcome stays unknown." if gap else "each seat's recorded state follows."))
     if surface == "skill":
+        from ouroboros.skill_candidate import is_candidate_review
         from ouroboros.review_waiting import skill_review_read_args
 
         args = skill_review_read_args(settled or {}) or (
             {"skill": record["skill"], "review_reference": record["review_reference"]} if record.get("skill") else {})
         # The job that would finish setup lived in the process that bought the review: an uncollected wave's is gone.
-        head += f"{'' if uncollected else ' ' + _SKILL_SETUP} {_skill_read_instruction(args)}"
+        setup = settled and not uncollected and not is_candidate_review(settled)
+        head += (" " + _SKILL_SETUP if setup else "") + " " + _skill_read_instruction(args)
     if unknown:
         head += f" {len(unknown)} seat(s) have no retained outcome and stay unknown; nothing is sent again."
     receipt = ["Every outcome below was already returned to its author's saved transcript."] if whole else []

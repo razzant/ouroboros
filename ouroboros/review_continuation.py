@@ -208,14 +208,21 @@ def _offer(seat: Dict[str, Any], roster_row: Optional[Tuple[str, Dict[str, Any]]
 
 
 def continuable_seats(record: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    from ouroboros.skill_candidate import is_candidate_review
+
+    if is_candidate_review(record):
+        return []
     return [offer for seat in (record or {}).get("rows") or [] if isinstance(seat, dict) and (offer := _offer(seat))]
 
 
 def checked_offers(ctx: Any, custody: Any, record: Dict[str, Any], roster: Any) -> Dict[str, List[Dict[str, Any]]]:
     """Check the roster, retained start, window and subject custody without writing or sending."""
     from ouroboros.review_operation import stopped_review_start
+    from ouroboros.skill_candidate import is_candidate_review
 
     found = {"continuable_seats": []}
+    if is_candidate_review(record):
+        return found
     for seat_row in record.get("rows") or []:
         if not isinstance(seat_row, dict):
             continue

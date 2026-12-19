@@ -298,8 +298,8 @@ def note_override_landing(ctx: Any, commit_sha: str) -> None:
 def note_skill_over_review(ctx: Any, skill: str, gate: Any, door: str) -> None:
     """A skill that is on in this work although no review passed its current files (``skill_review_status.runs_over``):
     the work's ``skills`` part, each skill once (``again`` counts each later note of one already seen), the latest
-    with what it was left on over and how (``door``: the mind turned it on, it was on after its review, or its
-    author accepted its files). Without a work nothing is written:
+    with what it was left on over and how (``door``: turned on, left on after review, kept on by author acceptance,
+    or left on when a local replacement took its place). Without a work nothing is written:
     the owner's own switch and a review started from the Skills page leave the skill's card and the audit row. Best
     effort like every record here; it never changes the skill."""
     from ouroboros.skill_review_status import runs_over

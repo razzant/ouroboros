@@ -112,6 +112,7 @@ def render_skill_review_block(
     outcome: Any,
     *,
     attempt_idx: int = 1,
+    detached: bool = False,
 ) -> str:
     """Render skill-review markdown for the foreground agent."""
     def _field(name: str, *, alt_dict_key: str = "") -> Any:
@@ -229,7 +230,11 @@ def render_skill_review_block(
                 lines.append(f"- {label} {item}: {reason}")
             lines.append("")
     elif not _field("pending"):
-        lines.append("(no parsed findings — see Error above or check review.json)")
+        if detached:
+            address = f"review record {record_id}" if record_id else "the error above"
+            lines.append(f"(no parsed findings — see {address})")
+        else:
+            lines.append("(no parsed findings — see Error above or check review.json)")
         lines.append("")
 
     degraded_records = [

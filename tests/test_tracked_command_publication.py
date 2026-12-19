@@ -662,6 +662,96 @@ def test_every_producer_retires_only_an_empty_tree(registry, monkeypatch, tmp_pa
         assert shell_process.retire_tracked(child)
 
 
+@pytest.mark.parametrize("path, remains", [
+    ("normal", False), ("normal", True), ("timeout", None), ("cleanup_failure", True), ("spawn_failure", None),
+    ("go", True),
+])
+def test_script_payload_lease_follows_tracked_tree(registry, monkeypatch, tmp_path, path, remains):
+    """Keep replacement excluded after the real skill handler returns, until measured tree retirement."""
+    import io
+    from ouroboros.extension_registry_state import live_skill_replacement_guard
+    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+
+    ctx = _make_ctx(tmp_path)
+    skills = tmp_path / "skills"
+    name = "lease-fixture"
+    skill_dir = _build_skill(skills, name, manifest=_valid_script_manifest(name, runtime="go" if path == "go" else "python"))
+    _mark_reviewed_and_enabled(ctx.drive_root, skill_dir, name)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(skills))
+    monkeypatch.setattr(skill_exec, "_resolve_runtime_binary", lambda _: (sys.executable, ""))
+    monkeypatch.setattr(skill_exec, "_bound_timeout", lambda _seconds: 5 if path == "go" else 0)
+
+    class Child:
+        pid = 765432
+        returncode = 0 if path in {"normal", "go"} else None
+
+        def __init__(self):
+            self.stdout, self.stderr = io.BytesIO(b"fixture output"), io.BytesIO()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if path == "cleanup_failure":
+                raise subprocess.TimeoutExpired("fixture", timeout)
+            self.returncode = 0
+            return self.returncode
+
+    children, kills, pending = [], [], {}
+
+    def writer_status(skill=name):
+        with live_skill_replacement_guard(ctx.drive_root, skill) as refusal:
+            return refusal
+
+    def spawn(_popen, _argv, **kwargs):
+        assert pathlib.Path(kwargs["cwd"]) == skill_dir
+        assert writer_status() == "skill_in_use"
+        if path == "spawn_failure":
+            raise FileNotFoundError("fixture runtime")
+        child = Child()
+        children.append(child)
+        pending[child] = remains
+        return child
+
+    def request(proc, **_kwargs):
+        assert proc in children and writer_status() == "skill_in_use"
+        kills.append(proc)
+        return True
+
+    monkeypatch.setattr(skill_exec, "contained_popen", spawn)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", request)
+    monkeypatch.setattr(shell_process, "_tree_remains", lambda proc, **_: pending[proc])
+    try:
+        result = skill_exec._handle_skill_exec(ctx, skill=name, script="hello.py")
+        assert {"normal": "fixture output", "go": "fixture output", "timeout": "SKILL_EXEC_TIMEOUT",
+                "cleanup_failure": "SKILL_EXEC_TIMEOUT", "spawn_failure": "SKILL_EXEC_ERROR"}[path] in result
+        assert len(kills) == int(path in {"timeout", "cleanup_failure"})
+        assert len(children) == {"spawn_failure": 0, "go": 2}.get(path, 1)
+        kept = path != "spawn_failure" and remains is not False
+        assert shell_process._active_subprocesses == (set(children) if kept else set())
+        assert writer_status("unrelated") == ""
+        if kept:
+            assert writer_status() == "skill_in_use", "handler return must not release a retained tree's lease"
+            child = children[0]
+            assert not shell_process.retire_tracked(child)
+            assert writer_status() == "skill_in_use"
+            with monkeypatch.context() as panic:
+                panic.setattr(shell_process, "_panic_requested", False)
+                panic.setattr(shell_process, "request_process_tree_kill", lambda proc: proc)
+                assert set(shell_process.kill_all_tracked_subprocesses(request_only=True)) == set(children)
+                assert writer_status() == "skill_in_use"
+            if path == "go":
+                pending[child] = False
+                assert shell_process.retire_tracked(child) and shell_process.retire_tracked(child)
+                assert writer_status() == "skill_in_use", "both Go phases own the lease separately"
+    finally:
+        for child in children:
+            child.returncode = 0
+            pending[child] = False
+        assert shell_process.unsettled_tracked_children() is None
+    assert writer_status() == ""
+
+
 def _bound(data, name, target):
     """Run ``target`` inside a real tool-operation binding (as a task's tool call carries it)."""
     from ouroboros import owner_pause

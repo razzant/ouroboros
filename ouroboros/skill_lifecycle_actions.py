@@ -159,6 +159,40 @@ def _reconcile(skill: Any, drive_root: Path, repo_path: str, *, enabling: bool =
     )
 
 
+def _disable_refusal(skill_name: str, **facts: Any) -> dict[str, Any] | None:
+    from ouroboros.deployment_extensions import change_refusal
+
+    if managed := change_refusal(skill_name, "disable"):
+        return _refusal("Your organization requires it.", 403, code="managed_by_deployment", detail=managed, **facts)
+    return None
+
+
+def _toggle_reconcile_facts(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "extension_action": state.get("action"), "extension_reason": state.get("reason"),
+        "process": str(state.get("process") or ""), "server_reconcile": str(state.get("server_reconcile") or ""),
+        "load_error": state.get("load_error"),
+        **({"retained_companions": state["retained_companions"]} if state.get("retained_companions") else {}),
+    }
+
+
+def _disable_activation_gap(drive: Path, name: str, repo_path: str, actor: str, reason: str) -> dict[str, Any] | None:
+    """Only a direct, name-only owner Off may save its switch without a loaded installation."""
+    from ouroboros.config import load_settings
+    from ouroboros.extension_loader import reconcile_extension
+    from ouroboros.extension_registry_state import _lifecycle_lock_for
+    from ouroboros.skill_candidate_activation import owns_activation_gap
+
+    with _lifecycle_lock_for(name):
+        if not owns_activation_gap(drive, name, repo_path=repo_path):
+            return None
+        if refusal := _disable_refusal(name, skill=name):
+            return refusal
+        save_enabled(drive, name, False, actor=actor, reason=reason)
+    state = reconcile_extension(name, drive, load_settings, repo_path=repo_path)
+    return {"ok": True, "skill": name, "enabled": False, **_toggle_reconcile_facts(state)}
+
+
 def _toggle(skill: Any, drive_root: Path, repo_path: str, enabled: bool, actor: str, reason: str, *,
             progress: Any = None, prepared_deps: tuple[str, str] | None = None, only_if_unset: bool = False) -> dict:
     """Enable or disable one skill. Enabling establishes the declared packages itself (the
@@ -173,17 +207,17 @@ def _toggle(skill: Any, drive_root: Path, repo_path: str, enabled: bool, actor: 
     was chosen for the switch, read under the lifecycle lock (``owner_switch``)."""
     facts = _review_facts(skill, drive_root)
     collision = skill.load_error.lower().startswith("skill name collision:")
-    from ouroboros.deployment_extensions import TRUST_SENTENCES, change_refusal, trust_gap
+    from ouroboros.deployment_extensions import TRUST_SENTENCES, trust_gap
 
-    if not enabled and (managed := change_refusal(skill.name, "disable")):  # before the collision unload or a write
-        return _refusal("Your organization requires it.", 403, code="managed_by_deployment", detail=managed, **facts)
+    if not enabled and (refusal := _disable_refusal(skill.name, **facts)):
+        return refusal  # before the collision unload or a write
     if enabled:
         if skill.load_error:
             return _refusal("Its files could not be loaded.", 400, code="load_error", detail=skill.load_error, **facts)
         if skill.manifest.is_extension() and (gap := trust_gap(skill.name, skill.skill_dir, skill.content_hash)):
             return _refusal("Only extension skills your organization delivers run here.", 403, code="managed_by_deployment",
                             detail=TRUST_SENTENCES[gap], **facts)
-        conflict = skill_conflict_status(skill, discover_skills(drive_root, repo_path=repo_path))
+        conflict = skill_conflict_status(skill, discover_skills(drive_root, repo_path=repo_path), drive_root=drive_root)
         if conflict:
             return _refusal("Another skill that is on uses the same tool names; turn it off first.",
                             code="conflict", conflict=conflict, **facts)
@@ -225,10 +259,7 @@ def _toggle(skill: Any, drive_root: Path, repo_path: str, enabled: bool, actor: 
     failed = enabled and state.get("action") == "extension_load_error"
     return {
         "ok": not failed, **facts, "enabled": enabled and not state.get("reverted_enabled"),
-        "extension_action": state.get("action"), "extension_reason": state.get("reason"),
-        "process": str(state.get("process") or ""), "server_reconcile": str(state.get("server_reconcile") or ""),
-        "load_error": state.get("load_error"),
-        **({"retained_companions": state["retained_companions"]} if state.get("retained_companions") else {}),
+        **_toggle_reconcile_facts(state),
         **({"error": "It could not start.", "code": "load_error", "status_code": 409,
             "detail": str(state.get("load_error") or "extension failed to load")} if failed else {}),
     }
@@ -304,6 +335,39 @@ def reconcile_turn_on_when_ready(
     except Exception as exc:
         log.warning("turn-on-when-ready reconcile failed for %s", skill_name, exc_info=True)
         return {**out, "action": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _reload_accepted(drive: Path, skill: Any, repo_path: str | None, *,
+                     replaced_extension: bool = False) -> dict[str, Any]:
+    """Reconcile the extension to the bytes just accepted (issue #2785).
+
+    Landing unloaded a live extension, and ``already_on`` (or an owner's own Enable without
+    turn-on-when-ready) is the owner's intent, not a registration. The ordinary reconcile loads only
+    what the current gates permit, so an Off, a missing grant or unready packages stay as they are and
+    keep their reason. It never writes the enabled choice: a load failure is reported beside the files
+    that did land, and the next accepted release starts without a new Enable. ``replaced_extension``: the
+    files replaced an extension, so a worker still asks the server to follow when they are another type.
+    """
+    from ouroboros import extension_loader
+    from ouroboros.config import load_settings
+
+    if (not skill.manifest.is_extension() and not replaced_extension
+            and skill.name not in extension_loader.snapshot()["extensions"]):
+        return {}
+    try:
+        state = extension_loader.reconcile_extension(skill.name, drive, load_settings, repo_path=repo_path,
+                                                     retry_load_error=True)
+    except Exception as exc:
+        log.warning("%s was accepted but its extension could not be reconciled", skill.name, exc_info=True)
+        state = {"action": None, "reason": "reconcile_failed", "load_error": f"{type(exc).__name__}: {exc}"}
+    facts = {"extension_action": state.get("action"), "extension_reason": state.get("reason"),
+             # A worker loads its own copy and only asks the server to follow (the reconcile's receipt).
+             "extension_process": str(state.get("process") or ""),
+             "extension_server_reconcile": str(state.get("server_reconcile") or "")}
+    if state.get("action") == "extension_load_error" or state.get("reason") == "reconcile_failed":
+        error = str(state.get("load_error") or "it did not load")
+        facts.update(load_error=error, setup_error=f"It could not start: {error.splitlines()[0][:200]}")
+    return facts
 
 
 def prepare_skill_grant(skill: Any, drive_root: Path, items: list[str]) -> dict:
@@ -465,7 +529,10 @@ def _grant_shown_files(drive: Path, repo: str, skill_name: str, *, content_hash:
     consent for them; a skill turns on only when the press named it and no Off stands (``owner_switch``)."""
     from ouroboros.secret_requests import allow_result
     from ouroboros.skill_grant_follow import allow_installation, files_accepted, record_consent
+    from ouroboros.skill_install_record import activation_pending
 
+    if activation_pending(drive, skill_name):
+        return allow_result({"ok": False, "reason": "activation_unsettled"}, enable=enable, attempted=False, switch="")
     skill = find_skill(drive, skill_name, repo_path=repo)
     refusal = ("skill_unavailable" if skill is None or skill.load_error
                else "skill_changed" if skill.content_hash != content_hash
@@ -491,9 +558,10 @@ def _grant_shown_files(drive: Path, repo: str, skill_name: str, *, content_hash:
 
 def update_pending(drive: Path, name: str) -> bool:
     """An update of the skill awaits its settlement (accepted or rolled back): its files are not yet the landing."""
-    from ouroboros.skill_install_record import read_install_record, update_backup_path
+    from ouroboros.skill_install_record import activation_pending, read_install_record, update_backup_path
 
-    return bool((read_install_record(drive, name) or {}).get("pending_update")) or update_backup_path(drive, name).exists()
+    return (activation_pending(drive, name) or bool((read_install_record(drive, name) or {}).get("pending_update"))
+            or update_backup_path(drive, name).exists())
 
 
 def grant_from_secret_form(drive_root: Path, skill_name: str, *, content_hash: str, installation: str,
@@ -543,8 +611,11 @@ def grant_consent_on_admission(drive_root: Path, skill_name: str, *, repo_path: 
     from ouroboros.skill_grant_follow import (
         allow_installation, claim_consent, consent_of, files_accepted, finish_consent, publish_consent_outcomes,
     )
+    from ouroboros.skill_install_record import activation_pending
 
     drive = Path(drive_root)
+    if activation_pending(drive, skill_name):
+        return None
     try:
         publish_consent_outcomes(drive, skill_name)
         waiting = consent_of(drive, skill_name)
@@ -652,6 +723,7 @@ def run_skill_action(
     if _owner_actor == "owner_launcher":
         return _refusal("Restart Ouroboros, then grant access again.", 409, code="launcher_restart_required")
     from ouroboros.config import get_skills_repo_path
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_pending
     from ouroboros.tool_access import build_resolved_resource_binding
 
     if action not in {"grant", "enable", "disable", "attest", "delete", "connect_mcp"}:
@@ -674,6 +746,8 @@ def run_skill_action(
         if error:
             return None, _refusal(error, 403)
         source = current_source
+        if action != "disable" and activation_pending(drive, skill_name):
+            return None, _refusal(ACTIVATION_UNSETTLED, code="activation_unsettled")
         loaded = find_skill(drive, skill_name, repo_path=repo_path)
         if loaded is None:
             return None, _refusal("skill not found", 404, code="not_found")
@@ -762,6 +836,9 @@ def run_skill_action(
     def apply():
         loaded, refusal = selected()
         if refusal:
+            if (refusal.get("code") == "not_found" and action == "disable" and _owner_actor
+                    and not (expected_content_hash or payload_root) and _expected_installation is None):
+                return _disable_activation_gap(drive, skill_name, repo_path, actor, task_id) or refusal
             return refusal
         if action == "grant":
             # Explicit: the Skills button (UI or CLI) for the revision it showed, or a verified owner source.

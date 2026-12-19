@@ -31,6 +31,7 @@ import logging
 import os
 import pathlib
 import sys
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -159,6 +160,49 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     return (augment_env_for_skill_deps(env, pathlib.Path(skill.skill_dir)) if start else env), secrets, digest
 
 
+def _installation(drive_root: pathlib.Path, skill: Any) -> str:
+    from ouroboros.skill_grant_follow import installation_token
+
+    if token := installation_token(drive_root, skill.name, skill.skill_dir):
+        return token
+    # Checkout skills and legacy bundled copies can run without a grant-form installation record.
+    path = pathlib.Path(skill.skill_dir).resolve(strict=True)
+    info = path.stat()
+    if not info.st_ino:
+        raise OSError("the skill folder has no observable identity")
+    return f"folder:{path}:{info.st_dev}:{info.st_ino}"
+
+
+def _activation_blocker(root: pathlib.Path, skill: str) -> str:
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
+
+    return f"activation_unsettled: {ACTIVATION_UNSETTLED}" if activation_blocks_setup(root, skill) else ""
+
+
+def _start_refusal(cfg: Any, reason: str) -> RuntimeError:
+    from ouroboros.work_domain import WorkDomainRefused
+
+    exc = WorkDomainRefused(f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} of skill {cfg.skill!r} cannot start "
+                            f"({reason}); nothing was started, here or in the work domain")
+    exc.mcp_unsent_joined = True
+    return exc
+
+
+@asynccontextmanager
+async def leased_stdio(cfg: Any, transport):
+    """Own the payload from admission through the transport's joined exit (including managed cleanup)."""
+    from ouroboros import config
+    from ouroboros.extension_registry_state import skill_use_lease
+
+    with skill_use_lease(config.DATA_DIR, cfg.skill) as refusal:
+        if refusal:
+            detail = ("its replacement is in progress" if refusal == "skill_replacement_in_progress"
+                      else "could not coordinate access to its payload")
+            raise _start_refusal(cfg, f"{refusal}: {detail}")
+        async with transport() as streams:
+            yield streams
+
+
 def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str], Dict[str, str]]:
     """``(argv, cwd, env)`` that one real stdio start of ``cfg`` hands ``execution_domain.attached_launch`` (listing,
     Test, calls and task sessions all start in ``mcp_client._transport_factory``). An unbound server starts as
@@ -167,21 +211,34 @@ def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str],
     folder kept; under a managed execution domain, Node uses the verified work copy of its reviewed payload with
     the container's runtime and the copy's dependencies (``work_skill_payloads.launch``, as ``skill_exec`` does),
     while agent_python refuses before launch. The
-    copy is made or checked only here, never by a passive read; changed payload or granted settings, missing
-    grants, or an unavailable domain refuse before launch. Changed settings need a fresh binding and catalog."""
+    copy is made or checked only here, never by a passive read. Starts from a bound row hold ``leased_stdio``;
+    changed installation, payload or granted settings, missing grants, or an unavailable domain refuse."""
     from ouroboros import work_domain
 
     argv, cwd = [cfg.command, *cfg.args], cfg.cwd or None
     if not getattr(cfg, "skill", ""):
         return argv, cwd, env
     from ouroboros import config
+    from ouroboros.skill_install_record import SkillActivationObservationError, read_skill_activation_projection
     from ouroboros.workspace_executor import overlay_env
 
     root = pathlib.Path(config.DATA_DIR)
-    skill = _find(root, cfg.skill)
-    decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
-    why = ("its skill changed since it was bound" if decl is None or skill.content_hash != cfg.skill_revision
-           else "; ".join(_not_ready(root, skill)))  # what the binding checked, read again right before the start
+    if cfg.skill_error:
+        raise _start_refusal(cfg, "refresh the unavailable skill binding before starting it")
+
+    def capture(_revision):
+        if blocker := _activation_blocker(root, cfg.skill):
+            return None, None, blocker
+        skill = _find(root, cfg.skill)
+        decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
+        changed = (decl is None or skill.content_hash != cfg.skill_revision
+                   or _installation(root, skill) != cfg.skill_installation)
+        return skill, decl, "its skill changed since it was bound" if changed else "; ".join(_not_ready(root, skill))
+
+    try:
+        skill, decl, why = read_skill_activation_projection(root, capture)
+    except SkillActivationObservationError as exc:
+        raise _start_refusal(cfg, str(exc)) from exc
     if not why and work_domain.managed() and decl["runtime"] == "agent_python":
         why = "agent_python MCP servers cannot start in this deployment's work container"
     try:
@@ -194,8 +251,7 @@ def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str],
     except ValueError as refused:
         why = str(refused)
     if why:
-        raise work_domain.WorkDomainRefused(f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} of skill {cfg.skill!r} cannot "
-                                            f"start ({why}); nothing was started, here or in the work domain")
+        raise _start_refusal(cfg, why)
     env = {**overlay_env(own, env), **{key: own[key] for key in ("OUROBOROS_SKILL_NAME", "OUROBOROS_SKILL_STATE_DIR")}}
     if not work_domain.managed():
         return argv, cwd, env
@@ -228,41 +284,58 @@ def _find(drive_root: pathlib.Path, name: str) -> Any:
     return find_skill(drive_root, name, repo_path=get_skills_repo_path())
 
 
-def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None) -> Any:
+def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None, *, previous: Any = None) -> Any:
     """The launchable form of one parsed MCP config; an unbound config is returned unchanged.
 
-    A ready binding gets the derived ``command``/``args``/``cwd`` and ``skill_revision``; any
-    other state gets them empty and ``skill_error`` saying why, so it can never launch."""
+    Capture the launch, installed identity and grants within one passive activation observation.
+    A non-ready binding carries the refusal, never a launch. An incoherent read keeps the last
+    observed identity for catalog and already-admitted sessions only; retry on the next observation."""
     if not getattr(cfg, "skill", ""):
         return cfg
     from ouroboros import config
+    from ouroboros.skill_install_record import SkillActivationObservationError, read_skill_activation_projection
 
-    skill = None
+    root = pathlib.Path(drive_root or config.DATA_DIR)
     try:
-        root = pathlib.Path(drive_root or config.DATA_DIR)
-        skill = _find(root, cfg.skill)
-        decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
-        blockers = (["it is not installed"] if skill is None else
-                    [f"it no longer declares server {cfg.id!r}"] if decl is None else _not_ready(root, skill))
-        launch, why = _derive_launch(skill, decl) if not blockers else (None, "")
-        # Every text from or about the server is masked with the granted secrets its start receives (``_skill_env``),
-        # and a change of the settings it receives is a new identity (its task sessions start anew).
-        _env, granted, digest = _skill_env(root, skill, start=False) if launch else ({}, (), "")
+        return read_skill_activation_projection(root, lambda _revision: _bind(root, cfg))
+    except SkillActivationObservationError as exc:
+        prior = previous if previous is not None and previous.skill == cfg.skill else cfg
+        return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision=prior.skill_revision,
+                                   skill_settings=prior.skill_settings, skill_installation=prior.skill_installation,
+                                   task_session=prior.task_session, browser_policy=prior.browser_policy,
+                                   skill_error=f"MCP_SKILL_UNAVAILABLE: {exc}. No new work was sent to server "
+                                               f"{cfg.id!r}. Retry once skill replacement settles.")
     except Exception as exc:  # noqa: BLE001 - an unreadable skill is an unavailable server, never a crash
-        launch, blockers, why = None, [f"{type(exc).__name__}: {exc}"], ""
+        return _unavailable(cfg, f"{type(exc).__name__}: {exc}")
+
+
+def _unavailable(cfg: Any, reason: str, *, domain_refused: bool = False) -> Any:
+    until = ("this deployment decides where it runs." if domain_refused
+             else "it works again once the skill is ready on its Skills card.")
+    return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="",
+                               skill_installation="", skill_error=(
+        f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
+        f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
+
+
+def _bind(root: pathlib.Path, cfg: Any) -> Any:
+    if blocker := _activation_blocker(root, cfg.skill):
+        return _unavailable(cfg, blocker)
+    skill = _find(root, cfg.skill)
+    decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
+    blockers = (["it is not installed"] if skill is None else
+                [f"it no longer declares server {cfg.id!r}"] if decl is None else _not_ready(root, skill))
+    launch, why = _derive_launch(skill, decl) if not blockers else (None, "")
     if launch is None:
-        reason = "; ".join(blockers) or why
-        until = ("this deployment decides where it runs." if skill is not None and _work_copy(skill)[1]
-                 else "it works again once the skill is ready on its Skills card.")
-        return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="", skill_error=(
-            f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
-            f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
+        return _unavailable(cfg, "; ".join(blockers) or why, domain_refused=bool(skill and _work_copy(skill)[1]))
+    # Redaction and the settings identity follow the values this start will actually receive.
+    _env, granted, digest = _skill_env(root, skill, start=False)
     # The accepted declaration, not the saved row, decides the call lifetime: an update that adds browser_policy
     # is never launched unguarded from an older row.
     secrets = tuple(dict.fromkeys((*cfg.secret_values, *granted)))
     return dataclasses.replace(cfg, **launch, task_session=decl["task_session"], browser_policy=decl["browser_policy"],
                                skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
-                               secret_values=secrets)
+                               skill_installation=_installation(root, skill), secret_values=secrets)
 
 
 def _row(skill_name: str, decl: Dict[str, Any]) -> Dict[str, Any]:
@@ -515,5 +588,5 @@ def lifecycle_settled(skill_name: str = "", *, event_queue: Any = None, reason: 
         log.warning("MCP reconfiguration after a change of skill %r failed", skill_name, exc_info=True)
 
 
-__all__ = ["CONNECT_KEYS", "bind_config", "card_facts", "connect", "entry_problem", "lifecycle_settled",
+__all__ = ["CONNECT_KEYS", "bind_config", "card_facts", "connect", "entry_problem", "leased_stdio", "lifecycle_settled",
            "plan_connect", "preview_connect", "work_start"]

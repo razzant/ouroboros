@@ -57,7 +57,7 @@ def job_receipt_path(drive_root: pathlib.Path, job_id: str) -> pathlib.Path:
 
 
 def retain_job_receipt(drive_root: pathlib.Path, job: Dict[str, Any], *, issued_reuse: bool = False) -> None:
-    """Retain the wave pointer or the job's own result. Only its live tool invocation can issue a reuse."""
+    """Retain a tool's own result or its explicit issue of a reference to a reused wave."""
     if job.get("source") != "tool" or not all(job.get(k) for k in ("job_id", "task_id", "content_hash")):
         return
     if not job.get("finished_at") and not job.get("record_id"):
@@ -72,6 +72,24 @@ def retain_job_receipt(drive_root: pathlib.Path, job: Dict[str, Any], *, issued_
         # A checkpoint may be restored or replaced. It cannot mint or rewrite a recipient's grant.
         return None if previous.get("reuse_recipient") or previous == receipt else receipt
     update_json_locked(job_receipt_path(drive_root, job["job_id"]), keep, strict_existing_dict=True)
+
+
+def candidate_review_reference(ctx: Any, ledger: pathlib.Path, record: Dict[str, Any]) -> Dict[str, str]:
+    """A detached review's pointer, including the recipient receipt if reused across tasks. No live job exists."""
+    from ouroboros.tools.review_collection import continued_review_author
+
+    subject = record["subject"]
+    reference = {"record_id": record["record_id"], "content_hash": subject["tree_sha"]}
+    if not continued_review_author(ctx, record.get("task_id")):
+        task_id = str(getattr(ctx, "task_id", "") or "")
+        if not task_id:
+            raise ValueError("No task can own the review readback receipt")
+        identity = f"{record['record_id']}\0{task_id}"
+        receipt_id = "candidate-reuse-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        retain_job_receipt(ledger, {**reference, "job_id": receipt_id, "skill": subject["skill"],
+                                    "task_id": task_id, "source": "tool"}, issued_reuse=True)
+        reference["job_id"] = receipt_id
+    return reference
 
 
 def _ordinal(value: Any, default: int = 0) -> int:

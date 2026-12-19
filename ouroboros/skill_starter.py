@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 STARTER_SETTING = "OUROBOROS_STARTER_SKILLS"
 RESET_SELECTION_SETTING = "OUROBOROS_ONBOARDING_RESET_STARTERS"
 MARKER_FILENAME = "skill_starter.json"
-_RETRY_CODES = frozenset({"fetch_failed", "source_unread", "reset_changed", "landing_pending"})
+_RETRY_CODES = frozenset({"fetch_failed", "source_unread", "reset_changed", "landing_pending", "activation_unsettled"})
 # A marker in one of these states has its starter list behind it: a completed setup's ticks change nothing there.
 _LIST_RAN = frozenset({"done", "running", "pending", "upgrade"})
 _LOCK = threading.Lock()

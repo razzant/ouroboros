@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from typing import Any, Callable, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
@@ -640,9 +640,8 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None, wait: 
         if live_groups is not None:
             return live_groups.get(held["_ouroboros_pgid"])
         return process_group_has_live_members(held["_ouroboros_pgid"])
-    if held.get("_ouroboros_job") is None:
-        return None
-    return job_has_running_member(held["_ouroboros_job"])
+    job = held.get("_ouroboros_job")
+    return job_has_running_member(job) if job is not None else None
 
 
 def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None,
@@ -670,13 +669,14 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
             lambda left: retained_child_group(proc, wait=left), held, deadline):
         return False  # not measured empty, its other owner still there, or its release refused: kept, unsettled
     held["_ouroboros_tree_settled"] = True
-    if notify and stop_begun() and not _panic_requested:
-        with _start_settled:
-            _active_subprocesses.discard(proc)
+    if release := held.pop("_ouroboros_release_payload", None):
+        release()
+    wake_stop = notify and stop_begun() and not _panic_requested
+    with _start_settled if wake_stop else nullcontext():
+        _active_subprocesses.discard(proc)
+        if wake_stop:
             _record_quiet_frontier()
             _start_settled.notify_all()
-    else:
-        _active_subprocesses.discard(proc)
     return True
 
 

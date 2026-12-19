@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.config import get_auto_grant_enabled
 from ouroboros.review_ledger import ledger_root
 from ouroboros.review_price import skill_result_usage
+from ouroboros.skill_candidate import is_candidate_review
 from ouroboros.skill_loader import (
     SkillReviewState,
     auto_grant_if_enabled,
@@ -48,6 +50,43 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 
 SUBSTANTIVE_STATUSES = frozenset({STATUS_CLEAN, STATUS_WARNINGS, STATUS_BLOCKERS})
+SKILL_REVIEW_REFERENCE_SCHEMA = {
+    "type": "object", "required": ["content_hash"],
+    "properties": {key: {"type": "string"} for key in ("record_id", "content_hash", "job_id")},
+}
+CANDIDATE_REVIEW_REFERENCE_SCHEMA = {
+    **SKILL_REVIEW_REFERENCE_SCHEMA, "additionalProperties": False,
+    "required": ["record_id", "content_hash"],
+    "description": "Copy the returned candidate review reference. Optional job_id is for free readback only.",
+}
+
+
+def candidate_review_gap(record: dict | None) -> tuple[str, str]:
+    """Qualify replacement evidence, separately from the panel verdict and reading diagnostics."""
+    from ouroboros.review_ledger import row_verdict
+    from ouroboros.skill_candidate import CANDIDATE_CONTRACT
+
+    record = record or {}
+    subject = (record.get("subject") or {}).get("candidate")
+    if not isinstance(subject, dict) or subject.get("contract") != CANDIDATE_CONTRACT:
+        return "candidate_review_mismatch", (
+            "The review predates the current candidate brief; review the staged package again before activating.")
+    independent = [] if (record.get("panel") or {}).get("main_self_review") is not False else [
+        row for row in record.get("rows") or []
+        if not row.get("additional") and row_verdict(row) in {"PASS", "FAIL"}]
+    if (record.get("state") != "settled" or (record.get("verdict") or {}).get("aggregate") not in {"PASS", "FAIL"}
+            or not independent):
+        return "candidate_review_unavailable", "The candidate review has no settled independent verdict."
+    skill = (record.get("brief") or {}).get("skill") or {}
+    seats = (skill.get("delivery") or {}).get("seats") or {}
+    for row in independent:
+        delivery = seats.get(row.get("seat_id")) or {}
+        if delivery.get("form") == "inline" or (
+                delivery.get("form") == "sources" and delivery.get("retrieval_available") is True):
+            return "", ""
+    return "candidate_review_payload_unavailable", (
+        "No responding independent reviewer was given the full skill brief's payload or a working retrieval path. "
+        "The recorded verdict stands; review with a seat that can receive the package before activating.")
 
 
 @dataclass
@@ -97,6 +136,8 @@ class SkillReviewOutcome:
     continuation_unavailable: List[Dict[str, Any]] = field(default_factory=list)
     # A continuation job's own successor operations (``None``: a whole wave); its job names only their executors.
     own_operations: Optional[List[str]] = None
+    # For projection after the panel releases its lane, including a stopped seat's continuation.
+    installed_subject: Optional[dict] = field(default=None, repr=False, compare=False)
 
 
 def _apply_auto_grant_outcome(outcome: SkillReviewOutcome, skill: Any, auto_grant: Any) -> None:
@@ -119,6 +160,7 @@ def _run_deterministic_preflight(
     *,
     persist: bool,
     binding: ResolvedResourceBinding | None = None,
+    staged: bool = False,
 ) -> Optional[SkillReviewOutcome]:
     """Run deterministic checks before spending panel review tokens.
 
@@ -132,7 +174,7 @@ def _run_deterministic_preflight(
     try:
         from ouroboros.tools.skill_preflight import _handle_skill_preflight
         preflight_raw = _handle_skill_preflight(
-            ctx, skill=skill.name, _resolved_binding=binding,
+            ctx, skill=skill.name, _resolved_binding=binding, **({"_loaded": skill} if staged else {}),
         )
         preflight = json.loads(preflight_raw)
     except Exception as exc:
@@ -305,7 +347,9 @@ def skill_review_usage_root(ctx: Any, drive_root: Any) -> Any:
 def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, rebuttal_sha: str, usage_root: Any = None,
                          custody_root: Any = None) -> SkillReviewOutcome:
     """One wave result (``review_change.review_result``) → the gate's outcome (``tools/review_skill.outcome_status``)."""
-    from ouroboros.tools.review_skill import legacy_actor_records, outcome_status, reviewer_access_refusal, reviewer_models, seat_facts
+    from ouroboros.tools.review_skill import (
+        SKILL_ROOT_KIND, legacy_actor_records, outcome_status, reviewer_access_refusal, reviewer_models, seat_facts,
+    )
 
     status, findings, error = outcome_status(result)
     refusal = result.get("dispatch_refusal") or {}
@@ -318,7 +362,9 @@ def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, re
         refusal_code = "LEGACY_BLOCKED"
     prompt_chars = result.get("prompt_chars") or max((seat["brief_chars"] for seat in seats), default=0)
     continued = (result.get("continuation") or {}).get("continued")
+    reviewed = result.get("subject") or {}
     return SkillReviewOutcome(
+        installed_subject=reviewed if reviewed.get("root_kind") == SKILL_ROOT_KIND else None,
         skill_name=skill.name, status=status, findings=findings, reviewer_models=reviewer_models(result),
         content_hash=subject.tree_sha, prompt_chars=prompt_chars, total_usd=progress.get("total_usd"), progress=progress,
         total_tokens=progress.get("total_tokens"), raw_actor_records=legacy_actor_records(result), error=error,
@@ -336,7 +382,7 @@ def _outcome_from_result(skill: Any, subject: Any, result: Dict[str, Any], *, re
 
 def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebuttal: str = "",
                  _resolved_binding: ResolvedResourceBinding | None = None,
-                 reviewers: Optional[List[str]] = None, reason: str = "") -> SkillReviewOutcome:
+                 reviewers: Optional[List[str]] = None, reason: str = "", _candidate=None) -> SkillReviewOutcome:
     """Admit one skill payload: preflight, admission, then the one review wave; persist its projection."""
     from ouroboros.body_candidate import serving_repo_dir_for
     from ouroboros.reviewer_slot_config import PanelCompositionError
@@ -347,13 +393,17 @@ def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebu
     from ouroboros.tools.review_skill import skill_subject
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
-    try:
-        binding = _resolved_binding or build_resolved_resource_binding(
-            ctx, root="skill_payload", operation="review", path=".", skill_name=skill_name)
-    except Exception as exc:
-        return unsent_review_outcome(skill_name, str(exc))
-    drive_root = binding.state_drive_root
-    skill = load_bound_skill(binding)
+    binding = None
+    if _candidate is not None:
+        drive_root, skill, persist = _candidate.drive, _candidate.skill, False
+    else:
+        try:
+            binding = _resolved_binding or build_resolved_resource_binding(
+                ctx, root="skill_payload", operation="review", path=".", skill_name=skill_name)
+        except Exception as exc:
+            return unsent_review_outcome(skill_name, str(exc))
+        drive_root = binding.state_drive_root
+        skill = load_bound_skill(binding)
     if skill is None:
         return unsent_review_outcome(skill_name, f"Skill {skill_name!r} not found")
     if skill.load_error:
@@ -371,7 +421,11 @@ def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebu
         return unsent_review_outcome(skill_name, str(exc), content_hash=content_hash, code="TOOL_ARG_ERROR")
     except ValueError as exc:  # an invalid pool is the wave's own typed configuration refusal
         return unsent_review_outcome(skill.name, f"invalid review pool configuration blocks skill review: {exc}", content_hash=content_hash)
-    preflight = _run_deterministic_preflight(ctx, drive_root, skill, content_hash, persist=persist, binding=binding)
+    if _candidate is not None and panel is not None and panel.facts.get("main_self_review"):
+        return unsent_review_outcome(skill_name, "A replacement review needs an independent reviewer.",
+                                     content_hash=content_hash, code="TOOL_ARG_ERROR")
+    preflight = _run_deterministic_preflight(ctx, drive_root, skill, content_hash, persist=persist, binding=binding,
+                                           staged=_candidate is not None)
     try:
         current_hash = compute_content_hash(skill.skill_dir, manifest_entry=skill.manifest.entry,
                                             manifest_scripts=skill.manifest.scripts)
@@ -386,7 +440,9 @@ def review_skill(ctx: Any, skill_name: str, *, persist: bool = True, review_rebu
     if admission is not None:
         return admission
     try:
-        subject = skill_subject(ctx, skill, content_hash, drive_root=drive_root, governance_root=serving_repo_dir_for(ctx))
+        subject = skill_subject(ctx, skill, content_hash, governance_root=serving_repo_dir_for(ctx),
+                                drive_root=drive_root,
+                                **({"candidate": _candidate} if _candidate is not None else {}))
         # The panel reads the frozen copy bound to content_hash and mutates no skill state, so other
         # lifecycle work runs meanwhile; the lane is back before anything below persists. Every send of the
         # wave names this skill (its attempt, its llm_usage row, a session seat's start custody a late
@@ -437,12 +493,11 @@ def await_skill_review_record(ctx: Any, outcome: SkillReviewOutcome, still_owned
 
 def project_settled_skill_review(ctx, skill, drive_root, record, pending, job_id):
     """Land the paid record under the same lifecycle guard as a synchronous verdict."""
-    from copy import copy
     from types import SimpleNamespace
     from ouroboros.tools.review_change import review_result
 
     digest = (record.get("subject") or {}).get("tree_sha")
-    if (record.get("surface") != "skill" or (record.get("subject") or {}).get("skill") != skill.name
+    if (is_candidate_review(record) or record.get("surface") != "skill" or (record.get("subject") or {}).get("skill") != skill.name
             or record.get("record_id") != pending.record_id or digest != pending.content_hash):
         raise RuntimeError("The settled record does not identify this job's skill and revision.")
     delivery = ((record.get("brief") or {}).get("skill") or {}).get("delivery") or {}
@@ -483,7 +538,7 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
         skill = load_bound_skill(binding)
         record = load_record(ledger_root(ctx), record_id) if record_id else None
         subject = (record or {}).get("subject") or {}
-        if skill is None or not record or record.get("surface") != "skill" or subject.get("skill") != skill.name \
+        if skill is None or not record or is_candidate_review(record) or record.get("surface") != "skill" or subject.get("skill") != skill.name \
                 or not content_hash or subject.get("tree_sha") != content_hash:
             raise ValueError("review_reference does not name this skill's review record at that content hash")
         if record.get("task_id") != str(ctx.task_id):
@@ -512,6 +567,7 @@ def continue_skill_review(ctx: Any, skill_name: str, *, reference: Any, continue
                                   error=str(exc), dispatch_refusal_code="TOOL_ARG_ERROR")
     outcome = _outcome_from_result(skill, frozen, result, rebuttal_sha="", custody_root=ledger_root(ctx),
                                    usage_root=skill_review_usage_root(ctx, binding.state_drive_root))
+    outcome.installed_subject = subject  # the stopped seat reviewed the original inventory, not today's freeze
     if not outcome.pending:
         _persist_projection(ctx, skill, binding.state_drive_root, outcome)
     return outcome
@@ -525,7 +581,20 @@ def publish_skill_review_refusal(ctx: Any, code: str, text: str) -> str:
     return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code, text=text))
 
 
-def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: str) -> str:
+def _reviewed_inventory_hash(skill, subject):
+    """A release hash alone misses changed executable bits, empty directories and install notes."""
+    from ouroboros.skill_identity import is_per_install_note, payload_bucket
+    from ouroboros.skill_review_packs import installed_review_digest
+
+    bucket = payload_bucket(skill.skill_dir)
+    if (subject.get("bucket") != bucket or not isinstance(subject.get("payload_layout"), dict)
+            or not isinstance(subject.get("files"), dict)):
+        return ""  # older records are readable, but lack the layout needed to replace a newer verdict
+    notes = {path: digest for path, digest in subject["files"].items() if is_per_install_note(path, bucket)}
+    return installed_review_digest(skill.skill_dir, skill, subject["payload_layout"], notes)
+
+
+def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: str, subject: dict) -> str:
     """Sample the current files once, after any collection ends, to annotate an already qualified record.
     The sample grants nothing on those files."""
     from ouroboros.skill_loader import SkillPayloadUnreadable
@@ -536,6 +605,11 @@ def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: 
             binding = build_resolved_resource_binding(
                 ctx, root="skill_payload", operation="review", path=".", skill_name=binding.skill_name)
         installed = load_bound_skill(binding)
+        if installed is not None and installed.content_hash == digest:
+            if "payload_layout" not in subject:
+                return "The release hash matches; the earlier review did not record its layout."
+            if _reviewed_inventory_hash(installed, subject) != digest:
+                return "The installed files differ in layout, install notes or contents."
     except MissingSkillPayload:
         return "The skill is no longer installed."
     except (ValueError, OSError, SkillPayloadUnreadable):
@@ -592,6 +666,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             f"The reference does not identify a readable review of {name!r} at this hash. Check its record_id and content_hash.")))
     saved = record
+    candidate = is_candidate_review(record)
     if rejoin and own_record and record.get("state") == "pending":
         import os
         import time
@@ -669,9 +744,13 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
     result.update(total_tokens=progress.get("total_tokens"), wave_cost={"usd": progress.get("priced_usd") if usd is None else usd, "unknown": usd is None},
                   skill_review_reference={"record_id": record_id, "content_hash": digest,
                                           **({"job_id": job_id} if job_id else {})})
+    if candidate:
+        code, reason = candidate_review_gap(record)
+        result["candidate_review_evidence"] = {"eligible": not code, **({"code": code, "message": reason} if code else {})}
     if progress and record.get("state") != "settled":
         result["progress"] = progress
-    installed = _installed_review_files(ctx, binding, digest)
+    installed = ("Candidate review only; use a separate activation for an exact replacement." if candidate
+                 else _installed_review_files(ctx, binding, digest, subject))
     code, reason, _ = reviewer_access_refusal(result)
     recovery = f" {reason}" if code else ""
     text = (f"Recorded skill review read at $0 (record {record_id}, skill {name!r}, content hash {digest[:12]}): "
@@ -680,6 +759,103 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
     if code:
         text = publish_skill_review_refusal(ctx, code, text)
     return publish_delivery(ctx, text, record, rendered_rows=result.get("rows") or []) if durable else text
+
+
+def skill_review_reference_only(*, review_reference=None, continue_seats=None, author_disposition="",
+                                author_rationale="", review_rebuttal=None, reviewers=None, reason=None,
+                                candidate=None, **_args) -> bool:
+    """Classify the call before either selecting files or reading a record."""
+    from ouroboros.tools.tool_resolution import BindingRefused
+    from ouroboros.tools.tool_result import ToolResult
+
+    finishing = bool(str(author_disposition or "").strip() or str(author_rationale or "").strip())
+    error = ""
+    if candidate is not None and (review_reference is not None or continue_seats is not None or finishing):
+        error = "Review a staged candidate separately. Read its review_reference without a candidate or author finish."
+    elif (review_reference is not None or continue_seats is not None) and (
+            review_rebuttal is not None or reviewers is not None or reason is not None):
+        error = ("To read the recorded review at $0, pass review_reference alone with the skill name. "
+                 "To request a new review with review_rebuttal, reviewers or reason, omit review_reference.")
+    if error:
+        raise BindingRefused(ToolResult(status="error", code="TOOL_ARG_ERROR", text=error))
+    return review_reference is not None and continue_seats is None and not finishing
+
+
+def bind_skill_review(ctx, args, *, bind):
+    from ouroboros.skill_candidate import bind_candidate_source
+    from ouroboros.skill_source_install import SkillInstallError
+    from ouroboros.tools.tool_resolution import BindingRefused
+    from ouroboros.tools.tool_result import ToolResult
+
+    reference_only = skill_review_reference_only(**args)
+    if "candidate" not in args:
+        return bind(ctx, root="skill_payload", operation="review", path=".", skill_name=str(args.get("skill") or ""),
+                    review_reference_only=reference_only)
+    try:
+        return bind_candidate_source(ctx, args["candidate"])
+    except SkillInstallError as exc:
+        code, status = ("ACCESS_BLOCKED", "blocked") if exc.code == "candidate_access" else ("TOOL_ARG_ERROR", "error")
+        raise BindingRefused(ToolResult(status=status, code=code, text=f"{exc.code}: {exc}")) from exc
+
+
+def review_candidate_tool(ctx, name, candidate, *, source_binding=None, reviewers=None, reason="", review_rebuttal=""):
+    """The detached review response contains a normal wave receipt and a replacement preview."""
+    from ouroboros import review_pause
+    from ouroboros.skill_candidate import prepare_candidate
+    from ouroboros.skill_dependencies import manual_install_specs_for_skill, payload_declared_install_specs
+    from ouroboros.skill_grant_follow import requested_core_setting_keys, requested_skill_permissions
+    from ouroboros.skill_source_install import SkillInstallError
+    from ouroboros.tools.commit_gate import resolve_root_task_id
+
+    try:
+        with prepare_candidate(ctx, name, candidate, _source_binding=source_binding) as staged:
+            review_ctx = copy(ctx)
+            root = resolve_root_task_id(ctx)
+            if not root:
+                raise SkillInstallError("candidate_access", "Candidate review requires a recorded root task.")
+            review_ctx._skill_review_group_id = f"task:{root}:{name}"
+            review_ctx._skill_review_source = "candidate"
+            review_ctx._left_review_wait = None
+            with review_pause.receptive_author(review_pause.receptive_binding(review_ctx, report_running=True)):
+                outcome = review_skill(review_ctx, name, _candidate=staged, reviewers=reviewers, reason=reason or "",
+                                       review_rebuttal=review_rebuttal)
+            ctx._left_review_wait = review_ctx._left_review_wait
+            manifest = staged.skill.manifest
+            manual, warnings = manual_install_specs_for_skill(staged.skill)
+            preview = {"base_hash": staged.base_hash, "content_hash": staged.skill.content_hash, "bucket": staged.bucket,
+                       "permissions": list(manifest.permissions or []),
+                       "permission_grants_requested": requested_skill_permissions(manifest.permissions, manifest.subscribe_events),
+                       "keys_requested": requested_core_setting_keys(manifest.env_from_settings),
+                       "automatic_dependencies": payload_declared_install_specs(staged.skill),
+                       "manual_dependencies": manual, "dependency_warnings": warnings,
+                       # Even an identical release replaces the installation that owns form grants and dependencies.
+                       "possible_grant_or_dependency_downtime": bool(staged.installed.enabled)}
+    except SkillInstallError as exc:
+        code = "ACCESS_BLOCKED" if exc.code == "candidate_access" else "TOOL_ARG_ERROR"
+        return publish_skill_review_refusal(ctx, code, f"{exc.code}: {exc}")
+    text = render_skill_review_block(outcome, detached=True) + (
+        "\n\nThe installed skill was left in place. Replacement preview: " + json.dumps(preview, ensure_ascii=False, sort_keys=True))
+    if outcome.record_id:
+        from ouroboros.review_ledger import load_record
+        from ouroboros.skill_review_history import candidate_review_reference
+
+        ledger = ledger_root(ctx)
+        try:
+            record = load_record(ledger, outcome.record_id)
+            if not record:
+                raise ValueError("the wave has no durable record yet")
+            reference = candidate_review_reference(ctx, ledger, record)
+        except (OSError, ValueError) as exc:
+            reference = None
+            text += f"\n\nThe review reference could not be kept: {exc}."
+        if reference:
+            text += "\n\nReview reference: " + json.dumps(reference, sort_keys=True)
+            text += "\nRead this review at $0 with the review_reference alone. "
+            text += candidate_review_gap(record)[1] or (
+                "To request replacement separately, call skill_update(mode='activate') with the same candidate and reference.")
+    if outcome.dispatch_refusal_code:
+        return publish_skill_review_refusal(ctx, outcome.dispatch_refusal_code, text)
+    return text
 
 
 def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome: SkillReviewOutcome) -> None:
@@ -693,14 +869,17 @@ def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome:
     from ouroboros.skill_loader import SkillPayloadUnreadable
 
     try:
-        current_hash = compute_content_hash(skill.skill_dir, manifest_entry=skill.manifest.entry,
-                                            manifest_scripts=skill.manifest.scripts)
-    except (OSError, SkillPayloadUnreadable):
+        if outcome.installed_subject is not None:
+            current_hash = _reviewed_inventory_hash(skill, outcome.installed_subject)
+        else:  # activation checked the candidate's separate layout and ownership before this projection
+            current_hash = compute_content_hash(skill.skill_dir, manifest_entry=skill.manifest.entry,
+                                                manifest_scripts=skill.manifest.scripts)
+    except (OSError, ValueError, SkillPayloadUnreadable):
         current_hash = ""
     if current_hash != outcome.content_hash:
         outcome.status = STATUS_PENDING
         outcome.error = ("review outcome was not persisted because the skill payload changed while the review ran; "
-                         "review the current bytes")
+                         "review the current files and layout")
         return
     if getattr(ctx, "_skill_review_lifecycle_guard", False):
         from ouroboros.skill_review_runner import _can_persist_review_outcome

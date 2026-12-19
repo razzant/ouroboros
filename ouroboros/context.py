@@ -1090,7 +1090,7 @@ def _capture_context_core(
     shown_readers = ("identity",) if stable_memory else ()  # what B names by role: Runtime ``canonical_readers``
     from ouroboros.skill_catalogue import always_in_context_section, discover_context_skills
     skills = [] if declared else timed("installed_skills", discover_context_skills, canonical_root)  # and the catalog below
-    if always_on := always_in_context_section(skills or []):  # a failure (empty, or None) is no skills here
+    if always_on := always_in_context_section(skills or [], canonical_root):  # a failure (empty, or None) is no skills here
         semi_stable_parts.append(HostSection("always_on_skills", always_on))  # skills the request carries (max_room_fact)
     from ouroboros.safety_config import owner_rules_section, organization_rules_section, _owner_rules
     if budget_capture is None:
@@ -1178,15 +1178,15 @@ def _capture_context_core(
     if installed_skills:
         dynamic_parts.append(installed_skills)
     if budget_capture is not None:
-        from ouroboros.skill_catalogue import SkillDiscoveryFailure
+        from ouroboros.skill_catalogue import SkillDiscoveryFailure, select_context_skills
 
         if isinstance(skills, SkillDiscoveryFailure) or getattr(skills, "gaps", ()):
             raise OSError("Skill catalogue is not readable")
-        baseline_skills = [skill for skill in skills if skill.name in budget_capture["baseline_names"]]
+        baseline_skills = select_context_skills(skills, budget_capture["baseline_names"])
         budget_capture["baseline_skills"] = _build_installed_skills_section(context_env, skills=baseline_skills,
                                                                            include_available_sources=can_search_skills)
         budget_capture["baseline_instructions"] = always_in_context_section(
-            [skill for skill in baseline_skills if skill.name == "anti-slop"])
+            select_context_skills(baseline_skills, {"anti-slop"}), canonical_root)
     dynamic_parts.extend([
         *([] if declared else [labelled_section(_drive_state_section(context_env),
                                                 lambda text: snapshot_labelled(text, captured_at))]),

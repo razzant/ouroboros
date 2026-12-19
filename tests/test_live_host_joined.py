@@ -182,7 +182,7 @@ def test_feature_renewal_joins_cancelled_real_mailbox(monkeypatch, tmp_path):
 @pytest.mark.parametrize('handler_fails', [False, True])
 def test_extension_cancellation_drains_the_call_and_preserves_the_primary_outcome(
         monkeypatch, cancel_stage, handler_fails):
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
 
     from ouroboros import call_peers, live_conversation
     from ouroboros import extension_registry_state as registry
@@ -193,6 +193,7 @@ def test_extension_cancellation_drains_the_call_and_preserves_the_primary_outcom
     turn = object.__new__(live_conversation.LiveConversationTurn)
     turn.spec = SimpleNamespace(call_id='synthetic', chat_id=1, opened_by='owner')
     turn.config = None
+    turn._provider_publication = {}
     turn._lock, turn._closed = threading.Lock(), False
     turn.publish = lambda event: events.append(event['type'])
     ctx = SimpleNamespace(task_id='synthetic', is_direct_chat=True)
@@ -243,6 +244,7 @@ def test_extension_cancellation_drains_the_call_and_preserves_the_primary_outcom
     monkeypatch.setattr(call_peers, 'get_hub', lambda _: hub)
     monkeypatch.setattr(call_peers, 'close_hub', lambda *_, **_kwargs: events.append('hub closed'))
     monkeypatch.setattr(registry, 'extension_work_scope', scope)
+    monkeypatch.setattr(registry, 'live_call_work_lease', lambda *_: nullcontext())
     monkeypatch.setattr(workers, 'get_direct_chat_agent', lambda _: actor)
 
     _, terminal, _ = turn.run(ctx, [], [], task={'origin_message_ref': {'synthetic': True}}, initial_effort='')

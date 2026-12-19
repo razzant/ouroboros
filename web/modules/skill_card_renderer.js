@@ -663,16 +663,11 @@ export function renderReviewFindingsList(skill) {
     return `<ul>${rows}</ul>`;
 }
 
-// What the review block shows, as one key: while it holds, a re-read keeps the block (its open
-// disclosures and a findings list built on open); a new run, verdict or findings set replaces it.
-function reviewBlockKey(skill) {
-    const review = skill.skill_review && typeof skill.skill_review === 'object' ? skill.skill_review : {};
-    const history = Array.isArray(review.history) ? review.history : [];
-    const current = review.current && Object.keys(review.current).length ? review.current : history[history.length - 1] || {};
-    const text = JSON.stringify([current.job_id || '', current.content_hash || '', current.lifecycle_status || current.job_status || current.status || '',
-        current.review_status || '', current.terminal_reason || '', history.length, review.history_omitted ?? '',
-        Array.isArray(skill.review_findings) ? skill.review_findings.length : 0, skill.content_hash || '']);
-    let hash = 5381;  // a short attribute, never the recorded words themselves
+// Keep the history and summary while their rendered words hold. Only a previously opened list
+// needs its own comparison; findings can change without a change in job, hash or count.
+function reviewBlockKey(shown) {
+    const text = `${shown.length}\0${shown}`;
+    let hash = 5381;
     for (let index = 0; index < text.length; index += 1) hash = ((hash << 5) + hash + text.charCodeAt(index)) | 0;
     return (hash >>> 0).toString(36);
 }
@@ -732,7 +727,10 @@ function reviewHistory(skill) {
     const omitted = Number(review.history_omitted);
     const historyLabel = Number.isFinite(omitted) && omitted > 0 ? `${history.length} of ${history.length + omitted}` : `${history.length}`;
     const currentOutcome = reviewRunOutcome(current);
-    return `<div class="skills-review-current">${escapeHtml(reviewRunTitle(current))} · ${escapeHtml(currentOutcome.label)}</div>${reviewReasonRow(currentOutcome.reason)}
+    // A local replacement can have the same file hashes and a different verdict. These are in-place jobs only.
+    const source = earlierReviewFiles(skill, current) ? 'Earlier files' : 'Last in-place review';
+    const currentTitle = `${source} · ${reviewRunTitle(current)}`;
+    return `<div class="skills-review-current">${escapeHtml(currentTitle)} · ${escapeHtml(currentOutcome.label)}</div>${reviewReasonRow(currentOutcome.reason)}
         ${rows ? `<details class="ui-disclosure skills-review-history ui-rich-content"><summary>Review history (${historyLabel})</summary><ol>${rows}</ol></details>` : ''}`;
 }
 
@@ -1055,12 +1053,13 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
         skill.lifecycle_status === 'failed' && skill.lifecycle_error && !skill.lifecycle_virtual ? `<div class="skills-load-error">${escapeHtml(skill.lifecycle_error)}</div>` : '',
         skill.health_regressed ? `<div class="skills-load-error">Regression: was live at ${escapeHtml(String((skill.last_known_good || {}).version || '?'))} (${escapeHtml(String((skill.last_known_good || {}).sha || '').slice(0, 12))}); broken after a code update.</div>` : '',
     ].join('');
+    const reviewBody = `${reviewHistory(skill)}${reviewFindings(skill)}`;
     // Details: independently updated facts and the review block (kept while its key holds).
     // Its first row holds the whole purpose once the two lines on the card are measured to cut it (foldInstalledPurposes).
     const details = skill.lifecycle_virtual ? '' : `<details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
             <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"></span></div>
             <div class="skills-details-facts" data-skill-detail-review>${detailRow('Review', `${escapeHtml(reviewSentence(skill))} ${statusBadge(runsOver(skill) === 'no_review_verdict' ? '' : skill.review_status, skill.review_gate, skill.review_profile)}`)}</div>
-            <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(skill))}">${reviewHistory(skill)}${reviewFindings(skill)}</div>
+            <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(reviewBody))}">${reviewBody}</div>
             <div class="skills-details-overflow" data-skill-detail-overflow>${(model.overflow || []).join('')}</div>
             ${contributionVisibilityHtml(skill, options)}
             <div class="skills-details-facts" data-skill-detail-facts>
@@ -1192,6 +1191,14 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
     if (block && nextBlock && block.dataset.reviewKey !== nextBlock.dataset.reviewKey) {
         block.dataset.reviewKey = nextBlock.dataset.reviewKey;
         block.innerHTML = nextBlock.innerHTML;
+    } else if (block && nextBlock) {
+        const built = block.querySelector('[data-skill-findings]')?.children[1];
+        if (built) {
+            const template = card.ownerDocument.createElement('template');
+            template.innerHTML = renderReviewFindingsList(skill);
+            const fresh = template.content.firstElementChild;
+            if (!built.isEqualNode(fresh)) built.replaceWith(fresh);
+        }
     }
     const control = card.querySelector('.skills-toggle');
     if (control && control.dataset.skillPending !== 'true') {

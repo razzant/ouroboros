@@ -243,7 +243,7 @@ def test_builtin_from_review_row_keeps_recorded_self_check(tmp_path, monkeypatch
 @pytest.fixture
 def registry_release(tmp_path, monkeypatch):
     from ouroboros.marketplace.clawhub import ClawHubSkillSummary
-    from tests.test_marketplace_api import _patch_clawhub_install_pipeline
+    from tests._clawhub_install import _patch_clawhub_install_pipeline
 
     drive = tmp_path / "data"
     row = {"id": "clawhub", "name": "ClawHub", "kind": "registry", "trust": "review", "confirmed": True}
