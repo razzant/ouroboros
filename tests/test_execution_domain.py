@@ -1517,7 +1517,7 @@ def test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_ex
     async def no_process(*_args):
         yield None
 
-    async def task_start():  # a task session's start: prepared under the skill's lease, never spawned
+    async def task_start():  # enter the task session's transport without spawning a process
         transport = mcp_client._transport_factory(manager.server_config("demo_mcp"), {scope: "1"})
         assert seen == []  # constructing the transport must not prepare a launch before entering the lease
         async with transport:
