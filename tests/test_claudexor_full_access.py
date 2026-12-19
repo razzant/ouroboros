@@ -1,4 +1,5 @@
-"""The existing trust HTTP surface grants only an absent caller-authorized scope."""
+"""The existing trust HTTP surface grants only an absent caller-authorized scope; where the scoped answer names its
+``source`` a delegated run's own temporary scope is only read (``temporary=True``)."""
 import json
 from urllib.parse import quote
 
@@ -164,3 +165,77 @@ def test_daemon_refusal_survives_without_a_retry_or_grant(gateway):
     assert refused.value.code == "trust_full_access_required"
     assert refused.value.status_code == 403
     assert len(requests) == 1
+
+
+# --- a delegated run's own temporary scope (``temporary=True``): one scoped read, never a grant or a list ------------
+
+@pytest.mark.parametrize("version", ["5.1.0", "6.4.0", "10.0.0"])
+def test_a_temporary_scope_is_only_read_where_the_answer_names_its_source(gateway, version):
+    instance, replies, requests = gateway
+    instance._engine_version = version
+    absent, granted = state(source="default"), state(True, source="file")
+    replies.extend([{"entries": [absent]}, {"entries": [granted]}])
+    assert instance.trust_source_named is True
+    assert instance.ensure_full_access(ROOT, temporary=True) == absent  # the read as it is, never a pretend grant
+    assert instance.ensure_full_access(ROOT, temporary=True) == granted  # an owner's written grant is kept as read
+    assert [request.method for request in requests] == ["GET", "GET"]
+    assert [request.url.params["repoRoot"] for request in requests] == [ROOT, ROOT]
+
+
+def test_a_written_denial_on_a_temporary_scope_still_refuses_after_one_read(gateway):
+    instance, replies, requests = gateway
+    instance._engine_version = "5.1.0"
+    replies.append({"entries": [state(source="file")]})
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        instance.ensure_full_access(ROOT, temporary=True)
+    assert (refused.value.code, refused.value.status_code) == ("trust_full_access_required", 403)
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("entry", [
+    state(True, source="default"), state(), state(source="other"), state(source=""), state(True, source=None),
+], ids=["default-but-allowed", "unnamed", "unknown", "empty", "null-but-allowed"])
+def test_a_temporary_scope_without_a_consistent_source_grants_lists_and_writes_nothing(gateway, entry):
+    instance, replies, requests = gateway
+    instance._engine_version = "6.4.0"
+    replies.append({"entries": [entry]})
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        instance.ensure_full_access(ROOT, temporary=True)
+    assert refused.value.code == "malformed_response"
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"entries": []}, {"entries": [state(source="default"), state(source="default")]}, {"rows": []},
+    {"entries": [state(source="default", repoRoot="/other")]}, {"entries": [state(source="default", repoRoot=None)]},
+    {"entries": [{"repoRoot": ROOT, "source": "default"}]},
+], ids=["none", "two", "no-entries", "another-root", "no-root", "no-state"])
+def test_a_temporary_scope_read_must_name_this_root_alone(gateway, reply):
+    instance, replies, requests = gateway
+    instance._engine_version = "6.4.0"
+    replies.append(reply)
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        instance.ensure_full_access(ROOT, temporary=True)
+    assert refused.value.code == "malformed_response"
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("version", ["", "4.9.9", "5.0.9", "5.1.0-rc.1", "v5.1.0", "5.1", "garbage"])
+def test_an_engine_that_may_not_name_its_source_keeps_the_grant(gateway, version):
+    instance, replies, requests = gateway
+    instance._engine_version = version
+    granted = state(True)
+    replies.extend([{"entries": [state()]}, {"entries": []}, granted])
+    assert instance.trust_source_named is False
+    assert instance.ensure_full_access(ROOT, temporary=True) == granted
+    assert [request.method for request in requests] == ["GET", "GET", "POST"]
+    assert json.loads(requests[2].content) == {"repoRoot": ROOT, "allowFullAccess": True}
+
+
+def test_an_ordinary_scope_on_a_source_naming_engine_keeps_its_grant(gateway):
+    instance, replies, requests = gateway
+    instance._engine_version = "6.4.0"
+    granted = state(True, source="file")
+    replies.extend([{"entries": [state(source="default")]}, granted])
+    assert instance.ensure_full_access(ROOT) == granted
+    assert [request.method for request in requests] == ["GET", "POST"]

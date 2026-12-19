@@ -13,6 +13,10 @@ from ouroboros.helper_receipt import service_gap_fact
 
 log = logging.getLogger(__name__)
 
+# A returned actor whose own request has no bound run. Collection may look up its original key;
+# replay only where authorized (see review_pause._settle_left_record for pending seats).
+START_UNBOUND = "start_unbound"
+
 
 def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
                       observed: Any = None, incomplete: bool = False, credit_selected: bool = False,

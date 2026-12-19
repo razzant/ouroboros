@@ -280,8 +280,8 @@ def test_a_staged_start_sends_the_private_copy_and_its_inputs_and_the_result_com
     assert (reference / "references" / "look.md").read_text() == "judge by eye"
     assert f"read {skill / 'SKILL.md'}" in body["instructions"]  # a reference is mapped, never rewritten in prose
     assert f"{skill} -> {reference}" in body["instructions"] and f"{copy} -> {work}" in body["instructions"]
-    trust = [call for call in host.state["calls"] if call["path"] == "/v2/trust" and call["method"] == "POST"]
-    assert trust and trust[0]["body"]["repoRoot"] == str(work)  # the grant is the staged copy's, never a local root
+    trust = [(call["method"], call["query"]) for call in host.state["calls"] if call["path"] == "/v2/trust"]
+    assert trust == [("GET", {"repoRoot": [str(work)]})]  # its own trust is read, never written (claudexor#772)
     uploads = len([call for call in host.ssh_calls() if "tar -xf" in " ".join(call["command"])])
     replay = remote_engines.gateway("vps")
     with pytest.raises(ClaudexorUnavailable) as again:  # a start once sent is looked for, never sent again
@@ -491,19 +491,28 @@ def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(
     copy = _local_copy(tmp_path)
     brief = tmp_path / "local" / "brief.md"
     brief.write_text("the owner's brief")
-    request = {"prompt": f"Work in {copy}", "instructions": f"Root {copy}; brief {brief}.",
+    request = {"prompt": f"Work in {copy}", "instructions": f"Root {copy}; brief {brief}.", "access": "full",
                "scope": {"kind": "project", "root": str(copy), "ephemeral": True},
-               "execution": {"isolation": "live", "workspaceKind": "directory",
+               "execution": {"isolation": "live", "delegated": True, "workspaceKind": "directory",
                              "workspaceRoot": str(copy), "auxiliaryWritableRoots": ["/x"]},
                "_host_inputs": [str(brief)]}
+    plain = tmp_path / "local" / "plain"  # a folder (not a Git project) an investigation's copy is made from
+    plain.mkdir()
+    (plain / "notes.txt").write_text("plain notes\n")
     client = remote_engines.gateway("vps")
-    client.engine_ref = {**client.engine_ref, "workspace": str(host.workspace / "app")}
+    declared = {**client.engine_ref, "workspace": str(host.workspace / "app")}
+    client.engine_ref = declared
     try:
         with prepare_review_transfer(client, {**request, "_result_source": {"neutral": False}}, "inv-ws", {}) as transfer:
             assert transfer is None  # A declared/live start still uses the direct workspace's transfer path.
             client.start_run(request, idempotency_key="inv-ws")
         client.start_run({**request, "continueFrom": "run-remote-1"}, idempotency_key="inv-ws-next")
-        client.engine_ref = {**client.engine_ref, "workspace": "/srv/undeclared"}
+        client.engine_ref = {key: value for key, value in declared.items() if key != "workspace"}  # this start only
+        client.start_run({"prompt": "p", "instructions": "i", "access": "full", "_evidence_copy": True,
+                          "scope": {"kind": "project", "root": str(plain)}, "execution": {
+                              "isolation": "envelope", "delegated": True, "workspaceKind": "directory",
+                              "scopePaths": ["."]}}, idempotency_key="inv-plain")
+        client.engine_ref = {**declared, "workspace": "/srv/undeclared"}
         with pytest.raises(ClaudexorUnavailable) as undeclared:
             client.start_run(request, idempotency_key="inv-ws-2")
     finally:
@@ -515,6 +524,18 @@ def test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects(
     assert body["execution"]["workspaceRoot"] == target and "auxiliaryWritableRoots" not in body["execution"]
     sent = host.remote_root / "inv-ws" / "inputs" / "0" / "brief.md"
     assert sent.read_text() == "the owner's brief" and str(sent) in body["instructions"]
+    trust = [(call["method"], call["query"], call["body"]) for call in host.state["calls"]
+             if call["path"] == "/v2/trust"]
+    grant = [("GET", {"repoRoot": [target]}, None), ("POST", {}, {"repoRoot": target, "allowFullAccess": True})]
+    work = host.remote_root / "inv-plain" / "work"  # the plain folder's copy, staged for this run alone
+    # The folder there keeps its grant though its inputs were staged; that copy's trust is only read (claudexor#772).
+    assert trust == [*grant, *grant, ("GET", {"repoRoot": [str(work)]}, None)]
+    posted = next(call["body"] for call in host.state["calls"] if call["key"] == "inv-plain")
+    assert posted["scope"] == {"kind": "project", "root": str(work), "ephemeral": True}
+    assert posted["execution"] == {"isolation": "envelope", "delegated": True, "workspaceKind": "directory",
+                                   "scopePaths": ["."]} and not any(name.startswith("_") for name in posted)
+    assert [path.relative_to(work).as_posix() for path in work.rglob("*")] == ["notes.txt"]  # plain files, no Git
+    assert (work / "notes.txt").read_text() == "plain notes\n"
     assert body["prompt"] == request["prompt"]
     resumed = next(call["body"] for call in host.state["calls"] if call["key"] == "inv-ws-next")
     tail = resumed["prompt"][len(request["prompt"]):]  # a resumed session also learns this start's own inputs

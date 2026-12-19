@@ -273,6 +273,8 @@ def claimed_start_request(
     request_row.setdefault("handshake_store_id", str(serving_store_id or ""))
     request_row.setdefault("daemon_store_id", "")
     request_row.setdefault("store_identity_unproven", True)
+    if not first_start and (denied := _replay_denied(drive, gateway, request_row, serving_store_id)):
+        return False, denied
     try:
         with ExitStack() as locks:
             if request_row.get("capture_id") and request_row.get("continuation_of"):
@@ -290,6 +292,32 @@ def claimed_start_request(
             + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
                if exc.kind == "refused" else
                "The authority could not be read; a later start rereads it once the cause is fixed."))}
+
+
+def _replay_denied(drive: pathlib.Path, gateway: Any, row: Dict[str, Any], serving_store_id: Any) -> Dict[str, Any]:
+    """Before a local delegate replay of a full start re-sends, outside every lock, its scope's written denial is read
+    as its first send read it. Bound runs, claim-mode observation and a store refusal do not read trust."""
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_plan import read_start_scope_trust
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if gateway is None or getattr(gateway, "stages_workspace", False) or (row.get("request") or {}).get("access") != "full":
+        return {}
+    try:
+        prior = custody.invocation_record(drive, str(row.get("invocation_id") or ""))
+    except (OSError, TimeoutError, ValueError):
+        prior = None  # its claim below reads it again under the actor's lock
+    if prior is not None and (prior.get("state") != "pending" or opted_in(prior)
+                              or custody.replay_store_unproven(prior, serving_store_id)):
+        return {}
+    try:
+        read_start_scope_trust(gateway, drive, row["request"],
+                               str(row.get("execution_root") or "") if row.get("snapshot_id") else "")
+    except ClaudexorUnavailable as exc:
+        return {"reason": exc.code, "detail": (
+            f"Nothing was re-sent: {str(exc).rstrip('.')}. The recorded start stays pending and its outcome unknown; "
+            "this refusal is no evidence that its first POST started no run.")}
+    return {}
 
 
 def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,

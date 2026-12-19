@@ -996,7 +996,8 @@ def test_unread_plan_source_defers_to_its_recorded_controller(tmp_path, monkeypa
 
     monkeypatch.setattr(observability, "read_call_payload", unread)
     monkeypatch.setattr(review_operation, "controller_state", lambda identity: probes.append(identity) or state)
-    assert collect_plan_participant(tmp_path, "task-1", {"ask_id": "a1"}, seat, usage_ctx=None) is None
+    row, observed = collect_plan_participant(tmp_path, "task-1", {"ask_id": "a1"}, seat, usage_ctx=None)
+    assert row is None and observed == seat
     assert probes == [controller]
 
 
@@ -1802,7 +1803,7 @@ def test_a_reserved_plan_address_is_neither_a_send_nor_a_loss_while_its_dispatch
             "seat", "m/x", "pending", operation_id=operation, recovery_binding=binding))
     probes = []
     monkeypatch.setattr(review_operation, "controller_state", lambda identity: probes.append(identity) or state)
-    row = collect_plan_participant(tmp_path, task, ask, seat, usage_ctx=None)
+    row, _ = collect_plan_participant(tmp_path, task, ask, seat, usage_ctx=None)
     if seat_kind == "reserved" and state != "dead":
         assert row is None and probes == [controller]  # the seat stays pending, awaiting its dispatch
         return

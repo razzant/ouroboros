@@ -729,11 +729,17 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         return {**retained, "reason": "invocation_store_unproven", "detail": unproven}
     if unadmitted := family_admission(gateway, body.get("model"), body) or replay_unsupported(gateway, body):
         return {**retained, "reason": unadmitted}
+    from ouroboros.delegate_plan import read_start_scope_trust
     from ouroboros.delegate_registration_policy import registration_held
 
     with registration_held(drive_root, gateway, record) as refusal:
         if refusal:
             return {**retained, **refusal}
+    try:  # Outside the registration and launch locks, only after lookup and the legacy replay's store fence.
+        read_start_scope_trust(gateway, drive_root, body,
+                               str(record.get("execution_root") or "") if record.get("snapshot_id") else "")
+    except ClaudexorUnavailable as exc:
+        return {**retained, "reason": exc.code, "detail": str(exc)}
     request = dict(body)
 
     def submit():

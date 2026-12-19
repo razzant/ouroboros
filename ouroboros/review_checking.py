@@ -981,17 +981,19 @@ def checking_material() -> list:
 
 
 def thread_seat_area(data_root: Any, task_id: str, seat: str, source: Mapping[str, Any], *,
-                     operation_id: str = "") -> str:
+                     operation_id: str = "", checked: Optional[tuple] = None) -> str:
     """The persistent checking clone a writable seat's sticky thread owns as its root.
 
     The engine binds this exact root; HEAD/index/bytes/ignored inputs remain host-owned.
     Recovery reuses it. Under the shared seat lock, a new turn captures its predecessor
     before refreshing from its own subject; failed copies move under their own operation.
     A missing receipt, unreadable/unnamed operation or failed move/removal refuses the new
-    turn and keeps the copy (Windows processes may still hold it).
+    turn and keeps the copy (Windows processes may still hold it), as do a bound thread's copy
+    other than the one its marker records and a marker other than the ``checked`` (thread id,
+    copy) its caller read before the lock.
     """
     with _seat_locked(seat_dir(data_root, task_id, f"thread:{seat}")):
-        return _thread_locked(data_root, task_id, seat, source, operation_id)
+        return _thread_locked(data_root, task_id, seat, source, operation_id, checked)
 
 
 def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, Any], area: pathlib.Path) -> None:
@@ -1020,7 +1022,8 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
             _persist_kept_summary(data_root, receipt, target, str(receipt["kept_reason"]))
 
 
-def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str, Any], operation_id: str) -> str:
+def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str, Any], operation_id: str,
+                   checked: Optional[tuple] = None) -> str:
     home = seat_dir(data_root, task_id, f"thread:{seat}")
     marker_path = home / "checking.json"
     try:
@@ -1029,9 +1032,14 @@ def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str,
         previous = {}  # a copy without a marker was never handed to a reviewer
     except (OSError, ValueError) as exc:
         raise CheckingAreaUnavailable(f"thread checking marker unreadable ({exc}); copy retained") from exc
+    if not isinstance(previous, dict):
+        raise CheckingAreaUnavailable("thread checking marker is not an object; copy retained")
     area = unindexed(home, "area", previous.get("area"))  # its engine thread is bound to the recorded path
     if area.is_symlink():
         raise CheckingAreaUnavailable("thread checking area was replaced by a symlink; copy retained")
+    bound = (str(previous.get("thread_id") or ""), str(previous.get("area") or ""))
+    if checked is not None and bound != tuple(checked) or all(bound) and str(area) != bound[1]:
+        raise CheckingAreaUnavailable("the thread copy differs from its checked binding; copy retained")
     previous_op = str(previous.get("operation_id") or "")
     if previous_op == operation_id and (previous or area.exists()):
         if previous.get("source") != dict(source):
@@ -1111,7 +1119,7 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     preparation it could have used (``seat_usable_service``) joins ``delivery_facts`` by its bare code (``service_gap``).
     A new copy's ``allocation`` enters the caller's ``facts`` at once and the binding returned.
     """
-    from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
+    from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY, scope_full_access, thread_full_access
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.subagents import delegated_execution_workspace_root
 
@@ -1126,18 +1134,20 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
         from ouroboros.review_thread_continuity import require_delegated_review_threads
 
         require_delegated_review_threads(gateway)
-        if shape.access == "full":
-            gateway.ensure_full_access(str(root))
         try:
-            try:
-                saved = json.loads((seat_dir(custody_drive, task_id, f"thread:{thread_seat}")
-                                    / "checking.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                saved = {}
-            saved_thread = str(saved.get("thread_id") or "")
-            if thread_id and saved_thread != thread_id:
+            saved = json.loads((seat_dir(custody_drive, task_id, f"thread:{thread_seat}")
+                                / "checking.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        saved = saved if isinstance(saved, dict) else {}  # its locked reread refuses it typed
+        saved_thread, saved_area = str(saved.get("thread_id") or ""), str(saved.get("area") or "")
+        try:
+            if thread_id and saved_thread != thread_id:  # before any grant: no other thread is read or bound
                 raise CheckingAreaUnavailable("existing thread has no matching host checking-root binding; no retarget")
-            area = thread_seat_area(custody_drive, task_id, thread_seat, source, operation_id=operation_id)
+            if shape.access == "full":  # a new thread is made delegated; a reused one's own record must bind its copy
+                thread_full_access(gateway, str(root), custody_drive, saved_thread, saved_area)
+            area = thread_seat_area(custody_drive, task_id, thread_seat, source, operation_id=operation_id,
+                                    checked=(saved_thread, saved_area))  # the lock holds what was read and checked
         except (CheckingAreaUnavailable, OSError, subprocess.SubprocessError) as exc:
             raise ReviewRouteUnavailable(f"private checking copy unavailable: {exc}",
                                          code="review_checking_copy_unavailable") from exc
@@ -1148,7 +1158,7 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
                 "the serving engine cannot bind a private execution root, so a reviewer with write access "
                 "cannot be kept out of the reviewed root; nothing was started", code="review_checking_root_unsupported")
         if shape.access == "full":  # its grant or refusal before any copy exists, as for a thread's turn
-            gateway.ensure_full_access(str(root))
+            scope_full_access(gateway, str(root), custody_drive, delegated=lambda: True)  # its execution below is delegated
         try:
             area = prepare_seat_area(custody_drive, task_id, operation_id, source, allocation=facts.setdefault("allocation", {}),
                                      remote=remote)

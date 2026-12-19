@@ -19,6 +19,7 @@ from contextlib import ExitStack
 
 from types import SimpleNamespace
 from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
+from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
 from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
@@ -641,12 +642,18 @@ def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, An
     return late, complete_terminal_facts(gateway, run_id, detail)
 
 
-def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts):
+def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None):
     """Keep a remote result's prepared transfer and wire measurement on its own non-thread start."""
     from copy import deepcopy
+    from functools import partial
 
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_registration_policy import read_review_scope_trust
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    if scope is not None and request.get("access") == "full" and not getattr(gateway, "stages_workspace", False):
+        drive, workspace = scope
+        before_create(token, create_check=partial(read_review_scope_trust, gateway, drive, request, workspace))
     if thread_id is None and (options := staged_start_options(
             gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)):
         before_posting = deepcopy(delivery_facts) if "posting" in options else None
@@ -659,6 +666,31 @@ def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, de
                 delivery_facts.update(before_posting)
             raise
     return send_review_start(gateway, thread_id, request, token, replay)
+
+
+def _read_continuation_denial(invocation, data_root, gateway, record, run_id):
+    """Recheck a pending full START only after accepted custody and store checks, before a new send.
+
+    A verified Plan snapshot suffices to report its unsent hold; admission still checks the exact row again.
+    A refused replay of an entered handoff can only observe its prior outcome.
+    """
+    record = record or {}
+    body = record.get("request") or {}
+    if run_id or body.get("access") != "full" or record.get("state") != "pending":
+        return
+    from ouroboros.delegate_invocation import start_is_unsent
+    from ouroboros.delegate_registration_policy import read_review_scope_trust
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_custody import continuation_send, never_handed_off
+
+    try:
+        read_review_scope_trust(gateway, data_root, body, record.get("execution_root"))
+    except ClaudexorUnavailable as exc:
+        unsent = (continuation_send(invocation) and start_is_unsent(record)
+                  if invocation.surface == "plan_review" else never_handed_off(data_root, invocation))
+        effect = "this start is still unsent" if unsent else "the earlier handoff can only be looked up"
+        raise ReviewRouteUnavailable(f"{exc}; nothing was POSTed now, {effect}", held_before_send=unsent,
+                                     code=exc.code if unsent else REVIEW_START_LOOKUP_ONLY) from exc
 
 
 def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
@@ -683,6 +715,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     run_id, turn_id, run_request, invocation_id, started_custody = "", "", None, "", None
     handle, seconds = {}, 0
     retry_token = str(state.get("pending_invocation_id") or "")
+    observe_bound_run = state.get("observe_bound_run_id")
     unrequested = not (retry_token or invocation.reconcile_only)
     gateway, route = None, session_route
     recovering, project_id, existing_project, generation_end = False, "", "", None  # bound on early recovery failures
@@ -698,6 +731,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     try:
         record, run_id, started_custody = recover_review_start(custody, custody_drive, retry_token, task_id, surface,
             slot_id=slot_id, operation_id=str(invocation.operation_id or ""))
+        if observe_bound_run and (run_id != observe_bound_run or started_custody.invocation_id != retry_token):
+            raise ReviewPollUnavailable("The bound review run could not be reverified; nothing was re-sent.",
+                                        run_id=observe_bound_run)
         recovering = record is not None
         if recovering:
             run_request, invocation_id = record.get("request"), retry_token
@@ -728,6 +764,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             pin_credit_review_launch(gateway, route, launch_source)
         if recovering and not run_id and (unproven := custody.replay_store_unproven(record, getattr(gateway, "store_identity", ""))):
             raise ReviewRouteUnavailable(f"{unproven}; the review start was not re-sent", code="invocation_store_unproven")
+        _read_continuation_denial(invocation, custody_drive, gateway, record, run_id)
         if use_thread and shape.investigation and not run_id:
             from ouroboros.review_thread_continuity import require_delegated_review_threads
             require_delegated_review_threads(gateway)
@@ -818,7 +855,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     nonlocal start_attempted
                     start_attempted = True  # Admission and preparation are not a POST.
                     return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id,
-                                               recovering and not first_handoff, transfer, delivery_facts)
+                        recovering and not first_handoff, transfer, delivery_facts, scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
 
                 try:
                     handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
@@ -834,7 +871,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             transfer = None  # The prepared closure must not retain staging state into polling.
             if not (run_id := str(handle.get("runId") or handle.get("jobId") or "")):
                 raise ReviewRouteUnavailable(f"Claudexor returned a queued handle without a run id: {handle!r}",
-                    code=REVIEW_START_LOOKUP_ONLY if "creditApproval" in run_request else "queued_without_run_id")
+                    code=REVIEW_START_LOOKUP_ONLY if "creditApproval" in run_request else QUEUED_WITHOUT_RUN_ID)
             turn_id = str(handle.get("turnId") or "")
         state["pending_invocation_id"] = invocation_id or retry_token
         entry, custody_durable = bind_review_session_run(custody, custody_drive, started_custody, handle,
@@ -854,7 +891,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             late_success, detail = _complete_review_observation(gateway, run_id, detail, poll_deadline)
             summary, observed = custody.summary_of(detail), final_attempt_facts(detail, run_id)
             attempt_execution = detail.get("attemptExecution")
-            if (run_state := str(summary.get("state") or "")) == "succeeded":
+            if (run_state := str(summary.get("state") or "")) == "succeeded" or observe_bound_run:
                 break
             successor = join_recorded_review_continuation(gateway, custody_drive, entry, detail, invocation,
                 seen=seen_runs, checking=checking)  # a copy gap rides checking: the successor is still observed

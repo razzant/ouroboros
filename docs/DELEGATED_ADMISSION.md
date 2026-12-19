@@ -49,6 +49,7 @@ Plan answers and clarifications stay read-only. `/v2/threads/:id/turns` uses the
 the turn can carry folder geometry, not `execution.delegated` or a workspace override (`review_thread_continuity`).
 Git/payload plans keep their private snapshot; ordinary folders can implement in place under write admission.
 A different workspace, including a new scoped copy, needs a fresh executor.
+A plan thread refuses a directory copy before registration or trust checks.
 
 The harness can execute model-generated commands under the operator's OS
 identity. It is not assumed hostile, but the host cannot review each command
@@ -261,37 +262,30 @@ A user whose run ended before creation prepares again on the next start.
 
 ## 3. What Ouroboros actually controls
 
-Ouroboros selects and delivers an immutable Claudexor runtime through
-`claudexor_runtime_pin.json` and `claudexor_runtime.py`. Executable bytes live
-under `DATA_DIR/state/cx`; credentials and daemon state remain separately under
-`DATA_DIR/claudexor`. The reviewed pin selects the next spawn, while the serving
-process may still run an earlier pin until its lifecycle ends. Admission uses
-the engine version returned by the connected daemon's handshake.
+`claudexor_runtime.py` installs immutable builds under `DATA_DIR/state/cx`, apart from
+credentials and daemon state (`DATA_DIR/claudexor`). The reviewed `claudexor_runtime_pin.json`
+selects the next spawn. Admission uses the connected daemon's handshake, even when it still
+serves an earlier pin.
 
-Claudexor implements the harness boundary. Ouroboros controls admission,
-execution-root preparation, custody and reporting through the control API; it
-cannot infer an applied boundary merely from having delivered a particular
-engine build.
+Claudexor applies the harness boundary. Ouroboros uses the control API for admission,
+execution roots, custody and reporting. A child with a worktree shell already runs as the
+operator; the daemon token adds control-plane authority. To keep delegation useful on hosts
+without confinement, check request support and report what each attempt actually received (§8).
 
-The marginal escalation matters: this child already holds a shell in its
-assigned worktree, running the operator's code as the operator. Access to the
-daemon token adds control-plane authority, but withholding the whole lane
-because a host has no boundary mechanism would also remove useful delegated
-execution. The contract therefore checks required request support and reports
-what each attempt actually received.
+New sessions and catalog seats default to full (no OS sandbox); an explicit owner row
+or invocation may lower access. Task constraints still apply. A private snapshot delivers the patch;
+`in_place` delivers edits directly. Reviews use seat access in a private checking copy.
+Explicit read-only seats and tasks retain readonly/ask. Older snapshots without access keep
+workspace_write; retries keep their exact request. Scoped HOME and actual access have separate receipts.
 
-New configured sessions default to full native access; an explicit owner row or
-invocation may lower it. Full requests no OS sandbox. The private execution
-snapshot still owns patch delivery (an `in_place` run's edits are the delivery), and
-explicit task constraints remain in force.
-The owned gateway grants full access only for an absent scoped trust record,
-preserving an existing denial. Older immutable snapshots without an access field
-keep workspace_write; retries keep their exact recorded request. Review
-sessions run at their seat's configured access in a private checking copy (a
-catalog session row defaults to full), and explicitly read-only seats and tasks
-retain readonly/ask. Scoped HOME and
-actual-access receipts remain separate facts, and scoped trust grants persist
-without an automatic cleanup policy.
+The owned gateway grants full access only where scoped trust is absent. Written denials
+stand. Grants persist without automatic cleanup. From 5.1.0 (§4), preparation reads trust
+without granting it for host-made one-use delegated scopes. Ordinary projects keep their initial grant check.
+Reused full review threads must prove their checking copy (`thread_binding_unproven`);
+read both the current and original scopes if different, even for ordinary projects.
+Recheck full delegated trust without writing before claim create or permitted replay.
+Once a claim is issued, a new denial, expiry or stop can bar creation; only the engine
+can resolve a filled slot. Looking up accepted work needs no new grant or trust check.
 
 ## 3a. Selected task documents
 
@@ -598,31 +592,19 @@ The constants in `ouroboros/config.py` answer request-compatibility questions:
 | From 3.2.0, below `CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION` (3.3.0) | Read-only shape is supported; `execution.delegated` is not | Read-only delegation remains available; a mutating shape gets `engine_rejects_delegated_marker` |
 | From 3.3.0 | Delegated marker is schema-compatible | Admission can proceed subject to route readiness; confinement is read from attempt evidence |
 | From `CLAUDEXOR_DELEGATED_WORKSPACE_ROOT_MIN_VERSION` (3.8.1) | Separate `execution.workspaceRoot` is supported | Stable target registration and private execution root stay distinct (§2a) |
+| From `CLAUDEXOR_TRUST_SOURCE_MIN_VERSION` (5.1.0) | Scoped trust names `source` | Read `temporary_scope` and recheck full delegated sends by root (§3) |
 
-These floors are not a platform-support matrix. A version describes a build,
-not what a particular attempt applied. Raising the marker floor to a release
-that contains a boundary would still not prove that boundary exists on every
-host; it would also refuse older engines that can execute with honest
-unconfined disclosure. The report must instead follow the attempt evidence
-in §8. The floors are compatibility minima, not a claim that the managed pin
-or serving engine currently equals one of them.
+These minima describe request support, not the current pin, serving version or platform.
+Raising the marker floor cannot prove confinement on every host and would exclude older
+engines that can report unconfined execution. Report the attempt evidence (§8).
 
 ## 5. Why a version at all, and why not a capability probe
 
-The marker floor prevents a known request-schema failure before dispatch.
-The capability catalog's top-level `runControlKeys` does not establish support
-for the nested `execution.delegated` field. Its per-harness `delegation` object
-describes MCP injection for Claudexor's own delegation strategy, which is a
-different capability. `subagent_route_health.route_health` therefore does not
-use that field as proof of marker support.
-
-A behavioral test of the start endpoint would be the operation itself: sending
-the field to an engine that accepts it starts a run. Admission uses the
-compatibility constant instead of spending a model run to probe that schema.
-
-For the BOUNDARY question no probe is needed, because the engine already answers it — after
-the fact, on the attempt record (§8). That answer is a fact about the run rather than a
-prediction about a build, which is why it, and not the version, is what the report is built on.
+`subagent_route_health.route_health` checks the marker floor before dispatch to prevent
+a known request-schema failure. Neither the catalog's top-level `runControlKeys` nor per-harness `delegation` (MCP injection for
+Claudexor's own delegates) establishes support for nested `execution.delegated`. Probing
+the start endpoint would spend a run on success. The attempt record already answers the
+separate question of what boundary actually applied (§8).
 
 ## 6. The rule
 
