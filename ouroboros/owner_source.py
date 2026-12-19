@@ -671,6 +671,28 @@ def quotable_opening(ctx, root, ref):
     return None
 
 
+def place_source_rows(evidence: Mapping, metadata: Any = None, origin: Any = None):
+    """Physical Place events available for attribution, and (digest, None) for a known but unreadable Place opening.
+    A missing row can only withhold attribution. Legacy snapshots may name the channel alongside files; visibility
+    alone says nothing about the channel. No store reads and no new quote handles."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_held_state import owner_row_identity
+
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    origin = metadata.get("origin_message_ref") if origin is None else origin
+    missing = origin.get("row_sha256") if isinstance(origin, Mapping) else None
+    snapshot = metadata.get("origin_message_snapshot")
+    for row in evidence.values():
+        if isinstance(row, Mapping) and row_provenance(row) == "place":
+            digest = owner_row_identity(row)["row_sha256"]
+            if digest == missing:
+                missing = None
+            yield digest, row
+    if (missing and isinstance(snapshot, Mapping)
+            and (snapshot.get("from_place") is True or row_provenance(snapshot) == "place")):
+        yield missing, None
+
+
 def _recorded_row(drive: Any, row: Any, recorded: dict[str, Any]) -> bool:
     """Whether ``row`` is physically the origin a task's start recorded: by its digest, or, for an origin recorded
     before digests, by the one readable original that older reference resolves to (an ambiguous one names none)."""

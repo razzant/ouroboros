@@ -154,6 +154,112 @@ def test_the_selected_place_opening_keeps_its_identity_without_stale_attribution
     assert any(item.get("row_sha256") == ref["row_sha256"] for item in metadata["owner_corpus"]) is not revoked
 
 
+def test_unreadable_place_opening_needs_source_evidence_not_just_visibility(tmp_path, place):
+    from ouroboros.owner_relay import origin_snapshot
+    from ouroboros.owner_words import unconfirmed_place_rows
+
+    row = _place_row(place.place_id)
+    origin = row_address(row)
+    opaque = {"projectable": False}
+    # Older Place stamps can be separate from the source string. Only the fact of the channel is needed here.
+    stamped = origin_snapshot({**row, "source": ""}, tmp_path)
+    assert stamped["from_place"] is True
+    for snapshot, expected in [(opaque, False), ({**opaque, "source": "web"}, False),
+                               ({**opaque, "source": "presence:chat"}, True), (stamped, True)]:
+        metadata = {"origin_message_ref": origin, "origin_message_snapshot": snapshot}
+        assert (origin["row_sha256"] in unconfirmed_place_rows({}, tmp_path, metadata=metadata)) is expected
+
+
+@pytest.mark.parametrize("failure", ["missing", "transient", "missing_and_cited"])
+def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(tmp_path, monkeypatch, place, failure):
+    """The started work cannot read the selected Place message when it first holds its sources: the row is missing
+    there (or kept in another store), or the lookup fails while its archive imports. Its start recorded the message's
+    place, so every reader withholds the formerly confirmed words instead of passing them on as my human's, and fresh
+    Safety reads nothing to do so."""
+    from ouroboros import project_dialogue
+    from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.owner_words import (FIELD, OWNER_SOURCES, PLACE_CONFIRMED, _tree_words, carried_owner_corpus,
+                                       cited_owner_basis, directive_owner_rows, governing_words_for_schedule,
+                                       owner_words_contain, safety_sources, task_owner_projection)
+    from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
+    from ouroboros.safety_records import OwnerView, owner_rows_with_ids
+    from ouroboros.store import StoreError
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import read_document
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_continue_quiz_origin import _resumed_reading
+
+    workers, turn, _, address, ref, words, first = _selected_place_start(tmp_path, monkeypatch, place)
+    if failure == "missing_and_cited":
+        from ouroboros.tools.control import _start_task
+
+        origin = _resumed_reading(tmp_path, first)
+        origin.pending_events, origin.event_queue = [], turn.event_queue
+        assert address in held_owner_messages(origin)
+        workers.PENDING.clear()
+        assert _start_task(origin, "Verify the index", title="Index", workspace="none",
+                           owner_source=address, owner_words=words).startswith("OK: task")
+        [first] = workers.PENDING
+        assert any(row.get("basis") == "cited" for row in first["metadata"]["owner_corpus"])
+    digest, snapshot = ref["row_sha256"], first["metadata"]["origin_message_snapshot"]
+
+    def unavailable(real, error=None):
+        def lookup(root, source, *args, **kwargs):
+            if isinstance(source, dict) and source.get("row_sha256") == digest:
+                if error is not None:
+                    raise error
+                return None
+            return real(root, source, *args, **kwargs)
+        return lookup
+
+    resolve = project_dialogue.resolve_owner_message_source
+    monkeypatch.setattr(project_dialogue, "owner_message_entry", unavailable(project_dialogue.owner_message_entry))
+    monkeypatch.setattr(project_dialogue, "resolve_owner_message_source",
+                        unavailable(resolve, StoreError("archive importing") if failure == "transient" else None))
+    reader = _resumed_reading(tmp_path, first)
+    held = held_owner_messages(reader)
+    assert address not in held and getattr(reader, "_unheld_place_opening", None) is None
+    monkeypatch.setattr(project_dialogue, "resolve_owner_message_source", unavailable(resolve))  # still unreadable
+
+    def no_opening_lookup(*args, **kwargs):
+        pytest.fail("Safety must decide from what the receiver already read")
+
+    def owners(rows):
+        return [row for row in rows if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}
+                and words in str(row.get("content") or row.get("text") or "")]
+
+    with monkeypatch.context() as check:
+        check.setattr(project_dialogue, "owner_message_entry", no_opening_lookup)
+        view = OwnerView(reader)
+        readings = safety_sources(view, _private=True)
+        renderings = {"tree": _tree_words(reader)[0], "directives": directive_owner_rows(reader), "safety": readings,
+                      "safety_ids": [row for row, _ in owner_rows_with_ids(view)]}
+        assert not owner_words_contain(reader, words)
+    renderings.update(schedule=governing_words_for_schedule(reader).get(FIELD, []),
+                      carried=carried_owner_corpus(reader, first["origin_message_text"]))
+    assert {name: bool(owners(rows)) for name, rows in renderings.items()} == dict.fromkeys(renderings, False)
+    assert not cited_owner_basis(reader, words)[0]
+    assert snapshot["from_place"] is True and "attachments" not in snapshot and "source" not in snapshot
+    [reading] = [item for item in readings if item.get("row_sha256") == digest]
+    assert reading["content"] == words and reading["source"] == UNCONFIRMED_PLACE_MAIL
+
+    workers.PENDING.clear()
+    write_task_result(tmp_path, first["id"], "cancelled", result="interrupted", chat_id=first["chat_id"],
+                      root_task_id=first["id"], metadata=first["metadata"], origin_message_ref=ref,
+                      origin_message_text=words, held_owner_messages=held, owner_mailbox={"read_complete": True, "rows": []},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    owner_rows, _, _ = task_owner_projection(tmp_path, first["id"], task=read_document(tmp_path, first["id"]),
+                                             include_mailbox=False)
+    assert not owners(owner_rows)
+
+    ack = admit_continuation(first["id"], action_nonce="continue-unread-label-index")
+    assert ack["ok"], ack
+    [continued] = workers.PENDING
+    assert "Recorded opening from a place (owner account unconfirmed):\n" + words in continued["text"]
+    assert "Owner's original instruction (verbatim):\n" + words not in continued["text"]
+    assert not owners(continued["metadata"]["owner_corpus"])
+
+
 @pytest.mark.parametrize("withdrawn", [False, True], ids=["confirmed", "revoked"])
 def test_a_cited_copy_of_the_place_opening_follows_the_current_confirmation(tmp_path, monkeypatch, place, withdrawn):
     """Work opened by a Place message and citing it too carries two copies of it. A helper and fresh Safety read both

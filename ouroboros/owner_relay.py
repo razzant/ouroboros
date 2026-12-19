@@ -165,8 +165,10 @@ def mark_context_files(carried, own, reached=()) -> None:
 
 
 def origin_snapshot(row, root, *, include_reply=False) -> dict:
-    """Display facts attested by this exact row. A different store's files have no local download."""
+    """Display facts attested by this exact row. A different store's files have no local download. A Place opening
+    must be checked even without files: keep that fact, not account data (``owner_source.place_source_rows``)."""
     from ouroboros.chat_references import reference_from_row
+    from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.project_dialogue import opening_input
     from ouroboros.room_membership import binding_origin_allowed
     clean = {k: v for k, v in row.items() if k not in ("carried", "_owner_source_root")}
@@ -178,6 +180,8 @@ def origin_snapshot(row, root, *, include_reply=False) -> dict:
     files = origin_files(row, root)
     if files:
         facts.update(attachments=files, source=str(clean.get("source") or ""))
+    if row_provenance(clean) == "place" and row_provenance(facts) != "place":
+        facts["from_place"] = True
     if placeholder := source_placeholder_text(clean):
         facts["placeholder_text"] = placeholder
     return facts
@@ -975,7 +979,8 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
     addressed = source_metadata is not None
     held = _mapping(record.get("held_owner_messages") or meta.get("held_owner_messages"))
     accounts = partial(owner_place_accounts, snapshots={})
-    unconfirmed = unconfirmed_place_rows(held, drive_root, accounts=accounts) if drive_root is not None else ()
+    unconfirmed = unconfirmed_place_rows(held, drive_root, accounts=accounts, metadata=meta,
+                                         origin=record.get("origin_message_ref")) if drive_root is not None else ()
     rows, absent = task_governing_words(record, addressed=addressed, unconfirmed=unconfirmed)
     gaps: list[str] = []
     if drive_root is not None:

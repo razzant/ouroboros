@@ -32,6 +32,7 @@ from ouroboros.store import StoreError
 from ouroboros.owner_source import (
     conflicting_living_card_alias, exact_twin_mail_kind, held_twin, list_safety_reading, original_owner_ts, safety_addressed_reading,
     read_held_answer, safety_reading_id, same_answer_submission, same_corpus_answer, WORD_CLOCK_FIELDS, word_clock_facts,
+    place_source_rows,
 )
 from ouroboros.owner_source import same_corpus_source as _same_corpus_source
 
@@ -510,7 +511,7 @@ def _dated_directives(ctx: Any, *, unconfirmed=None):
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held else None
     if unconfirmed is None:
-        unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root)
+        unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, metadata=_ctx_metadata(ctx))
     reference, by_digest = _door_ref(ctx), {}
     for index, item in enumerate(getattr(ctx, "_owner_directives", None) or []):
         if not isinstance(item, dict) or item.get("source") not in OWNER_SOURCES or unconfirmed_words(item, unconfirmed):
@@ -595,7 +596,7 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     held = _place_evidence(ctx, held)
     if source is None:
         held = _with_named_place_opening(held, root, origin, snapshot)
-    unconfirmed = unconfirmed_place_rows(held, root)
+    unconfirmed = unconfirmed_place_rows(held, root, metadata=metadata)
     owner = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)
              and row.get("source") in OWNER_SOURCES and not unconfirmed_words(row, unconfirmed)]
     _forget_place_kinds(owner, held)
@@ -996,7 +997,7 @@ def _tree_words(ctx: Any, *, read: bool = False, also: Any = ()) -> Tuple[List[D
     held = _mapping(getattr(ctx, "_held_owner_messages", None))
     root = _data_root(ctx) if held or read else None
     accounts = partial(owner_place_accounts, snapshots={})
-    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=accounts)
+    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=accounts, metadata=_ctx_metadata(ctx))
     rows = task_governing_words({"metadata": _ctx_metadata(ctx)}, unconfirmed=unconfirmed)[0] + directive_owner_rows(
         ctx, unconfirmed=unconfirmed) + _held_words(
         held, root, str(getattr(ctx, "task_id", "") or ""), context=False, accounts=accounts, read=read, also=also)
@@ -1094,7 +1095,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
     fields = task_governing_words({"metadata": _ctx_metadata(ctx)})[0]
     held, root = _mapping(getattr(ctx, "_held_owner_messages", None)), _data_root(ctx)
     place_accounts = partial(owner_place_accounts, snapshots=getattr(ctx, "_safety_place_account_snapshots", {}))
-    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=place_accounts)
+    unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root, accounts=place_accounts, metadata=_ctx_metadata(ctx))
 
     def reaches(row: Any) -> bool:  # a held row that reached this work, not one held as context
         return isinstance(row, Mapping) and isinstance(row.get("carried"), dict) and not row["carried"].get("went_to")
@@ -1210,32 +1211,26 @@ def owner_place_accounts(drive_root: Any, *, snapshots: dict | None = None) -> M
         return {}
 
 
-def _held_place_sources(held):
-    from ouroboros.dialogue_provenance import row_provenance
-    from ouroboros.owner_relay import owner_row_identity
-
-    return ((owner_row_identity(row)["row_sha256"], row) for row in held.values()
-            if isinstance(row, Mapping) and row_provenance(row) == "place")
-
-
 def _forget_place_kinds(rows, held):
     """Do not pass forward a legacy stamp that was only valid at a place delivery."""
-    sources = {digest for digest, _ in _held_place_sources(held)}
+    sources = {digest for digest, _ in place_source_rows(held)}
     for row in rows:
         if row.get("row_sha256") in sources:
             row.pop("mail_kind", None)
 
 
-def _held_place_status(held, root, accounts):
-    return ((digest, row, owner_row(row, row.get("_owner_source_root") or root, accounts=accounts))
-            for digest, row in _held_place_sources(held))
+def _held_place_status(held, root, accounts, metadata, origin):
+    for digest, row in place_source_rows(held, metadata, origin):
+        current = row is not None and owner_row(row, row.get("_owner_source_root") or root, accounts=accounts)
+        yield digest, row, current
 
 
-def unconfirmed_place_rows(held, root, *, accounts=None) -> set[str]:
-    """Recheck held rows and the exact opening already read but not held for quotation against the current snapshot."""
+def unconfirmed_place_rows(held, root, *, accounts=None, metadata=None, origin=None) -> set[str]:
+    """Recheck held rows and the exact opening already read but not held for quotation against the current snapshot.
+    Given ``metadata`` (and ``origin``), a Place opening the run recorded counts too when none of these rows is it."""
     if accounts is None:
         accounts = partial(owner_place_accounts, snapshots={})
-    return {digest for digest, _, current in _held_place_status(held, root, accounts) if not current}
+    return {digest for digest, _, current in _held_place_status(held, root, accounts, metadata, origin) if not current}
 
 
 def _place_evidence(ctx, held):
@@ -1258,16 +1253,17 @@ def _with_named_place_opening(held, root, origin, snapshot):
     return held
 
 
-def continuation_place_attribution(held, root, snapshots, relayed_mail, opening_row) -> dict:
-    """Current Place attribution for Continue's rendering only; the successor keeps the unmodified physical evidence."""
+def continuation_place_attribution(held, root, snapshots, relayed_mail, opening_row, metadata, origin) -> dict:
+    """Current Place attribution for Continue's rendering only; the successor keeps the unmodified physical evidence.
+    A Place opening that ``metadata`` records counts as unconfirmed when neither ``held`` nor ``opening_row`` is it."""
     from ouroboros.owner_relay import owner_row_address, owner_text
     from ouroboros.safety_evidence import held_mail_kind
 
     accounts = partial(owner_place_accounts, snapshots=snapshots)
-    unconfirmed, confirmed_mail = set(), set(relayed_mail)
     if opening_row and (address := owner_row_address(opening_row)) not in held:
         held = {**held, address: opening_row}
-    for digest, row, current in _held_place_status(held, root, accounts):
+    unconfirmed, confirmed_mail = set(), set(relayed_mail)
+    for digest, row, current in _held_place_status(held, root, accounts, metadata, origin):
         if not current:
             unconfirmed.add(digest)
         elif held_mail_kind(row, root, source="owner_mailbox", content=(words := owner_text(row)), accounts=accounts):
@@ -1484,9 +1480,9 @@ def task_owner_projection(drive_root: Any, task_id: str, *, task=None, include_m
     limits, incomplete = stored_answer_context(record, task_id)
     accounts = partial(owner_place_accounts, snapshots={})
     sources, nested = _mapping(record.get("held_owner_messages")), _mapping(record.get("metadata"))
-    evidence = _with_named_place_opening(sources, drive_root, _mapping(record.get("origin_message_ref") or nested.get("origin_message_ref")),
-                                         _mapping(nested.get("origin_message_snapshot")))
-    unconfirmed = unconfirmed_place_rows(evidence, drive_root, accounts=accounts)
+    origin = _mapping(record.get("origin_message_ref") or nested.get("origin_message_ref"))
+    evidence = _with_named_place_opening(sources, drive_root, origin, _mapping(nested.get("origin_message_snapshot")))
+    unconfirmed = unconfirmed_place_rows(evidence, drive_root, accounts=accounts, metadata=nested, origin=origin)
     held = _held_words(sources, drive_root, task_id, accounts=accounts, read=True)
     rows, absent = task_governing_words(record)
     if not (rows or absent):
