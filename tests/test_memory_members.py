@@ -715,29 +715,12 @@ def test_a_range_edge_edit_does_not_take_a_later_copy(tmp_path, monkeypatch, mod
 
 def test_an_edited_imported_edge_keeps_a_member_outside_the_old_positive_ordinal_span(tmp_path, monkeypatch):
     """A resumed import puts the middle row beyond the old ordinal span, but inside the physical range."""
-    from ouroboros import dialogue_import, store
-    from tests import _dialogue
+    from tests._dialogue import resume_import_behind_live_rows
 
     first, delayed, last = [shared.msg(ts(n), f"Imported range line {n}.", direction="out") for n in range(3)]
-    _dialogue.confirm_first_use(tmp_path)
-    dialogue_import.cutover(tmp_path)
-    first_seq = dialogue_store.append(tmp_path, "chat", first).seq
-    dialogue_import.export_for_older_body(tmp_path)
-    _dialogue.seed(tmp_path, live={"chat": [delayed]})
-
-    def interrupted(*_args):
-        raise SystemExit("interrupted import")
-
-    with monkeypatch.context() as stopped:
-        stopped.setattr(dialogue_import, "import_segment", interrupted)
-        with pytest.raises(SystemExit, match="interrupted import"):
-            dialogue_import.cutover(tmp_path)
-    store.close_connections()
-    last_seq = dialogue_store.append(tmp_path, "chat", last).seq
-    dialogue_import.cutover(tmp_path)
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, first, delayed, [last])
+    first_seq, last_seq = (chat_chain.resolve_row(tmp_path, addr(row))[1]["seq"] for row in (first, last))
     assert _stored(tmp_path) == [(addr(first), 0), (addr(delayed), 2), (addr(last), 1)]
-    journal = ChronicleStore(tmp_path)
-    journal.ensure_activated()
     covers = page_covers(tmp_path, "1", from_addr=addr(first), to_addr=addr(last))["covers"]
     assert {"gen", "line"} <= covers["first"]["hint"].keys()
     covers["stream_span"] = [0, 1]  # what the earlier writer kept: just the two edges' ordinals
@@ -912,3 +895,106 @@ def test_an_old_conversation_pages_record_read_names_each_rooms_exact_readers(tm
     assert sorted(reads["recovered"]) == sorted([("1", (span[0], span[1] + 1)), (str(place), (span[0], span[1] + 1))])
     lines = document.split("\nRooms this page covers:\n", 1)[1].split("\n")[:2]
     assert [_follow(ctx, line) for line in lines] == [[addr(rows[1]), addr(rows[3])], [addr(there[0]), addr(there[2])]]
+
+
+def test_a_range_edge_whose_shared_generation_line_names_two_copies_still_finds_the_row_between(tmp_path, monkeypatch):
+    """Two archives that open with the same line share a generation, so the first edge's (gen, line) hint names both
+    copies of that line. Once the first copy is revised the hint proves no edge and the edge's address reads the
+    second copy: a read from there would miss the row between them, so it fences nothing and the room is read once."""
+    from ouroboros import dialogue_import
+    from tests import _dialogue
+
+    first, between, last = (shared.msg(ts(n), f"Archived line {n}.", direction="out") for n in (1, 2, 3))
+    _dialogue.confirm_first_use(tmp_path)
+    _dialogue.seed(tmp_path, archives={"chat_20261001T000000.jsonl": [first, between],
+                                       "chat_20261002T000000.jsonl": [first, last]})
+    dialogue_import.cutover(tmp_path)
+    _dialogue.import_all(tmp_path)
+    assert _stored(tmp_path) == [(addr(first), 0), (addr(between), 1), (addr(first), 2), (addr(last), 3)]
+    journal = ChronicleStore(tmp_path)
+    journal.ensure_activated()
+    covers = page_covers(tmp_path, "1", from_addr=addr(first), to_addr=addr(last))["covers"]
+    gen = covers["first"]["hint"]["gen"]
+    copies = [row.seq for row in dialogue_store.legacy_candidates(tmp_path, gen, covers["first"]["hint"]["line"])]
+    assert len(copies) == 2 and covers["last"]["hint"]["gen"] == gen and covers["stream_span"] == [0, 3]
+    page = journal.publish_page(room_id="1", text="Both archives, read as one range.", covers=covers,
+                                author=shared.MIND)
+    assert page.ok
+    dialogue_store.revise_text(tmp_path, "chat", copies[0], "Revised first copy.")
+    assert chat_chain.resolve_row(tmp_path, covers["first"])[1]["seq"] == copies[1]
+
+    reads = _reads(monkeypatch)
+    ctx = ctx_for(tmp_path)
+    text = members(ctx, node_id=page.record["id"])
+    assert "(room:1 3 recorded, 3 found, 0 missing)" in text.split("\n")[0]
+    assert reads == {"bounded": ["1"], "recovered": [("1", (0, None))]}
+    assert [found for line in listed(text) for found in _follow(ctx, line)] == [addr(between), addr(first), addr(last)]
+
+
+def test_a_read_with_a_gap_gives_each_sealed_row_its_own_reader_in_a_listing_and_in_the_records_read(tmp_path,
+                                                                                                      monkeypatch):
+    """A read that names a gap may not have observed every row of its room: a Project row whose appearance is still
+    deriving can stand between two sealed rows it did observe. Each sealed row then has its own reader, in a members
+    listing and in the record's own read, so once the gap ends no reader returns the row between them."""
+    from ouroboros.room_appearances import APPEARANCES_DERIVING
+
+    rows, ctx = chat(tmp_path), ctx_for(tmp_path)
+    write(ctx, kind="note", text="Active.")
+    at = dict(_stored(tmp_path))
+    rooms = {"1": [chat_chain.source_row_id(rows[n]) for n in (1, 3)]}
+    covers = {"mode": "conversation", "rows": rooms["1"], "rooms": rooms, "first": chat_chain.row_address(rows[1]),
+              "last": chat_chain.row_address(rows[3]), "count": 2,
+              "stream_span": [at[addr(rows[1])], at[addr(rows[3])]]}
+    page = ChronicleStore(tmp_path).publish_page(room_id="1", text="Asked and fixed.", covers=covers,
+                                                 author=shared.MIND).record["id"]
+    real, unseen = chat_chain.iter_room_rows, chat_chain.source_row_id(rows[2])
+
+    def deriving(*args, **kwargs):
+        if kwargs.get("gaps") is None:
+            return real(*args, **kwargs)
+        kwargs["gaps"].add(APPEARANCES_DERIVING)
+        return [entry for entry in real(*args, **kwargs) if entry[0]["row_sha256"] != unseen]
+
+    with monkeypatch.context() as gapped:
+        gapped.setattr(chat_chain, "iter_room_rows", deriving)
+        listing = members(ctx, node_id=page)
+        record = _memory_read(ctx, node_id=page).split("\nRooms this page covers:\n", 1)[1].split("\n")[0]
+    assert "(room:1 2 recorded, 2 found, 0 missing)" in listing.split("\n")[0]
+    sealed = [line for line in listed(listing) if line.startswith("- sealed rows of room:1:")]
+    assert len(sealed) == 1 and sealed[0].count("rows=true") == record.count("rows=true") == 2
+    assert [_follow(ctx, line) for line in (*sealed, record)] == [[addr(rows[1]), addr(rows[3])]] * 2
+
+
+def test_first_copies_reads_positions_and_bodies_only_where_an_earlier_copy_can_stand(tmp_path, monkeypatch):
+    """A printed address reads its row's first copy, and every copy is filed under one (chat, time) key. A key holding
+    only the selected rows, two different rows sharing a time included, answers from the one indexed read; for a key
+    holding more, only its rows' positions and the bodies stored before its last selected row are read, never a
+    later copy's, and two selected copies of one row are told apart by their positions alone."""
+    from ouroboros import dialogue_positions
+
+    copied = {"chat_id": 1, "direction": "out", "ts": ts(9), "text": "Said three times.", "task_id": "taskA001"}
+    plain = [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Plain {n}."} for n in range(3)]
+    twins = [{"chat_id": 1, "direction": "in", "ts": ts(5), "text": f"Twin {n}."} for n in range(2)]
+    seqs = [dialogue_store.append(tmp_path, "chat", row).seq for row in [copied, *plain, *twins, copied, copied]]
+    assert len(set(seqs)) == 8 and chat_chain.resolve_row(tmp_path, addr(copied))[1]["seq"] == seqs[0]
+    entries = {entry[0]["hint"]["seq"]: entry for entry in chat_chain.iter_room_rows(tmp_path, "1")}
+    reads = {"ordinals": [], "bodies": []}
+
+    def counted(log, real):
+        def read(root, stream, wanted):
+            wanted = list(wanted)
+            log.append(sorted(wanted))
+            return real(root, stream, wanted)
+        return read
+
+    monkeypatch.setattr(dialogue_positions, "ordinals_of", counted(reads["ordinals"], dialogue_positions.ordinals_of))
+    monkeypatch.setattr(dialogue_store, "rows_at", counted(reads["bodies"], dialogue_store.rows_at))
+    ordinary = [entries[seq] for seq in seqs[1:6]]  # the plain rows and both twins
+    assert chat_chain.first_copies(tmp_path, ordinary) == {entry[2] for entry in ordinary}
+    assert reads == {"ordinals": [], "bodies": []}
+    assert chat_chain.first_copies(tmp_path, ordinary + [entries[seqs[6]]]) == {entry[2] for entry in ordinary}
+    assert reads == {"ordinals": [sorted([seqs[0], seqs[6], seqs[7]])], "bodies": [[seqs[0]]]}
+    for log in reads.values():
+        log.clear()
+    assert chat_chain.first_copies(tmp_path, [entries[seqs[0]], entries[seqs[6]]]) == {entries[seqs[0]][2]}
+    assert reads == {"ordinals": [sorted([seqs[0], seqs[6], seqs[7]])], "bodies": []}

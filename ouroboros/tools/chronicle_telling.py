@@ -1,7 +1,7 @@
 """``chronicle_write(kind='telling')``: one text that stands in place of what it retells.
 
 The writer names what the telling stands over (``over``): rows of any rooms by the selectors a page takes
-(``tools.chronicle_coverage._expand``), earlier records by id, or a room's records that nothing holds. The host turns that
+(``tools.chronicle_coverage._select_coverage``), earlier records by id, or a room's records that nothing holds. The host turns that
 into an exact set before the publication lock, in this order:
 
 1. *One holder.* A row another acting record seals and a record another holds are left, each with its holder's id
@@ -40,8 +40,8 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import read_revision, record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
-from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
-                                                host_stamp, opening_refs, page_room_label)
+from ouroboros.tools.chronicle_coverage import (_arg_error, _published, _quote_resolver, _refused, _room,
+                                                _select_coverage, host_stamp, opening_refs, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 _RoomKey = TypeVar("_RoomKey", str, Tuple[str, str])
@@ -219,15 +219,16 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         ident = hashlib.sha256(ident.encode("ascii")).hexdigest()[:32]  # withdrawn since: this call writes anew
     reading, lineage = record_of(ctx), row_lineage(root)
     left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
-    picked: Dict[Tuple[str, str], Entry] = {}
+    picked: Dict[Tuple[str, str], Dict[int, Entry]] = {}  # room and digest -> selected physical copies
     notes: Dict[Tuple[str, str], None] = {}
-    selected: Dict[str, List[str]] = {}  # row digest -> the tasks a task_ids selector that found it named
+    selected: Dict[str, set[str]] = {}  # a running task protects its opening in every room
     for selector in selectors:
         room = _room(ctx, root, selector.get("room_id"))
         try:
-            covers, _facts_of, rows = _expand(root, room, lineage, from_addr=selector.get("from"), to_addr=selector.get("to"),
-                                              task_ids=selector.get("task_ids"), note_ids=selector.get("note_ids"),
-                                              conversation=selector.get("conversation") is True)
+            covers, _facts_of, _rows, occurrences = _select_coverage(
+                root, room, lineage, from_addr=selector.get("from"), to_addr=selector.get("to"),
+                task_ids=selector.get("task_ids"), note_ids=selector.get("note_ids"),
+                conversation=selector.get("conversation") is True)
         except chat_chain.RowAddressError as exc:
             return _refused(ctx, "target_missing", "No telling was written: a row address in over does not resolve: "
                             f"{exc.resolution.get('status')}", selector=selector)
@@ -236,10 +237,13 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                                                  "why": str(exc)})
             continue
         where = {str(ref): str(each) for each, refs in (covers.get("rooms") or {}).items() for ref in refs}
-        for entry in rows:
-            picked.setdefault((where.get(entry[0]["row_sha256"], room), entry[0]["row_sha256"]), entry)
-            if selector.get("task_ids"):
-                selected.setdefault(entry[0]["row_sha256"], []).extend(str(task) for task in selector["task_ids"])
+        tasks = {str(task) for task in selector.get("task_ids") or ()}
+        for entry in occurrences:
+            ref = entry[0]["row_sha256"]
+            key = where.get(ref, room), ref
+            picked.setdefault(key, {}).setdefault(entry[2], entry)
+            if tasks:
+                selected.setdefault(ref, set()).update(tasks)
         for ref in covers["rows"]:
             if str(ref).startswith("note:"):
                 notes.setdefault((where.get(str(ref), room), str(ref)[5:]))
@@ -248,11 +252,12 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     for room, ref in [*picked, *((room, "note:" + note) for room, note in notes)]:
         asked.setdefault(room, []).append(ref)
     sealed = store.row_holders(asked) if asked else {}
-    held_rows = _by_room((((sealed[key], key[0]), entry) for key, entry in picked.items() if key in sealed),
-                         stream_order=False)
+    held_rows = _by_room((((sealed[key], key[0]), next(iter(copies.values())))
+                          for key, copies in picked.items() if key in sealed), stream_order=False)
     # --- the read floor ------------------------------------------------------------------------------------------
-    sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
-                                                             if key not in sealed], lineage, opening_refs(ctx), selected)
+    sorted_rows = coverage.sort_rows(root, reading, author, ((key[0], entry) for key, copies in picked.items()
+                                     if key not in sealed for entry in copies.values()), lineage, opening_refs(ctx),
+                                     selected)
     left_rows = {name: _by_room(sorted_rows[name], stream_order=False) for name in (coverage.UNREAD, coverage.RUNNING)}
     taken = sorted_rows[coverage.READ] + sorted_rows[coverage.GIST]
     bounded = _by_room(taken, stream_order=False)  # each room's taken rows again, for its reader bounds (``_scope``)

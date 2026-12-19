@@ -92,8 +92,8 @@ from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.chronicle_coverage import (  # noqa: F401  (the tool's import surface: the fallback writer, tests)
     _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
-    _published, _quote_resolver, _refused, _reply, _room, _root, check_quotes, host_stamp, opening_refs, page_covers,
-    page_room_label, record_left)
+    _published, _quote_resolver, _refused, _reply, _room, _root, _select_coverage, check_quotes, host_stamp, opening_refs,
+    page_covers, page_room_label, record_left)
 from ouroboros.tools.chronicle_telling import write_telling
 from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
@@ -113,7 +113,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
                          closes_project: str = "", closure_delivery: str = "", lead_rule: Optional[int] = None,
                          reader: Any = None,
                          ) -> Tuple[PublishResult, Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Any]]:
-    """Expand a page's covers (``_expand``) and publish it: ``(result, covers, coverage facts, host stamp, the rows read)``, as
+    """Expand a page's covers and publish it: ``(result, covers, coverage facts, host stamp, the rows read)``, as
     ``chronicle_write(kind='page')`` and ``close_project`` (its closing note, ``closes_project``: the notice it posts
     after the page, ``closure_delivery``, is linked below it) write one. An unresolved bound raises
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A writer's covers
@@ -127,11 +127,13 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     lineage = row_lineage(root)
     scope = one_read() if covers_arg.get("task_ids") is not None else nullcontext()
     with scope:  # use the task page's current binding map through its final room-position read
-        covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
-                                      task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
-                                      conversation=covers_arg.get("conversation") is True)
+        covers, facts, rows, occurrences = _select_coverage(
+            root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
+            task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
+            conversation=covers_arg.get("conversation") is True)
         if reader is not None:
-            covers, rows, left = bound(root, record_of(reader), author, room, covers, rows, lineage, opening_refs(reader))
+            covers, rows, left = bound(root, record_of(reader), author, room, covers, occurrences, lineage,
+                                       opening_refs(reader))
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
                      "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}

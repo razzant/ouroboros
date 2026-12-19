@@ -3,7 +3,7 @@ selectors name, the host's own stamp and quote check, and the typed reply.
 
 ``chronicle_write`` and its telling writer (``tools.chronicle``, ``tools.chronicle_telling``) both start here, and
 so do the Light fallback writer and Project close. A page selector (``{from, to}``, ``{to}``, ``{to, conversation}``,
-``{task_ids}``, ``{note_ids}``) becomes the exact SET of a room's rows before the publication lock (``_expand``:
+``{task_ids}``, ``{note_ids}``) becomes the exact SET of a room's rows before the publication lock (``_select_coverage``:
 the lock is not re-entrant and reading the chain needs none); each covered task gets the host's recorded outcome
 (``host_stamp``); a quote is checked against the row at its address by speaker (``_quote_resolver``). A reply is
 JSON with ids and heads, never record text (``_published``, ``_refused``). Nothing here publishes a record or
@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
@@ -22,7 +22,7 @@ from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, source_time_span, verify_quotes
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
-from ouroboros.memory_coverage import STREAM_ORDER, reader_ends
+from ouroboros.memory_coverage import STREAM_ORDER, RowEntry, reader_ends
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
 
@@ -214,16 +214,22 @@ def _page_covers_hint(room: str) -> str:
             "that address; {to, conversation: true} the conversation's; each only what its author was shown or read.")
 
 
-def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = None, to_addr: Any = None,
-            task_ids: Any = None, note_ids: Any = None,
-            conversation: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any], List[Tuple[Dict[str, Any], Dict[str, Any], int]]]:
+class _CoverageSelection(NamedTuple):
+    covers: Dict[str, Any]
+    facts: Dict[str, Any]
+    rows: List[RowEntry]  # one representative per digest, for callers without a read floor
+    occurrences: List[RowEntry]  # each physical copy selected by the request; evidence is checked before coalescing
+
+
+def _select_coverage(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = None, to_addr: Any = None,
+                     task_ids: Any = None, note_ids: Any = None, conversation: bool = False) -> _CoverageSelection:
     rooms: Dict[str, List[str]] = {}
     if conversation and (from_addr or not to_addr or task_ids is not None or note_ids is not None):
         raise ValueError("covers.conversation takes {to}: the open rows of every room of that row's conversation up to it")
     if note_ids is not None:
         if task_ids is not None or from_addr or to_addr:
             raise ValueError("covers.note_ids is a separate coverage choice, without row bounds or task_ids")
-        return _note_covers(root, room, note_ids)
+        return _CoverageSelection(*_note_covers(root, room, note_ids), [])
     if task_ids is not None and (from_addr or to_addr):
         raise ValueError("covers is either {from, to}, {to} or {task_ids}, not both")
     if task_ids is not None:
@@ -260,9 +266,10 @@ def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = 
         found = list(chat_chain.iter_room_rows(root, room, from_addr=from_addr, to_addr=to_addr))
         request, mode = {"from": from_addr, "to": to_addr}, "range"
     seen, rows = set(), []
-    for entry in found:  # a byte-identical redelivered row is one member of the set
-        if entry[0]["row_sha256"] not in seen:
-            seen.add(entry[0]["row_sha256"])
+    for entry in found:
+        ref = entry[0]["row_sha256"]
+        if ref not in seen:
+            seen.add(ref)
             rows.append(entry)
     if not rows:
         raise ValueError(f"covers resolve to no {'open ' if mode in ('open_to', 'conversation') else ''}row of "
@@ -287,7 +294,14 @@ def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = 
               **({"conversation": key, "rooms": rooms} if rooms else {})}
     facts = {"rows": len(rows), "notes": len(notes), "by_author": dict(sorted(authors.items())),
              **({"rooms": len(rooms)} if rooms else {})}
-    return covers, facts, rows
+    return _CoverageSelection(covers, facts, rows, found)
+
+
+def _expand(root: Path, room: str, lineage: Dict[str, Any], **selector: Any
+            ) -> Tuple[Dict[str, Any], Dict[str, Any], List[RowEntry]]:
+    """Coverage geometry without a writer's reading record (the Light input and non-publishing previews)."""
+    result = _select_coverage(root, room, lineage, **selector)
+    return result.covers, result.facts, result.rows
 
 
 def page_covers(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: Any = None,

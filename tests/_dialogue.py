@@ -119,3 +119,30 @@ def seed(root: pathlib.Path, *, archives: Dict[str, Iterable[Any]] = None, live:
         write_segment(root / "archive" / name, entries)
     for stream, entries in (live or {}).items():
         write_segment(root / "logs" / f"{stream}.jsonl", entries)
+
+
+def resume_import_behind_live_rows(root, monkeypatch, first, delayed, fresh):
+    """Interrupt the supported return from an older body after it reserves the delayed row's coordinate."""
+    from ouroboros import dialogue_import, store
+    from ouroboros.chronicle_store import ChronicleStore
+
+    def interrupted(*_args):
+        raise SystemExit("interrupted")
+
+    confirm_first_use(root)
+    dialogue_import.cutover(root)
+    dialogue_store.append(root, 'chat', first)
+    dialogue_import.export_for_older_body(root)
+    seed(root, live={'chat': [delayed]})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(dialogue_import, 'import_segment', interrupted)
+        with pytest.raises(SystemExit, match='interrupted'):
+            dialogue_import.cutover(root)
+    store.close_connections()
+    for row in fresh:
+        dialogue_store.append(root, 'chat', row)
+    dialogue_import.cutover(root)
+    chronicle = ChronicleStore(root)
+    assert chronicle.ensure_activated()['kind'] == 'activation'
+    assert chronicle.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 0}}).ok
+    return chronicle

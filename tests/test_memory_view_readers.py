@@ -5,37 +5,10 @@ import re
 import pytest
 
 from ouroboros import chat_chain, dialogue_store as ds, memory_forms as forms, memory_view as mv
-from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_view_conversation_forms import _fold_line
 from tests import _memory_inventory_shared as shared
+from tests._dialogue import resume_import_behind_live_rows
 from tests.test_memory_waiting import _ctx, _memory_read
-
-
-def resume_import_behind_live_rows(root, monkeypatch, first, delayed, fresh):
-    """Interrupt the supported return from an older body after it reserves the delayed row's coordinate."""
-    from ouroboros import dialogue_import, store
-    from tests import _dialogue
-
-    def interrupted(*_args):
-        raise SystemExit("interrupted")
-
-    _dialogue.confirm_first_use(root)
-    dialogue_import.cutover(root)
-    ds.append(root, 'chat', first)
-    dialogue_import.export_for_older_body(root)
-    _dialogue.seed(root, live={'chat': [delayed]})
-    with monkeypatch.context() as stopped:
-        stopped.setattr(dialogue_import, 'import_segment', interrupted)
-        with pytest.raises(SystemExit, match='interrupted'):
-            dialogue_import.cutover(root)
-    store.close_connections()
-    for row in fresh:
-        ds.append(root, 'chat', row)
-    dialogue_import.cutover(root)
-    chronicle = ChronicleStore(root)
-    assert chronicle.ensure_activated()['kind'] == 'activation'
-    assert chronicle.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 0}}).ok
-    return chronicle
 
 
 def _read_unit(root, description):

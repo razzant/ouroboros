@@ -6,12 +6,12 @@ from collections import Counter
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_import, dialogue_store, memory_coverage, memory_reading, store
-from ouroboros.chronicle_store import ChronicleStore
+from ouroboros import chat_chain, dialogue_store, memory_coverage, memory_reading
 from ouroboros.tool_call_log import _ACTIVE_CALL
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read
 from ouroboros.tools.registry import ToolContext
-from tests import _dialogue, _memory_inventory_shared as shared
+from tests import _memory_inventory_shared as shared
+from tests._dialogue import resume_import_behind_live_rows
 
 _ROOM = '1'
 _WORK = 'writer01'
@@ -30,27 +30,7 @@ def _address(row):
 
 
 def _resume_import(root, monkeypatch, delayed, fresh):
-    """Reserve the old coordinate, interrupt import, then write fresh rows before resuming."""
-    def interrupt(*_args):
-        raise SystemExit('interrupted import')
-
-    _dialogue.confirm_first_use(root)
-    dialogue_import.cutover(root)
-    dialogue_store.append(root, 'chat', _row(1, 'Before the chronicle frontier.'))
-    dialogue_import.export_for_older_body(root)
-    _dialogue.seed(root, live={'chat': [delayed]})
-    with monkeypatch.context() as stopped:
-        stopped.setattr(dialogue_import, 'import_segment', interrupt)
-        with pytest.raises(SystemExit, match='interrupted import'):
-            dialogue_import.cutover(root)
-    store.close_connections()
-    for row in fresh:
-        dialogue_store.append(root, 'chat', row)
-    dialogue_import.cutover(root)
-    journal = ChronicleStore(root)
-    assert journal.ensure_activated()['kind'] == 'activation'
-    assert journal.publish([], scan_state={'legacy_frontier': {'status': 'exact', 'pos': 0}}).ok
-    return journal
+    return resume_import_behind_live_rows(root, monkeypatch, _row(1, 'Before the chronicle frontier.'), delayed, fresh)
 
 
 def _context(root, task='reader01', room=_ROOM):
@@ -242,3 +222,89 @@ def test_conversation_page_readers_find_each_rooms_exact_members(tmp_path, monke
         _address(delayed), _address(last))
     assert covers['stream_span'] == [1, 4], covers
     assert journal.log_path.read_bytes() == saved_bytes
+
+
+# --- a byte-identical copy inside the recorded bounds (#5697) ----------------------------------------
+
+
+@pytest.fixture
+def copied_room(tmp_path, monkeypatch):
+    """A resumed import lands the delayed answer after its own byte-identical copy.
+
+    The opening beside the task's recorded bounds is no row of the task. The copy is stored while the import
+    holds the delayed row reserved, so the two answers share one address, the copy inside the bounds with it."""
+    work = {'task_id': _WORK, 'root_task_id': _WORK}
+    opening = _row(1, 'An opening the task never seals.')
+    delayed = _row(2, 'Delayed outbound answer.', direction='out', **work)
+    early = _row(3, 'Early outbound answer.', direction='out', **work)
+    closing = _row(4, 'Closing outbound answer.', direction='out', **work)
+    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, opening, delayed, [early, dict(delayed)])
+    dialogue_store.append(tmp_path, 'chat', closing)
+    observed = [(chat_chain.format_address(address), pos) for address, _row, pos
+                in chat_chain.iter_room_rows(tmp_path, _ROOM)]
+    assert observed == [(_address(opening), 0), (_address(delayed), 3), (_address(early), 1),
+                        (_address(delayed), 2), (_address(closing), 4)]
+    return journal, (delayed, early, closing), opening
+
+
+def test_a_retained_task_page_reads_each_recorded_answer_once_despite_the_copy_within_its_bounds(
+        copied_room, tmp_path):
+    """Old B..C bounds contain every digest but the address for A lands *before* B, at position 3."""
+    journal, (delayed, early, closing), _opening = copied_room
+    addresses = {pos: address for address, _, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)}
+    covers = {'mode': 'tasks', 'rows': [addresses[pos]['row_sha256'] for pos in (1, 2, 4)],
+              'first': addresses[1], 'last': addresses[4], 'stream_span': [1, 4], 'count': 3}
+    page = journal.publish_page(room_id=_ROOM, text='The task, retained across the resumed import.',
+                                 covers=covers, author=shared.MIND)
+    assert page.ok, page
+    node, saved = page.record['id'], journal.log_path.read_bytes()
+    listing = _memory_read(_context(tmp_path), node_id=node, members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    _assert_printed_sources(_context(tmp_path), listing, {_ROOM: (delayed, early, closing)})
+    assert 'at position 2: a copy of a recorded row' in listing, listing
+    assert set(journal.sealed_row_refs(_ROOM)) == set(map(chat_chain.source_row_id, (early, delayed, closing)))
+    assert journal.log_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize('kind', ['page', 'telling'])
+def test_new_task_coverage_by_a_second_reader_credits_each_read_row_without_its_neighbours(
+        copied_room, tmp_path, kind):
+    """A page and a telling by a writer other than the task's own, over rows that writer read one by one, keep
+    exactly the credited answers: the delayed one is not lost to its copy, and the opening beside their bounds
+    stays open. Following the readers each read-back prints returns the three answers once."""
+    journal, (delayed, early, closing), opening = copied_room
+    ctx = _context(tmp_path, task='reader02')
+    for row in (delayed, early, closing):
+        _credit(ctx, row=row)  # one row's whole result: neither its duplicate nor the opening is credited with it
+    if kind == 'page':
+        node = _write(ctx, 'page', text='The task, read anew.', covers={'task_ids': [_WORK]})['node_id']
+        bounds = journal.get(node)['covers']
+        assert (chat_chain.address_text(bounds['first']), chat_chain.address_text(bounds['last']),
+                bounds['stream_span']) == (_address(delayed), _address(closing), [1, 4]), bounds
+        refs = bounds['rows']
+    else:
+        node = _write(ctx, 'telling', text='The task, read anew.',
+                      over=[{'room_id': _ROOM, 'task_ids': [_WORK]}])['node_id']
+        scope = journal.get(node)['over']['scope']
+        assert (scope['rooms'][_ROOM]['from'], scope['rooms'][_ROOM]['to'], scope['stream_span']) == (
+            _address(delayed), _address(closing), [1, 4]), scope
+        refs = journal.get(node)['over']['rooms'][_ROOM]
+    assert Counter(refs) == Counter(map(chat_chain.source_row_id, (early, delayed, closing)))
+    assert chat_chain.source_row_id(opening) not in journal.sealed_row_refs(_ROOM)
+    saved = journal.log_path.read_bytes()
+    _assert_members(ctx, node, {_ROOM: (delayed, early, closing)})
+    assert journal.log_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize('kind', ['page', 'telling'])
+def test_the_first_copys_credit_does_not_transfer_to_an_unread_copy_in_a_selected_range(copied_room, tmp_path, kind):
+    journal, (delayed, early, closing), _ = copied_room
+    ctx = _context(tmp_path, task='reader02')
+    for row in (delayed, early, closing):
+        _credit(ctx, row=row)
+    # Only B,A(copy),C fall inside this physical selection; A's read was outside it.
+    selection = {'from': _address(early), 'to': _address(closing)}
+    args = {'covers': selection} if kind == 'page' else {'over': [selection]}
+    node = _write(ctx, kind, **args)['node_id']
+    assert chat_chain.source_row_id(delayed) not in journal.sealed_row_refs(_ROOM)
+    _assert_members(ctx, node, {_ROOM: (early, closing)})

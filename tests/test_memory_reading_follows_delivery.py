@@ -215,7 +215,7 @@ def test_an_exact_read_counts_only_once_an_accepted_request_carried_it_whole(tmp
 
 def test_a_terminal_reader_seals_only_the_rows_it_delivered_across_a_resumed_import(tmp_path, monkeypatch):
     from ouroboros.memory_sealing import terminal_links
-    from tests.test_memory_view_readers import resume_import_behind_live_rows
+    from tests._dialogue import resume_import_behind_live_rows
 
     first = shared.msg(_ts(1), 'Page opening.', direction='out')
     older = _finish(2, '1', 'writer01')

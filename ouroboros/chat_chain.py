@@ -786,14 +786,15 @@ def _newest_first(root: Any, keys: list, upper: int) -> Iterator[list]:
         upper, size = rows[-1].seq, min(size * 2, _PROBES)
 
 
+_AT_SLOTS = (" FROM json_each(?) AS slot CROSS JOIN dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' "
+             "AND chat_id IS json_extract(slot.value, '$[0]') AND ts=json_extract(slot.value, '$[1]') "
+             "AND seq>=? AND seq<?")
+
+
 def _slot_seqs(conn: Any, slots: Iterable[tuple], lower: int, upper: int) -> set:
-    """The coordinates in ``[lower, upper)`` of the chat rows the store files at the ``(chat, ts)`` ``slots``
-    (``dialogue_room_ts``), from scalars alone: the range bounds the rows before any body is read."""
-    return set(json.loads(conn.execute(
-        "SELECT json_group_array(seq) FROM (SELECT seq FROM json_each(?) AS slot CROSS JOIN dialogue "
-        "INDEXED BY dialogue_room_ts WHERE stream='chat' AND chat_id IS json_extract(slot.value, '$[0]') "
-        "AND ts=json_extract(slot.value, '$[1]') AND seq>=? AND seq<?)", (json.dumps(list(slots)), lower, upper)
-    ).fetchone()[0] or "[]"))
+    """Chat coordinates at the given ``(chat, ts)`` keys in ``[lower, upper)`` from indexed scalars alone."""
+    found = conn.execute("SELECT json_group_array(seq)" + _AT_SLOTS, (json.dumps(list(slots)), lower, upper))
+    return set(json.loads(found.fetchone()[0] or "[]"))
 
 
 def _unwalked(root: Any, keys: list, slots: set, upper: int) -> set:
@@ -873,19 +874,39 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
 def first_copies(root: Any, entries: Iterable[tuple]) -> set:
     """The stream positions of ``entries`` (``(address, row, pos)``) that their printed address reads back:
     ``resolve_row`` takes the first row of an identity, and every copy is filed under its row's key (``row_slot``).
-    One read finds the keys' coordinates; only when a key holds more rows than its entries are those rows read."""
-    entries = list(entries)
-    slots, upper = {row_slot(row) for _address, row, _pos in entries}, ds.stream_end(root, "chat")
+    One read finds each key's rows; a key holding only its entries, each a different row (as rows sharing a time
+    are), answers there. Only a contested key, with more rows than entries or two entries of one row, has its rows'
+    positions read, then the bodies of its other rows stored before its last entry, where an earlier copy stands."""
+    mine: Dict[tuple, list] = {}
+    for address, row, pos in entries:
+        mine.setdefault(row_slot(row), []).append((pos, address["row_sha256"]))
+    slots, upper = list(mine), ds.stream_end(root, "chat")
     with ds.transaction(root, write=False) as conn:
-        seqs = _slot_seqs(conn, slots, 0, upper)
-    if len(seqs) <= len(slots):  # each key holds one row: the entry's own
-        return {pos for _address, _row, pos in entries}
-    firsts: Dict[tuple, int] = {}
-    for seq, entry in sorted(ds.rows_at(root, "chat", seqs).items()):
-        firsts.setdefault((row_slot(entry.row), source_row_id(entry.row)), seq)
-    at = dp.ordinals_of(root, "chat", firsts.values())
-    first = {key: at[seq].pos for key, seq in firsts.items() if seq in at}
-    return {pos for address, row, pos in entries if first.get((row_slot(row), address["row_sha256"])) == pos}
+        filed = conn.execute("SELECT json_group_array(json_array(slot.key, seq))" + _AT_SLOTS,
+                             (json.dumps(slots), 0, upper)).fetchone()[0]
+    held: Dict[tuple, list] = {}
+    for index, seq in json.loads(filed or "[]"):
+        held.setdefault(slots[index], []).append(seq)
+    contested = {slot for slot, listed in mine.items()
+                 if len(held.get(slot, ())) > len(listed) or len({sha for _pos, sha in listed}) < len(listed)}
+    first = {pos for slot, listed in mine.items() if slot not in contested for pos, _sha in listed}
+    if not contested:
+        return first
+    at = dp.ordinals_of(root, "chat", [seq for slot in contested for seq in held.get(slot, ())])
+    seq_of = {counts.pos: seq for seq, counts in at.items() if counts.pos is not None}
+    copies, rivals = [], {}  # ``(seq, slot, row_sha256)`` of the rows that may read first; unread rows' slots
+    for slot in contested:
+        own = {seq_of[pos]: sha for pos, sha in mine[slot] if pos in seq_of}
+        copies += [(seq, slot, sha) for seq, sha in own.items()]
+        last = max(own, default=-1)
+        rivals.update((seq, slot) for seq in held.get(slot, ()) if seq < last and seq not in own)
+    bodies = ds.rows_at(root, "chat", rivals) if rivals else {}
+    copies += [(seq, rivals[seq], source_row_id(entry.row)) for seq, entry in bodies.items()]
+    earliest: Dict[tuple, int] = {}
+    for seq, slot, sha in sorted(copies, key=lambda copy: copy[0]):
+        earliest.setdefault((slot, sha), seq)
+    return first | {pos for slot in contested for pos, sha in mine[slot]
+                    if pos in seq_of and earliest[(slot, sha)] == seq_of[pos]}
 
 
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:

@@ -22,6 +22,8 @@ from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row
 
 
 NOTES_LEFT = "notes not shown to this writer whole or read, or of running work"
+RowEntry = Tuple[Dict[str, Any], Dict[str, Any], int]
+RoomEntry = Tuple[str, RowEntry]
 
 
 class NotShown(ValueError):
@@ -88,16 +90,20 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     busy = set(task_facts(root, where="status=?", params=("running",))) if rows or notes else set()
     named = set((covers.get("request") or {}).get("task_ids") or ()) & busy
     projects = _project_chats(root)
-    kept, unread, live = [], [], []
+    classified = []
     for entry in rows:
+        where = rooms.get(entry[0]["row_sha256"], str(room))
         tasks = {str(entry[1].get(key) or "") for key in ("task_id", "root_task_id")} - {""}
         if tasks & busy or not tasks and named:
-            live.append(entry)
-        elif record is None or _shown_row(record, rooms.get(entry[0]["row_sha256"], str(room)), entry,
+            name = RUNNING
+        elif record is None or _shown_row(record, where, entry,
                                           row_class(entry[1], pos=entry[2], **(lineage or {}))["lane"], projects):
-            kept.append(entry)
+            name = READ
         else:
-            unread.append(entry)
+            name = UNREAD
+        classified.append((name, where, entry))
+    groups = _representatives(root, classified)
+    kept, unread, live = ([entry for _where, entry in groups[name]] for name in (READ, UNREAD, RUNNING))
     store = ChronicleStore(root) if notes else None
     note_tasks = {ref: str((store.get(ref[5:]) or {}).get("task_id") or "") for ref in notes}
     held = [ref for ref in notes if record is not None and ref[5:] in (record.get("nodes") or ())
@@ -113,13 +119,14 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
 
 
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
+_COVERAGE_RANK = {name: index for index, name in enumerate((RUNNING, READ, GIST, UNREAD))}
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
 STREAM_ORDER = ("tasks", "conversation")  # the page selectors whose rows come in stream order, not coordinate order
 _ReaderRow = TypeVar("_ReaderRow")
 
 
 def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, position: Callable[[_ReaderRow], int]) -> None:
-    """Order left-open reader bounds by physical coordinate, in one lookup for all multi-row groups."""
+    """Order rows by physical coordinate, in one lookup for all multi-row groups."""
     from ouroboros.dialogue_positions import chat_coordinates
 
     multiple = [group for group in groups if len(group) > 1]
@@ -156,14 +163,13 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     placed = [(rooms.get(entry[0]["row_sha256"], str(room)), entry) for entry in rows]
     asked = [str(task) for task in (covers.get("request") or {}).get("task_ids") or ()]
-    groups = sort_rows(
-        root, record, author, placed, lineage, opening,
-        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
+    groups = sort_rows(root, record, author, placed, lineage, opening,
+                       selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
     named = {id(entry): name for name, items in groups.items() for _room, entry in items}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
-    kept = [entry for entry in rows if named[id(entry)] in (READ, GIST)]
-    through = [entry for entry in rows if named[id(entry)] == GIST]
+    kept = [entry for entry in rows if named.get(id(entry)) in (READ, GIST)]
+    through = [entry for _where, entry in groups[GIST]]
     left: Dict[str, Any] = {}
     reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
     if covers.get("mode") in STREAM_ORDER:  # their left-open readers need coordinate order, as the kept rows' bounds
@@ -203,12 +209,35 @@ def delegated(author: Mapping[str, Any]) -> bool:
     return author.get("kind") == "helper" and focus.get("role") in DELEGATED_FOCUS_ROLES
 
 
+def _representatives(root: Any, classified: Sequence[Tuple[str, str, RowEntry]]) -> Dict[str, List[RoomEntry]]:
+    """Keep one classified occurrence per room and digest, in the kept occurrences' input order.
+
+    Read credit belongs to its actual position. A running restriction wins, then a read outranks a gist. Among
+    equally eligible copies the first physical copy is preferred when present, since a printed address resolves
+    to that copy. A later eligible copy keeps its own position when the evidence does not support the first.
+    Only tied eligible positions need a coordinate lookup; this adds no candidate to the selection.
+    """
+    choices: Dict[Tuple[str, str], Tuple[str, List[int]]] = {}
+    for index, (name, room, entry) in enumerate(classified):
+        key = room, entry[0]["row_sha256"]
+        current = choices.get(key)
+        if current is None or _COVERAGE_RANK[name] < _COVERAGE_RANK[current[0]]:
+            choices[key] = name, [index]
+        elif name in (READ, GIST) and name == current[0]:
+            current[1].append(index)
+    order_reader_groups(root, (copies for _, copies in choices.values()), position=lambda i: classified[i][2][2])
+    kept = {copies[0] for _, copies in choices.values()}
+    out: Dict[str, List[RoomEntry]] = {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    for index, (name, room, entry) in enumerate(classified):
+        if index in kept:
+            out[name].append((room, entry))
+    return out
+
+
 def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
-              entries: Iterable[Tuple[str, Tuple[Dict[str, Any], Dict[str, Any], int]]],
-              lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
-              selected: Optional[Mapping[str, Iterable[str]]] = None
-              ) -> Dict[str, List[Tuple[str, Tuple[Any, Any, int]]]]:
-    """Each ``(room, (address, row, pos))`` under one of four names, for any writer:
+              entries: Iterable[RoomEntry], lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
+              selected: Optional[Mapping[str, Iterable[str]]] = None) -> Dict[str, List[RoomEntry]]:
+    """Classify each ``(room, (address, row, pos))`` under one of four names, then coalesce copies by room:
 
     - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it): by the
       row's own task, or, for a row that names no task (the opening a work was given, found through its binding),
@@ -226,7 +255,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
-    gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    gists, classified = record.get("gists") or {}, []
     projects = _project_chats(root)
     for room, entry in entries:
         address, row, pos = entry
@@ -244,8 +273,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
             name = GIST
         else:
             name = UNREAD
-        out[name].append((room, entry))
-    return out
+        classified.append((name, room, entry))
+    return _representatives(root, classified)
 
 
 def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:
