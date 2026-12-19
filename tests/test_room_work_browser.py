@@ -1766,7 +1766,7 @@ def assert_project_bar(bar, first, what):
     assert bar["triggers"] == 1 and status and status["w"] > 0 and status["h"] > 0, ("the room's own status", what, bar)
     assert capsule["x"] - 0.5 <= status["x"] and status["right"] <= capsule["right"] + 0.5, ("inside its capsule", what, bar)
     assert capsule["top"] - 0.5 <= status["top"] and status["bottom"] <= capsule["bottom"] + 0.5, ("inside its capsule", what, bar)
-    assert bar["title"]["w"] + 0.5 >= bar["start"], ("the name shows its start", what, bar)
+    assert bar["title"]["w"] >= bar["start"], ("the name shows its start", what, bar)
     assert chip["word"] == (chip["fit"] != "mark") and bar["fit"] in ("", "tight"), (what, bar)
     assert bar["fit"] != "tight" or chip["fit"] == "mark", ("the chip yields its word before the bar tightens", what, bar)
     assert capsule["right"] + 0.5 <= chip["x"] and chip["whole"], (what, bar)
@@ -1786,7 +1786,9 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
                              project_admission_hold={"label": "Waiting for Project access"})])
     # Consciousness wakes tomorrow morning: the chip's word says a date and a time in the viewer's zone, and the host's
     # sentence, the chip's accessible name, says them in the server's zone, which it names; a Project's hover text has both.
-    wake = (datetime.now() + timedelta(days=1)).replace(hour=9, minute=41, second=0, microsecond=0).astimezone()
+    # Stay clear of the real host's midnight; for the viewer the wake is tomorrow.
+    wake = (datetime.now() + timedelta(days=2)).replace(hour=9, minute=41, second=0, microsecond=0).astimezone()
+    room_ui["page"].clock.set_fixed_time(wake - timedelta(hours=12))
     transport.next_wake = wake.isoformat()
     said = describe_consciousness_state({"next_wake_at": transport.next_wake}, True)["detail"]
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
@@ -1849,7 +1851,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     # bar), the chip, Panic and × (#5001).
     bar = page.evaluate(_PROJECT_BAR_READING)
     for _ in range(50):
-        if bar["triggers"] == 1 and bar["title"]["w"] + 0.5 >= bar["start"]:
+        if bar["triggers"] == 1 and bar["title"]["w"] >= bar["start"]:
             break
         page.wait_for_timeout(100)
         bar = page.evaluate(_PROJECT_BAR_READING)
@@ -1917,7 +1919,7 @@ def test_a_project_bar_keeps_the_names_start_and_brings_the_chips_clock_back_at_
                           projects=[PROJECT, OTHER_PROJECT])
     # One wake tomorrow at 09:41; the viewer's clock (Playwright's fixed time, its timers running) stands this evening,
     # then just after midnight, both long before the wake: the host's sentence stays, the word loses its date.
-    day = (datetime.now().astimezone() + timedelta(days=1)).date()
+    day = (datetime.now().astimezone() + timedelta(days=2)).date()  # The real host can cross midnight too.
     transport.next_wake = datetime(day.year, day.month, day.day, 9, 41).astimezone().isoformat()
     eve = datetime(day.year, day.month, day.day, 0, 10).astimezone() - timedelta(minutes=20)
     midnight = eve + timedelta(minutes=20)
@@ -1931,7 +1933,7 @@ def test_a_project_bar_keeps_the_names_start_and_brings_the_chips_clock_back_at_
     readings = {}
     for width, asked in ((320, 200), (340, 340), (395, 395)):
         drag_project_panel(page, asked)
-        bar = project_bar_when(page, lambda b: b["title"]["w"] + 0.5 >= b["start"], f"the bar at {width}")
+        bar = project_bar_when(page, lambda b: b["title"]["w"] >= b["start"], f"the bar at {width}")
         readings[width] = bar
         capture(page, f"project-bar-{width}")
         assert abs(bar["panel"]["w"] - width) <= 2, (width, bar["panel"])

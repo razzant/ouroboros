@@ -913,7 +913,7 @@ export function createRoomWork({
         ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
         const letters = Array.from(box.textContent.trim());
         const start = letters.length > 3 ? `${letters.slice(0, 3).join('')}…` : letters.join('');
-        return box.getBoundingClientRect().width + 0.5 >= ink.measureText(start).width;
+        return box.getBoundingClientRect().width >= ink.measureText(start).width;  // A fraction short drops a letter.
     }
     // A Project's consciousness chip in its bar (not the row it becomes in Telegram's shared row).
     const barChip = () => name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));

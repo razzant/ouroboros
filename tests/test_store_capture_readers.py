@@ -510,12 +510,14 @@ def test_nonterminal_reads_one_body_batch_only_for_possible_retry_latches(tmp_pa
 
     unrelated = [row("running", "running", **links, **stamp), row("plain-interrupted"),
                  row("mismatched-link", superseded_by="replacement", retry_task_id="different", **stamp),
+                 row("malformed-link", superseded_by="bad/id", retry_task_id="bad/id", **stamp),
                  row("settled", "completed", **links, **stamp)]
-    keep = {"running", "plain-interrupted", "mismatched-link"}
-    for count in (0, 1, 32):
+    keep = {"running", "plain-interrupted", "mismatched-link", "malformed-link"}
+    for count in (32, 1, 0):
         root = tmp_path / str(count)
         retire = [row(f"retired-{i}", **links, **stamp) for i in range(count)]
-        uncertain = [row(f"retry-{case}", **links, **stamp) for case in ("corrupt", "id", "status", "successor", "missing")]
+        uncertain = [row(f"retry-{case}", **links, **stamp) for case in ("corrupt", "id", "status", "successor", "missing", "no-retry", "other-retry", "padded")]
+        uncertain.append(row("retry-numeric", superseded_by="123", retry_task_id="123", **stamp))
         controls = [*uncertain, row("retry-no-stamp", **links)] if count > 1 else []
         publish(root, *unrelated, *retire, *controls)
         if controls:
@@ -526,6 +528,14 @@ def test_nonterminal_reads_one_body_batch_only_for_possible_retry_latches(tmp_pa
                     (json.dumps(row("other-id", **links, **stamp)), "retry-id"),
                     (json.dumps(row("retry-status", "running", **links, **stamp)), "retry-status"),
                     (json.dumps(row("retry-successor", superseded_by="different", **stamp)), "retry-successor"),
+                    # A body that disagrees with its index on either link field is no discharge.
+                    (json.dumps(row("retry-no-retry", superseded_by="replacement", **stamp)), "retry-no-retry"),
+                    (json.dumps(row("retry-other-retry", superseded_by="replacement", retry_task_id="different",
+                                    **stamp)), "retry-other-retry"),
+                    (json.dumps(row("retry-padded", superseded_by=" replacement ", retry_task_id="replacement",
+                                    **stamp)), "retry-padded"),
+                    # A JSON number must not pass for the text ID, even where SQL would coerce it.
+                    (json.dumps(row("retry-numeric", superseded_by=123, retry_task_id="123", **stamp)), "retry-numeric"),
                 ])
                 txn.conn.execute("DELETE FROM task_bodies WHERE task_id='retry-missing'")
         store.close_connections()

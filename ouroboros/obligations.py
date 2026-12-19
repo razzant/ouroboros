@@ -106,10 +106,17 @@ def _check_name(name: str) -> str:
 
 def _discharged_retry_ids(txn: store.Txn, records) -> set[str]:
     """Read bodies only for possible latches, once for the whole batch in the same snapshot."""
-    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_INTERRUPTED
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_INTERRUPTED, validate_task_id
 
-    candidates = {row["task_id"]: row["superseded_by"] for row in records
-                  if retry_latch_candidate(row["status"], row["superseded_by"], row["retry_task_id"])}
+    candidates = {}
+    for row in records:
+        successor = row["superseded_by"]
+        if retry_latch_candidate(row["status"], successor, row["retry_task_id"]) and isinstance(successor, str):
+            try:  # a malformed link stays undischarged and costs no body read
+                if validate_task_id(successor) == successor:
+                    candidates[row["task_id"]] = successor
+            except ValueError:
+                continue
     if not candidates:
         return set()
     # Keep the addressed IDs on the outer loop regardless of table statistics or batch size.
@@ -118,7 +125,10 @@ def _discharged_retry_ids(txn: store.Txn, records) -> set[str]:
         "CROSS JOIN task_bodies AS b ON b.task_id=CAST(candidate.key AS TEXT) "
         "WHERE CASE WHEN json_valid(b.body) THEN json_extract(b.body,'$.task_id')=b.task_id "
         "AND json_extract(b.body,'$.status')=? "
-        "AND trim(json_extract(b.body,'$.superseded_by'))=CAST(candidate.value AS TEXT) "
+        "AND json_type(b.body,'$.superseded_by')='text' "
+        "AND json_extract(b.body,'$.superseded_by')=CAST(candidate.value AS TEXT) "
+        "AND json_type(b.body,'$.retry_task_id')='text' "
+        "AND json_extract(b.body,'$.retry_task_id')=CAST(candidate.value AS TEXT) "  # the reciprocal edge, exactly
         "AND json_extract(b.body,'$.status_reconciled_from')=? END",
         (json.dumps(candidates), STATUS_INTERRUPTED, STATUS_CANCEL_REQUESTED))}
 
