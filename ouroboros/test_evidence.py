@@ -732,6 +732,7 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
     allocator's per-run carrier, not the contents of an unknown directory. Existing records are read
     and re-noted unchanged, v1 included. A run with no task or with an outer owner records nothing."""
     from ouroboros.session_scratch import recorded_scratch
+    from ouroboros.session_scratch_removal import bind_preflight_task
     from ouroboros.test_environment import temp_parents
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, _note_open_scratch, _owned_directory
@@ -740,6 +741,9 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
     root = _gate_container(root, identity)
     if not task_id or not drive or root.parent not in temp_parents():
         return
+    canonical = canonical_data_root(ctx)
+    if identity is not None and root.name.startswith("obs-preflight-"):
+        bind_preflight_task(root, canonical, task_id)
     owner = _owned_directory(drive, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, root.name), root)
     record = owner / "scratch.json"
     if os.path.lexists(record):
@@ -749,7 +753,7 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
         if identity is None:
             raise ValueError("no identity issued by this gate's fresh allocator")
         write_record(record, {**identity, "kept": kept, "containment_tokens": tokens})
-    _note_open_scratch(canonical_data_root(ctx), task_id, root.name, owner)
+    _note_open_scratch(canonical, task_id, root.name, owner)
 
 
 def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
@@ -757,7 +761,8 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
 
     What stays is recorded with the outcome: the kept paths, why, the lanes' containment tokens
     and, for a task's run, one session-scratch record (``record_kept_scratch``)."""
-    from ouroboros.test_environment import kept_facts, marker_text, retain_tree, retained_folders
+    from ouroboros.session_scratch_removal import remove_nonce_container
+    from ouroboros.test_environment import SCRATCH_CONTAINER_MARKER, kept_facts, marker_text, retain_tree, retained_folders
 
     cleanup = evidence.get("cleanup")
     # The run's own hold keeps its whole root; a marker beneath the root keeps only its folder.
@@ -804,11 +809,12 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
         try:
             if release_allowed:
                 kept_by_release = release(*cleanup[:4], hold)
-                if container != cleanup[1] and not cleanup[1].exists():
-                    # The workspace owner proved release. Its outside marker still must match before
-                    # the enclosing allocation goes; partial/nested holds never reach this branch.
-                    _gate_container(cleanup[1], evidence["scratch_ownership"])
-                    remove_scratch_tree(container)
+                if container != cleanup[1] and not (hold or kept or kept_by_release):
+                    try:
+                        os.lstat(cleanup[1])
+                    except FileNotFoundError:  # unreadable is not absent; the outer nonce must still match
+                        remove_nonce_container(container, SCRATCH_CONTAINER_MARKER,
+                                               verify=lambda: _gate_container(cleanup[1], evidence["scratch_ownership"]))
                 cleanup_status = "released"
             if container.exists():
                 cleanup_status = "retained"
@@ -858,8 +864,6 @@ def remove_scratch_tree(path) -> None:
     Unlike subagent_worktrees._force_rmtree this reports a failed retry: test
     owners must retain/disclose it, not silently report a successful deletion.
     """
-    import stat
-
     def onerror(function, name, info):
         if os.name != "nt" or not isinstance(info[1], PermissionError):
             raise info[1]
@@ -869,13 +873,19 @@ def remove_scratch_tree(path) -> None:
     shutil.rmtree(path, onerror=onerror)
 
 
-def stamp_preflight_owner(container: Path, *, repo: Path | None = None, materializing: bool | None = None) -> bool:
-    """Stamp PID/birth, repository and add custody (nested gate: False; invalid top-level marker: raise)."""
+def preflight_owner_record(repo: Path | None) -> dict:
+    """The process and repository facts shared by allocation and Git add."""
     from ouroboros.process_identity import process_kernel_birth as birth
-    from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER as MARKER
+
+    return {"pid": os.getpid(), "birth": birth(os.getpid()), **({"repo": os.fspath(repo)} if repo is not None else {})}
+
+
+def stamp_preflight_owner(container: Path, *, repo: Path | None = None, materializing: bool | None = None) -> bool:
+    """Update add custody without changing the existing Keep binding (nested gate: False)."""
+    from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER
     from ouroboros.utils import atomic_write_json
 
-    stamp = container / MARKER
+    stamp = container / PREFLIGHT_OWNER_MARKER
     if not container.name.startswith("obs-preflight-"):
         return False
     if not stat.S_ISREG(stamp.lstat().st_mode):
@@ -883,9 +893,9 @@ def stamp_preflight_owner(container: Path, *, repo: Path | None = None, material
     record = json.loads(stamp.read_text(encoding="utf-8"))
     if not isinstance(record, dict):
         raise ValueError("preflight owner marker is not a record")
-    atomic_write_json(stamp, {**record, "pid": os.getpid(),
-                              "birth": birth(os.getpid()), **({"repo": os.fspath(repo)} if repo is not None else {}),
-                              **({"materializing": materializing} if materializing is not None else {})})
+    if materializing is not None:
+        record["materializing"] = materializing
+    atomic_write_json(stamp, {**record, **preflight_owner_record(repo)})
     return True
 
 
@@ -914,11 +924,13 @@ def _reaped_runner_failure_text(markers: list[Path]) -> str:
     return "\n".join(texts)
 
 
-def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) -> int:
+def sweep_abandoned_preflight_trees(repo: Path, *, data_root=None, min_age_sec: float = 3600.0) -> int:
     """Reap abandoned preflights with settled custody; Keep and unproven registration retain them."""
     from ouroboros import maintenance_jobs
+    from ouroboros.install_identity import canonical_root
+    from ouroboros.session_scratch_removal import PreflightKeep, preflight_sweep_proof, remove_nonce_container
     from ouroboros.test_environment import (
-        PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
+        SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
         default_temp_parent, retention_markers, session_scratch_parent,
     )
     from ouroboros.worktree_removal import (
@@ -927,6 +939,7 @@ def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) 
 
     now, uid, removed = time.time(), getattr(os, "getuid", lambda: None)(), 0
     repo_worktrees = repo_worktrees_registry(Path(repo))
+    keep = PreflightKeep(Path(data_root) if data_root is not None else canonical_root())
     for parent in dict.fromkeys((default_temp_parent(), session_scratch_parent())):
         if not parent.is_dir():
             continue
@@ -937,10 +950,7 @@ def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) 
                 st = entry.lstat()
                 if (uid is not None and st.st_uid != uid) or (now - st.st_mtime < min_age_sec):
                     continue
-                stamp = entry / PREFLIGHT_OWNER_MARKER
-                if not (entry / SCRATCH_CONTAINER_MARKER).is_file() or stamp.is_symlink() or not stamp.is_file():
-                    continue
-                owner = json.loads(stamp.read_text(encoding="utf-8"))
+                owner, verify = preflight_sweep_proof(entry, st)
                 if not isinstance(owner, dict) or ("materializing" in owner and owner["materializing"] is not False):
                     continue  # an add its owner began and never measured gone holds all, gitfile or not, lock or not
                 if maintenance_jobs.runner_alive({"runner": owner}) is not False:
@@ -955,29 +965,33 @@ def sweep_abandoned_preflight_trees(repo: Path, *, min_age_sec: float = 3600.0) 
                 if wt.is_symlink() or current.parent.is_symlink():
                     continue
                 git_entry = wt / ".git"
-                if os.path.lexists(git_entry):
-                    if repo_worktrees is None or worktree_gitdir(wt).resolve(strict=False).parent != repo_worktrees:
+                with keep.gate(entry, owner) as held:
+                    if held:
                         continue
-                    ended = owner.get("materializing") is False  # its add measured gone: no Git writes there
-                    if remove_worktree_registration(repo, wt, override_initializing=ended, timeout=15):
-                        continue  # Git still lists it (a lock, a failed remove or an unreadable list): kept as it is
-                # Shared temp parents hold other repos' trees: no gitfile clears a failed removal or proves none.
-                elif any(line.startswith(_WORKTREE_REMOVAL_FAILURE) for line in retained.splitlines()):
-                    log.warning("Preflight tree %s kept: Git removal failed and no gitfile identifies its repository", entry)
-                    continue
-                elif not isinstance(recorded := owner.get("repo"), str) or not Path(recorded).is_absolute() or (
-                        repo_worktrees is None or repo_worktrees_registry(Path(recorded)) != repo_worktrees):
-                    log.warning("Preflight tree %s kept: no gitfile or recorded owner of this repository", entry)
-                    continue
-                elif any(listed_worktree(repo, path)[0] != "not listed" for path in (current, legacy)):
-                    log.warning("Preflight tree %s kept: Git has or may still have a worktree registration", entry)
-                    continue
-                if retained:
-                    log.info("Sweeping dead-owner preflight tree %s retained for: %s", entry, retained)
-                remove_scratch_tree(entry)
-                if not entry.exists():
-                    removed += 1
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    verify()  # no Git removal after observing another owner or container under the gate
+                    if os.path.lexists(git_entry):
+                        if repo_worktrees is None or worktree_gitdir(wt).resolve(strict=False).parent != repo_worktrees:
+                            continue
+                        ended = owner.get("materializing") is False  # its add measured gone: no Git writes there
+                        if remove_worktree_registration(repo, wt, override_initializing=ended, timeout=15):
+                            continue  # Git still lists it or we could not read the list
+                    # Shared temp parents hold other repos' trees: no gitfile clears a failed removal or proves none.
+                    elif any(line.startswith(_WORKTREE_REMOVAL_FAILURE) for line in retained.splitlines()):
+                        log.warning("Preflight tree %s kept: Git removal failed and no gitfile identifies its repository", entry)
+                        continue
+                    elif not isinstance(recorded := owner.get("repo"), str) or not Path(recorded).is_absolute() or (
+                            repo_worktrees is None or repo_worktrees_registry(Path(recorded)) != repo_worktrees):
+                        log.warning("Preflight tree %s kept: no gitfile or recorded owner of this repository", entry)
+                        continue
+                    elif any(listed_worktree(repo, path)[0] != "not listed" for path in (current, legacy)):
+                        log.warning("Preflight tree %s kept: Git has or may still have a worktree registration", entry)
+                        continue
+                    if retained:
+                        log.info("Sweeping dead-owner preflight tree %s retained for: %s", entry, retained)
+                    remove_nonce_container(entry, SCRATCH_CONTAINER_MARKER, verify=verify)
+                    if not os.path.lexists(entry):
+                        removed += 1
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
                 continue
     return removed
 

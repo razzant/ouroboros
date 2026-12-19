@@ -351,16 +351,10 @@ def _cursor(raw: Dict[str, bytes], errors: Dict[str, str]) -> Optional[Dict[str,
     from ouroboros.memory_nomination_receipts import parse_meta
 
     try:
-        meta = parse_meta(raw["meta"])  # strict: duplicate keys and malformed nominations are refused
-        offset = meta.get("last_consolidated_offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("legacy cursor offset is invalid")
-        if not isinstance(meta.get("chat_log_signature", {}), dict):
-            raise ValueError("legacy cursor generation is invalid")
+        return parse_meta(raw["meta"])
     except ValueError as exc:
         errors["meta"] = str(exc)
         return None
-    return meta
 
 
 def _flat(raw: Dict[str, bytes], errors: Dict[str, str]) -> str:
@@ -412,11 +406,12 @@ def _cursor_start(root: pathlib.Path, meta: Optional[Dict[str, Any]], has_blocks
                   error: Optional[str]) -> Tuple[Optional[int], int, Optional[str]]:
     """The old generation-relative row cursor translated by the store's durable ordinals."""
     from ouroboros.chat_chain import generation_cursor
+    from ouroboros.memory_nomination_receipts import MISSING_CURSOR, missing_cursor
 
     if meta is None:
         return None, 0, f"the old cursor is unreadable ({error})"
-    if not meta and has_blocks:
-        return None, 0, "the old cursor file is missing while legacy blocks exist"
+    if missing_cursor(meta, has_blocks=has_blocks):
+        return None, 0, MISSING_CURSOR
     cursor, missing = generation_cursor(root, meta)
     if missing:
         return None, 0, "the old cursor's chat generation no longer exists"

@@ -9,7 +9,6 @@ import sys
 
 import pytest
 
-from ouroboros import force_remove
 from ouroboros.tools import process_facts as facts
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.workspace_preflight import OPEN_SCRATCH_DIR, SESSION_SCRATCH_DIRNAME
@@ -158,18 +157,24 @@ def test_unsupported_target_or_access_refuses_before_writing(local, target, monk
     (True, "files", "direct"),
 ])
 def test_failed_cleanup_keeps_the_custody_record(local, monkeypatch, tmp_path, preparation_fails, keep, dispatch):
-    from ouroboros import session_scratch_allocation as allocation
+    from ouroboros import session_scratch, session_scratch_allocation as allocation
     from ouroboros.tools.shell import _run_shell
     from ouroboros.tools.tool_result import _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar
     from tests.test_tool_classification_differential import CURRENT_PRODUCER_CONTRACTS, _published_answer
 
     registry, ctx, drive = local
     prepared = []
-    real_prepare, real_open, real_remove = allocation.prepare_session_scratch, os.open, force_remove.force_rmtree
+    marker_bytes = []
+    real_prepare, real_open, real_unlink = allocation.prepare_session_scratch, os.open, os.unlink
+    marker_name = session_scratch.SCRATCH_MARKER
+    leftover = "settings-cleanup-refusal.txt"
 
     def record_workspace(*args, **kwargs):
         workspace = real_prepare(*args, **kwargs)
         assert workspace.parent.parent == (tmp_path / "temp").resolve()
+        if keep == "records":
+            (workspace.parent / leftover).write_bytes(b"synthetic leftover beside w")
+        marker_bytes.append((workspace.parent / marker_name).read_bytes())
         prepared.append(workspace)
         return workspace
 
@@ -179,15 +184,15 @@ def test_failed_cleanup_keeps_the_custody_record(local, monkeypatch, tmp_path, p
             raise OSError(f"synthetic preparation failure: {VALUE}")
         return real_open(path, flags, *args, **kwargs)
 
-    def maybe_keep(path):
-        if prepared and ((keep == "files" and path == prepared[0]) or
-                         (keep == "records" and path == prepared[0].parent)):
-            return  # Let the fixture owner clean its own tmp_path; never delete a path read from a record.
-        real_remove(path)
+    def maybe_keep(path, *args, **kwargs):
+        if (keep == "files" and pathlib.Path(path).name == "setting-0"
+                or keep == "records" and pathlib.Path(path).name == leftover):
+            raise PermissionError("synthetic unlink refusal")
+        return real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(allocation, "prepare_session_scratch", record_workspace)
     monkeypatch.setattr(os, "open", maybe_fail_open)
-    monkeypatch.setattr(force_remove, "force_rmtree", maybe_keep)
+    monkeypatch.setattr(os, "unlink", maybe_keep)
     refs = {"CARD_FILE": KEY, "PLANT_FILE": "GARDEN_KIND"}
     args = {"cmd": [sys.executable, "-c", READER], facts.SETTINGS_FILE_FIELD: refs}
     if dispatch == "registry":
@@ -220,11 +225,16 @@ def test_failed_cleanup_keeps_the_custody_record(local, monkeypatch, tmp_path, p
         [owner] = _owner_home(drive).iterdir()
         [note] = _notes(drive)
         assert json.loads(note.read_text())["owner"] == str(owner)
-        assert json.loads((owner / "scratch.json").read_text())["path"] == str(workspace.parent)
+        assert session_scratch.recorded_scratch(owner / "scratch.json") == workspace.parent
+        assert (workspace.parent / marker_name).read_bytes() == marker_bytes[0]
         if keep == "files":
             assert "settings files may remain" in result.text and (workspace / "setting-0").is_file()
         else:
             assert "no settings files remain" in result.text and not workspace.exists()
+            assert (workspace.parent / leftover).read_bytes() == b"synthetic leftover beside w"
+        monkeypatch.setattr(os, "unlink", real_unlink)
+        assert session_scratch.release_session_scratch(owner.parent.parent) == []
+        assert not workspace.parent.exists()
     else:
         assert "settings_file_cleanup" not in result.meta and "SECRET_FILE_CLEANUP_FAILED" not in result.text
         assert not workspace.parent.exists() and _notes(drive) == [] and list(_owner_home(drive).iterdir()) == []

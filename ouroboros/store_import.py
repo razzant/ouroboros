@@ -199,12 +199,13 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
                 raise
     report["duration_seconds"] = round(time.monotonic() - started, 3)
     supervisor_row(root, "current_store_import", {"phase": report["status"],
-                                                  **{key: value for key, value in report.items() if key not in ("drives", "_bindings")}})
+                                                  **{key: value for key, value in report.items() if key != "drives" and not key.startswith("_")}})
     return report
 
 
 def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             body_sha: Optional[str] = None, initialize_journal: bool = False) -> Tuple[Dict[str, Any], list]:
+    from ouroboros.cancel_intents import cancel_latch_candidates
     from ouroboros.platform_layer import kernel_file_locks_enforced
     from ouroboros.startup_migrations import stamp
     state, header = store.probe(root)
@@ -221,6 +222,8 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             facts = {key: txn.meta(key) for key in ("phase", "generation", "lock_tier", "schema_version",
                      "legacy_results", "last_store_body", "job:legacy_reconcile", "job:current_store_import", "export")}
             derive, bindings = rederive or _flags_need_derivation(txn), store_bindings.boot_state(txn)  # its one read
+            latches = (cancel_latch_candidates(txn) if body_sha is not None and not rederive
+                       and (facts["phase"] or PUBLISHED) == PUBLISHED else {})
         tier_record = _lock_tier(root, facts["lock_tier"])
         tier = tier_record["tier"]
         retiered = {"retiered_from": header} if header != tier else {}
@@ -265,7 +268,10 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
                 report["journal_selected"] = _select_journal(root, path, tier)
             if not store.generation_stamped(root):
                 stamp(root, **{GENERATION_KEY: GENERATION})
-            _latches_into_intents(root, report.pop("latched", []))
+            if rederive:
+                report["cancel_latches"] = _latches_into_intents(root, report.pop("latched", []))
+            if latches:
+                report["_cancel_latches"] = latches  # replay outside the store read, before admission
             return {**report, "lock_tier": tier, **retiered, **flags,
                     "_import_job": facts["job:current_store_import"],
                     "legacy_reconcile": "scheduled" if scheduled else "not_needed"}, quarantined
@@ -406,7 +412,7 @@ def _derive_flag_columns(txn: Txn, *, rederive: bool = False) -> Dict[str, Any]:
 
 
 def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, lock_tier_record: dict) -> Tuple[Dict[str, Any], list]:
-    from ouroboros.startup_migrations import boot_admissions, migrate_cancel_latches, stamp
+    from ouroboros.startup_migrations import boot_admissions, stamp
 
     sets = _read_sets(root)
     sets_baseline = _sets_baseline(sets)  # the same file snapshot, before boot/chain admissions
@@ -441,24 +447,19 @@ def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, loc
             tmp.unlink()
     store.fsync_directory(path.parent)
     stamp(root, **{GENERATION_KEY: GENERATION})  # after publication: a published, unstamped store is still ours
-    _latches_into_intents(root, [task_id for task_id, entry in baseline.items() if entry.get("latch_stamped")])
-    migrate_cancel_latches(root, records=[(task_id, document, "") for task_id, document in records])
+    latches = _latches_into_intents(root, [task_id for task_id, entry in baseline.items() if entry.get("latch_stamped")])
     return {"status": "completed", "lock_tier": tier, "results": len(records), "quarantined": len(quarantined),
-            "refused": len(refused), "sets": len(sets)}, quarantined
+            "refused": len(refused), "sets": len(sets), "cancel_latches": latches}, quarantined
 
 
-def _latches_into_intents(root: pathlib.Path, latched: List[str]) -> None:
-    """The legacy latch rows this import stamped: one typed events row per import, and each
-    becomes a cancel intent (the generation watermark does not gate rows an old body wrote later)."""
-    if not latched:
-        return
+def _latches_into_intents(root: pathlib.Path, latched: List[str]) -> int:
+    """Log the carve-out once, then adopt all indexed latches (even ones stamped before this import)."""
     from ouroboros.cancel_intents import migrate_legacy_cancel_latches
 
-    append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "task_result_cancel_latch_admitted",
-                                              "count": len(latched), "task_ids": latched, "reason": "unstamped_pre_7_0"})
-    with store.open_store(root, write=False) as txn:
-        records = [(task_id, txn.load(task_id), "") for task_id in latched]
-    migrate_legacy_cancel_latches(root, records=[record for record in records if record[1]])
+    if latched:
+        append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "task_result_cancel_latch_admitted",
+                     "count": len(latched), "task_ids": latched, "reason": "unstamped_pre_7_0"})
+    return len(migrate_legacy_cancel_latches(root))
 
 
 def _custody_rows(root: pathlib.Path, records: List[Record]) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Dict[str, Any]]]]:
@@ -554,12 +555,27 @@ def _unreadable(exc: OSError, path: pathlib.Path, what: str = "task result") -> 
     return kind(f"{what} not readable ({name}), import aborted: {path}")
 
 
+def _json_paths(directory: pathlib.Path, what: str) -> List[pathlib.Path]:
+    """Only a missing directory is empty; a failed listing never proves deletion."""
+    try:
+        entries = os.scandir(directory)  # Path.glob can suppress directory read errors
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _unreadable(exc, directory, what) from exc
+    try:
+        with entries:
+            return sorted(pathlib.Path(entry.path) for entry in entries if entry.name.endswith(".json"))
+    except OSError as exc:
+        raise _unreadable(exc, directory, what) from exc
+
+
 def _read_results(root: pathlib.Path):
     records: List[Record] = []
     baseline: Dict[str, Dict[str, Any]] = {}
     quarantined: List[Dict[str, str]] = []
     refused: Dict[str, str] = {}
-    for path in sorted(task_results_dir(root, create=False).glob("*.json")):
+    for path in _json_paths(task_results_dir(root, create=False), "task results"):
         raw = _read_result(path)
         if raw is None:
             continue
@@ -584,15 +600,7 @@ def _read_sets(root: pathlib.Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """One complete snapshot: missing files are absent; unreadable or malformed files abort
     typed, leaving their bytes in place and published rows intact for a later retry."""
     sets: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    directory = set_file_path(root, "nonterminal").parent
-    try:
-        with os.scandir(directory) as entries:  # Path.glob can suppress directory read errors
-            paths = sorted(pathlib.Path(entry.path) for entry in entries if entry.name.endswith(".json"))
-    except FileNotFoundError:
-        return sets
-    except OSError as exc:
-        raise _unreadable(exc, directory, "obligation sets") from exc
-    for path in paths:
+    for path in _json_paths(set_file_path(root, "nonterminal").parent, "obligation sets"):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(value, dict) or not all(isinstance(row, dict) for row in value.values()):
@@ -614,14 +622,8 @@ def _quarantined_occupied(root: pathlib.Path, admitted: List[str]) -> Dict[str, 
     """Recover reservations after a quarantine rename outlived an interrupted import/transaction.
     Admitted rows win; deletion backups are evidence of retirement, not refused admission."""
     directory = task_results_dir(root, create=False) / TASK_RESULT_QUARANTINE_DIR
-    try:
-        with os.scandir(directory) as entries:
-            identities = {re.sub(r"\.[0-9a-f]{8}$", "", pathlib.Path(entry.name).stem)
-                          for entry in entries if entry.name.endswith(".json") and not re.search(r"\.deleted-\d{8}T\d{6}Z\.json$", entry.name)}
-    except FileNotFoundError:
-        return {}
-    except OSError as exc:
-        raise _unreadable(exc, directory, "task result quarantine") from exc
+    identities = {re.sub(r"\.[0-9a-f]{8}$", "", path.stem) for path in _json_paths(directory, "task result quarantine")
+                  if not re.search(r"\.deleted-\d{8}T\d{6}Z\.json$", path.name)}
     return {task_id: "quarantined_before_import" for task_id in identities - set(admitted)}
 
 
@@ -696,7 +698,7 @@ def _reconcile(root: pathlib.Path, txn: Txn) -> Tuple[Dict[str, Any], list]:
     baseline_changed = False
     present: Dict[str, Tuple[pathlib.Path, Optional[bytes]]] = {}
     changed: List[str] = []
-    for path in sorted(task_results_dir(root, create=False).glob("*.json")):
+    for path in _json_paths(task_results_dir(root, create=False), "task results"):
         entry = baseline.get(path.stem)
         try:
             info = path.stat()

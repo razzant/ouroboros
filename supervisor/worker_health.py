@@ -16,6 +16,7 @@ import functools
 import logging
 import pathlib
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 from ouroboros.host_notice import fixed_source, notice
@@ -168,6 +169,23 @@ def ensure_workers_healthy() -> None:
 # Per slot id: the dead process whose death this process journaled. While its replacement's spawn stays refused the
 # reaper hands that slot back to every tick (``reaping`` cleared for recovery): one death is one row, not one a tick.
 _DEATHS_RECORDED: Dict[int, Any] = {}
+# Leave this exact dead slot available to Stop for one whole watchdog pass.
+_STOP_HANDOFFS: Dict[int, dict] = {}
+
+
+@contextmanager
+def retry_stop_handoff_sweep(root: pathlib.Path):
+    """Release only jobs the sweep could observe from its first intent read."""
+    with _queue_lock:
+        waiting = [(wid, job) for wid, job in _STOP_HANDOFFS.items() if job["drive_root"] == str(root)]
+    try:
+        yield
+    finally:
+        if waiting:
+            with _queue_lock:
+                for wid, job in waiting:
+                    if _STOP_HANDOFFS.get(wid) is job:
+                        _STOP_HANDOFFS.pop(wid)
 
 
 def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
@@ -187,6 +205,11 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
             continue
         if w.proc.is_alive():
             continue
+        handoff = _STOP_HANDOFFS.get(wid)
+        if handoff:
+            if _dead_job_is_current(handoff):
+                continue
+            _STOP_HANDOFFS.pop(wid)
         w.reaping = True
         task = dict(meta.get("task") or {}) if isinstance(meta, dict) else {}
         attempt = int((meta or {}).get("attempt") or task.get("_attempt") or 1)
@@ -328,7 +351,7 @@ def recover_confirmed_dead_worker(job: dict) -> None:
             from supervisor.conversation_lane import conversation_row
 
             with nullcontext() if conversation_row(job["meta"]) else defer_packed_parts():
-                _recover_crashed_task_without_terminal(job, queue)
+                _recover_crashed_task_without_terminal(job, queue, current=current)
     if not job.get("skip_respawn"):
         with _queue_lock:
             owned = (_pool().WORKERS.get(job["worker_id"]) is w
@@ -644,7 +667,49 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
     return reason_code
 
 
-def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
+def _retry_tree_owns_stop(root: pathlib.Path, task_id: str, current: Optional[dict]) -> bool:
+    """The same admitted pair as guarded cancel publication, observed off Q."""
+    from ouroboros.cancel_retry_lineage import CancelIntentLineageIndeterminate, retry_root_shape
+
+    # Restored pending envelopes can omit both retry markers; read the already loaded CURRENT row.
+    lineage = retry_root_shape(task_id, current or {})
+    if not lineage["is_retry_root_attempt"]:
+        return False
+    from ouroboros.cancel_intents import (
+        INTENT_CLAIMED, INTENT_REQUESTED, SCOPE_CASCADE, SCOPE_SINGLE, STOP_POLICY_IMMEDIATE,
+        CancelIntentProjectionCorrupt, _LATCH_SOURCE, _covering_cascade, active_intents,
+        conditional_park_close, stop_policy,
+    )
+    from ouroboros.store import StoreBusy, open_store
+
+    try:
+        intents = active_intents(root, strict=True, include_close=True)
+    except CancelIntentProjectionCorrupt:
+        return False  # no proven owner to yield to; the watchdog discloses the damage
+    logical_id = lineage["root_task_id"]
+    stop = intents.get(logical_id) or {}
+    request_id = stop.get("request_id")
+    if (stop.get("task_id") != logical_id or not request_id or conditional_park_close(stop)
+            or stop.get("scope") != SCOPE_CASCADE or stop.get("state") not in (INTENT_REQUESTED, INTENT_CLAIMED)):
+        return False
+    exact = intents.get(task_id)
+    if exact is not None and not (
+        exact.get("task_id") == task_id and exact.get("source") == _LATCH_SOURCE
+        and exact.get("request_id") and exact.get("cascade_latch") == request_id
+        and exact.get("state") in (INTENT_REQUESTED, INTENT_CLAIMED) and exact.get("scope") == SCOPE_SINGLE
+        and stop_policy(exact) == STOP_POLICY_IMMEDIATE and not conditional_park_close(exact)
+    ):
+        return False  # an independent Stop or Close is not this cascade's latch
+    try:
+        with open_store(root, write=False, wait_sec=0) as txn:
+            return _covering_cascade(root, txn, task_id, intents, request_id)["task_id"] == logical_id
+    except StoreBusy:
+        return True  # a matching open request, with the pair temporarily unreadable
+    except CancelIntentLineageIndeterminate as exc:
+        return isinstance(exc.__cause__, StoreBusy)  # a broken or superseded pair never holds a crash
+
+
+def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Optional[dict] = None) -> None:
     """The previous crash outcome/retry policy, running on the existing reaper."""
     from supervisor.worker_owner_wait import has_owner_wait_checkpoint
     from supervisor.task_reaper import TerminalFileRecoveryPending
@@ -703,8 +768,16 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
     # Reconstruct cost/rounds from the usage ledger once, only for a rollup or interruption written below (the
     # worker died pre-finalize, so the event would otherwise carry zeros): a prepared retry's passes write neither.
     r_cost_fields = functools.cache(lambda: _pool().reconstruct_task_cost(task_id, fields=True))
+    retry_stop = _retry_tree_owns_stop(root, task_id, current)
     with _queue_lock:
         if not _dead_job_is_current(job):
+            return
+        if retry_stop:
+            # A busy cancel write can leave this dead slot in RUNNING. Hand it back to the ordinary
+            # Stop watchdog without letting the next health tick reserve it back.
+            _STOP_HANDOFFS[wid] = job
+            w.reaping = False
+            job["skip_respawn"] = True
             return
 
     terminal_event = None

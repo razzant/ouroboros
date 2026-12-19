@@ -301,7 +301,7 @@ def _forward_late_quiz_answer(
     if chat_id is None:
         return False, reason
     from ouroboros.chat_uploads import staging_specs, stored_refs
-    from ouroboros.owner_quiz import late_answer_owner_text
+    from ouroboros.owner_quiz import late_answer_message_id, late_answer_owner_text
 
     text, files = late_answer_owner_text(block), stored_refs(block.get("attachments"))
     if not text and not files:
@@ -328,7 +328,7 @@ def _forward_late_quiz_answer(
             contact["child_work_ref"] = str(child)
         snapshot["presence_contact"] = contact
     return deliver_as_owner_message(
-        drive_root, chat_id, text, f"quiz_late_answer:{task_id}:{quiz_id}", source=source,
+        drive_root, chat_id, text, late_answer_message_id(task_id, quiz_id), source=source,
         task_metadata=metadata,
     )
 

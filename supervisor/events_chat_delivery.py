@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from ouroboros.utils import utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
-from ouroboros.store import acquisition_budget
+from ouroboros.store import acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
 from supervisor.event_observation import (
@@ -928,8 +928,7 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
     block = quiz_states(ctx.DRIVE_ROOT, tid).get(qid) or {}
     if not block or block.get("state") != "closed":
         return
-    block = claim_quiz_delivery(ctx.DRIVE_ROOT, tid, qid, force=evt.get("owner_retry") is True)
-    if not block:
+    if not (block := claim_quiz_delivery(ctx.DRIVE_ROOT, tid, qid, force=evt.get("owner_retry") is True)):
         return
     try:
         if (block.get("delivery") or {}).get("publication_pending") and "publication_chat_id" not in block:
@@ -994,13 +993,14 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                     record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "mailbox_write_failed")
                     return
         if chat_id is None:
-            if reason == "publication_address_unknown":  # the import's verdict may owe its note nowhere
-                from ouroboros import obligations
-                from ouroboros.startup_migrations import retire_closures_owed_nowhere
+            if reason == "publication_address_unknown":  # re-prove an absent card after the letter stage
+                from ouroboros.startup_migrations import recheck_question_gaps
 
                 key = f"question:{tid}:{qid}"
-                if verdict := obligations.members(ctx.DRIVE_ROOT, "unknowns").get(key):
-                    retire_closures_owed_nowhere(ctx.DRIVE_ROOT, {key: verdict})  # after the letter stage above
+                with open_store(ctx.DRIVE_ROOT, write=False) as txn:
+                    verdict = txn.get_row("unknowns", key)
+                if verdict:
+                    recheck_question_gaps(ctx.DRIVE_ROOT, {key: verdict}, closures_only=True)
             return
         block = mark_discharged(ctx.DRIVE_ROOT, tid, qid) or block
         ctx.bridge.send_quiz_state(quiz_id=qid, task_id=tid, state="closed", chat_id=chat_id,

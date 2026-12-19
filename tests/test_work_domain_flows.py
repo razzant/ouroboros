@@ -513,7 +513,8 @@ def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ende
     assert _records(env)  # an unconfirmed group keeps its record for settlement
 
 
-def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True], ids=["normal", "partial_removal"])
+def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypatch, partial):
     """A native run's staged inputs sit in a session scratch its task's drive owns: the custody release retires the
     folder with the task, and a producer's retention marker keeps it as a visible hold instead."""
     from ouroboros import delegate_readonly_inputs, session_scratch
@@ -547,7 +548,31 @@ def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypat
         assert folder.name == "w" and folder.parent.parent == staging / "scratch" and record["path"] == str(folder.parent), (folder, record)
         folders.append(folder)
     (folders[1] / RETENTION_MARKER).write_text("the producer kept these inputs\n", encoding="utf-8")
-    retained = session_scratch.release_session_scratch(drive)
+    if partial:
+        workspace, marker = folders[0], folders[0].parent / session_scratch.SCRATCH_MARKER
+        before = marker.read_bytes()
+        disposable = workspace / "removable.txt"
+        disposable.write_bytes(b"disposable")
+        original, calls = work_domain._effect, []
+
+        def fail_after_one_file(verb, path, argv, **kwargs):
+            if verb == "remove" and path in (str(workspace), str(workspace.parent)):
+                calls.append(argv)
+                work_domain.remove(disposable)
+                if path == str(workspace.parent):  # model the old recursive removal spending its marker too
+                    work_domain.remove(marker)
+                raise OSError("synthetic managed removal failed after one file")
+            return original(verb, path, argv, **kwargs)
+
+        with monkeypatch.context() as fault, service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+            fault.setattr(work_domain, "_effect", fail_after_one_file)
+            with pytest.raises(OSError, match="after one file"):
+                session_scratch.release_session_scratch(drive)
+        assert not seen and calls == [["rm", "-rf", "--", work_domain.container_path(workspace)]]
+        assert not disposable.exists() and (workspace / "inputs.json").is_file() and marker.read_bytes() == before
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        retained = session_scratch.release_session_scratch(drive)
+    assert not seen
     assert not folders[0].exists() and folders[1].exists()
     assert [row["path"] for row in retained] == [str(folders[1].parent)] and "kept these inputs" in retained[0]["example"]
     from tests._shared import retire_synthetic_retention

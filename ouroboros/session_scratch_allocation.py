@@ -159,6 +159,7 @@ def _absence_confirmed(path: pathlib.Path) -> bool:
 def foreground_settings_scratch(ctx: Any, kept: list[str]):
     """Own a fresh 0700 workspace before the caller can write Settings bytes into it."""
     from ouroboros.force_remove import force_rmtree
+    from ouroboros.session_scratch_removal import remove_nonce_container
     from ouroboros.task_results import validate_task_id
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.utils import atomic_write_json
@@ -172,10 +173,11 @@ def foreground_settings_scratch(ctx: Any, kept: list[str]):
     owner = custody._owned_directory(ctx.drive_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution)
     note = canonical_data_root(ctx) / OPEN_SCRATCH_DIR / task_id / f"{key}.json"
     record = owner / "scratch.json"
-    workspace = None
+    workspace = row = None
     write_window_opened = False
     try:
         workspace = prepare_session_scratch(record, execution, workspace_mode=0o700)
+        row = custody._scratch_record(record)
         for directory in (workspace.parent, workspace):
             info = directory.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -193,18 +195,18 @@ def foreground_settings_scratch(ctx: Any, kept: list[str]):
             if not _absence_confirmed(owner):
                 kept.append("records_unconfirmed")
         else:
-            force_rmtree(workspace)
-            if not _absence_confirmed(workspace):
-                kept.append("files_unconfirmed" if write_window_opened else "records_unconfirmed")
+            if isinstance(row, dict) and row.get("schema_version") == 2:
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    remove_nonce_container(workspace.parent, custody.SCRATCH_MARKER, first=workspace.name,
+                                           verify=lambda: custody._recorded_scratch(record, row))
+            if not _absence_confirmed(workspace.parent):
+                files_unconfirmed = write_window_opened and not _absence_confirmed(workspace)
+                kept.append("files_unconfirmed" if files_unconfirmed else "records_unconfirmed")
             else:
-                force_rmtree(workspace.parent)
-                if not _absence_confirmed(workspace.parent):
+                force_rmtree(owner)
+                owner_removed = _absence_confirmed(owner)
+                if owner_removed:
+                    with contextlib.suppress(OSError):
+                        note.unlink(missing_ok=True)
+                if not owner_removed or not _absence_confirmed(note):
                     kept.append("records_unconfirmed")
-                else:
-                    force_rmtree(owner)
-                    owner_removed = _absence_confirmed(owner)
-                    if owner_removed:
-                        with contextlib.suppress(OSError):
-                            note.unlink(missing_ok=True)
-                    if not owner_removed or not _absence_confirmed(note):
-                        kept.append("records_unconfirmed")
