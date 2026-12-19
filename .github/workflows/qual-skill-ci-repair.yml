@@ -1,0 +1,82 @@
+name: Qualify skill CI contract repair (#5747)
+
+on:
+  push:
+    branches: [qual/skill-candidate-ci-5747]
+
+permissions:
+  contents: read
+
+jobs:
+  affected:
+    name: "Ten #5747 cases (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON_DOWNLOADS: never
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin repair and remove test-only workflow from the tested checkout
+        run: |
+          set -eu
+          target=$(git rev-parse HEAD^1)
+          test "$(git diff --name-only "$target" HEAD)" = '.github/workflows/qual-skill-ci-repair.yml'
+          test "$(git rev-parse "$target^{tree}")" = 615daa0a7a70d4f396e90029a2bb130575230830
+          git switch --detach "$target"
+          printf 'Product: %s\nBase: %s\n' "$target" "$(git rev-parse HEAD^1)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Sync locked test dependencies
+        run: uv sync --locked --group dev --no-install-project --python "$(python -c 'import sys; print(sys.executable)')"
+      - name: Test exact IDs from the post-merge record
+        run: |
+          set -eu
+          evidence="$RUNNER_TEMP/qual5747"
+          py=$(uv run --no-sync python -c 'import sys; print(sys.executable)')
+          uv run --no-sync python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 240 \
+            --evidence-dir "$evidence" -- "$py" -m pytest -o addopts= -v -ra --tb=short \
+            'tests/test_architecture_r1_contracts.py::test_skill_lifecycle_facts_match_the_current_contract[`pending_update` names release; review keeps separate payload/lifecycle snapshots-retain payload/lifecycle as `pending_update`]' \
+            'tests/test_execution_domain.py::test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_executor' \
+            'tests/test_extension_call_stop.py::test_the_child_binds_only_a_tool_call_and_returns_its_refusal_beside_the_result_after_a_raise[ws]' \
+            'tests/test_extension_loader_extraction.py::test_the_loader_kept_only_the_extension_lifecycle' \
+            'tests/test_persistence_inventory.py::test_a_fabricated_inventory_row_is_caught_as_stale' \
+            'tests/test_persistence_inventory.py::test_every_inventory_row_is_still_real' \
+            'tests/test_persistence_inventory.py::test_every_scanned_path_has_an_inventory_row' \
+            'tests/test_skill_source_documentation.py::test_source_credentials_and_reconnection_docs_match_the_runtime[docs/architecture/13-external-skills-layer.md-facts0-Git caches in `state/skill_sources/` use host credentials]' \
+            'tests/test_tool_classification_differential.py::test_native_golden_answers_have_identical_retired_text_inputs' \
+            'tests/test_tool_classification_differential.py::test_single_classifier_matches_the_retired_pair_except_approved_deltas'
+          uv run --no-sync python - "$evidence" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          path, = Path(sys.argv[1]).glob('run-*/pytest-*/results.json')
+          data = json.loads(path.read_text(encoding='utf-8'))
+          wanted = set(data['selected_nodeids'])
+          assert len(wanted) == 10 and data['session_exit_code'] == 0
+          rows = [r for r in data['reports'] if not r['is_subtest']]
+          passes = {r['nodeid'] for r in rows if r['phase'] == 'call' and r['outcome'] == 'passed'}
+          skips = {r['nodeid'] for r in rows if r['outcome'] == 'skipped'}
+          expected_skips = {'tests/test_execution_domain.py::test_a_skill_bound_mcp_server_starts_its_verified_work_copy_in_the_pinned_executor'} if os.name == 'nt' else set()
+          assert skips == expected_skips and passes == wanted - skips, (sorted(wanted - passes), sorted(skips))
+          print(f'{len(passes)} exact cases passed; {len(skips)} platform skip(s)')
+          PY
