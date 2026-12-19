@@ -21,6 +21,7 @@ from ouroboros import (evidence_index_retry, evidence_packs as packs, maintenanc
                        store_import, store_journal, store_switch)
 from tests import _legacy_packs as legacy
 from tests._store_journal_shared import use_journal
+from tests._store_shared import release_store_handles
 
 JOB, CHILD_INDEX = evidence_index_retry.NAME, evidence_index_retry.CHILD_INDEX
 
@@ -686,6 +687,7 @@ def test_a_child_that_cannot_be_opened_now_keeps_its_record_and_starts_nothing(t
         assert evidence_index_retry.run(tmp_path, lambda: False) == {"state": "done", "items": 0}
     assert _members(tmp_path) == owed and packs.index_owed(child)
     assert evidence_index_retry.due(tmp_path, {}, {}, False)
+    release_store_handles(child)
     child.rename(tmp_path / "gone")
     assert evidence_index_retry.due(tmp_path, {}, {}, False)
     assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
@@ -953,6 +955,7 @@ def test_a_child_settled_to_the_trash_before_its_custody_is_taken_is_never_recre
     def settled_first(parent, owner, **kwargs):
         trash.parent.mkdir(exist_ok=True)
         if child.parent.exists():
+            release_store_handles(child.parent)
             child.parent.rename(trash)  # the settlement that held this lock a moment ago
         return real(parent, owner, **kwargs)
 
@@ -1050,6 +1053,7 @@ def test_a_link_settled_before_the_first_custody_is_taken_is_never_recreated_at_
     def settled_first(parent, owner, **kwargs):
         if not calls:  # A's settlement moved it after the record was looked at, before the first lock
             trash.parent.mkdir()
+            release_store_handles(a)
             a.rename(trash)
             moved.append(_tree(trash))
         calls.append(owner)

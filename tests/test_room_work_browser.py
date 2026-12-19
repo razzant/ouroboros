@@ -328,6 +328,11 @@ class Transport:
         self.fences: dict = {}
         self.hold = set()
         self.held: list = []
+        # Consciousness's next wake (an ISO instant); None projects one an hour ahead of each read. Its switch and an
+        # Evolution campaign change the chip's word to Off or Evolving.
+        self.next_wake: str | None = None
+        self.consciousness_on = True
+        self.evolving = False
         self.sockets: list = []
         self.state_reads = 0
         self.requests: list = []
@@ -365,10 +370,10 @@ class Transport:
                 fences.setdefault(item.get("root_task_id") or task_id, {
                     "state": "requested" if pausing else "paused", "parked_members": [] if pausing else [task_id]})
         # Consciousness facts show each bar's chip: one more neighbour no word may move (DESIGN bible 6).
-        next_wake = datetime.now(timezone.utc) + timedelta(hours=1)
+        next_wake = self.next_wake or (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
         return {"sha": "room-work-fixture", "supervisor_ready": ready, "active_chat_activities": rows,
-                "bg_consciousness_enabled": True, "bg_consciousness_state": describe_consciousness_state(
-                    {"next_wake_at": next_wake.isoformat()}, True),
+                "bg_consciousness_enabled": self.consciousness_on, **({"evolution_enabled": True} if self.evolving else {}),
+                "bg_consciousness_state": describe_consciousness_state({"next_wake_at": next_wake}, self.consciousness_on),
                 "active_chat_activities_complete": self.complete, "projects": self.projects,
                 "current_questions_complete": self.questions_complete,
                 "project_chat_ids": [p["chat_id"] for p in self.projects],
@@ -1725,6 +1730,51 @@ def test_late_question_read_never_steals_reading_or_offers_back(room_ui, interru
 # ------------------------------------------------------------------------------------------------
 # Project: its Shade lists only its room; holds, outside press, close, switch and its latest root.
 
+# The Project bar's one row: its fit, the name's start (its first three letters and an ellipsis in the title's own font),
+# the chip with its word shown or yielded, its accessible name and hover text, the room's own status (the one control
+# shown: a room left keeps its own, hidden, earlier in the bar) inside its capsule, Panic with its word, and ×.
+_PROJECT_BAR_READING = """() => {
+    const panel = document.getElementById('project-panel');
+    const bar = panel.querySelector('.project-panel-bar');
+    const box = (el) => { const r = el.getBoundingClientRect();
+        return { x: r.x, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height }; };
+    const whole = (el) => ({ ...box(el), whole: el.scrollWidth <= el.clientWidth + 0.5 });
+    const title = bar.querySelector('.app-page-title');
+    const style = getComputedStyle(title);
+    const pen = document.createElement('canvas').getContext('2d');
+    pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const back = bar.querySelector('.shell-back');
+    const chip = bar.querySelector('.cx-chip');
+    const panic = bar.querySelector('[data-chat-command="panic"]');
+    const shown = bar.querySelectorAll('.rw-trigger:not([hidden])');
+    return { fit: bar.dataset.fit || '', panel: box(panel), bar: box(bar), capsule: box(bar.querySelector('.app-page-title-row')),
+             title: whole(title), start: pen.measureText(`${Array.from(title.textContent.trim()).slice(0, 3).join('')}\\u2026`).width,
+             back: back && back.getClientRects().length > 0 ? box(back) : null, triggers: shown.length,
+             status: shown.length ? box(shown[0]) : null,
+             chip: { ...whole(chip), fit: chip.dataset.fit || '', word: chip.querySelector('.cx-chip-word').getClientRects().length > 0,
+                     text: chip.querySelector('.cx-chip-word').textContent, label: chip.getAttribute('aria-label') || '',
+                     tip: chip.getAttribute('title') || '' },
+             panic: { ...whole(panic), text: panic.textContent.trim() }, close: box(bar.querySelector('#project-panel-close')) };
+}"""
+
+
+def assert_project_bar(bar, first, what):
+    """One row of one height (#5001): the name's start, the room's own status with a real box inside the capsule, the
+    chip whole with its word shown unless yielded, the chip yielding before the bar tightens, Panic whole with its word
+    before ×, all inside the bar."""
+    status, capsule, chip = bar["status"], bar["capsule"], bar["chip"]
+    assert bar["triggers"] == 1 and status and status["w"] > 0 and status["h"] > 0, ("the room's own status", what, bar)
+    assert capsule["x"] - 0.5 <= status["x"] and status["right"] <= capsule["right"] + 0.5, ("inside its capsule", what, bar)
+    assert capsule["top"] - 0.5 <= status["top"] and status["bottom"] <= capsule["bottom"] + 0.5, ("inside its capsule", what, bar)
+    assert bar["title"]["w"] >= bar["start"], ("the name shows its start", what, bar)
+    assert chip["word"] == (chip["fit"] != "mark") and bar["fit"] in ("", "tight"), (what, bar)
+    assert bar["fit"] != "tight" or chip["fit"] == "mark", ("the chip yields its word before the bar tightens", what, bar)
+    assert capsule["right"] + 0.5 <= chip["x"] and chip["whole"], (what, bar)
+    assert bar["panic"]["whole"] and bar["panic"]["text"] == "Panic" and bar["panic"]["right"] <= bar["close"]["x"], (what, bar)
+    assert bar["close"]["right"] <= bar["bar"]["right"] and abs(bar["bar"]["h"] - first["bar"]["h"]) < 0.5, (what, first, bar)
+    assert {round(bar[part]["h"]) for part in ("capsule", "chip", "panic")} == {round(capsule["h"])}, (what, bar)
+
+
 def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     history = {1: reading(6), 42: [*reading(8, 0, "Project"), progress("p-done", "Finished the archive pass.", 20,
                                                                       suggested_name="Archive pass")],
@@ -1734,10 +1784,18 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
         "p-hold": {"task_id": "p-hold", "status": "scheduled", "suggested_name": "Verify the archive folder"}},
         activities=[activity("p-hold", "queued", chat_id=42, project_id=PROJECT["id"],
                              project_admission_hold={"label": "Waiting for Project access"})])
+    # Consciousness wakes tomorrow morning: the chip's word says a date and a time in the viewer's zone, and the host's
+    # sentence, the chip's accessible name, says them in the server's zone, which it names; a Project's hover text has both.
+    # Stay clear of the real host's midnight; for the viewer the wake is tomorrow.
+    wake = (datetime.now() + timedelta(days=2)).replace(hour=9, minute=41, second=0, microsecond=0).astimezone()
+    room_ui["page"].clock.set_fixed_time(wake - timedelta(hours=12))
+    transport.next_wake = wake.isoformat()
+    said = describe_consciousness_state({"next_wake_at": transport.next_wake}, True)["detail"]
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
     assert main["rows"] == [] and not main["disabled"], "Main never lists a Project's work; its status opens for its commands"
     open_project(page, PROJECT)
+    first = page.evaluate(_PROJECT_BAR_READING)
     closed = wait_facts(page, "project", lambda f: f["tone"] == "held" and not f["disabled"], "the Project's control")
     capture(page, "project-closed")
     trigger(page, "project").click()
@@ -1786,6 +1844,23 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     # The room left is kept whole and hidden with its own control (DESIGN: every visited room is retained).
     assert page.locator("#panel-pchat-rw-proj").count() == 1 and page.locator("#panel-pchat-rw-proj").is_hidden()
     assert page.locator("#project-panel .rw-trigger:not([hidden])").count() == 1
+    # Beside Back, the narrow desk bar (36 % of this window) would leave the name no recognizable start: the chip gives
+    # up its word for its brain and mark, and only if that is not enough the bar takes the scale's smaller gaps and
+    # insets. The word, tomorrow's date and time, stays in the chip's hover text after the host's sentence. One row of
+    # one height keeps Back, the name's start, the room's own status (the room left keeps its hidden one first in the
+    # bar), the chip, Panic and × (#5001).
+    bar = page.evaluate(_PROJECT_BAR_READING)
+    for _ in range(50):
+        if bar["triggers"] == 1 and bar["title"]["w"] >= bar["start"]:
+            break
+        page.wait_for_timeout(100)
+        bar = page.evaluate(_PROJECT_BAR_READING)
+    evidence("project-switched-bar", {"first": first, "switched": bar, "said": said})
+    capture(page, "project-switched-bar")
+    assert bar["back"], bar
+    assert_project_bar(bar, first, "after the switch")
+    assert said in bar["chip"]["label"] and bar["chip"]["text"], (said, bar["chip"])
+    assert bar["chip"]["tip"] == f'{bar["chip"]["label"]} · {bar["chip"]["text"]}', bar["chip"]
     # With nothing listed the title still opens the list: the room's whole name heads it and it says so (DESIGN
     # "Room work status"; the name's one line in the bar may be cut).
     assert not switched["disabled"], switched
@@ -1801,6 +1876,149 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
     assert main["rows"] == [] and not main["disabled"], "Main keeps no finished list; its status opens for its commands"
     assert transport.decision_posts() == [] and transport.posts == []
+
+
+# Each write of a fit in the Project bar (the chip's mark, the bar's tight): a refit that yields writes them again.
+_FIT_WRITES = """() => { window.__fitWrites = 0; window.__fitWatch?.disconnect();
+    window.__fitWatch = new MutationObserver((records) => { window.__fitWrites += records.length; });
+    window.__fitWatch.observe(document.querySelector('#project-panel .project-panel-bar'),
+                              { attributes: true, attributeFilter: ['data-fit'], subtree: true }); }"""
+_LISTS_FOLDED = """() => [...document.querySelectorAll('#project-panel .rw-shade')].every((s) => s.hidden
+    && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'))"""
+
+
+def drag_project_panel(page, asked):
+    """The standard handle at the panel's edge, dragged by a pointer to `asked` px (it stops at its minimum, 320)."""
+    box = page.locator("#project-panel > .resize-handle").bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    current = page.evaluate("() => document.getElementById('project-panel').getBoundingClientRect().width")
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + current - asked, y, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(500)  # the width is saved 400 ms after the drag
+    settle_frames(page)
+
+
+def project_bar_when(page, predicate, what):
+    for _ in range(60):
+        settle_frames(page)
+        bar = page.evaluate(_PROJECT_BAR_READING)
+        if predicate(bar):
+            return bar
+        page.wait_for_timeout(100)
+    raise AssertionError(f"timed out waiting for {what}: {json.dumps(bar, ensure_ascii=False)}")
+
+
+def test_a_project_bar_keeps_the_names_start_and_brings_the_chips_clock_back_at_the_same_width(room_ui):
+    """#5001 on a desk: at the handle's minimum, the panel's own minimum and 395 px the row keeps the name's start, the
+    shown room's status and every control whole and pressable; at one width the viewer's midnight (the wake's word losing
+    its date) brings the hidden clock back with one refit, and none while nothing changes. The chip's hover text keeps
+    the clock only while it sleeps; Main and the phone keep their own rules."""
+    transport = Transport(room_ui["page"], history={1: reading(4), 42: reading(3, 0, "Project"), 43: reading(3, 0, "Release")},
+                          projects=[PROJECT, OTHER_PROJECT])
+    # One wake tomorrow at 09:41; the viewer's clock (Playwright's fixed time, its timers running) stands this evening,
+    # then just after midnight, both long before the wake: the host's sentence stays, the word loses its date.
+    day = (datetime.now().astimezone() + timedelta(days=2)).date()  # The real host can cross midnight too.
+    transport.next_wake = datetime(day.year, day.month, day.day, 9, 41).astimezone().isoformat()
+    eve = datetime(day.year, day.month, day.day, 0, 10).astimezone() - timedelta(minutes=20)
+    midnight = eve + timedelta(minutes=20)
+    room_ui["page"].clock.set_fixed_time(eve)
+    page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
+    open_project(page, PROJECT)
+    open_project(page, OTHER_PROJECT)  # the room left keeps its own hidden status first in the bar
+    first = project_bar_when(page, lambda b: b["triggers"] == 1 and b["chip"]["text"], "the switched bar")
+    main_chip = "#page-chat .cx-chip"
+    assert page.locator(f"{main_chip}[data-fit], #page-chat .chat-page-header[data-fit]").count() == 0
+    readings = {}
+    for width, asked in ((320, 200), (340, 340), (395, 395)):
+        drag_project_panel(page, asked)
+        bar = project_bar_when(page, lambda b: b["title"]["w"] >= b["start"], f"the bar at {width}")
+        readings[width] = bar
+        capture(page, f"project-bar-{width}")
+        assert abs(bar["panel"]["w"] - width) <= 2, (width, bar["panel"])
+        assert_project_bar(bar, first, f"{width} px")
+        if width == 320:
+            assert bar["fit"] == "tight" and bar["chip"]["fit"] == "mark", bar
+        # Real presses: the room's status and its name open its list, the chip its Shade; Escape closes each.
+        for target in ("#project-panel .project-panel-bar .rw-trigger:not([hidden])", "#project-panel .app-page-title"):
+            page.locator(target).click()
+            wait_facts(page, "project", lambda f: not f["surfaceHidden"], f"the list from {target} at {width}")
+            page.keyboard.press("Escape")
+            page.wait_for_function(_LISTS_FOLDED)
+        page.locator("#project-panel .project-panel-bar .cx-chip").click()
+        page.wait_for_selector("#project-panel .cx-shade:not([hidden])")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.querySelector('#project-panel .cx-chip').getAttribute('aria-expanded') === 'false'"
+                               " && document.querySelector('#project-panel .cx-shade').hidden")
+    evidence("project-bar-widths", readings)
+    # The narrowest width where the clock shows after midnight beside the name's start (the handle's restore:
+    # --project-panel-width).
+    dated = readings[395]["chip"]["text"]
+    page.clock.set_fixed_time(midnight)
+    transport.refresh()
+    short = project_bar_when(page, lambda b: b["chip"]["text"] != dated and dated.endswith(b["chip"]["text"]),
+                             "the word after midnight")["chip"]["text"]
+    width = 316
+    while width < 720:
+        width += 4
+        page.evaluate("w => document.documentElement.style.setProperty('--project-panel-width', `${w}px`)", width)
+        bar = project_bar_when(page, lambda b: abs(b["panel"]["w"] - width) <= 2, f"the panel at {width}")
+        if bar["chip"]["fit"] != "mark":
+            break
+    assert bar["chip"]["word"] and bar["fit"] == "", bar
+    # The evening's dated word at that width: the chip yields its word (it grows in sight, a resize sees it).
+    page.clock.set_fixed_time(eve)
+    transport.refresh()
+    long = project_bar_when(page, lambda b: b["chip"]["text"] == dated and b["chip"]["fit"] == "mark", "the dated word yielded")
+    assert_project_bar(long, first, f"the evening at {width}")
+    page.evaluate(_FIT_WRITES)
+    transport.refresh()  # the same facts: nothing to fit again
+    assert page.evaluate("() => window.__fitWrites") == 0
+    # Midnight: the hidden word loses its date in place, with no box moved; the clock comes back at the same width.
+    page.clock.set_fixed_time(midnight)
+    transport.refresh()
+    back = project_bar_when(page, lambda b: b["chip"]["text"] == short and b["chip"]["word"], "the clock back after midnight")
+    writes = page.evaluate("() => window.__fitWrites")
+    capture(page, "project-bar-clock-back")
+    assert writes > 0 and abs(back["panel"]["w"] - width) <= 2 and back["fit"] == "", (writes, back)
+    assert back["chip"]["label"] == long["chip"]["label"], (long["chip"], back["chip"])
+    assert_project_bar(back, first, f"after midnight at {width}")
+    page.wait_for_timeout(1500)
+    assert page.evaluate("() => window.__fitWrites") == writes, "no measuring while nothing changes"
+    # Its hover text: the clock after the host's sentence while it sleeps; Off and Evolving are said by the sentence.
+    assert back["chip"]["tip"] == f'{back["chip"]["label"]} · {short}', back["chip"]
+    states = {"sleeping": back["chip"]}
+    for state, (on, evolving, word) in {"off": (False, False, "Off"), "evolving": (True, True, "Evolving")}.items():
+        transport.consciousness_on, transport.evolving = on, evolving
+        transport.refresh()
+        seen = project_bar_when(page, lambda b: b["chip"]["text"] == word, f"the chip {state}")
+        states[state] = seen["chip"]
+        assert seen["chip"]["tip"] == seen["chip"]["label"], seen["chip"]
+        assert_project_bar(seen, first, state)
+    transport.consciousness_on, transport.evolving = True, False
+    transport.refresh()
+    evidence("project-bar-clock", {"width": width, "short": short, "long": long, "back": back, "writes": writes,
+                                   "states": states})
+    # Main's chip neither yields nor carries a clock in its hover text.
+    assert page.locator(f"{main_chip}[data-fit], #page-chat .chat-page-header[data-fit]").count() == 0
+    assert page.locator(main_chip).get_attribute("title") == page.locator(main_chip).get_attribute("aria-label")
+    # On a phone the room covers Main: a cut name takes the chip's word for either word, and the bar never tightens.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
+    if page.evaluate("() => document.getElementById('project-panel').hidden"):
+        open_project(page, OTHER_PROJECT)
+    phone = {}
+    for when, word in ((eve, dated), (midnight, short)):
+        page.clock.set_fixed_time(when)
+        transport.refresh()
+        seen = project_bar_when(page, lambda b: b["chip"]["text"] == word and b["triggers"] == 1, f"the phone bar with {word}")
+        phone[word] = seen
+        assert seen["fit"] == "" and (seen["chip"]["fit"] == "mark" or seen["title"]["whole"]), seen
+        assert seen["triggers"] == 1 and seen["chip"]["whole"] and seen["panic"]["whole"], seen
+    capture(page, "project-bar-phone")
+    evidence("project-bar-phone", phone)
+    assert transport.decision_posts() == [], transport.decision_posts()
 
 
 def test_a_live_episode_with_no_saved_row_falls_back_to_the_works_first_message(room_ui):

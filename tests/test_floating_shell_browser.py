@@ -789,30 +789,37 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
     assert top["status"][0] != top["plain"][0], ("the case: a status line moves the feed's top", facts)
 
 
-# A file released over the Project bar as its room leaves: armed on a gap of the settled bar, it waits for the moment
-# that room is away (to Main: inert, not yet hidden, while the panel slides; replaced by another Project: hidden at
-# once, the bar staying) and drops at that point on whatever the pointer reaches then. Each room's staged files and drop
-# state, the element reached, and whether the drop was cancelled.
-EXIT_DROP = """async ([leave, follow]) => {
+EXIT_MS = 3200  # The lengthened exit shared with the Project press and scrim tests.
+
+
+# Sample the bar while the old room is inert (closing) or hidden (replaced). A gap on the settled bar
+# can already be over Main's scrim after a frame. A drop there belongs to Main and has its own test.
+EXIT_DROP = """async ([leave, follow, exitMs]) => {
     const panel = document.querySelector('#project-panel'), bar = panel.querySelector('.project-panel-bar');
-    const caps = bar.querySelector('.rw-trigger:not([hidden])').getBoundingClientRect(), b = bar.getBoundingClientRect();
+    const caps = bar.querySelector('.rw-trigger:not([hidden])').getBoundingClientRect();
     const y = caps.top + caps.height / 2;
-    let x = null;
-    for (let px = b.left + 4; px < b.right - 4 && x === null; px += 4) if (document.elementFromPoint(px, y) === bar) x = px;
-    if (x === null) return null;
+    const gap = () => {
+        const now = bar.getBoundingClientRect();
+        for (let px = Math.max(0, now.left + 4); px < Math.min(innerWidth, now.right - 4); px += 4) {
+            if (document.elementFromPoint(px, y) === bar) return px;
+        }
+        return null;
+    };
+    if (gap() === null) return null;
     const outgoing = panel.querySelector('.chat-instance-panel:not([hidden])');
     const away = () => (follow ? outgoing.hidden : outgoing.inert && !outgoing.hidden);
     const exiting = new Promise((resolve) => { const start = performance.now(); const look = () => (away() ? resolve(true)
         : performance.now() - start > 3000 ? resolve(false) : requestAnimationFrame(look)); requestAnimationFrame(look); });
     if (follow) window.dispatchEvent(new CustomEvent('ouro:open-project', { detail: { project: follow } }));
-    else document.querySelector(leave).click();
-    if (!await exiting) return { during: { inert: outgoing.inert, hidden: outgoing.hidden } };
-    // Where the bar still stands as the panel moves: the gap it shows now, else the one armed on the settled bar.
-    const now = bar.getBoundingClientRect();
-    for (let px = Math.max(0, now.left + 4); px < Math.min(innerWidth, now.right - 4); px += 4) {
-        if (document.elementFromPoint(px, y) === bar) { x = px; break; }
+    else {
+        panel.style.setProperty('--motion-close', exitMs + 'ms');
+        document.querySelector(leave).click();
     }
+    if (!await exiting) return { during: { inert: outgoing.inert, hidden: outgoing.hidden } };
+    const x = gap();
+    if (x === null) throw new Error('No visible drop target on the Project bar during exit');
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    if (at !== bar) throw new Error('The drop no longer reaches the Project bar');
     transfer.items.add(new File(['dropped'], 'during-exit.txt', { type: 'text/plain' }));
     const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
         clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
@@ -840,14 +847,14 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
         page.goto(shell_ui["url"])
         page.wait_for_selector("#chat-messages .chat-message-reply")
         _dock_project(page, "900px")
-        facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None])
+        facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None, EXIT_MS])
     finally:
         record(f"room-bar-exit-drop-{'project' if follow else 'main'}-{shell_ui['engine']}", facts)
         page.close()
     drop = facts["drop"]
     leaving = {"inert": False, "hidden": True} if follow else {"inert": True, "hidden": False}
     assert drop and drop["during"] == leaving and "cancelled" in drop, ("the case: a drop as the room leaves", facts)
-    taker = [room for room, each in drop["rooms"].items() if room not in ("page-chat", drop["outgoing"])] if follow else []
+    taker = [f"panel-pchat-{OTHER_PROJECT['id']}"] if follow else []
     assert drop["cancelled"] == [True, True, True], ("the drop is the page's own, never the browser's", facts)
     assert drop["rooms"][drop["outgoing"]] == {"staged": 0, "armed": False}, ("the leaving room takes nothing", facts)
     assert [room for room, each in drop["rooms"].items() if each["staged"]] == taker, (

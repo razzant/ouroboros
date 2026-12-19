@@ -308,6 +308,11 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # Re-measured 18 Dec 2026 with both the release and development titles. The module directory opening
 # in #5676 takes 41 fewer characters in the packet. With the former opening (5c9aa9d282), 570 was
 # refused and 274 gave the diff. Now 570 fits and 274 carries the whole file. The design edge stays at 267.
+# Re-measured 19 Dec 2026 at 275a31a5: #5742 rewrites the skill-gate summary in the inlined §10 and the
+# books' navigation. With the same code and the pre-merge books, 150/268 carries only the principles;
+# the matching 150/269 packet is 46 characters shorter with the new books. The whole design section now
+# fits through 268, with 269 still carrying the nine principles. The 570/571 and 274/275 edges stay put
+# on the 7.14.5-alpha.0, 7.14.5 and 7.14.6-alpha.0 titles.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
@@ -334,8 +339,9 @@ MEASURED_DELIVERY = [
     (150, 263, 100_000, "diff"),
     (150, 264, 100_000, "diff"),
     (150, 266, 100_000, "diff"),
-    (150, 267, 100_000, "diff"),     # the last size with the whole design section
-    (150, 268, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 267, 100_000, "diff"),
+    (150, 268, 100_000, "diff"),     # the last size with the whole design section
+    (150, 269, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
     (150, 564, 100_000, "diff"),     # the former edge: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
@@ -381,7 +387,8 @@ SELECTED = {
     (150, 264): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 266): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 267): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 268): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 268): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 269): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 564): _RULES,
     (150, 565): _RULES,

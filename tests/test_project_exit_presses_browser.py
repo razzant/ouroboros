@@ -13,12 +13,11 @@ import pytest
 
 from tests._phone_room_shared import telegram_sdk
 from tests.test_window_chrome_browser import DOCUMENT_SCRIPT, PORT, apply
-from tests.test_floating_shell_browser import (OTHER_PROJECT, PROJECT, Transport, _addressed, record,
+from tests.test_floating_shell_browser import (EXIT_MS, OTHER_PROJECT, PROJECT, Transport, _addressed, record,
                                                shell_ui as shell_ui, subscription_ui as subscription_ui)
 
 pytestmark = [pytest.mark.ui_browser]
 
-EXIT_MS = 3200      # the lengthened exit: presses at a quarter, a half and three quarters of it
 ARRIVAL_MS = 6000   # the lengthened arrival of the close-during-arrival case (a reversed transition runs shorter)
 LAYOUTS = {"phone": (390, 844, True), "finger-side": (844, 390, True), "finger-tablet": (820, 1180, True),
            "desk-window": (844, 722, False), "desk-wide": (1440, 900, False)}

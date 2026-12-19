@@ -24,7 +24,7 @@ from typing import Any, Iterable
 from uuid import uuid4
 
 from ouroboros import store
-from ouroboros.cancel_retry_lineage import discharged_retry_latch
+from ouroboros.cancel_retry_lineage import discharged_retry_latch, retry_latch_candidate
 from ouroboros.store import StoreError
 
 BOOT_SETS = ("nonterminal", "synthesis", "terminal_projection", "delegated_runs",
@@ -104,6 +104,35 @@ def _check_name(name: str) -> str:
     return name
 
 
+def _discharged_retry_ids(txn: store.Txn, records) -> set[str]:
+    """Read bodies only for possible latches, once for the whole batch in the same snapshot."""
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_INTERRUPTED, validate_task_id
+
+    candidates = {}
+    for row in records:
+        successor = row["superseded_by"]
+        if retry_latch_candidate(row["status"], successor, row["retry_task_id"]) and isinstance(successor, str):
+            try:  # a malformed link stays undischarged and costs no body read
+                if validate_task_id(successor) == successor:
+                    candidates[row["task_id"]] = successor
+            except ValueError:
+                continue
+    if not candidates:
+        return set()
+    # Keep the addressed IDs on the outer loop regardless of table statistics or batch size.
+    return {row[0] for row in txn.conn.execute(
+        "SELECT b.task_id FROM json_each(?) AS candidate "
+        "CROSS JOIN task_bodies AS b ON b.task_id=CAST(candidate.key AS TEXT) "
+        "WHERE CASE WHEN json_valid(b.body) THEN json_extract(b.body,'$.task_id')=b.task_id "
+        "AND json_extract(b.body,'$.status')=? "
+        "AND json_type(b.body,'$.superseded_by')='text' "
+        "AND json_extract(b.body,'$.superseded_by')=CAST(candidate.value AS TEXT) "
+        "AND json_type(b.body,'$.retry_task_id')='text' "
+        "AND json_extract(b.body,'$.retry_task_id')=CAST(candidate.value AS TEXT) "  # the reciprocal edge, exactly
+        "AND json_extract(b.body,'$.status_reconciled_from')=? END",
+        (json.dumps(candidates), STATUS_INTERRUPTED, STATUS_CANCEL_REQUESTED))}
+
+
 def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = None,
                exporting: bool = False) -> dict[str, dict]:
     """One set inside an open transaction: the owner-held rows, plus the members the flag
@@ -120,16 +149,16 @@ def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = 
         # maintenance child's ANALYZE statistics would otherwise trade for a walk of every task in task_id order
         # (any SQLite, by the table's shape: tests/test_store_capture_readers.py).
         where = "unlikely(status IN ('running', 'interrupted'))"
-        # The one possible extra fact is on interrupted retry candidates only; no scan of settled bodies.
-        columns += (",status,superseded_by,retry_task_id,CASE WHEN status='interrupted' AND superseded_by IS NOT NULL THEN "
-                    "(SELECT CASE WHEN json_valid(body) THEN CASE WHEN json_extract(body,'$.task_id')=tasks.task_id "
-                    "AND json_extract(body,'$.status')=tasks.status AND trim(json_extract(body,'$.superseded_by'))="
-                    "tasks.superseded_by THEN json_extract(body,'$.status_reconciled_from') END END "
-                    "FROM task_bodies WHERE task_bodies.task_id=tasks.task_id) END AS status_reconciled_from")
+        columns += ",status,superseded_by,retry_task_id"
     else:
         return rows
-    for record in txn.conn.execute(f"SELECT {columns} FROM tasks WHERE {where} ORDER BY task_id"):
-        if name == "nonterminal" and discharged_retry_latch(dict(record)):
+    records = txn.conn.execute(f"SELECT {columns} FROM tasks WHERE {where} ORDER BY task_id")
+    discharged = set()
+    if name == "nonterminal":
+        records = records.fetchall()
+        discharged = _discharged_retry_ids(txn, records)
+    for record in records:
+        if record["task_id"] in discharged:
             continue
         facts = {key: record[key] for key in _FACT_COLUMNS if record[key]}
         if exporting and name == "pending_drives" and record["task_id"] not in rows:
