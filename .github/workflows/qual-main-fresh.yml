@@ -1,0 +1,150 @@
+name: Main return qualification (temporary, Ubuntu)
+
+'on':
+  push:
+    branches: ['qual/main-fresh-v4']
+
+permissions:
+  contents: read
+
+jobs:
+  main-return:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    env:
+      BASE_SHA: 8ccde9675e2ed36ff9561047d0c69a0012d4a7aa
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Initialize evidence
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/main-fresh-browsers" >> "$GITHUB_ENV"
+          root="$RUNNER_TEMP/main-fresh"
+          mkdir -p "$root/report" "$root/private"
+          echo "QA_ROOT=$root" >> "$GITHUB_ENV"
+          printf 'Run: %s/%s/actions/runs/%s/attempts/%s\nOverlay: %s\nRequested base: %s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$BASE_SHA" > "$root/report/identity.txt"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind the synthetic overlay and create untouched product checkouts
+        id: bind
+        run: bash .github/qualification/mainfresh/linux/qualify.sh bind
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        id: node
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        with:
+          node-version: '24.22.3'
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Confirm the six red assertions and the phone-answer positive control
+        id: node_red
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash .github/qualification/mainfresh/linux/qualify.sh node-red
+      - name: Run full selected candidate Node modules
+        id: node_candidate
+        if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.python.outcome == 'success' }}
+        timeout-minutes: 16
+        run: bash .github/qualification/mainfresh/linux/qualify.sh node-candidate
+      - name: Confirm short queue contention took the inline path before the fix
+        id: python_red
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash .github/qualification/mainfresh/linux/qualify.sh python-red
+      - name: Compare CPU, memory and time on both sides of a short and sustained queue hold
+        id: contention
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 6
+        run: bash .github/qualification/mainfresh/linux/qualify.sh contention
+      - name: Run selected Python history and reader regressions
+        id: python_history
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 18
+        run: bash .github/qualification/mainfresh/linux/qualify.sh python
+      - name: Run size ratchet on the product tree against its exact base
+        id: size
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bash .github/qualification/mainfresh/linux/qualify.sh size
+      - name: Install dedicated Chromium, WebKit and Linux browser meter
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 27
+        run: |
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          uv pip install --python "$python" --only-binary :all: --no-deps 'psutil==7.2.2' 2>&1 \
+            | tee "$QA_ROOT/report/psutil-install.log"
+          "$python" -I -B -c 'import platform, sqlite3, psutil, importlib.metadata as m; print(platform.platform(), platform.python_version(), "SQLite", sqlite3.sqlite_version, "psutil", psutil.__version__, "Playwright", m.version("playwright"))' \
+            | tee "$QA_ROOT/report/browser-toolchain.txt"
+          "$python" -I -S scripts/ci_browser_install.py --attempt-seconds 175 chromium webkit 2>&1 \
+            | tee "$QA_ROOT/report/browser-install.log"
+      - name: Exercise the real server and both browsers with covered and hidden rooms
+        id: suspension
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          cd "$QA_ROOT/candidate"
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          "$python" -I -S scripts/safe_test.py --timeout 1340 --temp-parent "$QA_ROOT/private" \
+            --evidence-dir "$QA_ROOT/private/suspension" -- env -u GITHUB_EVENT_NAME \
+            OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_UI_EVIDENCE_DIR="$QA_ROOT/report/suspension" \
+            "$python" -B -m pytest -n 0 -o addopts= -p no:cacheprovider -v --tb=short --timeout=210 \
+            -m ui_browser --junitxml="$QA_ROOT/private/suspension.xml" tests/test_room_suspension_browser.py \
+            tests/test_room_return_browser.py tests/test_project_unread_read_band_browser.py tests/test_shell_handover_browser.py \
+            tests/test_project_unread_opening_browser.py::test_an_unread_main_opens_on_the_reply_its_cards_buried \
+            tests/test_project_unread_opening_browser.py::test_a_main_left_reading_older_history_returns_there_unread_until_its_reply_is_shown \
+            tests/test_ui_welcome_browser.py::test_empty_main_greeting_contract \
+            tests/test_update_description_browser.py::test_the_writing_note_opens_main_s_card_before_its_first_message \
+            tests/test_update_description_browser.py::test_update_task_door_waits_for_a_return_without_stealing_a_later_choice \
+            2>&1 | tee "$QA_ROOT/report/suspension.log"
+          "$python" -IB - <<'PY'
+          import json, os, pathlib, xml.etree.ElementTree as ET
+          qa = pathlib.Path(os.environ['QA_ROOT'])
+          rows = list(ET.parse(qa / 'private/suspension.xml').iter('testcase'))
+          names = [r.attrib['name'] for r in rows]
+          (qa / 'report/suspension.json').write_text(json.dumps(names))
+          assert len(set(names)) == len(rows) == 24 + 20 + 36 + 4 + 5 + 3 + 2 + 7 + 4, names
+          assert all(not any(r.find(s) is not None for s in ('error', 'failure', 'skipped')) for r in rows)
+          assert all(any('main_work' in n and engine in n for n in names) for engine in ('chromium', 'webkit'))
+          PY
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Compare real web builds in headless Chromium and WebKit
+        id: browser_comparison
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 52
+        run: bash .github/qualification/mainfresh/linux/qualify.sh browser
+      - name: Record phase outcomes even if setup failed
+        if: ${{ always() }}
+        env:
+          PHASE_BIND: ${{ steps.bind.outcome }}
+          PHASE_NODE_SETUP: ${{ steps.node.outcome }}
+          PHASE_PYTHON_SETUP: ${{ steps.python.outcome }}
+          PHASE_NODE_RED: ${{ steps.node_red.outcome }}
+          PHASE_NODE_CANDIDATE: ${{ steps.node_candidate.outcome }}
+          PHASE_PYTHON_RED: ${{ steps.python_red.outcome }}
+          PHASE_PYTHON_HISTORY: ${{ steps.python_history.outcome }}
+          PHASE_CONTENTION: ${{ steps.contention.outcome }}
+          PHASE_SIZE: ${{ steps.size.outcome }}
+          PHASE_BROWSER_SETUP: ${{ steps.browsers.outcome }}
+          PHASE_SUSPENSION: ${{ steps.suspension.outcome }}
+          PHASE_BROWSER_COMPARISON: ${{ steps.browser_comparison.outcome }}
+        run: |
+          python3 -I -B -c 'import json, os; print(json.dumps({k[6:].lower():v or "not_observed" for k,v in os.environ.items() if k.startswith("PHASE_")}, indent=2, sort_keys=True))' \
+            > "$QA_ROOT/report/actions-phases.json"
+      - name: Preserve evidence, including partial failures
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: main-fresh-ubuntu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/main-fresh/report/
