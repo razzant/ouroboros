@@ -268,6 +268,29 @@ test("the New project dialog's confirmation carries the same one line, hidden un
     assert.equal(await answer, null);
 });
 
+test('a protected folder explains how to get a safe copy before picking one', async (t) => {
+    const h = dialogHarness(t);
+    const unusable = { ...missing(), state: 'unusable', reason: 'Unavailable folder' };
+    h.apiClient.projectFolder = async () => ({ folder: { ...unusable, protected_overlap: false } });
+    const ordinary = h.open();
+    await turn();
+    const guidance = () => h.dialog().querySelector('[data-pf-state]').textContent.trim();
+    const ordinaryGuidance = guidance();
+    assert.ok(ordinaryGuidance);
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    assert.equal(await ordinary, false);
+
+    h.apiClient.projectFolder = async () => ({ folder: { ...unusable, protected_overlap: true } });
+    const answer = h.open();
+    await turn();
+    assert.ok(guidance());
+    assert.notEqual(guidance(), ordinaryGuidance);
+    assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, true);
+    h.dialog().querySelector('[data-pf-cancel]').emit('click');
+    assert.equal(await answer, false);
+    assert.equal(h.writes.length, 0);
+});
+
 for (const dismiss of ['button', 'escape', 'backdrop']) {
     for (const late of ['success', 'failure']) {
         test(`a stalled Save permits ${dismiss}; fresh read survives late ${late} with no replay`, async (t) => {

@@ -713,10 +713,15 @@ def _own_body_source(ctx: Any, target_root: str, source_root: str) -> tuple[Any,
     try:
         folder = work_domain.settle(target_root).relative_to(work_domain.settle(selected))
     except ValueError:
+        from ouroboros.tool_access_roots import RoomFolderUnavailable
         from ouroboros.tools.tool_resolution import active_repo_dir_for
         from ouroboros.workspace_copies import same_directory
 
-        if not same_directory(target_root, active_repo_dir_for(ctx)):
+        try:
+            active = active_repo_dir_for(ctx)
+        except RoomFolderUnavailable:
+            return None, False  # An independent target does not inherit the unusable room's body identity.
+        if not same_directory(target_root, active):
             return None, False  # e.g. a payload session launched by an own-body task
         return selected, False
     source = work_domain.settle(source_root)

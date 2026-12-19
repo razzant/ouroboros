@@ -290,7 +290,7 @@ def _process_root_candidates(
     bucket: str = "",
     skill_name: str = "",
     include_skill: bool = False,
-    require_active: bool = True,
+    require_active: bool = False,
 ) -> list[tuple[ResourceRoot, pathlib.Path, str, str]]:
     """Return side-effect-free ``(root, base, source, skill)`` candidates, each base as a binding keeps it."""
 
@@ -338,21 +338,11 @@ def _process_root_candidates(
 
 
 def _side_effect_free_process_roots(
-    ctx: Any,
-    operation: Operation,
-    *,
-    bucket: str = "",
-    skill_name: str = "",
-    include_skill: bool = False,
+    ctx: Any, operation: Operation, *, bucket: str = "", skill_name: str = "", include_skill: bool = False,
 ) -> list[tuple[str, pathlib.Path]]:
     """Project the shared process inventory without materializing any root."""
-    return [
-        (label, root)
-        for label, root, _source, _name in _process_root_candidates(
-            ctx, operation, bucket=bucket, skill_name=skill_name,
-            include_skill=include_skill,
-        )
-    ]
+    roots = _process_root_candidates(ctx, operation, bucket=bucket, skill_name=skill_name, include_skill=include_skill)
+    return [(label, root) for label, root, _source, _name in roots]
 
 
 def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, Any]:
@@ -366,6 +356,12 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
     from ouroboros.tool_access_reads import inherited_read_roots
     profile = active_tool_profile(ctx)
     policy = _POLICY.get(_effective_policy_profile(profile), {})
+    room_warning = ""
+    try:
+        room = project_room_lens_dir(ctx)
+    except ValueError as exc:
+        room, room_warning = None, str(exc)
+        policy = {root: ops for root, ops in policy.items() if root != "active_workspace"}
     # Read-only VCS does not make a root writable.
     writable_roots = sorted(root for root, ops in policy.items() if ops & _WRITE_LIKE_OPS)
     readonly_roots = sorted(
@@ -403,9 +399,9 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
         # Environment fact, not another policy gate.
         "invisible_roots": sorted(_ALL_ROOTS - set(policy)),
         "root_paths": root_paths,
-        "default_shell_cwd": shell_roots[0][0] if shell_roots else "",
+        "default_shell_cwd": shell_roots[0][0] if shell_roots and not room_warning else "",
         "allowed_shell_cwd_roots": list(dict.fromkeys(label for label, _root in shell_roots)),
-        "default_service_cwd": service_roots[0][0] if service_roots else "",
+        "default_service_cwd": service_roots[0][0] if service_roots and not room_warning else "",
         "allowed_service_cwd_roots": list(dict.fromkeys(label for label, _root in service_roots)),
         "git_readonly_subcommands": git_readonly_subcommands,
         "light_gated_roots": sorted(light_gated_roots),
@@ -426,11 +422,12 @@ def filesystem_affordance_map(ctx: Any, *, runtime_mode: str = "") -> dict[str, 
                 "; omit bucket only for the exact selected manifestless "
                 f"user_repo target {selected}"
             )
-    _room = project_room_lens_dir(ctx)
-    if _room is not None:
+    if room_warning:
+        result["project_room_warning"] = room_warning
+    if room is not None:
         # In this chat the project room is the active/default filesystem focus.
-        result["project_room_dir"] = str(_room)
-        result["default_shell_cwd"] = f"project room ({_room})"
+        result["project_room_dir"] = str(room)
+        result["default_shell_cwd"] = f"project room ({room})"
     return result
 
 

@@ -684,9 +684,10 @@ def _resolve_subagent_constraint(
             from ouroboros import genesis_project
 
             handle = genesis_project.provision_genesis_project(
-                repo_dir=ctx.REPO_DIR,
+                repo_dir=system_repo,
                 task_id=tid,
                 parent_task_id=parent_task_id,
+                data_dir=_data_root(ctx),
             )
             constraint["write_root"] = handle.path
             constraint["base_sha"] = handle.base_sha
@@ -700,7 +701,7 @@ def _resolve_subagent_constraint(
             except Exception:
                 stray = []
             if stray:
-                genesis_project.remove_genesis_project(handle.path, task_id=str(tid))
+                genesis_project.remove_genesis_project(handle.path, task_id=str(tid), data_dir=_data_root(ctx))
                 return readonly, workspace_root, workspace_mode, (
                     f"Subagent rejected: freshly provisioned genesis root is not empty "
                     f"({len(stray)} stray entries) — possible provisioning collision."

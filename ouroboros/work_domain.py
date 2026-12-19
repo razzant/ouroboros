@@ -240,6 +240,22 @@ def exact_mapped_address(path: pathlib.Path) -> str:
     return _project_mapping(path, _domain())[1]
 
 
+def project_git_address(path: pathlib.Path) -> str:
+    """Project creation and task admission must see one checkout, including its Git marker."""
+    address = exact_mapped_address(path)
+    if exact_mapped_address(path / ".git") != address.rstrip("/") + "/.git":
+        raise WorkDomainRefused(f"{path} has a separately mapped Git marker")
+    return address
+
+
+def mount_sources_below(address: str) -> Tuple[pathlib.Path, ...]:
+    """Pinned host sources of mounts strictly below an executor address, without following work links."""
+    domain = _domain()
+    if domain is None:
+        raise WorkDomainRefused("No managed work-domain mapping; nothing was started")
+    return tuple(mapping.host_path for mapping in domain.executor.mappings if _rest(mapping.backend_path, address))
+
+
 def require_unshadowed_tree(path: pathlib.Path) -> None:
     """Refuse a recursive write if a descendant mount supplies different host files."""
     domain = _domain()

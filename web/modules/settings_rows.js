@@ -460,7 +460,7 @@ export const ROWS = [
         aliases: ['Subagent worktree root', 'worktrees', 'Folder for working copies'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_SUBAGENT_PROJECTS_ROOT', keys: ['OUROBOROS_SUBAGENT_PROJECTS_ROOT'], page: 'agents', fold: true,
-        name: 'Folder for new projects', meta: 'Blank: ~/Ouroboros/projects. Projects are kept.', more: '',
+        name: 'Folder for new projects', meta: 'Choose a writable folder separate from Ouroboros data and code. Blank uses the installation default. Projects are kept.', more: '',
         control: { kind: 'text' },
         aliases: ['Subagent projects root (genesis)', 'projects root'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },

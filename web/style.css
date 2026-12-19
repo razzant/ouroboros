@@ -2915,7 +2915,12 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.msg-routing-annotation[data-annotation-status="unanswered"] {
+/* A refusal's cause is the owner's only account of why the message did not start: it wraps, never ends in an ellipsis. */
+.msg-routing-annotation[data-annotation-status="unanswered"],
+.msg-routing-annotation[data-annotation-status="needs_manual_target"],
+.msg-routing-annotation[data-annotation-status="project_unavailable"],
+.msg-routing-annotation[data-annotation-status="rejected"],
+.msg-routing-annotation[data-annotation-status="unconfirmed"] {
     overflow: visible;
     white-space: normal;
     overflow-wrap: anywhere;

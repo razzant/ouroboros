@@ -348,54 +348,50 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
     return fact
 
 
-def _project_room_fact(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The room's active folder and ordinary tool target, or None.
+def _project_room_fact(canonical_root: Any, repo_dir: Any, task: Dict[str, Any], ctx: Any) -> Optional[Dict[str, Any]]:
+    """Report the tool context's room lens, or resolve it for a view without one."""
+    pid = str(getattr(ctx, "project_id", "") or task.get("project_id") or "").strip()
+    if not pid or str(task.get("workspace_root") or "").strip():
+        return None
+    from ouroboros.project_admission import admitted_folder
+    from ouroboros.workspace_admission import room_chat_lens_dir, room_lens_applies
 
-    Conversation keeps its own lifecycle; selecting a room changes the physical
-    target without requiring a managed workspace or Git repository. Promotion
-    continues to use its separate workspace admission contract.
-    """
-    try:
-        _room_pid = str(task.get("project_id") or "").strip()
-        if _room_pid and not str(task.get("workspace_root") or "").strip():
-            from ouroboros.config import DATA_DIR as _DATA_DIR
-            from ouroboros.project_admission import admitted_folder
-            from ouroboros.projects_registry import get_project as _get_project
-            from ouroboros.workspace_admission import room_chat_lens_dir as _room_lens, room_lens_applies
+    def resolve(basis=None):
+        return room_chat_lens_dir(canonical_root, pid, basis=basis, system_repo_dir=repo_dir)
 
-            # A lens turn states the folder it was admitted with; folderless work (or none
-            # carried) states the room's current folder, which only promoted tasks use.
-            _basis = task.get("_project_admission") if room_lens_applies(task) else None
-            _room_wd = (admitted_folder(_basis, _room_pid)
-                        or str((_get_project(_DATA_DIR, _room_pid) or {}).get("working_dir") or "").strip())
-            if _room_wd:
-                # Same resolver the agent uses for the tool lens, so the stated rule
-                # and the actual tool surface cannot diverge (the robot incident).
-                _lens_dir, _room_note = _room_lens(_DATA_DIR, _room_pid, basis=_basis)
-                fact = {"project_id": _room_pid, "working_dir": _room_wd}
-                if _room_note:
-                    fact["working_dir_warning"] = _room_note
-                    fact["rule"] = (
-                        "Restore the configured folder for work that needs it. Use workspace='none' "
-                        "only to promote a folder-less task."
-                    )
-                elif _lens_dir and room_lens_applies(task):
-                    fact["rule"] = (
-                        "This room's active_workspace is working_dir for file reads, writes and edits, "
-                        "the default shell cwd, VCS and selected delegation. Tools retain their own "
-                        "requirements and explicit task constraints. Ouroboros governance remains at "
-                        "system_repo; select that root explicitly to work on the body. Direct work and "
-                        "promotion are both available."
-                    )
-                else:
-                    fact["rule"] = (
-                        "This project has a working folder. Tasks promoted from this room run with it as "
-                        "their active workspace by default; pass workspace='none' to promote a folder-less task."
-                    )
-                return fact
-    except Exception:
-        log.debug("Failed to inject project_room working_dir fact", exc_info=True)
-    return None
+    applies = room_lens_applies(task)
+    basis = task.get("_project_admission") if applies else None
+    if applies and ctx is not None:
+        meta = getattr(ctx, "task_metadata", None) or {}
+        folder, note = meta.get("_project_room_dir", ""), meta.get("_project_room_note", "")
+    else:
+        folder, note = resolve(basis)
+    active, refused = applies and bool(folder), applies and bool(note) and not folder
+    if not (folder or note) and admitted_folder(basis, pid) == "":
+        folder, note = resolve()  # the current room folder is only for new promoted tasks
+    if not (folder or note):
+        return None
+    fact = {"project_id": pid}
+    if folder:
+        fact["working_dir"] = folder
+    if note:
+        fact["working_dir_warning"] = note
+        fact["rule"] = (
+            ("This turn has no default folder. " if refused else "")
+            + "Restore the configured folder or choose a usable one before relying on the room default. "
+            "Use an allowed explicit root or cwd; pass workspace='none' for a folder-less task."
+        )
+    elif folder:
+        fact["rule"] = (
+            "This room's active_workspace is working_dir for file reads, writes and edits, the default shell cwd, "
+            "VCS and selected delegation. The tools retain their own requirements and explicit task constraints. "
+            "Ouroboros governance remains at system_repo; select that root explicitly to work on the body. "
+            "Direct work and promotion are both available."
+            if active else
+            "This project has a working folder. Tasks promoted from this room run with it as their active "
+            "workspace by default; pass workspace='none' to promote a folder-less task."
+        )
+    return fact
 
 
 def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dict[str, Any]:

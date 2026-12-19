@@ -555,7 +555,7 @@ def test_project_room_fact_only_promises_availability_without_a_warning(mapped, 
         other = mapped.REPO_DIR.parent / "other"
         other.mkdir()
         folder.symlink_to(other, target_is_directory=True)
-    fact = _project_room_fact({"project_id": "room", "_is_direct_chat": True})
+    fact = _project_room_fact(mapped.DRIVE_ROOT, mapped.REPO_DIR, {"project_id": "room", "_is_direct_chat": True}, None)
     assert fact["working_dir"] == str(folder)
     if state == "present":
         assert "Direct work and promotion are both available" in fact["rule"]

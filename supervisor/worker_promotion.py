@@ -691,6 +691,10 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
         basis = task.get("_project_admission") or {}
         if not str((basis.get("project") or {}).get("working_dir") or "").strip():
             chosen = None
+            from ouroboros.launch_roots import WorkRootUnavailable
+
+            failure = (f"project {pid!r} has no working folder and auto-provisioning one failed; "
+                       "see the supervisor log (ensure_project_workspace)")
             try:
                 from ouroboros.projects_registry import ensure_project_workspace, project_admission_basis
 
@@ -699,6 +703,8 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
                 provisioned_now = str((chosen or {}).get("working_dir") or "")
                 if chosen:
                     task["_project_admission"] = project_admission_basis(pid, chosen)
+            except WorkRootUnavailable as exc:
+                failure = str(exc)
             except Exception:
                 log.warning("promote: workspace auto-provisioning raised for %s", pid, exc_info=True)
             if not provisioned_now and not (chosen or {}).get("no_folder"):  # a recorded No folder is no failure
@@ -709,10 +715,7 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
                     "status": "needs_manual_target",
                     "reason": "workspace_provisioning_failed",
                     "task_id": tid,
-                    "detail": workspace_repair_hint(
-                        ws_error=f"project {pid!r} has no working folder and auto-provisioning "
-                        "one failed; see the supervisor log (ensure_project_workspace)",
-                    ),
+                    "detail": workspace_repair_hint(ws_error=failure),
                 }
             if provisioned_now:
                 task.setdefault("metadata", {})["workspace_autoprovisioned"] = True

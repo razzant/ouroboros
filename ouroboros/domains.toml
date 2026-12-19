@@ -850,6 +850,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/project_lease.py" = "D17"
 "ouroboros/project_naming.py" = "D17"
 "ouroboros/project_sources.py" = "D17"
+"ouroboros/project_volume.py" = "D17"
 "ouroboros/projects_registry.py" = "D17"
 "ouroboros/project_registry_recovery.py" = "D17"  # the registry's latest qualified local copy and its writer protocol
 "ouroboros/project_registry_layout.py" = "D17"  # ordinary JSON slots for cloning single-field commits
@@ -1177,6 +1178,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/review_binary_context.py" = "D06"
 "ouroboros/tools/review_brief_coupling.py" = "D06"
 "ouroboros/tools/review_change.py" = "D06"
+"ouroboros/tools/review_change_binding.py" = "D06"
 "ouroboros/tools/review_result.py" = "D06"
 "ouroboros/tools/review_skill.py" = "D14"
 "ouroboros/tools/review_change_custody.py" = "D06"
@@ -1690,6 +1692,7 @@ lazy_only = [
   "D06->D11",
   "D06->D14",
   "D06->D15",
+  "D06->D20",
   "D07->D03",
   "D07->D06",
   "D07->D09",

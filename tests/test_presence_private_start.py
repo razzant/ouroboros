@@ -132,12 +132,12 @@ def _source_lane(r, monkeypatch, ctx, host, *, busy=False):
 
 
 def _cloning(monkeypatch, where, *, failure=(), meanwhile=None):
-    """The one double of a source start, ``project_sources.clone_project_repo``: the real folder its clone would leave
+    """Double for ``project_sources.clone_project_repo``: the folder its clone leaves
     (under ``where``, outside the data drive and the system repository), or the typed ``(code, detail)`` failure it
     reports. Its calls are every clone attempted; ``meanwhile`` is what happens while one runs."""
     calls = []
 
-    def clone(git_url, dest_name=""):
+    def clone(git_url, dest_name="", **_roots):
         calls.append((git_url, dest_name))
         if meanwhile:
             meanwhile()

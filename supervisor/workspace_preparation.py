@@ -60,7 +60,6 @@ import functools
 import logging
 import os
 import pathlib
-import subprocess
 import threading
 import uuid
 from types import SimpleNamespace
@@ -673,7 +672,7 @@ class PreparationClaim:
         if not self.resource:
             return "none"
         resource, self.resource = self.resource, {}
-        outcome = _dispose_resource(self.task_id, resource)
+        outcome = _dispose_resource(self.task_id, resource, data_dir=self.ctx.DRIVE_ROOT)
         try:
             append_jsonl(pathlib.Path(self.ctx.DRIVE_ROOT) / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "workspace_preparation_resource", "task_id": self.task_id,
@@ -791,7 +790,7 @@ def _row_references(row: Dict[str, Any], resource: Dict[str, Any]) -> bool:
                                    str(copy_binding.get("execution_root") or "")}
 
 
-def _dispose_resource(task_id: str, resource: Dict[str, Any]) -> str:
+def _dispose_resource(task_id: str, resource: Dict[str, Any], *, data_dir: Any = None) -> str:
     """Remove exactly the copy ``resource`` names; a different or unknown holder is kept."""
     from ouroboros import genesis_project, subagent_worktrees
 
@@ -805,11 +804,11 @@ def _dispose_resource(task_id: str, resource: Dict[str, Any]) -> str:
                 return "retained_not_owned"
             return "removed" if subagent_worktrees.remove_worktree(path=path) else "retained_remove_failed"
         if surface == "genesis" and path:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True,
-                                  check=False) if pathlib.Path(path).is_dir() else None
-            if head is None or head.returncode != 0 or head.stdout.strip() != str(resource.get("base_sha") or ""):
+            basis = str(resource.get("base_sha") or "")
+            if not basis or genesis_project.genesis_head(path) != basis:
                 return "retained_not_owned"
-            return "removed" if genesis_project.remove_genesis_project(path, task_id=task_id) else "retained_remove_failed"
+            return ("removed" if genesis_project.remove_genesis_project(path, task_id=task_id, data_dir=data_dir)
+                    else "retained_remove_failed")
     except Exception:
         log.warning("Prepared copy %s of %s was kept: disposal failed", path, task_id, exc_info=True)
         return "retained_remove_failed"

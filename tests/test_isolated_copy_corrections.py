@@ -1817,6 +1817,7 @@ def test_index_dirty_worktree_keeps_the_commit_choice(case, disk, selected):
     ("light", "main"),
     ("advanced", "other"),
     ("pro", "room"),
+    ("pro", "unavailable_room"),
     ("cyber_pro", "main"),
 ])
 def test_parent_returns_named_source_under_existing_write_rights(case, monkeypatch, parent_focus, mode):
@@ -1835,9 +1836,16 @@ def test_parent_returns_named_source_under_existing_write_rights(case, monkeypat
         ctx.workspace_root = None; ctx.workspace_mode = ""; ctx.is_direct_chat = True
         if parent_focus == "room":
             ctx.task_metadata = {"_project_room_dir": str(case[1])}
+    elif parent_focus == "unavailable_room":
+        ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+        ctx.task_metadata = {"_project_room_note": "Selected project folder is unavailable"}
+        wrong = _integrate_subagent_patch(ctx, task_id="child", target_root=str(case[0]))
+        assert "INTEGRATE_TARGET_FORBIDDEN" in wrong and "recorded source" in wrong, wrong
+        assert (case[1] / "BIBLE.md").read_bytes() == b"project docs\n"
     else:
         ctx.workspace_root = repo(case[1].parent / "other", {"untouched": b"other"})
-    out = _integrate_subagent_patch(ctx, task_id="child")
+    target = {"target_root": str(case[1])} if parent_focus == "unavailable_room" else {}
+    out = _integrate_subagent_patch(ctx, task_id="child", **target)
     assert "✅ Integrated" in out, out
     assert (case[1] / "BIBLE.md").read_bytes() == b"foreign project docs\n"
 

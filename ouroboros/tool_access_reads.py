@@ -13,6 +13,7 @@ from __future__ import annotations
 import pathlib
 from typing import Any
 from ouroboros.store import StoreError
+from ouroboros.tool_access_types import ResolvedResourceBinding
 
 
 def _access():
@@ -250,18 +251,48 @@ def readonly_start_folder(value: Any) -> str:
 
 def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     """Select an existing parent READ binding; the folder grants no authority."""
+    return str(child_start_folder_binding(ctx, value, params).target_path)
+
+
+def child_start_folder_binding(ctx: Any, value: Any, params: dict, *, exact: bool = False) -> ResolvedResourceBinding:
+    """The physical read binding behind a selected review or child starting folder."""
     if str(params.get("write_surface") or "").strip().lower() == "genesis":
         raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project; "
                          "omit workspace_root")
     from ouroboros.workspace_executor import executor_ref_from_ctx
     from ouroboros.workspace_executor_paths import map_executor_backend_folder
 
-    executor = executor_ref_from_ctx(ctx)
-    folder = readonly_start_folder(map_executor_backend_folder(executor, value))
-    write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
-    if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
-            and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
-        raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")
+    if exact:
+        from ouroboros import work_domain
+        from ouroboros.tool_access_roots import refuse_unusable_work_root
+        from ouroboros.workspace_executor_paths import BackendPathNoMatch
+
+        # A work path's own spelling takes precedence over an executor alias or service-side resolution.
+        address = str(value)
+        if address != address.strip():
+            raise ValueError("the existing read binding cannot preserve whitespace at the edge of this folder name")
+        if work_domain.managed():
+            if ".." in pathlib.Path(value).parts:
+                raise ValueError("name a direct absolute review folder in a managed deployment")
+            selected = work_domain.settle(value)
+            if not work_domain.is_work(selected):
+                try:
+                    selected = work_domain.mapped_host_path(address)
+                except BackendPathNoMatch:
+                    pass  # an address outside all mappings is an ordinary service folder
+        else:
+            selected = work_domain.settle(map_executor_backend_folder(executor_ref_from_ctx(ctx), value))
+        refuse_unusable_work_root(selected, launch=True)
+        if not work_domain.is_work(selected) and not selected.is_dir():
+            raise ValueError(f"workspace_root is not a directory: {value}")
+        folder = str(selected)
+    else:
+        executor = executor_ref_from_ctx(ctx)
+        folder = readonly_start_folder(map_executor_backend_folder(executor, value))
+        write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
+        if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
+                and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
+            raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")
     from ouroboros.tools.tool_resolution import _root_containing_absolute_path
 
     root = _root_containing_absolute_path(ctx, "read_file", folder)
@@ -270,7 +301,9 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     # resolver decides that reach, including refusals for ordinary parents.
     binding = _access().build_resolved_resource_binding(
         ctx, root=root or "user_files", operation="read", path=folder, allow_virtual=False)
-    return str(binding.target_path)
+    if exact and str(binding.target_path) != folder:
+        raise ValueError("the existing read binding selected a different folder; review cannot preserve this address")
+    return binding
 
 
 def scheduled_origin(ctx: Any, *, strict: bool = False) -> str:

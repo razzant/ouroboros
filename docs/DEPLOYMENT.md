@@ -30,6 +30,44 @@ An older release ignores the basis: it creates new work roots under `~/Ouroboros
 its direct server given only APP_ROOT keeps memory in `~/Ouroboros/data`. Set DATA_DIR
 and the three work-root keys explicitly before running one on such data.
 
+**Where new Projects go.** Give “Folder for new projects”
+(`OUROBOROS_SUBAGENT_PROJECTS_ROOT`) a writable, persistent directory separate
+from both the checkout and runtime data, inside a work mapping if `execution`
+is configured. For example, one volume can hold sibling `stateful/` (DATA_DIR)
+and `work/projects/` directories. Setting APP_ROOT to DATA_DIR can put the
+default projects directory inside the data it must avoid. Check saved settings
+and deployment policy as well as the launch environment; saving a blank field
+explicitly selects the basis. Check the result with a new test Project and a
+first task in its checkout. Changing the root leaves existing choices intact.
+With `execution`, the work container needs Git and its own access to the
+remote. Publishing a clone there requires Python 3 and Linux
+`renameat2(RENAME_NOREPLACE)` support on the projects volume.
+
+**Recovering an older clone in the data directory.** Stop writes and back up
+the entire profile and repository privately before separating them.
+
+* For a registered Project, keep the original in place. The folder may also
+  hold room records. Rebuild an independent repository outside the data root:
+  preserve Git history, local branches and stashes, then restore reviewed edits
+  (including staged and untracked files). Leave knowledge, journal, workpad,
+  histories, reflections and `.project.json` behind (PERSISTENCE, `projects/<id>/**`).
+  Never export the mixed directory. Verify HEAD, refs, stash list, diffs and file contents;
+  `git rev-parse --git-dir --git-common-dir` must show independent storage outside
+  runtime data, without `objects/info/alternates`. In the same room use
+  **Working folder → Existing folder**. With managed execution, choose a persistent
+  directory inside the executor's [work mappings](#execution-domain). An agent can attach
+  an allowed local directory outside those mappings, but the executor cannot run commands there.
+  Without managed execution, correct `OUROBOROS_USER_FILES_ROOT` if needed; `manage_project_folder`
+  or API `choose` with a fresh `expected` (CLIENT_CONTRACT §6) also accepts an allowed path.
+  Verify history, journal and the next task's directory. Admitted work keeps its binding.
+* If `state/projects.json` failed to initialize, a clone attempted before
+  initialization can itself look like a room in `<DATA_DIR>/projects/`.
+  Only if the operator can establish that
+  the profile never had a registry and the folder holds solely that abandoned
+  clone, set it aside intact outside data while stopped, verify the copy and
+  retry with the corrected root. Otherwise keep all evidence and use registry
+  recovery (PERSISTENCE, `state/projects.json`); do not reset to an empty list.
+
 One server holds `<data>/state/server.lock` until exit, regardless of repository,
 PID file or port. A second waits briefly for Restart, then exits 2;
 unsupported kernel locks refuse startup. Stop releases predating this lock first.
@@ -754,7 +792,10 @@ mappings or a directory inside one, with its physical or configured mapping pref
 below it. The picker skips unavailable starting folders and never falls back to the service home.
 For a host path the most specific mapping
 wins, with ties in declaration order. The executor's address must map back to that host path: a
-nested mount can hide a directory while its own source remains selectable. A mounted
+nested mount can hide a directory while its own source remains selectable. If a mount shadows
+`<staging_root>/copies`, fix that mapping before creating or cloning a new project folder. An
+existing folder can still be viewed or selected when it is separate from the staging paths seen
+by both the service and the executor. A mounted
 directory can represent an entire volume, so **Initialize Git** applies only to the folder explicitly
 selected. It refuses a snapshot across a shadowing mount. The work executor creates the snapshot
 and local exclusions and checks mapped worktrees on save, inspection and admission. These Git

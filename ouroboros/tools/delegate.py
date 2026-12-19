@@ -189,6 +189,7 @@ def _derive_authority(ctx: ToolContext, access: str = "workspace_write") -> "Del
     """
     from ouroboros.subagents import delegated_run_shape
     from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, project_room_lens_dir
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.consciousness_authority import is_observe_origin
     from ouroboros.presence_authority import presence_ceiling_allows_delegated_surface, presence_ceiling_from_context
 
@@ -197,9 +198,12 @@ def _derive_authority(ctx: ToolContext, access: str = "workspace_write") -> "Del
         # Observe can use the delegated harness for research, but never turns it
         # into an in-place writer merely because the caller omitted/raised access.
         return delegated_run_shape(False, "readonly")
-    mutating = profile in ("acting_subagent", "external_workspace_task") or (
-        profile in _TOP_LEVEL_PRINCIPAL_PROFILES and project_room_lens_dir(ctx) is not None
-    )
+    mutating = profile in ("acting_subagent", "external_workspace_task")
+    if not mutating and profile in _TOP_LEVEL_PRINCIPAL_PROFILES:
+        try:
+            mutating = project_room_lens_dir(ctx) is not None
+        except RoomFolderUnavailable:
+            pass  # A denied room grants no write target; it does not govern observation of an existing run.
     if mutating:
         constraint = getattr(ctx, "task_constraint", None)
         surface = str(getattr(constraint, "surface", "") or "external_workspace")

@@ -101,12 +101,10 @@ _SHELL_GUARDED_TOOLS = _PROCESS_COMMAND_TOOLS | {"verify_and_record"}
 
 
 def _shell_guard_required(name: str, args: Dict[str, Any]) -> bool:
-    """Keep the command-less actor zero-run receipt outside shell-CWD guards."""
+    """A verification receipt needs shell guards only when it runs a check."""
+    from ouroboros.shell_parse import verify_run_kind
 
-    return name in _SHELL_GUARDED_TOOLS and not (
-        name == "verify_and_record"
-        and str(args.get("contract_kind") or "").strip() == "delegation_zero_run"
-    )
+    return name in _SHELL_GUARDED_TOOLS and (name != "verify_and_record" or bool(verify_run_kind(args)))
 
 
 _REPO_MUTATION_TOOLS = frozenset({
