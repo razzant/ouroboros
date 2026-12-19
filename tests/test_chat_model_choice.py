@@ -405,12 +405,12 @@ def test_an_unreadable_settings_document_refuses_a_cloned_room_before_its_clone(
         "name": "Orchard", "git_url": "https://example.com/orchard.git"}
     saved = config.SETTINGS_PATH.read_bytes()
     config.SETTINGS_PATH.write_text("{not json", encoding="utf-8")
-    refusals = [post(orchard), post({"name": "Plain"})]
+    refusals = [post(orchard), post({"name": "Plain"}), post({"name": "New folder", "with_workspace": True})]
     meadow = resolve_promote_source(ctx, "https://example.com/meadow.git", "meadow")
     assert not cloned.exists() or not any(cloned.iterdir()), "no clone outlives a refusal"
-    assert [(status, body["error_code"]) for status, body in refusals] == [(409, "settings_unreadable")] * 2
+    assert [(status, body["error_code"]) for status, body in refusals] == [(409, "settings_unreadable")] * 3
     assert meadow[2].startswith("register: SettingsDocumentUnknown: ") and meadow[4] is False
-    assert [projects.get_project(root, pid) for pid in ("orchard", "plain", "meadow")] == [None] * 3
+    assert [projects.get_project(root, pid) for pid in ("orchard", "plain", "new-folder", "meadow")] == [None] * 4
     assert post({"id": "alpha"})[0] == 200, "a room that exists replays without its settings"
     config.SETTINGS_PATH.write_bytes(saved)
     assert post(orchard)[0] == 200

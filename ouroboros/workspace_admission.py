@@ -259,9 +259,7 @@ def inspect_workspace_root(
         # an older row's link of the service's own).
         try:
             root = _mapped_project_path(root)
-            address = work_domain.exact_mapped_address(root)
-            if work_domain.exact_mapped_address(root / ".git") != address.rstrip("/") + "/.git":
-                raise work_domain.WorkDomainRefused(f"{root} has a separately mapped Git marker")
+            address = work_domain.project_git_address(root)
             directory = stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode)
         except (OSError, ValueError) as exc:
             raise WorkspaceRootError(f"workspace_root is not an available mapped directory: {text}: {exc}") from exc
@@ -699,14 +697,15 @@ def workspace_repair_hint(
     )
 
 
-def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None) -> tuple[str, str]:
+def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None,
+                      system_repo_dir: Any = None, protected_drive_root: Any = None) -> tuple[str, str]:
     """The selected folder for a direct conversation, with an availability note.
 
-    Ordinary folders need no Git admission. A missing folder keeps its selected
-    address so tools cannot fall back to the system repository; an unreadable
-    registry instead returns a note without inventing an address. A turn's carried
-    admission ``basis`` names the folder it was admitted with (``admitted_folder``),
-    so resumed work keeps it; without one the room's current row decides.
+    Ordinary folders need no Git admission. A missing folder keeps its address;
+    a protected overlap or unreadable registry returns only a note, never a new
+    default. A carried ``basis`` selects the folder for resumed work; otherwise
+    the current room row does. Workers pass their runtime roots (the canonical
+    data drive may differ from the drive used to read the registry).
     """
     pid = str(project_id or "").strip()
     if not pid:
@@ -736,6 +735,17 @@ def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None) -
         resolved = pathlib.Path(raw).expanduser()
         mapped = work_domain.is_work(resolved)
         resolved = _mapped_project_path(resolved) if mapped else resolved.resolve(strict=False)
+        if system_repo_dir is None:
+            from ouroboros.config import REPO_DIR
+
+            system_repo_dir = REPO_DIR
+        overlap = protected_overlap(resolved, system_repo_dir=system_repo_dir,
+                                    drive_root=protected_drive_root or drive_root)
+        if overlap:
+            return "", (f"project {pid!r} working_dir {raw!r} overlaps the {overlap}. "
+                        "Keep the original. Choose an independent copy without agent state via ‘Working folder…’ in the project. "
+                        "With managed execution use a work mapping: an agent can attach an unmapped local folder, "
+                        "but the executor cannot run commands there.")
         gap = _mapped_folder_gap(resolved) if mapped else "" if resolved.is_dir() else "missing or not a directory"
     except (OSError, ValueError, RuntimeError) as exc:
         return "", f"project {pid!r} working_dir is unusable: {type(exc).__name__}: {exc}"

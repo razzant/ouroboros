@@ -50,6 +50,56 @@ def _legacy(text):
     return typed.status, typed.code
 
 
+@pytest.mark.parametrize("kind", ["artifact_observation", "no_visible_machine_contract"])
+def test_refused_room_verification_without_command_uses_only_its_own_resources(process_context, kind):
+    registry, ctx, _, data = process_context
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    artifact = ctx.task_drive_root() / "proof.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("evidence", encoding="utf-8")
+    (ctx.repo_dir / "proof.txt").write_text("body fixture", encoding="utf-8")
+
+    args = {"contract_kind": kind}
+    if kind == "artifact_observation":
+        args["artifact_paths"] = [str(artifact)]
+    result = registry.execute_result("verify_and_record", args)
+    assert result.status == "ok", result.text
+    expected = "observed" if kind == "artifact_observation" else "declared"
+    assert _receipts(data, ctx.task_id)[-1]["status"] == expected
+    if kind == "artifact_observation":
+        for path in (artifact.name, str(ctx.repo_dir / artifact.name)):
+            result = registry.execute_result("verify_and_record", {**args, "artifact_paths": [path]})
+            assert "REFUSED_OUT_OF_SCOPE" in result.text
+            assert _receipts(data, ctx.task_id)[-1]["status"] == "refused_out_of_scope"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_refused_room_bytes_equal_checks_the_explicit_cwd(process_context, monkeypatch, absolute):
+    registry, ctx, _, data = process_context
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    cwd = ctx.task_drive_root()
+    cwd.mkdir(parents=True, exist_ok=True)
+    for name in ("a.bin", "b.bin"):
+        (cwd / name).write_bytes(b"fixture bytes")
+    paths = [str(cwd / name) if absolute else name for name in ("a.bin", "b.bin")]
+    args = {"contract_kind": "explicit_metric", "check": ["true"],
+            "expected_match": "bytes_equal", "artifact_paths": paths}
+    execute = Mock(return_value=subprocess.CompletedProcess(["true"], 0, "", ""))
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", execute)
+
+    result = registry.execute_result("verify_and_record", args)
+    assert "CWD_BLOCKED" in result.text
+    execute.assert_not_called()
+    assert not _receipts(data, ctx.task_id)
+
+    result = registry.execute_result("verify_and_record", {**args, "cwd": "task_drive"})
+    assert result.meta["verification"]["status"] == "pass", result.text
+    assert execute.call_args.kwargs["cwd"] == str(cwd)
+    assert _receipts(data, ctx.task_id)[-1]["matched"] is True
+
+
 @pytest.fixture
 def holding_safety(process_context, monkeypatch):
     registry, _, _, _ = process_context

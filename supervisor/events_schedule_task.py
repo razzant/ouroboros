@@ -82,7 +82,7 @@ def _subagent_room_mode(ctx: Any, task: dict) -> tuple[str, Optional[tuple[str, 
                     f"Task not scheduled: Project state could not be checked: {exc}")
 
 
-def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any]) -> None:
+def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any], *, data_dir: Any = None) -> None:
     """Tear down a write surface provisioned for an acting subagent that is then
     rejected by a later gate, so rejected schedules never leak a worktree or an
     empty genesis project."""
@@ -99,7 +99,7 @@ def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any]) -> None:
         if surface == "self_worktree":
             subagent_worktrees.remove_worktree(task_id=str(tid))
         elif surface == "genesis":
-            genesis_project.remove_genesis_project(write_root, task_id=str(tid))
+            genesis_project.remove_genesis_project(write_root, task_id=str(tid), data_dir=data_dir)
     except Exception:
         log.debug("Failed to clean up rejected acting write surface for %s", tid, exc_info=True)
 
@@ -144,7 +144,7 @@ def _reject_schedule_task(
     never_admitted = write_fields.get("admission_outcome") == "never_admitted"
     refusal_confirmed, stored = False, None
     if persist_result and not never_admitted:
-        _cleanup_rejected_worktree(tid, result_fields)
+        _cleanup_rejected_worktree(tid, result_fields, data_dir=getattr(ctx, "DRIVE_ROOT", None))
     if reason_code:
         write_fields["reason_code"] = reason_code
     if persist_result:
@@ -180,7 +180,7 @@ def _reject_schedule_task(
         if preparation is not None:
             preparation.after_refusal(functools.partial(_remove_refused_child_drive, ctx, tid))
         else:
-            _cleanup_rejected_worktree(tid, result_fields)
+            _cleanup_rejected_worktree(tid, result_fields, data_dir=getattr(ctx, "DRIVE_ROOT", None))
             _remove_refused_child_drive(ctx, tid)
     # A torn-down notification bus must not escape into the supervisor loop.
     try:
@@ -312,7 +312,7 @@ def _resolve_admitted_subagent_constraint(
             executor, surface=str(constraint.get("surface") or ""),
             write_root=str(constraint.get("write_root") or resolved_ws or ""),
         ):
-            _cleanup_rejected_worktree(tid, {"task_constraint": constraint})
+            _cleanup_rejected_worktree(tid, {"task_constraint": constraint}, data_dir=getattr(ctx, "DRIVE_ROOT", None))
             return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
     return constraint, resolved_ws, resolved_mode, reject_detail
 

@@ -73,19 +73,18 @@ def _mutation_authority(ctx: ToolContext, authority: "DelegatedRunShape") -> tup
     Disagreement anywhere is a typed refusal, never a best-effort guess. A folderless task's root is its scratch,
     named and not made here: the start makes it once it stages its inputs, where a folder it cannot make refuses typed.
     """
-    from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, folderless_scratch_dir, project_room_lens_dir
-    root = str(folderless_scratch_dir(ctx, create=False) or active_repo_dir_for(ctx))
+    from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, project_room_lens_dir
+    from ouroboros.tool_access_roots import active_root_or_room_refusal
+    active, refusal = active_root_or_room_refusal(ctx, active_repo_dir_for, prospective_scratch=True)
+    if refusal is not None:
+        return {}, _fail("delegate_start", "workspace_not_active", str(refusal), definitely_unrun=True, workspace_unprepared=True)
+    root = str(active)
     if authority.access not in SESSION_ACCESS_PROFILES or authority.investigation:
         return no_write_authority(root, investigation=authority.investigation), None
     constraint = getattr(ctx, "task_constraint", None)
-    mode = str(
-        (constraint.get("mode") if isinstance(constraint, dict)
-         else getattr(constraint, "mode", "")) or ""
-    ).strip()
-    granted = str(
-        (constraint.get("write_root") if isinstance(constraint, dict)
-         else getattr(constraint, "write_root", "")) or ""
-    ).strip()
+    mode = constraint.get("mode") if isinstance(constraint, dict) else getattr(constraint, "mode", "")
+    granted = constraint.get("write_root") if isinstance(constraint, dict) else getattr(constraint, "write_root", "")
+    mode, granted = str(mode or "").strip(), str(granted or "").strip()
     # ONE predicate, the one the registry already owns. `workspace_mode_block_reason`
     # returns "" precisely WHEN `workspace_mode` is empty, so "no block reason" is
     # satisfied by the absence of a workspace — the condition was true in exactly the

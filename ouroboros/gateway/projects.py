@@ -216,11 +216,12 @@ async def api_projects_create(request: Request) -> JSONResponse:
                       can create an attach-snapshot commit;
     - ``git_url=``    server-side clone into the durable projects root (atomic
                       tmp→rename, non-interactive, typed ``auth_required``);
-    - ``with_workspace`` provision a fresh genesis folder (pre-v6.59 behavior);
-    - ``no_folder``   record the choice to keep none (``project_sources``), 409 if the row
-                      was registered or changed meanwhile (a promoted ``source=``);
+    - ``with_workspace`` provision a fresh genesis folder before registering the room;
+    - ``no_folder``   record the choice to keep none (``project_sources``);
     - none of these   a file-less project whose first promoted task provisions one.
 
+    An explicit source conflicts (409) with a reserved id, including a room registered
+    while this request was preparing its folder. A source-less active repeat is a lookup.
     ``provenance`` (attached|cloned|genesis|none) + ``clone_url`` are recorded as
     historical facts; ``trusted_at`` is stamped automatically for attach/clone
     (the notification trust model — attaching IS the owner's explicit grant).
@@ -236,7 +237,8 @@ async def api_projects_create(request: Request) -> JSONResponse:
         from ouroboros.projects_registry import (
             PROJECT_NAME_MAX,
             create_project,
-            ensure_project_workspace,
+            get_project,
+            project_admission_view,
             update_project,
         )
         from ouroboros.utils import utc_now_iso
@@ -275,39 +277,43 @@ async def api_projects_create(request: Request) -> JSONResponse:
         if not raw_id:
             return JSONResponse({"error": "id or name is required"}, status_code=400)
         attach_path = str(body.get("path") or "")
+        init_git = body.get("init_git") is True
         git_url = str(body.get("git_url") or "").strip()
         with_workspace = bool(body.get("with_workspace"))
         no_folder = body.get("no_folder") is True
-        if sum(1 for flag in (bool(attach_path), bool(git_url), with_workspace, no_folder) if flag) > 1:
+        source_count = sum((bool(attach_path), bool(git_url), with_workspace, no_folder))
+        if source_count > 1:
             return JSONResponse(
                 {"error": "choose ONE source: path= (attach) | git_url= (clone) | with_workspace (genesis) | no_folder"},
                 status_code=400,
             )
         drive_root = request_drive_root(request)
         repo_dir = request_repo_dir(request)
+        pid = sanitize_project_id(raw_id)
 
-        # An EXISTING id + a requested source is a conflict, checked BEFORE any
-        # clone/validation side effect (adversarial r1): silently re-sourcing an
-        # existing row would leave the registry lying (clone_url=B, working_dir=A)
-        # and the fresh clone dangling. Source-less create stays idempotent.
-        from ouroboros.projects_registry import get_project
-
-        def _project_exists() -> JSONResponse:
+        def _project_exists(prepared: str = "") -> JSONResponse:
             return JSONResponse(
                 {
                     "error": (
-                        f"project {sanitize_project_id(raw_id)!r} already exists"
+                        f"project {pid!r} already exists"
                         " — pick another name/id (re-sourcing an existing project is not supported)"
+                        + (f". The prepared folder remains at {prepared}." if prepared else "")
                     ),
                     "error_code": "project_exists",
                 },
                 status_code=409,
             )
 
-        _existing = await run_in_threadpool(get_project, drive_root, sanitize_project_id(raw_id), strict=True)
-        if _existing and (attach_path or git_url or with_workspace or no_folder):
-            return _project_exists()
-        settings = None if _existing else await _new_room_settings()
+        creation_basis = None
+        if source_count:
+            # Observe reservations before preparing a source, then compare under the registry writer lock.
+            creation_basis = await run_in_threadpool(project_admission_view, drive_root, pid, allow_unregistered=True)
+            if creation_basis["project"] is not None:  # deleting and tombstoned ids are reserved too
+                return _project_exists()
+            existing = None
+        else:
+            existing = await run_in_threadpool(get_project, drive_root, pid, strict=True)
+        settings = None if existing else await _new_room_settings()
         if isinstance(settings, JSONResponse):
             return settings
 
@@ -330,7 +336,6 @@ async def api_projects_create(request: Request) -> JSONResponse:
             error = error or picker_path_refusal(attach_path, resolved, from_picker=from_picker)
             if error:
                 return JSONResponse({"error": error}, status_code=400)
-            init_git = body.get("init_git") is True
             try:
                 if init_git:
                     # The explicit choice may create a standalone repository inside
@@ -352,46 +357,64 @@ async def api_projects_create(request: Request) -> JSONResponse:
         elif git_url:
             from ouroboros.project_sources import clone_project_repo
 
-            cloned, code, detail = await asyncio.to_thread(clone_project_repo, git_url, raw_id)
+            cloned, code, detail = await asyncio.to_thread(
+                clone_project_repo, git_url, raw_id, drive_root=drive_root, system_repo_dir=repo_dir,
+            )
             if code:
                 status = 401 if code == "auth_required" else 400
                 return JSONResponse({"error": detail, "error_code": code}, status_code=status)
             working_dir, provenance, clone_url = cloned, "cloned", git_url
 
         def register() -> JSONResponse:
-            """Registration through its broadcast in one worker: a cancelled request leaves no half-recorded room."""
-            entry = create_project(drive_root, sanitize_project_id(raw_id), name=name, working_dir=working_dir,
-                                   origin="owner_ui", settings=settings)
-            if (attach_path or git_url or with_workspace or no_folder) and not entry.get("created"):
-                return _project_exists()  # registered since the check above: an existing row is never re-sourced here
-            if not entry["created"]:
-                # Source-less repeat create of an EXISTING project is a pure idempotent
-                # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
-                # (registry docstring + ARCHITECTURE) and must not be clobbered to
-                # "none" (triad r1 scope critical: a folder-bearing attached project
-                # would be relabeled provenance=none).
-                return JSONResponse({"project": entry})
-            # A folder chosen while this worker runs (another tab, a promoted source=) stands: a stamp naming a
-            # source binds the row as this request left it and refuses if it moved; a source-less one fills blanks.
-            basis, source = project_admission_basis(entry["id"], entry), provenance
+            """New-folder preparation through its broadcast belong to one worker, even on HTTP cancellation."""
+            folder, source = working_dir, provenance
+            if with_workspace:
+                from ouroboros.genesis_project import provision_genesis_project
+                from ouroboros.launch_roots import WorkRootUnavailable
+
+                try:
+                    handle = provision_genesis_project(repo_dir=repo_dir, data_dir=drive_root,
+                                                       task_id=f"project_{pid}", dir_name=name or pid)
+                except WorkRootUnavailable as exc:
+                    return JSONResponse({"error": str(exc), "error_code": "work_root_unavailable"}, status_code=400)
+                except Exception:
+                    log.warning("New Project folder preparation failed for %s", pid, exc_info=True)
+                    return JSONResponse({"error": "Ouroboros could not initialize the new project folder. Check that "
+                                                  "Git is available and Folder for new projects is writable, then try again.",
+                                         "error_code": "workspace_provisioning_failed"}, status_code=500)
+                folder, source = str(handle.path), "genesis"
+            prepared = folder if source in ("cloned", "genesis") or (source == "attached" and init_git) else ""
+            # The first registry save must already describe the prepared clone.
+            clone_facts = (dict(provenance=source, clone_url=clone_url, trusted_at=utc_now_iso())
+                           if source == "cloned" else {})
             try:
-                if with_workspace:
-                    row = ensure_project_workspace(drive_root, entry["id"], repo_dir, return_project=True,
-                                                   admission_basis=basis)
-                    if row and str(row.get("working_dir") or "").strip():  # its provisioning recorded the folder
-                        basis, source = project_admission_basis(row["id"], row), "genesis"
-                guard = ({"admission_basis": basis} if source != "none" or no_folder or with_workspace
-                         else {"only_if_empty": ("provenance", "clone_url", "trusted_at")})
-                stamped = update_project(
-                    drive_root, entry["id"], provenance=source, clone_url=clone_url,
-                    trusted_at=utc_now_iso() if source in ("attached", "cloned") else "",
-                    lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **guard,
-                    **({"no_folder": {"at": utc_now_iso(), "by": "owner"}} if no_folder else {}),
-                )
-            except ProjectAdmissionError as exc:
-                return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created, so its "
-                                              "folder choice was not recorded; see its Working folder…",
-                                     "reason_code": exc.reason}, status_code=409)
+                entry = create_project(drive_root, pid, name=name, working_dir=folder, origin="owner_ui",
+                                       settings=settings, admission_basis=creation_basis, **clone_facts)
+            except ProjectAdmissionError:
+                return _project_exists(prepared)
+            if source_count and not entry.get("created"):
+                return _project_exists(prepared)  # another request registered first; its folder stands
+            if not entry["created"]:
+                # A source-less replay returns the existing folder and historical source unchanged.
+                return JSONResponse({"project": entry})
+            stamped = entry
+            if not clone_facts:
+                # A concurrent folder choice stands: bind a source stamp to this row, or fill only blanks.
+                basis = project_admission_basis(entry["id"], entry)
+                try:
+                    guard = ({"admission_basis": basis} if source != "none" or no_folder
+                             else {"only_if_empty": ("provenance", "clone_url", "trusted_at")})
+                    stamped = update_project(
+                        drive_root, entry["id"], provenance=source, clone_url=clone_url,
+                        trusted_at=utc_now_iso() if source == "attached" else "",
+                        lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **guard,
+                        **({"no_folder": {"at": utc_now_iso(), "by": "owner"}} if no_folder else {}),
+                    )
+                except ProjectAdmissionError as exc:
+                    return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created. "
+                                                  "See its Working folder…"
+                                                  + (f" The prepared folder remains at {prepared}." if prepared else ""),
+                                         "reason_code": exc.reason}, status_code=409)
             payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
             if init_git_warnings:
                 from ouroboros.utils import append_jsonl

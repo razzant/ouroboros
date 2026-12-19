@@ -353,7 +353,10 @@ export function openProjectFolderDialog({ apiClient, project }) {
             path.textContent = view.folder;
             isolatePath(path, view.folder);
             path.hidden = !view.folder;
-            setInlineStatus(q('[data-pf-state]'), words, tone);
+            const status = view.protected_overlap
+                ? 'This folder overlaps Ouroboros files. Keep it in place. In this project’s chat, ask for a separate copy of just the project, including Git history and local edits. Select it under Existing folder…'
+                : words;
+            setInlineStatus(q('[data-pf-state]'), status, tone);
             const chosen = q('[data-pf-chosen]');
             const at = view.no_folder?.at ? new Date(view.no_folder.at) : null;
             chosen.hidden = !at || Number.isNaN(at.getTime());

@@ -1183,12 +1183,14 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
     child_copy = copy_binding(child_result) or child_result.get("workspace_copy") or {}
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
     is_acting = bool(constraint and getattr(constraint, "mode", "") == ACTING_SUBAGENT_MODE)
-    try:
-        active_root = pathlib.Path(ctx.active_repo_dir()).resolve(strict=False)
-    except Exception as exc:
-        return f"⚠️ INTEGRATE_TARGET_ERROR: could not resolve active repo: {type(exc).__name__}: {exc}."
+    if recorded_source := child_copy.get("source_root"):
+        target = pathlib.Path(recorded_source).resolve()
+    else:  # Only an unbound legacy capture needs this room's active repo.
+        try:
+            target = pathlib.Path(ctx.active_repo_dir()).resolve(strict=False)
+        except Exception as exc:
+            return f"⚠️ INTEGRATE_TARGET_ERROR: could not resolve active repo: {type(exc).__name__}: {exc}."
     requested_target = str(target_root or "").strip()
-    target = pathlib.Path(child_copy["source_root"]).resolve() if child_copy.get("source_root") else active_root
     if requested_target and not same_directory(requested_target, target):
         return "⚠️ INTEGRATE_TARGET_FORBIDDEN: target_root must name this copy's recorded source; legacy patches target the active root."
     if not (target / ".git").exists():

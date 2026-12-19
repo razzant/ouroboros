@@ -669,7 +669,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         # the compact contract beside the manifest closes the former split where
         # server.py computed both but the decision model could see neither.
         runtime_data["routing_contract"] = _routing_contract
-    _room_fact = None if declared else _project_room_fact(task)
+    _room_fact = None if declared else _project_room_fact(canonical_root, env.repo_dir, task, ctx)
     if _room_fact:
         runtime_data["project_room"] = _room_fact
     # v6.60.0 answer protocol (quiz 16b, C+B): the FINAL ANSWER marker doctrine moved
@@ -1129,8 +1129,12 @@ def _capture_context_core(
 
     semi_stable_text = "\n\n".join(semi_stable_parts)
 
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.tools.tool_resolution import active_repo_dir_for
-    active_root = str(active_repo_dir_for(ctx)) if ctx is not None else ""
+    try:
+        active_root = str(active_repo_dir_for(ctx)) if ctx is not None else ""
+    except RoomFolderUnavailable:  # Runtime carries the warning; Health has no default target.
+        active_root = ""
     # Same attempt normalization as terminal-wake acknowledgement.
     from ouroboros.delegate_supervision import _attempt_key
     attempt_key = _attempt_key(ctx if ctx is not None else SimpleNamespace(task_attempt=task.get("_attempt")))

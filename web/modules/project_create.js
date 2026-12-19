@@ -26,7 +26,7 @@ const SOURCES = [
 ];
 // A failure's owner words: a typed refusal says what to do; anything else is errorWords' (the raw text in Details).
 const failureWords = (e) => (e?.body?.error_code === 'auth_required'
-    ? { text: 'This repository needs credentials. Set up Git access on the Ouroboros server, then try again.', tone: 'danger',
+    ? { text: 'Set up Git access where Ouroboros runs the clone. For a managed work container, ask the operator.', tone: 'danger',
         details: errorWords(e).details }
     : errorWords(e, { authored: true }));
 

@@ -77,6 +77,20 @@ def _promote(task_id: str, enqueued: list, **event) -> dict:
                                          "project_id": "room", "chat_id": 1, **event}, _promote_ctx(enqueued))
 
 
+def test_first_promoted_task_reports_why_its_folder_cannot_be_created(data, monkeypatch):
+    from ouroboros.projects_registry import create_project, get_project
+
+    create_project(data, "room", name="Room")
+    root = data / "projects-that-must-not-be-created"
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    enqueued = []
+    result = _promote("first-task", enqueued)
+    assert (result["status"], result["reason"]) == ("needs_manual_target", "workspace_provisioning_failed")
+    assert "data drive" in result["detail"] and "Folder for new projects" in result["detail"]
+    assert "Projects → this project" in result["detail"] and "workspace='none'" in result["detail"]
+    assert not enqueued and not root.exists() and get_project(data, "room")["working_dir"] == ""
+
+
 # --- the registry's transition ---------------------------------------------------------------------------------
 
 def test_no_folder_is_its_own_record_apart_from_provenance_and_survives_implicit_writers(data, tmp_path):
@@ -141,6 +155,11 @@ def test_view_names_what_one_look_found_and_what_that_state_offers(data, tmp_pat
     assert "not a directory" in seen["missing"]["reason"] and seen["missing"]["folder"] == str(gone)
     assert "not a directory" in seen["file"]["reason"]
     assert "removed when" in seen["copy"]["reason"]
+    assert "protected_overlap" not in seen["copy"]
+    create_project(data, "mixed", name="Mixed", working_dir=str(data / "projects/mixed"))
+    conflict = _view(data, "mixed")
+    assert conflict["state"] == "unusable" and conflict["protected_overlap"]
+    assert "data drive" in conflict["reason"] and conflict["actions"] == ["clear", "choose"]
     assert seen["none"]["no_folder"] == {"at": "2026-11-15T12:00:00+00:00", "by": "owner"} and seen["unset"]["no_folder"] is None
     assert len({view["expected"] for view in seen.values()}) == 6
     assert _view(data, "absent") is None
@@ -373,6 +392,80 @@ def test_a_promoted_source_chooses_the_projects_folder_and_ends_no_folder(data, 
     assert (root, error, project_id, created) == (str(folder), "", "room", False), (note, error)
     row = get_project(data, "room")
     assert row["working_dir"] == str(folder) and "no_folder" not in row and row["provenance"] == "attached"
+
+
+@pytest.mark.parametrize("moment", ["success", "before_first_save", "after_first_save", "existing"])
+def test_promoted_clone_publishes_its_folder_and_source_on_first_save(data, tmp_path, monkeypatch, moment):
+    from ouroboros import project_sources, projects_registry
+    from ouroboros.promotion_source import resolve_promote_source
+
+    ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=REPO)
+    url, pid = "https://example.invalid/example.git", "cloned-room"
+    folder = _folder(tmp_path, "cloned")
+    (folder / "README.md").write_text("cloned files\n", encoding="utf-8")
+    if moment == "existing":
+        projects_registry.create_project(data, pid, name="Existing room")
+    monkeypatch.setattr(project_sources, "clone_project_repo", lambda *a, **k: (str(folder), "", ""))
+    save = projects_registry._save
+    writes = []
+
+    class Interrupted(BaseException):
+        pass
+
+    def save_and_observe(root, document):
+        if moment == "before_first_save":
+            raise Interrupted
+        save(root, document)
+        writes.append(projects_registry.get_project(root, pid))
+        if moment == "after_first_save":
+            raise Interrupted
+
+    monkeypatch.setattr(projects_registry, "_save", save_and_observe)
+    basis = {}
+    if moment.endswith("first_save"):
+        with pytest.raises(Interrupted):
+            resolve_promote_source(ctx, url, pid, admission_basis_out=basis)
+    else:
+        resolved, _, error, effective, created = resolve_promote_source(ctx, url, pid, admission_basis_out=basis)
+        assert (resolved, error, effective, created) == (str(folder), "", pid, moment != "existing")
+    assert (folder / "README.md").read_text(encoding="utf-8") == "cloned files\n"
+    row = projects_registry.get_project(data, pid)
+    if moment == "before_first_save":
+        assert not writes and row is None
+        return
+    assert len(writes) == 1, writes
+    assert row == writes[0]
+    assert (row["working_dir"], row["provenance"], row["clone_url"]) == (str(folder), "cloned", url)
+    assert row["trusted_at"] and "no_folder" not in row
+    if moment != "after_first_save":
+        assert basis == projects_registry.project_admission_basis(pid, row, frozen=True)
+    if moment == "existing":
+        assert row["name"] == "Existing room"
+
+
+def test_http_clone_first_registration_keeps_its_folder_if_the_request_is_interrupted(client, data, tmp_path, monkeypatch):
+    from ouroboros import project_sources, projects_registry
+    from ouroboros.project_facts import project_id_from_display_name
+
+    url, name = "https://example.invalid/example.git", "Cloned room"
+    pid = project_id_from_display_name(name)
+    folder = _folder(tmp_path, "cloned-http")
+    (folder / "README.md").write_text("cloned files\n", encoding="utf-8")
+    monkeypatch.setattr(project_sources, "clone_project_repo", lambda *a, **k: (str(folder), "", ""))
+    create = projects_registry.create_project
+    saved = []
+
+    def create_and_interrupt(root, project_id, **kwargs):
+        assert project_id == pid and kwargs["admission_basis"]["project"] is None
+        assert kwargs["working_dir"] == str(folder)
+        saved.append(create(root, project_id, **kwargs))
+        raise RuntimeError("after the first registration")
+
+    monkeypatch.setattr(projects_registry, "create_project", create_and_interrupt)
+    response = client.post("/api/projects", json={"name": name, "git_url": url})
+    assert response.status_code == 500 and len(saved) == 1 and saved[0]["created"], response.text
+    assert projects_registry.get_project(data, pid)["working_dir"] == str(folder)
+    assert (folder / "README.md").read_text(encoding="utf-8") == "cloned files\n"
 
 
 # --- admitted and moved work ---------------------------------------------------------------------------------
@@ -1778,6 +1871,94 @@ def test_no_folder_create_collision_is_a_conflict_and_sourceless_replay_is_uncha
     assert (data / "state" / "projects.json").read_bytes() == raw
 
 
+def _source_request(source, attached):
+    if source == "git_url":
+        return {"git_url": "https://example.invalid/source.git"}
+    if source == "path":
+        return {"path": str(attached), "init_git": True}
+    return {source: True}
+
+
+@pytest.mark.parametrize("source", ["git_url", "path", "with_workspace", "no_folder"])
+@pytest.mark.parametrize("lifecycle", ["active", "deleting", "tombstoned"])
+def test_explicit_project_create_refuses_a_reserved_id_before_preparing_or_registering(
+        client, data, tmp_path, monkeypatch, source, lifecycle):
+    from ouroboros import genesis_project, project_sources, projects_registry as registry
+
+    attached = _folder(tmp_path, "attach-source")
+    registry.create_project(data, "room", name="Original")
+    if lifecycle != "active":
+        registry.begin_project_deletion(data, "room")
+    if lifecycle == "tombstoned":
+        registry.complete_project_deletion(data, "room")
+    assert registry.get_reserved_project(data, "room")["lifecycle"] == lifecycle
+    registry_path = data / "state" / "projects.json"
+    before = registry_path.read_bytes()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a known reservation must refuse before this operation")
+
+    monkeypatch.setattr(project_sources, "clone_project_repo", unexpected)
+    monkeypatch.setattr(project_sources, "attach_snapshot_init", unexpected)
+    monkeypatch.setattr(genesis_project, "provision_genesis_project", unexpected)
+    monkeypatch.setattr(registry, "create_project", unexpected)
+    refused = client.post("/api/projects", json={"id": "room", **_source_request(source, attached)})
+    assert refused.status_code == 409 and refused.json()["error_code"] == "project_exists", refused.text
+    assert "prepared folder" not in refused.json()["error"]
+    assert registry_path.read_bytes() == before and not any(attached.iterdir())
+
+
+@pytest.mark.parametrize("source", ["git_url", "path", "with_workspace", "no_folder"])
+def test_explicit_project_create_keeps_completed_preparation_when_id_is_reserved_late(
+        client, data, tmp_path, monkeypatch, source):
+    from ouroboros import project_sources, projects_registry as registry
+    from tests._workspace_git import git, git_repository
+
+    attached = _folder(tmp_path, "attach-source")
+    winner = _folder(tmp_path, "winning-folder")
+    request_source = _source_request(source, attached)
+    if source == "git_url":
+        local_repo = git_repository(tmp_path / "local-source")
+        real_run = project_sources.subprocess.run
+
+        def local_clone(args, *a, **kw):
+            assert list(args[:4]) == ["git", "clone", "--", request_source["git_url"]], args
+            return real_run([*args[:3], str(local_repo), *args[4:]], *a, **kw)
+
+        monkeypatch.setattr(project_sources, "subprocess", types.SimpleNamespace(
+            **{**vars(project_sources.subprocess), "run": local_clone}))
+
+    prepared, snapshots = [], []
+    real_create = registry.create_project
+    registry_path = data / "state" / "projects.json"
+
+    def race(drive_root, project_id, **kwargs):
+        assert registry.get_reserved_project(drive_root, project_id, strict=True) is None
+        if source == "no_folder":
+            assert kwargs["working_dir"] == ""
+        else:
+            folder = pathlib.Path(kwargs["working_dir"])
+            prepared.append((folder, git(folder, "rev-parse", "--verify", "HEAD")))
+        real_create(drive_root, project_id, name="Winner", working_dir=str(winner), settings=kwargs["settings"])
+        registry.begin_project_deletion(drive_root, project_id)
+        registry.complete_project_deletion(drive_root, project_id)
+        snapshots.append(registry_path.read_bytes())
+        return real_create(drive_root, project_id, **kwargs)
+
+    monkeypatch.setattr(registry, "create_project", race)
+    refused = client.post("/api/projects", json={"id": "room", **request_source})
+    assert refused.status_code == 409 and refused.json()["error_code"] == "project_exists", refused.text
+    assert snapshots == [registry_path.read_bytes()]
+    row = registry.get_reserved_project(data, "room", strict=True)
+    assert (row["name"], row["working_dir"], row["lifecycle"]) == ("Winner", str(winner), "tombstoned")
+    assert "no_folder" not in row and not row.get("provenance")
+    if source == "no_folder":
+        assert not prepared and "prepared folder" not in refused.json()["error"]
+    else:
+        [(folder, head)] = prepared
+        assert str(folder) in refused.json()["error"] and git(folder, "rev-parse", "--verify", "HEAD") == head
+
+
 def test_the_route_and_the_tool_read_and_change_through_the_same_owner(client, data, tmp_path):
     from ouroboros.projects_registry import create_project, get_project
     from ouroboros.tools.control import _manage_project_folder
@@ -1988,6 +2169,7 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     attached = _folder(tmp_path, "attached")
     ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=REPO)
     armed = [True]
+    prepared = []
     real_create, real_update = projects_registry.create_project, projects_registry.update_project
 
     def promote_first():
@@ -1997,6 +2179,11 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
 
     def create(drive_root, project_id, **kwargs):
         if armed[0] and moment == "before_registration" and kwargs.get("origin") == "owner_ui":
+            if source == "with_workspace":
+                folder = pathlib.Path(kwargs["working_dir"])
+                assert (folder / ".git" / "HEAD").is_file(), "the actual folder was provisioned before registration"
+                assert get_project(data, pid) is None
+                prepared.append(folder)
             promote_first()
         return real_create(drive_root, project_id, **kwargs)
 
@@ -2011,8 +2198,13 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     assert not armed[0], "the promoted source ran inside the route"
     assert refused.status_code == 409, refused.text
     row = get_project(data, pid)
-    assert (row["working_dir"], row["provenance"], row["routing_generation"]) == (str(attached), "attached", 1)
+    # Registration can carry the folder at generation zero; replacing an empty choice on an existing row advances it.
+    generation = 0 if moment == "before_registration" else 1
+    assert (row["working_dir"], row["provenance"], row["routing_generation"]) == (str(attached), "attached", generation)
     assert "no_folder" not in row and _view(data, pid)["state"] == "usable"
+    if prepared:
+        [folder] = prepared
+        assert str(folder) in refused.json()["error"] and (folder / ".git" / "HEAD").is_file()
     raw = (data / "state" / "projects.json").read_bytes()
     # Positive: a source-less create of that name is a lookup that writes nothing.
     lookup = client.post("/api/projects", json={"name": "Research"})
@@ -2025,23 +2217,22 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     assert _view(data, alone.json()["project"]["id"])["state"] == "none"
 
 
-@pytest.mark.parametrize(("source", "moment"), [
-    ("", "stamp"), ("with_workspace", "replay"),
-    ("with_workspace", "binding"),  # the workspace helper swallows its refused bind: the route's own stamp refuses
-])
+@pytest.mark.parametrize("source", ["", "with_workspace"])
 def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(
-        client, data, tmp_path, monkeypatch, source, moment):
+        client, data, tmp_path, monkeypatch, source):
     """Astra 29.11.2026: the create route waits off the loop, so the owner's other tab can choose a Working folder
     between the route's registration and its source stamp. That choice stands, its provenance and trust kept: a
-    source-less create fills only blanks and answers 200; a workspace create answers 409, whether the choice lands
-    before its provisioning re-reads the row or while it binds the new folder."""
+    source-less create fills only blanks and answers 200; a workspace create answers 409 and names the prepared
+    folder it retained. Its new row already has a folder, so a transient move must first make that choice actionable
+    in the other tab. Repairing the Project's address does not dispose of the original folder."""
     from ouroboros import project_folder, projects_registry
     from ouroboros.project_facts import project_id_from_display_name
 
     pid = project_id_from_display_name("Research")
     attached = _folder(tmp_path, "attached")
     armed = [True]
-    real_create, real_update = projects_registry.create_project, projects_registry.update_project
+    prepared = []
+    real_update = projects_registry.update_project
 
     def choose_attached(drive_root, project_id):
         armed[0] = False
@@ -2050,24 +2241,33 @@ def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(
                                               actor="owner", repo_dir=REPO, path=str(attached))
         assert chosen["status"] == "changed", chosen
 
-    def create(drive_root, project_id, **kwargs):
-        if armed[0] and moment == "replay" and "admission_basis" in kwargs:  # the workspace step re-reads the row
-            choose_attached(drive_root, project_id)
-        return real_create(drive_root, project_id, **kwargs)
-
     def update(drive_root, project_id, **kwargs):
-        if armed[0] and (moment == "stamp" and "provenance" in kwargs  # the route's own source stamp
-                         or moment == "binding" and kwargs.get("only_if_empty") == ("working_dir",)):
-            choose_attached(drive_root, project_id)
+        if armed[0] and "provenance" in kwargs:  # the route's own source stamp
+            row = projects_registry.get_project(drive_root, project_id)
+            if source:
+                folder = pathlib.Path(row["working_dir"])
+                assert (folder / ".git" / "HEAD").is_file()
+                prepared.append(folder)
+                elsewhere = folder.with_name(folder.name + "-moved")
+                folder.rename(elsewhere)
+                try:
+                    choose_attached(drive_root, project_id)
+                finally:
+                    elsewhere.rename(folder)
+            else:
+                assert row["working_dir"] == ""
+                choose_attached(drive_root, project_id)
         return real_update(drive_root, project_id, **kwargs)
 
-    monkeypatch.setattr(projects_registry, "create_project", create)
     monkeypatch.setattr(projects_registry, "update_project", update)
     created = client.post("/api/projects", json={"name": "Research", **({source: True} if source else {})})
     assert not armed[0], "the other tab's choice ran inside the route"
     assert created.status_code == (409 if source else 200), created.text
     row = projects_registry.get_project(data, pid)
     assert (row["working_dir"], row["provenance"]) == (str(attached), "attached") and row["trusted_at"], row
+    if source:
+        [folder] = prepared
+        assert str(folder) in created.json()["error"] and (folder / ".git" / "HEAD").is_file()
 
 
 def test_the_folder_listing_types_live_in_the_folder_leaf_and_stay_importable_from_contracts():

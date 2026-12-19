@@ -38,6 +38,7 @@ class ProjectFolderView(TypedDict):
     folder: str  # the registered address, "" when none
     state: Literal["usable", "missing", "unusable", "unset", "none"]  # unset: no choice made; none: the recorded No folder
     reason: str  # why a set folder is missing or unusable, else ""
+    protected_overlap: NotRequired[bool]  # the address overlaps the service's code or data
     no_folder: Optional[Dict[str, str]]  # {at, by} of the recorded choice
     provenance: str
     actions: List[Literal["clear", "choose"]]

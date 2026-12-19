@@ -36,13 +36,17 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import posixpath
 import re
 import stat
 import subprocess
 import uuid
+from subprocess import SubprocessError
 from typing import Any, Optional
 
+from ouroboros.launch_roots import WorkRootUnavailable
 from ouroboros.platform_layer import bootstrap_process_path
+from ouroboros.project_volume import allocation_side, local_allocation_overlap
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +67,10 @@ _AUTH_MARKERS = (
 )
 
 CLONE_TIMEOUT_SEC = 900
+
+
+class _ClonePublicationUnconfirmed(RuntimeError):
+    """The mapped move returned no reliable receipt; the checkout may already be at the destination."""
 
 
 def valid_git_url(url: str) -> bool:
@@ -112,30 +120,32 @@ def project_picker_path(text: str, *, pasted: bool = False) -> pathlib.Path:
     return path
 
 
-def temporary_copy_refusal(path: Any, *, drive_root: Any, observed: Optional[os.stat_result] = None) -> str:
+def temporary_copy_refusal(path: Any, *, drive_root: Any, observed: Optional[os.stat_result] = None,
+                           allocation: bool = False) -> str:
     """Why ``path`` cannot be a Project's lasting ``working_dir``, else "" (empty names no folder).
 
     The host manages the life of everything inside its working-copies root
     (``config.get_subagent_worktree_root``: acting checkouts, delegated snapshots, own-body
     candidates and their scratch) and of every copy a private-copy record names wherever it
     lives (an earlier root, a managed deployment's staging copies), its subfolders included.
-    Identity is physical, never case-folded: the folder and the root compare as their volume keeps
-    them (``workspace_admission.kept_path``), and each spelling of the folder and its ancestors is
-    looked up by its own record file. Mapped Projects hash those spellings without resolving them; when
+    Local paths compare by directory identity, including paths awaiting creation. Allocation also
+    refuses a folder that would contain the copies root. Mapped paths keep their pinned spelling.
+    Unusable mapped staging blocks allocation before writing. An existing folder can still be bound
+    when its path is separate from the shadowed staging area in both namespaces.
+    Each spelling of the folder and its ancestors is looked up by its own record file; when
     all miss, a passive read proves alternate spellings by held directory identities (``records_naming``).
     An unreadable record of one of these spellings, or an
     unlistable records folder, refuses as unknown, never as a copy; an unreadable file that merely
     shares a folder's name ties nothing to it and is logged. These are the host's own root and
-    records, never a folder's name. A folder that merely contains that root or a copy is not a copy.
+    records, never a folder's name. Merely containing that root or a copy is not a temporary-copy binding.
     Clones and genesis projects (the durable projects root) and owner folders pass."""
     text = str(path or "").strip()
     if not text:
         return ""
+    from ouroboros import work_domain
     from ouroboros.config import get_subagent_worktree_root
-    from ouroboros.launch_roots import WorkRootUnavailable
     from ouroboros.private_copy_read import checkout_registration, mapped_project_match, records_naming
     from ouroboros.workspace_admission import kept_path
-    from ouroboros import work_domain
 
     spelling = work_domain.work_spelling(text)
     folder = pathlib.Path(spelling or text).expanduser()
@@ -158,8 +168,17 @@ def temporary_copy_refusal(path: Any, *, drive_root: Any, observed: Optional[os.
                 pass  # A shadowed path is no Project address; still check the configured root's spelling.
         else:
             copies = copies.resolve(strict=False)
-        if kept.is_relative_to(kept_path(copies)):  # the root itself or inside it
+        if work_domain.managed():
+            side = allocation_side(kept.parts, kept_path(copies).parts)
+        else:
+            side = local_allocation_overlap(folder, copies)
+        if side == "inside":
             return f"{folder} is inside the host's working-copies root {copies}, whose copies are removed when their work ends"
+        if side == "around" and allocation:
+            return f"{folder} would contain the host's working-copies root {copies}"
+    if spelling:
+        if reason := _mapped_copy_staging_refusal(folder, kept, observed=observed, allocation=allocation):
+            return reason
     # One record file per spelling of each folder up the tree, the given spelling first, never the filesystem root.
     spellings = list(dict.fromkeys((folder, *folder.parents[:-1], kept, *kept.parents[:-1])))
     found = {copy: checkout_registration(copy, drive_root, canonical=bool(spelling)) for copy in spellings}
@@ -192,6 +211,183 @@ def require_durable_folder(path: Any, *, drive_root: Any) -> None:
     reason = temporary_copy_refusal(path, drive_root=drive_root)
     if reason:
         raise TemporaryCopyRefused(reason)
+
+
+def _allocation_refusal(cause: str) -> WorkRootUnavailable:
+    return WorkRootUnavailable(
+        f"{cause}. Choose a separate location in Settings → Folder for new projects, "
+        "or ask the deployment operator to set one."
+    )
+
+
+def _mapped_copy_staging_refusal(folder: pathlib.Path, kept: pathlib.Path, *,
+                                observed: Optional[os.stat_result], allocation: bool) -> str:
+    from ouroboros import work_domain
+    from ouroboros.workspace_admission import kept_path
+
+    try:
+        raw = work_domain.staging_path("copies")
+    except work_domain.WorkDomainRefused:
+        return ""  # no staging area on this deployment
+    staging = pathlib.Path(work_domain.work_spelling(raw) or raw)
+    try:
+        staging = work_domain.project_path(staging)
+    except work_domain.WorkDomainRefused as exc:
+        if allocation:
+            raise WorkRootUnavailable(
+                "<staging_root>/copies has no usable work-domain mapping. "
+                "Ask the deployment operator to correct the staging mapping before creating a project folder."
+            ) from exc
+        if _separate_from_shadowed_staging(folder, kept, staging, observed):
+            return ""
+        return f"whether {folder} overlaps the working-copies staging area is unknown: {exc}"
+    side = allocation_side(kept.parts, kept_path(staging).parts)
+    if side == "inside":
+        return f"{folder} is inside the working-copies staging area {staging}, removed when its work ends"
+    if allocation:
+        if side == "around":
+            return f"{folder} would contain the working-copies staging area {staging}"
+        _require_copy_staging_directory(staging)
+    return ""
+
+
+def _separate_from_shadowed_staging(folder: pathlib.Path, kept: pathlib.Path, staging: pathlib.Path,
+                                  observed: Optional[os.stat_result]) -> bool:
+    """A hidden service path and the mount replacing it can both name a working-copy location."""
+    from ouroboros import work_domain
+    from ouroboros.workspace_admission import kept_path
+
+    try:
+        parent = work_domain.project_path(staging.parent)
+        address = pathlib.PurePosixPath(work_domain.exact_mapped_address(parent)) / staging.name
+        if str(address) != work_domain.container_path(staging):
+            return False  # the staging writer would use a different address
+        backing = work_domain.mapped_host_path(str(address))
+        selected = pathlib.PurePosixPath(work_domain.exact_mapped_address(folder))
+        if allocation_side(selected.parts, address.parts):
+            return False
+        # A recursive write refuses replacement mounts; a lasting binding may include independent mounts.
+        # Compare their service sources too: separate executor trees can still share a directory there.
+        project_roots = (kept, *(kept_path(root) for root in work_domain.mount_sources_below(str(selected))))
+        staging_roots = tuple(kept_path(root) for root in (
+            parent / staging.name, backing, *work_domain.mount_sources_below(str(address))))
+        if any(allocation_side(project.parts, copy.parts) for project in project_roots for copy in staging_roots):
+            return False
+        copy_info = work_domain.lstat(backing, pinned=True)
+        folder_info = observed if observed is not None else work_domain.lstat(folder, pinned=True)
+        return (stat.S_ISDIR(copy_info.st_mode) and stat.S_ISDIR(folder_info.st_mode)
+                and bool(copy_info.st_ino and folder_info.st_ino) and not os.path.samestat(copy_info, folder_info))
+    except (OSError, ValueError):
+        return False  # a mapping/read failure supplies no separation proof
+
+
+def _require_copy_staging_directory(staging: pathlib.Path) -> None:
+    """Verify that spelling describes a directory or absent path, without following work-side links."""
+    from ouroboros import work_domain
+
+    reason = ("The working-copies staging folder must be reachable as a directory without symbolic links. "
+              "Ask the deployment operator to check the staging folder before creating new project folders.")
+    try:
+        info = work_domain.lstat(staging, pinned=True)
+    except FileNotFoundError:
+        return  # The executor can create the missing directories.
+    except (OSError, work_domain.WorkDomainRefused) as exc:
+        raise WorkRootUnavailable(reason) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise WorkRootUnavailable(reason)
+
+
+def project_allocation_root(configured: Any = None) -> pathlib.Path:
+    """Resolve the configured parent, retaining the spelling owned by a managed execution domain."""
+    from ouroboros import work_domain
+    from ouroboros.config import get_subagent_projects_root
+
+    try:
+        configured = configured or get_subagent_projects_root()
+    except WorkRootUnavailable as exc:
+        raise WorkRootUnavailable(f"Choose Folder for new projects in Settings. {exc}") from exc
+    try:
+        root = work_domain.settle(pathlib.Path(configured).expanduser())
+        if work_domain.managed():
+            if not work_domain.is_work(root):
+                raise _allocation_refusal("The folder for new projects is outside the deployment's execution domain")
+            root = work_domain.project_path(root)
+            try:
+                if not stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode):
+                    raise _allocation_refusal("The folder for new projects must be a directory in the execution domain")
+            except FileNotFoundError:
+                pass  # the executor creates a missing parent
+    except WorkRootUnavailable:
+        raise
+    except (OSError, RuntimeError, ValueError, SubprocessError) as exc:
+        log.warning("Could not resolve the folder for new projects", exc_info=True)
+        raise _allocation_refusal("Ouroboros could not resolve the folder for new projects") from exc
+    return root
+
+
+def require_project_allocation(path: pathlib.Path, *, system_repo_dir: Any, drive_root: Any,
+                               whole_root: bool = False) -> None:
+    """Refuse an unusable managed allocation before a folder or Git process is created.
+
+    Check working copies against the concrete destination and any staging folder, so a sibling
+    is usable. Genesis additionally checks its whole parent for overlap with the repo or data.
+    """
+    from ouroboros import work_domain
+    from ouroboros.workspace_admission import protected_overlap
+
+    subject = "The folder for new projects" if whole_root else "The new project location"
+    try:
+        spelling = work_domain.work_spelling(path)
+        if spelling and not whole_root:
+            work_domain.require_unshadowed_tree(path)
+            work_domain.project_git_address(path)
+        overlap = protected_overlap(path, system_repo_dir=system_repo_dir, drive_root=drive_root)
+        if not overlap and not work_domain.managed():
+            resolved = path.resolve(strict=False)
+            for root, label in ((system_repo_dir, "Ouroboros system repo"), (drive_root, "Ouroboros data drive")):
+                if local_allocation_overlap(resolved, pathlib.Path(root).expanduser().resolve(strict=False)):
+                    overlap = label
+                    break
+        temporary = "" if overlap or whole_root else temporary_copy_refusal(path, drive_root=drive_root, allocation=True)
+        outside = not (overlap or temporary or spelling) and work_domain.managed()
+    except WorkRootUnavailable:
+        raise
+    except (OSError, RuntimeError, ValueError, SubprocessError) as exc:
+        log.warning("Could not check project folder placement at %s", path, exc_info=True)
+        raise _allocation_refusal(f"{subject} could not be verified") from exc
+    if overlap:
+        raise _allocation_refusal(f"{subject} would overlap the {overlap}")
+    if temporary:
+        log.warning("Project folder unavailable: %s", temporary)
+        raise _allocation_refusal("Ouroboros could not keep a lasting project folder at this working-copy location")
+    if outside:
+        raise _allocation_refusal(f"{subject} is outside the deployment's execution domain")
+
+
+def project_allocation_occupied(path: pathlib.Path, *, mapped: bool) -> bool:
+    """A taken name includes a dangling link. A mapped Project needs the service's pinned view."""
+    if not mapped:
+        return os.path.lexists(path)
+    from ouroboros import work_domain
+
+    try:
+        work_domain.lstat(path, pinned=True)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise _allocation_refusal("The new project location could not be verified") from exc
+    return True
+
+
+def require_mapped_project_directory(path: pathlib.Path) -> None:
+    """After the executor creates a folder, require the service to reach it before running Git."""
+    from ouroboros import work_domain
+
+    try:
+        if not stat.S_ISDIR(work_domain.lstat(path, pinned=True).st_mode):
+            raise NotADirectoryError(str(path))
+    except (OSError, ValueError) as exc:
+        raise _allocation_refusal("Ouroboros could not verify the new project location after preparing it") from exc
 
 
 class NoFolderChosen(ValueError):
@@ -568,7 +764,8 @@ def attach_snapshot_init(path: pathlib.Path, *, warnings=None) -> tuple[str, lis
         return f"{type(exc).__name__}: {exc}", []
 
 
-def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str]:
+def clone_project_repo(git_url: str, dest_name: str = "", *, drive_root: Any = None,
+                       system_repo_dir: Any = None) -> tuple[str, str, str]:
     """Clone ``git_url`` into the durable projects root. Returns
     ``(path, error_code, error_detail)`` — error_code is "" on success,
     ``invalid_url`` / ``exists`` / ``auth_required`` / ``clone_failed`` /
@@ -579,7 +776,8 @@ def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str
     readers of dot names), clones into it and publishes that folder itself. It removes or
     publishes no other preparation's tree, so concurrent calls for one destination cannot corrupt
     each other; on return it tries to remove its own unpublished staging (read-only Git objects
-    included) and logs a leftover. A hard stop can still leave one hidden ``.clone-*`` folder.
+    included) and logs a leftover. A hard stop or unconfirmed execution-domain exit can still
+    leave a hidden ``.clone-*`` folder; it owns no Project row.
     Publication never replaces an existing name, so an occupied destination (an earlier entry, a
     sibling clone that won, an empty folder claimed meanwhile) stays untouched and this call
     returns ``exists``; see ``_publish``. Non-interactive:
@@ -588,49 +786,113 @@ def clone_project_repo(git_url: str, dest_name: str = "") -> tuple[str, str, str
     url = str(git_url or "").strip()
     if not valid_git_url(url):
         return "", "invalid_url", "git_url must be an https://, ssh:// or user@host:path git URL"
-    from ouroboros.config import get_subagent_projects_root
+    from ouroboros import work_domain
+    from ouroboros.config import DATA_DIR, REPO_DIR
     from ouroboros.force_remove import force_rmtree
-    from ouroboros.launch_roots import WorkRootUnavailable
 
+    drive_root = DATA_DIR if drive_root is None else drive_root
+    system_repo_dir = REPO_DIR if system_repo_dir is None else system_repo_dir
+    name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(dest_name or "").strip()).strip("-.") or derive_repo_dir_name(url)
     try:
-        projects_root = pathlib.Path(get_subagent_projects_root()).expanduser()
+        projects_root = project_allocation_root()
+        dest, staging = projects_root / name, projects_root / f".clone-{uuid.uuid4().hex}"
+        for folder in (dest, staging):
+            require_project_allocation(folder, system_repo_dir=system_repo_dir, drive_root=drive_root)
+        mapped = work_domain.managed()
+        if mapped:
+            backend_parent = work_domain.container_path(projects_root) if work_domain.is_work(projects_root) else ""
+            if not backend_parent or any(posixpath.dirname(work_domain.container_path(p)) != backend_parent
+                                         for p in (dest, staging)):
+                raise _allocation_refusal("The new project and its staging folder must share a directory in the "
+                                          "deployment's execution domain")
+            if project_allocation_occupied(dest, mapped=True):
+                return "", "exists", f"destination already exists: {dest}"
     except WorkRootUnavailable as exc:
         return "", "work_root_unavailable", str(exc)
-    name = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(dest_name or "").strip()).strip("-.") or derive_repo_dir_name(url)
-    dest = projects_root / name
-    if os.path.lexists(dest):  # a dangling link is an entry too
-        return "", "exists", f"destination already exists: {dest}"
-    staging = projects_root / f".clone-{uuid.uuid4().hex}"
+    except (OSError, RuntimeError, ValueError, SubprocessError):
+        log.warning("Could not verify the clone's allocation", exc_info=True)
+        return "", "work_root_unavailable", str(_allocation_refusal("Ouroboros could not verify the clone's allocation"))
     try:
-        projects_root.mkdir(parents=True, exist_ok=True)
-        os.mkdir(staging)  # exclusive and ordinary: never an existing folder, never mkdtemp's private mode
-    except OSError as exc:
+        if not mapped and project_allocation_occupied(dest, mapped=False):
+            return "", "exists", f"destination already exists: {dest}"
+        work_domain.make_dirs(projects_root)
+        (work_domain.make_dir if mapped else os.mkdir)(staging)  # exclusive and ordinary
+    except (OSError, RuntimeError, ValueError, SubprocessError) as exc:
+        if mapped:
+            log.warning("Could not prepare work-domain clone staging folder %s", staging, exc_info=True)
+            if work_domain.exit_unconfirmed(exc) or isinstance(exc, SubprocessError):
+                return "", "clone_failed", ("The execution domain did not confirm preparation of the staging folder. "
+                                            "A staging folder may already exist; check the domain before retrying.")
+            return "", "clone_failed", "Could not prepare the clone's staging folder in the execution domain."
         return "", "clone_failed", f"could not prepare a staging folder in {projects_root}: {exc}"
+    if mapped:
+        try:
+            require_mapped_project_directory(staging)
+        except WorkRootUnavailable as exc:
+            # A successful executor mkdir does not prove that the service sees the same folder.
+            log.warning("Could not verify clone staging at %s; leaving it in place", staging, exc_info=True)
+            return "", "work_root_unavailable", str(exc)
+    keep_staging = False
     try:
-        return _clone_and_publish(url, staging, dest)
+        result = _clone_and_publish(url, staging, dest, mapped=mapped)
+        keep_staging = bool(result[0])  # published, so this preparation no longer owns the staging name
+        return result
+    except _ClonePublicationUnconfirmed:
+        keep_staging = True  # a completed move relinquished this name; otherwise preserve the checkout
+        log.warning("Publication of clone at %s was not confirmed; keeping any staging folder %s", dest, staging,
+                    exc_info=True)
+        return "", "clone_failed", (f"The execution domain did not confirm the final move. The checkout may already "
+                                    f"exist at {dest}; check the domain before retrying.")
+    except work_domain.WorkDomainUnsettled:
+        keep_staging = True  # the container might still use it; never clean up from the service instead
+        log.warning("Git clone exit was not confirmed; keeping staging folder %s", staging)
+        return "", "clone_failed", ("The execution domain did not confirm that Git stopped. A staging folder may "
+                                    "still be in use; check the domain before retrying.")
     finally:
-        if os.path.lexists(staging):  # not published
-            force_rmtree(staging)
-            if os.path.lexists(staging):
-                log.warning("Could not remove the clone staging folder %s; it holds no Project and can be deleted",
-                            staging)
+        if not keep_staging:
+            try:
+                if work_domain.lexists(staging):
+                    work_domain.remove_tree(staging, local=force_rmtree)
+                if work_domain.lexists(staging):
+                    log.warning("Could not remove the clone staging folder %s; it holds no Project and can be deleted",
+                                staging)
+            except (OSError, RuntimeError, ValueError, SubprocessError):
+                log.warning("Clone staging cleanup was not confirmed for %s", staging, exc_info=True)
 
 
-def _clone_and_publish(url: str, staging: pathlib.Path, dest: pathlib.Path) -> tuple[str, str, str]:
+def _clone_and_publish(url: str, staging: pathlib.Path, dest: pathlib.Path, *, mapped: bool) -> tuple[str, str, str]:
     """``clone_project_repo``'s clone into its own empty staging and the publication of that folder."""
-    bootstrap_process_path()
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = ""  # no GUI credential prompt; with TERMINAL_PROMPT=0 → fail fast
-    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+    from ouroboros import work_domain
+
     try:
-        proc = subprocess.run(
-            ["git", "clone", "--", url, str(staging)],
-            capture_output=True, text=True, timeout=CLONE_TIMEOUT_SEC, env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return "", "clone_failed", f"clone timed out after {CLONE_TIMEOUT_SEC}s"
-    except Exception as exc:  # noqa: BLE001
+        if mapped:
+            proc = work_domain.run(
+                ["env", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "git", "-c", "core.sshCommand=ssh -oBatchMode=yes",
+                 "clone", "--", url, "."],
+                cwd=staging, capture_output=True, text=True, timeout=CLONE_TIMEOUT_SEC,
+            )
+        else:
+            bootstrap_process_path()
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+            env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+            proc = subprocess.run(
+                ["git", "clone", "--", url, str(staging)],
+                capture_output=True, text=True, timeout=CLONE_TIMEOUT_SEC, env=env,
+            )
+    except work_domain.WorkDomainUnsettled:
+        raise
+    except work_domain.WorkDomainRefused:
+        return "", "clone_failed", "The deployment's execution domain refused to start Git. Ask the deployment operator to check it."
+    except Exception as exc:  # noqa: BLE001 — keep clone's typed result, including unexpected launch errors
+        if work_domain.exit_unconfirmed(exc):
+            raise work_domain.WorkDomainUnsettled("Git clone exit was not confirmed") from exc
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "", "clone_failed", f"clone timed out after {CLONE_TIMEOUT_SEC}s"
+        if mapped:
+            if getattr(exc, "process_not_started", False):
+                return "", "clone_failed", ("The execution domain refused to start Git. "
+                                            "Ask the deployment operator to check it.")
+            return "", "clone_failed", f"Git clone failed in the execution domain ({type(exc).__name__})."
         return "", "clone_failed", f"{type(exc).__name__}: {exc}"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -639,12 +901,43 @@ def _clone_and_publish(url: str, staging: pathlib.Path, dest: pathlib.Path) -> t
             return "", "auth_required", detail[:600]
         return "", "clone_failed", detail[:600] or "git clone failed"
     try:
-        published = _publish(staging, dest)
-    except OSError as exc:
+        published = _publish_in_work(staging, dest) if mapped else _publish(staging, dest)
+    except (OSError, RuntimeError, ValueError, SubprocessError) as exc:
+        if mapped:
+            if getattr(exc, "process_not_started", False):
+                log.warning("The executor refused publication of the clone at %s", dest, exc_info=True)
+                return "", "clone_failed", "The execution domain refused to publish the clone."
+            # A settled timeout/Stop says the mover is gone, not whether it did the rename.
+            if work_domain.exit_unconfirmed(exc) or isinstance(exc, (SubprocessError, RuntimeError)):
+                raise _ClonePublicationUnconfirmed from exc
         return "", "clone_failed", f"could not move the clone into place: {exc}"
     if not published:
         return "", "exists", f"destination already exists: {dest}"
     return str(dest), "", ""
+
+
+def _publish_in_work(staging: pathlib.Path, dest: pathlib.Path) -> bool:
+    """Linux's native no-replace rename in the mapped domain; no check-then-overwrite fallback."""
+    from ouroboros import work_domain
+
+    script = """import ctypes, errno, os, sys
+rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+if rename is None:
+    sys.exit(2)
+rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+rc = rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1)  # AT_FDCWD, RENAME_NOREPLACE
+sys.exit(0 if rc == 0 else 17 if ctypes.get_errno() == errno.EEXIST else 2)
+"""
+    result = work_domain.run(["python3", "-I", "-B", "-c", script, str(staging), str(dest)],
+                             cwd=staging.parent, capture_output=True, timeout=30)
+    if result.returncode in (126, 127):  # the launcher could not execute the helper
+        raise OSError("Python 3 is missing or not executable in the work container")
+    if result.returncode == 2:  # the helper's explicit failed-rename receipt
+        raise OSError("the execution domain could not publish the clone without replacement; check Python 3 and "
+                      "native Linux no-replace rename support for its filesystem")
+    if result.returncode not in (0, 17):  # the CLI can exit after the move without returning its receipt
+        raise SubprocessError(f"the final move returned no publication receipt (status {result.returncode})")
+    return result.returncode == 0
 
 
 def _publish(staging: pathlib.Path, dest: pathlib.Path) -> bool:

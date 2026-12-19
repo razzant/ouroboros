@@ -11,6 +11,7 @@ import pathlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
+    from collections.abc import Callable
     from ouroboros.tool_access_types import Operation
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tool_access_types import ResourceRoot
@@ -170,6 +171,10 @@ def predicted_subagent_profile(*, write_surface: str = "") -> ToolProfile:
     return "local_readonly_subagent"
 
 
+class RoomFolderUnavailable(ValueError):
+    """The room has no safe default; explicit resources can still be described."""
+
+
 def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     """Return a direct-chat room's selected folder, otherwise ``None``.
 
@@ -192,7 +197,7 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     note = str(meta.get("_project_room_note") or "") if isinstance(meta, dict) else ""
     if not raw:
         if note:
-            raise ValueError(note)
+            raise RoomFolderUnavailable(note)
         return None
     from ouroboros import work_domain
 
@@ -201,7 +206,7 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
         from ouroboros.workspace_admission import _mapped_folder_gap
 
         if _mapped_folder_gap(room) not in ("", "missing"):
-            raise ValueError(note)
+            raise RoomFolderUnavailable(note)
     return room
 
 
@@ -233,6 +238,17 @@ def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib
     if create:
         scratch.mkdir(parents=True, exist_ok=True)
     return scratch
+
+
+def active_root_or_room_refusal(
+    ctx: Any, resolve_active_root: Callable[[Any], pathlib.Path], *, prospective_scratch: bool = False,
+) -> tuple[pathlib.Path | None, RoomFolderUnavailable | None]:
+    """Read the active root, preserving a typed room refusal for the caller's own surface."""
+    try:
+        scratch = _tool_access().folderless_scratch_dir(ctx, create=False) if prospective_scratch else None
+        return scratch or resolve_active_root(ctx), None
+    except RoomFolderUnavailable as exc:
+        return None, exc
 
 
 def load_bound_skill(binding: ResolvedResourceBinding) -> Any:

@@ -988,6 +988,7 @@ def test_classifiers_treat_an_undecided_default_root_as_containing_nothing(layou
     assert coop_checkpoint._task_tree_coop_roots(data, "root-task") == []
     path, code, detail = project_sources.clone_project_repo("https://example.invalid/r.git")
     assert (path, code) == ("", "work_root_unavailable") and "OUROBOROS_SUBAGENT_PROJECTS_ROOT" in detail
+    assert "Folder for new projects" in detail and code not in detail
 
 
 def test_the_storage_count_shows_an_undecided_work_root_as_unknown_never_as_absent(layout, monkeypatch, tmp_path):

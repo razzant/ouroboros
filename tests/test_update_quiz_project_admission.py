@@ -1,5 +1,6 @@
 """Admission witnesses for a recorded late answer refused its first carrier by Apply."""
 
+from copy import deepcopy
 from threading import Event
 from types import SimpleNamespace
 
@@ -67,23 +68,26 @@ def test_recovered_apply_without_a_ready_restart_uses_only_this_generations_proo
 
 
 @pytest.fixture
-def recorded_project_answer(runtime, monkeypatch):
+def recorded_project_answer(runtime, monkeypatch, tmp_path_factory):
     root = runtime.root
-    old = root / "original"
-    old.mkdir()
+    # runtime.root is the data drive. Use separate pytest-owned workspace folders.
+    old = tmp_path_factory.mktemp("original").resolve()
     pid = "deferred-quiz-project"
-    other = root / "later-folder"
-    other.mkdir()
+    other = tmp_path_factory.mktemp("later-folder").resolve()
     monkeypatch.setattr(quiz, "_opening", lambda *_: SimpleNamespace(seq=37, row={"client_message_id": "answer"}))
     monkeypatch.setattr(quiz, "_owner_phone_rooms", lambda *_: {})
     monkeypatch.setattr(runtime.workers, "send_with_budget", lambda *a, **k: None)
     return root, pid, old, other
 
 
-@pytest.mark.parametrize("folder", ["empty", "room-folder", "explicit-folderless"])
+@pytest.mark.parametrize("folder", ["empty", "room-folder", "explicit-folderless", "protected-room-folder"])
 def test_deferred_project_row_keeps_its_original_basis_through_hold_and_first_preparation(
         runtime, monkeypatch, recorded_project_answer, folder):
     root, pid, old, other = recorded_project_answer
+    if folder == "protected-room-folder":
+        # An older registry row may still name a folder inside the data drive.
+        old = root / "legacy-folder"
+        old.mkdir()
     selected = "" if folder == "empty" else str(old)
     project = create_project(root, pid, working_dir=selected)
     metadata = {"project_id": pid}
@@ -92,7 +96,7 @@ def test_deferred_project_row_keeps_its_original_basis_through_hold_and_first_pr
     task = lane._seed_task(project["chat_id"], "Record this choice", None, None, metadata)
     quiz.defer_quiz_turn(root, task, None)
     [row] = runtime.queue.PENDING
-    admitted = row["_project_admission"]
+    admitted = deepcopy(row["_project_admission"])
     assert admitted["frozen"] is True and not admitted.get("legacy_basis")
     assert project_admission.admitted_folder(admitted, pid) == selected
     assert not project_binding_for_task(root, row["id"], strict=True)  # attachments still await first preparation
@@ -112,7 +116,12 @@ def test_deferred_project_row_keeps_its_original_basis_through_hold_and_first_pr
     lane.prepare_conversation_task(SimpleNamespace(), row, root)
     assert row["_project_admission"] == admitted
     assert project_binding_for_task(root, row["id"], strict=True)["project_id"] == pid
-    assert room_chat_lens_dir(root, pid, basis=admitted) == (selected, "")
+    assert room_chat_lens_dir(root, pid) == (str(other), "")
+    directory, note = room_chat_lens_dir(root, pid, basis=row["_project_admission"])
+    if folder == "protected-room-folder":
+        assert directory == "" and "overlaps the Ouroboros data drive" in note
+    else:
+        assert (directory, note) == (selected, "")
     assert room_lens_applies(row) is (folder != "explicit-folderless")
 
 

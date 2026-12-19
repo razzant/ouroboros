@@ -787,15 +787,22 @@ def _child_workspace(ctx, metadata, params):
     from ouroboros.workspace_copies import same_directory
 
     own_body_copy = str(params.get("write_surface") or "").strip().lower() == "self_worktree"
-    if body_candidate.is_bound(ctx) and (not workspace_root or (own_body_copy and same_directory(
+    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
+
+    parent_workspace = capture_parent_workspace(ctx)
+    unavailable = parent_workspace.get("availability") == "unavailable"
+    selected_folder = str(params.get("workspace_root") or "").strip()
+    if own_body_copy and unavailable and not selected_folder:
+        return "", workspace_mode, parent_workspace, (
+            "⚠️ TOOL_ARG_ERROR (schedule_subagent): self_worktree needs an available parent folder "
+            "or an explicit absolute workspace_root. No child was scheduled.")
+    if not unavailable and body_candidate.is_bound(ctx) and (not workspace_root or (own_body_copy and same_directory(
             workspace_root, body_candidate.serving_repo_dir_for(ctx)))):
         # The parent authors a body candidate: its child reads and copies THAT, and an
         # acting child's patch therefore returns into it, never into the serving tree.
         workspace_root, workspace_mode = str(body_candidate.descriptor(ctx)["path"]), "self_worktree"
-    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
-    parent_workspace = capture_parent_workspace(ctx)
-    workspace_root, workspace_mode = _inherited_workspace_from_active_repo(ctx, workspace_root, workspace_mode)
-    selected_folder = str(params.get("workspace_root") or "").strip()
+    if not unavailable or parent_workspace.get("root"):
+        workspace_root, workspace_mode = _inherited_workspace_from_active_repo(ctx, workspace_root, workspace_mode)
     if selected_folder:
         try:
             from ouroboros.workspace_executor import executor_ref_from_ctx
@@ -1029,7 +1036,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return refusal
     workspace_root, workspace_mode, parent_workspace, folder_error = _child_workspace(ctx, metadata, params)
     if folder_error:
-        return folder_error
+        return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", folder_error)
     try:
         write_root = _mapped_param_write_root(ctx, params) if computer_label else ""
         choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,

@@ -53,6 +53,12 @@ from ouroboros.reviewer_slot_config import ComposedPanel, PanelCompositionError 
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.parallel_review import run_parallel_review
 from ouroboros.tools.registry import ToolContext, ToolEntry
+from ouroboros.tools.review_change_binding import (
+    assigned_review_root as _assigned_review_root,
+    require_system_review_authority,
+    review_git_root,
+    review_workspace_binding,
+)
 from ouroboros.tools.review_change_custody import (
     arm_rejoin, change_round_key, collect_index_round, index_dispatch_key, install_paid_stamp, pending_round_attempt,
     settle_attempt,
@@ -212,7 +218,7 @@ def parse_request(args: Dict[str, Any]) -> ReviewChangeRequest:
     if problems:
         raise ReviewChangeArgumentError("; ".join(problems))
     return ReviewChangeRequest(
-        root="system_repo" if subject == "system" else root, workspace_root=text["workspace_root"].strip(),
+        root="system_repo" if subject == "system" else root, workspace_root=text["workspace_root"] if text["workspace_root"].strip() else "",
         subject=subject, base=base, head=head,
         goal=text["goal"], scope=text["scope"], author_questions=lists["author_questions"],
         reviewers=lists["reviewers"], reason=text["reason"], coupling_only=lists["coupling_only"],
@@ -249,64 +255,27 @@ def _governance_repo(ctx: ToolContext) -> pathlib.Path:
     return pathlib.Path(serving_repo_dir_for(ctx)).resolve()
 
 
-def _admitted_workspace_root(ctx: ToolContext, value: str) -> pathlib.Path:
-    """``schedule_subagent``'s ``workspace_root`` policy: an existing folder the
-    caller can already read, relative paths against its available workspace."""
-    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
-
-    try:
-        path = pathlib.Path(value).expanduser()
-        if not path.is_absolute():
-            parent = capture_parent_workspace(ctx)
-            if not parent.get("root") or parent.get("availability") == "unavailable":
-                raise ValueError("a relative workspace_root needs an available workspace; name an absolute folder")
-            path = pathlib.Path(parent["root"]) / path
-        return pathlib.Path(admit_child_start_folder(ctx, path, {}))
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise ReviewChangeArgumentError(f"workspace_root {value!r} is not a registered folder this task can read: {exc}") from exc
-
-
 def resolve_review_root(ctx: ToolContext, binding: Any, request: ReviewChangeRequest) -> Tuple[str, pathlib.Path]:
     """(root_kind, top level) of the repository this call reviews."""
-    from ouroboros.tools import git_vcs_ops
-
+    from ouroboros.tools import git_vcs_ops, registry_core
     if request.workspace_root:
-        start = _admitted_workspace_root(ctx, request.workspace_root)
+        binding = binding or review_workspace_binding(ctx, request.workspace_root)
+        start = binding.target_path
+        if not registry_core._presence_binding_allowed(ctx, binding):
+            raise ReviewChangeArgumentError(registry_core.PRESENCE_RESOURCE_BLOCKED)
     else:
         try:
             start = pathlib.Path(git_vcs_ops._vcs_binding(ctx, binding, root=request.root).base_path)
         except (OSError, ValueError, RuntimeError) as exc:
             raise ReviewChangeArgumentError(f"root={request.root} does not resolve here: {exc}") from exc
-    top = _git_line(start, "rev-parse", "--show-toplevel")
-    if not top:
-        raise ReviewChangeArgumentError(
-            f"{start} is not inside a git repository; name a registered repository with workspace_root, or root=system_repo")
-    root = pathlib.Path(top).resolve()
+    root = review_git_root(start, timeout=_GIT_PROBE_TIMEOUT_SEC)
+    if request.workspace_root and root != start and not registry_core._presence_binding_allowed(
+            ctx, review_workspace_binding(ctx, str(root))):
+        raise ReviewChangeArgumentError(registry_core.PRESENCE_RESOURCE_BLOCKED)
     assigned = _assigned_review_root(ctx)
     if assigned is not None and not root.is_relative_to(assigned):
         raise ReviewChangeArgumentError(f"review_change is limited to the assigned work at {assigned}; got {root}")
     return ("system_repo" if root == _system_repo(ctx) else "active_workspace"), root
-
-
-def _assigned_review_root(ctx: ToolContext) -> Optional[pathlib.Path]:
-    """Ordinary working children may ask reviewers about their own physical work.
-
-    Read access to another registered folder grants no review authority there.
-    Cyber keeps its existing authority; a read-only child stays read-only.
-    """
-    from ouroboros.contracts.task_constraint import normalize_task_constraint
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-    from ouroboros.tool_access import active_tool_profile
-
-    profile = active_tool_profile(ctx)
-    if profile == "local_readonly_subagent":
-        raise ReviewChangeArgumentError("a read-only child cannot dispatch review_change")
-    if profile != "acting_subagent" or mode_has_unrestricted_agency(get_runtime_mode()):
-        return None
-    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    if not constraint or not constraint.write_root:
-        raise ReviewChangeArgumentError("review_change requires an assigned write root")
-    return pathlib.Path(constraint.write_root).resolve()
 
 
 def _verify_revisions(root: pathlib.Path, request: ReviewChangeRequest) -> None:
@@ -1172,8 +1141,7 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
     if request.subject == SKILL and frozen_skill is None:
         raise ReviewChangeArgumentError("subject=skill is skill_review's own: call skill_review for a skill payload")
     if request.subject == "system":
-        if _assigned_review_root(ctx) is not None:
-            raise ReviewChangeArgumentError("review_change is limited to the assigned work; subject=system is unavailable")
+        require_system_review_authority(ctx)
         return run_system_review(ctx, reviewer=request.reviewers[0] if request.reviewers else "",
                                  effort=request.reviewer_effort, goal=request.goal,
                                  author_questions=request.author_questions, reason=request.reason)
