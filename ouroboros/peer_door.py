@@ -46,7 +46,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from ouroboros import peer_channel
+from ouroboros import peer_channel, starlette_backport
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.server_auth import _peer_refusal, authenticate_peer_scope, recall_peer_admitted
 
@@ -138,6 +138,7 @@ def create_peer_door_app(
 ) -> PeerDoorAuthGate:
     """Build the dedicated letters-door ASGI application for ``drive_root`` (``door``, ``hosting``: the gate's)."""
     root = pathlib.Path(drive_root)
+    starlette_backport.enable()  # before its routes compile (Python 3.10's Starlette 1.6.0)
     starlette_app = Starlette(routes=peer_door_routes())
     starlette_app.state.drive_root = root
     if supervisor_ready_event is not None:

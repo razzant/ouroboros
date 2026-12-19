@@ -948,6 +948,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/server_runtime.py" = "D11"
 "ouroboros/asgi_beat.py" = "D11"
 "ouroboros/server_web.py" = "D11"
+"ouroboros/starlette_backport.py" = "D11"  # Python 3.10's Starlette 1.6.0 with upstream's multipart and route-end fixes
 "ouroboros/settings_integrity.py" = "D12"
 "ouroboros/settings_launch_inputs.py" = "D12"
 "ouroboros/review_run_isolation.py" = "D12"

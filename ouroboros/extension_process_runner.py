@@ -1437,7 +1437,9 @@ def _child_main(input_path: str) -> None:
     watch_settings = WatchSettings(*scoped_settings) if scoped_settings is not None else None
     channel = call = outcome = None
     if mode == "route":
+        from ouroboros import starlette_backport
         from ouroboros.extension_route_stream import ChildResponseChannel
+        starlette_backport.enable()  # before the skill loads (Python 3.10's Starlette 1.6.0)
         channel = ChildResponseChannel(skill_name)
     _bootstrap_quiet_child_crash_reporting()
     # A catalog runs under its parent's lease (an activation writer's exclusive one); the rest hold their own.

@@ -15,7 +15,7 @@ from ouroboros.launch_roots import enter_direct  # noqa: E402 — standard libra
 os.environ.update(enter_direct(os.path.dirname(os.path.abspath(__file__))))
 # Protect Python import diagnostics too. Only the forkserver's preload stays thread-free (it forks
 # every pool child); a spawned child, the event-bus manager's included, relays from here.
-from ouroboros.process_logging import _install_output_relay, preloading_forkserver  # noqa: E402
+from ouroboros.process_logging import _install_output_relay, configure_process_logging, preloading_forkserver  # noqa: E402
 _install_output_relay(start_thread=not preloading_forkserver())
 from ouroboros.utils import read_json_dict as read_json_dict, utc_now_iso  # noqa: E402
 from typing import Any, Dict, Optional
@@ -38,10 +38,9 @@ from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, ad
                                          find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
                                          shorten_switch_interval, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
-from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, store_switch
+from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros.process_logging import configure_process_logging
 from ouroboros.task_finalization import host_operation_reply_kwargs
 from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
 from ouroboros.gateway import collect_routes
@@ -1056,6 +1055,7 @@ async def api_settings_post(request):
     _sync_gateway_settings_module()
     return await _gateway_settings.api_settings_post(request)
 
+starlette_backport.enable()  # before any route below compiles (Python 3.10's Starlette 1.6.0)
 served_ui = ServedUI(REPO_DIR)  # `/` and `/static`; the lifespan applies OUROBOROS_UI_DIR per generation
 index_page = served_ui.index_page
 
