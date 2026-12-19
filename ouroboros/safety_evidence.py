@@ -369,6 +369,25 @@ def returned_source_clock(row: Mapping[str, Any]) -> _ReturnedSourceClock:
                                 receipt, decision and at is None)
 
 
+def preferred_return_word(rows, clocks, candidates) -> int | None:
+    """Reserve one eligible word row beside the cited subject. Unknown order is not evidence of recency."""
+    eligible = [row for row in rows if id(row) in candidates]
+    if not eligible:
+        return None
+    current = [row for row in eligible if not row.get("carried")]
+    # Give the last undated current message space. An undated decision only takes this
+    # place when there are no other current words; it has no known acceptance time.
+    preferred = [row for row in current if not clocks[id(row)].undated_decision] or current
+    if preferred and clocks[id(preferred[-1])].at is None:
+        return candidates[id(preferred[-1])]
+
+    def priority(row):
+        at = clocks[id(row)].at
+        return at is not None, at, not row.get("carried")  # current wins ties
+
+    return candidates[id(max(reversed(eligible), key=priority))]
+
+
 def mailbox_mail_kind(entry: Any, item: Any = None, *, source: Any = None) -> str:
     """Trusted writer kind for an ``owner_mailbox`` row produced from mailbox ``entry`` and card ``item``. A drained row
     its writer recorded without a kind routes as owner text; that default is the reader's, so its ``recorded_kind``

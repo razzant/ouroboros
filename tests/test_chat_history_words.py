@@ -109,6 +109,57 @@ def test_voice_owner_selects_my_humans_rows_and_matches_every_field_of_them(tmp_
     assert "question (task asker-1): Merge plan B?" in mine and "press (my human): (1) Yes" in mine
 
 
+@pytest.mark.parametrize("comment, program, speaker", [
+    ("", False, "task asker-1"), ("", True, "host"), ("After the rehearsal.", False, "owner"),
+], ids=["task-label", "program-label", "typed-comment"])
+def test_words_reader_keeps_a_late_answer_visible_under_the_texts_author(tmp_path, comment, program, speaker):
+    from ouroboros.chat_chain import format_address, row_address, source_row_id
+    from ouroboros.gateway import recall
+
+    quiz = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+            "publication_chat_id": 1, "publication_evidence": "pre_exposure", "answered_index": 1,
+            "question": "Where should we rehearse?", "options": ["Skip rehearsal", "Replica only"],
+            "comment": comment, **({"computer_offer": "a" * 64} if program else {})}
+    shown = comment or "2. Replica only"
+    receipt = _say(tmp_path, "2026-11-01T10:02:00Z", shown, source="web",
+                   client_message_id="quiz_late_answer:asker-1:q1",
+                   late_answer={"task_id": "asker-1", "quiz_id": "q1",
+                                "answer_snapshot": {"task_id": "asker-1", "quiz": quiz}})
+    query = [f'"{shown}"']
+    generic = _read(tmp_path, words=query)
+    assert _addresses(generic) == [format_address(row_address(receipt.row))]
+    assert _addresses(_read(tmp_path, words=query, voice="owner")) == (_addresses(generic) if comment else [])
+    assert "total=0;" in _read(tmp_path, words=["where should"])
+    status, opened, _ = recall.answer(tmp_path, [("row", _addresses(generic)[0])])
+    assert status == 200 and opened["row"]["address"].endswith(source_row_id(receipt.row))
+    assert [(field["speaker"], field["text"]) for field in opened["row"]["fields"]] == [(speaker, shown)]
+    assert [entry.row for entry in ds.iter_rows(tmp_path, "chat")] == [receipt.row]
+
+
+@pytest.mark.parametrize("defect", ["legacy", "only-delivery-id", "other-id", "unproved-room", "other-room", "other-text"])
+def test_words_reader_keeps_unproved_late_answer_text_searchable_without_owner_voice(tmp_path, defect):
+    from ouroboros.gateway import recall
+
+    quiz = {"quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+            "publication_chat_id": 7 if defect == "other-room" else 1,
+            "publication_evidence": None if defect == "unproved-room" else "pre_exposure",
+            "comment": "Unrelated snapshot text" if defect == "other-text" else "The retained answer"}
+    late = {"task_id": "asker-1", "quiz_id": "q1"}
+    if defect != "legacy":
+        late["answer_snapshot"] = {"task_id": "asker-1", "quiz": quiz}
+    shown = "The retained answer"
+    receipt = _say(tmp_path, "2026-11-01T10:02:00Z", shown, source="web",
+                   client_message_id="other-id" if defect == "other-id" else "quiz_late_answer:asker-1:q1",
+                   **({} if defect == "only-delivery-id" else {"late_answer": late}))
+    hit = _read(tmp_path, words=["retained answer"])
+    assert len(_addresses(hit)) == 1 and shown in hit
+    assert "total=0;" in _read(tmp_path, words=["retained answer"], voice="owner")
+    status, opened, _ = recall.answer(tmp_path, [("row", _addresses(hit)[0])])
+    assert status == 200
+    assert [(field["speaker"], field["text"]) for field in opened["row"]["fields"]] == [("host", shown)]
+    assert [entry.row for entry in ds.iter_rows(tmp_path, "chat")] == [receipt.row]
+
+
 @pytest.mark.parametrize("phase", ["quiz", "quiz_answer", "quiz_closed"])
 def test_words_search_names_host_written_card_fields_separately_from_a_task(tmp_path, phase):
     for offset, asker, offer in ((0, "program-task", True), (1, "ordinary-task", False)):

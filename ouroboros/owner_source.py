@@ -12,6 +12,41 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 
+DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
+WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the row, never its identity
+
+
+def verified_delivery(row: Any) -> dict[str, str]:
+    """The chat row an already-delivered copy verified for a listed owner row (``delivered``: its room, client id, digest and
+    accept time), as it may be shown beside that row: only a record naming its room, time and digest, for a row that names
+    no physical row of its own and no other room or client id. Absence or a conflict fills nothing, and what it names
+    never replaces the row's own identity (``msg_id``, ids) or its receipt (``ts``, ``received``)."""
+    if not isinstance(row, dict) or row.get("row_sha256") or not isinstance(raw := row.get("delivered"), dict):
+        return {}
+    fact = {key: str(raw[key]) for key in DELIVERED_KEYS if raw.get(key)}
+    if not (fact.get("chat_id") and fact.get("ts") and fact.get("row_sha256")) or any(
+            str(row.get(key) or "") not in ("", fact.get(key, "")) for key in ("chat_id", "client_message_id")):
+        return {}
+    return fact
+
+
+def word_clock_facts(item: Mapping[str, Any], *, corpus: bool = False) -> dict[str, Any]:
+    """The receipt and the source clock a verified delivery supplied, without that delivery's identity."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    received, delivered = item.get("received"), item.get("delivered")
+    if not isinstance(delivered, Mapping):
+        delivered = {}
+    elif corpus:
+        delivered = verified_delivery(item)
+    facts = {"received": received} if isinstance(received, str) and parse_deadline_ts(received) else {}
+    room, when = delivered.get("chat_id"), delivered.get("ts")
+    if (not item.get("row_sha256") and isinstance(room, str) and room
+            and isinstance(when, str) and parse_deadline_ts(when)):
+        facts["delivered"] = {"chat_id": room, "ts": when}
+    return facts
+
+
 def answer_submission_key(card_id: str, request_id: str) -> str:
     """Identity of a living submission; the digest alone does not prove the store accepted it."""
     return sha256(json.dumps([card_id, request_id]).encode()).hexdigest()
@@ -466,27 +501,28 @@ def same_answered_card_reply(recorded, current, asker):
 
 
 def continued_card_reply(row):
-    """Keep a compact card's already bound full projection only when the entire Reply otherwise agrees."""
+    """A compact card names its publisher; only an otherwise exact retained Reply names its author."""
     from ouroboros.answer_facts import answered_card_reply, is_answered_card
 
     asker, retained = row.get("source_task_id"), row.get("reply_to")
     compact = answered_card_reply(row.get("card"), asker)
-    return dict(retained) if is_answered_card(retained) and same_answered_card_reply(compact, retained, asker) else compact
+    if is_answered_card(retained) and same_answered_card_reply(compact, retained, asker):
+        return dict(retained)
+    return {**compact, "author": "an unrecorded author"} if compact else {}
 
 
 def carded(row: dict[str, Any], source: Any, root: Any = None) -> dict[str, Any]:
     """An exact card's identity, acceptance clock and files beside the words it records."""
-    from ouroboros.answer_facts import accepted_answer_stamp, answered_card, answered_card_reply, answered_card_source, host_written_card
+    from ouroboros.answer_facts import accepted_answer_stamp, answered_card, answered_card_reply, answered_card_source
     from ouroboros.chat_uploads import stored_refs
 
     block, asker = answered_card_source(source, root)
     card = answered_card(block, row["content"])
     if card and all(isinstance(value, str) and value for value in (asker, card.get("quiz_id"))):
         row.update(source_task_id=asker, quiz_id=card["quiz_id"], card=card, **accepted_answer_stamp(card))
-        if host_written_card(block):
-            reply = answered_card_reply(block, asker)
-            if not (prior := row.get("reply_to")) or same_answered_card_reply(prior, reply, asker):
-                row["reply_to"] = reply
+        if (reply := answered_card_reply(block, asker)) and (
+                not (prior := row.get("reply_to")) or same_answered_card_reply(prior, reply, asker)):
+            row["reply_to"] = reply
         if files := stored_refs(block.get("attachments")):
             row.setdefault("attachments", files)
     return row
@@ -550,7 +586,7 @@ def selected_quiz_opening(original, physical, actual, saved, selected):
     return {"source": source, "content": words, "reply_to": target, "source_task_id": asker, "quiz_id": quiz, **stamp,
             **({"pressed": proved["pressed"]} if proved.get("pressed") else {}),
             **({"mail_kind": KIND_OWNER_TEXT} if bound and source == "owner_mailbox"
-               and selected.get("mail_kind") == KIND_OWNER_TEXT else {})}
+               and KIND_OWNER_TEXT in (proved.get("mail_kind"), selected.get("mail_kind")) else {})}
 
 
 def _valid_answered_quiz_block(row: Any) -> dict[str, Any]:

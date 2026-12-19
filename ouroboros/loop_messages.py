@@ -372,7 +372,8 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
-    from ouroboros.owner_continue import ROW_IDS, verified_delivery
+    from ouroboros.owner_continue import ROW_IDS
+    from ouroboros.owner_source import verified_delivery
     from ouroboros.owner_words import (
         OWNER_SOURCES, PLACE_CONFIRMED, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT, answered_card_reply,
         place_confirmed_words, reply_target, scheduled_text_items, task_schedule_items,
@@ -420,7 +421,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited") if row.get(key)}, **accepted_answer_stamp(row, retained=True),
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited", "pressed") if row.get(key)}, **accepted_answer_stamp(row, retained=True),
                             **({"mail_kind": mail_kind} if mail_kind else {}),
                             **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
@@ -455,7 +456,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 opening_kind = opening_card_mail_kind(submitted)
                 _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
                         reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
-                                                                   **{key: submitted.get(key) for key in ("source_task_id", "quiz_id")}, **accepted_answer_stamp(submitted, retained=True),
+                                                                   **{key: submitted.get(key) for key in ("source_task_id", "quiz_id", "pressed")}, **accepted_answer_stamp(submitted, retained=True),
                                                                    **({"mail_kind": opening_kind} if opening_kind else {})},
                         attachments=submitted.get("attachments"))  # a late answer's Reply files, words or none
                 break

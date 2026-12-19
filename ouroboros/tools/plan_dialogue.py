@@ -291,23 +291,14 @@ def _offered(quiz: dict) -> list[dict]:
 def _addressed_choice(row: Mapping[str, Any]) -> str:
     """The exact row's chosen terms and comment, without a second read of the card or its files."""
     from ouroboros.answer_facts import option_answer, pressed_index
+    from ouroboros.quiz_input_facts import bound_late_answer
 
     if row.get("type") == "quiz_answer":
         if row.get("direction") != "system" or row.get("source") != "owner_quiz_answer":
             return ""
         quiz, asker = row.get("quiz"), row.get("task_id")
-    elif row.get("direction") == "in" and row.get("late_answer"):
-        from ouroboros.dialogue_provenance import non_owner_author
-        from ouroboros.owner_quiz import late_answer_owner_text, late_answer_ref, proven_publication
-
-        ref = late_answer_ref(row["late_answer"]) or {}
-        quiz = ref.get("answer_snapshot", {}).get("quiz")
-        asker = ref.get("task_id")
-        if (not quiz or non_owner_author(row)
-                or row.get("client_message_id") != f"quiz_late_answer:{asker}:{ref['quiz_id']}"
-                or proven_publication(quiz) not in (None, row.get("chat_id"))
-                or row.get("text") != late_answer_owner_text(quiz)):
-            return ""
+    elif ref := bound_late_answer(row):
+        quiz, asker = ref["answer_snapshot"]["quiz"], ref["task_id"]
     else:
         return ""
     index = pressed_index(quiz)

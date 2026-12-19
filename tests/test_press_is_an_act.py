@@ -310,16 +310,22 @@ def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
 
 
 def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
-    from ouroboros.answer_facts import answered_card, continued_card_lines as _card_lines
-    from ouroboros.owner_continue import work_order_text
+    from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines as _card_lines
+    from ouroboros.owner_continue import owner_corpus_rows, work_order_text
 
     # An earlier Continue could keep the selected label and detail without retaining the quiz's type.
     saved = answered_card({**PRESS, "computer_offer": "synthetic-program-fingerprint"}, "1. Publish it")
     assert saved and "computer_offer" not in saved
-    with_card = _card_lines({"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
-                             "quiz_id": "q7", "card": saved})
+    compact = {"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
+               "quiz_id": "q7", "card": saved}
+    with_card = _card_lines(compact)
     assert with_card[0].startswith("- Card q7 of task asker")
     assert "The label «Publish it» is text from the recorded card, as is its detail «Sends it now»" in with_card[2]
+    for block, author in ((None, "an unrecorded author"), (PRESS, "Ouroboros, task asker"),
+                          ({**PRESS, "computer_offer": True}, "Host program")):
+        row = {**compact, "reply_to": answered_card_reply(block, "asker")} if block else compact
+        [reading] = owner_corpus_rows({"later": [row]})
+        assert reading["reply_to"] == {**answered_card_reply(PRESS, "asker"), "author": author}
     worded = _card_lines({"source": "owner_quiz_answer", "content": COMMENT, "source_task_id": "asker",
                           "card": answered_card(WORDED, COMMENT)})
     assert f"(«Publish it», text from the recorded card, as is its detail «Sends it now») and wrote: {COMMENT} (answered " in worded[2]

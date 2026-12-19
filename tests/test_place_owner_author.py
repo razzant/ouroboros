@@ -46,6 +46,55 @@ def _place_row(place_id, actor_id="anton", *, text="Ship the long answer, the en
             "transport": transport, "presence_provenance": {"place_id": place_id}, "place_id": place_id, **extra}
 
 
+@pytest.mark.parametrize("when", ["confirmed", "revoked_after_hold", "revoked_before_hold"])
+def test_the_selected_place_opening_keeps_its_identity_without_stale_attribution(tmp_path, monkeypatch, place, when):
+    from ouroboros.owner_relay import held_owner_messages, owner_row_address, owner_row_source, retain_owner_message
+    from ouroboros.owner_words import carried_owner_corpus
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control import _start_task
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_continue_quiz_origin import _owner_turn, _resumed_reading
+
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    _, workers, turn, _, _, _ = _owner_turn(tmp_path, monkeypatch, "words_and_file")
+    row = _place_row(place.place_id, text="Leave the green label beside the index.")
+    dialogue_store.append(tmp_path, "chat", row)
+    [physical] = [entry.row for entry in dialogue_store.rows_by_client_id(tmp_path, row["client_message_id"])]
+    address = owner_row_address(physical)
+    ref, words = owner_row_source(physical)
+    assert retain_owner_message(turn, physical)
+    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("OK: task")
+    [first] = workers.PENDING
+    account = dict(author="owner", platform_actor_id="anton", account_id="qa")
+    if when == "revoked_before_hold":
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", **account)
+    reader = _resumed_reading(tmp_path, first)
+    held = held_owner_messages(reader)
+    assert (address in held) is (when != "revoked_before_hold")
+    assert first["origin_message_ref"] == ref and first["metadata"]["origin_message_snapshot"]["projectable"] is False
+    if when == "revoked_after_hold":
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", **account)
+    revoked = when != "confirmed"
+    inherited = carried_owner_corpus(reader, first["origin_message_text"])
+    assert any(item.get("row_sha256") == ref["row_sha256"] for item in inherited) is not revoked
+
+    workers.PENDING.clear()
+    write_task_result(tmp_path, first["id"], "cancelled", result="interrupted", chat_id=first["chat_id"],
+                      root_task_id=first["id"], metadata=first["metadata"], origin_message_ref=ref,
+                      origin_message_text=words, held_owner_messages=held, owner_mailbox={"read_complete": True, "rows": []},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    ack = admit_continuation(first["id"], action_nonce="continue-label-index")
+    assert ack["ok"], ack
+    [continued] = workers.PENDING
+    metadata = continued["metadata"]
+    saved = metadata["continuation"]["owner_sources"]
+    assert saved["original"]["origin_message_ref"] == ref and metadata["origin_message_text"] == words
+    assert saved["held_owner_messages"].get(address) == held.get(address)
+    assert ("Recorded opening from a place (owner account unconfirmed):\n" + words in continued["text"]) is revoked
+    assert ("Owner's original instruction (verbatim):\n" + words in continued["text"]) is not revoked
+    assert any(item.get("row_sha256") == ref["row_sha256"] for item in metadata["owner_corpus"]) is not revoked
+
+
 def test_the_confirmed_account_is_my_human_on_the_row_and_on_its_stored_facts(tmp_path, place):
     accounts = place_owner_accounts(tmp_path)
     owner, participant = _place_row(place.place_id), _place_row(place.place_id, "sasha")

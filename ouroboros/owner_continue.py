@@ -40,10 +40,10 @@ from ouroboros.chat_uploads import answer_evidence, stored_refs
 from ouroboros.delegated_owner_projection import (COPY_EVENT, COPY_WORDS, continuation_line, copy_facts, copy_fields,
                                                  finish_spans, remember_span, with_cited_events)
 from ouroboros.owner_quiz import late_answer_owner_text, secret_outcome_block
-from ouroboros.owner_source import (carded, continued_card_reply, exact_twin_mail_kind, legacy_form_receipt_check,
+from ouroboros.owner_source import (DELIVERED_KEYS, carded, continued_card_reply, exact_twin_mail_kind, legacy_form_receipt_check,
                                     legacy_form_variant, same_opening, selected_quiz_opening, start_answer, start_answer_source, start_citations)
 from ouroboros.owner_words import (OWNER_CARD_INPUT, OWNER_PRESS, OWNER_SOURCES, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT,
-                                   answered_card, attachments_line, reply_target, unconfirmed_place_rows)
+                                   answered_card, attachments_line, continuation_place_attribution, reply_target)
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.peer_letters import continued_letter_lines
 from ouroboros.review_evidence_sections import captured_owner_corpus, renders_exactly
@@ -122,25 +122,10 @@ CORPUS_SCHEDULE_SOURCES = frozenset({SCHEDULE_TEXT})
 # identity (``presence_message_facts.place_row_facts``); its ``reply_to`` rides beside them.
 PLACE_ROW_IDS = ("conversation_id", "message_id")  # a confirmed place row's provider identity, read again at a cite
 ROW_IDS = ("msg_id", "source_task_id", "relayed_from_task_id", "quiz_id", "client_message_id", "chat_id", "row_sha256", "relay_source_root", *PLACE_ROW_IDS)
-DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
-OPENING_ANSWER_FIELDS = ("reply_to", "source_task_id", "quiz_id", ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)
+OPENING_ANSWER_FIELDS = ("reply_to", "source_task_id", "quiz_id", "pressed", ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)
 # A confirmed place row carried on: that identity, the event's time at its source (``ts``) apart from when the work
 # captured it (``received``); one never stands for the other.
 PLACE_ROW_FACTS = (*PLACE_ROW_IDS, "ts", "received")
-
-
-def verified_delivery(row: Any) -> Dict[str, str]:
-    """The chat row an already-delivered copy verified for a listed owner row (``delivered``: its room, client id, digest and
-    accept time), as it may be shown beside that row: only a record naming its room, time and digest, for a row that names
-    no physical row of its own and no other room or client id. Absence or a conflict fills nothing, and what it names
-    never replaces the row's own identity (``msg_id``, ids) or its receipt (``ts``, ``received``)."""
-    if not isinstance(row, dict) or row.get("row_sha256") or not isinstance(raw := row.get("delivered"), dict):
-        return {}
-    fact = {key: str(raw[key]) for key in DELIVERED_KEYS if raw.get(key)}
-    if not (fact.get("chat_id") and fact.get("ts") and fact.get("row_sha256")) or any(
-            str(row.get(key) or "") not in ("", fact.get(key, "")) for key in ("chat_id", "client_message_id")):
-        return {}
-    return fact
 
 
 def row_identity(row: Dict[str, Any]) -> str | tuple:
@@ -536,23 +521,27 @@ def _bound_origin_snapshot(root, task_id, metadata, origin_ref, gaps):
 
 
 def restore_original_opening(root, original, snapshot, held_messages, *, selected=None):
-    """Restore a retained opening's address, files and accepted reading; a file placeholder contributes no words."""
+    """Restore the address, files and accepted reading. Return (has opening, address, physical row)
+    so the current Place check can use this same read. A file placeholder contributes no words."""
+    from ouroboros.chat_chain import format_address
     from ouroboros.chat_references import corpus_reply_target
     from ouroboros.project_dialogue import (opening_input, opening_words, _text_sha256,
                                            owner_message_ref_is_valid, resolve_owner_message_source)
     from ouroboros.owner_relay import origin_files, owner_row_address
-    from ouroboros.owner_words import _held_origin
+    from ouroboros.owner_words import _held_origin, owner_row
     from ouroboros.store import StoreError
 
     if not original:
-        return False, None
+        return False, None, None
+    row = None
     ref, content = original.get("origin_message_ref"), original.get("content")
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     reply = snapshot.get("reply")
     address = original.get("msg_id") or (reply.get("address") if isinstance(reply, dict) else None)
     if owner_message_ref_is_valid(ref):
         row = _held_origin(ref, held_messages)
-        if not row and (not address or not original.get("reply_to")):
+        named = snapshot.get("projectable") is False and ref.get("row_sha256") and ref.get("ts")
+        if not row and (not address or not original.get("reply_to") or named):
             try:
                 row = resolve_owner_message_source(root, ref)
             except (OSError, StoreError):
@@ -560,16 +549,14 @@ def restore_original_opening(root, original, snapshot, held_messages, *, selecte
         item = retained_card_input(row, row.get("_owner_source_root") or root) if row else {}
         if row:
             address = owner_row_address(row)
+            if (ref.get("row_sha256") and item.get("quiz_id") and item["content"] == content
+                    and (kind := verified_chat_mail_kind(row, item["source"], item, opening=True)) and owner_row(row)):
+                item["mail_kind"] = kind  # the exact inbound quiz comment, not a flat answer reading
             if not item and not original.get("reply_to") and (target := corpus_reply_target(root, row.get("reply_to"))):
                 original["reply_to"] = target
         typed = opening_input(None, root, retained=snapshot.get("input"))
         if quiz := selected_quiz_opening(original, row, item, typed, selected):
-            from ouroboros.chat_chain import format_address
-
-            item = quiz
-            address = address or format_address(ref)
-            if quiz.get("pressed"):
-                original["pressed"] = quiz["pressed"]
+            item, address = quiz, address or format_address(ref)
         elif typed:
             if has_living_card(typed) or has_living_card(item):
                 item = preferred_form_reading(item, opening_words({"ref": ref, "text": content, "source_input": typed}))
@@ -595,8 +582,8 @@ def restore_original_opening(root, original, snapshot, held_messages, *, selecte
         placeholder = snapshot.get("placeholder_text") or ((row or {}).get("text") if (row or {}).get("text_placeholder") else None)
         if content in (None, "", placeholder) and isinstance(placeholder, str) and placeholder and ref["text_sha256"] == _text_sha256(placeholder):
             original.update(content="", placeholder_text=placeholder)
-            return True, address
-    return isinstance(content, str) and bool(content.strip()), address
+            return True, address, row
+    return isinstance(content, str) and bool(content.strip()), address, row
 
 
 def _quiz_answer_consumed_by_predecessor(root: pathlib.Path, task_id: str, result: Dict[str, Any],
@@ -722,12 +709,11 @@ def _peer_note_signature(source: Any) -> Dict[str, Any]:
 
 def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str, Any], drives: List[pathlib.Path],
                              rows: List[Dict[str, Any]], gaps: List[str], *, named: Any, keep: Any, fill: Any,
-                             seen: Dict[str | tuple, Tuple[str, bool]], original_address: str, limits: list) -> tuple:
+                             seen: Dict[str | tuple, Tuple[str, bool]], original_address: str, limits: list, accounts_by_root, confirmed_mail) -> tuple:
     """The predecessor's mailbox rows under the caller's identity rule (``named``): each owner row listed once (``keep``),
     its entry's time in ``ts`` as it always was (the bytes its successor's quotes are built on) and named for what it is,
-    the mailbox's receipt (``received``); a repeat shows only its writer's kind beside the listed row (``fill``). Returns
-    what this pass alone produces: ``(exact rows by msg_id, entries whose staged files are ours, the chat uploads relays
-    quoted, peer rows)``."""
+    the mailbox's receipt (``received``); a repeat fills only the writer's kind. Place attribution joins ``confirmed_mail``
+    for the new render, outside those rows. Returns exact rows by id, our staged entries, quoted uploads and peer rows."""
     from ouroboros.chat_references import corpus_reply_target
 
     exact, attached, quoted, peers = {}, [], [], []
@@ -780,7 +766,9 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
             if files:
                 attached.append(entry)  # the files that message attached, staged in this task's own store
         elif kind == "relay_entry" and not entry.get("host_carried"):  # a carried row is the tree's, not this corpus
-            for item, quoted_files in _relay_owner_inputs(root, entry):
+            for item, quoted_files, fresh_kind in _relay_owner_inputs(root, entry, accounts_by_root):
+                if fresh_kind and "mail_kind" not in item:
+                    confirmed_mail.add((item["row_sha256"], item["content"]))
                 limits.extend(item.get(AFTER_ANSWER, ()))  # the accepted relay can complete a previously kept answer
                 identity, address = row_identity(item), item["msg_id"]
                 if address not in seen and identity not in seen and address != original_address:
@@ -791,19 +779,12 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
                 if identity not in quoted_rows:
                     quoted_rows.add(identity)
                     quoted.extend(quoted_files)
-        if kind in {"relay_entry", "task_message"} and not entry.get("host_carried"):  # a note and a task's words: peers
+        if kind in {"relay_entry", "task_message"} and not (entry.get("host_carried") or entry.get("work_reply")):
             peers.append({"msg_id": msg_id, "ts": str(entry.get("ts") or ""),
                           "source_task_id": str(entry.get("source_task_id") or ""),
                           "provenance": "independent_task" if kind == "relay_entry" else str(entry.get("provenance") or ""),
                           "text": str(entry.get("text") or ""), **_peer_note_signature(entry)})
     return {**agreed, **exact}, attached, quoted, peers
-
-
-def _apply_answer_limits(openings, original, later, limits):
-    """Every verified copy keeps the restrictions even when a bare duplicate was seen first."""
-    if start := openings.get("start"):
-        openings["start"] = {**start, "answers": [with_answer_limits(row, limits) for row in start.get("answers") or []]}
-    return with_answer_limits(original, limits), [with_answer_limits(row, limits) for row in later]
 
 
 def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict[str, Any]:
@@ -850,8 +831,8 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     selected = (corpus[0] if not schedule and (original or {}).get("origin_message_ref") == origin_ref
                 and isinstance(corpus, list) and corpus and isinstance(author, dict)
                 and author.get("kind") in ("task", "continuation") else None)
-    has_opening, original_address = restore_original_opening(root, original, snapshot,
-                                                              result.get("held_owner_messages"), selected=selected)
+    has_opening, original_address, opening_row = restore_original_opening(
+        root, original, snapshot, result.get("held_owner_messages"), selected=selected)
     if not (schedule or has_opening):
         if chained_kind:  # a Continue of a Continue keeps the opening it was admitted on
             openings[chained_kind] = _retained_opening(chained_kind, chained[chained_kind], gaps)
@@ -1069,10 +1050,10 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                 "start_owner_corpus_row_malformed", carried=True)
     rows, drives, live_by_drive, owner_held, unread_held, unread_complete = _predecessor_mail(
         root, task_id, result, container, gaps)
-    limits = []
+    limits, accounts_by_root, confirmed_mail = [], {}, set()
     mailed, attached, quoted, mail_peers = _retain_predecessor_mail(
         root, task_id, result, drives, rows, gaps, named=named, keep=keep, fill=fill, seen=seen,
-        original_address=original_address, limits=limits)
+        original_address=original_address, limits=limits, accounts_by_root=accounts_by_root, confirmed_mail=confirmed_mail)
     exact.update(mailed)
     peers += mail_peers
     base_relays = result["open_relays"] if "open_relays" in result else chained.get("open_relays", {})
@@ -1086,7 +1067,9 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     captured = captured_owner_corpus(result, container, gaps)
     corpus_pass(captured, "retained_owner_corpus_row_malformed")
     limits.extend(waiting_answer_context(metadata, started, captured))
-    original, later = _apply_answer_limits(openings, original, later, limits)
+    if start := openings["start"]:  # even a bare duplicate keeps the verified answer's restrictions
+        openings["start"] = {**start, "answers": [with_answer_limits(row, limits) for row in start.get("answers") or []]}
+    original, later = with_answer_limits(original, limits), [with_answer_limits(row, limits) for row in later]
     export = next((str(row["path"]) for row in result.get("artifacts") or [] if isinstance(row, dict)
                    and row.get("kind") == "memory_export" and pathlib.Path(str(row.get("path") or "")).is_file()), "")
     from ouroboros.task_custody import task_artifact_stores
@@ -1098,7 +1081,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             **({SCOPED_EXCERPT_REFS: scope} if scope else {}),
             "gaps": list(dict.fromkeys(gaps)), "drives": drives, "memory_export": export,
             "open_relays": {**unread_relays, **(base_relays if isinstance(base_relays, dict) else {})},
-            "held_owner_messages": held, "unconfirmed_place_rows": unconfirmed_place_rows(held, root),
+            "held_owner_messages": held, **continuation_place_attribution(held, root, accounts_by_root, confirmed_mail, opening_row),
             "attached": attached, "quoted": quoted + _answer_inputs(root, task_id, quizzes, later, exact),
             "readable": ", ".join(str(path) for path in readable if path.is_dir()),
             "predecessor_note": {"task_id": task_id, "reader": "get_task_result",
@@ -1141,14 +1124,14 @@ def _opening_message(root, ref, text, metadata: dict) -> dict:
     return original
 
 
-def _relay_owner_inputs(root, entry: dict):
-    """Yield the new owner inputs and their uploads from an explicit relay, verified against each source store."""
+def _relay_owner_inputs(root, entry: dict, accounts_by_root):
+    """Yield the retained inputs, their uploads and their kind for this render, verified against each source store."""
     from ouroboros.answer_facts import carried_form_reading
     from ouroboros.chat_references import corpus_reply_target
     from ouroboros.owner_relay import origin_files, owner_row_identity, owner_text, row_attachments
     from ouroboros.work_reply import verified_relay_rows
 
-    for _index, row, source_root, address in verified_relay_rows(root, entry):
+    for _index, row, source_root, address in verified_relay_rows(root, entry, accounts_by_root):
         item = (living := card_input(row, source_root)) or carried_form_reading(row)
         if row.get("corpus_answer") and not row.get("card_press") and item.get("reply_to"):
             item["reply_to"] = card_reference_view(item["reply_to"])
@@ -1161,10 +1144,10 @@ def _relay_owner_inputs(root, entry: dict):
                     **({"reply_to": target} if target else {})}
         files = [{**ref, "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
         ids = {"msg_id": address, "ts": row.get("ts") or "", "row_sha256": owner_row_identity(row)["row_sha256"],
-               **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {})}
-        if refs := origin_files({**row, "_owner_source_root": source_root}, root):
-            ids["attachments"] = refs
-        yield with_answer_limits(carded({**item, **ids}, row, source_root), row.get(AFTER_ANSWER)), files
+               **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {}),
+               **({"attachments": refs} if (refs := origin_files({**row, "_owner_source_root": source_root}, root)) else {})}
+        yield (with_answer_limits(carded({**item, **ids}, row, source_root), row.get(AFTER_ANSWER)), files,
+               kind or verified_chat_mail_kind(row, item["source"], living, current_place=True))
 
 
 def continuation_room(drive_root: Any, predecessor_task_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1211,7 +1194,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
                "source": original.get("input_source", "origin_message")}
     for row in [opening, *(start.get("answers") or []), *(sources.get("later") or [])]:
         if (isinstance(row, dict) and (str(row.get("content") or "").strip() or row.get("attachments"))
-                and (row is opening or row.get("row_sha256") not in sources.get("unconfirmed_place_rows", ()))):
+                and row.get("row_sha256") not in sources.get("unconfirmed_place_rows", ())):
             row = unrecorded_entry_input(row)
             card = continued_card_reply(row)
             source = row.get("source") or "owner_mailbox"
@@ -1341,7 +1324,10 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
     original = sources.get("original") if isinstance(sources.get("original"), dict) else None
     if original and (fields := opening_form_fields(original, {})) is not None:
         original = {**original, **fields}
-    if original and str(original.get("content") or "").strip():
+    unconfirmed = sources.get("unconfirmed_place_rows", ())
+    if original and (original.get("origin_message_ref") or {}).get("row_sha256") in unconfirmed:
+        lines += ["", "Recorded opening from a place (owner account unconfirmed):", str(original.get("words", original["content"]))]
+    elif original and str(original.get("content") or "").strip():
         wording = original.get("words", original["content"])
         if original.get("input_source") == OWNER_PRESS:
             lines += ["", press_record(wording, original.get("source_task_id"), who="the owner", card=original)]
@@ -1413,8 +1399,8 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
             lines += ["", "That task was opened by the following program's note:",
                       agent_note_heading(note["author"], address=note["row_address"], origin=note.get("origin")), note["words"]]
     if later:
-        unconfirmed = sources.get("unconfirmed_place_rows", ())
-        kinds = [(row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind")),
+        kinds = [(row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind"))
+                  and (row.get("row_sha256"), row["content"]) not in sources.get("confirmed_place_mail", ()),
                   row.get("source") == OWNER_CARD_INPUT or closure_notice(row), row.get("row_sha256") in unconfirmed) for row in later]
         has_notice = any(any(kind) for kind in kinds)
         lines += ["", "Later inputs in that task's record (in order):" if has_notice else

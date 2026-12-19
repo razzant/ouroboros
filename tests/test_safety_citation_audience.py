@@ -70,15 +70,17 @@ def _copy(*rows):
 
 
 def test_return_prefers_the_verified_source_clock_after_two_continues(tmp_path, monkeypatch):
-    """The bounded copy follows the two original messages' order even when their receipts arrive in reverse."""
-    from ouroboros import dialogue_store, owner_mailbox
+    """The bounded copy follows source order even in two generations of helpers born after Continue."""
+    from ouroboros import dialogue_store, owner_mailbox, owner_words
     from ouroboros.loop_messages import _initialize_owner_directives
-    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.owner_relay import _member_identity, owner_row_identity
     from ouroboros.secret_masking import SELECTED_VALUE_MASK
     from ouroboros.task_custody import settle_task_mailbox
     from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control
     from supervisor.continuation_admission import admit_continuation
     from tests._budget_pause_exact_helpers import _install_queue
+    from tests._helper_owner_words_shared import _api_row, _child, _root, _schedule, _settings
     from tests._owner_continue_helpers import NONCE, _interrupted
 
     _, _, workers = _install_queue(tmp_path, monkeypatch)
@@ -111,31 +113,76 @@ def test_return_prefers_the_verified_source_clock_after_two_continues(tmp_path, 
     write_task_result(tmp_path, predecessor, "cancelled", review_evidence={"task_inputs": {
         "version": 1, "owner_requirements_and_decisions": captured, "unavailable_sections": []}})
 
-    for hop in range(2):
-        result = admit_continuation(predecessor, action_nonce=NONCE)
-        assert result["ok"], result
-        predecessor = result["successor_task_id"]
-        [successor] = workers.PENDING
-        ctx = SimpleNamespace(task_id=predecessor, drive_root=tmp_path, current_chat_id=successor["chat_id"],
-                              task_metadata=successor["metadata"], _owner_directives=[])
-        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+    def assert_return(ctx, id_prefix=""):
         evidence = {}
         safety._build_check_prompt("run_command", {"cmd": ["echo", "caption"]}, ctx=ctx, evidence=evidence,
                                    configured_secrets=(mask,))
         masked = safety._redact_secrets_in_arguments(evidence["capture"][1], configured_secrets=(mask,))
         sources = {row.get("msg_id"): row for row in masked["occasion"]["sources"]}
-        for msg_id, words, written, received in mail:
-            assert sources[msg_id]["ts"] == sources[msg_id]["received"] == stamp(received)
-            assert sources[msg_id]["delivered"] == {"chat_id": "7", "ts": stamp(written)}
-            assert sources[msg_id]["content"] == words.replace(mask, SELECTED_VALUE_MASK)
         shown, _, omitted = safety_records.returned_sources(masked, ctx=ctx)["copy"].partition("\nNot copied here: ")
-        assert sources["revised-caption"]["content"] in shown and "old-caption" in omitted
+        assert correction.replace(mask, SELECTED_VALUE_MASK) in shown and id_prefix + "old-caption" in omitted
         assert f"source recorded {stamp('12')}; received {stamp('13')}" in shown
         assert mask not in shown and permission not in shown
+        for msg_id, words, written, received in mail:
+            recorded = sources[id_prefix + msg_id]
+            assert recorded["ts"] == recorded["received"] == stamp(received)
+            assert recorded["delivered"] == {"chat_id": "7", "ts": stamp(written)}
+            assert recorded["content"] == words.replace(mask, SELECTED_VALUE_MASK)
+
+    for hop in range(2):
+        result = admit_continuation(predecessor, action_nonce=NONCE)
+        assert result["ok"], result
+        predecessor = result["successor_task_id"]
+        [successor] = workers.PENDING
+        ctx = _root(tmp_path, metadata=successor["metadata"], owner_said=False)
+        ctx.task_id, ctx.current_chat_id = predecessor, successor["chat_id"]
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        assert_return(ctx)
         if hop == 0:
             assert not workers.WORKERS
             assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
                                         stop_source="server_shutdown")
+
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(_api_row()))
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    for _hop in range(2):
+        event, stored, payload = _schedule(ctx, objective="Review the caption draft")
+        field = event["origin_metadata"][owner_words.FIELD]
+        assert stored[owner_words.FIELD] == payload["metadata"][owner_words.FIELD] == field
+        ctx = _child(tmp_path, payload)
+        assert_return(ctx, id_prefix="msg ")
+        handed = {row["ref"]: row for row in field}
+        for msg_id, words, written, received in mail:
+            row = handed["msg " + msg_id]
+            assert row["ts"] == row["received"] == stamp(received) and row["text"] == words
+            assert row["delivered"] == {"chat_id": "7", "ts": stamp(written)}
+            assert "row_sha256" not in row  # the delivered copy's digest is not the mailbox row's identity
+            legacy = {key: value for key, value in row.items() if key not in ("received", "delivered")}
+            assert _member_identity(row) == _member_identity(legacy)
+
+
+@pytest.mark.parametrize("clock, note, carried", [
+    ({"ts": "2031-03-04T12:00:00+00:00"}, "", {}),
+    ({"ts": "received 2031-03-04T12:00:00+00:00"}, "received 2031-03-04T12:00:00+00:00", {}),
+    ({"received": "2031-03-04T12:00:00+00:00", "delivered": {"chat_id": "7", "ts": "[unavailable]"}},
+     "received 2031-03-04T12:00:00+00:00", {"received": "2031-03-04T12:00:00+00:00"}),
+    ({"ts": "2031-03-04T12:00:00+00:00", "received": "2031-03-04T12:00:00+00:00",
+      "delivered": {"chat_id": "7", "ts": "2031-03-04T10:00:00+00:00", "client_message_id": "source-caption"}},
+     "source recorded 2031-03-04T10:00:00+00:00; received 2031-03-04T12:00:00+00:00",
+     {"received": "2031-03-04T12:00:00+00:00", "delivered": {"chat_id": "7", "ts": "2031-03-04T10:00:00+00:00"}}),
+], ids=["source-only", "legacy-receipt-label", "receipt-without-source", "clock-is-not-source-identity"])
+def test_inherited_owner_clock_projection_preserves_only_recorded_times(clock, note, carried):
+    from ouroboros.owner_words import FIELD, safety_sources
+    from ouroboros.safety_evidence import returned_source_clock
+
+    ctx = SimpleNamespace(task_metadata={FIELD: [{
+        "source": "owner_mailbox", "carrier": "ctx", "ref": "msg caption", "text": "Use the latest caption.",
+        "mail_kind": "owner_text", **clock,
+    }]}, _owner_directives=[])
+    [row] = safety_sources(ctx)
+    assert {key: row[key] for key in ("delivered", "received") if key in row} == carried
+    assert row["msg_id"] == "msg caption" and row["mail_kind"] == "owner_text"
+    assert returned_source_clock(row).note == note
 
 
 @pytest.mark.parametrize("stamp_field", ["ts", "received", "continued"])

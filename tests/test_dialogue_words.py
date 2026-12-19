@@ -173,6 +173,12 @@ def test_the_receipt_says_what_owner_quiz_says():
 _EVERY_KIND = [
     {"direction": "in", "text": "plain"},
     {"direction": "in", "text": "2. x", "corpus_answer": {"source": "owner_press"}},
+    {"direction": "in", "text": "1. Replica only", "chat_id": 1,
+     "client_message_id": "quiz_late_answer:asker-1:q1", "late_answer": {
+         "task_id": "asker-1", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker-1", "quiz": {
+             "quiz_id": "q1", "state": "answered", "answered_after_terminal": True,
+             "publication_chat_id": 1, "publication_evidence": "pre_exposure",
+             "options": ["Replica only"], "answered_index": 0}}}},
     {"type": "task_summary", "direction": "system", "task_id": "t", "status": "completed"},
     {"type": "task_summary", "direction": "system", "text": "facts"},
     {"type": "quiz", "direction": "out", "quiz": {"quiz_id": "q", "question": "Q", "options": [{"label": "A"}],

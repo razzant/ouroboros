@@ -1201,7 +1201,8 @@ def test_forwarded_rows_keep_each_source_through_pending_read_delivery_and_conti
 
 
 @pytest.mark.parametrize("revoked", ["before", "after", "none"])
-def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(tmp_path, revoked):
+@pytest.mark.parametrize("addressed", [False, True], ids=["peer-quote", "addressed-reply"])
+def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(tmp_path, revoked, addressed):
     from copy import deepcopy
 
     from ouroboros import places
@@ -1221,8 +1222,9 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
     stored = next(item.row for item in dialogue_store.iter_rows(source_root, "chat"))
     quotes, error = quote_rows(context(source_root, stored), [format_address(row_address(stored))])
     assert not error
-    entry, _ = write_relay(target_root, "receiver", relay_id="revoke", note="Peer note", quotes=quotes,
-                            chat_id=1, teller_task_id="teller", canonical_root=source_root)
+    entry, _ = write_relay(target_root, "receiver", relay_id="revoke", note="" if addressed else "Peer note",
+                            quotes=quotes, chat_id=stored["chat_id"] if addressed else 1,
+                            teller_task_id="" if addressed else "teller", canonical_root=source_root, work_reply=addressed)
     def revoke():
         places.edit_place(source_root, place.place_id, "revoke_owner_account", author="owner",
                           platform_actor_id="anton", account_id="qa")
@@ -1249,10 +1251,18 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
     if revoked == "before":
         assert not getattr(receiver, "_owner_directives", []) and not annotation
         assert not receiver._open_relays
-        assert "Peer note" in str(messages)
+        if addressed:
+            assert not messages  # a work Reply carries no independent peer note
+        else:
+            assert "Peer note" in str(messages)
     else:
         assert [r["content"] for r in receiver._owner_directives] == [stored["text"]]
-        assert annotation["status"] == "read" and "revoke" in receiver._open_relays
+        assert "revoke" in receiver._open_relays
+        if addressed:  # a direct Reply owes a response, not a peer's routing annotation
+            assert not annotation and receiver._open_relays["revoke"]["work_reply"] is True
+        else:
+            assert annotation["status"] == "read"
+        assert ("The owner addressed this work directly" in str(messages)) is addressed
         fresh = governing_words_for_schedule(receiver).get(FIELD, [])
         report = task_words_text(target_root, {"id": "child", "metadata": receiver.task_metadata,
                                                "held_owner_messages": receiver._held_owner_messages})
@@ -1269,10 +1279,11 @@ def test_relay_ack_and_return_name_only_owner_rows_that_entered_the_transcript(t
             assert not fresh[0].get("mail_kind")
             assert [r["content"] for r in carried_owner_corpus(receiver)] == [stored["text"]]
         assert (receiver._owner_directives, receiver.task_metadata, messages, entry["_relay_delivery"]) == historical
-    sent = []
-    publish_relay_ack(target_root, "receiver", entry.get("_relay_delivery", entry["relay"]),
-                       SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
-    assert len(sent) == (0 if revoked == "before" else 1)
+    if not addressed:
+        sent = []
+        publish_relay_ack(target_root, "receiver", entry.get("_relay_delivery", entry["relay"]),
+                          SimpleNamespace(send_routing_ack=lambda *a, **kw: sent.append(kw)))
+        assert len(sent) == (0 if revoked == "before" else 1)
 
 
 @pytest.mark.parametrize("revoked", [False, True])

@@ -551,6 +551,8 @@ def test_restored_quote_provenance_comes_only_from_the_same_verified_physical_wo
 
 
 def test_safety_held_place_authorship_reads_one_fresh_snapshot_per_source_root(tmp_path, monkeypatch):
+    from ouroboros.safety import _build_check_prompt
+    from ouroboros.safety_records import owner_rows_with_ids
     from ouroboros.owner_relay import owner_row_address, owner_row_identity
     from ouroboros.owner_words import safety_sources
 
@@ -561,7 +563,7 @@ def test_safety_held_place_authorship_reads_one_fresh_snapshot_per_source_root(t
 
     def snapshot(root):
         reads.append(str(root))
-        return p.OwnerAccounts(confirmed, sent={("hall", "own-echo")}) if str(root) == str(tmp_path) else p.OwnerAccounts()
+        return p.OwnerAccounts(dict(confirmed), sent={("hall", "own-echo")}) if str(root) == str(tmp_path) else p.OwnerAccounts()
 
     monkeypatch.setattr(p, "place_owner_accounts", snapshot)
 
@@ -591,10 +593,18 @@ def test_safety_held_place_authorship_reads_one_fresh_snapshot_per_source_root(t
         *((item["text"], "unconfirmed_place_message", None) for item in others)]
     assert reads == [str(tmp_path), foreign], "legacy enrichment and new rows share their source root's read"
 
+    checked = {}
+    _build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, ctx=ctx, evidence=checked)
     confirmed.clear()
+    assert [item["content"] for item, _ in owner_rows_with_ids(checked["owners"])] == [item["text"] for item in [legacy, *local]]
+    assert reads == [str(tmp_path), foreign] * 2, "flag accounting shares the sent check's observation"
+
+    _build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, ctx=ctx, evidence=checked)
+    assert not owner_rows_with_ids(checked["owners"])
+    assert reads == [str(tmp_path), foreign] * 3, "a new check reads the revocation"
     assert [(item["content"], item["source"], item.get("mail_kind")) for item in safety_sources(ctx)] == [
         (item["text"], "unconfirmed_place_message", None) for item in [legacy, *local, *others]]
-    assert reads == [str(tmp_path), foreign] * 2, "the next capture reads the revocation"
+    assert reads == [str(tmp_path), foreign] * 4
 
 
 @pytest.mark.parametrize("kind", ["task", "continuation"])

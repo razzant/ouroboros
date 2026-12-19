@@ -49,11 +49,17 @@ from __future__ import annotations
 import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
+from ouroboros.quiz_input_facts import (
+    PUBLICATION_WITNESSES as _PUBLICATION_WITNESSES,
+    STATE_ANSWERED as STATE_ANSWERED,
+    late_answer_owner_text as late_answer_owner_text,
+    late_answer_ref as late_answer_ref,
+    proven_publication as proven_publication,
+)
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
 
 STATE_OPEN = "open"
-STATE_ANSWERED = "answered"
 STATE_EXPIRED_TERMINAL = "expired_terminal"
 STATE_CLOSED = "closed"
 
@@ -85,16 +91,6 @@ def quiz_needs_retention(block: Any) -> bool:
     return isinstance(block, dict) and (current_question(block) or
         (isinstance(block.get("delivery"), dict) and not question_delivery_settled(block)
          and not delivery_dismissed(block)))
-
-
-_PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
-
-
-def proven_publication(block: Any) -> Optional[int]:
-    """The chat a question's card was published in, when ``record_publication`` bound it before exposure or from
-    exact history; None otherwise (an ask-time chat or today's binding proves no address)."""
-    chat = block.get("publication_chat_id") if isinstance(block, dict) else None
-    return chat if type(chat) is int and block.get("publication_evidence") in _PUBLICATION_WITNESSES else None
 
 
 def accepted_telegram_surface(block: Dict[str, Any]) -> Dict[str, str]:
@@ -1032,49 +1028,6 @@ def secret_facts(*views: Any) -> Dict[str, Dict[str, Any]]:
     winning per field: what a mirror of the card copies so it keeps the protected form."""
     return {key: dict(view[key]) for view in views if isinstance(view, dict)
             for key in SECRET_FIELDS if isinstance(view.get(key), dict)}
-
-
-def late_answer_owner_text(block: Dict[str, Any]) -> str:
-    """What the HUMAN did on the card, for the owner's own chat row and bubble (display).
-
-    The verbatim comment when the owner wrote one; otherwise the pressed option
-    exactly as the button showed it, ``{n}. {label}``: an act, which every corpus
-    and model reader types as such (``answer_facts``), never as the owner's words.
-    Never the host frame. A secret request's outcome is host metadata, never speakable as the owner's message."""
-    if block.get("secret_request"):
-        return ""
-    comment = str(block.get("comment") or "")
-    if comment.strip():
-        return comment
-    options = block.get("options") if isinstance(block.get("options"), list) else []
-    index = block.get("answered_index")
-    if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(options):
-        return f"{index + 1}. {options[index]}"
-    return ""
-
-
-def late_answer_ref(value: Any) -> Optional[Dict[str, Any]]:
-    """Typed late-answer provenance, preserving the host's accepted answer snapshot.
-
-    The decision ingress supplies this snapshot from the canonical winning block;
-    client answer fields never supply it. Mailbox and direct-turn continuations
-    carry the same accepted-message authority after discharged question GC.
-    """
-    if not isinstance(value, dict):
-        return None
-    task_id = str(value.get("task_id") or "").strip()
-    quiz_id = str(value.get("quiz_id") or "").strip()
-    if not task_id or not quiz_id:
-        return None
-    ref: Dict[str, Any] = {"task_id": task_id, "quiz_id": quiz_id}
-    snapshot = value.get("answer_snapshot")
-    block = snapshot.get("quiz") if isinstance(snapshot, dict) else None
-    if (isinstance(block, dict) and snapshot.get("task_id") == task_id
-            and block.get("quiz_id") == quiz_id and block.get("state") == STATE_ANSWERED
-            and (block.get("answered_after_terminal") is True or block.get("delivery_after_terminal") is True
-                 or (block.get("delivery") or {}).get("route") == "fresh_head")):
-        ref["answer_snapshot"] = {"task_id": task_id, "quiz": dict(block)}
-    return ref
 
 
 def resolved_late_quiz(drive_root: Any, ref: dict) -> dict:

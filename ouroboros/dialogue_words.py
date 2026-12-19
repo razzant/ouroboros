@@ -177,9 +177,10 @@ class Field(NamedTuple):
 
     ``name``: ``text`` (the row's own message), ``question``, ``option <n>`` (1-based, the label and its
     detail when one is recorded), ``press`` (the option my human pressed, ``(<n>) <label>``), ``comment``
-    (the words my human typed on the card), ``closure`` (why a card closed unanswered) or ``receipt`` (a
-    secret request's non-value record). ``speaker``: ``author`` (the row's own author, as the store attributes
-    the row), ``asker`` (the work that asked the card, the row's ``task_id``), ``owner`` (my human on the card),
+    (the words my human typed on the card), ``pressed option`` (a separate late bubble's selected label),
+    ``closure`` (why a card closed unanswered) or ``receipt`` (a secret request's non-value record).
+    ``speaker``: ``author`` (the row's own author), ``asker`` (the card's asking work, including the one named
+    in a distinct late answer's bound receipt), ``owner`` (my human on the card),
     ``closer`` (the work that closed it) or ``host`` (including a host-written question and options).
     ``words`` is False for a press: an act of choosing a recorded label, not another source to index.
     """
@@ -273,6 +274,27 @@ def _form_fields(row: Mapping[str, Any]) -> Optional[List[Field]]:
     return fields
 
 
+def _late_quiz_field(row: Mapping[str, Any]) -> Optional[Field]:
+    if row.get("direction") != "in":
+        return None
+    from ouroboros.quiz_input_facts import bound_late_answer, is_late_answer_row
+
+    if not is_late_answer_row(row):
+        return None
+    text = str(row.get("text") or "")
+    if ref := bound_late_answer(row):
+        from ouroboros.answer_facts import host_written_card, pressed_index
+
+        quiz = ref["answer_snapshot"]["quiz"]
+        if isinstance(comment := quiz.get("comment"), str) and comment.strip():
+            return Field("comment", text, "owner")
+        index, options = pressed_index(quiz), quiz.get("options")
+        if (index is not None and isinstance(options, list) and 0 <= index < len(options)
+                and isinstance(options[index], str) and options[index].strip()):
+            return Field("pressed option", text, "host" if host_written_card(quiz) else "asker")
+    return Field("recorded quiz input", text, "host")  # raw display only; no claim about its words
+
+
 def fields_of(row: Mapping[str, Any], *, owner_voice: bool = False) -> List[Field]:
     """The typed fields of one stored dialogue row, each with its own speaker (``Field``).
 
@@ -280,12 +302,14 @@ def fields_of(row: Mapping[str, Any], *, owner_voice: bool = False) -> List[Fiel
     on an answer the press and the comment, on a closure its reason; its stored ``text`` is the host's frame
     of those same facts and is not a field. A ``secret_request`` card yields only its ``receipt``: the event,
     plugin and field ids, never a value. A corpus row of my human's press without words (``corpus_answer``
-    from ``owner_press``) is a ``press``. Every other row yields its message ``text``; a row without text (a host
+    from ``owner_press``) is a ``press``. A separate late quiz bubble stays searchable by its displayed text;
+    only a comment proved by its bound answer snapshot matches in owner voice. An unmatched snapshot leaves
+    the bubble as recorded display. Every other row yields its message ``text``; a row without text (a host
     facts row with only typed fields) yields no field: its facts are the host's, not words anyone said, and the
     legacy substring ``search`` still reads their rendering. A living form has labelled submitted data and
-    separate word fields only for recorded independent entry. ``owner_voice`` narrows matching on a form to
-    those word fields; it leaves the older quiz and message rules alone. No lookup opens a store: the card
-    snapshot decoder and carried-form reader work on the row alone. A field without text is left out.
+    separate word fields only for recorded independent entry. ``owner_voice`` narrows matching on forms to
+    those word fields; it leaves the ordinary quiz rows' fields and message rules alone. No lookup opens a store:
+    the snapshot decoders and carried-form reader work on the row alone. A field without text is left out.
     """
     quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else None
     if row.get("type") in _CARD_TYPES and quiz is not None:
@@ -301,6 +325,10 @@ def fields_of(row: Mapping[str, Any], *, owner_voice: bool = False) -> List[Fiel
 
             if "declared_author" in row or project_notice_skill(row):
                 text = agent_note_text(row)
-        fields = [Field("press", text, "owner", words=False) if carried.get("source") == "owner_press"
-                  else Field("text", text, "author")]
+        if carried.get("source") == "owner_press":
+            fields = [Field("press", text, "owner", words=False)]
+        elif "declared_author" not in row and (late := _late_quiz_field(row)) is not None:
+            fields = [late] if not owner_voice or late.speaker == "owner" else []
+        else:
+            fields = [Field("text", text, "author")]
     return [field for field in fields if field.text.strip()]

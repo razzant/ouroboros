@@ -21,7 +21,7 @@ from ouroboros._outcome_tool_errors import SAFETY_OVERRIDE_FACT  # a leaf: the f
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE as UNWRITABLE
 from ouroboros.safety_evidence import (
     CARD_FORM_MAIL, CARRIED_WORDS, MAIL_UNKINDED, OPENING_CARD_FORM, SOURCE_AUTHORS, UNATTRIBUTED, closure_notice,
-    returned_source_clock,
+    preferred_return_word, returned_source_clock,
 )
 from ouroboros.utils import assert_test_data_path, utc_now_iso
 
@@ -172,8 +172,8 @@ def subject_digest(tool_name, arguments) -> str:
 class OwnerView:
     """My human's rows as one reading's bundle was built from them (``safety._build_check_prompt``): the work's
     metadata (the field it inherited), its corpus and the rows held for it, each copied one level when the bundle is
-    assembled, so a row arriving while the reading runs is not among the rows it read. Every other attribute reads the
-    live context."""
+    assembled, so a row arriving while the reading runs is not among the rows it read. Place confirmation is read
+    once per source root within this view; other attributes read the live context."""
 
     def __init__(self, ctx):
         metadata, directives = getattr(ctx, "task_metadata", None), getattr(ctx, "_owner_directives", None)
@@ -186,6 +186,7 @@ class OwnerView:
         self._held_owner_messages = ({key: dict(row) if isinstance(row, Mapping) else row for key, row in held.items()}
                                      if isinstance(held, Mapping) else held)
         self._post_answer_context = post_answer_context(ctx)
+        self._safety_place_account_snapshots = {}
 
     def __getattr__(self, name):
         if name.startswith("__") or name == "_ctx":
@@ -1533,17 +1534,7 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     ordinary = {i for i, (_, current) in subjects if current}
     first = sorted(cites or [moved[i] for i in cited_rows] or (ordinary if len(ordinary) == 1 else ()))
     candidates = {key: moved[i] for key, i in word_rows.items() if moved[i] not in first}
-    newest = next((row for row in ordered if id(row) in candidates), None)
-    current = [row for row in theirs if id(row) in candidates and not row.get("carried")]
-    # Prefer other current words to an undated decision; do not lose the only current words to carried ones.
-    preferred = [row for row in current if not clocks[id(row)].undated_decision] or current
-    if preferred:
-        last = preferred[-1]
-        # A last undated row gets space, not a place in chronological order.
-        local = max(reversed(preferred), key=when) if when(last)[0] else last
-        if not (newest.get("carried") and when(local)[0] and when(newest) > when(local)):
-            newest = local
-    newest = candidates[id(newest)] if newest is not None else None
+    newest = preferred_return_word(theirs, clocks, candidates)
     order = first + [newest] * (newest is not None) + [i for i in range(len(pieces)) if i not in first and i != newest]
     cited_first, several = bool(cites), not first and len(ordinary) > 1
     reserve = min(len(pieces[newest][-1]), _COPY_HEAD + _COPY_TAIL) if newest is not None and first else 0

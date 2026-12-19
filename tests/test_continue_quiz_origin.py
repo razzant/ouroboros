@@ -1061,7 +1061,8 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
 
 
 @pytest.mark.parametrize("comment", ["  Friday.  ", ""], ids=["with-comment", "wordless-press"])
-def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp_path, monkeypatch, comment):
+@pytest.mark.parametrize("start_again", [False, True], ids=["selected-start", "inherited-start"])
+def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp_path, monkeypatch, comment, start_again):
     from ouroboros import owner_words, project_dialogue, safety
     from ouroboros.owner_relay import owner_row_address, owner_row_source
     from ouroboros.projects_registry import project_binding_for_task
@@ -1083,6 +1084,14 @@ def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp
     assert (bound["source_ref"], bound["source_text"]) == (ref, words)
     assert "reply_to" not in answer_input and detail in reply["text"]
     assert answer_input["pressed"] == opening["pressed"] == CHOICE
+
+    if start_again:
+        reader = _resumed_reading(tmp_path, root)
+        reader.event_queue = turn.event_queue
+        assert _start_task(reader, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+        workers.PENDING.remove(root)  # only the second start meets the Restart below
+        [root] = workers.PENDING
+        assert root["origin_message_ref"] == ref and root["origin_message_text"] == words
 
     # The start held the source; neither the original chat row nor a retained copy of that physical row
     # is readable during either Continue. Its already recorded input and task corpus still stand.
@@ -1106,6 +1115,7 @@ def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp
         worker = _drain(tmp_path, root["id"], metadata, text)
         [directive] = [row for row in worker._owner_directives if row.get("row_sha256") == ref["row_sha256"]]
         assert {key: directive[key] for key in fields} == {key: opening[key] for key in fields}
+        assert directive["pressed"] == CHOICE
         assert owner_words.owner_words_contain(worker, CHOICE) is False
         if comment:
             assert owner_words.owner_words_contain(worker, comment)

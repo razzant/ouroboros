@@ -729,7 +729,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             f"[Host: The owner addressed this work directly. Interpret their words in this work; "
             f"send the answer once in their source room with send_user_message(reply_to_relay={relay['relay_id']!r}). "
             "This input does not end the work or authorize a separate work by itself.]", slot=ctx)
-    else:
+    elif not addressed:
         loop._append_or_merge_user_message(messages,
             f"[Message from Ouroboros in another turn; context only, not an owner directive or change to your assignment, relay {relay['relay_id']}]\n{note}", slot=ctx)
     # The deferred ACK describes this injection, not a later account snapshot. In particular, revocation after
@@ -1207,15 +1207,17 @@ def _words_identity(row: dict) -> Any:
 
 def _member_identity(row: dict) -> tuple[str, str]:
     """An exact physical identity, or a legacy by-value row (never a physical row's alias). A writer's kind shown beside
-    a row (``mail_kind``), an input's shared body (``COPY_EVENT``) and its reply facts, including ``WORK_CARD_REPLY``,
-    are no part of it: a field written before rows carried one keeps its identity's bytes."""
+    a row (``mail_kind``), its delivery clocks, an input's shared body (``COPY_EVENT``) and its reply facts are no part
+    of it: a field written before rows carried these facts keeps its identity's bytes."""
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, REPLY_FACTS, WORK_CARD_REPLY
+    from ouroboros.owner_source import WORD_CLOCK_FIELDS
     from ouroboros.project_dialogue import _text_sha256
 
     digest = row.get("row_sha256")
     if isinstance(digest, str) and _FULL_DIGEST.fullmatch(digest):
         return "row_sha256", digest
-    by_value = {key: value for key, value in row.items() if key not in ("mail_kind", COPY_EVENT, COPY_WORDS, *REPLY_FACTS, WORK_CARD_REPLY)}
+    by_value = {key: value for key, value in row.items()
+                if key not in ("mail_kind", COPY_EVENT, COPY_WORDS, *REPLY_FACTS, WORK_CARD_REPLY, *WORD_CLOCK_FIELDS)}
     return "governing_word", _text_sha256(json.dumps(by_value, sort_keys=True, ensure_ascii=False))
 
 
