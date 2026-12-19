@@ -120,6 +120,8 @@ def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -
     body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
     if record.get("assignment_writer_recorded") is True:
         body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
+    if record.get("retarget_recovered_resource") is True:
+        body["retarget_recovered_resource"] = True
     if record.get(PLACE_CAPTURE_SHA):
         body[PLACE_CAPTURE_SHA] = record[PLACE_CAPTURE_SHA]
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
@@ -695,25 +697,6 @@ def _window(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return allowance_window(q.DRIVE_ROOT)
 
 
-def _origin_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Recover a legacy follow-up only from positive producer workspace/intent facts of its origin's record
-    (``schedule_contract.recorded_resource_intent``, the reading the follow-up writer applies to its living author).
-    A Main chat address alone says nothing about its selected resource."""
-    from ouroboros.schedule_contract import recorded_resource_intent
-    from ouroboros.task_results import load_task_result
-
-    origin = str((record.get("followup_origin") or {}).get("task_id") or
-                 (template.get("metadata") or {}).get("origin_task_id") or record.get("origin_task_id") or "")
-    if not origin:
-        return None
-    try:
-        result = load_task_result(_queue().DRIVE_ROOT, origin, strict=True) or {}
-    except Exception:
-        return None
-    intent = recorded_resource_intent(result) if result else None
-    return {**intent, "recovered_from": origin} if intent else None
-
-
 _MINTED_FOLLOWUP_ID = re.compile(r"followup-.+-[0-9a-f]{6}")  # the follow-up writer's only id: task id, 6 hex
 
 
@@ -757,6 +740,7 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
     from ouroboros.dialogue_provenance import presence_metadata_binding
     from ouroboros.workspace_admission import resolve_room_workspace, unavailable_workspace_address
     from supervisor import workers
+    from supervisor.followup_policy import recover_resource_intent, retarget_room_intent
 
     def bind_or_hold(root: str, error: str, address: str) -> Optional[tuple]:
         missing = unavailable_workspace_address(address, system_repo_dir=workers.REPO_DIR,
@@ -770,11 +754,14 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
     if presence_metadata_binding(meta) is not None:
         return None, None  # Presence keeps its frozen binding (queue_schedules)
     intent = template.get("metadata", {}).get("resource_intent") if isinstance(template.get("metadata"), dict) else None
-    intent = (dict(intent) if isinstance(intent, dict) and intent.get("kind")
-              else _origin_intent(template, record) or _owner_door_intent(template, record))
+    if not (isinstance(intent, dict) and intent.get("kind")):
+        intent = recover_resource_intent(_queue().DRIVE_ROOT, record) or _owner_door_intent(template, record)
     if intent is None:
         return ("resource_intent_unknown", "this schedule does not record which folder it runs in; delete it, and "
                 "if the work is still wanted schedule it again from the room or folder it belongs to"), None
+    intent = dict(intent)
+    if record.get("retarget_recovered_resource") is True:
+        intent = retarget_room_intent(intent, template.get("project_id"))
     meta["resource_intent"] = intent
     kind = str(intent.get("kind") or "")
     from ouroboros.projects_registry import project_admission_view, task_project_membership
@@ -1138,7 +1125,7 @@ def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_clo
             result="Scheduled task queued.", metadata=dict(task.get("metadata") or {}),
             schedule_id=item["schedule_id"], schedule_name=str(record.get("name") or ""),
             schedule_admission=receipt,
-            **{key: task[key] for key in ("title", "suggested_name") if task.get(key)},
+            **{key: task[key] for key in ("title", "suggested_name", "objective") if task.get(key)},
             **({"reasoning_effort": task["reasoning_effort"]} if task.get("reasoning_effort") else {}),
             **({"billing_group": task["metadata"]["billing_group"]}
                if (task.get("metadata") or {}).get("billing_group") else {}),

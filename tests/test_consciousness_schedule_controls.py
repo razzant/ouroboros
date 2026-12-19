@@ -22,39 +22,7 @@ import pytest
 
 from ouroboros import utils as ouro_utils
 from supervisor import queue_schedules, schedule_lifecycle
-
-
-class _Queue:
-    DRIVE_ROOT = pathlib.Path(".")
-    SCHEDULED_TASKS_FILE = pathlib.Path("state") / "scheduled_tasks.json"
-    _queue_lock = threading.RLock()
-    PENDING: list = []
-    RUNNING: dict = {}
-
-
-def _bind(monkeypatch, root):
-    _Queue.DRIVE_ROOT = root
-    _Queue.PENDING, _Queue.RUNNING = [], {}
-    monkeypatch.setattr(queue_schedules, "_queue", lambda: _Queue)
-    (root / "state").mkdir(parents=True, exist_ok=True)
-    (root / "logs").mkdir(parents=True, exist_ok=True)
-
-
-def _write(root, tasks):
-    (root / "state" / "scheduled_tasks.json").write_text(
-        json.dumps({"schema_version": 1, "tasks": tasks}), encoding="utf-8"
-    )
-
-
-def _rows(root):
-    return queue_schedules.list_scheduled_tasks(root)["tasks"]
-
-
-def _events(root):
-    path = root / "logs" / "events.jsonl"
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+from tests._schedule_inputs import _Queue, _bind, _events, _once_row, _rows, _skill_row, _write
 
 
 def _skill(name="demo", tasks=(("daily", "0 * * * *"),), permissions=("supervised_task",), content_hash="hash"):
@@ -72,24 +40,10 @@ def _ready(monkeypatch, ready=True):
                         lambda *_a, **_k: SimpleNamespace(ready=ready))
 
 
-def _skill_row(schedule_id="skill-demo-daily", **extra):
-    return {"id": schedule_id, "name": "demo/daily", "enabled": True, "source": "skill_manifest",
-            "skill": "demo", "trigger": {"type": "cron", "expr": "0 * * * *"}, "timezone": "UTC",
-            "task": {"type": "task", "text": "run"}, "next_run_at": "2026-09-22T00:00:00+00:00",
-            **extra}
-
-
 # --- lifecycle controls -----------------------------------------------------------
 
 
 # --- the consumed one-shot ---------------------------------------------------------
-
-
-def _once_row(**extra):
-    return {"id": "once-1", "name": "once", "enabled": False,
-            "completed_at": "2026-09-21T00:00:00+00:00",
-            "trigger": {"type": "once", "run_at": "2026-09-20T00:00:00+00:00"},
-            "task": {"type": "task", "text": "run"}, **extra}
 
 
 def test_consumed_once_is_history_and_restore_does_not_rearm(tmp_path, monkeypatch):

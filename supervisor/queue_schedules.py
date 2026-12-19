@@ -20,7 +20,8 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.consciousness_authority import apply_consciousness_authority
 from ouroboros.contracts.task_contract import build_task_contract, normalize_allowed_resources
 from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
-from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS, without_place_carrier
+from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS as RESERVED_TEMPLATE_FIELDS
+from ouroboros.schedule_contract import without_place_carrier
 from ouroboros.utils import atomic_write_json, in_worker_process, read_json_dict, utc_now_iso
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from supervisor.schedule_time import (
@@ -596,7 +597,7 @@ def _schedule_running_or_queued(schedule_id: str, drive_root: pathlib.Path | Non
 
 
 def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[str, Any]:
-    from supervisor.followup_policy import normalize_template, bind_task
+    from supervisor.followup_policy import bind_task, followup_definition, normalize_template, schedule_opening_text
     from supervisor.schedule_notes import is_note
     if is_note(record):  # a note is shown as written, never re-read as a model task's objective
         raise ValueError("a kind=notify row is a note, not a task template")
@@ -612,14 +613,17 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
     if not known:
         owner_chat_id = None
     session_id = str(template.get("session_id") or f"schedule-{record.get('id') or task_id}")
-    raw_metadata = template.get("metadata") if isinstance(template.get("metadata"), dict) else {}
-    metadata = without_place_carrier(record, {  # a Presence carrier is the host's alone to give a run
-        key: value for key, value in dict(raw_metadata).items() if key not in RESERVED_TEMPLATE_FIELDS})
+    raw_metadata = template["metadata"]
+    # normalize_template already stripped the reserved metadata; this copy belongs to the occurrence.
+    metadata = without_place_carrier(record, dict(raw_metadata))
+    followup = followup_definition(record)
+    text = schedule_opening_text(record, template, skip_blank=followup)
+    label = template.get("description")
     task = {
         "id": task_id,
         "type": "task",
-        "text": str(template.get("text") or template.get("description") or record.get("description") or record.get("name") or "Scheduled task"),
-        "description": str(template.get("description") or template.get("text") or record.get("description") or record.get("name") or "Scheduled task"),
+        "text": text,
+        "description": str(label) if label and (not followup or str(label).strip()) else text,
         "chat_id": template.get("chat_id") if has_chat else owner_chat_id,
         "priority": int(template["priority"]) if str(template.get("priority") or "").strip().lstrip("-").isdigit() else None,
         "root_task_id": task_id,
@@ -631,12 +635,6 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
     for key in ("attachments", "context", "expected_output", "constraints", "deadline_at", "project_id"):
         if key in template:
             task[key] = template[key]
-    # The schedule's name is the run's authored name, as a caller's title is for any admitted run;
-    # an unnamed schedule's run (the host's placeholder included) is named by its request's first line.
-    from ouroboros.project_naming import admission_names
-    from supervisor.schedule_view import authored_name
-    title, coined = admission_names({"title": authored_name(record)}, task["description"])
-    task.update({key: value for key, value in (("title", title), ("suggested_name", coined)) if value})
     from ouroboros.settings_scales import EFFORT_SCALE
 
     # The explicit start the upsert checked; a hand-edited unknown tier keeps the default.
@@ -647,14 +645,25 @@ def _task_from_schedule(record: Dict[str, Any], *, task_id: str = "") -> Dict[st
         task["allowed_resources"] = allowed_resources
     existing_contract = template.get("task_contract") if isinstance(template.get("task_contract"), dict) else {}
     if existing_contract:
-        task["task_contract"] = dict(existing_contract)
-        if task.get("deadline_at"):
-            task["task_contract"]["deadline_at"] = task["deadline_at"]
+        task["task_contract"] = existing_contract
     bind_task(_queue().DRIVE_ROOT, task, record)
+    # Keep the legacy top-level override for other schedules. A related task is already narrowed.
+    if existing_contract and task.get("deadline_at"):
+        existing_contract["deadline_at"] = task["deadline_at"]
     from ouroboros.consciousness_authority import stamp_scheduled_work
     stamp_scheduled_work(task, record, raw_metadata)
     task["task_contract"] = build_task_contract(apply_consciousness_authority(task))
     task["task_contract"].pop("context_requires_development", None)  # start_task's answer alone, no template's
+    if followup:
+        task["objective"] = task["task_contract"]["objective"]
+        if not str(template.get("text") or "").strip():  # a legacy objective can live only in the saved contract
+            task["text"] = task["objective"] or text
+    # A saved name is authored; a placeholder instead coins a name from the effective request.
+    from ouroboros.project_naming import admission_names
+    from supervisor.schedule_view import authored_name
+
+    title, coined = admission_names({"title": authored_name(record)}, task.get("objective") or task["description"])
+    task.update({key: value for key, value in (("title", title), ("suggested_name", coined)) if value})
     workspace = task["task_contract"]["workspace"]
     if presence_metadata_binding(metadata) is not None and workspace["root"]:
         task.update(

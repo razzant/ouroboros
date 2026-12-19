@@ -1025,9 +1025,12 @@ class ScheduleTaskTemplate(TypedDict, total=False):
 
     type: Literal["task"]
     text: str
+    description: str
+    context: Optional[str]
     priority: int
     metadata: Dict[str, Any]
-    project_id: str
+    project_id: Optional[str]
+    chat_id: Optional[int]
     reasoning_effort: str
 
 

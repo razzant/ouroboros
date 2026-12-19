@@ -14,9 +14,9 @@ from starlette.requests import Request
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue_schedules
 from supervisor import schedule_occurrence as occurrence
+from tests._schedule_inputs import _clock
 from tests.test_schedule_occurrence import _row, _rows, q  # noqa: F401
 from tests._store_shared import unreadable_result
-
 
 
 def _api(q, payload, *, action=False):  # noqa: F811
@@ -30,28 +30,6 @@ def _api(q, payload, *, action=False):  # noqa: F811
     result = asyncio.run((api_schedules_action if action else api_schedules_upsert)(request))
     assert result.status_code == 200, result.body
     return json.loads(result.body)
-
-
-def _clock(monkeypatch):
-    class Clock(datetime.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.instant.astimezone(tz) if tz else cls.instant.replace(tzinfo=None)
-
-    Clock.instant = Clock(2026, 9, 27, 12, tzinfo=datetime.timezone.utc)
-    from supervisor import schedule_time
-
-    clock_module = SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
-    for module in (queue_schedules, occurrence, schedule_time):
-        monkeypatch.setattr(module, "datetime", clock_module)
-    # The consumed one-shot GC measures age against the real clock; without this the fixed
-    # instant above ages past the retention window and a just-completed row is pruned.
-    from ouroboros import retention
-
-    real_cutoff = retention.age_cutoff
-    monkeypatch.setattr(retention, "age_cutoff", lambda days, now=None: real_cutoff(
-        days, Clock.instant.timestamp() if now is None else now))
-    return Clock
 
 
 def _refused(q, monkeypatch, *, cron=False):  # noqa: F811

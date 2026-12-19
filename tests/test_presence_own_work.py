@@ -13,12 +13,11 @@ import types
 import pytest
 
 from ouroboros.presence_authority import PresenceAuthorityError, presence_ceiling_from_payload, presence_ceiling_payload
-from tests.frozen_presence_authority import build_presence_capability_ceiling
+from tests._presence_authority_fixtures import _ceiling
 from tests.frozen_presence_capabilities import PresenceToolTarget
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.utils import append_jsonl, atomic_write_json
-from tests.test_presence_authority import _resolution
 from tests._store_shared import unavailable_store
 
 BINDING = "a" * 32
@@ -41,13 +40,6 @@ def _work(root, task_id, status, *, binding=BINDING, key=HERE, **fields):
     metadata = {"presence": _presence(binding, key)} if binding else {}
     fields.setdefault("delegation_role", "root")
     write_task_result(root, task_id, status, metadata=metadata, description=f"goal of {task_id}", **fields)
-
-
-def _ceiling(*targets):
-    return build_presence_capability_ceiling(
-        skill_name="community-helper", skill_content_hash="c" * 64,
-        state_fingerprint="d" * 64, resolution=_resolution(*targets),
-    )
 
 
 def _registry(root, ceiling=None, *, binding=BINDING, key=HERE, task_id="presence-turn-1"):

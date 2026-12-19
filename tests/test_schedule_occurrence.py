@@ -12,24 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.task_results import list_task_results, load_task_result, write_task_result
+from tests._schedule_inputs import _clock, _gateway, _owner_root, _project, _write, q as _q
 from tests._store_shared import delete_result, unreadable_result
 
 
-@pytest.fixture
-def q(tmp_path, monkeypatch):
-    from supervisor import queue, state, workers
-
-    root = tmp_path / "data"  # project folders live beside, never inside, the data root
-    root.mkdir()
-    state.init(root)
-    state.save_state({"owner_chat_id": 1})
-    queue.init(root)
-    pending: list = []
-    queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(workers, "REPO_DIR", tmp_path / "repo")
-    (tmp_path / "repo").mkdir()
-    monkeypatch.setattr("ouroboros.config.get_bg_wakeup_min_sec", lambda: 0)  # waits end at once here
-    return SimpleNamespace(queue=queue, pending=pending, root=root)
+q = _q
 
 
 def _row(q, schedule_id="s1", *, intent=None, cron=False, project_id="", chat_id=42, metadata=None, **extra):
@@ -54,12 +41,6 @@ def _row(q, schedule_id="s1", *, intent=None, cron=False, project_id="", chat_id
 
 def _rows(q):
     return {row["id"]: row for row in q.queue.list_scheduled_tasks(q.root)["tasks"]}
-
-
-def _project(q, pid="proj", folder=None):
-    from ouroboros.projects_registry import create_project
-
-    return create_project(q.root, pid, name="Room", working_dir=str(folder or ""))
 
 
 _PUBLISHED_AT = "2026-08-01T06:00:00+00:00"
@@ -447,11 +428,13 @@ def test_only_an_owner_door_row_takes_that_doors_rule(q, tmp_path, case):
                 assert q.queue.mutate_scheduled_task(action, sid, reason="owner", actor="owner:gateway",
                                                      writer_kind="owner")["ok"]
         elif case == "lost_source_replaced":
-            from tests.test_schedule_transition_repair import _api
-
-            # The owner's door replaces the whole template: only the follow-up's own id still says what it is.
-            _api(q, {"id": sid, "name": "Ledger", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00Z"},
-                     "task": {"type": "task", "text": "Ledger", "chat_id": 1}})
+            # A replacement drops the template stamp. The retained lookup alone proves no resource.
+            with _gateway(q.root) as client:
+                response = client.post("/api/schedules", json={
+                    "id": sid, "name": "Ledger", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00Z"},
+                    "task": {"type": "task", "text": "Ledger", "chat_id": 1},
+                })
+            assert response.status_code == 200 and response.json()["ok"], response.text
             assert "source" not in str(_rows(q)[sid]["task"].get("metadata"))
     else:
         sid = "skill-weekly-report" if case == "skill_id" else "a1b2c3d4"
@@ -473,6 +456,101 @@ def test_only_an_owner_door_row_takes_that_doors_rule(q, tmp_path, case):
         return
     assert q.pending == [] and _rows(q)[sid]["hold"]["reason"] == "resource_intent_unknown"
     assert "resource_intent" not in str(_rows(q)[sid].get("task"))
+
+
+@pytest.mark.parametrize("door", ["tool", "post", "post-hidden", "python"])
+def test_edit_of_a_followup_with_lost_source_recovers_only_its_proven_folder(q, tmp_path, monkeypatch, door):
+    import datetime
+    import json
+
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.owner_pause import install_fence
+    from ouroboros.owner_words import SCHEDULE_TEXT, scheduled_text_items
+    from ouroboros.tools.followup import _manage_schedules
+
+    clock = _clock(monkeypatch)
+    folder = tmp_path / "origin-folder"
+    folder.mkdir()
+    origin = "origin1"
+    row = _followup_v744(q, origin=origin)
+    write_task_result(q.root, origin, "running", root_task_id=origin,
+                      workspace_root=str(folder.resolve()), workspace_mode="external")
+    stop = request_cancel(q.root, origin, source="http_single", reason="Stop the origin", requested_by="owner")
+    _, paused = install_fence(q.root, origin, request_id="pause-origin")
+    assert stop["followup_stop"]["control_id"] and paused
+    due = clock.instant + datetime.timedelta(minutes=5)
+    chat_id, objective = row["task"]["chat_id"], row["task"]["text"]
+    if door == "tool":
+        reply = json.loads(_manage_schedules(_owner_root(tmp_path), action="update", schedule_id=row["id"],
+                                            reason="Retime the digest", run_at=due.isoformat()))
+        assert reply["ok"] and "trigger" in reply["changed_fields"], reply
+    elif door == "python":
+        row["origin_task_id"] = row["task"]["metadata"].pop("origin_task_id")
+        _write(q.root, [row])
+        saved = q.queue.upsert_scheduled_task({**row, "origin_task_id": "stale-origin",
+            "retarget_recovered_resource": True, "trigger": {"type": "once", "run_at": due.isoformat()}},
+            drive_root=q.root)
+        assert saved["origin_task_id"] == origin and "retarget_recovered_resource" not in saved
+    else:
+        with _gateway(q.root) as client:
+            listing = client.get("/api/schedules")
+            assert listing.status_code == 200, listing.text
+            [shown] = listing.json()["tasks"]
+            # Echo the old description, not the reserved source metadata.
+            template = {key: shown["task"][key] for key in ("type", "text", "description", "chat_id")}
+            assert template["description"] == objective
+            if door == "post-hidden":
+                chat_id = 0
+                template["chat_id"] = chat_id
+            else:
+                objective = template["text"] = "Check the reconciled ledger"
+
+            def save_at(instant):
+                response = client.post("/api/schedules", json={
+                    "id": row["id"], "name": row["name"], "trigger": {"type": "once", "run_at": instant.isoformat()},
+                    "task": template,
+                })
+                assert response.status_code == 200 and response.json()["ok"], response.text
+
+            save_at(due)
+            if door == "post":
+                supplier_at = _rows(q)[row["id"]]["task"]["metadata"]["objective_author"]["at"]
+                monkeypatch.setattr("supervisor.schedule_lifecycle.utc_now_iso", lambda: clock.instant.isoformat())
+                save_at(due)  # retry with the same old description and the same new assignment
+            if door == "post-hidden":
+                assert _rows(q)[row["id"]]["task"]["chat_id"] == 0
+                template.pop("chat_id")  # the second edit never chooses another destination
+                save_at(due + datetime.timedelta(minutes=5))
+                clock.instant = due  # the first firing point must no longer admit work
+                due += datetime.timedelta(minutes=5)
+        assert "source" not in (_rows(q)[row["id"]]["task"].get("metadata") or {})
+    q.queue.check_scheduled_tasks()
+    assert not q.pending
+    clock.instant = due
+    q.queue.check_scheduled_tasks()
+    assert len(q.pending) == 1, _rows(q)[row["id"]]
+    [admitted] = q.pending
+    result = load_task_result(q.root, admitted["id"])
+    receipt = result["schedule_admission"]
+    assert (receipt["status"], receipt["due_at"], result["chat_id"]) == ("accepted", due.isoformat(), chat_id)
+    for task in (admitted, receipt["task"]):
+        meta = task["metadata"]
+        assert task["workspace_root"] == str(folder.resolve()) and task["chat_id"] == chat_id
+        assert meta["resource_intent"]["recovered_from"] == origin
+        assert not meta.get("origin_task_id") and not meta.get("origin_root_task_id")
+        assert (meta.get("billing_group") or {}).get("billing_group_id", task["id"]) == task["id"]
+        assert not any((meta.get("followup_origin") or {}).values())
+        assert (meta.get("objective_author") or {}).get("task_id") != origin
+    frozen = receipt["task"]
+    [item] = scheduled_text_items(frozen["metadata"], frozen["task_contract"])
+    assert (item["source"], item["schedule_id"], item["field"], item["content"]) == (
+        SCHEDULE_TEXT, row["id"], "objective", objective)
+    assert "supplier_task_id" not in item
+    if door == "post":
+        assert supplier_at
+        assert (item["supplier"], item["supplied_at"]) == ("schedule_api", supplier_at)
+        for published in (admitted, frozen, result):
+            assert (published.get("objective"), published["description"]) == (objective, row["task"]["description"])
 
 
 def test_a_spent_published_one_shot_never_fires_again(q):

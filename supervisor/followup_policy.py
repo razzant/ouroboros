@@ -32,8 +32,9 @@ from supervisor.cancel_publication import PEER_CANCEL_SOURCE
 STOP_SOURCES = frozenset({"http_single", "http_cascade", "http_graceful",
                           "owner", "owner_stop", "agent_tool", "owner_restart",
                           PEER_CANCEL_SOURCE})  # a linked Ouroboros's cancel of its letter (gateway/peer_letters_api)
+# The legacy top-level origin can recover a resource, but it never proves a relationship.
 HOST_FIELDS = ("followup_origin", "followup_relation", "followup_hold",
-               "followup_released", "followup_wait")
+               "followup_released", "followup_wait", "origin_task_id", "retarget_recovered_resource")
 _CONTROL_DEPTH = threading.local()
 
 
@@ -92,8 +93,61 @@ def origin_of(record):
     if record.get("source") == "task_followup":
         meta = (record.get("task") or {}).get("metadata") or {}
         task_id = str(meta.get("origin_task_id") or "")
-        return {"task_id": task_id, "root_task_id": str(meta.get("origin_root_task_id") or task_id)}
+        lifted_root = origin.get("root_task_id") if isinstance(origin, dict) else None
+        return {"task_id": task_id, "root_task_id": str(meta.get("origin_root_task_id") or task_id or lifted_root or "")}
     return {}
+
+
+def _lost_source_resource_origin(record):
+    # The old Activity toggle stripped the producer stamp. Keep the resource lookup,
+    # never a new grant or a guess from the schedule name.
+    if (record.get("source") or not legacy_unrecorded(record)
+            or any(record.get(key) for key in ("followup_origin", "skill", "continuation_of"))):
+        return None
+    return ((record.get("task") or {}).get("metadata") or {}).get("origin_task_id") or record.get("origin_task_id")
+
+
+def followup_definition(record):
+    """A follow-up template, including a legacy row whose source remains lookup-only."""
+    return record.get("source") == "task_followup" or bool(_lost_source_resource_origin(record))
+
+
+def preserve_followup_origin(current, incoming):
+    """Lift stored lineage before template cleanup, without granting a lost source authority."""
+    if current.get("source") == "task_followup":
+        canonical = current.get("followup_origin")
+        canonical = canonical if isinstance(canonical, dict) else {}
+        if not canonical.get("task_id") and any((origin := origin_of(current)).values()):
+            incoming["followup_origin"] = {**canonical, **{key: value for key, value in origin.items() if value}}
+    elif origin := _lost_source_resource_origin(current):
+        incoming["origin_task_id"] = origin
+
+
+def _resource_origin_id(record):
+    """The producer lookup. A chat address alone says nothing about a resource."""
+    template = record.get("task") if isinstance(record.get("task"), dict) else {}
+    origin = record.get("followup_origin")
+    return str((origin.get("task_id") if isinstance(origin, dict) else None) or
+               (template.get("metadata") or {}).get("origin_task_id") or record.get("origin_task_id") or "")
+
+
+def recover_resource_intent(root, record, *, for_edit=False):
+    """Read one addressed producer, off-lock, for its positive workspace facts."""
+    from ouroboros.schedule_contract import recorded_resource_intent
+    from ouroboros.task_results import load_task_result
+
+    if not (origin := _resource_origin_id(record)):
+        return None
+    try:
+        result = load_task_result(root, origin, strict=True)
+    except Exception as exc:
+        if for_edit:
+            from supervisor.queue_schedules import ScheduleRefused
+
+            raise ScheduleRefused("origin_unavailable", "Cannot verify the previous Project; retry the edit.") from exc
+        return None  # firing records the existing resource_intent_unknown hold
+    intent = recorded_resource_intent(result) if result else None
+    return {**intent, "recovered_from": origin} if intent else None
 
 
 def resolve_relation(root, origin, kind, *, declared_by):
@@ -521,11 +575,13 @@ def bind_task(root, task, record):
 
     meta = task.setdefault("metadata", {})
     origin = origin_of(record)
-    if origin:
-        meta.update(origin_task_id=origin["task_id"], origin_root_task_id=origin["root_task_id"])
+    if root_id := origin.get("root_task_id"):
+        meta["origin_root_task_id"] = root_id  # room admission can use a known root without a known supplier
+    if task_id := origin.get("task_id"):
+        meta["origin_task_id"] = task_id
         # The task's own record of who supplied its text stands (a later Schedules API edit, an accepted
         # occurrence's frozen author); only a template that recorded none is the follow-up's task's.
-        meta.setdefault("objective_author", {"kind": "task", "task_id": origin["task_id"]})
+        meta.setdefault("objective_author", {"kind": "task", "task_id": task_id})
     meta["followup_origin"] = origin
     meta["followup_relation"] = copy.deepcopy(record.get("followup_relation") or {"kind": relation_kind(record)})
     if relation_kind(record) != "related":
@@ -535,16 +591,15 @@ def bind_task(root, task, record):
         meta["billing_group"] = task_binding(root, record)
     except BillingAuthorityUnavailable as exc:
         raise ValueError("followup_billing_authority_unavailable") from exc
-    relation = record["followup_relation"]
-    dates = [parse_deadline_ts(raw) for raw in (relation.get("deadline_at"), task.get("deadline_at"),
-             (task.get("task_contract") or {}).get("deadline_at")) if raw]
+    contracts = _contract_copies(task)
+    dates = [parse_deadline_ts(raw) for source in (record["followup_relation"], task, meta, *contracts)
+             if (raw := source.get("deadline_at"))]
     if any(date is None for date in dates):
         raise ValueError("followup_deadline_unavailable")
     if dates:
         task["deadline_at"] = meta["deadline_at"] = min(dates).isoformat()
-        if task.get("task_contract"):
-            task["task_contract"]["deadline_at"] = task["deadline_at"]
-            meta["task_contract"] = copy.deepcopy(task["task_contract"])
+        for contract in contracts:  # build_task_contract still owns merging the two carriers
+            contract["deadline_at"] = task["deadline_at"]
 
 
 def normalize_template(record):
@@ -553,10 +608,257 @@ def normalize_template(record):
     template = copy.deepcopy(record.get("task") or {})
     for key in RESERVED_TEMPLATE_FIELDS:
         template.pop(key, None)
-    metadata = template.get("metadata") or {}
-    template["metadata"] = {k: v for k, v in metadata.items()  # only the host writer's origin declares own work
-                            if k not in RESERVED_TEMPLATE_FIELDS and k != "own_declared"}
+    template["metadata"] = _template_metadata(template)
     return template
+
+
+def _template_metadata(template):
+    from ouroboros.schedule_contract import RESERVED_TEMPLATE_FIELDS
+
+    return {k: v for k, v in (template.get("metadata") or {}).items()  # only the host writer's origin declares own work
+            if k not in RESERVED_TEMPLATE_FIELDS and k != "own_declared"}
+
+
+def _contract_copies(template):
+    return [contract for part in (template, template.get("metadata") or {})
+            if isinstance(contract := part.get("task_contract"), dict)]
+
+
+def _acts_for_place(record):
+    """Use the same admitted metadata carrier as the occurrence's workspace selection."""
+    from ouroboros.dialogue_provenance import presence_metadata_binding
+    from ouroboros.schedule_contract import without_place_carrier
+
+    metadata = _template_metadata(record.get("task") or {})
+    return presence_metadata_binding(without_place_carrier(record, metadata)) is not None
+
+
+def _has_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def schedule_opening_text(record, template, *, skip_blank=False):
+    """Resolve the same fallback at save and admission; follow-ups disregard whitespace-only text."""
+    values = (template.get("text"), template.get("description"), record.get("description"), record.get("name"))
+    return next((str(value) for value in values if value and (not skip_blank or str(value).strip())), "Scheduled task")
+
+
+def _contract_text(template, field):
+    return next((contract[field] for contract in _contract_copies(template) if field in contract), None)
+
+
+def refresh_assignment_text(record, *, replaced=None):
+    """Reconcile public text with contract copies; report removal of legacy context held only as a fallback."""
+    template = record["task"]
+    previous = (replaced.get("task") or {}) if replaced is not None else None
+    copies = _contract_copies(template)
+    text = template.get("text")
+    if previous is not None and not _has_text(text):
+        fallback = schedule_opening_text(record, template, skip_blank=True)
+        if _has_text(previous.get("text")) or fallback != schedule_opening_text(replaced, previous, skip_blank=True):
+            template["text"] = text = fallback
+        else:
+            # The same fallback is a retime, even if the editor spells a blank differently.
+            template.pop("text", None)
+            if "text" in previous:
+                template["text"] = previous["text"]
+            old_objective = _contract_text(previous, "objective")
+            if _contract_text(template, "objective") != old_objective:
+                if old_objective is not None:
+                    if not copies:
+                        template["task_contract"] = {}
+                        copies = [template["task_contract"]]
+                    copies[0]["objective"] = old_objective
+                else:
+                    for contract in copies:
+                        contract.pop("objective", None)
+    if _has_text(text):
+        for contract in copies:
+            if "objective" in contract:
+                contract["objective"] = text
+        if template.get("description") and template["description"] != text and not any(
+                "objective" in contract for contract in copies):
+            # Admission defaults to description before text. Preserve the label beside the assignment.
+            contract = copies[0] if copies else template.get("task_contract")
+            if not isinstance(contract, dict):
+                template["task_contract"] = contract = {}
+            contract["objective"] = text
+    context = template.get("context")
+    if previous is not None and context is None and ("context" in template or previous.get("context") is not None
+                                                     or (_has_text(text) and text != previous.get("text"))):
+        # Empty is a real public value: it also masks the metadata fallback at admission.
+        template["context"] = context = ""
+    if context is not None:
+        for contract in copies:
+            if "context" in contract:
+                contract["context"] = context
+    if previous is not None and context == "" and previous.get("context") is None:
+        # The earlier assignment may have had context without a public context field.
+        old = _contract_text(previous, "context")
+        return bool(old if old is not None else (previous.get("metadata") or {}).get("context"))
+    return False
+
+
+def retarget_room_intent(intent, project):
+    """Apply a chosen Project to a proved room-relative resource."""
+    from ouroboros.schedule_contract import owner_door_intent
+
+    if not isinstance(project, str):
+        return intent
+    project = project.strip()
+    kind = intent.get("kind")
+    if kind == "room_default" and intent.get("project_id"):
+        target = owner_door_intent(project)
+    elif kind == "explicit_none":
+        target = {"project_id": project} if project else {}
+    else:
+        return intent  # fixed resource (or an incomplete room intent)
+    return {**{key: value for key, value in intent.items() if key != "project_id"}, **target}
+
+
+def _replacement_prior_project(record, recovered=None):
+    """Compare the saved selection or resource intent; firing reads dynamic lineage separately."""
+    from ouroboros.project_admission import task_project_membership
+    from ouroboros.schedule_contract import without_place_carrier
+
+    saved = record.get("task") or {}
+    project = str(saved.get("project_id") or "").strip()
+    if project or record.get("retarget_recovered_resource") is True:
+        return project  # an explicit selection after a recorded move, including Main
+    metadata = without_place_carrier(record, _template_metadata(saved))
+    if recovered is not None:
+        metadata = {**metadata, "resource_intent": recovered}
+    return task_project_membership(None, {"metadata": metadata}, bindings_snapshot={})[0]
+
+
+def _replacement_origin_to_read(record, template):
+    """Only addressed follow-ups with unresolved resource intent need an off-lock producer read."""
+    if (not record or not followup_definition(record) or not isinstance(template.get("project_id"), str)
+            or record.get("retarget_recovered_resource") is True or _acts_for_place(record)
+            or record.get("kind") in {"note", "notify"}):
+        return ""
+    stored = ((record.get("task") or {}).get("metadata") or {}).get("resource_intent")
+    if (isinstance(stored, dict) and stored.get("kind")) or _replacement_prior_project(record):
+        return ""
+    return _resource_origin_id(record)
+
+
+@contextmanager
+def replacement_transaction(root, schedule_id, template):
+    """If comparison needs a legacy origin, read it off-lock. Never apply it to a different row."""
+    from supervisor.queue_schedules import ScheduleRefused, load_schedule_store, schedule_table_transaction
+
+    observed = recovered = None
+    while True:
+        with schedule_table_transaction(root):
+            data = load_schedule_store(root)
+            tasks = list(data.get("tasks") or [])
+            current = next((row for row in tasks if str(row.get("id") or "") == schedule_id), None)
+            if observed is not None and current != observed:
+                raise ScheduleRefused("schedule_changed", "Schedule changed during the edit; read it again.")
+            if observed is not None or not _replacement_origin_to_read(current, template):
+                yield data, tasks, current, recovered
+                return
+        observed = current
+        recovered = recover_resource_intent(root, observed, for_edit=True)
+
+
+def _narrow_replaced_resources(saved, template):
+    """Keep saved resource facts; a public edit can only add denials to them."""
+    from ouroboros.contracts.task_contract import normalize_allowed_resources
+
+    resources, denied = {}, set()
+    for source in (saved, saved.get("metadata") or {}, *reversed(_contract_copies(saved))):
+        values = normalize_allowed_resources(source.get("allowed_resources"))
+        resources.update(values)
+        denied.update(key for key, value in values.items() if value is False)
+    for source in (template, template["metadata"]):
+        values = normalize_allowed_resources(source.pop("allowed_resources", None))
+        denied.update(key for key, value in values.items() if value is False)
+    # The registry reads the canonical key before its aliases; no saved grant can shadow a denial.
+    if denied.intersection(("allow_network", "internet", "external_network")):
+        denied.add("network")
+    if "allow_web" in denied:
+        denied.add("web")
+    resources.update(dict.fromkeys(sorted(denied), False))
+    if resources:
+        # The registry can prefer the nested contract before admission reconciles the copies.
+        for carrier in _contract_copies(template) or [template["metadata"]]:
+            carrier["allowed_resources"] = copy.deepcopy(resources)
+
+
+def preserve_replaced_template_facts(current, incoming, *, recovered=None):
+    """Keep host facts on full saves; report discarded copies and a cleared legacy context."""
+    from ouroboros.peer_letters import letter_origin
+    from ouroboros.schedule_contract import PLACE_CARRIER_FIELDS, task_followup_row
+
+    saved = (current or {}).get("task") or {}
+    kept = saved.get("metadata") or {}
+    template = incoming["task"]
+    metadata = template["metadata"]
+    keys = ("owner_corpus", *(PLACE_CARRIER_FIELDS if task_followup_row(current) else ()))
+    if current and relation_kind(current) == "related" and letter_origin(current.get("writer_origin")) is not None:
+        keys += ("root_cost_ceiling_usd",)  # a letter's producer cap survives a replacement
+    if current is not None and "writer_origin" not in current:
+        # An older row can record its execution origin without an assignment author.
+        keys += ("initiator", "usage_category", "consciousness_autonomy")
+    ignored = []
+    followup = current is not None and followup_definition(current)
+    intent = kept.get("resource_intent")
+    retain_contracts = False
+    if followup:
+        acts_for_place = _acts_for_place(current)
+        project = template.get("project_id")  # null is omitted; an empty string is a choice
+        project_changed = isinstance(project, str) and project.strip() != _replacement_prior_project(current, recovered)
+        resource_keys = ("resource_intent",)
+        if current.get("source") == "task_followup":
+            resource_keys += ("source",)
+        elif "source" in metadata:
+            metadata.pop("source")  # a lookup alone does not prove the producer
+            ignored.append("task.metadata.source")
+        retain_contracts = acts_for_place or any(contract.get("capability_ceiling") is not None
+                                                 for contract in _contract_copies(saved))
+        if retain_contracts:
+            # Admission reads both contract carriers; keep even the absence of either.
+            if "task_contract" in template:
+                ignored.append("task.task_contract")
+            if "task_contract" in saved:
+                template["task_contract"] = copy.deepcopy(saved["task_contract"])
+            else:
+                template.pop("task_contract", None)
+            resource_keys += ("task_contract",)
+        else:
+            from ouroboros.presence_authority import presence_ceiling_from_payload
+            from supervisor.queue_schedules import ScheduleRefused
+
+            for contract in _contract_copies(template):
+                if (ceiling := contract.get("capability_ceiling")) is not None:
+                    try:
+                        presence_ceiling_from_payload(ceiling)
+                    except (ValueError, TypeError) as exc:
+                        raise ScheduleRefused("invalid_template", f"Invalid schedule capability_ceiling: {exc}") from exc
+        ignored.extend(f"task.metadata.{key}" for key in resource_keys if key in metadata)
+        keys += resource_keys
+        for key in ("project_id", "chat_id"):
+            if template.get(key) is None:
+                template.pop(key, None)
+                if key in saved and (key == "project_id" or not project_changed):
+                    template[key] = saved[key]
+        if project_changed and not acts_for_place and current.get("kind") not in {"note", "notify"}:
+            kind = intent.get("kind") if isinstance(intent, dict) else None
+            if kind in ("room_default", "explicit_none") or (not kind and _resource_origin_id(current)):
+                # Keep the producer intent across moves through Main; apply it to the chosen room at firing.
+                incoming["retarget_recovered_resource"] = True
+    for key in keys:
+        if key in kept:
+            metadata[key] = copy.deepcopy(kept[key])
+        else:
+            metadata.pop(key, None)
+    if retain_contracts:
+        _narrow_replaced_resources(saved, template)
+    cleared_context = (followup and incoming.get("kind") not in {"note", "notify"}
+                       and refresh_assignment_text(incoming, replaced=current))
+    return ignored, cleared_context
 
 
 def task_binding(root, record):

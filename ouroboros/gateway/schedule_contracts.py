@@ -34,10 +34,9 @@ class ScheduleUpsertResponse(TypedDict):
     """POST /api/schedules. ``schedule`` is the STORED row plus an ``audit``
     field (``recorded``/``incomplete``); ``ok`` follows it, so a change whose
     audit outcome record was lost does not read as a clean success.
-    ``ignored_fields`` names the host facts the request carried (``task.metadata.<key>``:
-    who supplied each text, the words a run carried) that the door set aside: the
-    write keeps the current row's, so a GET's row posted back stays valid. The
-    response adds the stored assignment's ``author``, not the editor's."""
+    ``ignored_fields`` names discarded host-fact copies as ``task.metadata.<key>``
+    or ``task.task_contract``. Reserved keys still refuse. The response names
+    the assignment's recorded ``author``, not the editor."""
 
     ok: bool
     schedule: Dict[str, Any]
