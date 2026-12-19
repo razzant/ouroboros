@@ -12,7 +12,8 @@ from ouroboros.tool_call_log import _ACTIVE_CALL
 from ouroboros.tools import chronicle
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read
 from ouroboros.tools.registry import ToolContext
-from tests import _dialogue, _memory_inventory_shared as shared
+from tests import _dialogue
+from tests import _memory_inventory_shared as shared
 from tests._dialogue import resume_import_behind_live_rows
 
 _ROOM = '1'

@@ -754,8 +754,8 @@ def test_rows_an_old_record_misses_between_its_bounds_are_read_at_its_recorded_p
     assert reads == {"bounded": ["1"], "recovered": [("1", (span[0], span[1] + 1))]}
     lines = [line for line in listed(text) if line.startswith("- sealed rows of room:1")]
     assert [_follow(ctx, line) for line in lines] == [[addr(rows[1])], [addr(rows[3])]]  # row 2 stands between
-    for calls in reads.values():
-        calls.clear()
+    for seen in reads.values():
+        seen.clear()
     assert "(room:1 1 recorded, 1 found, 0 missing)" in members(ctx, node_id=healthy).split("\n")[0]
     assert reads == {"bounded": ["1"], "recovered": []}
 
