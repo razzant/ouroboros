@@ -30,7 +30,7 @@ from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
-from ouroboros import chat_uploads
+from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
     DELIVERY_VERSION, PresenceDeliveryRecorder,
@@ -1520,6 +1520,7 @@ def create_host_service_app(
     presence_runner: Optional[Callable[..., Any]] = None,
     managed_queue: bool = False,
 ) -> Starlette:
+    starlette_backport.enable()  # before its routes compile (Python 3.10's Starlette 1.6.0)
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
     from ouroboros.gateway.host_project_notice import api_project_notice

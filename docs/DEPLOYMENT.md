@@ -203,6 +203,12 @@ Dashboard → Updates keeps Pillow 12.3 and filelock 3.32.2 without those fixes.
 Plain pip installs on 3.10 have no new filelock requirement. Only a new
 application package or image changes the interpreter.
 
+On Python 3.11+ the runtime lock installs Starlette 1.11.1. On 3.10, Update
+keeps Starlette 1.6.0 and delivers the multipart decoding and route matching
+fixes in `ouroboros/starlette_backport.py`. They apply in memory at server
+startup, only to 1.6.0. If your deployment manages dependencies, install the
+updated `requirements-runtime.lock` in the serving environment before restart.
+
 On Unix, keep the Hugging Face model cache (normally `~/.cache/huggingface/hub`;
 overridable with `HF_HOME` or `HF_HUB_CACHE`) in a directory other accounts cannot
 modify. With the old lock library, a cache writable by other users can allow
