@@ -427,6 +427,8 @@ function syncNavigationState() {
     }
     lastScene = scene;
     document.body.classList.toggle('nav-drawer-open', drawerOpen);
+    // Main and its Project layers share the chat page. Page overlays sit outside either room's DOM.
+    document.body.classList.toggle('chat-page-active', scene.page === 'chat');
     primarySidebar?.classList.toggle('open', drawerOpen);
     document.querySelectorAll('[data-mobile-nav-toggle]').forEach((button) => {
         button.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');

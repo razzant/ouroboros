@@ -9,6 +9,7 @@ import { appendDelegatedItem, heldDelegatedRuns, reconcileDelegatedItems } from 
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
@@ -64,6 +65,18 @@ export function createHistoryControls(messagesDiv, {
     // The room's other notices (the archive's restore, Main's Panic list) keep the same rules: `owed`, `announce`, `hide`.
     const extra = [archive, ...others].filter(Boolean);
     const hideNotice = () => { for (const ep of Object.values(episodes)) { ep.notice?.dispose?.(); ep.notice = null; } extra.forEach(x => x.hide?.()); };
+    // Protect the action and warnings, not the row's empty space or the passive Beginning marker.
+    const guards = new Map();
+    function guardEdge(explanation, gap) {
+        // The archive can add its own button beside Retry.
+        const parts = [...root.children].filter(part => part.localName === 'button'
+            || (part === note && explanation) || (part === gapNote && gap));
+        for (const part of parts) if (!guards.has(part)) guards.set(part, noticesBelow(part, { flow: true }));
+        for (const [part, release] of guards) if (!parts.includes(part)) {
+            guards.delete(part);
+            release();
+        }
+    }
     const settle = (ep, open) => { if (!open) { ep.notice?.dispose?.(); ep.told = false; ep.notice = null; } ep.open = open; };
     function showNotice() {
         const owed = Object.entries(episodes).filter(([, ep]) => ep.open && !ep.told);
@@ -75,7 +88,7 @@ export function createHistoryControls(messagesDiv, {
         olderButton: button,
         showNotice,
         hideNotice,
-        destroy() { hideNotice(); archive?.dispose(); },
+        destroy() { hideNotice(); guards.forEach(release => release()); guards.clear(); archive?.dispose(); },
         // Only an EMPTY feed (or a failure already on screen) gets the loading state: an ordinary refresh never puts
         // chrome over a painted transcript; a migrating store read again is still `waiting` for its publication.
         beginRecent() {
@@ -128,6 +141,7 @@ export function createHistoryControls(messagesDiv, {
             }
             if (hydrating) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
             if ((snapshot.initialized || error || hydrating) && !root.isConnected) messagesDiv.prepend(root);
+            if (root.isConnected) guardEdge(edgeText && (failed || approximate || migrating || archiveNote || incomplete), separateGap);
             root.classList.toggle('has-gaps', !migrating && (incomplete || Boolean(error)));
             // For ↓, each read of the present by its own error, whichever note heads the edge: `failed`, one it retries where
             // the reader is (the room's newest, or the pager's `latest`); else `waiting`, one the migrating store refused.

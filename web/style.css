@@ -14382,6 +14382,11 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] {
     --tg-row-end: 102px;
 }
 html[data-telegram-fullscreen="active"][data-layout="stack"][data-telegram-back="close"] { --tg-row-start: 124px; }
+/* In a room there is no second header below Telegram's row. Leave its finger reach clear even if Telegram reports a
+   short row. The drawer and section pages keep the ordinary reserve; toast.js can still place the stack below a sheet. */
+html[data-telegram-fullscreen="active"][data-layout="stack"] body.chat-page-active:not(.nav-drawer-open) > #toast-stack {
+    --toast-top: calc(var(--tg-row-top) + max(var(--tg-row-h), var(--touch-target-min)) + var(--space-2));
+}
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) {
     --control-h-float: 30px;
     box-sizing: border-box;

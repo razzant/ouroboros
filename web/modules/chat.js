@@ -8,7 +8,7 @@ import { createRoomHeader, roomBarHtml } from './chat_header.js';
 import { createChatStatus, paintLatestButton, refreshLatestLabels } from './chat_status.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
 import { pageLabel } from './pages.js';
-import { showToast } from './toast.js';
+import { placeNoticesSoon, showToast } from './toast.js';
 import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
 import { appendProjectRow, openAnswerAt, PROJECT_ROW_TYPES, refreshProjectAnswerFold, resayProjectAnswerChrome } from './project_answer.js';
@@ -2546,11 +2546,11 @@ export function createChatInstance({
         const changes = [];
         const setProperty = (name, value, el = page) => el.style.getPropertyValue(name) !== value && (changes.push([el, name, value]), true);
         const shortMoved = syncShortRoom(page);
-        let chromeMoved = false;
+        let barMoved = false, chromeMoved = false;
         if (pageHeader) {
             // The bar's own height: what floats under it hangs there, and the transcript clears it.
             const bar = pageHeader.offsetHeight;
-            setProperty('--chat-header-bar', `${bar}px`);
+            barMoved = setProperty('--chat-header-bar', `${bar}px`);
             setProperty('--chat-header-reserve', `${Math.max(56, bar)}px`);
         }
         if (inputArea) {
@@ -2568,7 +2568,12 @@ export function createChatInstance({
         const laneMoved = setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
         if (changes.length || shortMoved && composer) {
-            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); if (laneMoved) composer?.fit(); };
+            const write = () => {
+                for (const [el, name, value] of changes) el.style.setProperty(name, value);
+                // Search can move with the bar without changing its own size.
+                if (barMoved) placeNoticesSoon();
+                if (laneMoved) composer?.fit();
+            };
             const apply = preserveStickiness ? () => withStableViewport(write) : write;
             if ((chromeMoved || shortMoved) && composer) composer.remeasureInput(apply);
             else apply();
@@ -2585,18 +2590,19 @@ export function createChatInstance({
         reading.reflow(updateMessagesPadding);
     }
 
+    let reflowQueued = false;
+    function scheduleReflow() {
+        if (reflowQueued) return;
+        reflowQueued = true;
+        requestAnimationFrame(() => {
+            reflowQueued = false;
+            reflowViewport();
+        });
+    }
+
     function installChatResizeObservers() {
         if (typeof ResizeObserver !== 'function') return;
-        let queued = false;
-        const schedule = () => {
-            if (queued) return;
-            queued = true;
-            requestAnimationFrame(() => {
-                queued = false;
-                reflowViewport();
-            });
-        };
-        chatResizeObserver = new ResizeObserver(schedule);
+        chatResizeObserver = new ResizeObserver(scheduleReflow);
         chatResizeObserver.observe(messagesDiv);
         if (pageHeader) chatResizeObserver.observe(pageHeader);
         if (inputArea) chatResizeObserver.observe(inputArea);
@@ -2605,7 +2611,7 @@ export function createChatInstance({
     const syncComposerReserve = () => updateMessagesPadding();
     inputArea?.addEventListener('ouro:composer-reserve', syncComposerReserve);
     installChatResizeObservers();
-    const unwatchEdges = watchRoomEdges(window, () => placeRoomEdges(pageHeader, inputArea), () => refreshLatestLabels(scrollBottomBtn));
+    const unwatchEdges = watchRoomEdges(window, () => placeRoomEdges(pageHeader, inputArea), () => refreshLatestLabels(scrollBottomBtn), scheduleReflow);
 
     // Open Project room's feed holds the keys (app.js focusProjectRoom), focus drawn as two corners
     // (style.css): a pointer in panel quiets them; any key restores them (Back to reading from the

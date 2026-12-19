@@ -26,6 +26,7 @@ import { patchRows, rowFrom, writeText } from './kept_rows.js';
 import { controlIcon } from './page_icons.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { statusMarkHtml } from './status_mark.js';
+import { noticesBelow } from './toast.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 
@@ -590,7 +591,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     const painted = new Set();  // the cards holding something this module drew
     const notes = new Map();  // invocation -> last press facts (said again in the current language)
     let computers = computersOf(latest?.());  // a mounting room paints with the computers' labels at once
-    let banner = null;
+    let banner = null, releaseBanner = null;
     let destroyed = false;
     const label = (name) => (computers?.engines || []).find((entry) => entry.name === name)?.label || name;
     const computerLabelOf = (place) => (elsewhere(place) ? label(place) : tx('another computer'));
@@ -688,6 +689,13 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         if (entries.length || anyElsewhere) painted.add(record); else painted.delete(record);
     }
 
+    function removeBanner() {
+        banner?.remove();
+        banner = null;
+        releaseBanner?.();
+        releaseBanner = null;
+    }
+
     function paintBanner(shown) {
         const host = page.querySelector('.chat-page-note') || page.querySelector('.chat-panel-statusbar');
         const silent = new Map();  // computer -> its sessions shown here that do not answer
@@ -700,13 +708,14 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             // A pending Emergency Stop adds its lines to what is known owed, never in place of it.
             ...[...new Set([...(store.panicPending ? panicLines(store.panicPending.lines, label) : []),
                 ...owedPanicLines(store.owed, label)])].map((words) => ({ computer: '', words }))];
-        if (!lines.length || !host) { banner?.remove(); banner = null; return; }
+        if (!lines.length || !host) { removeBanner(); return; }
         if (!banner) {
             banner = doc.createElement('div');
             banner.className = 'remote-outage';
             banner.setAttribute('role', 'status');
             banner.setAttribute('data-i18n-skip', '');
             host.append(banner);
+            releaseBanner = noticesBelow(banner, { flow: true });
         }
         patchRows(banner, lines, {
             key: ({ computer, words }) => computer ? `computer:${computer}` : `panic:${words}`,
@@ -887,7 +896,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             page.removeEventListener('pointercancel', onPointerCancel);
             page.removeEventListener('keydown', onKeyDown);
             page.removeEventListener('click', onClick);
-            banner?.remove();
+            removeBanner();
         },
     };
 }

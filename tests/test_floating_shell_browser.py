@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
-from tests.test_design_system_gate_browser import open_nav
+from tests._phone_room_shared import shot, telegram_sdk
+from tests.test_design_system_gate_browser import open_nav, rest
 from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading, settle_frames
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
 from tests.test_window_chrome_browser import record
@@ -476,12 +477,12 @@ ROOM_BAR = """([room, lift]) => {
 # row, clear of both by a finger's reach where the pointer is coarse), where a press would reach the action: the gaps
 # are read from the capsules' own boxes, so the point does not hang on where a caption happens to put one. Each `dys`
 # offset is tried on the newest actions first; null when no action crosses a gap.
-EXPOSE = """async ([room, dys]) => {
+EXPOSE = """async ([room, dys, target]) => {
     const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
     const feed = scope.querySelector('.chat-messages, #chat-messages');
     const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
-    const edge = bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom;
+    const edge = target ?? bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom;
     const capsules = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
         .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect()).sort((a, b) => a.left - b.left);
     const reach = matchMedia('(pointer: coarse)').matches ? 8 : 0;
@@ -554,6 +555,10 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
         transport.body = lambda **kwargs: {key: value for key, value in census(**kwargs).items()
                                            if not key.startswith("bg_consciousness")}
     page.add_init_script(f"({PRESSES})()")
+    if host == "telegram":
+        # Move the capsule edge by 12px without resizing the bar. The tap halfway across the newly protected
+        # band is then 6px from either edge, the same reach inside the strip as on the other phones.
+        page.add_init_script(telegram_sdk(insets={"top": 23}, content={"top": 70}))
     facts = {"engine": shell_ui["engine"], "width": width, "room": room, "host": host, "touch": touch}
     feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
     press = page.touchscreen.tap if touch else page.mouse.click
@@ -569,18 +574,31 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
         page.wait_for_selector(f"{feed} .chat-message-reply")
         if host == "typing":
             page.evaluate("() => document.body.classList.add('keyboard-open')")
+        probe = [room, [-6, -12, -18, -3]]
         if host == "telegram":
-            page.evaluate("""() => { const h = document.documentElement; h.dataset.telegramFullscreen = 'active';
-                h.style.setProperty('--tg-safe-area-inset-top', '47px'); h.style.setProperty('--tg-content-safe-area-inset-top', '46px'); }""")
-        page.wait_for_timeout(500)
+            page.wait_for_function("document.documentElement.dataset.telegramFullscreen === 'active'")
+            rest(page)
+            before = facts["bar_before_insets"] = page.evaluate(ROOM_BAR, [room, False])
+            page.evaluate('window.__tg.insets({top: 47}, {top: 46})')
+            rest(page)
+            after = page.evaluate(ROOM_BAR, [room, False])
+            assert after["bottom"] - after["top"] == pytest.approx(before["bottom"] - before["top"], abs=0.5), (before, after)
+            assert after["capsules"] - before["capsules"] == pytest.approx(12, abs=0.5), (before, after)
+            # A press in the newly occupied band should be blocked even though the bar's total height did not change.
+            probe = [room, [0], (before["capsules"] + after["capsules"]) / 2]
+        else:
+            page.wait_for_timeout(500)
         if room == "project":
             _wait_for_project_motion(page)
         facts["bar"] = page.evaluate(ROOM_BAR, [room, False])
         # A Reply between the capsules, where a press would reach it were the strip lifted.
         page.evaluate(ROOM_BAR, [room, True])
-        point = page.evaluate(EXPOSE, [room, [-6, -12, -18, -3]])
+        point = page.evaluate(EXPOSE, probe)
         page.evaluate(ROOM_BAR, [room, False])
         facts["point"] = point
+        if host == "telegram":
+            shot(page, f'room-bar-after-equal-height-insets-{shell_ui["engine"]}')
+            assert point and before["capsules"] < point["y"] < after["capsules"], (before, after, point)
         assert point, ("the case: a message's action between the capsules", facts)
         # With the strip the press is the bar's.
         facts["at"] = page.evaluate(AT, [point["x"], point["y"]])
@@ -635,7 +653,8 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
     assert bar["strip"] not in ("none", "normal"), facts
     assert abs(bar["top"] + bar["strip_height"] - bar["capsules"]) <= 0.5, ("down to the capsules' lower side", facts)
     assert facts["lifted"] == 1, ("the case: without the strip the press acts on the feed", facts)
-    assert facts["at"] == {"feed": False, "bar": True} and facts["held"] == 0, ("the bar takes the press", facts)
+    assert facts["at"] == {"feed": False, "bar": True}, ("the point is on the bar", facts)
+    assert facts["held"] == 0, ("the bar takes the press", facts)
     if bar["bottom"] - bar["capsules"] >= 3:
         assert facts["below"] and facts["below_taken"] == 1, ("a control just below the capsules keeps its press", facts)
     assert len(facts["focus"]) >= 6, ("the case: the keyboard walks the feed", facts)
