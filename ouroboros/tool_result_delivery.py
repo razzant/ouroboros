@@ -4,13 +4,13 @@ One completed call batch is projected as ONE candidate against the measured
 context frame its caller supplies (``fit_candidate(messages, schemas)`` returns
 the existing Main measurement fields: ``estimated_input_tokens``,
 ``response_reserve_tokens``, ``target_total_tokens``, ``capacity_total_tokens``,
-``measurement_basis``, ``measurement_density``). Every result keeps its typed
-facts and an exact source address before any body is allocated; the bodies then
-share one physical allowance derived from the measurement, never from a tool's
-name or a path. A body the frame cannot hold is shown head+tail with exact
-character ranges over the same text basis ``read_file`` pages (universal
-newlines), so the omitted middle is one bounded read away and never a rerun of
-the tool. A whole delivery is byte-identical to what the tool produced.
+``measurement_basis``, ``measurement_density``). Typed facts and source addresses
+are priced before the bodies share one physical allowance derived from the
+measurement, never from a tool's name or a path. A body the frame cannot hold
+is shown head+tail with exact character ranges over the same text basis
+``read_file`` pages (universal newlines), so the omitted middle is one bounded
+read away without rerunning the tool. A whole delivery is byte-identical to
+what the tool produced.
 
 Two policies share the machinery:
 
@@ -577,7 +577,7 @@ def project_tool_result_batch(
     policy: str = "accepted_prefix", as_message: Optional[Callable[[Mapping[str, Any], str], Dict[str, Any]]] = None,
     reader_available: Any = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Retain full results before constructing a fitting multi-result view.
+    """Construct a fitting multi-result view, retaining exact sources before cuts.
 
     The caller supplies one completed call batch (rows with ``tool_call_id`` and
     ``result``; ``fn_name``, ``tool_args``, ``tool_result``, ``result_meta`` and
@@ -720,11 +720,29 @@ def _measured_frame(
     can_quote = bool(pages) and capacity is not None and callable(whole.get("send_tail"))
     deferred = {i for i in pages if requests[i] is None} if can_quote else set()
 
+    unasked = sum(request is None for request in requests)
+
     def diagnostic(index: int) -> Dict[str, Any]:
         return {"selection": "automatic" if requests[index] is None else "explicit",
                 "limiters": sorted(limiters[index]), "target_tokens": target, "capacity_tokens": capacity,
-                "reserve_tokens": reserve, "batch_share_tokens": eighth,
-                "unasked_results": sum(request is None for request in requests)}
+                "reserve_tokens": reserve, "batch_share_tokens": eighth, "unasked_results": unasked}
+
+    sources: Dict[int, Dict[str, Any]] = {}
+    bases = None
+
+    def cut(index, head, tail, source, reader):
+        return render_result_view(texts[index], head_chars=head, tail_chars=tail, tool_name=names[index],
+                                  source_ref=source, facts=facts[index], delivery=diagnostic(index),
+                                  page=index in pages, reader_available=reader, basis=bases[index] if bases is not None else None)
+
+    def retain(index, head, tail, reader):
+        if index not in sources:
+            # Even with both reads refused, the canonical locator costs more than the failure suffix and any
+            # savings on ready status or the page notice. A whole trial stays whole at this width only.
+            if cut(index, head, tail, None, reader)[1] is None:
+                return full[index], None
+            sources[index] = persist_result_source(drive_root, task_id, rows[index]["tool_call_id"], full[index])
+        return cut(index, head, tail, sources[index], reader)
 
     for i, request in enumerate(requests):
         if capacity is None:
@@ -740,41 +758,29 @@ def _measured_frame(
             if request is None or request == (None, None):
                 continue
             head, tail = split_allowance(sum(request), request, len(texts[index]))
-            if head + tail >= len(texts[index]):
-                continue
-            source = persist_result_source(drive_root, task_id, rows[index]["tool_call_id"], full[index])
-            delivered, view = render_result_view(texts[index], head_chars=head, tail_chars=tail,
-                tool_name=names[index], source_ref=source, facts=facts[index], delivery=diagnostic(index),
-                page=index in pages, reader_available=reader_available)
+            delivered, view = retain(index, head, tail, reader_available)
             if view is not None:
                 rows[index]["result"] = delivered
-                _mark_partial(rows[index], source, {**view, "requested": True})
+                _mark_partial(rows[index], sources[index], {**view, "requested": True})
                 receipt["partial"].append({"tool_call_id": rows[index]["tool_call_id"],
                     "shown_ranges": view["shown_ranges"], "source_status": rows[index]["result_source_status"]})
         final = measure([row["result"] for row in rows]) if receipt["partial"] else whole
         return rows, {**receipt, "status": "capacity_unknown", "fit": final,
                       "measurements": 2 if receipt["partial"] else 1}
 
-    def envelope(index: int, source: Mapping[str, Any]) -> str:
-        # Even a sibling's first-line notice must not increase the minimum used for a staged answer's full credit.
-        return render_result_view(texts[index], head_chars=0, tail_chars=0, tool_name=names[index], page=index in pages,
-                                  source_ref=source, facts=facts[index], delivery=diagnostic(index),
-                                  reader_available=assumed, basis=bases[index])[0]
-
     def form(index: int, chars: int) -> str:  # a body at ``chars``, on its stand-in address
         head, tail = split_allowance(chars, requests[index], len(texts[index]))
         if head + tail >= len(texts[index]):
             return full[index]
-        return render_result_view(texts[index], head_chars=head, tail_chars=tail, tool_name=names[index],
-                                  source_ref=standins[index], facts=facts[index], delivery=diagnostic(index),
-                                  page=index in pages, reader_available=assumed, basis=bases[index])[0]
+        return cut(index, head, tail, standins[index], assumed)[0]
 
     # Sized as the exact copy ``persist_result_source`` saves of ``full``: a deferred page measures on it until settled.
     standins = [_standin_source_ref(row["tool_call_id"], text, legacy_batch=legacy_batch)
                 for row, text in zip(rows, texts if legacy_batch else full)]
     bases = [(ref["sha256"] if legacy_batch or raw == text else hashlib.sha256(text.encode()).hexdigest(),
               len(text.splitlines())) for ref, raw, text in zip(standins, full, texts)]
-    envelopes = [envelope(index, standins[index]) for index in range(count)]
+    # Even a sibling's first-line notice must not increase the minimum used for a staged answer's full credit.
+    envelopes = [cut(i, 0, 0, standins[i], assumed)[0] for i in range(count)]
     minimum = measure(envelopes)
     p_min, p_whole = _tokens(minimum), _tokens(whole)
     # Low ignores its input target for fresh outputs; Nano keeps its total-budget target.
@@ -865,7 +871,6 @@ def _measured_frame(
         elif allocation[i] < wants[i]:
             limiters[i].add("physical_pressure")
 
-    sources: Dict[int, Dict[str, Any]] = {}
     reader_for_fit = True if legacy_batch else reader_available
 
     def shape(index: int, allowance: Optional[int] = None):
@@ -874,15 +879,9 @@ def _measured_frame(
         if head + tail >= len(texts[index]):
             return full[index], None
         if index in deferred:
-            source, reader = standins[index], assumed
+            delivered, view = cut(index, head, tail, standins[index], assumed)
         else:
-            if index not in sources:
-                sources[index] = persist_result_source(drive_root, task_id, rows[index]["tool_call_id"], full[index])
-            source, reader = sources[index], reader_for_fit
-        delivered, view = render_result_view(
-            texts[index], head_chars=head, tail_chars=tail, tool_name=names[index], source_ref=source,
-            facts=facts[index], delivery=diagnostic(index), page=index in pages, basis=bases[index],
-            reader_available=reader)
+            delivered, view = retain(index, head, tail, reader_for_fit)
         return (full[index], None) if view is None else (delivered, view)
 
     def settle(*, rollback=False):

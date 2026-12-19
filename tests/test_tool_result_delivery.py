@@ -350,6 +350,120 @@ def test_small_whole_text_is_byte_identical_and_a_view_never_grows():
     assert split_allowance(20, (30, 10), 1_000) == (15, 5)    # one that must shrink keeps its proportions
 
 
+@pytest.mark.parametrize("window, explicit", [(None, True), (28_000, True), (28_000, False)],
+                         ids=["unknown-explicit", "known-explicit", "known-automatic"])
+def test_measured_frame_does_not_write_a_source_for_a_whole_render(tmp_path, monkeypatch, window, explicit):
+    """A zero-width trial can already show whole bytes beside a cut needing a saved source."""
+    store, writes, calls = artifacts.store_actor_source_bytes, [], []
+
+    def track(*args, **kwargs):
+        writes.append(kwargs["source_id"])
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+    short = "é\r\n" * 130
+    giant = "head\r\n" + "y" * 120_000 + "\rTAIL"
+    batch = [_row("short", "run_command", short, args={"view_head_chars": 0} if explicit else {},
+                  is_error=True, meta={"tool_result_status": "error", "exit_code": 17}),
+             _row("giant", "run_command", giant, args={"view_head_chars": 8} if window is None else {})]
+    rows, receipt = project_tool_result_batch(
+        batch, [], [], drive_root=tmp_path, task_id="mixed", policy="measured_frame",
+        fit_candidate=measured_fit(window=window, reserve=4_096, calls=calls),
+    )
+    assert writes == ["giant"] and [row["tool_call_id"] for row in rows] == ["short", "giant"]
+    assert rows[0] == batch[0]
+    messages = [{"role": "tool", "tool_call_id": row["tool_call_id"], "content": row["result"]} for row in rows]
+    assert measured_fit(window=window, reserve=4_096)(messages, []) == receipt["fit"]
+    assert len(calls) == receipt["measurements"]
+    view = _view_json(rows[1]["result"])
+    assert view["delivery"]["unasked_results"] == sum("view_head_chars" not in row["tool_args"] for row in batch)
+    assert artifacts.read_actor_source_bytes(tmp_path, "mixed", rows[1]["result_source_ref"]) == giant.encode()
+    (lo, hi), = view["omitted_ranges"]
+    args = {k: v for k, v in view["read_omitted"].items() if k != "tool"}
+    ctx = _ctx(tmp_path, "mixed")
+    assert "y" * 100 in _read_file(ctx, **args)
+    assert (ctx.last_read_view["source_start_char"], ctx.last_read_view["source_end_char"]) == (lo, hi)
+
+
+@pytest.mark.parametrize("head", [2_400, 0], ids=["whole-at-requested-width", "zero-width-needs-source"])
+def test_unknown_window_source_write_depends_on_requested_width(tmp_path, monkeypatch, head):
+    store, writes = artifacts.store_actor_source_bytes, []
+
+    def track(*args, **kwargs):
+        writes.append(kwargs["source_id"])
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+    text = "x" * 2_500
+    row = _row("x", "run_command", text, args={"view_head_chars": head})
+    (delivered,), receipt = project_tool_result_batch(
+        [row], [], [], drive_root=tmp_path, task_id="exact-width", policy="measured_frame",
+        fit_candidate=measured_fit(window=None),
+    )
+    assert receipt["status"] == "capacity_unknown"
+    if head:
+        # The marker costs more than the 100 omitted characters at this width.
+        assert writes == [] and delivered == row and receipt["partial"] == []
+    else:
+        assert writes == ["x"] and delivered["result_partial"] is True
+        assert _view_json(delivered["result"])["omitted_ranges"] == [[0, len(text)]]
+        assert artifacts.read_actor_source_bytes(tmp_path, "exact-width", delivered["result_source_ref"]) == text.encode()
+
+
+def test_measured_frame_keeps_storage_and_reader_outcomes_that_can_reprice_a_neighbor(tmp_path, monkeypatch):
+    from ouroboros.tool_result_delivery import omitted_read
+
+    store = artifacts.store_actor_source_bytes
+    rows = [_row(i, "list_files", text, meta={"tool_result_status": "ok", "tool_result_code": "OK"})
+            for i, text in [("x", "1" * 2_500), ("y", "2" * 120_000)]]
+    projections = {}
+    for mode in ("saved", "refused", "failed"):
+        writes, calls = [], []
+
+        def track(*args, **kwargs):
+            writes.append(kwargs["source_id"])
+            if mode == "failed" and kwargs["source_id"] == "x":
+                raise OSError("cannot save x")
+            return store(*args, **kwargs)
+
+        def readers(text, ref, omitted):
+            if mode == "refused" and ref["path"].rsplit("/", 1)[-1].startswith("x-"):
+                return None, None
+            return omitted_read(text, ref, omitted), ref["read"]["arguments"]
+
+        monkeypatch.setattr(artifacts, "store_actor_source_bytes", track)
+        delivered, receipt = project_tool_result_batch(
+            rows, [], [], drive_root=tmp_path, task_id=mode, policy="measured_frame",
+            fit_candidate=measured_fit(window=28_000, reserve=4_096, calls=calls), reader_available=readers,
+        )
+        assert writes == ["x", "y"]
+        assert len(calls) == receipt["measurements"]
+        projections[mode] = [row["result"] for row in delivered]
+    saved, refused, failed = (projections[mode] for mode in ("saved", "refused", "failed"))
+    assert saved[0] == rows[0]["result"]  # Whole at the kept width, but its source still mattered.
+    assert "read" not in _source_ref(refused[0]) and "read_omitted" not in _view_json(refused[0])
+    assert FULL_SOURCE_UNAVAILABLE in failed[0]
+    assert len({tuple(map(tuple, _view_json(view[1])["shown_ranges"])) for view in (saved, refused, failed)}) == 3
+
+
+@pytest.mark.parametrize("name, page", [("run_command", False), ("read_file", True)])
+def test_canonical_source_is_longer_than_an_unsaved_cut_even_when_no_reads_are_offered(tmp_path, name, page):
+    from ouroboros.tool_result_delivery import omitted_read, persist_result_source
+
+    text = "abcdef\n" * 500
+    ref = persist_result_source(tmp_path, "size-example", "x", text)
+    assert ref
+    kwargs = dict(head_chars=8, tail_chars=4, tool_name=name, page=page,
+                  facts={"is_error": not page, "status": "ok" if page else "error", "code": "X" * 110},
+                  delivery={"limiters": ["explicit_view", "physical_pressure"], "unasked_results": 12_345})
+    unsaved = render_result_view(text, **kwargs)[0]
+    assert _view_json(unsaved)["delivery"]["source_status"] == "source_unavailable"
+    for reader in (False, True, lambda *_: (None, None), lambda t, r, o: (omitted_read(t, r, o), None),
+                   lambda _t, r, _o: (None, r["read"]["arguments"])):
+        saved = render_result_view(text, source_ref=ref, reader_available=reader, **kwargs)[0]
+        assert _view_json(saved)["delivery"]["source_status"] == "ready" and len(saved) > len(unsaved)
+
+
 def test_even_the_minimum_request_not_fitting_is_named_and_sources_are_kept(tmp_path):
     ctx = _ctx(tmp_path)
     rows = [_row(f"r{i}", "run_command", "z" * 50_000 + f"\nEND{i}", args={"cmd": ["x"]}) for i in range(3)]

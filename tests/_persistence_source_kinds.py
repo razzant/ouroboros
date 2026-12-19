@@ -588,8 +588,7 @@ _TYPED_IDS = {
     "ouroboros.loop_round_limits._run_authored_context_view": ("context_checkpoints", "*-*.json", "receipt"),
     "ouroboros.artifacts.materialize_tool_result_source": ("tool_results", "*-*.txt", "call"),
     "ouroboros.tool_result_delivery._accepted_prefix": ("tool_results", "*-*.txt", "call"),
-    "ouroboros.tool_result_delivery._measured_frame": ("tool_results", "*-*.txt", "call"),
-    "ouroboros.tool_result_delivery._measured_frame.shape": ("tool_results", "*-*.txt", "call"),
+    "ouroboros.tool_result_delivery._measured_frame.retain": ("tool_results", "*-*.txt", "call"),
 }
 
 # No blanket prefix equivalence: only these existing alternate names can use
@@ -751,7 +750,7 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "*-tool-*-*-*.*": _NATIVE + "_execute_inspection_call",
         "*.producer-*.txt": "tool_result_delivery.prepare_producer_sources",
         "<call>-*.txt": "artifacts.materialize_tool_result_source tool_result_delivery._accepted_prefix "
-                        "tool_result_delivery._measured_frame tool_result_delivery._measured_frame.shape",
+                        "tool_result_delivery._measured_frame.retain",
         "browser_upload-*.*": "mcp_browser_guard.BrowserGuard._file_intake",
         "commit_review-*.txt": "review_evidence.capture_commit_review_evidence",
         "delegate-wake-*-*.json": "delegate_supervision._render_wake_payload",
