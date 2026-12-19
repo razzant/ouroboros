@@ -180,8 +180,8 @@ class Field(NamedTuple):
     (the words my human typed on the card), ``closure`` (why a card closed unanswered) or ``receipt`` (a
     secret request's non-value record). ``speaker``: ``author`` (the row's own author, as the store attributes
     the row), ``asker`` (the work that asked the card, the row's ``task_id``), ``owner`` (my human on the card),
-    ``closer`` (the work that closed it) or ``host``. ``words`` is False for a press: an act of choosing an
-    asker's label, never my human's words, so a reader matches the label in its option field instead.
+    ``closer`` (the work that closed it) or ``host`` (including a host-written question and options).
+    ``words`` is False for a press: an act of choosing a recorded label, not another source to index.
     """
     name: str
     text: str
@@ -215,10 +215,12 @@ def _receipt(quiz: Mapping[str, Any]) -> str:
 
 
 def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]:
+    from ouroboros.answer_facts import host_written_card
+
     kind = row.get("type")
     if quiz.get("secret_request"):
         return [Field("receipt", _receipt(quiz), "host")]
-    asked_by = "author" if kind == "quiz" else "asker"
+    asked_by = "host" if host_written_card(quiz) else "author" if kind == "quiz" else "asker"
     fields = [Field("question", str(quiz.get("question") or row.get("text") or ""), asked_by)]
     labels = _labels(quiz)
     fields += [Field(f"option {number}", label, asked_by) for number, label in enumerate(labels, start=1)]

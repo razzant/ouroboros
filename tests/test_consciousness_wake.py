@@ -2485,6 +2485,49 @@ def test_a_transition_takes_the_position_of_the_row_that_announced_it_once(tmp_p
     assert "On the reviewed version" not in second.full_text()
 
 
+@pytest.mark.parametrize("announced", [True, False], ids=["chat-row", "task-result"])
+@pytest.mark.parametrize("by_program", [False, True], ids=["task-authored", "program-authored"])
+def test_a_commented_choice_reaches_the_wake_and_its_masked_projection(tmp_path, monkeypatch, announced, by_program):
+    from ouroboros import owner_quiz, safety
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    secret = "fixture-approval-marker-012345"
+    monkeypatch.setattr(safety, "configured_secret_values", lambda: (secret,))
+    comment = "  Only after the maintenance window.  "
+    fingerprint = "fixture-computer-fingerprint"
+    producer = tmp_path / "producer" if announced else tmp_path
+    producer.mkdir(exist_ok=True)
+    _write(producer, "asker", status="running", ts=_iso(T0 - 90))
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 90))
+    owner_quiz.record_asked(producer, "asker", quiz_id="q1", question="Use a computer for this job?",
+                            options=["Use the replica", "Keep it here"],
+                            option_details=[f"Only for the lab job. {secret}", "The unselected condition."],
+                            _computer_offer=owner_quiz.ComputerOffer(fingerprint) if by_program else None)
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 60))
+    decision = owner_quiz.record_answered(producer, "asker", quiz_id="q1", option_index=0,
+                                         request_id="q1-choice", comment=comment)
+    assert decision["ok"]
+    block = decision["block"]
+    assert ("computer_offer" in block) is by_program  # the task's own block does not store a negative marker
+    if announced:
+        # The history writer copies the accepted block whole, not the question publication's Boolean marker.
+        _chat(tmp_path, {"ts": block["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+                         "task_id": "asker", "quiz": dict(block)})
+    task = {"id": "wake-fixture", "metadata": wake.wake_task_metadata("full", "heartbeat"),
+            "_wake_prepare": {"now": T0, "since": T0 - 3600, "repo_dir": str(REPO), "level": "full"}}
+    wake.prepare_wake(task, tmp_path)
+    observed = task["metadata"]["wake_observation"]
+    safety_evidence = json.loads(read_actor_source_bytes(tmp_path, task["id"], observed["safety_source"]))
+    masked = safety_evidence.get("projection", observed["projection_text"])
+    author = "the program's text" if by_program else "the text of task asker"
+    for text in (task["text"], observed["projection_text"], masked):
+        assert text.count(comment) == text.count("Only for the lab job.") == 1
+        assert f"{author}, as is its detail" in text and "The unselected condition." not in text
+        assert fingerprint not in text
+    assert secret in task["text"] and secret not in masked
+    assert owner_quiz.quiz_states(producer, "asker")["q1"] == block
+
+
 def test_a_result_first_written_late_under_an_old_stamp_is_found_through_its_row(tmp_path):
     """The compatibility terminal persist may create a row after the scan with the task's
     original (older) ``ts``: its first observed identity counts, at its announcing row."""
@@ -2627,9 +2670,9 @@ def test_answered_cards_of_the_window_render_their_whole_answer(tmp_path):
 
 def test_answered_card_line_renders_mixed_answers_and_missing_facts_honestly():
     now = T0
-    both = wake._answered_card_line("t1", "q1", {
-        "answered_at": _iso(now - 120), "asked_at": _iso(now - 240), "options": ["Go", "Stop"],
-        "answered_index": 0, "comment": "but only on weekdays", "question": "Deploy?"}, now=now)
+    block = {"answered_at": _iso(now - 120), "asked_at": _iso(now - 240), "options": ["Go", "Stop"],
+             "answered_index": 0, "comment": "but only on weekdays", "question": "Deploy?"}
+    both = wake._answered_card_line("t1", "q1", block, now=now)
     assert both == ("- owner card q1 on task t1: answered 2 min ago; asked 4 min ago; The owner pressed option 1 "
                     "(«Go», the text of task t1) and wrote: but only on weekdays; question: Deploy?")
     bare = wake._answered_card_line("t1", "q2", {"answered_at": "not a stamp", "answered_index": 5}, now=now)

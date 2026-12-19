@@ -371,13 +371,14 @@ def test_a_living_form_correction_and_a_quiz_approval_are_ordered_by_acceptance_
     physical = {**older_mail, "card_press": legacy, "direction": "in", "chat_id": 1, "ts": "2031-04-04T10:10:00Z",
                 ANSWER_ACCEPTED_AT: "2031-04-04T10:11:00Z"}
     address = owner_row_address(physical)
-    held = held_owner_source(address, physical, tmp_path, {}, carried={"carried": True}, cited=False)
+    held = held_owner_source(address, physical, tmp_path, {}, carried={"carried": True})
     assert held[ANSWER_ACCEPTED_AT] == form_at and held[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
     [projected, _question] = _chat_words(physical, key=address, carrier="held", source="owner_mailbox", root=tmp_path)
     rebuilt_address, rebuilt = _pristine_form(worker, projected)
     rebuilt["_owner_corpus_rebuilt"] = True
     assert owner_row_address(rebuilt) == rebuilt_address  # passive facts do not change the reference
-    carried = held_owner_source(rebuilt_address, rebuilt, tmp_path, {}, carried={"carried": True}, cited=False)
+    carried = held_owner_source(rebuilt_address, rebuilt, tmp_path, {}, carried={"carried": True})
+    assert "mail_kind" not in carried
     assert carried[ANSWER_ACCEPTED_AT] == form_at and carried[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
     snapshot = opening_input(physical, tmp_path)
     assert opening_words({"ref": {"ts": physical["ts"]}, "source_input": snapshot})[ANSWER_ACCEPTED_AT] == form_at

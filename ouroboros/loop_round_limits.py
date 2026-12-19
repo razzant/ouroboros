@@ -347,18 +347,17 @@ def _drain_incoming_messages(
                 ack_content(entry)
                 continue
             if kind == KIND_QUIZ_ANSWER:
+                from ouroboros.owner_quiz import mailbox_answer_model_text
                 from ouroboros.owner_relay import owner_row_address
 
                 source, held = _record_quiz_delivery(owner_ctx, entry, dmsg)
                 attachment_facts: Dict[str, Any] = {}
                 # A Reply's staged image reaches the asker as owner mail's does (this delivery's manifest only).
-                content = (
-                    _owner_content(entry, drive_root, task_id, attachment_facts=attachment_facts)
-                    if (entry.get("attachment_manifest") or entry.get("attachment_manifest_ref"))
-                    else None
-                )
+                model_entry = {**entry, "text": mailbox_answer_model_text(entry, task_id)}
+                content = _owner_content(model_entry, drive_root, task_id, attachment_facts=attachment_facts) if (
+                    entry.get("attachment_manifest") or entry.get("attachment_manifest_ref")) else None
                 deliver_quiz_answer(
-                    entry, task_id, event_queue,
+                    model_entry, task_id, event_queue,
                     lambda text: _loop()._append_or_merge_user_content(messages, content, slot=owner_ctx,
                                                                        kind=OWNER_WORDS_KIND)
                     if isinstance(content, list) else

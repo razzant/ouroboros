@@ -69,8 +69,149 @@ def _copy(*rows):
     return safety_records.returned_sources({"occasion": {"retained_host_sources": True, "sources": list(rows)}})["copy"]
 
 
-@pytest.mark.parametrize("received", [{"received": "2031-03-04T12:00:00+00:00"},
-                                      {"ts": "received 2031-03-04T12:00:00+00:00"}])
+def test_return_prefers_the_verified_source_clock_after_two_continues(tmp_path, monkeypatch):
+    """The bounded copy follows the two original messages' order even when their receipts arrive in reverse."""
+    from ouroboros import dialogue_store, owner_mailbox
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.secret_masking import SELECTED_VALUE_MASK
+    from ouroboros.task_custody import settle_task_mailbox
+    from ouroboros.task_results import write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _interrupted
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    predecessor = "clock-predecessor"
+    _interrupted(tmp_path, task_id=predecessor, root_phase_checkpoint={}, child_ref_promotion={})
+    mask = "fixture-value-to-mask"
+    permission = "Use the first caption.".ljust(3200, "p")
+    correction = f"Keep the revised caption in the draft. {mask} ".ljust(3200, "c")
+    mail = [("old-caption", permission, "10", "15"), ("revised-caption", correction, "12", "13")]
+
+    def stamp(hour):
+        return f"2031-03-04T{hour}:00:00+00:00"
+
+    captured = []
+    for msg_id, words, written, _ in mail:
+        source = dialogue_store.append(tmp_path, "chat", {
+            "direction": "in", "source": "web", "chat_id": 7, "client_message_id": msg_id + "-chat",
+            "text": words, "ts": stamp(written),
+        }).row
+        address = owner_row_identity(source)
+        captured.append({"source": "owner_mailbox", "content": words, "msg_id": msg_id, "chat_id": "7",
+                         "client_message_id": source["client_message_id"], "row_sha256": address["row_sha256"],
+                         "ts": source["ts"]})
+    for msg_id, words, _, received in reversed(mail):
+        with monkeypatch.context() as clock:
+            clock.setattr(owner_mailbox, "utc_now_iso", lambda: stamp(received))
+            assert owner_mailbox.write_owner_message(tmp_path, words, predecessor, msg_id=msg_id)
+        assert owner_mailbox.acknowledge_transcript_entry(tmp_path, predecessor, {"msg_id": msg_id})
+    assert settle_task_mailbox(tmp_path, predecessor, tmp_path)
+    write_task_result(tmp_path, predecessor, "cancelled", review_evidence={"task_inputs": {
+        "version": 1, "owner_requirements_and_decisions": captured, "unavailable_sections": []}})
+
+    for hop in range(2):
+        result = admit_continuation(predecessor, action_nonce=NONCE)
+        assert result["ok"], result
+        predecessor = result["successor_task_id"]
+        [successor] = workers.PENDING
+        ctx = SimpleNamespace(task_id=predecessor, drive_root=tmp_path, current_chat_id=successor["chat_id"],
+                              task_metadata=successor["metadata"], _owner_directives=[])
+        _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
+        evidence = {}
+        safety._build_check_prompt("run_command", {"cmd": ["echo", "caption"]}, ctx=ctx, evidence=evidence,
+                                   configured_secrets=(mask,))
+        masked = safety._redact_secrets_in_arguments(evidence["capture"][1], configured_secrets=(mask,))
+        sources = {row.get("msg_id"): row for row in masked["occasion"]["sources"]}
+        for msg_id, words, written, received in mail:
+            assert sources[msg_id]["ts"] == sources[msg_id]["received"] == stamp(received)
+            assert sources[msg_id]["delivered"] == {"chat_id": "7", "ts": stamp(written)}
+            assert sources[msg_id]["content"] == words.replace(mask, SELECTED_VALUE_MASK)
+        shown, _, omitted = safety_records.returned_sources(masked, ctx=ctx)["copy"].partition("\nNot copied here: ")
+        assert sources["revised-caption"]["content"] in shown and "old-caption" in omitted
+        assert f"source recorded {stamp('12')}; received {stamp('13')}" in shown
+        assert mask not in shown and permission not in shown
+        if hop == 0:
+            assert not workers.WORKERS
+            assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
+                                        stop_source="server_shutdown")
+
+
+@pytest.mark.parametrize("stamp_field", ["ts", "received", "continued"])
+@pytest.mark.parametrize("accepted,carried,keeps", [
+    ("10", True, "correction"), ("14", True, "card"), ("12", True, "correction"), (None, False, "correction"),
+], ids=["delayed-older", "genuinely-newer", "tied", "missing-acceptance"])
+def test_card_acceptance_orders_and_reserves_the_return_beside_the_cited_reply(accepted, carried, keeps, stamp_field):
+    """The acted-on draft always keeps its space. A delayed card comment gets the other space only on its actual
+    clock; delivery settles neither a tie nor a missing acceptance. A genuinely newer relayed comment still fits."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, answered_card_reply
+    from ouroboros.safety_evidence import with_author
+
+    address = "row:4@2031-03-04T08:30:00+00:00#123456789abc"
+    draft = {"address": address, "author": "Ouroboros", "text": "DRAFT TO COMPARE ".ljust(4096, "d")}
+    cited = _said("reply", "That draft", hour="09", cited_by_this_call=True, reply_to=draft)
+    correction = _said("withdrawal", "Wait, do not send the draft. " + "w" * 1960, hour="12")
+    card = answered_card_reply({"quiz_id": "museum-card", "question": "Send to the hall?", "options": ["Yes"],
+                                "answered_index": 0}, "museum")
+    stamp = "2031-03-04T15:00:00+00:00"
+    written = "2031-03-04T14:30:00+00:00"
+    times = ({"ts": stamp, "received": stamp, "delivered": {"chat_id": "4", "ts": written}}
+             if stamp_field == "continued" else {stamp_field: stamp})
+    acceptance = f"2031-03-04T{accepted}:00:00+00:00" if accepted else None
+    answer = with_author(_said("card-comment", "On Saturday." + "a" * 1988, carried=carried,
+                              quiz_id="museum-card", reply_to=card, **times,
+                              **({ANSWER_ACCEPTED_AT: acceptance} if acceptance else {})), {})
+    shown, _, omitted = _copy(cited, correction, answer).partition("\nNot copied here: ")
+    assert draft["text"] in shown and "What the Reply this call cites answers has priority" in shown
+    kept, other = (answer, correction) if keeps == "card" else (correction, answer)
+    assert kept["content"] in shown and other["content"] not in shown and other["msg_id"] in omitted
+
+    # Fit all source bodies to observe their order and labels independently of what was reserved above.
+    full = _copy({**cited, "reply_to": {**draft, "text": "Short draft"}}, correction, answer)
+    answer_time = f"answer accepted {acceptance}" if acceptance else "answer acceptance time unknown"
+    shown_stamp = {"ts": f"source recorded {stamp}", "received": f"received {stamp}",
+                   "continued": f"source recorded {written}; received {stamp}"}[stamp_field]
+    assert f"{answer_time}; {shown_stamp}" in full
+    assert ("a received time is when it reached the host, not when it was written" in full) is (stamp_field != "ts")
+    if accepted == "12":
+        assert "rows with the same time are in an unknown order" in full
+    else:
+        assert (full.index(answer["content"]) < full.index(correction["content"])) is (keeps == "card")
+    assert ("then those without one in an unknown order" in full) is (accepted is None)
+
+
+@pytest.mark.parametrize("other_current", [False, True], ids=["sole-current-comment", "current-withdrawal"])
+def test_undated_card_comment_keeps_space_only_as_the_current_fallback(other_current):
+    """Two large carried rows leave only 44 chars without priority for the current words."""
+    from ouroboros.answer_facts import answered_card_reply
+    from ouroboros.safety_evidence import with_author
+
+    card = answered_card_reply({"quiz_id": "museum-card", "question": "Which gallery?", "options": ["West"],
+                                "answered_index": 0}, "museum")
+    answer = _said("card-comment", "Hold the west gallery invitations.".ljust(3000, "a"), hour="15",
+                   quiz_id="museum-card", reply_to=card)  # legacy source time; no acceptance clock
+    withdrawal = _said("withdrawal", "Hold all invitations.".ljust(3000, "w"), hour="13")
+    newest = _said("carried-new", "Carried update.".ljust(3100, "n"), hour="12", carried=True)
+    older = _said("carried-old", "Carried draft.".ljust(3000, "o"), hour="11", carried=True)
+    rows = ([withdrawal] if other_current else []) + [answer, newest, older]
+    shown, _, omitted = _copy(*(with_author(row, {}) for row in rows)).partition("\nNot copied here: ")
+    assert newest["content"] in shown and older["msg_id"] in omitted
+    if other_current:
+        assert withdrawal["content"] in shown and answer["content"] not in shown and answer["msg_id"] in omitted
+    else:
+        assert shown.index(newest["content"]) < shown.index(answer["content"])
+        assert "answer acceptance time unknown; source recorded 2031-03-04T15:00:00+00:00" in shown
+        assert answer["msg_id"] not in omitted
+    assert "then those without one in an unknown order" in shown
+
+
+@pytest.mark.parametrize("received", [
+    {"received": "2031-03-04T12:00:00+00:00"}, {"ts": "received 2031-03-04T12:00:00+00:00"},
+    {"ts": "2031-03-04T12:00:00+00:00", "received": "2031-03-04T12:00:00+00:00"},
+    {"ts": "2031-03-04T12:00:00+00:00", "received": "2031-03-04T12:00:00+00:00",
+     "delivered": {"chat_id": "4", "ts": "[unavailable]"}},
+], ids=["receipt-field", "receipt-labelled-ts", "legacy-continued-mail", "unreadable-source-time"])
 @pytest.mark.parametrize("cited", [False, True])
 def test_a_received_correction_keeps_its_room_beside_what_the_reply_answers(received, cited):
     """The draft a Reply answered (cited, or their one Reply) and a correction only the host's receipt dates keep their

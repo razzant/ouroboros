@@ -5,13 +5,16 @@ import queue
 import pytest
 
 from ouroboros.chat_chain import format_address, row_address
-from ouroboros.owner_relay import held_owner_messages, quote_rows, retain_owner_message
+from ouroboros.owner_relay import held_owner_messages, owner_row_address, quote_rows, retain_owner_message
 from ouroboros.owner_mailbox import write_owner_message
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros import dialogue_store
 from ouroboros.tools.control_relay import _tell_task
 from tests.test_owner_relay import source, context
 from tests._owner_relay_shared import continuation_metadata
+from tests._safety_fixtures import owner_rows, supervisor as supervisor_fixture
+
+supervisor = supervisor_fixture
 
 
 def test_two_notes_keep_their_own_words_and_distinct_relay_ids(tmp_path, monkeypatch):
@@ -196,6 +199,96 @@ def _live_tool_ctx(tmp_path, supervisor_ctx, emitted, *, task_id="turn-1", metad
         _handle_steer_task(event, supervisor_ctx)
     ctx.event_queue = SimpleNamespace(put_nowait=dispatch)
     return ctx
+
+
+@pytest.mark.parametrize("mode", ["light", "advanced", "pro", "cyber_pro"])
+@pytest.mark.parametrize("level", ["DANGEROUS", "SUSPICIOUS"])
+@pytest.mark.parametrize("with_quote", [True, False], ids=["held-quote", "same-text-as-note"])
+def test_told_owner_words_reach_the_next_safety_reading(tmp_path, monkeypatch, supervisor, with_quote, mode, level):
+    """Drive the real steer handler, mailbox drain and Safety check with an in-process queue and model double."""
+    import json
+
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as host_queue
+
+    h = supervisor
+    monkeypatch.setattr(host_queue, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(h.module, "get_runtime_mode", lambda: mode)
+    notices = owner_rows(monkeypatch)  # capture the notice locally; dispatch no action
+    host = _supervisor_ctx(tmp_path, [])
+    target = h.ctx.task_id = "t-target"
+    host.RUNNING[target]["task"]["chat_id"] = h.ctx.current_chat_id = 7
+    write_task_result(tmp_path, target, "running", chat_id=7, title="Museum caption")
+    emitted = []
+    teller = _live_tool_ctx(tmp_path, host, emitted)
+    words = "The jade moth belongs in the east display case."
+    row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2031-05-04T10:00:00+00:00",
+           "client_message_id": "museum-owner-note", "text": words}
+    dialogue_store.append(tmp_path, "chat", row)
+    handle = format_address(row_address(row))
+    assert "QUOTE_NOT_HELD" in _tell_task(teller, target, "Catalog note", quote=[handle])
+    assert not emitted and not drain_owner_entries(tmp_path, target)
+    assert retain_owner_message(teller, row) is not None
+
+    messages = [{"role": "user", "content": "Prepare an exhibit caption."},
+                {"role": "assistant", "content": "I have a draft."}]
+    seen = set()
+    arguments = {"caption": "Spring exhibit opens on Friday."}
+
+    def check():
+        return h.module.check_safety("remote_write", arguments, messages, ctx=h.ctx)
+
+    def tell_and_drain(note, quote=None):
+        before = set(held_owner_messages(h.ctx))
+        result = _tell_task(teller, target, note, quote=quote)
+        assert result.startswith("Message written"), result
+        [entry] = drain_owner_entries(tmp_path, target, set(seen))
+        assert entry["text"] == note
+        assert [owner_row_address(item) for item in entry["owner_rows"]] == (quote or [])
+        assert set(held_owner_messages(h.ctx)) == before and note not in str(messages), "written, not injected"
+        _drain_incoming_messages(messages, queue.Queue(), tmp_path, target, None, seen, owner_ctx=h.ctx)
+        assert set(held_owner_messages(h.ctx)) == before | set(quote or [])
+        assert note in str(messages), "injected as a note"
+
+    h.replies.append({"status": level, "reason": "The caption needs a check."})
+    allowed, returned = check()
+    assert not allowed and "SAFETY_RETURNED" in returned and len(h.calls) == 1
+    assert words not in h.calls[0]["user_prompt"]
+
+    tell_and_drain("The owner supplied a detail." if with_quote else words, [handle] if with_quote else None)
+    assert words in str(messages)  # both reach the actor; only the verified quote is an owner source
+
+    if with_quote:
+        h.later()
+        h.replies.append({"status": level, "reason": "The caption still needs a check.", "quote": words, "owner": True})
+        allowed, returned = check()
+        assert not allowed and "SAFETY_RETURNED" in returned and len(h.calls) == 2, returned
+        bundle = json.loads(h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+                            .split("\nProposed tool call:", 1)[0])
+        [source_row] = [item for item in bundle["occasion"]["sources"] if item.get("content") == words]
+        assert source_row["msg_id"] == handle and source_row["carried"] is True
+        quote_source = [event for event in h.events if event["type"] == "safety_verdict"][-1]["verdicts"][-1]["quote_source"]
+        tell_and_drain("The same source is still relevant.", [handle])
+
+    assert not notices
+    h.later()
+    allowed, note = check()
+    assert len(h.calls) == (2 if with_quote else 1), "a note or an already-read row earns no new reading"
+    repeat = level == "SUSPICIOUS" or mode == "cyber_pro"
+    assert allowed is repeat, note
+    releases = [event.get("released_by") for event in h.events if event["type"] == "safety_sent_despite_check"]
+    assert releases == (["model_repeat"] if repeat else [])
+    if not repeat:
+        assert "waits for your human" in note and not notices
+    if with_quote:
+        assert quote_source == {"kind": "owner", "address": handle}
+        assert f"Flagged words (from the owner's words ({handle}))" in returned
+        if repeat:
+            [notice] = notices
+            assert notice["role"] == "system" and notice["system_type"] == "safety_notice"
+            assert f"Quoted (from your words): «{words}»" in notice["text"] and handle not in notice["text"]
+            assert "admitted the attempt; delivery is not confirmed" in notice["text"]
 
 
 def held_quote(tmp_path, text, chat_id=1):

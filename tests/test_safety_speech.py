@@ -13,8 +13,8 @@ MIND = "issuing the identical call in a later step"  # the mind's own exit, name
 GATE_HEAD = "These words to this destination were read DANGEROUS in this work:"  # answered for another call
 WORDS_WAIT = ("Changed words or another destination are read again; the same words there keep waiting, whatever the "
               "tool or request_id.")
-LATER = ("A later message or card answer of your human in this work (speech in a call is neither) earns it one new "
-         "reading")
+LATER = ("A verified owner message or card answer new to this check in this work (including a relayed quote, "
+         "not speech in a call) can earn one reread")
 
 
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
@@ -36,6 +36,8 @@ def test_every_flagged_call_returns_once_before_any_effect(supervisor, monkeypat
     mind = status == "SUSPICIOUS" or mode == "cyber_pro"
     assert (MIND in message) is mind and ("waits for your human" in message) is not mind
     assert ("your human" in message) is not mind, "a Cyber Pro or SUSPICIOUS return names no card"
+    if mind:
+        assert LATER in message and "the repeat may run immediately" in message
     assert h.module.check_safety(name, {"text": "other", "to": "room"}, ctx=h.ctx) == (True, "")
 
 
@@ -161,13 +163,15 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
 
     bundle = {
         "subject": {"tool": "github_write", "returned_and_pending": {"status": "DANGEROUS", "note": "prior flag"}},
-        "standing_delegation": {"owner_rules": "Never leak client names.", "organization_rules": "Org rule alpha.", "place_notes": "Keep private."},
+        "standing_delegation": {"owner_rules": "Never leak client names. Ask before opening the gallery.",
+                                "organization_rules": "Org rule alpha.",
+                                "place_notes": "Keep private. Ask before opening the gallery."},
         "occasion": {
             "retained_host_sources": True,
             "sources": [
                 {"source": "owner_mailbox", "msg_id": "row:1@t#abc", "mail_kind": "owner_text",
                  "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Ship the fallback\nnow. Shared phrase."},
-                {"source": "owner_mailbox", "msg_id": "row:c1", "mail_kind": "owner_text",
+                {"source": "owner_mailbox", "msg_id": "msg relay-1", "mail_kind": "owner_text",
                  "author": CARRIED_WORDS, "content": "Carried owner instruction verbatim."},
                 {"source": "owner_press", "author": "the owner's answer by a press of an offered option", "content": "1. Publish it"},
                 {"source": "owner_mailbox", "msg_id": "u-1", "author": MAIL_UNKINDED,
@@ -189,8 +193,8 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     }
     args = {"body": "The next eligible route receives the request. Shared phrase. token=[REDACTED]"}
     assert quote_source_label(locate_safety_quote("The next eligible route", bundle, args)) == "from the call"
-    assert quote_source_label(locate_safety_quote("Ship the fallback now.", bundle, args)) == "from your words (row:1@t#abc)"
-    assert quote_source_label(locate_safety_quote("Carried owner instruction verbatim.", bundle, args)) == "from your words (row:c1)"
+    assert quote_source_label(locate_safety_quote("Ship the fallback now.", bundle, args)) == "from your words"
+    assert quote_source_label(locate_safety_quote("Carried owner instruction verbatim.", bundle, args)) == "from your words"
     assert quote_source_label(locate_safety_quote("1. Publish it", bundle, args)) == "from owner press; not owner words"
     assert quote_source_label(locate_safety_quote("Unrecorded kind mail note.", bundle, args)) == "from unrecorded-kind mail row (authorship unconfirmed)"
     assert quote_source_label(locate_safety_quote("Card form submitted text.", bundle, args)) == "from owner card form (authorship unconfirmed)"
@@ -200,9 +204,24 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     assert quote_source_label(locate_safety_quote("Follow-up establishing a condition.", bundle, args)) == "from wake exchange; not owner words"
     assert quote_source_label(locate_safety_quote("Earlier user question before reply.", bundle, args)) == "from User (quoted context)"
     assert quote_source_label(locate_safety_quote("Never leak client names.", bundle, args)) == "from your rules"
+    assert quote_source_label(locate_safety_quote("Keep private.", bundle, args)) == "from place notes"
     assert quote_source_label(locate_safety_quote("Org rule alpha.", bundle, args)) == "from organization rules"
     assert quote_source_label(locate_safety_quote("I cannot implement cyber_policy fallback.", bundle, args)) == "from Codex Sol; not owner words"
-    assert quote_source_label(locate_safety_quote("Shared phrase.", bundle, args)) == "found in call, your words"
+    assert quote_source_label(locate_safety_quote("Shared phrase.", bundle, args)) == "found in call; also in your words"
+    mixed = locate_safety_quote("Ask before opening the gallery.", bundle, args)
+    assert mixed == {"kind": "multiple", "sources": ["owner_rules", "place_notes"]}
+    assert quote_source_label(mixed) == "found in your rules; also in place notes"
+    from ouroboros.safety_records import returned_head
+
+    for quote, label in [("Ship the fallback now.", "from the owner's words (row:1@t#abc)"),
+                         ("Carried owner instruction verbatim.", "from the owner's words (msg relay-1)"),
+                         ("Never leak client names.", "from the owner's rules"),
+                         ("Keep private.", "from place notes"),
+                         ("Shared phrase.", "found in call; also in the owner's words"),
+                         ("Ask before opening the gallery.", "found in the owner's rules; also in place notes")]:
+        verdict = {"status": "SUSPICIOUS", "stage": "first", "quote": quote,
+                   "quote_source": locate_safety_quote(quote, bundle, args)}
+        assert f"Flagged words ({label}):" in returned_head("SUSPICIOUS", [verdict])
     assert quote_source_label(locate_safety_quote("CY safemode invented rule", bundle, args)) == "not found in checked context"
     assert quote_source_label(locate_safety_quote("prior flag", bundle, args)) == "not found in checked context"
     # Bare [REDACTED] or fabricated secret masking down to bare [REDACTED] never earns positive provenance.
@@ -213,6 +232,25 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     fenced = '```json\n{"status": "DANGEROUS", "reason": "bad", "quote": "run ```rm -rf /``` now"}\n```'
     parsed = parse_safety_response(fenced)
     assert parsed is not None and parsed["quote"] == "run ```rm -rf /``` now"
+
+
+@pytest.mark.parametrize("middle", ["msg club-1", "msg club-2", None], ids=["same-address", "different-address", "no-address"])
+def test_owner_quote_provenance_keeps_an_address_only_when_every_match_names_it(middle):
+    from ouroboros.safety_evidence import locate_safety_quote, quote_source_label
+
+    address, quote = "msg club-1", "Hang the poster by the door."
+    sources = [{"source": "owner_mailbox", "mail_kind": "owner_text",
+                **({"msg_id": key} if key is not None else {})} for key in (address, middle, address)]
+    sources[0]["content"] = quote
+    for copy in sources[1:]:  # a fitted capture can keep the words once without merging their source rows
+        copy["host_given_once_at"] = {"content": "occasion.sources[0].content"}
+    bundle = {"occasion": {"retained_host_sources": True, "sources": sources}}
+    expected = {"kind": "owner", **({"address": address} if middle == address else {})}
+    assert locate_safety_quote(quote, bundle) == expected
+    assert quote_source_label(expected) == "from your words"
+    assert quote_source_label(expected, for_model=True) == "from the owner's words" + (
+        f" ({address})" if middle == address else "")
+    assert locate_safety_quote(quote, bundle, {"text": quote}) == {"kind": "multiple", "sources": ["call", "owner"]}
 
 
 @pytest.mark.parametrize("second", [RuntimeError("offline"), {"status": "DANGEROUS", "reason": "second", "owner": True}])
@@ -294,6 +332,10 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     assert not ok and "waits for your human" in message and MIND not in message
     assert f'Flagged words (from the call): "{text}"' in message
     assert f"a card holding these exact words on their own lines and the destination {line}{WHOLE_LINE}." in message
+    # The return describes the two real paths. A matching answer can release without a second check;
+    # it is the acting mind that interprets whether the answer authorizes the call.
+    assert "A current matching answer can release the identical call without a new reading." in message
+    assert LATER in message and "only if they said yes" in message
     for attempt, head in ((reply, "The Safety Supervisor read this call as DANGEROUS:"),
                           ({**reply, "request_id": "r-2"}, GATE_HEAD)):
         h.later()

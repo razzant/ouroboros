@@ -205,9 +205,14 @@ def test_quiz_question_renders_option_labels_and_answer_uses_quiz_text(monkeypat
     answer = _quiz_answer()
     assert render_row_text(answer) == plan_dialogue._quiz_text(answer)
     assert render_row_text(answer).startswith("[answer q1] chose (1) five")
-    # Delegated, not copied: the plan-review renderer is the one source of the answer text.
-    monkeypatch.setattr(plan_dialogue, "_quiz_text", lambda row: "SENTINEL " + row["quiz"]["quiz_id"])
-    assert render_row_text(answer) == "SENTINEL q1"
+    # Both reads delegate to the same renderer and preserve the requested mode.
+    def quiz_text(row, *, addressed=False):
+        mode = "addressed" if addressed else "ordinary"
+        return f"SENTINEL {mode} {row['quiz']['quiz_id']}"
+
+    monkeypatch.setattr(plan_dialogue, "_quiz_text", quiz_text)
+    assert render_row_text(answer) == "SENTINEL ordinary q1"
+    assert render_row_text(answer, addressed=True) == "SENTINEL addressed q1"
     plain = _out(text="Just words")
     assert render_row_text(plain) == "Just words"
 

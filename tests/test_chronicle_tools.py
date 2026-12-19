@@ -530,6 +530,127 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing
 
 
+@pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
+def test_addressed_read_recovers_only_the_recorded_choice_and_comment(tmp_path, host_card):
+    # The canonical answer row outlives the asking task's bounded card projection.
+    from ouroboros.dialogue_provenance import quote_parts
+
+    task_id, quiz_id, when = "asker001", "q-recorded", ts(1)
+    detail, comment = "Use the third sample.\nKeep the original.", "After lunch, please."
+    quiz = {"quiz_id": quiz_id, "options": ["Wait", "Proceed"], "option_details": ["Unchosen term", detail],
+            "answered_index": 1, "comment": comment, "state": "answered", "answered_at": when,
+            "question": "Other card context", "materials": [{"name": "reference-name.pdf"}],
+            "attachments": [{"name": "answer-name.pdf", "path": "uploads/answer-name.pdf"}],
+            "presence_contact": {"task_id": task_id, "binding_id": "place-1", "source_event_id": "event-1"}}
+    if host_card:
+        quiz["computer_offer"] = "synthetic-offer-fingerprint"
+    row = {"chat_id": 1, "direction": "system", "source": "owner_quiz_answer", "type": "quiz_answer", "ts": when,
+           "task_id": task_id, "client_message_id": f"quiz_answer:{task_id}:{quiz_id}", "quiz": quiz,
+           "text": f"Stored host frame: {comment}"}
+    chat(tmp_path, [row])
+    ctx = ctx_for(tmp_path)
+    address = addr(row)
+
+    exact = _memory_read(ctx, rows=True, **{"from": address, "to": address})
+    assert f"[Owner; {address}] [answer {quiz_id}] The owner pressed option 2" in exact
+    assert ("the program's text" if host_card else f"the text of task {task_id}") in exact
+    assert exact.count(detail) == exact.count(comment) == 1
+    assert exact.count("[Private to the owner") == 1 and 'source_event_id "event-1"' in exact
+    assert all(hidden not in exact for hidden in ("Unchosen term", "Other card context", "reference-name.pdf",
+                                                  "answer-name.pdf", "Stored host frame", "synthetic-offer-fingerprint"))
+    assert quote_parts(row) == (comment,)  # a read never turns card terms into the owner's quotation
+    ordinary = _memory_read(ctx, rows=True)
+    assert f'[answer {quiz_id}] chose (2) Proceed — "{comment}"' in ordinary and detail not in ordinary
+
+
+@pytest.mark.parametrize("index,details", [(True, ["First term", "Second term"]), (2, ["First term", "Second term"]),
+                                         (0, ["First term"])], ids=["bool", "out-of-range", "unpaired-details"])
+def test_addressed_read_never_guesses_choice_detail(tmp_path, index, details):
+    row = {"chat_id": 1, "direction": "system", "source": "owner_quiz_answer", "type": "quiz_answer", "ts": ts(1),
+           "task_id": "asker001", "client_message_id": "quiz_answer:asker001:q1", "quiz": {
+               "quiz_id": "q1", "state": "answered", "answered_at": ts(1), "options": ["Proceed", "Wait"],
+               "option_details": details, "answered_index": index, "comment": "Use my own words."}}
+    chat(tmp_path, [row])
+    result = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(row), "to": addr(row)})
+    assert result.count("Use my own words.") == 1 and all(detail not in result for detail in details)
+    assert ("The owner pressed option 1" if index == 0 else "own answer:") in result
+
+
+def _late_quiz_row(quiz, *, text):
+    task, qid = "asker001", quiz["quiz_id"]
+    return {"chat_id": 1, "direction": "in", "source": "web", "ts": ts(2), "text": text,
+            "client_message_id": f"quiz_late_answer:{task}:{qid}", "late_answer": {
+                "task_id": task, "quiz_id": qid, "answer_snapshot": {"task_id": task, "quiz": quiz}}}
+
+
+@pytest.mark.parametrize("with_comment", [False, True], ids=["press", "press-with-words"])
+@pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
+def test_addressed_read_late_answer_keeps_the_selected_terms_without_reading_the_card(tmp_path, monkeypatch,
+                                                                                   host_card, with_comment):
+    from ouroboros import owner_quiz
+    from ouroboros.dialogue_provenance import quote_parts
+
+    detail, comment = "Use the third sample.\nKeep the original.", "After lunch, please." if with_comment else ""
+    quiz = {"quiz_id": "q-late", "options": ["Wait", "Proceed"], "option_details": ["Unchosen term", detail],
+            "answered_index": 1, "comment": comment, "state": "answered", "answered_at": ts(1),
+            "answered_after_terminal": True, "publication_chat_id": 1, "publication_evidence": "pre_exposure",
+            "question": "Unrelated card question", "materials": [{"name": "reference-name.pdf"}],
+            "attachments": [{"name": "answer-name.pdf", "path": "uploads/answer-name.pdf"}]}
+    if host_card:
+        quiz["computer_offer"] = "synthetic-offer-fingerprint"
+    row = _late_quiz_row(quiz, text=comment or "2. Proceed")
+    follower = {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "Later words"}
+    chat(tmp_path, [row, follower])
+    monkeypatch.setattr(owner_quiz, "quiz_states", lambda *_: pytest.fail("an exact read reopened the current card"))
+    ctx, address = ctx_for(tmp_path), addr(row)
+
+    exact = _memory_read(ctx, rows=True, **{"from": address, "to": address})
+    assert f"{address}] [answer q-late] The owner pressed option 2" in exact
+    assert ("the program's text" if host_card else "the text of task asker001") in exact
+    assert exact.count(detail) == 1
+    assert all(hidden not in exact for hidden in ("Unchosen term", "Unrelated card question", "reference-name.pdf",
+                                                  "answer-name.pdf", "synthetic-offer-fingerprint"))
+    if with_comment:
+        assert exact.count(comment) == 1 and "wrote: " + comment in exact
+    else:
+        assert "wrote no words" in exact
+    assert quote_parts(row) == (comment,)  # neither the label nor its detail becomes a quotable field
+    ordinary = _memory_read(ctx, rows=True, **{"from": address, "to": addr(follower)})
+    assert f"{address}] {row['text']}" in ordinary and detail not in ordinary and "[answer q-late]" not in ordinary
+
+
+@pytest.mark.parametrize("case", ["legacy", "wrong-quiz", "wrong-task", "wrong-acceptance", "wrong-room", "wrong-body", "secret"])
+def test_addressed_read_late_answer_does_not_guess_terms(tmp_path, case):
+    quiz = {"quiz_id": "q-late", "state": "answered", "answered_after_terminal": True,
+            "options": ["Recorded label"], "answered_index": 0, "comment": "Physical words.",
+            "option_details": ["Unproved selected terms"], "answered_at": ts(1),
+            "publication_chat_id": 1, "publication_evidence": "pre_exposure"}
+    row = _late_quiz_row(quiz, text="Physical words.")
+    snapshot = row["late_answer"]["answer_snapshot"]
+    if case == "legacy":
+        del row["late_answer"]["answer_snapshot"]
+    elif case == "wrong-quiz":
+        quiz["quiz_id"] = "different-quiz"
+    elif case == "wrong-task":
+        snapshot["task_id"] = "another-task"
+    elif case == "wrong-acceptance":
+        row["client_message_id"] = "different-acceptance"
+    elif case == "wrong-room":
+        quiz["publication_chat_id"] = 2
+    elif case == "wrong-body":
+        quiz["comment"] = "Unrelated answer."
+    else:
+        quiz["secret_request"] = {"plugin_name": "synthetic-secret"}
+        quiz["secret_outcome"] = {"event": "secret_filled"}
+    chat(tmp_path, [row])
+
+    address = addr(row)
+    exact = _memory_read(ctx_for(tmp_path), rows=True, **{"from": address, "to": address})
+    assert exact.endswith(f"{address}] Physical words.")
+    assert all(hidden not in exact for hidden in ("Recorded label", "Unproved selected terms", "Unrelated answer.",
+                                                  "synthetic-secret", "secret_filled"))
+
+
 def test_one_row_the_selected_room_does_not_hold_is_said_not_returned_and_never_lost(tmp_path, monkeypatch):
     """A ``row:`` address names the chat it was written in; the room that shows it is its membership's, and a work
     moved from Main into a Project keeps its ``row:1@…`` addresses there. One row asked by itself (from = to, no task

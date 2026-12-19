@@ -109,6 +109,30 @@ def test_voice_owner_selects_my_humans_rows_and_matches_every_field_of_them(tmp_
     assert "question (task asker-1): Merge plan B?" in mine and "press (my human): (1) Yes" in mine
 
 
+@pytest.mark.parametrize("phase", ["quiz", "quiz_answer", "quiz_closed"])
+def test_words_search_names_host_written_card_fields_separately_from_a_task(tmp_path, phase):
+    for offset, asker, offer in ((0, "program-task", True), (1, "ordinary-task", False)):
+        quiz = {"quiz_id": f"q-{offset}", "question": "Pick a worker?", "options": ["Specific worker"],
+                "option_details": ["For this call"], "computer_offer": offer}
+        if phase == "quiz_answer":
+            quiz.update(answered_index=0, comment="After lunch, please.")
+        elif phase == "quiz_closed":
+            quiz.update(closed_actor="owner", closed_reason="Owner closed this card.")
+        _say(tmp_path, f"2026-11-01T10:00:0{offset}Z", "Pick a worker?", type=phase, quiz=quiz, task_id=asker,
+             direction="out" if phase == "quiz" else "system")
+
+    answer = _read(tmp_path, words=['"specific worker"'], order="oldest")
+    assert "total=2;" in answer and len(_addresses(answer)) == 2
+    assert "question (host): Pick a worker?" in answer
+    assert "option 1 (host): Specific worker — For this call" in answer
+    assert "option 1 (task program-task):" not in answer
+    ordinary = "Ouroboros (task ordinary-task)" if phase == "quiz" else "task ordinary-task"
+    assert f"option 1 ({ordinary}): Specific worker — For this call" in answer
+    if phase == "quiz_answer":
+        assert answer.count("press (my human): (1) Specific worker — For this call") == 2
+        assert answer.count("comment (my human): After lunch, please.") == 2
+
+
 def test_the_api_door_stamp_is_named_and_an_unstamped_row_claims_nothing(tmp_path):
     _say(tmp_path, "2026-11-01T10:00:00Z", "stamped words", client_surface={"channel": "api_command"})
     _say(tmp_path, "2026-11-01T10:01:00Z", "plain words")

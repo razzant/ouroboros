@@ -19,8 +19,9 @@ import binascii
 import hashlib
 import json
 import re
+from datetime import datetime
 from functools import cache
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 # Who wrote a source row, by the label the host recorded it under. ``with_author`` names rows apart from this table:
 # the run's opening text, a carried copy of a row addressed here, and a mail row by its trusted host-stamped kind: the
@@ -31,10 +32,9 @@ SOURCE_AUTHORS = {
     "origin_message": "the owner: a message recorded as a work's origin",
     "owner_mailbox": "the owner: a later message to this work",
     "direct_incoming": "the owner: a later message to this work",
-    "owner_quiz_answer": "the owner: the owner's answer to the card quoted in reply_to (the card's text was written "
-                         "by Ouroboros)",
+    "owner_quiz_answer": "the owner: the owner's answer to the card quoted in reply_to; the card is not their wording",
     "owner_press": "the owner's answer by a press of an offered option on the card in reply_to, with no words of their "
-                   "own (the option's label is the card's text, written by Ouroboros)",
+                   "own (the label belongs to the card)",
     "owner_card_input": "the owner's card input as recorded by the host; the owner's own wording is not established",
     # The place confirms the sending account at the message's source, wherever the work later reads it.
     **dict.fromkeys(("place_confirmed", "place_owner"),
@@ -84,6 +84,7 @@ _OPENING_AUTHORS = {  # ``initial_text``: the run's first turn, by what the host
     "other": "host or Ouroboros text that opened this run; not the owner's words",
 }
 UNATTRIBUTED = "unattributed; not attested owner words"
+UNCONFIRMED_PLACE_MAIL = "unconfirmed_place_message"
 FOCUS_OPENING = "safety_focus_opening"  # host's opening event identity, never a source of owner authority
 
 
@@ -327,6 +328,47 @@ def stamp_when(row: Any) -> str:
     return f"received {when}" if when and row.get("carrier") == "mailbox" and not when.startswith("received ") else when
 
 
+class _ReturnedSourceClock(NamedTuple):
+    at: datetime | None
+    note: str
+    receipt: bool
+    undated_decision: bool
+
+
+def returned_source_clock(row: Mapping[str, Any]) -> _ReturnedSourceClock:
+    """Order the return copy by card acceptance or by the source's clock. Continue keeps the earlier room's
+    verified time in ``delivered`` and its mailbox receipt in both ``ts`` and ``received``. The latter stays a
+    receipt even when there is no verified copy. Neither clock fills a missing card acceptance time."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, is_answered_card, is_card_input_row
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.owner_words import _item_time
+
+    stamp = _item_time(row)
+    receipt_only = stamp.startswith("received ")
+    recorded = parse_deadline_ts(stamp.removeprefix("received "))
+    receipt_stamp = stamp.removeprefix("received ") if receipt_only else row.get("received")
+    receipt = parse_deadline_ts(receipt_stamp) is not None
+    delivered = row.get("delivered")  # host-verified by the producer; only the room and timestamp survive in Safety
+    source_stamp = delivered.get("ts") if isinstance(delivered, Mapping) and delivered.get("chat_id") else None
+    verified = parse_deadline_ts(source_stamp)
+    source = verified
+    if verified is None and not receipt_only and stamp != receipt_stamp:
+        source_stamp, source = stamp, recorded
+
+    decision = is_card_input_row(row) or is_answered_card(row.get("reply_to"))
+    accepted = row.get(ANSWER_ACCEPTED_AT) if decision else None
+    at = parse_deadline_ts(accepted) if decision else source or recorded
+    notes = []
+    if decision and (at is not None or source is not None or receipt):
+        notes.append(f"answer accepted {accepted}" if at is not None else "answer acceptance time unknown")
+    if source is not None and (decision or receipt or verified is not None):
+        notes.append(f"source recorded {source_stamp}")
+    if receipt:
+        notes.append(f"received {receipt_stamp}")
+    return _ReturnedSourceClock(at, "; ".join(notes) or ("no recorded time" if at is None else ""),
+                                receipt, decision and at is None)
+
+
 def mailbox_mail_kind(entry: Any, item: Any = None, *, source: Any = None) -> str:
     """Trusted writer kind for an ``owner_mailbox`` row produced from mailbox ``entry`` and card ``item``. A drained row
     its writer recorded without a kind routes as owner text; that default is the reader's, so its ``recorded_kind``
@@ -354,38 +396,69 @@ def opening_card_mail_kind(submitted: Any) -> str:
     return ""
 
 
-def verified_chat_mail_kind(row, source, submitted, *, opening=False) -> str:
-    """The existing mail kind for an already verified physical owner row, not a reconstructed corpus row."""
+def verified_chat_mail_kind(row, source, submitted, *, opening=False, current_place=False) -> str:
+    """A place's current attribution belongs to a fresh read, never its stored mail kind."""
+    from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     if source != "owner_mailbox" or row.get("_owner_corpus_rebuilt") or "corpus_answer" in row:
+        return ""
+    if not current_place and row_provenance(row) == "place":
         return ""
     if opening_card_mail_kind(submitted):
         return OPENING_CARD_INPUT if opening else KIND_CARD_INPUT
     return KIND_OWNER_TEXT
 
 
-def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
+def held_mail_kind(row: Any, root: Any, *, source: Any, content: str | None = None, accounts=None) -> str:
     """The writer's kind a held chat row proves for its handed ``source`` label, read as the work my human addressed
     read it on delivery (``owner_relay.inject_relay``): its card against the root it was read from, and only for an
-    attested owner row. ``""`` for another author's row, a corpus rebuild, a press or any label but the mail's."""
+    attested owner row. When completing an existing physical sighting, ``content`` must match its words exactly.
+    ``""`` for another author's row, a corpus rebuild, a press or any label but the mail's."""
     from ouroboros.answer_facts import card_input, row_source
-    from ouroboros.owner_relay import quotable_owner_row
+    from ouroboros.owner_relay import owner_text, quotable_owner_row
 
     source_root = row.get("_owner_source_root") or root if isinstance(row, Mapping) else None
-    if source_root is None or not quotable_owner_row(row, source_root):
+    if source_root is None or not quotable_owner_row(row, source_root, accounts=accounts):
         return ""
     living = card_input(row, source_root)
-    kind = verified_chat_mail_kind(row, living.get("source") or row_source(row, "owner_mailbox", source_root), living)
+    if content is not None and content != (living["content"] if living else owner_text(row)):
+        return ""
+    kind = verified_chat_mail_kind(row, living.get("source") or row_source(row, "owner_mailbox", source_root),
+                                   living, current_place=True)
     return trusted_mail_kind(kind, source=source)
 
 
-def held_owner_source(key, row, source_root, origin, *, carried, cited):
-    """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind. Its
+def place_mail_context(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The source still reached this work, but its place no longer attests the author. Only change the fresh view."""
+    context = {**row, "source": UNCONFIRMED_PLACE_MAIL}
+    context.pop("mail_kind", None)
+    return context
+
+
+def complete_held_mail_kind(listed: dict[str, Any], item: Mapping[str, Any], held: Mapping[str, Any], root: Any,
+                            *, cites: str, accounts=None) -> None:
+    """Fill only a listed row's missing kind from its exact held twin. An explicit citation already lists
+    its source separately. An alias, a different digest or merely the same words does not prove a twin."""
+    from ouroboros.owner_relay import owner_row_address, owner_row_identity
+
+    if (listed.get("source") == "owner_mailbox" and not listed.get("mail_kind")
+            and isinstance(words := listed.get("content"), str)
+            and (digest := item.get("row_sha256")) and digest == listed.get("row_sha256") and digest != cites
+            and isinstance(twin := held.get(str(item.get("msg_id") or "")), Mapping)
+            and item.get("msg_id") == owner_row_address(twin)
+            and owner_row_identity(twin)["row_sha256"] == digest
+            and (kind := held_mail_kind(twin, root, source=listed["source"], content=words, accounts=accounts))):
+        listed["mail_kind"] = kind
+
+
+def held_owner_source(key, row, source_root, origin, *, carried, accounts=None):
+    """A retained row in the Safety corpus with the input kind its exact verified source supplies. Its
     ``reply_to`` is the card or message the row answers: a work card as the Reply's acceptance captured it."""
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, row_source
     from ouroboros.chat_references import accepted_work_card
-    from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_relay import owner_row_address, owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
 
@@ -399,12 +472,16 @@ def held_owner_source(key, row, source_root, origin, *, carried, cited):
                or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
                or accepted_work_card(row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
-    kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
-            if cited and quotable_owner_row(row, source_root) else "")
-    return {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
+    place = row_provenance(row) == "place"
+    verified = (quotable_owner_row(row, source_root, accounts=accounts)
+                if source == "owner_mailbox" or place else False)
+    kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]), current_place=True)
+            if verified and source == "owner_mailbox" and key == owner_row_address(row) else "")
+    view = {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
             "row_sha256": owner_row_identity(row)["row_sha256"], **carried, **({"mail_kind": kind} if kind else {}),
             **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
             **({"ts": when} if (when := _item_time(row)) else {}), **({"reply_to": replied} if replied else {})}
+    return place_mail_context(view) if place and not verified else view
 
 
 def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -1060,14 +1137,17 @@ def _nested_place_replies(row: Mapping[str, Any], bundle: Mapping[str, Any], giv
 
 
 def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict[str, Any]:
-    """Host-verified provenance of a Safety verdict's ``quote`` inside the masked capture it read; never alters verdicts."""
+    """Host-verified provenance inside the masked capture. Name an owner address only if all owner hits share it.
+
+    This annotates a verdict without changing it.
+    """
     if not isinstance(quote, str) or not quote.strip():
         return {"kind": "none"}
     if not isinstance(bundle, Mapping):
         return {"kind": "not_found"}
     from ouroboros.answer_facts import AFTER_ANSWER
     from ouroboros.owner_words import OWNER_WORD_SOURCES, PLACE_CONFIRMED
-    from ouroboros.safety_records import _masked_copy, _owner_source_kind, _plain, closure_notice
+    from ouroboros.safety_records import _THEIR_WORDS, _masked_copy, _owner_source_kind, _plain
 
     masked_q = str(_masked_copy(quote))
     candidates = [quote] + ([masked_q] if masked_q and masked_q != quote and _non_placeholder_text(masked_q) else [])
@@ -1087,7 +1167,6 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
     occasion = bundle.get("occasion") if isinstance(bundle.get("occasion"), Mapping) else {}
     retained = bool(occasion.get("retained_host_sources"))
     owner_hit, unconfirmed_hit, other_hit, quoted_hit = None, None, None, None
-    _owner_word_kinds = {"owner message", "owner message in a place", "owner context after answer", "carried owner input"}
     _unconfirmed_kinds = {"unrecorded-kind mail row", "owner card form", "owner card input"}
     for row in occasion.get("sources") or ():
         if not isinstance(row, Mapping):
@@ -1101,17 +1180,19 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
         ) if b]
         kind_label, _ = _owner_source_kind(row)
         has_author = bool(str(row.get("author") or "").strip())
-        verified_owner_kind = (kind_label in _owner_word_kinds) if has_author else (
+        verified_owner_kind = (kind_label in _THEIR_WORDS) if has_author else (
             row.get("source") in OWNER_WORD_SOURCES | {PLACE_CONFIRMED, AFTER_ANSWER}
             and kind_label not in _unconfirmed_kinds)
         is_owner = ((retained or row.get("cited_by_this_call") or row.get("source") == AFTER_ANSWER)
                     and verified_owner_kind and not closure_notice(row))
         if any(match(b) for b in bodies):
-            if is_owner and owner_hit is None:
-                owner_hit = str(row.get("msg_id") or "")
-            elif not is_owner and kind_label in _unconfirmed_kinds and unconfirmed_hit is None:
+            if is_owner:
+                address = str(row.get("msg_id") or "")
+                # None: no hit yet. Empty: owner words matched but their address is absent or not unique.
+                owner_hit = address if owner_hit is None or owner_hit == address else ""
+            elif kind_label in _unconfirmed_kinds and unconfirmed_hit is None:
                 unconfirmed_hit = kind_label
-            elif not is_owner and other_hit is None:
+            elif other_hit is None:
                 other_hit = "owner press" if kind_label == "owner press" else str(
                     row.get("author") or row.get("source") or "another source")
         if quoted_hit is None:
@@ -1134,16 +1215,18 @@ def locate_safety_quote(quote: str, bundle: Any, shown_args: Any = None) -> dict
     return {"kind": hits[0][0], **hits[0][1]} if len(hits) == 1 else {"kind": "multiple", "sources": [k for k, _ in hits]}
 
 
-def quote_source_label(source: Any) -> str:
+def quote_source_label(source: Any, *, for_model: bool = False) -> str:
+    """A model return can name a verified address; a notice keeps just the readable source label."""
     if not isinstance(source, Mapping):
         return ""
     kind = str(source.get("kind") or "")
-    names = {"call": "from the call", "owner_rules": "from your rules", "place_notes": "from your place notes",
+    whose = "the owner's" if for_model else "your"
+    names = {"call": "from the call", "owner_rules": f"from {whose} rules", "place_notes": "from place notes",
              "organization_rules": "from organization rules", "not_found": "not found in checked context"}
     if kind in names:
         return names[kind]
     if kind == "owner":
-        return f"from your words ({source['address']})" if source.get("address") else "from your words"
+        return f"from {whose} words" + (f" ({source['address']})" if for_model and source.get("address") else "")
     if kind == "unconfirmed":
         return f"from {source.get('author') or 'source'} (authorship unconfirmed)"
     if kind == "quoted_context":
@@ -1151,10 +1234,10 @@ def quote_source_label(source: Any) -> str:
     if kind == "other":
         return f"from {source.get('author') or 'another source'}; not owner words"
     if kind == "multiple":
-        short = {"call": "call", "owner": "your words", "owner_rules": "your rules", "place_notes": "place notes",
+        short = {"call": "call", "owner": f"{whose} words", "owner_rules": f"{whose} rules", "place_notes": "place notes",
                  "organization_rules": "organization rules", "unconfirmed": "unconfirmed source",
                  "quoted_context": "quoted context", "other": "other context"}
-        return "found in " + ", ".join(short.get(k, k) for k in (source.get("sources") or ()))
+        return "found in " + "; also in ".join(short.get(k, k) for k in (source.get("sources") or ()))
     return ""
 
 

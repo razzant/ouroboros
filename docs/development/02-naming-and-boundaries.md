@@ -81,7 +81,7 @@ Host code mints routing speaker identity by value (`control_routing._routing_iss
 
 - Task speech uses `KIND_TASK_MESSAGE` (`independent_task`), never `KIND_OWNER_TEXT`, across `owner_mailbox.TASK_MESSAGE_PROVENANCES`, `deliver_task_message` and `loop_round_limits` and outside owner corpora (`owner_source_sha256`), blocking self-authored asks (`tests/test_task_authored_messages.py`; ARCHITECTURE §6 "Owner routing verbs").
 - Host-held owner rows stay my human's across the tree by ingress possession, never task text's say-so: context/precedence for non-addressed targets (never acceptance criteria or reply debt), delivered verbatim to addressed live tasks at their next input boundary (`tests/test_helper_owner_words_flow.py`).
-- Card questions, options and details belong to the asking task; wordless presses are acts, not owner words, while typed comments stay verbatim (`tests/test_press_is_an_act.py`). Accounts (notes, plans, briefs, labels) carry author and timestamp (or `"not recorded"`; `context_compaction.note_written`), never posing as a person's words; host frames state who/when/route without interpreting intent—what a person meant is theirs to settle. Rest review-only.
+- Name the task or program that wrote a card when known. A press is an act, not owner text; keep typed comments verbatim (`tests/test_press_is_an_act.py`). Accounts (notes, plans, briefs, labels) carry author and timestamp (or `"not recorded"`; `context_compaction.note_written`), never posing as a person's words; host frames state who/when/route without interpreting intent—what a person meant is theirs to settle. Rest review-only.
 
 ### The owner corpus archives inputs; the owner door's stamp is the only authority
 

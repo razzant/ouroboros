@@ -1095,8 +1095,16 @@ def test_both_local_frames_of_a_late_answer_quote_its_question_as_its_history_ro
     assert "reply_to" not in accepted, "the quote is shown, never written into the row"
 
 
-@pytest.mark.parametrize("comment", ["", "  Follow the creek at dawn.  "])
-def test_late_quiz_bubble_is_selectable_only_when_it_contains_entered_words(tmp_path, monkeypatch, comment, healthy_main):
+@pytest.mark.parametrize(("card_fields", "comment", "label_author"), [
+    pytest.param({"question": "Which trail?"}, "", "the text of task trail-work", id="task-press"),
+    pytest.param({"question": "Which trail?", "computer_offer": "synthetic-program-fingerprint"}, "",
+                 "the program's text", id="program-press"),
+    pytest.param({}, "", "text from the recorded card", id="press-without-question"),
+    pytest.param({"question": "Which trail?"}, "  Follow the creek at dawn.  ", None, id="entered-words"),
+])
+def test_late_quiz_bubble_is_selectable_only_when_it_contains_entered_words(
+    tmp_path, monkeypatch, healthy_main, card_fields, comment, label_author,
+):
     from ouroboros.chat_references import ReplyExcerptNotAuthored, ingress_reply
     from ouroboros.gateway.task_decision import deliver_as_owner_message
     from ouroboros.owner_quiz import late_answer_owner_text
@@ -1105,7 +1113,7 @@ def test_late_quiz_bubble_is_selectable_only_when_it_contains_entered_words(tmp_
     bridge, echoes = _web_bridge(tmp_path, monkeypatch)
     monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
     block = {"quiz_id": "trail", "state": "answered", "answered_after_terminal": True,
-             "answered_index": 0, "options": ["Take the ridge"], "comment": comment}
+             "answered_index": 0, "options": ["Take the ridge"], "comment": comment, **card_fields}
     answer = {"task_id": "trail-work", "quiz_id": "trail", "answer_snapshot": {"task_id": "trail-work", "quiz": block}}
     text = late_answer_owner_text(block)
     assert deliver_as_owner_message(tmp_path, 1, text, "quiz_late_answer:trail-work:trail",
@@ -1130,9 +1138,10 @@ def test_late_quiz_bubble_is_selectable_only_when_it_contains_entered_words(tmp_
         reply = resolve_reply(tmp_path, address)
         # The bubble is still the owner's: a whole-row Reply names its author as it did; only the preview is the host's account.
         assert reply["role"] == "user" and reply["author_label"] == "You" and reply["kind"] == "message"
-        assert "wrote no words" in reply["snippet"]
+        expected = f"(host record: the owner pressed «1. Take the ridge» and wrote no words; the label is {label_author})"
+        assert reply["snippet"] == expected
         target = reply_target(tmp_path, reply)
-        assert "wrote no words" in target["text"] and "the text of task trail-work" in target["text"]
+        assert target["text"] == expected
         assert target["author"] == "System", "a model reads the account as the host's"
 
 

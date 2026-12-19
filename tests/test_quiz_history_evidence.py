@@ -286,6 +286,34 @@ def test_an_unmarked_older_card_row_reads_the_asking_tasks_stored_offer(runtime,
     assert _task_final_quote_parts(runtime.root, task_id) == ()
 
 
+@pytest.mark.parametrize("program", [False, True], ids=["same_words_by_task", "program"])
+def test_addressed_and_retained_projections_share_the_program_choice_without_rewriting_history(runtime, program):
+    from ouroboros.answer_facts import retained_card_input
+    from ouroboros.chat_chain import resolve_row
+    from ouroboros.owner_quiz import ComputerOffer, recorded_answer_frame
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    fingerprint = "synthetic-computer-fingerprint"
+    task_id = runtime.task["id"]
+    _publish(runtime, "computer-decision", COMPUTER_QUESTION, COMPUTER_LABELS, wait_for_answer=True,
+             _computer_offer=ComputerOffer(fingerprint) if program else None)
+    assert _answer(runtime, "computer-decision", request_id="computer-decision-press")[0] == 200
+    [row] = _facts(runtime)
+    address = _at(row)
+    kept = json.dumps(row, sort_keys=True)
+    assert row["text"] == recorded_answer_frame(row["quiz"], asker=task_id)
+
+    ctx = ToolContext(repo_dir=runtime.root, drive_root=runtime.root, task_id=task_id, current_chat_id=1)
+    shown = _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})
+    assert ("the program's text" in shown) is program
+    typed = retained_card_input(row, runtime.root)
+    assert typed["reply_to"]["author"] == ("Host program" if program else f"Ouroboros, task {task_id}")
+    assert typed["content"] == f"1. {COMPUTER_LABELS[0]}" and fingerprint not in shown + str(typed)
+    found, _ = resolve_row(runtime.root, address)
+    assert json.dumps(found, sort_keys=True) == kept
+
+
 def test_missing_legacy_document_leaves_authorship_and_last_words_unknown(runtime):
     from ouroboros.answer_facts import question_parts
     from ouroboros.task_store import read_document
@@ -557,6 +585,36 @@ def test_retry_heals_history_write_failure_from_the_winning_block(runtime, monke
     assert fact["quiz"]["answered_index"] == 0 and fact["quiz"]["comment"] == "Accepted"
     [mailbox] = drain_owner_entries(runtime.root, runtime.task["id"], include_acknowledged=True)
     assert mailbox["text"] == _letter(fact) and MAILBOX_ROUTE_FACT not in fact["text"]
+
+
+def test_answer_history_retry_keeps_the_same_physical_row_after_a_lost_receipt(runtime, monkeypatch):
+    from ouroboros import dialogue_store, owner_quiz
+    from ouroboros.chat_chain import row_address
+    from ouroboros.gateway.task_decision import _record_quiz_answer_history
+
+    _ask(runtime, "stable-block")
+    task_id = runtime.task["id"]
+    comment = "  Do it on Saturday.\nAfter lunch.  "
+    accepted = owner_quiz.record_answered(runtime.root, task_id, quiz_id="stable-block", option_index=0,
+                                         request_id="one-winner", comment=comment)
+    assert accepted["ok"]
+    block = accepted["block"]  # both calls use this exact snapshot, not a later POST's delivery fields
+
+    def lost_receipt(*_args, **_kwargs):
+        raise OSError("Lost the history receipt after append")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_quiz, "mark_quiz_history_written", lost_receipt)
+        with pytest.raises(OSError, match="Lost the history receipt"):
+            _record_quiz_answer_history(runtime.root, task_id, runtime.task, block, duplicate=False)
+    client_id = f"quiz_answer:{task_id}:stable-block"
+    [before] = dialogue_store.rows_by_client_id(runtime.root, client_id, chat_id=1)
+    original = row_address(before.row)
+    assert f"The owner pressed option 1 («First», the text of task {task_id}) and wrote: {comment}" in before.row["text"]
+    assert "First benefit and cost" not in before.row["text"]  # pin the pre-change stored sentence, not its new renderer
+    _record_quiz_answer_history(runtime.root, task_id, runtime.task, block, duplicate=True)
+    [after] = dialogue_store.rows_by_client_id(runtime.root, client_id, chat_id=1)
+    assert after.row == before.row and row_address(after.row) == original
 
 
 def test_answer_history_uses_canonical_root_and_project_binding(runtime):

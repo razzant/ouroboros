@@ -909,11 +909,10 @@ def deliver_quiz_answer(
 ) -> None:
     """Inject a typed quiz answer (#Q-2b).
 
-    The entry's ``text`` is the complete host-authored frame (structural
-    header + the owner's VERBATIM chosen label and optional comment, composed
-    at ingress time where the projection block is in hand). The model judges
-    freshness itself from the asked/answered timestamps in the frame — no
-    host staleness verdict (owner decision 30=A)."""
+    The drain supplies the model frame from the letter and its bound answer
+    snapshot, without changing the stored text. A press selects offered terms;
+    the comment is the owner's own wording. Protected outcomes carry no owner
+    words. The model judges freshness from the frame's dates (owner decision 30=A)."""
     append_message(str(entry.get("text") or ""))
     if event_queue is not None:
         try:

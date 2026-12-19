@@ -288,7 +288,7 @@ def placement_text(quote: dict, address: str, went: str, root: Any = None) -> tu
     row = quote["owner_row"]
     if shown:
         row = {**row, "_owner_reply_target": {k: v for k, v in shown.items() if k != AUTHORED_SOURCE}}
-    text = _quote_body(row, carried_quote_line(quote, address=address, fact={"went_to": went}), once=True)
+    text = _quote_body(row, carried_quote_line(quote, address=address, fact={"went_to": went}))
     if quote.get("attachments"):
         text += ("\n[Host fact: this context frame names the saved files; it does not place them in the session.]"
                  if went else f"\n{_PLACED_ATTACHMENTS}")

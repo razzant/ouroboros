@@ -405,6 +405,7 @@ def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_ro
     replies to and its file, staged, at its first input as at its actual birth; Safety lists it as their work's, and the
     root's next drain mails it nothing more."""
     from ouroboros.owner_relay import task_words_text
+    from ouroboros.safety_evidence import call_sources, locate_safety_quote
 
     root = _root(tmp_path)
     _e, _s, early_payload = _schedule(root)
@@ -419,15 +420,12 @@ def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_ro
     _e, _s, from_late = _schedule(late, objective="Check one lake")
     handed = from_early["metadata"][ow.FIELD]
 
-    def read(rows):  # which carrier supplied a row, through whose mail, and the writer's kind only the root's own
-        # record of the row holds (``mail_kind``: a copy a helper holds by mail carries none, as any carried row): no
-        # standing of it
-        return [{key: value for key, value in item.items() if key not in ("carrier", "task_id", "mail_kind")}
-                for item in rows]
+    def read(rows):  # which carrier supplied a row and through whose mail: no standing of it
+        return [{key: value for key, value in item.items() if key not in ("carrier", "task_id")} for item in rows]
 
     assert read(handed) == read(from_late["metadata"][ow.FIELD]), "by value, the same row as a late-born helper's helper's"
     assert [item.get("mail_kind") for helper in (from_early, from_late) for item in helper["metadata"][ow.FIELD]
-            if item["text"] == REPLIED] == [None, "owner_text"]
+            if item["text"] == REPLIED] == ["owner_text", "owner_text"]
     assert [(item["text"], item["carrier"]) for helper in (from_early, from_late) for item in helper["metadata"][ow.FIELD]
             if item["text"] == REPLIED] == [(REPLIED, "held"), (REPLIED, "ctx")], "a row of the tree, never went to"
     [reply] = [item for item in handed if item["text"] == REPLIED]
@@ -443,6 +441,16 @@ def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_ro
     assert "went to" not in birth and "went to" not in late_birth and "read_file(" in late_birth
     kid = _child(tmp_path, from_early)
     assert not _mail(kid) and REPLIED in str(ow.safety_sources(kid)), "born holding it, as its work's own words"
+    for member, reference in ((early, address), (kid, reply["ref"])):
+        shown = call_sources(ow.safety_sources(member), member.task_metadata, [])
+        bundle = {"occasion": {"retained_host_sources": True, "sources": shown}}
+        [view] = [item for item in shown if item.get("content") == REPLIED]
+        assert view["carried"] is True and "row_sha256" not in view
+        [(private, ids)] = [(item, ids) for item, ids in ow.safety_owner_ids(member, with_rows=True)
+                           if item.get("content") == REPLIED]
+        digest = row_address(row)["row_sha256"]
+        assert "carried" not in private and private["row_sha256"] == digest and ids == {f"row-sha256:{digest}"}
+        assert locate_safety_quote(REPLIED, bundle) == {"kind": "owner", "address": reference}
     _drain(root)
     assert not _mail(kid), "born holding the row: nothing more is mailed"
 

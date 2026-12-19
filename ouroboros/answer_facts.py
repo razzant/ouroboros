@@ -1,11 +1,8 @@
 """How an answered card reads to every reader: my human's press is an act, their words are theirs.
 
-Labels and details belong to the asking task at question time. For host-written cards (secret requests and computer
-confirmations, ``host_written_card``), ``question_parts`` attributes them to the program. A wordless choice is
-``owner_words.OWNER_PRESS``: counted by ``owner_input_revision``, owed a reply, carried to the same foci and read by
-Safety, never rendered or cited as authored words. All model-facing renderings here name the label's author: "your
-text" to the asker, "the text of task <asker>" to every other reader. The bubble's ``{n}. {label}`` is for display.
-Typed words stay verbatim. ``last_own_words`` can identify earlier words by time and address. No meaning is inferred.
+The option's text belongs to its author, including ``host_written_card``. A wordless choice is ``OWNER_PRESS``:
+counted, owed a reply, carried to descendants and read by Safety, never the owner's words. The bubble's
+``{n}. {label}`` is display. Typed words stay verbatim; ``last_own_words`` names earlier words by time and address.
 """
 
 from __future__ import annotations
@@ -22,6 +19,8 @@ WAITING_ANSWER_SEQ = "_update_quiz_opening_seq"
 ANSWER_ACCEPTED_AT = "answer_accepted_at"  # distinct from the physical delivery row's ts
 ANSWER_SUBMISSION = "answer_submission"  # exact living-card request identity, not a card's title or values
 REBUILT_ANSWER_STAMP = "_owner_corpus_answer_clock"  # passive facts, not part of a rebuilt quote's address
+PROGRAM_CARD_AUTHOR = "Host program"
+_RECORDED_CARD_TEXT = "text from the recorded card"
 
 
 def accepted_answer_stamp(block, *, retained=False):
@@ -147,12 +146,14 @@ def answer_limits_text(answer):
 
 
 def continued_card_lines(row: Mapping[str, Any]) -> list[str]:
-    """One answered card for the successor: the asking task's question, then the owner's answer, a press as their
-    act on that task's label (``answer_facts.option_answer``)."""
-    card = row.get("card") if isinstance(row.get("card"), dict) else {}
+    """One answered card for the successor: its question and the owner's act/words. A retained card names the asking
+    task but may not distinguish its labels from the program's (``option_answer`` reads the recorded choice)."""
+    from ouroboros.owner_source import continued_card_reply
+
+    card = _mapping(row.get("card"))
     options = card.get("options") if isinstance(card.get("options"), list) else []
     index, comment = card.get("answered_index"), str(card.get("comment") or "")
-    answer = (option_answer(card, index, comment, asker=row.get("source_task_id")) if type(index) is int
+    answer = (option_answer({**card, "reply_to": continued_card_reply(row)}, index, comment, model_input=True) if type(index) is int
               else f"The owner wrote (verbatim): {comment}" if comment.strip()
               else "The owner answered with an attachment and no words, without choosing an offered option"
               if row.get("attachments") and not str(row.get("content") or "").strip()
@@ -210,21 +211,24 @@ def text_owner(asker: Any, reader: Any = "") -> str:
     return f"the text of task {asker}" if asker else "the asking task's text"
 
 
-def option_answer(block: Mapping[str, Any], index: int, comment: Any, *, asker: Any = "", reader: Any = "") -> str:
-    """The sentence a model reads for an answer that took offered option ``index``: a press without words as an act
-    whose label (and detail) the asking task wrote when it asked, or the label beside the words typed with it."""
-    options = block.get("options") if isinstance(block.get("options"), list) else []
-    details = block.get("option_details") if isinstance(block.get("option_details"), list) else []
+def option_answer(block: Mapping[str, Any], index: int, comment: Any, *, asker: Any = "", reader: Any = "",
+                  model_input: bool = False, words_reference: str = "") -> str:
+    """Describe the press apart from any typed words; live input adds the selected detail and attributes host cards.
+    A ``words_reference`` points to the exact comment already shown. The stored form keeps its historical wording."""
     n, comment = index + 1, str(comment or "")
-    if not 0 <= index < len(options):
-        return f"The owner pressed option {n}, whose label is not recorded, and " + (
-            f"wrote: {comment}" if comment.strip() else "wrote no words.")
-    whose = text_owner(asker, reader)
+    wrote = f"wrote words beside it. {words_reference}" if words_reference else f"wrote: {comment}"
+    if (not isinstance(options := block.get("options"), list) or not 0 <= index < len(options)
+            or model_input and not (isinstance(options[index], str) and options[index].strip())):
+        return f"The owner pressed option {n}, whose label is not recorded, and " + (wrote if comment.strip() else "wrote no words.")
+    program = model_input and _program_card(block)
+    whose = ("the program's text" if program else _RECORDED_CARD_TEXT
+             if model_input and not asker else text_owner(asker, reader))
+    detail = details[index] if isinstance(details := block.get("option_details"), list) and index < len(details) else ""
+    also = (f", as is its detail «{detail}»" if (not model_input or isinstance(details, list)
+            and isinstance(detail, str) and len(details) == len(options)) and str(detail).strip() else "")
     if comment.strip():
-        return f"The owner pressed option {n} («{options[index]}», {whose}) and wrote: {comment}"
-    detail = str(details[index]) if index < len(details) else ""
-    also = f", as is its detail «{detail}»" if detail.strip() else ""
-    asked = "you asked" if whose == "your text" else "it asked"
+        return f"The owner pressed option {n} («{options[index]}», {whose}{also if model_input else ''}) and {wrote}"
+    asked = "you asked" if whose == "your text" else "the question was asked" if program or model_input and not asker else "it asked"
     return (f"The owner pressed option {n} and wrote no words. The label «{options[index]}» is {whose}{also}, "
             f"from when {asked} ({block.get('asked_at') or 'time not recorded'}).")
 
@@ -449,13 +453,18 @@ def fuller_reading(kept_source: Any, kept: Any, source: Any, fact: Mapping) -> b
 
 def press_record(shown: Any, asker: Any = "", *, who: str = "my human", card: Any = None) -> str:
     """The host's record of the act and its label. For a form, no quotable text does not imply no editing."""
-    wording = "; no quotable form text was recorded" if has_form_values(_mapping(card)) else " and wrote no words"
-    return f"(host record: {who} pressed «{shown}»{wording}; the label is {text_owner(asker)})"
+    card = _mapping(card)
+    wording = "; no quotable form text was recorded" if has_form_values(card) else " and wrote no words"
+    author = ("the program's text" if _program_card(card) else _RECORDED_CARD_TEXT
+              if card.get("quiz_id") and not _card_fields(card).get("author") and card.get("state") != "answered"
+              else text_owner(asker))
+    return f"(host record: {who} pressed «{shown}»{wording}; the label is {author})"
 
 
-def pressed_option_record(shown: Any, asker: Any = "", *, who: str = "my human") -> str:
-    """The host's record of the option a press chose, kept with the card it answered, apart from any words typed."""
-    return f"(host record: {who} pressed «{shown}»; the label is {text_owner(asker)})"
+def pressed_option_record(shown: Any, asker: Any = "", *, who: str = "my human", author_unrecorded: bool = False) -> str:
+    """Record a selected option beside any typed words. A flat quiz copy knows the label but may not know its author."""
+    author = _RECORDED_CARD_TEXT if author_unrecorded else text_owner(asker)
+    return f"(host record: {who} pressed «{shown}»; the label is {author})"
 
 
 def answer_source(block: Any, words_source: str = "owner_quiz_answer") -> str:
@@ -527,23 +536,19 @@ def submitted_fields_line(target: Mapping) -> str:
 
 
 def submission_evidence_lines(row: Mapping, *, opening: bool = False) -> list[str]:
-    """Data beside an original or later answer: files, submitted fields, and its sourced reply, in that order.
-
-    The original also shows its asking card as a question. A later answer has its own separate question rendering.
-    """
+    """Files, submitted fields and the bound Reply beside the answer. A later quiz without a separate card view
+    shows its retained question and choice here, under the card's address, without another source read."""
     from ouroboros.chat_uploads import retained_attachments_note
     from ouroboros.dialogue_provenance import program_reply_text
 
-    lines = []
-    if files := retained_attachments_note(row.get("attachments")):
-        lines.append(files)
-    target = row.get("reply_to")
-    if fields := submitted_fields_line(target):
-        lines.append(fields)
-    if not isinstance(target, dict):
-        return lines
-    if opening and target.get("text") and str(target.get("address") or "").startswith(("quiz ", "card ")):
-        lines += [f"Question from {target.get('author') or 'an unrecorded author'} ({target['address']}):", target["text"]]
+    target = _mapping(row.get("reply_to"))
+    lines = list(filter(None, (retained_attachments_note(row.get("attachments")), submitted_fields_line(target))))
+    if text := target.get("text"):
+        address = str(target.get("address") or "")
+        if opening and address.startswith(("quiz ", "card ")):
+            lines += [f"Question from {target.get('author') or 'an unrecorded author'} ({address}):", text]
+        elif is_answered_card(target) and not isinstance(row.get("card"), dict):
+            lines += [f"Recorded card ({address}):", text]
     if quote := program_reply_text(target):
         lines.append(quote)
     return lines
@@ -683,8 +688,8 @@ def row_words(row: Any, root: Any = None) -> str:
         carried = row.get("corpus_answer") or {}
         if carried.get("rendered"):
             return owner_text(row)
-        return press_record(owner_text(row), carried.get("source_task_id") or answered_card_source(row, root)[1],
-                            card=reading or carried)
+        block, asker = answered_card_source(row, root) if not carried else (None, None)
+        return press_record(owner_text(row), carried.get("source_task_id") or asker, card=reading or carried or block)
     return owner_text(row)
 
 
@@ -741,8 +746,8 @@ def answered_card(block: Any, words: str) -> dict[str, Any] | None:
     """What a successor reads of the card an owner answer replies to, or None.
 
     ``block`` must be an answered card whose recorded owner words are exactly ``words``.
-    The question and options are the asking task's words; they ride beside the answer
-    and never enter the owner corpus.
+    The selected fields ride beside the answer, never as owner words. A caller with the
+    whole block can project its author; this compact view does not carry the offer fingerprint.
     """
     import copy
 
@@ -752,19 +757,6 @@ def answered_card(block: Any, words: str) -> dict[str, Any] | None:
             and block.get("state") == STATE_ANSWERED and late_answer_owner_text(block) == words):
         return None
     return {key: copy.deepcopy(block[key]) for key in CARD_FIELDS if key in block}
-
-
-def carded(row: dict[str, Any], source: Any, root: Any = None) -> dict[str, Any]:
-    """An exact card's identity, acceptance clock and files beside the words it records."""
-    from ouroboros.chat_uploads import stored_refs
-
-    block, asker = answered_card_source(source, root)
-    card = answered_card(block, row["content"])
-    if card and all(isinstance(value, str) and value for value in (asker, card.get("quiz_id"))):
-        row.update(source_task_id=asker, quiz_id=card["quiz_id"], card=card, **accepted_answer_stamp(card))
-        if files := stored_refs(block.get("attachments")):
-            row.setdefault("attachments", files)
-    return row
 
 
 def answered_card_source(row: Any, root: Any = None) -> tuple:
@@ -784,10 +776,7 @@ def answered_card_source(row: Any, root: Any = None) -> tuple:
 def answered_card_reply(block: Any, task_id: Any) -> dict[str, str]:
     """The card my human answered, as the message their answer replies to (a corpus row's ``reply_to``), or {}.
 
-    The whole subject the card showed (question, options with details, stake, assumption, materials) is the asking
-    task's words: it rides beside the owner's answer for every reader of the corpus (Safety, reviewers, children,
-    Continue), never as the owner's words; the host's record of the pressed option closes it, so a choice survives
-    beside a comment. A secret request's form has none."""
+    The card's subject and pressed option ride beside the owner's answer, including a comment. A secret request has none."""
     block = block if isinstance(block, Mapping) else {}
     if block.get("secret_request") or not str(block.get("question") or "").strip():
         return {}
@@ -802,7 +791,8 @@ def answered_card_reply(block: Any, task_id: Any) -> dict[str, str]:
     lines += [f"Materials: {', '.join(materials)}"] * bool(materials)
     if type(block.get("answered_index")) is int:
         lines.append(f"(host record: my human pressed option {block['answered_index'] + 1})")
-    return {"address": f"quiz {block.get('quiz_id')} of task {task_id}", "author": f"Ouroboros, task {task_id}",
+    return {"address": f"quiz {block.get('quiz_id')} of task {task_id}",
+            "author": PROGRAM_CARD_AUTHOR if host_written_card(block) else f"Ouroboros, task {task_id}",
             "text": "\n".join(lines)}
 
 
@@ -829,6 +819,11 @@ def host_written_card(block: Any) -> bool:
     to run a job once on a named computer (``computer_offer``: fingerprint on the task's card, neutral bool on
     the chat row only; ``owner_quiz.ComputerOffer``)."""
     return isinstance(block, Mapping) and bool(block.get("secret_request") or block.get("computer_offer"))
+
+
+def _program_card(card: Any) -> bool:
+    reply = _card_fields(_mapping(card))
+    return host_written_card(card) or (is_answered_card(reply) and reply.get("author") == PROGRAM_CARD_AUTHOR)
 
 
 def _card_words(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> tuple[str, ...]:
@@ -966,8 +961,8 @@ def retained_card_input(row: Mapping, root: Any) -> dict:
                  and row.get("direction") == "system" else owner_text(row))
         if (card := answered_card(block, words)) and card.get("quiz_id"):
             files = answer_evidence(block.get("attachments"))
-            return late_quiz_input({"task_id": asker, "quiz_id": card["quiz_id"]},
-                                   {**card, **({"attachments": files} if files else {})}, "owner_quiz_answer")
+            return late_quiz_input({"task_id": asker, "quiz_id": card["quiz_id"]}, {**block, "attachments": files},
+                                   "owner_quiz_answer")
     if isinstance(block, Mapping) or row.get("type") == "quiz_answer":
         return {"source": OWNER_CARD_INPUT, "content": "Quiz answer received. Its accepted answer is unavailable."}
     return {}

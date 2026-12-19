@@ -368,3 +368,42 @@ def test_review_evidence_signs_a_place_row_by_the_snapshot_without_an_activated_
     assert source is not None
     [stored] = [line for line in source["rows"] if line.get("text") == row["text"]]
     assert stored["author"] == author, "the room source reads the same author"
+
+
+@pytest.mark.parametrize("carrier", ["field", "corpus", "opening"])
+def test_task_owner_projection_rechecks_held_place_digest(tmp_path, place, carrier):
+    from copy import deepcopy
+
+    from ouroboros.owner_held_state import held_copy, owner_row_identity
+    from ouroboros.owner_words import FIELD, task_owner_projection
+
+    row = _place_row(place.place_id, text="Keep this restriction.")
+    origin = {**owner_row_identity(row), "client_message_id": row["client_message_id"]}
+    digest = origin["row_sha256"]
+    # Identical words said through the owner door remain attached to their own physical row.
+    main = {"ts": row["ts"], "direction": "in", "chat_id": 1, "text": row["text"], "client_message_id": "direct"}
+    held = {key: held_copy(source, tmp_path) for key, source in (("place", row), ("main", main))}
+    record = {"held_owner_messages": held, "origin_message_text": "An unused fallback."}
+    if carrier == "field":
+        record[FIELD] = [{"source": "owner_mailbox", "carrier": "mailbox", "text": row["text"], "row_sha256": digest}]
+    elif carrier == "corpus":
+        record["owner_corpus"] = [{"source": "owner_mailbox", "content": row["text"], "row_sha256": digest}]
+    else:
+        record.update(origin_message_ref=origin, origin_message_text=row["text"])
+        record["owner_corpus"] = [{"source": "origin_message", "content": row["text"]}]
+    saved = deepcopy(record)
+
+    def digests(task):
+        rows, absent, restrictions = task_owner_projection(tmp_path, "saved-work", task=task, include_mailbox=False)
+        assert absent == "" and restrictions == []
+        assert rows and all(word["text"] == row["text"] for word in rows), "no switch to an unused fallback"
+        return {word["row_sha256"] for word in rows if word.get("row_sha256")}
+
+    main_digest = owner_row_identity(main)["row_sha256"]
+    assert digests(record) == {digest, main_digest}
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner",
+                      platform_actor_id="anton", account_id="qa")
+    assert digests(record) == {main_digest}
+    assert record == saved
+    assert digests({**record, "held_owner_messages": {"main": held["main"]}}) == {digest, main_digest}, (
+        "without the exact retained Place source, the reader does not infer revocation from by-value text")

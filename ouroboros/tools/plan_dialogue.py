@@ -9,7 +9,7 @@ import subprocess
 from bisect import bisect_right
 from functools import cached_property
 from itertools import accumulate
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from ouroboros.dialogue_evidence import own_room_chat, read_room_source, task_room_record
 from ouroboros.owner_words import owner_words_text
@@ -288,7 +288,42 @@ def _offered(quiz: dict) -> list[dict]:
     return buttons
 
 
-def _quiz_text(row: dict, *, provenance: bool = False) -> str:
+def _addressed_choice(row: Mapping[str, Any]) -> str:
+    """The exact row's chosen terms and comment, without a second read of the card or its files."""
+    from ouroboros.answer_facts import option_answer, pressed_index
+
+    if row.get("type") == "quiz_answer":
+        if row.get("direction") != "system" or row.get("source") != "owner_quiz_answer":
+            return ""
+        quiz, asker = row.get("quiz"), row.get("task_id")
+    elif row.get("direction") == "in" and row.get("late_answer"):
+        from ouroboros.dialogue_provenance import non_owner_author
+        from ouroboros.owner_quiz import late_answer_owner_text, late_answer_ref, proven_publication
+
+        ref = late_answer_ref(row["late_answer"]) or {}
+        quiz = ref.get("answer_snapshot", {}).get("quiz")
+        asker = ref.get("task_id")
+        if (not quiz or non_owner_author(row)
+                or row.get("client_message_id") != f"quiz_late_answer:{asker}:{ref['quiz_id']}"
+                or proven_publication(quiz) not in (None, row.get("chat_id"))
+                or row.get("text") != late_answer_owner_text(quiz)):
+            return ""
+    else:
+        return ""
+    index = pressed_index(quiz)
+    if (index is None or quiz.get("state") != "answered" or quiz.get("secret_outcome")
+            or not isinstance(options := quiz.get("options"), list) or not 0 <= index < len(options)):
+        return ""
+    return f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(
+        quiz, index, quiz.get("comment"), asker=asker, model_input=True)
+
+
+def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: bool = False) -> str:
+    if addressed:
+        if choice := _addressed_choice(row):
+            return choice
+        if row.get("type") not in {"quiz", "quiz_answer", "quiz_closed"}:
+            return ""  # a late row without proved selected terms keeps its ordinary rendering
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
     options = [str(o) for o in quiz.get("options") or []] if isinstance(quiz.get("options"), list) else []
     qid = str(quiz.get("quiz_id") or "")
@@ -301,8 +336,7 @@ def _quiz_text(row: dict, *, provenance: bool = False) -> str:
         return f"[secret request {qid}] {secret_outcome_summary(quiz)}"  # host metadata: plugin and field ids, never a value
     if row.get("type") == "quiz_answer":
         index = quiz.get("answered_index")
-        # A press chooses another author's words. Only the council's snapshot spells this out
-        # and shows the detail: ordinary room views keep their bytes and their cached prefix.
+        # The council's snapshot also spells out the author and detail; ordinary room views keep their bytes.
         from ouroboros.answer_facts import host_written_card
 
         author = "the host's" if host_written_card(quiz) else "the asking task's"
