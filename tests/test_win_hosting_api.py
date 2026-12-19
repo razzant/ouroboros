@@ -867,14 +867,20 @@ def test_a_key_file_another_account_can_change_is_refused_and_kept_whole(host, m
     assert win_hosting.load_state(host.root)["receipt"] == receipt
 
 
+def _seed_user_keys(data: bytes) -> pathlib.Path:
+    """Give the fixture account the same file permissions as a real key write."""
+    account = win_hosting.read_account()
+    hosting_setup._replace_user_keys(account, data)
+    assert win_hosting.read_user_keys(account) == {"data": data, "problem": ""}
+    return pathlib.Path(account["profile"]) / ".ssh" / "authorized_keys"
+
+
 def test_a_key_write_that_is_not_an_addition_is_refused_before_any_record(host, monkeypatch):
     """Review of 4edd823d, finding 1: under the key file lock the edit must keep the current bytes as its start and
     remove nothing; an edit that would change a line already there is refused before the record or the file."""
     host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
-    folder = host.root / "profile" / ".ssh"
-    folder.mkdir(parents=True)
     old = (KEYS[2] + "\r\n").encode("ascii")
-    (folder / "authorized_keys").write_bytes(old)
+    keys = _seed_user_keys(old)
     real = win_hosting.normalise_keys
 
     def rewritten(data, **kwargs):
@@ -884,7 +890,7 @@ def test_a_key_write_that_is_not_an_addition_is_refused_before_any_record(host, 
     monkeypatch.setattr(win_hosting, "normalise_keys", rewritten)
     response = _client(host.root).post(f"{PREFIX}/authorize-key", json={"key": KEYS[1]})
     assert response.status_code == 409 and response.json()["code"] == "keys_unpreservable", response.text
-    assert (folder / "authorized_keys").read_bytes() == old
+    assert keys.read_bytes() == old
     assert win_hosting.load_state(host.root)["receipt"] is None
 
 
@@ -894,16 +900,14 @@ def test_a_key_file_is_written_only_while_the_result_can_still_be_read_and_undon
     result of exactly 1 MiB (the reader's limit) is written, recorded and read back; one byte more is refused
     (409 keys_unpreservable) and the file and the stored state stay as they were."""
     host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
-    folder = host.root / "profile" / ".ssh"
-    folder.mkdir(parents=True)
     added = f"{_line(KEYS[1])}\r\n".encode("ascii")
     room = win_hosting._READ_LIMIT - len(added) + over
     filler = (b"#" + b"x" * 1022 + b"\n") * (room // 1024)
     old = filler + b"#" + b"y" * (room - len(filler) - 2) + b"\n"
     assert len(old) == room
-    (folder / "authorized_keys").write_bytes(old)
+    keys = _seed_user_keys(old)
     response = _client(host.root).post(f"{PREFIX}/authorize-key", json={"key": KEYS[1]})
-    data = (folder / "authorized_keys").read_bytes()
+    data = keys.read_bytes()
     if over:
         assert response.status_code == 409 and response.json()["code"] == "keys_unpreservable", response.text
         assert "would grow over 1 MiB" in response.json()["error"]
@@ -1248,14 +1252,12 @@ def test_a_key_file_it_could_not_keep_byte_for_byte_is_refused_before_any_record
     """RR2 fix 3: an account's own key file in UTF-16 is neither re-encoded nor recorded: the key is refused with what
     to do, and the file and the state stay as they were."""
     host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
-    folder = host.root / "profile" / ".ssh"
-    folder.mkdir(parents=True, exist_ok=True)
     utf16 = b"\xff\xfe" + "ssh-ed25519 AAAA ключ\r\n".encode("utf-16-le")
-    (folder / "authorized_keys").write_bytes(utf16)
+    keys = _seed_user_keys(utf16)
     refused = _client(host.root).post(f"{PREFIX}/authorize-key", json={"key": KEYS[1]})
     assert refused.status_code == 409 and refused.json()["code"] == "keys_unpreservable"
     assert "save it as UTF-8" in refused.json()["error"]
-    assert (folder / "authorized_keys").read_bytes() == utf16 and win_hosting.load_state(host.root)["receipt"] is None
+    assert keys.read_bytes() == utf16 and win_hosting.load_state(host.root)["receipt"] is None
 
 
 # --- review of c51edd09: no retry takes a second identical line ---------------------------------------------------------
@@ -1266,9 +1268,7 @@ def _duplicated_own_key(host):
     host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
     line = _line(KEYS[1])
     ours, sha = f"{line}\r\n".encode("ascii"), win_hosting.line_sha256(line)
-    keys = host.root / "profile" / ".ssh" / "authorized_keys"
-    keys.parent.mkdir(parents=True)
-    keys.write_bytes(b"# mine\n" + ours + ours)
+    keys = _seed_user_keys(b"# mine\n" + ours + ours)
     receipt = _with_receipt(host.root, server="untouched", service_before=None, rule_before=None,
                             key_lines_added={"admin": [], "user": [sha]}, admin_keys_existed=None)
     return keys, ours, sha, receipt
