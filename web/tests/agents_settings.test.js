@@ -47,10 +47,10 @@ const ROSTER = () => [
 
 // The settings server's roster half: the stored list, its token, and one queue of scripted answers. `hold`: a promise
 // each read of the document waits on, so a test says when that read answers.
-function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, hold = null } = {}) {
+function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, hold = null, plain = {} } = {}) {
     const server = { roster: { enabled: true, items }, saved, version: 0, posts: [], generic: [], answers: [], reads: 0, hold,
         meta, plain: { OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS: '', OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT: 6, OUROBOROS_MAX_SUBAGENT_DEPTH: 3,
-            OUROBOROS_SUBAGENT_WORKTREE_ROOT: '', OUROBOROS_SUBAGENT_PROJECTS_ROOT: '' } };
+            OUROBOROS_SUBAGENT_WORKTREE_ROOT: '', OUROBOROS_SUBAGENT_PROJECTS_ROOT: '', ...plain } };
     server.token = () => `roster@${server.version}`;
     server.agent = (id) => server.roster.items.find((item) => item.subagent_id === id);
     server.document = () => ({
@@ -111,6 +111,8 @@ async function open(t, path = 'agents', options = {}) {
             return node;
         };
     }
+    if (options.warmSettings) { await readSettings(); server.hold = options.warmSettings; }
+    if (options.holdPool) env.routes.set('/api/review-pool', async () => { await options.holdPool; return response({ pool: [], row_costs: {} }); });
     const container = new NodeStub();
     env.mount.appendChild(container);
     const asked = [];
@@ -414,7 +416,9 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     function heldCatalog() {
         let arrive;
         const pending = new Promise((resolve) => { arrive = resolve; });
-        return { arrive, read: async (url) => {
+        const urls = [];
+        return { arrive, urls, read: async (url) => {
+            urls.push(url);
             if (url.includes('harness_id=agy')) await pending;
             return response({ read_state: 'ok', items: [], errors: [], session_catalog: { models: [{ id: 'claude-other' }] } });
         } };
@@ -426,7 +430,7 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
             let page;
             try {
                 page = await open(pageTest, 'agents', catalog ? { ...options, status, catalog: catalog.read } : options);
-                await check(page, catalog?.arrive);
+                await check(page, catalog?.arrive, catalog?.urls);
             } finally {
                 try {
                     page?.handle.unmount();
@@ -471,6 +475,22 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
         await appearedChip.fire('click', {});
         assert.deepEqual(fromAll.heads(), ['s']);
     });
+
+    for (const scope of ['work', 'owned', undefined]) {
+        await withPage(`saved Cursor pin: ${scope ?? 'legacy core'}`, {
+            items: [session('s', 'cursor=context/1m/gemini-4-neon-xhigh', { route: {
+                kind: 'agent_session', target_id: 'cursor=context/1m/gemini-4-neon-xhigh', credential_profile_id: 'work-only',
+            } })],
+            meta: { setup_contract: { scopedModelCatalogs: true, nativeSessionAccountScope: scope }, connections: [] },
+        }, async (page, _arrive, urls) => {
+            const head = page.head('s').querySelector('.ui-row-title');
+            assert.equal(head.textContent.includes('Unavailable'), scope !== 'work');
+            assert.equal(Boolean(page.container.querySelector('[data-agents-filter="unavailable"]')), scope !== 'work');
+            await page.shown();
+            assert.equal(urls.some((url) => url.includes('harness_id=cursor')), scope !== 'work',
+                'a list reload never hands a managed pin to the service; owned and legacy lists still read it');
+        });
+    }
 
     // Initial view=unavailable: empty before agy settles, then ['s'] with Unavailable 1.
     await withPage('Unavailable: an initially empty list receives the row', {
@@ -1341,4 +1361,270 @@ test('duplicating a legacy rechecks_flags agent strips rechecks_flags so the cop
     assert.equal(Boolean(added.rechecks_flags), false, 'legacy rechecks_flags was stripped from the copy');
     copy.handle.unmount();
     page.handle.unmount();
+});
+
+// R1 (Cursor windows). The fixture matches one compound selector; the facets bind theirs under their facet (`A B`). For
+// these tests only, a descendant combinator is read as a browser reads it; the prototype is restored after.
+function withDescendants(t) {
+    const proto = NodeStub.prototype, own = proto.querySelectorAll;
+    proto.querySelectorAll = function querySelectorAll(selector) {
+        const parts = selector.includes(',') ? [selector] : selector.trim().split(/\s+(?![^[]*\])/);
+        if (parts.length !== 2) return own.call(this, selector);
+        return own.call(this, parts[1]).filter((node) => {
+            for (let up = node.parentElement; up && up !== this; up = up.parentElement) if (up.matches(parts[0])) return true;
+            return false;
+        });
+    };
+    t.after(() => { proto.querySelectorAll = own; });
+}
+const NEON_WINDOW = 'cursor=context/1m/gemini-4-neon-xhigh';
+const neonAgent = (target = NEON_WINDOW) => session('neon', target,
+    { review_eligible: true, route: { kind: 'agent_session', target_id: target, credential_profile_id: 'personal' } });
+// The personal Cursor account's answer, as the engine shapes it: Gemini 4 Neon's family and its four windows.
+function neonCatalog(urls = []) {
+    const offer = (context, level) => ({ selector: `context/${context}/gemini-4-neon-${level}`, modelId: `gemini-4-neon-${level}`,
+        context, label: context.toUpperCase(), effort: level });
+    const members = ['high', 'xhigh'].map((effort) => ({ effort, id: `gemini-4-neon-${effort}` }));
+    const cursor = { id: 'cursor', model_contexts: 'declared', model_catalog: { source: 'cursor', accounts: [{ credentialProfileId: 'personal',
+        availability: 'available', problem: null, catalog: { models: members.map(({ id }) => ({ id })),
+            modelFamilies: [{ selector: 'family/gemini-4-neon', label: 'Gemini 4 Neon', effortLevels: ['high', 'xhigh'], members }],
+            modelContexts: ['1m', '300k'].flatMap((context) => ['high', 'xhigh'].map((level) => offer(context, level))) } }] },
+        models: members.map(({ id }) => ({ id, credential_profile_id: 'personal' })) };
+    return (url) => {
+        urls.push(String(url));
+        return response({ read_state: 'ok', items: [], errors: [], model_sources: [], session_catalog: cursor });
+    };
+}
+// The page's own controls, driven as a browser drives them: a select's change, the Model chooser's input (session models
+// carry no `selectionValue`, so a pick from its list is the same plain input as typing), the real Save.
+function neonForm(page) {
+    const field = (key) => page.container.querySelector(`[data-subagent-field="${key}"]`);
+    const doc = page.env.document, rect = () => ({ left: 16, top: 120, right: 256, bottom: 152, width: 240, height: 32 });
+    return { field,
+        facet: () => page.container.querySelector('[data-subagent-context-facet]'),
+        note: () => page.container.querySelector('[data-subagent-context-note]').textContent,
+        async choose(key, value) {
+            const select = field(key);
+            select.value = value;
+            await select.fire('change', { target: select });
+            await settle();
+        },
+        async typeModel(value, { commit = false } = {}) {
+            // An input that keeps the row drawn opens the chooser too: it gets the room a browser would give it.
+            const input = field('model');
+            input.getBoundingClientRect = rect;
+            input.closest('.ui-field').getBoundingClientRect = rect;
+            const popup = doc.getElementById(input.getAttribute('aria-controls')).closest('[data-model-popup]');
+            Object.assign(popup, { offsetWidth: 240, offsetHeight: 120, style: { setProperty() {} } });
+            Object.assign(doc.defaultView, { innerWidth: 800, innerHeight: 600 });
+            input.value = value;
+            await input.fire('input', { target: input });
+            if (commit) await input.fire('change', { target: input });
+            await settle();
+        },
+        async describe(words) {
+            const use = field('recommended_use');
+            use.value = words;
+            await use.fire('input', { target: use });
+            await settle();
+        },
+        async save() {
+            await page.container.querySelector('[data-editor-save]').fire('click');
+            await settle();
+        } };
+}
+
+// The Model field shows a saved window's model without the window: that model typed or picked again on the window the
+// row holds now is no change, and Save keeps the selector whole. A window left under Context, or another program, is
+// never brought back by the same short name; another model is the owner's change.
+for (const [name, edit, expected] of [
+    ['the model shown typed again keeps its window', async (form) => form.typeModel('gemini-4-neon-xhigh'),
+        { target_id: NEON_WINDOW, credential_profile_id: 'personal' }],
+    ['another model typed on purpose is that model', async (form) => form.typeModel('gemini-4-neon-high'),
+        { target_id: 'cursor=gemini-4-neon-high', credential_profile_id: 'personal' }],
+    ['filtering then choosing the same member preserves the window', async (form) => {
+        await form.typeModel('neon');
+        await form.typeModel('gemini-4-neon-xhigh', { commit: true });
+    }, { target_id: NEON_WINDOW, credential_profile_id: 'personal' }],
+    ['choosing another member then returning does not restore the window', async (form) => {
+        await form.typeModel('gemini-4-neon-high', { commit: true });
+        await form.typeModel('gemini-4-neon-xhigh', { commit: true });
+    }, { target_id: 'cursor=gemini-4-neon-xhigh', credential_profile_id: 'personal' }],
+    ['Default under Context, then the same model typed: no window comes back', async (form) => {
+        await form.choose('context', '');
+        await form.typeModel('gemini-4-neon-xhigh');
+    }, { target_id: 'cursor=gemini-4-neon-xhigh', credential_profile_id: 'personal' }],
+    ['another program, then the same short name: it stays that program’s', async (form) => {
+        await form.choose('route', 'session:claude');
+        await form.typeModel('gemini-4-neon-xhigh');
+    }, { target_id: 'claude=gemini-4-neon-xhigh', credential_profile_id: undefined }],
+]) {
+    test(`a Cursor agent saved with a window: ${name}`, async (t) => {
+        withDescendants(t);
+        const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };
+        const page = await open(t, 'agents/neon', { items: [neonAgent()], meta, catalog: neonCatalog() });
+        try {
+            const form = neonForm(page);
+            assert.equal(form.facet().dataset.state, 'offered');
+            await edit(form);
+            await form.describe('Review with the long window.');
+            assert.equal(page.server.posts.length, 0, 'editing the draft makes no write');
+            await form.save();
+            assert.equal(page.server.posts.length, 1, 'one Save, one write (a marked reviewer: no empty-pool retry)');
+            const { route, recommended_use: use } = page.server.agent('neon');
+            assert.deepEqual([route.target_id, route.credential_profile_id, use], [expected.target_id, expected.credential_profile_id,
+                'Review with the long window.']);
+        } finally {
+            page.handle.unmount();
+        }
+    });
+}
+
+// An Auto family placed on another engine reads no window here. Brought to This Mac, its page asks its account once; a
+// window waits for a level, and moving away keeps that draft but reads nothing there. Auto → 1M → an explicit level
+// picks the pair: before Save the form says it can cost more and nothing is written; Save writes the pair and the engine.
+test('a Cursor family on Auto moved here from another engine: one windows read, a window waits for its level, the pair warns before Save', async (t) => {
+    withDescendants(t);
+    const urls = [], computers = 'OUROBOROS_SUBAGENT_COMPUTERS';
+    const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [], tokens: { [KEY]: 'roster@0', [computers]: 'computers@0' } };
+    const plain = { OUROBOROS_ENGINE_CONNECTIONS: JSON.stringify([{ name: 'vps', label: 'Build box', trusted: true }]),
+        OUROBOROS_ENGINE_TRUST: JSON.stringify({ vps: { store: 'store-vps', principal: 'SHA256:fixture-host-key/1000' } }),
+        [computers]: '{"neon":"vps"}' };
+    const page = await open(t, 'agents/neon', { items: [neonAgent('cursor=family/gemini-4-neon')], meta, plain, catalog: neonCatalog(urls) });
+    try {
+        const form = neonForm(page), windows = () => urls.filter((url) => url.includes('contexts=1'));
+        assert.equal(form.facet().dataset.state, 'away', 'the engine it runs on decides its window');
+        assert.deepEqual(windows(), [], 'placed on another engine, its page reads no window here');
+        await form.choose('computer', 'local');
+        assert.equal(windows().length, 1, 'brought to This Mac, its page asks at once');
+        assert.match(windows()[0], /harness_id=cursor&credential_profile_id=personal&contexts=1$/);
+        assert.equal(form.facet().dataset.state, 'offered');
+        await form.choose('context', '1m');
+        assert.match(form.note(), /^Choose a level for this window/);
+        await form.choose('computer', 'vps');
+        assert.equal(form.facet().dataset.state, 'away');
+        assert.match(form.note(), /^1M still needs a level\./, 'changing Engine never brings back a superseded selection');
+        await form.choose('computer', 'local');
+        assert.equal(windows().length, 1, 'nothing read for the other engine; the answer here is kept');
+        assert.match(form.note(), /^Choose a level for this window/, 'the draft can be completed after returning');
+        await form.choose('effort', 'high');
+        assert.match(form.note(), /can cost more/);
+        assert.equal(page.server.posts.length, 0, 'the pair is chosen, nothing is written before Save');
+        await form.save();
+        assert.equal(page.server.posts.length, 1);
+        assert.equal(page.server.posts[0].body.settings[computers].neon, 'local');
+        const { route, effort } = page.server.agent('neon');
+        assert.deepEqual([route.target_id, route.credential_profile_id, effort], ['cursor=context/1m/gemini-4-neon-high', 'personal', undefined]);
+    } finally {
+        page.handle.unmount();
+    }
+});
+
+for (const [mode, optionValue, translated] of [['ordinary', '', 'Automatique'], ['context', 'high', 'Élevé']]) {
+    test(`the first review-pool update keeps a replaced ${mode} effort select’s translated option`, async (t) => {
+        withDescendants(t);
+        let releasePool;
+        const holdPool = new Promise((resolve) => { releasePool = resolve; });
+        const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };
+        // Unmount keeps dirty drafts by entry ID; each case must reopen the saved selector, not the other's draft.
+        const id = `neon-translated-${mode}`;
+        const page = await open(t, `agents/${id}`, { items: [{ ...neonAgent(), subagent_id: id }], meta, holdPool, catalog: neonCatalog() });
+        try {
+            const form = neonForm(page), model = form.field('model');
+            const initial = form.field('effort');
+            await form.typeModel('neon');
+            const plain = form.field('effort');
+            assert.notEqual(plain, initial, 'filtering replaces the effort control, not the form');
+            assert.equal(plain.hasAttribute('data-subagent-context-level'), false);
+            if (mode === 'context') await form.typeModel('gemini-4-neon-xhigh', { commit: true });
+            const effort = form.field('effort');
+            assert.equal(form.field('model'), model);
+            assert.equal(effort.hasAttribute('data-subagent-context-level'), mode === 'context');
+            if (mode === 'context') assert.notEqual(effort, plain);
+            const option = effort.querySelector(`option[value="${optionValue}"]`);
+            assert.ok(option);
+            option.textContent = translated;
+            effort.focus();
+            const aria = ['aria-describedby', 'aria-invalid'];
+            const attrs = (node) => aria.map((name) => node.getAttribute(name));
+            const before = attrs(effort);
+
+            releasePool();
+            await settle();
+            assert.equal(form.field('effort'), effort);
+            assert.equal(page.env.document.activeElement, effort);
+            assert.equal(effort.querySelector(`option[value="${optionValue}"]`), option);
+            assert.equal(option.textContent, translated);
+            assert.ok(model.getAttribute('aria-describedby'));
+            assert.deepEqual(before, attrs(model), 'the replacement was labelled before the background update');
+            assert.deepEqual(attrs(effort), before);
+        } finally {
+            releasePool();
+            page.handle.unmount();
+        }
+    });
+}
+
+test('one mounted work editor reads Context once, keeps translated native options on enrichment, and retries only by intent', async (t) => {
+    withDescendants(t);
+    let releaseSettings, releasePool, incomplete = true;
+    const warmSettings = new Promise((resolve) => { releaseSettings = resolve; });
+    const holdPool = new Promise((resolve) => { releasePool = resolve; });
+    const base = neonCatalog(), queries = [];
+    const page = await open(t, 'agents/neon', { items: [neonAgent(), ROSTER()[0]], warmSettings, holdPool,
+        meta: { setup_contract: { scopedModelCatalogs: true }, connections: [] }, async catalog(url) {
+            const result = await base(url).json(), query = new URLSearchParams(url.split('?')[1]);
+            if (query.get('contexts') === '1') {
+                queries.push(query.get('credential_profile_id') || 'auto');
+                result.session_catalog.context_account_scope = 'work';
+                result.session_catalog.model_catalog.partial = incomplete;
+                if (incomplete) delete result.session_catalog.model_catalog.accounts[0].catalog.modelContexts;
+            }
+            return response(result);
+        } });
+    try {
+        const form = neonForm(page);
+        assert.deepEqual([queries, form.facet().dataset.state], [['personal'], 'unread'], 'the cached Settings return answered first');
+        releaseSettings();
+        await settle();
+        assert.deepEqual(queries, ['personal'], 'the fresh Settings response is still the same opening, even after an incomplete answer');
+        await form.field('model').fire('model-chooser:opened');
+        await settle();
+        assert.deepEqual(queries, ['personal']);
+
+        incomplete = false;
+        const again = () => page.container.querySelector('[data-subagent-context-read]');
+        await again().fire('click');
+        await settle();
+        const context = form.field('context').querySelector('option[value="300k"]');
+        const effort = form.field('effort').querySelector('option[value="high"]');
+        assert.ok(context && effort, 'a successful explicit retry offers both facets');
+        context.textContent = 'Fenêtre 300K';
+        effort.textContent = 'Élevé';
+        form.field('effort').focus();
+        releasePool();
+        await settle();
+        assert.equal(form.field('context').querySelector('option[value="300k"]'), context);
+        assert.equal(form.field('effort').querySelector('option[value="high"]'), effort);
+        assert.deepEqual([context.textContent, effort.textContent], ['Fenêtre 300K', 'Élevé']);
+        assert.equal(page.env.document.activeElement, form.field('effort'));
+
+        await form.field('model').fire('model-chooser:opened');
+        await page.shown();
+        await page.shown();
+        await page.press(form.field('review_eligible'), false);  // the live switch writes and reloads the document
+        assert.equal(page.server.posts.length, 1);
+        assert.deepEqual(queries, ['personal', 'personal']);
+        const retryRow = again().closest('.ui-action-row');
+        assert.equal(retryRow.hidden, false, 'a complete work answer can be explicitly refreshed');
+        await again().fire('click');
+        await settle();
+        await form.choose('account', '');
+        assert.deepEqual(queries, ['personal', 'personal', 'personal', 'auto']);
+        assert.equal(form.facet().dataset.state, 'offered');
+    } finally {
+        releaseSettings();
+        releasePool();
+        page.handle.unmount();
+    }
 });

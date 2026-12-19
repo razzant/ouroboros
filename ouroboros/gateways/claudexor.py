@@ -1228,20 +1228,20 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         models = body.get("models") if isinstance(body, dict) else None
         return [row for row in (models or []) if isinstance(row, dict)]
 
-    def harness_model_catalog(self, harness_id: str, *,
-                              credential_profile_id: Optional[str] = None,
-                              view: Optional[str] = None,
-                              include_model_families: bool = False) -> Dict[str, Any]:
-        """Retain the catalog envelope for an explicitly negotiated view; families only where the serving operation
-        declares them (``claudexor_metadata.model_families_declaration``)."""
+    def harness_model_catalog(self, harness_id: str, *, credential_profile_id: Optional[str] = None,
+                              view: Optional[str] = None, include_model_families: bool = False,
+                              include_model_contexts: bool = False) -> Dict[str, Any]:
+        """Keep the catalog envelope; request families and windows only where the operation declares them."""
         path = f"/v2/harnesses/{quote(str(harness_id), safe='')}/models"
         query = {}
         if view is not None:
             query["view"] = view
         if credential_profile_id is not None:
             query["credentialProfileId"] = credential_profile_id
-        if include_model_families:
-            query["includeModelFamilies"] = "true"
+        for name, asked in (("includeModelFamilies", include_model_families),
+                            ("includeModelContexts", include_model_contexts)):
+            if asked:
+                query[name] = "true"
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path))

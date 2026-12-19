@@ -661,7 +661,7 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
  * @param {Function} [options.previewTransport] injectable preview request
  * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
  * @param {Function} [options.onSubagentsChange] receives the editable canonical list
- * @param {object}   [options.providerProfiles] setup-contract provider names
+ * @param {object}   [options.setupContract] provider names and native session account scope
  * @returns {object} controller
  */
 export function createAgentsStep({
@@ -674,7 +674,7 @@ export function createAgentsStep({
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
     heldPreview = () => null,
     onSubagentsChange = () => {}, readApiCatalog, apiCatalogAllowed, supportsScopes,
-    providerProfiles = {},
+    setupContract = {},
     onSetupPreview = () => {},
     onPreviewStatus = () => {},
     onStatus = () => {},
@@ -757,7 +757,7 @@ export function createAgentsStep({
         store,
         onChange: onSubagentsChange,
         readApiCatalog, apiCatalogAllowed, supportsScopes,
-        baseline: 'generated',
+        baseline: 'generated', nativeSessionAccountScope: setupContract.nativeSessionAccountScope,
     });
 
     // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
@@ -983,7 +983,7 @@ export function createAgentsStep({
     function applySourceContext() {
         subagents.setSourceContext({
             settings: previewPayload() || {},
-            providerProfiles,
+            providerProfiles: setupContract.providerProfiles,
         });
     }
 

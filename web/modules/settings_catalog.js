@@ -3,6 +3,8 @@ import { apiFetch, fetchJson } from './api_client.js';
 import { setResult } from './ui_primitives.js';
 import { catalogEntryIdentity } from './route_editor_primitives.js';
 export const MODEL_CATALOG_TIMEOUT_MS = 25000;
+// Context discovery reads the engine operations and then its account catalogs, each with the gateway's own bound.
+const MODEL_CONTEXT_CATALOG_TIMEOUT_MS = 135000;
 let catalogRefreshSeq = 0;
 const buttonRefreshes = new WeakMap();
 
@@ -10,10 +12,10 @@ const buttonRefreshes = new WeakMap();
 // one small signature of the confirmed account facts so a newly settled login
 // (or a changed account) can refresh the existing catalog without polling or
 // replacing the owner's in-memory model draft.
-export function accountCatalogRefreshKey(view, { harness = '', profile = '' } = {}) {
+export function accountCatalogRefreshKey(view, { harness = '', profile = '', includeNext = true } = {}) {
     if (view?.reads?.accounts !== READ_OK) return null;
     // Auto can get a new recipient without a row changing. The pool verdict only invalidates a read; it never pins it.
-    const next = harness && !profile ? nextUpAccount(view.snapshot, harness) : null;
+    const next = includeNext && harness && !profile ? nextUpAccount(view.snapshot, harness) : null;
     const rows = accountRows(view.snapshot).filter(row => (!harness || row.harness === harness)
         && (!profile || row.profile_id === profile)).map((row) => ({
         harness: row.harness,
@@ -185,7 +187,7 @@ export function createScopedModelCatalog({ fetchCatalog = fetchJson, onUpdate = 
                 timer = setTimeout(() => {
                     resolve({ read_state: 'transport', errors: [{ error: 'Model catalog read timed out.' }] });
                     controller.abort();
-                }, MODEL_CATALOG_TIMEOUT_MS);
+                }, new URLSearchParams(key).get('contexts') === '1' ? MODEL_CONTEXT_CATALOG_TIMEOUT_MS : MODEL_CATALOG_TIMEOUT_MS);
             });
             const read = Promise.resolve().then(() => fetchScope(key, controller.signal)).then(data => {
                 const field = key === 'view=sources' ? 'model_sources' : 'items';

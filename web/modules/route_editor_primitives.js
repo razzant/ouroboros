@@ -687,9 +687,10 @@ export function routeModelInputHtml(attrs, route, items, listId, { placeholder =
     return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
-/** Catalog repaint owns suggestions and native option labels, never a draft node. */
-export function updateRouteControlOptions(current, desired) {
+/** Catalog repaint patches native options only where the form delegates their ownership to it. */
+export function updateRouteControlOptions(current, desired, ownsOptionList = () => true) {
     for (const field of current.querySelectorAll('select')) {
+        if (!ownsOptionList(field)) continue;
         const marker = [...field.attributes].find((attr) => attr.name.startsWith('data-'));
         if (!marker) continue;
         const next = [...desired.querySelectorAll('select')]
@@ -786,6 +787,28 @@ export function modelFamilySelectorError(model) {
     const key = model.startsWith(MODEL_FAMILY_PREFIX) ? model.slice(MODEL_FAMILY_PREFIX.length) : '';
     return key && !/\s/.test(key) ? '' : `names model “${model}”, which is not a family selector (family/<key> without whitespace)`;
 }
+/** Claudexor's context offer (`context/<window>/<model>`, `route_spec.MODEL_CONTEXT_SELECTOR_PREFIX`): one model at its
+ *  level in one window, as a Cursor account lists it (`modelContexts`). Only the engine resolves it; this page saves
+ *  a selector the engine offered and never composes one. Its level is read from its model name like any slug's.
+ *  Engine vocabulary only on Cursor: on any other harness the same string is an ordinary model id (engine INV-104). */
+export const MODEL_CONTEXT_PREFIX = 'context/';
+export const isModelContextSelector = (harness, model) => String(harness || '').trim().toLowerCase() === 'cursor'
+    && typeof model === 'string' && model.trimStart().startsWith(MODEL_CONTEXT_PREFIX);
+/** Why a context selector cannot be saved ('' when well formed or no selector), as the engine's codec
+ *  (`parseModelContextSelector`) reads it: a lowercase window value, then ONE id whose last `-` token is its single level
+ *  and that carries no character of the composed vendor id. Whitespace refuses it at its edges too, as a family's. */
+export function modelContextSelectorError(harness, model) {
+    if (!isModelContextSelector(harness, model)) return '';
+    const rest = model.startsWith(MODEL_CONTEXT_PREFIX) && model === model.trim() ? model.slice(MODEL_CONTEXT_PREFIX.length) : '';
+    const slash = rest.indexOf('/'), id = rest.slice(slash + 1), tokens = id.split('-');
+    const levels = tokens.filter((token) => EFFORT_CHOICES.includes(token));
+    return slash > 0 && /^[a-z0-9][a-z0-9._-]*$/.test(rest.slice(0, slash)) && !/[\s[\]=,]/.test(id) && levels.length === 1
+        && tokens.length > 1 && tokens.at(-1) === levels[0] && tokens.slice(0, -1).join('-') ? ''
+        : `names model “${model}”, which is not a context selector (context/<window>/<model>-<level>)`;
+}
+/** The model a context selector names (after its window), only to show it and to leave the window for it. */
+export const contextSelectorModel = (harness, model) => (isModelContextSelector(harness, model)
+    && !modelContextSelectorError(harness, model) ? model.split('/').slice(2).join('/') : String(model || ''));
 
 /** Effort already encoded in a Cursor/Agy compound model slug, if any: a session target
  *  (`cursor=<slug>`) or the API-wrapped Claudexor model (`claudexor::cursor=<slug>`). A family selector is an agent-
@@ -951,7 +974,7 @@ export function routeChoiceGroups({
         .filter((harness) => harness && harness.id)
         .map((harness) => ({
             value: `session:${harness.id}`,
-            label: `${harness.display_name || harness.id} (agent)`,
+            label: `${harness.display_name || harnessPresentation(harness.id).label} (agent)${harness.unchecked ? ' · not checked' : ''}`,
             disabled: harness.status && harness.status !== 'ok' && !harness.enabled,
         }));
     const savedChoice = String(currentChoice || '');
@@ -1145,8 +1168,60 @@ export function familyLevelsText(family) {
         : family.everywhere === null ? `${said} · other accounts not checked` : said;
 }
 
+/**
+ * The context offers a Cursor session catalog's accounts list for `model` (`modelContexts`, asked only by an explicit
+ * read: the row's `model_contexts` is the server's `model_contexts_declaration`). An offer is the model's only by the
+ * same account's own lists, never by its name: its `modelId` is the model, or a member (that level) of the family
+ * that `modelFamilies` lists as the model or holding it. `state` as `sessionModelFamilies`: `offered` when an account
+ * in scope answered with the field (even empty), `unsupported` when the engine declares no offers, else `unread`. Auto
+ * (`profiles`, its usable accounts) is offered only what EVERY one of them lists alike, never a window glued from
+ * different accounts; `hasOffers` says at least one account listed a compatible window. `complete` says each of
+ * them answered, its families too for a family. An offer keeps the
+ * engine's fields.
+ */
+export function sessionModelContexts(harness, pin = '', { profiles = null, model = '' } = {}) {
+    const profileOf = (account) => String(account?.credentialProfileId || '');
+    const accounts = (Array.isArray(harness?.model_catalog?.accounts) ? harness.model_catalog.accounts : [])
+        .filter((account) => (!pin || profileOf(account) === pin) && (!profiles || profiles.includes(profileOf(account))));
+    const answered = accounts.filter((account) => Array.isArray(account?.catalog?.modelContexts));
+    const wanted = String(model || '').trim(), family = isModelFamilySelector(wanted);
+    // The level ids `model` stands for on one account, each with the level its family gives it ('' for the model
+    // itself, listed in no family read); null where its families, which alone name a family's members, are unread.
+    const idsOf = (catalog) => {
+        if (!Array.isArray(catalog.modelFamilies)) return family ? null : new Map([[wanted, '']]);
+        const ids = new Map(family ? [] : [[wanted, '']]);
+        for (const entry of catalog.modelFamilies) {
+            const members = (Array.isArray(entry?.members) ? entry.members : [])
+                .filter((member) => typeof member?.id === 'string' && typeof member.effort === 'string');
+            if (family ? entry?.selector === wanted : members.some((member) => member.id === wanted)) {
+                members.forEach((member) => ids.set(member.id, member.effort));
+            }
+        }
+        return ids;
+    };
+    const text = (value) => typeof value === 'string' && value !== '' && !/\s/.test(value);
+    const same = (a, b) => ['modelId', 'context', 'effort'].every((key) => a[key] === b[key]);
+    const lists = answered.map((account) => {
+        const ids = wanted ? idsOf(account.catalog) : null;
+        // Only a well-formed selector at an explicit level of its own: a level-less offer is none (engine model-context.ts).
+        return new Map(account.catalog.modelContexts.filter((offer) => isModelContextSelector('cursor', offer?.selector)
+            && !modelContextSelectorError('cursor', offer.selector) && text(offer.modelId) && text(offer.context)
+            && EFFORT_CHOICES.includes(offer.effort) && offer.modelId.endsWith(`-${offer.effort}`)
+            && offer.selector === `${MODEL_CONTEXT_PREFIX}${offer.context}/${offer.modelId}`
+            && (!wanted || [offer.effort, ''].includes(ids?.get(offer.modelId)))).map((offer) => [offer.selector, offer]));
+    });
+    const offers = (lists[0] ? [...lists[0].values()] : []).filter((offer) => lists.every((list) => list.has(offer.selector)
+        && same(list.get(offer.selector), offer))).map(({ selector, modelId, context, effort, label }) => ({
+        selector, modelId, context, effort, label: typeof label === 'string' && label.trim() ? label.trim() : context }));
+    const complete = answered.length > 0 && answered.length === accounts.length
+        && (!profiles || profiles.every((profile) => accounts.some((account) => profileOf(account) === profile)))
+        && (!family || answered.every((account) => Array.isArray(account.catalog.modelFamilies)));
+    return { state: answered.length ? 'offered' : harness?.model_contexts === 'undeclared' ? 'unsupported' : 'unread',
+        complete, offers, hasOffers: lists.some((list) => list.size > 0) };
+}
+
 // Auto's rotation as a read Accounts list names it (enabled, verified); null while that list is not read.
-const usableProfilesOf = (snapshot, harness) => (snapshot ? accountRows(snapshot).filter((account) => account.harness
+export const usableProfilesOf = (snapshot, harness) => (snapshot ? accountRows(snapshot).filter((account) => account.harness
     === harness?.id && account.enabled !== false && account.status?.verification === 'passed')
     .map((account) => String(account.profile_id || '')) : null);
 

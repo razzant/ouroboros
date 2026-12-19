@@ -501,9 +501,10 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="read-only; every status carries the same shape; state hard_block is a refusal; destination "
              "{source_id, mode} picks where it would go (default: the skill's origin, else the hub)"),
     "GET /api/model-catalog": Shape("200:ModelCatalogResponse|ModelProcessingResponse 400:ErrorResponse",
-                                    query="view provider_id source_id harness_id credential_profile_id processing_model",
+                                    query="view provider_id source_id harness_id credential_profile_id processing_model contexts",
                                     note="read-only; a provider that failed is an errors row, not a failed read; "
-                                         "processing_model answers ModelProcessingResponse for that one route"),
+                                         "processing_model answers ModelProcessingResponse for that one route; "
+                                         "contexts=1 rides harness_id=cursor only, else 400"),
     "POST /api/providers/test": Shape("200:ProviderTestResponse 400,409:ErrorResponse", "ProviderTestRequest",
                                       note="an outdated edit refuses before discovery; a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(

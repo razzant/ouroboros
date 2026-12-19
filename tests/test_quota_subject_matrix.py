@@ -113,6 +113,7 @@ def _clock(monkeypatch, case: dict) -> None:
 def _consumers(monkeypatch, case: dict) -> dict:
     from ouroboros import claudexor_daemon, review_execution, subagents
     from ouroboros.gateways.claudexor import ClaudexorSubscriptionWindowExhausted
+    from ouroboros.review_session_preparation import _require_route_headroom
     from ouroboros.tools import plan_review_runtime
 
     _clock(monkeypatch, case)
@@ -127,7 +128,7 @@ def _consumers(monkeypatch, case: dict) -> dict:
     # The delegate_start pin: the rule table fed with the same health facts.
     pin = subagents.resolve_subagent_executor("harness", route=route, unavailable_reason=health[0], reset_at=health[1])
     try:
-        review_execution._require_route_headroom(gateway, route, shape)
+        _require_route_headroom(gateway, route, shape)
         headroom = "starts"
     except ClaudexorSubscriptionWindowExhausted as exc:
         headroom = f"window_exhausted:{exc.reset_at}"

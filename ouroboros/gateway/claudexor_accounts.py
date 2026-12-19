@@ -745,11 +745,13 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
     return payload
 
 
-def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread"):
+def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread", contexts=""):
     """The native program inventory for one agent session, on Auto or its exact credential. ``families`` is the
     serving catalog's ``model_families_declaration``, returned as the row's ``model_families``: only ``declared``
     asks each account catalog for the ``family/<key>`` selectors the engine resolves for it (``[]`` = none, an
-    account without the field = not read); ``undeclared`` is an engine without families; ``unread`` says nothing."""
+    account without the field = not read); ``undeclared`` is an engine without families; ``unread`` says nothing.
+    ``contexts`` is ``model_contexts_declaration``, given only by an explicit read of the context offers: its
+    ``declared`` asks for ``modelContexts`` the same way."""
     from ouroboros.gateway.models import account_catalog_models
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -759,7 +761,8 @@ def _harness_models(gateway, harness_id, per_account, profile_id="", families="u
         return {"models": gateway.harness_models(harness_id), "model_families": families}
     catalog = gateway.harness_model_catalog(harness_id, view="accounts",
                                            **({"credential_profile_id": profile_id} if profile_id else {}),
-                                           **({"include_model_families": True} if families == "declared" else {}))
+                                           **({"include_model_families": True} if families == "declared" else {}),
+                                           **({"include_model_contexts": True} if contexts == "declared" else {}))
     models = [
         {**model, "credential_profile_id": account.get("credentialProfileId"),
          "availability": account.get("availability"), "problem": account.get("problem"),
@@ -770,31 +773,42 @@ def _harness_models(gateway, harness_id, per_account, profile_id="", families="u
     return {"models": models, "model_catalog": catalog, "model_families": families}
 
 
-def session_model_catalog(harness_id, profile_id):
-    """Read one native session inventory on demand, without asking other programs or waking the engine."""
+def session_model_catalog(harness_id, profile_id, contexts=False):
+    """Read one native session inventory on demand, without asking other programs or waking the engine. ``contexts``
+    reads the account-scoped offers on the engine that serves local native runs; ordinary discovery stays on the
+    owned engine. A work-scope answer must not be joined with the owned account roster, even for equal profile IDs."""
+    from ouroboros import execution_domain
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.gateways.claudexor_metadata import (
-        HARNESS_MODELS_PATH, account_catalog_supported, model_families_declaration,
+        HARNESS_MODELS_PATH, account_catalog_supported, model_contexts_declaration, model_families_declaration,
     )
 
-    row = {"id": harness_id, "model_families": "unread"}
+    row = {"id": harness_id, "model_families": "unread", **({"model_contexts": "unread"} if contexts else {})}
     result = {"items": [], "model_sources": [], "errors": [], "session_catalog": row}
     try:
-        with read_owned_gateway() as gateway:
+        # Name the requested scope even when its engine does not answer. Routing and store validation stay
+        # with execution_domain, which reads the same generation-pinned policy.
+        if contexts and execution_domain.current() is not None:
+            row["context_account_scope"] = "work"
+        with (execution_domain.native_gateway(start_owned=False) if contexts else read_owned_gateway()) as gateway:
             try:
                 operations = gateway.operations()
             except Exception:
                 operations = []  # An engine without account-view support can still serve its native Auto catalog.
             # What the operation catalog declares about families is its own fact: a failed model read keeps it.
             row["model_families"] = model_families_declaration(operations)
-            row.update(_harness_models(gateway, harness_id,
-                account_catalog_supported(operations, HARNESS_MODELS_PATH), profile_id, row["model_families"]))
+            if contexts:
+                row["model_contexts"] = model_contexts_declaration(operations)
+            row.update(_harness_models(gateway, harness_id, account_catalog_supported(operations, HARNESS_MODELS_PATH),
+                                       profile_id, row["model_families"], row.get("model_contexts", "")))
             if row.get("model_catalog", {}).get("partial"):
                 result["partial"] = True
     except Exception as exc:
         code = str(getattr(exc, "code", "catalog_unavailable"))
         row.update(models=[], models_error=code)
-        result["errors"].append({"provider_id": "claudexor", "harness_id": harness_id, "code": code, "error": str(exc)})
+        # Work engine discovery errors can carry the administrator's descriptor path. Keep the typed cause.
+        message = "Could not read the deployment's work engine catalog." if row.get("context_account_scope") else str(exc)
+        result["errors"].append({"provider_id": "claudexor", "harness_id": harness_id, "code": code, "error": message})
     return result
 
 

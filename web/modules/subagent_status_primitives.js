@@ -25,6 +25,7 @@ import {
     sessionModelFamilies,
     familyLevelsText,
     isModelFamilySelector,
+    isModelContextSelector,
     FAMILY_NOT_OFFERED,
     CLAUDE_BASE_QUALIFIER,
     PRICE_UNKNOWN,
@@ -196,7 +197,10 @@ function sessionRouteAvailability(row, state, nowMs) {
             : `${harness} · ${model} is not listed by ${pin ? `pinned account ${pin}`
                 : scope.length ? 'any usable account' : 'any account'} now`, { specific: true });
     }
-    if (model && !matches.length) {
+    // A context window is listed only to its row's own read (agent_model_catalog.js), never in this model list: its
+    // absence here says nothing, nor does a ready account say it runs. The engine checks the window when a run starts.
+    const windowNote = isModelContextSelector(harness, model) ? 'the context window is checked when a run starts' : '';
+    if (model && !matches.length && !windowNote) {
         return verdict(UNAVAILABLE, `${harness} · selected model ${model} currently unavailable`, { specific: true });
     }
 
@@ -207,7 +211,7 @@ function sessionRouteAvailability(row, state, nowMs) {
             ? verdict(LIMIT, `${harness} · pinned account ${pin} limit reached`, { specific: true })
             : verdict(UNAVAILABLE, `${harness} · pinned account ${pin}: ${INCLUDED_USAGE_DENIED}`, { specific: true });
         if (!quota.known) return verdict(NOT_CHECKED, `${harness} · pinned account ready; quota availability not proven`);
-        return verdict(AVAILABLE, `${harness} · available now`);
+        return windowNote ? verdict(NOT_CHECKED, `${harness} · pinned account ready; ${windowNote}`) : verdict(AVAILABLE, `${harness} · available now`);
     }
 
     // The owner's switch refuses, exactly as dispatch reads it; the aggregate doctor
@@ -246,14 +250,21 @@ function sessionRouteAvailability(row, state, nowMs) {
     if (quota.exhausted) return quota.resets_at || quota.undated_window
         ? verdict(LIMIT, `${harness} · all known accounts reached a limit`, { specific: true })
         : verdict(UNAVAILABLE, `${harness} · no known account has included usage`, { specific: true });
-    if (quota.known) return verdict(AVAILABLE, `${harness} · available now`);
+    if (quota.known) return windowNote ? verdict(NOT_CHECKED, `${harness} · account ready; ${windowNote}`) : verdict(AVAILABLE, `${harness} · available now`);
     return verdict(NOT_CHECKED, `${harness} · live availability not checked`);
+}
+
+// A managed local Cursor row uses the work engine even before anyone has opened its editor.
+// An owned status, including a matching profile ID, cannot judge it.
+function cursorWithoutOwnedEvidence(row, state) {
+    return Boolean(state?.cursorCatalog?.(row)) || (state?.nativeSessionAccountScope === 'work'
+        && splitSessionTarget(row?.route?.target_id).harness === 'cursor');
 }
 
 // Catalog evidence is independent of whether quota scope was checked. Reuse
 // the account-scoped matcher; an unusable sibling cannot supply the qualifier.
 function sessionCatalogQualifier(row, state) {
-    if (!state?.catalogKnown || !state?.accountsKnown) return '';
+    if (!state?.catalogKnown || !state?.accountsKnown || cursorWithoutOwnedEvidence(row, state)) return '';
     const { harness, model } = splitSessionTarget(row?.route?.target_id);
     const pin = routePin(row?.route);
     const catalog = accountScopedModelCatalog(state.sessionCatalog ? state.sessionCatalog(row) : harnessMap(state.snapshot)[harness], pin);
@@ -269,6 +280,7 @@ function sessionCatalogQualifier(row, state) {
 }
 
 export function sessionRouteVerdict(row, state, nowMs = Date.now()) {
+    if (cursorWithoutOwnedEvidence(row, state)) return verdict(NOT_CHECKED, 'Agent session · live availability not checked');
     const live = sessionRouteAvailability(row, state, nowMs);
     const qualifier = sessionCatalogQualifier(row, state);
     return qualifier ? { ...live, text: `${live.text} · ${qualifier}`, qualifier, availability: live.text } : live;
@@ -303,7 +315,7 @@ export function rowStatus(row, state) {
     }
     const live = sessionRouteVerdict(row, state);
     const { harness } = splitSessionTarget(row.route.target_id);
-    const gap = modelsGapNote(accountScopedModelCatalog(harnessMap(state.snapshot)[harness], routePin(row.route)), state.catalogKnown);
+    const gap = !cursorWithoutOwnedEvidence(row, state) && modelsGapNote(accountScopedModelCatalog(harnessMap(state.snapshot)[harness], routePin(row.route)), state.catalogKnown);
     // `pageText`: an agent's page shows the catalog qualifier beside its effort (`rowMeta`), so its status says
     // availability alone; the collapsed card's title keeps the whole sentence.
     return { ...live, text: [live.text, gap].filter(Boolean).join(' · '),

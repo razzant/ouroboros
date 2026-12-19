@@ -260,11 +260,13 @@ def routes_listed(listed) -> bool:
 
 def catalog_readable(body) -> bool:
     """Whether a ``GET /v2/operations`` answer can be kept as this generation's catalog: its routes are listed
-    (``routes_listed``) and what it says about model families is readable (``model_families_declaration`` is not
-    ``unread``). Anything else was not read, so it is neither kept for the generation nor taken for an older engine's
-    silence: the next read asks again."""
+    (``routes_listed``) and what it says about model families and context offers is readable (neither
+    ``model_families_declaration`` nor ``model_contexts_declaration`` is ``unread``). Anything else was not
+    read, so it is neither kept for the generation nor taken for an older engine's silence: the next read
+    asks again."""
     listed = body.get("operations") if isinstance(body, dict) else None
-    return routes_listed(listed) and model_families_declaration(listed) != "unread"
+    return (routes_listed(listed) and model_families_declaration(listed) != "unread"
+            and model_contexts_declaration(listed) != "unread")
 
 
 def model_families_declaration(operations) -> str:
@@ -274,6 +276,16 @@ def model_families_declaration(operations) -> str:
     (``routes_listed``) or that operation is described twice, without a string method, with parameters that are
     present but not a list of parameter objects, or with an ``enum`` of either query parameter present but not a
     list of strings. Two rows never combine into one declaration."""
+    return _models_query_declaration(operations, "includeModelFamilies")
+
+
+def model_contexts_declaration(operations) -> str:
+    """``model_families_declaration``'s reading of ``includeModelContexts=true``: the context offers
+    (``context/<window>/<model>``) ride the same accounts view, declared apart from families."""
+    return _models_query_declaration(operations, "includeModelContexts")
+
+
+def _models_query_declaration(operations, name: str) -> str:
     if not routes_listed(operations):
         return "unread"
     described = [row for row in operations if row.get("path") == HARNESS_MODELS_PATH]
@@ -285,10 +297,10 @@ def model_families_declaration(operations) -> str:
     parameters = rows[0].get("parameters", [])
     if len(rows) > 1 or not isinstance(parameters, list) or not all(isinstance(item, dict) for item in parameters):
         return "unread"
-    if any(item.get("name") in ("view", "includeModelFamilies") and item.get("location") == "query" and "enum" in item
+    if any(item.get("name") in ("view", name) and item.get("location") == "query" and "enum" in item
            and not (isinstance(item["enum"], list) and all(isinstance(value, str) for value in item["enum"]))
            for item in parameters):
         return "unread"
-    declares = lambda name, value: operation_query_supported(  # noqa: E731
-        rows, method="GET", path=HARNESS_MODELS_PATH, name=name, value=value)
-    return "declared" if declares("view", "accounts") and declares("includeModelFamilies", "true") else "undeclared"
+    declares = lambda query, value: operation_query_supported(  # noqa: E731
+        rows, method="GET", path=HARNESS_MODELS_PATH, name=query, value=value)
+    return "declared" if declares("view", "accounts") and declares(name, "true") else "undeclared"

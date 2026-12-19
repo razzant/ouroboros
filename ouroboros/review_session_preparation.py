@@ -1,7 +1,7 @@
 """Session task/request preparation shared by first-send sizing and dispatch.
 
-Route capabilities are negotiated by the caller. Oversized text can be stored
-as exact sources; this module never starts, waits or collects an operation.
+This module checks send admission after dispatch's lookup. Oversized text can
+be stored as exact sources; this module never starts, waits or collects a run.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
+from ouroboros.route_spec import is_model_context_selector
 from ouroboros.triad_review import default_output_contract, request_output_shape
 
 
@@ -277,18 +278,68 @@ def session_strict_model_request(request: Dict[str, Any], *, route: Any,
     return {"requested": True, "submitted": request.get("strictModel"), "reason": reason}
 
 
+def _require_review_selector(gateway: Any, route: Any, request: Any = None, *, capabilities: Any = None) -> None:
+    """The ordinary selector admission, with a review seat's typed refusal."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.subagents import family_admission, family_refusal_detail
+
+    if code := family_admission(gateway, route.model, request, harness=route.route_id, capabilities=capabilities):
+        raise ReviewRouteUnavailable(f"delegated review route unavailable: {code}. {family_refusal_detail(code)}",
+                                     code=code)
+
+
+def review_route_capabilities(gateway: Any, route: Any, shape: Any, request: Any, *, check_headroom: bool) -> Optional[dict]:
+    """Admit one new send or replay, after lookup. Reuse a new window's admission facts to prepare its body."""
+    from ouroboros.subagent_route_health import context_run_capabilities
+
+    catalog = (context_run_capabilities(gateway)
+               if request is None and is_model_context_selector(route.route_id, route.model) else None)
+    if check_headroom:
+        _require_route_headroom(gateway, route, shape, capabilities=catalog)
+    else:
+        _require_review_selector(gateway, route, request, capabilities=catalog)
+    return catalog
+
+
+def _require_route_headroom(gateway: Any, route: Any, shape: Any, *, capabilities: Any = None) -> None:
+    """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
+    typed, never a silent fallback onto metered API spend."""
+    from ouroboros.gateways.claudexor import WINDOW_EXHAUSTED_CODES, ClaudexorSubscriptionWindowExhausted
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.subagents import family_refusal_detail, route_health
+
+    unavailable, reset_at = route_health(gateway, route.route_id, shape, route_model=route.model,
+                                         pinned_profile=str(getattr(route, "profile_id", "") or ""),
+                                         capabilities=capabilities, for_dispatch=True)
+    if unavailable in WINDOW_EXHAUSTED_CODES or reset_at:
+        from ouroboros.subscription_census import note_limit_failure
+        note_limit_failure(unavailable or "subscription_window_exhausted")  # a seat refused on a spent window: read again
+        raise ClaudexorSubscriptionWindowExhausted(
+            "delegated review route subscription window is exhausted"
+            + (f" (resets {reset_at})" if reset_at else "")
+            + "; this slot fails typed — never a silent fallback onto metered API spend",
+            reset_at=reset_at, code=(unavailable or "subscription_window_exhausted"))
+    if unavailable:
+        detail = family_refusal_detail(unavailable)
+        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}"
+                                     + (f". {detail}" if detail else ""), code=unavailable)
+
+
 def prepare_review_session_request(invocation: Any, route: Any, *,
                                    prompt: str, root: str, thread_id: str,
                                    schema_asked: bool, ephemeral: bool = False, shape: Any = None,
                                    execution: Optional[Dict[str, Any]] = None,
                                    instructions: str = "", input_limit: Optional[dict] = None,
                                    source_root: Any = None, delivery_facts: Optional[dict] = None,
-                                   gateway: Any = None, capabilities: Optional[dict] = None) -> Dict[str, Any]:
+                                   gateway: Any = None, capabilities: Optional[dict] = None,
+                                   admitted_context: Optional[dict] = None) -> Dict[str, Any]:
     """Prepare the request; a remote result seat fits text with its final map before the paid boundary.
 
     ``shape`` is the seat's run shape (read-only unless its configured access is
     writable); a writable seat names its private checking copy in ``execution``
-    and its own ``instructions``."""
+    and its own ``instructions``. ``admitted_context`` is the catalog that just
+    admitted this exact window on this gateway (``review_route_capabilities``).
+    With only raw capabilities, preparation also checks the model declaration."""
     from ouroboros.effort_evidence import session_prompt_cache_ttl_request
     from ouroboros.review_execution import ReviewRouteUnavailable, _CLAUDEXOR_MAX_SECONDS
     from ouroboros.subagents import delegated_run_shape
@@ -321,16 +372,21 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request["outputSchema"] = output_schema
     facts = delivery_facts if delivery_facts is not None else invocation.source_delivery
     facts = facts if facts is not None else {}
-    # #784: a named-panel request reads the agent-capabilities catalog once and shares
-    # it with the TTL negotiation below — the strict gate never buys a second lookup.
-    catalog, capabilities_failed = capabilities, False
+    # Reuse the same run-control facts for strictness and TTL.
+    catalog, capabilities_failed = admitted_context if admitted_context is not None else capabilities, False
     if strict_model_candidate(route) and catalog is None and gateway is not None:
         try:
             catalog = gateway.agent_capabilities()
         except Exception:
             catalog, capabilities_failed = {}, True
-    facts["strict_model"] = session_strict_model_request(
-        run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
+    if is_model_context_selector(route.route_id, route.model):
+        if admitted_context is None:
+            _require_review_selector(gateway, route, capabilities=catalog if isinstance(catalog, dict) else {})
+        run_request["strictModel"] = True  # mandatory on an admitted context offer, not optional native strictness
+        facts["strict_model"] = {"requested": True, "submitted": True, "reason": None}
+    else:
+        facts["strict_model"] = session_strict_model_request(
+            run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
     facts["prompt_cache_ttl"] = session_prompt_cache_ttl_request(
         run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
     remote = getattr(gateway, "stages_workspace", False) and getattr(invocation, "host_sources", None)

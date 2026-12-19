@@ -158,7 +158,7 @@ def _window_witness(model: str, attempt: dict, harness: str, usage: dict, start:
 def _model_evidence(parsed, receipt: dict, usage: dict, start: dict, name: str, mismatches: list[str]) -> None:
     from ouroboros.gateways.claudexor_identity import validated_catalog_match
     from ouroboros.provider_models import normalize_model_identity
-    from ouroboros.route_spec import is_model_family_selector
+    from ouroboros.route_spec import is_model_context_selector, is_model_family_selector
 
     harness, wanted = getattr(parsed, "route_id", ""), getattr(parsed, "model", "") or ""
     delegated = str(usage.get("delegated_route") or "")
@@ -173,22 +173,24 @@ def _model_evidence(parsed, receipt: dict, usage: dict, start: dict, name: str, 
     if catalog:
         receipt["observed"]["observed_model_catalog_match"] = catalog
     compared = catalog["id"] if catalog else model
-    if is_model_family_selector(wanted):
-        receipt["requested_family"] = wanted
+    # A family's member, or the native id a context offer sent, stands for the request: the selector is never the label.
+    kind, sent = ("family", "member") if is_model_family_selector(wanted) else ("context", "native")
+    if kind == "family" or is_model_context_selector(harness, wanted):
+        receipt[f"requested_{kind}"] = wanted
         member = str(attempt.get("submitted_model") or "") if coherent else ""
         asked = str(attempt.get("requested_model") or "") if coherent else ""
         if member:
-            receipt["submitted_member"] = member
+            receipt[f"submitted_{sent}"] = member
         if asked and asked != wanted:
-            receipt.update(attempt_requested_model=asked, model_verification="family_request_differs")
+            receipt.update(attempt_requested_model=asked, model_verification=f"{kind}_request_differs")
             mismatches.append(f"model_mismatch:{name}:{wanted}->{asked}")
             return
         if not (asked and member):
-            reason = "family_member_incoherent" if not coherent else (
-                "family_request_unrecorded" if not asked else "family_member_unrecorded"
+            reason = f"{kind}_{sent}_incoherent" if not coherent else (
+                f"{kind}_request_unrecorded" if not asked else f"{kind}_{sent}_unrecorded"
             )
             receipt["model_verification"] = reason if model else "absent"
-            if model or reason == "family_request_unrecorded":
+            if model or reason == f"{kind}_request_unrecorded":
                 mismatches.append(f"model_identity_unverified:{name}:{wanted}->{model or 'absent'}")
             return
         wanted = member

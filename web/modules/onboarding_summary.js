@@ -11,9 +11,10 @@ import { resolveModelRoleAssignments } from './model_role_values.js';
 import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
-import { apiConnections, apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
+import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
 import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 import { computerLabel } from './computers.js';
+import { effortLabel } from './effort_levels.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
 
 const trim = (value) => String(value || '').trim();
@@ -95,7 +96,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
     const reviewer = (row, seat) => [seat?.target || row.route?.target_id || row.subagent_id,
         ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-        `Effort: ${row.effort || 'Auto'}`,
+        `Effort: ${effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'}`,
         `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
 
     function parts(read) {

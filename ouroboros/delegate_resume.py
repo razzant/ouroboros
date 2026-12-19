@@ -445,6 +445,7 @@ def _read_only_link(record, body, granted):
         isinstance(body, dict)
         and (body.get("access"), body.get("mode")) == ("readonly", "ask")
         and set(body) <= _READ_ONLY_BODY_KEYS
+        and type(body.get("strictModel", False)) is bool
         and _read_only_credit_field(record, body)
         and body.get("execution", {}) in _READ_ONLY_EXECUTION
         and isinstance(scope, dict) and scope.get("kind") == "project"

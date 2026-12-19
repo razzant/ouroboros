@@ -49,21 +49,23 @@ def _stop_record(task_id, source="owner_restart", **extra):
                                    **extra})
 
 
-def _head(root, *, access="readonly", tree=PRED, store=STORE, execution=None):
+def _head(root, *, access="readonly", tree=PRED, store=STORE, execution=None, body=None):
     """The run the lost request continues: requested and bound with ``access`` (and its own ``execution`` group, when
     it sent one) in ``tree``'s custody, then settled."""
     if tree != PRED:
         _running_predecessor(root, tree)  # another task's own tree, with its own billing authority
+    request = {**BODY, "access": access, **({"execution": execution} if execution else {}), **(body or {})}
+    route = request["primaryHarness"]
     assert dc.record_start_requested(
         root, task_id=tree, root_task_id=tree, invocation_id="inv-head", idempotency_key="inv-head",
-        request={**BODY, "access": access, **({"execution": execution} if execution else {})}, route="codex",
+        request=request, route=route,
         project_id="", project_owned=False,
         daemon_store_id=store, store_identity_unproven=False, effective_access=access, execution_mode="ask")
     assert dc.record_started(root, dc.RunCustody(
-        run_id=HEAD, task_id=tree, root_task_id=tree, invocation_id="inv-head", route_id="codex", model="m",
+        run_id=HEAD, task_id=tree, root_task_id=tree, invocation_id="inv-head", route_id=route, model=request.get("model", "m"),
         ledger_root=str(root), daemon_store_id=store), shape={"access": access, "mode": "ask", "isolation": "",
                                                              "delegated": False})
-    assert dc.emit(root, dc.SETTLED, {"run_id": HEAD, "task_id": tree, "route": "codex", "model": "m",
+    assert dc.emit(root, dc.SETTLED, {"run_id": HEAD, "task_id": tree, "route": route, "model": request.get("model", "m"),
                                       "state": "succeeded"})
 
 
@@ -77,7 +79,8 @@ def _lost(root, *, starter=PRED, body=None, drop=(), **facts):
               "continuation_of": HEAD, "effective_access": "readonly", "execution_mode": "ask", **facts}
     assert dc.record_start_requested(
         root, task_id=starter, root_task_id=starter, invocation_id=LOST, idempotency_key=LOST, request=request,
-        route="codex", project_id="", project_owned=False, **{k: v for k, v in fields.items() if v is not None})
+        route=request.get("primaryHarness", "codex"), project_id="", project_owned=False,
+        **{k: v for k, v in fields.items() if v is not None})
 
 
 def _held_continue(root, monkeypatch, *, head=None, lost=None, before=None):
@@ -120,14 +123,24 @@ def _own_earlier_choice(root):
     assert _record(root, start, PRED, {"actor": "owner"}, "earlier choice", choice_id=start["choice_id"] + f"/{PRED}//")
 
 
-@pytest.mark.parametrize("body", [{}, CREDIT_FIELD], ids=["subscription", "credit-approval"])
-def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_path, monkeypatch, body):
+def _strict_cursor_body():
+    return {"harnesses": ["cursor"], "primaryHarness": "cursor", "model": "context/1m/gemini-4-neon-xhigh",
+            "effort": "xhigh", "strictModel": True}
+
+
+@pytest.mark.parametrize("head_body,lost_body", [
+    (None, None),
+    (None, CREDIT_FIELD),
+    (_strict_cursor_body(), _strict_cursor_body()),
+], ids=["subscription", "credit-approval", "strict-cursor"])
+def test_the_successor_names_the_proven_read_only_start_once_and_carries_it(tmp_path, monkeypatch, head_body, lost_body):
     from ouroboros.delegate_resume import LOOKUP_ONLY, StartHeld, _admit_start
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import hold_fact
     from supervisor.continuation_admission import CONTINUE_PURPOSE, conflicting_writers
 
-    queue, workers, successor = _held_continue(tmp_path, monkeypatch, lost={"body": body}, before=_own_earlier_choice)
+    queue, workers, successor = _held_continue(tmp_path, monkeypatch, before=_own_earlier_choice,
+                                               head={"body": head_body}, lost={"body": lost_body})
     refusal = _resume("owner", selected=successor)
     assert refusal["error"] == "predecessor_writers_unsettled" and "action" not in refusal, refusal
     choice, = refusal["acceptable_unknown"]
@@ -617,7 +630,7 @@ def test_the_write_takes_a_successor_choice_only_over_its_own_lineage_and_never_
 
 
 @pytest.mark.parametrize("case", [
-    "omitted", "empty", "explicit", "explicit-no-aux", "old-writer", "prior-body-unavailable",
+    "omitted", "empty", "explicit", "explicit-no-aux", "old-writer", "prior-body-unavailable", "strict-not-boolean",
 ])
 def test_old_start_proof_does_not_infer_a_whole_group_override(tmp_path, monkeypatch, case):
     """The saved transport's build is unproven: the read-only chain must stand even if it inherited execution."""
@@ -630,6 +643,9 @@ def test_old_start_proof_does_not_infer_a_whole_group_override(tmp_path, monkeyp
     head = {"execution": group}
     if case == "old-writer":
         head.update(access="workspace_write", execution={"isolation": "live", "delegated": True})
+    if case == "strict-not-boolean":
+        head["body"] = _strict_cursor_body()
+        lost["body"].update({**_strict_cursor_body(), "strictModel": 1})
     _queue, _workers, successor = _held_continue(tmp_path, monkeypatch, head=head, lost=lost)
     if case == "prior-body-unavailable":
         materialize = delegate_pending.request_body

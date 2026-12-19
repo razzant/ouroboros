@@ -417,9 +417,10 @@ def work_gateway(ref: dict, *, timeout_sec: Optional[float] = None) -> Any:
     return gateway
 
 
-def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
+def native_gateway(engine: str = "", *, start_owned: bool = True, **owned_kwargs: Any) -> Any:
     """The engine a NEW native run and its route checks use: a route's named remote engine, else the domain's work
-    engine, else the owned engine."""
+    engine, else the owned engine. A local inventory read can set ``start_owned=False`` to attach without starting
+    the owned engine. A configured work engine is always attach-only and never falls back to the owned one."""
     domain = current()
     if engine:
         if domain is not None:
@@ -431,7 +432,8 @@ def native_gateway(engine: str = "", **owned_kwargs: Any) -> Any:
     if domain is None:
         from ouroboros import claudexor_daemon
 
-        return claudexor_daemon.ensure_owned_gateway(**owned_kwargs)
+        open_owned = claudexor_daemon.ensure_owned_gateway if start_owned else claudexor_daemon.read_owned_gateway
+        return open_owned(**owned_kwargs)
     if not domain.engine_descriptor:
         raise _unavailable("work_engine_unconfigured", "This deployment's execution domain names no work engine, "
                            "and native sessions never run on the service; nothing was started.")

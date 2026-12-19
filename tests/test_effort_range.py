@@ -192,7 +192,8 @@ _FAMILY_RANGE = {"min": "low", "recommended": "medium", "max": "high"}
 
 def test_a_selector_names_no_level_and_legacy_names_keep_theirs():
     from ouroboros.route_spec import (
-        RouteSpec, is_model_family_selector, model_family_selector_error, model_named_effort, session_model_named_effort,
+        RouteSpec, is_model_family_selector, model_context_selector_error, model_family_selector_error,
+        model_named_effort, session_model_named_effort,
     )
 
     assert is_model_family_selector("family/gemini-4-neon")
@@ -204,6 +205,18 @@ def test_a_selector_names_no_level_and_legacy_names_keep_theirs():
     assert model_named_effort(RouteSpec("api_model", "claudexor::cursor=grok-4.7-high")) == "high"
     assert model_family_selector_error("family/") and model_family_selector_error("family/a b")
     assert model_family_selector_error("family/grok-4.7") == "" == model_family_selector_error("grok-4.7-high")
+    # A context selector's codec form, mirrored without building a vendor id: the window is lowercase, the model
+    # id ends in its ONE effort level, and an inner '/' stays as the engine codec keeps it.
+    assert model_context_selector_error("cursor", "context/1m/gemini-4-neon-xhigh") == ""
+    assert model_context_selector_error("cursor", "context/300k/grok-4.7-xhigh") == ""
+    assert model_context_selector_error("cursor", "context/1m/gemini/4-neon-xhigh") == ""
+    assert model_context_selector_error("agy", "context/1m/gemini-4-neon-xhigh") == "", "another harness: a manual id"
+    assert model_context_selector_error("cursor", "context/1m/gemini-4-neon"), "no level token"
+    assert model_context_selector_error("cursor", "context/1m/xhigh"), "the level alone leaves no key"
+    assert model_context_selector_error("cursor", "context/1m/gemini-xhigh-neon"), "the level is not the last token"
+    assert model_context_selector_error("cursor", "context/1M/gemini-4-neon-xhigh"), "the window is lowercase only"
+    assert model_context_selector_error("cursor", "context/1m") and model_context_selector_error("cursor", "context/")
+    assert model_context_selector_error("cursor", " context/1m/gemini-4-neon-xhigh "), "engine whitespace at edges too"
 
 
 def test_a_raw_api_model_keeps_its_native_reading_whatever_its_spelling():

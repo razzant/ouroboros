@@ -88,6 +88,12 @@ def test_an_unreadable_catalog_answer_is_read_again_on_the_same_descriptor(tmp_p
                   {"operations": [runs, {**models, "parameters": "view"}]},
                   {"operations": [runs, {**models, "method": None}]},
                   {"operations": [runs, {"method": "GET", "path": models["path"]}, models]},
+                  # Families are readable while the context-offer flag is malformed: kept neither as catalog nor
+                  # as silence, so a corrected answer is read again on the same descriptor.
+                  {"operations": [runs, {**models, "parameters": [
+                      {"name": "view", "location": "query", "enum": ["accounts"]},
+                      {"name": "includeModelFamilies", "location": "query", "enum": ["true"]},
+                      {"name": "includeModelContexts", "location": "query", "enum": "true"}]}]},
                   # Rows whose method or path is an empty string route nothing.
                   {"operations": [{"method": "", "path": ""}]}, {"operations": [{"id": "get:runs", "method": "GET", "path": ""}]},
                   {"operations": [{"method": " ", "path": "/v2/runs"}]}]
@@ -166,11 +172,24 @@ def test_the_family_declaration_is_read_from_one_coherent_models_operation():
     assert declare([runs, {"method": "GET", "path": MODELS}]) == "undeclared", "no parameters listed: none declared"
     assert declare([runs, {"method": "GET", "path": MODELS}, _models(view, families)]) == "unread"
     for answer in ([runs, {**_models(view, families), "parameters": [None]}],
-                   [runs, {"method": "GET", "path": MODELS}, _models(view, families)]):
+                   [runs, {"method": "GET", "path": MODELS}, _models(view, families)],
+                   # A malformed includeModelContexts enum is unread the same way: the catalog is not kept.
+                   [runs, _models(view, families, ("includeModelContexts", "true"))],
+                   [runs, _models(view, families, ("includeModelContexts", [True]))]):
         assert not metadata.catalog_readable({"operations": answer}), "an unread declaration is not a kept catalog"
     assert metadata.catalog_readable({"operations": [runs, _models(view)]}), "an older engine's catalog is kept"
+    assert metadata.catalog_readable(
+        {"operations": [runs, _models(view, families, ("includeModelContexts", ["true"]))]}), "a readable context flag is kept"
     assert declare([]) == "unread" and declare([None]) == "unread" and declare([{}]) == "unread"
     assert declare([runs, _models(view, families, method="POST")]) == "undeclared"
+    contexts = ("includeModelContexts", ["true", "false"])
+    declare_contexts = metadata.model_contexts_declaration
+    assert declare_contexts([runs, _models(view, families, contexts)]) == "declared"
+    assert declare_contexts([runs, _models(view, contexts)]) == "declared", "families are not a prerequisite"
+    assert declare_contexts([runs, _models(contexts)]) == "undeclared", "contexts ride the account view"
+    assert declare_contexts([runs, _models(view, families)]) == "undeclared", "an older engine: no context flag"
+    assert declare_contexts([runs, _models(view, families, ("includeModelContexts", "true"))]) == "unread"
+    assert declare_contexts([runs, _models(view, families, ("includeModelContexts", [True]))]) == "unread"
     for parameters in (5, "view", None, {"name": "view"}):  # the shared reader declares nothing and never raises
         row = {**_models(view, families), "parameters": parameters}
         assert not metadata.account_catalog_supported([runs, row], MODELS)

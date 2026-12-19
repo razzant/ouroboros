@@ -176,6 +176,15 @@ test('each reviewer names the computer its seat runs on and its account or Auto,
         `claudexor::codex=a::b · Computer: kept-box · Auto rotation · ${tail}`].join('; '));
 });
 
+test('Setup summary shows the effort named by a saved Cursor context selector', () => {
+    const target = 'cursor=context/1m/gemini-4-neon-xhigh';
+    const catalog = { enabled: true, items: [{ subagent_id: 'cursor-1m', review_eligible: true,
+        route: { kind: 'agent_session', target_id: target } }] };
+    const summary = Object.fromEntries(rows(summaryOf({}, { catalog }).step.html(), 'assignments'));
+    assert.match(summary.Reviewers, /cursor=context\/1m\/gemini-4-neon-xhigh .*Effort: X-High/);
+    assert.doesNotMatch(summary.Reviewers, /Effort: Auto/);
+});
+
 test('the assignments open by themselves when a note starts asking to check them, and otherwise stay as the owner left them', () => {
     const owner = { open: true, isConnected: true, listener: null, addEventListener(type, fn) { if (type === 'toggle') this.listener = fn; } };
     const root = { querySelector: (selector) => (selector === '[data-summary-assignments]' ? owner : null) };

@@ -1828,7 +1828,7 @@ test('the wizard roster offers the providers whose keys the owner has typed so f
     const step = createAgentsStep({
         doc: dom.doc,
         store,
-        providerProfiles: { openai: { label: 'OpenAI' } },
+        setupContract: { providerProfiles: { openai: { label: 'OpenAI' } } },
         previewPayload: () => ({ ...draft }),
         previewTransport: async () => ({
             source: 'onboarding_default',

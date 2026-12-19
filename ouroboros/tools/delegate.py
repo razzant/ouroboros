@@ -273,10 +273,11 @@ def _start_request(ctx: ToolContext, route: "DelegationRoute", authority: "Deleg
     # credentialProfileId is the account pin (D-U5), reviewer-slot wire contract; strict
     # (D-U6). In the stored canonical body, so a retry_of replay stays byte-identical. A
     # level the model slug encodes is the route's identity: no different effort rides beside it.
-    from ouroboros.route_spec import session_model_named_effort
-
-    effort = session_model_named_effort(target.provider_route, target.model_id) or target.effort
-    for key, value in (("model", target.model_id), ("effort", effort), ("credentialProfileId", target.credential_ref)):
+    from ouroboros.route_spec import is_model_context_selector, session_model_named_effort
+    harness, model = target.provider_route, target.model_id  # the harness this start names reads its model
+    effort = session_model_named_effort(harness, model) or target.effort
+    for key, value in (("model", model), ("effort", effort), ("credentialProfileId", target.credential_ref),
+                       ("strictModel", is_model_context_selector(harness, model))):  # a chosen window, or no run
         if value:
             request[key] = value
     if seconds:

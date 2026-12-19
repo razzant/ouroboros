@@ -134,6 +134,7 @@ class SetupSubscriptionField(TypedDict):
 
 class SetupContract(TypedDict):
     scopedModelCatalogs: NotRequired[bool]
+    nativeSessionAccountScope: NotRequired[Literal["work", "owned"]]
     version: int
     hostMode: Literal["web", "desktop"]
     steps: List[SetupStep]

@@ -728,3 +728,45 @@ def test_a_family_row_and_an_ordinary_agent_save_and_reopen_together():
     assert [row["route"]["target_id"] for row in json.loads(text)["items"]] == [
         "cursor=family/grok-4.7", "claude=claude-opus-5-5"]
     assert normalize_configured_subagents(json.loads(text))[1] == text
+
+
+# --- a ``context/<window>/<level id>`` model (owner request 2026-12-15): the Cursor window selector's codec FORM
+# is refused at save when malformed, saved byte for byte when well formed, and on other harnesses the same string
+# is an ordinary manual id (engine INV-104) ---
+
+
+@pytest.mark.parametrize("target", ["cursor=context/1m/gemini-4-neon-xhigh", "cursor=context/300k/grok-4.7-xhigh",
+                                    "cursor=context/1m/gemini/4-neon-xhigh"])
+def test_a_context_window_row_round_trips_byte_for_byte(target):
+    config = parse_configured_subagents(_family_setting(target))
+    [row] = config.items
+    assert row.route.target_id == target
+    text = serialize_configured_subagents(config)
+    assert json.loads(text)["items"][0]["route"]["target_id"] == target
+    assert normalize_configured_subagents(json.loads(text))[1] == text, "reopen and save change no byte"
+
+
+@pytest.mark.parametrize("model", [
+    "context/", "context/1m", "context/1m/", "context//gemini-4-neon-xhigh", "context/1M/gemini-4-neon-xhigh",
+    "context/1m/gemini-4-neon", "context/1m/gemini-4-neon-xhigh-fast", "context/1m/xhigh",
+    "context/1m/gemini-xhigh-neon", "context/1m/gemini-4-neon-high-xhigh",
+    "context/1m/gemini-4-neon-xhigh\ufeff", "\ufeffcontext/1m/gemini-4-neon-xhigh",
+    "context/1m/gemini-4-[neon]-xhigh", "context/1m/gemini-4,neon-xhigh",
+])
+def test_a_structurally_broken_context_window_selector_is_refused_at_save(model):
+    with pytest.raises(ValueError, match=f"{SUBAGENTS_SETTING}: .* which is not a context selector"):
+        parse_configured_subagents(_family_setting(f"cursor={model}"))
+
+
+def test_cursor_windows_keep_the_session_target_grammar():
+    # The outer target is stripped; a second '=' is refused before checking the selector.
+    target = "cursor=context/1m/gemini-4-neon-xhigh"
+    [row] = parse_configured_subagents(_family_setting(target + " ")).items
+    assert row.route.target_id == target
+    with pytest.raises(ValueError, match="session target must contain at most one '='"):
+        parse_configured_subagents(_family_setting("cursor=context/1m/gemini-4=neon-xhigh"))
+
+
+def test_a_context_window_string_on_another_harness_is_an_ordinary_manual_id():
+    [row] = parse_configured_subagents(_family_setting("agy=context/1m/gemini-4-neon-xhigh")).items
+    assert row.route.target_id == "agy=context/1m/gemini-4-neon-xhigh"

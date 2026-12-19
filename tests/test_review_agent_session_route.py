@@ -751,7 +751,7 @@ def test_pre_dispatch_admission_preserves_the_pool_code(tmp_path, fake_route, mo
     from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
 
     def health_reply(reply):
-        def route_health(gateway, route_id, shape, *, route_model="", pinned_profile="", for_dispatch):
+        def route_health(gateway, route_id, shape, *, route_model="", pinned_profile="", request=None, capabilities=None, for_dispatch):
             assert for_dispatch is True
             return reply
         return route_health

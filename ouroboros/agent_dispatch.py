@@ -122,6 +122,11 @@ def executor_blocked_outcome(
                                           "could not be verified",
     }.get(reason) or (f"Ouroboros could not prepare its {unsent} ({reason}), so no request to start its model "
                       "was sent" if unsent else f"its route cannot run: {reason}")
+    detail = availability.get("detail")
+    if not detail and reason.startswith("model_context_"):
+        from ouroboros.subagents import family_refusal_detail
+
+        detail = family_refusal_detail(reason)
     alternatives = availability.get("alternatives") if isinstance(availability.get("alternatives"), list) else []
     # Each handle as the scheduler takes it (compared, never parsed: some hold spaces or brackets).
     names = [str(row.get("subagent_id") or "") for row in alternatives if isinstance(row, dict)]
@@ -132,7 +137,7 @@ def executor_blocked_outcome(
         f"⚠️ SUBAGENT_UNAVAILABLE: this subagent could not start: {cause}."
         + (f" It resets at {decision.reset_at}." if decision.reset_at else "")
         # The producer's own words (a refused snapshot provision names the lock holder), not only a code (#1241).
-        + (f" {availability['detail']}" if availability.get("detail") else "")
+        + (f" {detail}" if detail else "")
         + (" The task was NOT run; the engine's diagnostic cost is unknown."
            if (availability.get("claim_resolution") or {}).get("cost_kind") == "unknown"
            else " The task was NOT run and spent nothing;")

@@ -44,16 +44,16 @@ def submitted_model_argument(attempt: Any) -> str:
     """The native model id this final attempt submitted, '' when its receipt does not establish one.
 
     Only an Antigravity/Cursor attempt's own ``processing.submittedNative`` qualifies, and only as a
-    concrete id (a selector, blank or padded value is not a submitted member). The processing receipt
-    itself stays untouched where it is read; this never infers an id from a default or a request.
+    concrete id (a family selector, a context selector on that attempt's own harness, a blank or padded value is
+    not a submitted member). The receipt stays untouched where it is read; nothing is inferred from a request.
     """
     harness = attempt.get("harness_id") if isinstance(attempt, dict) else None
     if not isinstance(harness, str) or harness not in MODEL_ARGUMENT_HARNESSES:
         return ""
     processing = attempt.get("processing")
     value = processing.get("submittedNative") if isinstance(processing, dict) else None
-    from ouroboros.route_spec import is_model_family_selector
+    from ouroboros.route_spec import is_engine_model_selector
 
-    if not isinstance(value, str) or not value or value != value.strip() or is_model_family_selector(value):
+    if not isinstance(value, str) or not value or value != value.strip() or is_engine_model_selector(harness, value):
         return ""
     return value
