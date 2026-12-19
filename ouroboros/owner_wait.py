@@ -222,11 +222,12 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
     model_state = model_wait.continuation_state() if model_wait is not None else {}
     plan = getattr(ctx, "context_fit_plan", None)
     from ouroboros.context_fit import UNKNOWN_START
+    from ouroboros.delegate_resume import without_answer_projection  # a continuation states no exit's projection
     from ouroboros.held_notes import continuation_capture
     from ouroboros.settings_integrity import captured_cognition
     from ouroboros.start_lease import lease_record
 
-    return {
+    return without_answer_projection({
         "task_id": ctx.task_id, "task_attempt": int(getattr(ctx, "task_attempt", None) or 1),
         "started_at": getattr(ctx, "task_started_at", None),
         # A successor of this source records its attempt before worker handoff;
@@ -311,20 +312,18 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_acceptance_pending_review_choice": str(getattr(ctx, "_acceptance_pending_review_choice", "") or ""),
             # A left commit/change review wait, by value; its owner token says whether a
             # restored copy still has live custody in the resuming process.
-            "_left_review_wait": (dict(getattr(ctx, "_left_review_wait", None))
-                                  if isinstance(getattr(ctx, "_left_review_wait", None), dict) else None),
+            "_left_review_wait": dict(w) if isinstance(w := getattr(ctx, "_left_review_wait", None), dict) else None,
             # What the result review already put before the mind, as its owner keeps it (JSON); a review
             # still running is read again from its ledger, never carried.
             **{key: getattr(ctx, key) for key in _RESULT_REVIEW_SHOWN if getattr(ctx, key, None)},
         },
-    }
+    })
 
 
 def store_continuation_source(ctx: Any, state: dict, source_id: str) -> dict:
     """Persist one continuation state through the existing actor source store."""
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
-                                    source_id=source_id,
+    return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints", source_id=source_id,
                                     data=json.dumps(state, ensure_ascii=False).encode(), extension="json")
 
 
@@ -1246,8 +1245,9 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     from ouroboros.model_wait import adopt_handoff_clock, budget_paused_seconds
     from ouroboros.settings_integrity import restore_cognition
     from ouroboros.context_source_view import restore_context_exposure
+    from ouroboros.delegate_resume import without_answer_projection
 
-    ctx = tools._ctx
+    ctx, state = tools._ctx, without_answer_projection(state)  # an older snapshot's stamped projection retires too
     restore_cognition(state.get("cognition"))
     # Missing old observations are unknown, not this new process's startup seed.
     # None is the known fresh state; an empty mark has no historical anchor.
