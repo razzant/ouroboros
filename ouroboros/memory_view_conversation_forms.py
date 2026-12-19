@@ -38,7 +38,9 @@ def _gist_records(group):
 
 
 def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
-    """Each telling at its replies here, else at its own address: with that room's reader when no room here holds it."""
+    """Each telling at its replies here, else at its own address: with that room's reader when no room here holds it.
+    A reply among a part's sources keeps its row identity (for quotes) and the occurrence the capture named: its
+    position, and its room's reader where that is not its row address (a later copy's ``copy:``)."""
     from ouroboros.memory_view_work import first_sentence, gist_address
     rooms = [room["room_id"] for room in group["rooms"]]
     members = {}
@@ -47,7 +49,8 @@ def _gist_lines(group, excluded=(), *, gists=None, replies=None, part=None):
             for word in room["words"]:
                 if word.get("gist"):
                     members.setdefault(word.get("work_id") or word.get("task_id"), []).append(
-                        {"room_id": room["room_id"], "address": word["address"], "id": word["id"]})
+                        {"room_id": room["room_id"], "address": word["address"], "id": word["id"],
+                         **{key: word[key] for key in ("pos", "reader") if key in word}})
     lines = []
     for key, gist in (_gist_records(group) if gists is None else gists):
         if key in excluded:

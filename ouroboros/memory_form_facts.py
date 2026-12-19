@@ -73,7 +73,8 @@ def _composition_source(source, room_id=None, *, citation=False):
         result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": lo, "to": hi}}
         result["row_membership_gap"] = "Interleaved rows between first and last occurrence are returned by this range reader."
     elif room_id is not None and (address or (isinstance(first, str) and first and first == last)):
-        one = source.get("reader") or address or first  # a later copy by its ``copy:``, as its room's reader names it
+        # A later copy by its ``copy:``, as its room's reader names it: a row's ``reader``, a line's reader bounds.
+        one = source.get("reader") or (source.get("reader_bounds") or ("",))[0] or address or first
         result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": one, "to": one}}
     elif isinstance(address, str) and address.startswith("row:"):
         # A row's address names the chat it was written in; a moved or held row shows

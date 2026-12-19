@@ -360,24 +360,41 @@ class _Lister:
 
     def _under_legacy(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
         raw = (record.get("covers") or {}).get("raw_range") or {}
-        room = record["room_id"]
+        room = str(record["room_id"])
         if raw.get("status") != "exact" or not raw.get("pos"):
             return "a positional range of its room that is not established (raw_range unknown)", []
         unit = self._legacy_units().get(record["id"])
         rows = (f"{unit.rows} rows of room:{room} in it, {unit.uncovered} not sealed by a page" if unit is not None
                 else "its rows not counted")
-        # An edge of this room's chat at its window position, as a reader names that occurrence (a later copy by its
-        # ``copy:``, which reads only in its own room): filed by the key its address records, one batched read for both.
-        ends = {key: (raw[key], {"chat_id": raw[key].get("chat_id"), "ts": raw[key].get("ts")}, at) for key, at in
-                (("first", raw["pos"][0]), ("last", raw["pos"][1] - 1))
-                if isinstance(raw.get(key), Mapping) and str(raw[key].get("chat_id")) == str(room)}
-        held = _first(self.root, list(ends.values()), self._whole)
-        first, last = (chat_chain.reader_address(ends[key], held) if key in ends else chat_chain.address_text(raw.get(key))
-                       for key in ("first", "last"))
-        reader = (f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"
-                  if str(room).lstrip("-").isdigit() else "the legacy room names no chat")
+        readers = self._legacy_readers(room, *raw["pos"])
         return (f"positions {raw['pos'][0]}–{raw['pos'][1]} of the chat stream", [_Entry(
-            f"- range: positions {raw['pos'][0]}–{raw['pos'][1]}; {rows}; {reader}")])
+            f"- range: positions {raw['pos'][0]}–{raw['pos'][1]}; {rows}; {readers}")])
+
+    def _legacy_readers(self, room: str, lo: int, hi: int) -> str:
+        """The readers of this room's own rows at positions ``lo``–``hi``, never the window's stored endpoints
+        (another room's rows, or a copy whose row address reads another): the rows its room reader admits there, read
+        with the room's rows of other positions between them as separators, one reader a stored-contiguous slice,
+        each edge as a reader names that occurrence (a later copy by its ``copy:``)."""
+        if not room.lstrip("-").isdigit():
+            return "the legacy room names no chat"
+        key = f"(legacy) {room} {lo}–{hi}"  # one window read an answer, under a name no room has
+        if key not in self._whole:
+            gaps, crossings = set(), set()
+            try:
+                stored = memory_inventory._room_entries(self.root, self.store, room, (lo, hi), gaps,
+                                                        crossings=crossings)
+            except StoreError as exc:
+                return f"its rows unknown: the dialogue store answered {type(exc).__name__}"
+            self._whole[key] = stored, [entry for entry in stored if entry[2] not in crossings], gaps
+        stored, inside, gaps = self._whole[key]
+        index = _position_map(stored)
+        first = _first(self.root, [entry for pair in _slices(inside, stored, index) for entry in pair], self._whole)
+        readers = _readers(room, inside, stored, index, first) or [f"no row of room:{room} stands at these positions"]
+        if gaps:
+            from ouroboros.room_appearances import GAP_DETAILS  # D15->D17 is lazy-only
+
+            readers += [f"incomplete: {GAP_DETAILS.get(kind, kind)}" for kind in sorted(gaps)]
+        return "; ".join(readers)
 
     # --- lines ----------------------------------------------------------------------------------------
 
@@ -610,16 +627,24 @@ def _page_window(root: Path, covers: Mapping[str, Any], wanted: set
     return (lower, upper + 1), fences, (lower, upper), (low, high)
 
 
-def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool]]:
-    """A telling's saved request (``over.request``) as ``(from, to, conversation)`` per selector that took rows and
-    may hold rows of ``room`` (one naming no room may be its writer's own), in the order its writer took them; None
-    is an open edge: a task selector may hold any copy. One its write recorded as empty (``over.left.empty``) took
-    nothing."""
+def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool, Optional[frozenset]]]:
+    """A released record's selectors as ``(from, to, conversation, tasks)``, in the order its writer took them: a
+    telling's saved request (``over.request``) per selector that took rows and may hold rows of ``room`` (one naming
+    no room may be its writer's own), less one its write recorded as empty (``over.left.empty``); a task page's own
+    (``covers.request``, else the tasks its ``covers`` name). None is an open edge; ``tasks``, a task selector's ids."""
+    def tasks(ids: Any) -> frozenset:
+        return frozenset(str(task) for task in ids) if isinstance(ids, (list, tuple)) else frozenset()
+
+    if record.get("kind") == "page":
+        covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
+        request = covers.get("request") if isinstance(covers.get("request"), Mapping) else {}
+        own = tasks(request.get("task_ids")) or tasks(covers.get("task_ids"))
+        return [(None, None, False, own)] if covers.get("mode") == "tasks" and own else []
     over = record.get("over") if record.get("kind") == "telling" and isinstance(record.get("over"), Mapping) else {}
     left = over.get("left") if isinstance(over.get("left"), Mapping) else {}
     empty = {item.get("selector") for item in left.get("empty") or () if isinstance(item, Mapping)}
-    return [(None, None, False) if item.get("task_ids") is not None else
-            (item.get("from"), item.get("to"), bool(item.get("conversation")))
+    return [(None, None, False, tasks(item["task_ids"])) if item.get("task_ids") is not None else
+            (item.get("from"), item.get("to"), bool(item.get("conversation")), None)
             for item in (over.get("request") if isinstance(over.get("request"), list) else ())
             if isinstance(item, Mapping) and {"from", "to", "task_ids"} & set(item)  # records, notes: no row
             and (item.get("conversation") or item.get("room_id") is None
@@ -627,7 +652,15 @@ def _asked(record: Mapping[str, Any], room: str) -> List[Tuple[Any, Any, bool]]:
             and json.dumps(item, ensure_ascii=False, sort_keys=True) not in empty]
 
 
-def _intervals(root: Path, room: str, asked: List[Tuple[Any, Any, bool]], known: Dict[str, Any]
+def _holds(tasks: frozenset, row: Mapping[str, Any]) -> bool:
+    """Whether a task selector over ``tasks`` held a row (``chronicle_task_coverage.task_rows``): a row of their
+    lineage, or owner words, which a binding the record does not keep may tie to them; never a row of other work.
+    Byte-identical copies share these fields, so its tasks hold every copy of a row or none."""
+    lineage = {str(row.get(field) or "") for field in chat_chain._LINEAGE_FIELDS}
+    return bool(tasks) and bool(tasks & lineage or str(row.get("direction") or "") == "in")
+
+
+def _intervals(root: Path, room: str, asked: List[Tuple[Any, Any, bool, Any]], known: Dict[str, Any]
                ) -> List[Tuple[Optional[int], Optional[int]]]:
     """Each selector of ``asked`` as the coordinates it held, None for an open edge: an edge's ``chat_chain._bound``,
     each distinct one once (``known``: an address's coordinate, seeded from rows already read). A selector whose edge
@@ -641,7 +674,7 @@ def _intervals(root: Path, room: str, asked: List[Tuple[Any, Any, bool]], known:
         return known[key]
 
     held = []
-    for low, high, conversation in asked:
+    for low, high, conversation, _tasks in asked:
         try:  # a conversation's bound is a row of any of its rooms
             edges = at(low, room), at(high, None if conversation else room)
         except (chat_chain.RowAddressError, ValueError):
@@ -650,28 +683,48 @@ def _intervals(root: Path, room: str, asked: List[Tuple[Any, Any, bool]], known:
     return held
 
 
-def _contested(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int]) -> bool:
-    """Whether a read holds a row the record names no copy of twice, or only where its row address does not read."""
+def _unseen(entries: List[memory_inventory.Entry], matched: List[memory_inventory.Entry], whole: Dict[str, Any]
+            ) -> set:
+    """The digests of ``matched`` whose key (``chat_chain.row_slot``) files a row the read ``entries`` lack: a copy
+    of one may lie outside the read. ``_first`` already read each key's rows into the answer's memo."""
+    keys, here = whole.get("(first copies)", {}).get("slots", {}), Counter()
+    for entry in entries:
+        here[chat_chain.row_slot(entry[1])] += 1
+    return {entry[0]["row_sha256"] for entry in matched
+            if len(keys.get(slot := chat_chain.row_slot(entry[1]), ())) > here[slot]}
+
+
+def _contested(matched: List[memory_inventory.Entry], first: set, named: Mapping[str, int], unseen: set) -> bool:
+    """Whether a read holds a row the record names no copy of twice, only where its row address does not read, or
+    with a copy that may lie outside it (``unseen``)."""
     count = Counter(entry[0]["row_sha256"] for entry in matched)
-    return any(entry[0]["row_sha256"] not in named and (count[entry[0]["row_sha256"]] > 1 or entry[2] not in first)
-               for entry in matched)
+    return any((sha := entry[0]["row_sha256"]) not in named
+               and (count[sha] > 1 or entry[2] not in first or sha in unseen) for entry in matched)
 
 
-def _choose(copies: List[memory_inventory.Entry], intervals: List[Tuple[Optional[int], Optional[int]]],
-            at: Mapping[int, int], read: Optional[Tuple[int, int]], present: set) -> Optional[memory_inventory.Entry]:
-    """Of a row's ``copies`` (stored order) the one its released telling took: the first of its request's
-    ``intervals`` to hold one yielded its earliest. None where none holds one, or where an unsettled read (``read``:
-    its first and last coordinate) leaves a copy that may lie first in one: after it, or before it when the row's
-    first copy is not in it (``present``)."""
-    below = copies[0][0]["row_sha256"] not in present
-    for low, high in intervals:
+def _choose(copies: List[memory_inventory.Entry], asked: List[Tuple[Any, Any, bool, Optional[frozenset]]],
+            intervals: List[Tuple[Optional[int], Optional[int]]], at: Mapping[int, int],
+            read: Optional[Tuple[int, int]], present: set, unseen: set) -> Optional[memory_inventory.Entry]:
+    """Of a row's ``copies`` (stored order) the one its released record took: the first of its selectors (``asked``,
+    held at ``intervals``) to hold one yielded it, a range or ``{to}`` its earliest copy, a task or conversation
+    selector the copy first in the stream, as its writer read those (``chronicle_task_coverage.task_rows``); a task
+    selector holds rows of its own tasks (``_holds``). None where none holds one, or where an unsettled read
+    (``read``: its first and last coordinate) may lack the copy taken: one lies outside it (``unseen``) and may lie
+    first there, before it when the row's first copy is not in it (``present``), after it when the read holds none
+    there or the selector takes by stream position."""
+    sha = copies[0][0]["row_sha256"]
+    read, below = (read if sha in unseen else None), sha not in present
+    for (_low, _high, conversation, tasks), (low, high) in zip(asked, intervals):
         inside = [entry for entry in copies if (low is None or at[entry[2]] >= low)
-                  and (high is None or at[entry[2]] <= high)]
+                  and (high is None or at[entry[2]] <= high) and (tasks is None or _holds(tasks, entry[1]))]
+        stream = conversation or tasks is not None
+        if tasks is not None and not inside:
+            continue  # it holds no copy of this row, read or not
         if read is not None and (below and (low is None or low < read[0])
-                                 or not inside and (high is None or high > read[1])):
+                                 or (stream or not inside) and (high is None or high > read[1])):
             return None
         if inside:
-            return inside[0]
+            return min(inside, key=lambda entry: entry[2]) if stream else inside[0]
     return None
 
 
@@ -682,7 +735,7 @@ def _reaching(root: Path, covers: Mapping[str, Any], room: str, edges: Tuple[Opt
     request = covers.get("request") if isinstance(covers.get("request"), Mapping) else {}
     if not (request.get("from") and request.get("to")) or request.get("task_ids") is not None:
         return edges
-    [(lower, upper)], (first, last) = _intervals(root, room, [(request["from"], request["to"], False)], {}), edges
+    [(lower, upper)], (first, last) = _intervals(root, room, [(request["from"], request["to"], False, None)], {}), edges
     if lower is None:  # a bound that no longer resolves, or reversed ones
         return edges
     if picked[0] and first is not None:
@@ -733,17 +786,24 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
         matched = [entry for entry in entries if entry[0]["row_sha256"] in wanted
                    and (span is None or span[0] <= entry[2] <= span[1])]
         firsts, choice = _first(root, matched, whole), None
-        asking = bool(asked and matched and (settled or _contested(matched, firsts, named)))  # a recovery keeps them
+        unseen = _unseen(entries, matched, whole) if asked and matched and not settled else set()
+        asking = bool(asked and matched and (settled or _contested(matched, firsts, named, unseen)))  # recovery keeps
         if matched and (proven or asking):  # only coordinates inside an interval proven, not between two
             from ouroboros.dialogue_positions import chat_coordinates  # D15->D17 is lazy-only
 
             ends = (entries[0], entries[-1]) if asking and not settled else ()
-            at = chat_coordinates(root, [entry[2] for entry in (*matched, *ends)])
+            # The rows read that a selector's edge names give its coordinate before any edge is resolved alone.
+            edges = {edge.strip() for low, high, *_ in asked for edge in (low, high) if isinstance(edge, str)}
+            named_rows = ([entry for entry in entries if chat_chain.format_address(entry[0]) in edges
+                           or f"copy:{entry[2]}#{entry[0]['row_sha256']}" in edges]
+                          if asking and edges and "intervals" not in known else [])
+            at = chat_coordinates(root, [entry[2] for entry in (*matched, *ends, *named_rows)])
             if asking:
-                known.update((chat_chain.reader_address(entry, firsts), at[entry[2]]) for entry in matched)
+                heads = _first(root, named_rows, whole)
+                known.update((chat_chain.reader_address(entry, heads), at[entry[2]]) for entry in named_rows)
                 proven = intervals()
-                choice = (proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
-                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts})
+                choice = (asked, proven, at, (at[ends[0][2]], at[ends[1][2]]) if ends else None,
+                          {entry[0]["row_sha256"] for entry in matched if entry[2] in firsts}, unseen)
             matched = [entry for entry in matched if any((low is None or at[entry[2]] >= low)
                                                           and (high is None or at[entry[2]] <= high)
                                                           for low, high in proven)]
@@ -808,7 +868,8 @@ def _taken(matched: List[memory_inventory.Entry], first: set, named: Mapping[str
     taken, copies = set(), {}
     for sha, entries in found.items():
         take = (next((entry for entry in entries if entry[2] == named[sha]), None) if sha in named else
-                _choose(entries, *choice) if choice and (settled or len(entries) > 1 or entries[0][2] not in first)
+                _choose(entries, *choice) if choice and (settled or len(entries) > 1 or entries[0][2] not in first
+                                                         or sha in choice[-1])
                 else next((entry for entry in entries if entry[2] in first), entries[0] if settled else None))
         why = ("a row address reads the row's first copy" if take is not None and take[2] in first else
                "the record names the copy it took" if sha in named else

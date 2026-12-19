@@ -181,31 +181,36 @@ def _held_copies(root: Path, picked: list, facts: Any, first: Optional[set] = No
     """``picked`` without the copies their room's own read does not hold, and the bodies read to decide, by digest. The
     open-row projection (``memory_inventory.rooms_of_row`` by ``facts``, the projection's own) shows a Project every
     stored copy of an owner message its binding names, and a room a row written elsewhere at once, though that room's
-    read reaches it through the row's derived appearance. A room reads the copies its rule admits (``chat_chain.room_holds``:
-    of a bound opening the first stored, any its probes reach). A first copy (``first``: the positions their row address
-    reads back, else one ``chat_chain.first_copies`` over these rows) holds; a later one is checked when a binding names
-    it, or it was written elsewhere while appearances are being derived (``room_appearances.pending_below``): one read of
-    their bodies and one rule a room. A body no longer of the copy's digest (revised) is not held."""
+    read reaches such a row through its derived appearance (``room_appearances._candidate``: no other row is shown
+    outside its written chat but by a probe of that chat). A room reads the copies its rule admits
+    (``chat_chain.room_holds``: of a bound opening the first stored, any its probes reach). A bound copy past the first
+    (``first``: the positions their row address reads back, else one ``chat_chain.first_copies`` over the bound rows)
+    is checked, and so is every copy, the first too, of a row written elsewhere that its appearance shows, while
+    appearances are being derived over those copies (``room_appearances.pending_below``): one read of their bodies and
+    one rule a room. A body no longer of the copy's digest (revised) is not held."""
     from ouroboros import dialogue_store as ds
     from ouroboros.dialogue_positions import chat_coordinates
-    from ouroboros.room_appearances import pending_below
+    from ouroboros.room_appearances import _candidate, pending_below
 
     bound = {index for index, (_address, meta, _pos, other) in enumerate(picked)
              if any(other == str(chat) for key in meta.get("source_keys") or ()
                     for chat in facts.projects_by_source_key.get(tuple(key), ()))}
-    doubtful = sorted(bound | {index for index, (address, *_rest, other) in enumerate(picked)
-                               if str(address.get("chat_id")) != other})
-    if first is None and doubtful:
-        first = chat_chain.first_copies(root, [picked[index][:3] for index in doubtful])
-    later = [index for index in doubtful if picked[index][2] not in first]
-    if later and coordinates is None:
-        coordinates = chat_coordinates(root, (picked[index][2] for index in later))
-    elsewhere = sorted(coordinates[picked[index][2]] for index in later if index not in bound)
-    deriving = bool(elsewhere) and pending_below(root, elsewhere[-1] + 1, elsewhere[0])
+    if first is None and bound:
+        first = chat_chain.first_copies(root, [picked[index][:3] for index in sorted(bound)])
+    later = [index for index in sorted(bound) if picked[index][2] not in first]
+    apart = [index for index, (address, meta, _pos, other) in enumerate(picked)
+             if index not in bound and str(address.get("chat_id")) != other and _candidate(meta)]
+    if (later or apart) and coordinates is None:  # the coordinate a projected address keeps, else one read
+        coordinates = {pos: (address.get("hint") or {}).get("seq")
+                       for address, _meta, pos, _other in (picked[index] for index in (*later, *apart))}
+        if unknown := [pos for pos, seq in coordinates.items() if type(seq) is not int]:
+            coordinates.update(chat_coordinates(root, unknown))
+    elsewhere = sorted(coordinates[picked[index][2]] for index in apart)
+    if elsewhere and pending_below(root, elsewhere[-1] + 1, elsewhere[0]):
+        later += apart
     suspects: Dict[str, Dict[int, int]] = {}  # room -> index in ``picked`` -> coordinate
     for index in later:
-        if index in bound or deriving:
-            suspects.setdefault(picked[index][3], {})[index] = coordinates[picked[index][2]]
+        suspects.setdefault(picked[index][3], {})[index] = coordinates[picked[index][2]]
     if not suspects:
         return picked, {}
     bodies = ds.rows_at(root, "chat", (seq for seqs in suspects.values() for seq in seqs.values()))

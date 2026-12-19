@@ -283,6 +283,36 @@ def test_a_terminal_reader_ending_at_a_later_copy_of_its_first_row_reads_the_row
     assert middle['text'] in text and text.count('Done.') == 3 and first['text'] not in text
 
 
+def test_a_terminal_reader_ending_at_a_later_copy_of_a_row_stored_before_the_page_reads_its_rows(tmp_path):
+    """The writer finished (A0), opened its page (P1), finished again (B2), a word followed (M3) and A0 was stored
+    again (A4). The later terminal rows are B2 and A4, but A4's row address reads back A0, which stands before the
+    page: the line, alone and in the story, ends at A4 by its ``copy:``, so its reader returns B2 through A4 with the
+    word between, never B2..A0, which reads nothing."""
+    from ouroboros import dialogue_store as ds, memory_view as mv
+    from ouroboros.memory_sealing import terminal_links
+
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()['kind'] == 'activation'
+    older, opening = _finish(1, '1', 'writer01'), shared.msg(_ts(2), 'Page opening.', direction='out')
+    newer, between = _finish(3, '1', 'writer01', outcome='finished'), shared.msg(_ts(4), 'Between the terminal rows.')
+    for row in (older, opening, newer, between, dict(older)):  # the last: the same row delivered again, a second copy
+        ds.append(tmp_path, 'chat', row)
+    assert [pos for _address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1')] == [0, 1, 2, 3, 4]
+    writer = {**shared.MIND, 'task_id': 'writer01', 'focus': {**shared.MIND['focus'], 'task_id': 'writer01'}}
+    page = store.publish_page(room_id='1', text='The opening.', author=writer,
+                              covers={'rows': [chat_chain.source_row_id(opening)], 'stream_span': [1, 1]})
+    assert page.ok
+    [line] = terminal_links(tmp_path, store.get(page.record['id']))
+    copy = f"copy:4#{chat_chain.source_row_id(older)}"
+    assert line.count('host summary (completed') == 2, line
+    assert line.endswith(f"memory_read(room_id='1', rows=true, from='{_addr(newer)}', to='{copy}')"), line
+    [story] = mv._story_pages(store, lambda room, *_args: str(room), {})
+    assert story['terminal_links'] == [line]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id='h1', current_chat_id=1)
+    text = read(ctx, deliver=False, room_id='1', rows=True, **{'from': _addr(newer), 'to': copy})
+    assert text.count('Done.') == 2 and between['text'] in text and opening['text'] not in text, text
+
+
 def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_path, monkeypatch):
     import ouroboros.tools.chronicle as chronicle
 

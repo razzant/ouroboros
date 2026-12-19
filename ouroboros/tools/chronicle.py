@@ -767,10 +767,10 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
         sections.append(f"account: memory_read(node_id={record.get('target_id')}); replaces: "
                         + (", ".join(record.get("replaces") or []) or "nothing") + f"; shown={record.get('shown')}")
     elif covers.get("raw_range"):
-        raw = covers["raw_range"]
-        sections.append(f"raw_range {raw.get('status')}: positions {raw.get('pos')}; rows: memory_read(rows=true, "
-                        f"room_id={record['room_id']}, from={chat_chain.address_text(raw.get('first'))}, "
-                        f"to={chat_chain.address_text(raw.get('last'))})")
+        raw = covers["raw_range"]  # its room's own rows there: exact readers under it
+        rows = (f"memory_read(members=true, node_id='{record['id']}')" if raw.get("status") == "exact"
+                else "not established")
+        sections.append(f"raw_range {raw.get('status')}: positions {raw.get('pos')}; rows: {rows}")
     if kind == "mark":
         target = record.get("target_ref")
         source = isinstance(target, dict) and target.get("kind") == "task_source"

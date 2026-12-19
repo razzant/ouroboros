@@ -1896,3 +1896,52 @@ def test_a_later_bridge_copy_waiting_for_its_main_appearance_bounds_nothing_in_m
     assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
     assert newest() == copy and addresses(read_rows(copy, copy)) == [bridge]
     assert conversation(copy) == [opening, sha(answer), follow_up]
+
+
+def test_a_bridge_only_stored_elsewhere_joins_a_main_conversation_page_only_once_its_appearance_is_derived(tmp_path):
+    """The bridge answer's one copy is stored under its Project's chat number, its Main appearance not yet derived:
+    the projection shows it in Main at once, Main's own read only once derived. Until then a conversation page through
+    the follow-up covers Main's two remarks, even by a writer who read the answer, and the copy's own address is
+    refused in Main, as Main's reader refuses it; once derived the answer is Main's row and bounds a page there."""
+    from ouroboros.tools.chronicle_coverage import _expand
+
+    _ctx, (first, bridge, last), _gap, read_rows, addresses, (opening, follow_up) = _pending_bridge(tmp_path)
+    answer = next(row for _address, row, pos in chat_chain.iter_rows(tmp_path) if pos == 1)
+    copy, ctx = f"copy:1#{sha(answer)}", ctx_for(tmp_path)  # this writer read every row, the answer too
+
+    def conversation(to):
+        return _expand(tmp_path, "1", {}, to_addr=to, conversation=True)[0]["rows"]
+
+    assert addresses(read_rows(first, last)) == [first, last] and "row_not_in_room" in read_rows(copy, copy)
+    assert conversation(last) == [opening, follow_up]
+    with pytest.raises(chat_chain.RowAddressError, match="row_not_in_room"):
+        conversation(copy)
+    refused = write(ctx, kind="page", text="The answer.", covers={"to": copy, "conversation": True}, room_id="1")
+    assert not refused["ok"] and "row_not_in_room" in json.dumps(refused), refused
+    page = write(ctx, kind="page", text="Both Main remarks.", covers={"to": last, "conversation": True}, room_id="1")
+    assert page["ok"] and page["rows"] == 2, page
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    assert addresses(read_rows(copy, copy)) == [bridge] and conversation(copy) == [sha(answer)]
+    page = write(ctx, kind="page", text="The answer.", covers={"to": copy, "conversation": True}, room_id="1")
+    assert page["ok"] and page["rows"] == 1, page
+
+
+def test_main_names_a_bridge_stored_after_its_follow_up_as_newest_only_once_its_appearance_is_derived(tmp_path):
+    """The same bridge answer, stored after Main's follow-up by an older body: Main's view shows it at once, but its
+    newest row is the one Main's own read returns, the follow-up, until the answer's Main appearance is derived."""
+    from ouroboros.projects_registry import create_project
+
+    room = create_project(tmp_path, "alpha")["chat_id"]
+    a, c = msg("2026-11-01T10:00:00Z", "Main question"), msg("2026-11-01T10:01:00Z", "Main follow-up")
+    b = msg("2026-11-01T10:02:00Z", "Unsealed bridge answer", chat_id=room, direction="out", logical_room_chat_id=1,
+            source="skill:telegram", transport={"kind": "telegram", "conversation_id": str(room), "bot_id": "123"})
+    for row in (a, c, b):
+        dialogue_store.append(tmp_path, "chat", row, appearances=None)
+    main = {"id": "turn0001", "chat_id": 1}
+
+    def newest():
+        return mv.capture_memory_view(tmp_path, main, mv.view_spec_for_task(main, tmp_path)).room["newest"]
+
+    assert newest() == addr(c)
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    assert newest() == addr(b)

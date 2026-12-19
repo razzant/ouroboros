@@ -326,6 +326,46 @@ def test_a_legacy_range_ending_at_a_later_copy_of_its_first_row_reads_the_rows_b
     assert line.startswith("- range: positions 0–4; ") and line.endswith(reader), answer
     text = _memory_read(ctx, room_id="1", rows=True, **{"from": addr(opening), "to": copy})
     assert "ALPHA between" in text and "BRAVO between" in text and text.count("XRAY the shared opening") == 2
+    node = _memory_read(ctx, node_id=ident)  # the node points to that reader, never prints the window's X..X
+    assert f"rows: memory_read(members=true, node_id='{ident}')" in node and "rows: memory_read(rows=true" not in node
+
+
+def test_a_legacy_section_reads_its_own_rooms_rows_where_another_room_holds_the_window_edges(tmp_path):
+    """One block over [X0 in beta, ALPHA in Main] and [BRAVO in Main, X3 in beta] (X stored twice) retells Main and
+    beta under the one stored window [0, 4), whose endpoints are beta's X. Each section's reader is chosen from its
+    own room's rows there: Main's reads ALPHA and BRAVO, beta's reads X from its first copy to the later one by its
+    ``copy:``; the node points to them."""
+    from ouroboros.utils import jsonl_generation_signature
+    from tests._dialogue import import_all
+
+    beta = shared.projects(tmp_path)["beta"]
+    opening = shared.msg("2026-09-01T00:00:00+00:00", "XRAY in beta", chat_id=beta, client_message_id="x")
+    alpha, bravo = (shared.msg(f"2026-09-01T00:0{n}:00+00:00", f"{text} in Main", client_message_id=text)
+                    for n, text in ((1, "ALPHA"), (2, "BRAVO")))
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_ONE, opening, alpha)
+    shared.append(tmp_path / "archive" / shared.ARCHIVE_TWO, bravo, opening)
+    (tmp_path / "memory").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "memory" / "dialogue_blocks.json").write_text(json.dumps([
+        {"ts": "2026-09-02T01:00:00+00:00", "type": "summary", "range": "2026-09-01 00:00 - 00:02",
+         "message_count": 4, "content": "### Block zero",
+         "rooms": [{"room_id": "1", "label": "Main", "message_count": 2, "content": "Main between."},
+                   {"room_id": str(beta), "label": "Beta", "message_count": 2, "content": "Beta opened twice."}]}]),
+        encoding="utf-8")
+    (tmp_path / "memory" / "dialogue_meta.json").write_text(json.dumps(
+        {"chat_log_signature": jsonl_generation_signature(tmp_path / "archive" / shared.ARCHIVE_TWO),
+         "last_consolidated_offset": 2}), encoding="utf-8")
+    import_all(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    ctx, copy = ctx_for(tmp_path), f"copy:3#{chat_chain.source_row_id(opening)}"
+    for room, start, end, words, other in (("1", addr(alpha), addr(bravo), ["ALPHA in Main", "BRAVO in Main"], "XRAY"),
+                                           (str(beta), addr(opening), copy, ["XRAY in beta"] * 2, "in Main")):
+        [ident] = [line.split(" ")[2] for line in listed(members(ctx, room_id=room)) if line.startswith("- legacy ")]
+        [line] = listed(members(ctx, node_id=ident))
+        assert line.startswith("- range: positions 0–4; ") and line.endswith(
+            f"memory_read(room_id='{room}', rows=true, from='{start}', to='{end}')"), line
+        text = _memory_read(ctx, room_id=room, rows=True, **{"from": start, "to": end})
+        assert all(text.count(said) == words.count(said) for said in words) and other not in text, text
+        assert f"rows: memory_read(members=true, node_id='{ident}')" in _memory_read(ctx, node_id=ident)
 
 
 # --- arguments, paging and context levels -----------------------------------------------------------

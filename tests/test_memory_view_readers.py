@@ -552,12 +552,9 @@ def test_an_event_sample_at_a_redelivered_arrival_reads_that_copy(tmp_path, seal
     assert _memory_read(_ctx(tmp_path, 'reader01'), **reader).count(said['text']) == 1
 
 
-def test_a_gist_of_redelivered_replies_seen_from_another_room_reads_the_reply_between(tmp_path):
-    """My replies A, B and A again in Main, then the work's telling without a fold; a view from another room shows
-    Main's gist (F6g). The gist line's reply range and the holding unit's reader take each edge as the capture named
-    that occurrence, so both end at the later copy's ``copy:`` and read B between, never collapse to A..A."""
-    from ouroboros.memory_view_conversation_forms import _gist_lines, source_index
-
+def _gisted_redelivered_replies(tmp_path):
+    """My replies A, B and A again in Main, then the work's telling without a fold; the capture of a view from another
+    room, Main's conversation group in it, and A's row address and its later copy's ``copy:``."""
     a, b = _redelivered_reply_room(tmp_path)
     ds.append(tmp_path, 'chat', shared.msg('2026-11-29T00:05:00Z', 'Finished.', direction='system',
               type='task_summary', task_id='speaker01', status='completed', wake_summary='Said, then between.',
@@ -565,7 +562,17 @@ def test_a_gist_of_redelivered_replies_seen_from_another_room_reads_the_reply_be
     captured = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
                                       replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
     group = next(g for g in captured.conversations if any(r['room_id'] == '1' for r in g['rooms']))
-    start, copy = chat_chain.format_address(chat_chain.row_address(a)), f"copy:2#{chat_chain.source_row_id(a)}"
+    return (a, b), captured, group, (chat_chain.format_address(chat_chain.row_address(a)),
+                                     f"copy:2#{chat_chain.source_row_id(a)}")
+
+
+def test_a_gist_of_redelivered_replies_seen_from_another_room_reads_the_reply_between(tmp_path):
+    """My replies A, B and A again in Main, then the work's telling without a fold; a view from another room shows
+    Main's gist (F6g). The gist line's reply range and the holding unit's reader take each edge as the capture named
+    that occurrence, so both end at the later copy's ``copy:`` and read B between, never collapse to A..A."""
+    from ouroboros.memory_view_conversation_forms import _gist_lines, source_index
+
+    _rows, captured, group, (start, copy) = _gisted_redelivered_replies(tmp_path)
     for snap in (captured, mv.snapshot_from_json(mv.snapshot_json(captured))):
         group = next(g for g in snap.conversations if g['key'] == group['key'])
         data = source_index(replace(snap, story=[], room=None, conversations=[group]))[group['key']]
@@ -577,6 +584,58 @@ def test_a_gist_of_redelivered_replies_seen_from_another_room_reads_the_reply_be
         observed, args = _read_unit(tmp_path, description)
         assert args == {'room_id': '1', 'from': start, 'to': copy}, description
         assert observed.count('Said. ') == 2 and 'Between. ' in observed
+
+
+def test_a_gists_composition_reads_each_redelivered_reply_as_the_capture_named_that_occurrence(tmp_path):
+    """The same gist drawn at F6g: the composition part that prices its line names its sources, the telling and the
+    replies A, B and A again. Each reply reads as the capture named that occurrence, the later copy by its ``copy:``,
+    never the first copy twice; each keeps its row identity, for quotes, and its position."""
+    from ouroboros.memory_form_facts import memory_composition
+
+    (a, b), captured, group, (start, copy) = _gisted_redelivered_replies(tmp_path)
+    between = chat_chain.format_address(chat_chain.row_address(b))
+    level = mv.FloorLevel((('F6g', (group['key'],)),))
+    for snap in (captured, mv.snapshot_from_json(mv.snapshot_json(captured))):
+        group = next(g for g in snap.conversations if g['key'] == group['key'])
+        parts = memory_composition(replace(snap, story=[], room=None, conversations=[group]), level)['blocks']['room']['parts']
+        [gist] = [part for part in parts if part['kind'] == 'conversation_gist']
+        telling, *replies = gist['sources']
+        assert telling['work_id'] == 'speaker01' and telling['gist_source']['room_id'] == '1', telling
+        assert [s['read']['arguments'] for s in replies] == [{'room_id': '1', 'rows': True, 'from': reader, 'to': reader}
+                                                             for reader in (start, between, copy)], replies
+        assert [(s['address'], s.get('pos')) for s in replies] == [(start, 0), (between, 1), (start, 2)], replies
+        for reply in replies:
+            observed = _memory_read(_ctx(tmp_path, 'reader01'), **reply['read']['arguments'])
+            assert observed.count('Said. ') + observed.count('Between. ') == 1, reply
+
+
+def test_a_task_summary_saved_without_its_task_and_stored_twice_reads_each_copy_as_the_room_names_it(tmp_path):
+    """A task summary saved without its task (an older body's) and stored twice in Main, a message between: each copy
+    is its own task-fact line keeping its row identity, and its composition source reads that occurrence, the later
+    one by its ``copy:`` (its stored reader bounds), never the first copy twice."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_form_facts import memory_composition
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    fact = shared.msg('2026-11-29T00:01:00Z', 'A summary without its task.', direction='system', type='task_summary',
+                      status='completed')
+    for row in (fact, shared.msg('2026-11-29T00:02:00Z', 'A message between.'), fact):
+        ds.append(tmp_path, 'chat', dict(row))
+    start, copy = chat_chain.format_address(chat_chain.row_address(fact)), f"copy:2#{chat_chain.source_row_id(fact)}"
+    captured = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                      replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    for snap in (captured, mv.snapshot_from_json(mv.snapshot_json(captured))):
+        loose = [item for item in snap.room['lane2'] if not item['task']]
+        assert [(item['first'], item.get('reader_bounds')) for item in loose] == [(start, None), (start, [copy, copy])]
+        parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+        sources = [source for part in parts if part['kind'] == 'task_fact' for source in part['sources']]
+        assert [source['read']['arguments'] for source in sources] == [
+            {'room_id': '1', 'rows': True, 'from': reader, 'to': reader} for reader in (start, copy)], sources
+        for source in sources:
+            observed = _memory_read(_ctx(tmp_path, 'reader01'), **source['read']['arguments'])
+            assert observed.count(fact['text']) == 1 and 'A message between.' not in observed, source
 
 
 def test_a_later_copy_another_room_holds_whole_is_named_there_by_that_rooms_reader(tmp_path):
