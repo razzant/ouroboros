@@ -737,22 +737,28 @@ def _fenced(ctx: Any, task_id: str) -> bool:
     return bool(fence_closed(fence) and member not in (fence.get("selected_members") or {}))
 
 
-def _await_publication(ctx: Any, task_id: str, choices: List[_Choice]) -> None:
-    """Before a choice is recorded, the worker of each chosen operation in THIS process has finished publishing
-    its settlement. Custody keeps that worker's live entry (``review_custody._ACTIVE``) after its seat settled
-    and its reply landed, until its notices are out; the successor shares that attempt key, where custody
-    refuses a different live operation as lost. The wait ends with that publication; Stop, Pause or the end
-    of the chosen operation's original window refuse at $0 (nothing decided), reread each drain slice
-    (``review_pause.DETACH_POLL_SEC``)."""
+def _await_publication(ctx: Any, task_id: str, ends: Dict[str, str], *, publisher: Any = None) -> None:
+    """Wait for the workers of chosen operations to finish publishing before reuse of their custody keys.
+
+    A rejoin of an already-bound run waits for only the exact old publisher, never a replacement observer.
+    Its local settlement wait is bounded even when the original window had no clock. Both wait paths honor
+    Stop, Pause and the original window narrowed by the author deadline and task window."""
     from ouroboros import review_pause
+    from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
 
-    ends, read_at = {choice.named: str(choice.entry.get("window_end") or "") for choice in choices}, float("-inf")
+    limit = time.monotonic() + NESTED_SETTLEMENT_MARGIN_SEC if publisher is not None else math.inf
+    read_at = float("-inf")
     while True:
         with _ACTIVE_LOCK:
-            live = sorted(set(ends) & {entry.operation_id for entry in _ACTIVE.values()})
+            if publisher is None:
+                live = sorted(ends.keys() & {entry.operation_id for entry in _ACTIVE.values()})
+            else:
+                live = [publisher.operation_id] if _ACTIVE.get(publisher.key) is publisher else []
         if not live:
             return
+        if time.monotonic() >= limit:
+            raise ContinuationRefused("publication_pending", "the earlier worker is still publishing its settlement")
         if time.monotonic() - read_at >= review_pause.DETACH_POLL_SEC:
             read_at = time.monotonic()
             if _fenced(ctx, task_id):
@@ -761,7 +767,24 @@ def _await_publication(ctx: Any, task_id: str, choices: List[_Choice]) -> None:
             if any((left := _remaining_seconds(ctx, ends[op])) is not None and left <= 0 for op in live):
                 raise ContinuationRefused("window_spent", "the original review window ended while the stopped run "
                                           "still published its settlement; start a fresh review instead")
-        time.sleep(PUBLICATION_POLL_SEC)
+        time.sleep(min(PUBLICATION_POLL_SEC, max(0.0, limit - time.monotonic())))
+
+
+def await_bound_plan_publication(ctx, request, slot, participant, window_end: str) -> bool:
+    """The published unbound receipt cannot observe the now-bound run. Keep its publisher's custody intact."""
+    from ouroboros.review_live_join import recorded_live_review_attempt
+    from ouroboros.review_operation import START_UNBOUND
+
+    entry = recorded_live_review_attempt(request, slot, participant)
+    if entry is None or not entry.event.is_set():
+        return True
+    usage = getattr(entry.actor, "usage", None) or {}
+    if usage.get("custody_state") == START_UNBOUND and usage.get("pending_invocation_id") == participant.get("pending_invocation_id"):
+        try:
+            _await_publication(ctx, request.task_id, {entry.operation_id: window_end}, publisher=entry)
+        except ContinuationRefused:
+            return False  # the accepted run stays pending; an explicit repeat or read can observe it at $0
+    return True
 
 
 def _drop_replays(ctx: Any, superseded: set) -> None:
@@ -1086,7 +1109,7 @@ def arm(ctx: Any, record: Dict[str, Any], roster: Roster, selections: Any, *, dr
         choices = [_prepare(ctx, custody, record, roster, seat_id, named) for seat_id, named in parse_selections(selections)]
         new = [choice for choice in choices if choice.rejoin is None]
         if new:
-            _await_publication(ctx, roster.task_id, new)
+            _await_publication(ctx, roster.task_id, {choice.named: str(choice.entry.get("window_end") or "") for choice in new})
             starts = [(c.seat_id, c.entry, str(c.prompt_payload["slot"]["model"]),
                        c.prompt_payload["slot"].get("max_tokens"), len(c.body["prompt"])) for c in new]
             _admit_new_generation(ctx, custody, roster, starts)

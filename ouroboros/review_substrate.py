@@ -760,6 +760,24 @@ class ReviewCoordinator:
             )
             if isinstance(executor, ReviewSlotExecutor):
                 failure_custody = executor.attempt_costs.project(failure_custody, failed=True)
+            if request.surface == "plan_review":
+                from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+                from ouroboros.review_continuation import PREFIX
+                from ouroboros.review_session_usage import START_UNBOUND
+
+                claim_fate = failure_custody.get("engine_claim")
+                unbound_return = (operation_state == "settled" and not claim_fate) or (
+                    operation_state == "in_flight" and claim_fate in {"unknown", "accepted"}) or (
+                    operation_state == "custody_lost" and failure_code == QUEUED_WITHOUT_RUN_ID)
+                if (unbound_return and call_id.startswith(PREFIX)
+                        and getattr(exc, "delegated_start_attempted", False)
+                        and invocation["id"] and invocation["id"] == failure_custody.get("pending_invocation_id")
+                        and not failure_custody.get("delegated_run_id")):
+                    # The sender returned without a run binding. Plan can reconcile this same start.
+                    failure_custody.update(custody_state=START_UNBOUND, delegated_start_attempted=True)
+                elif (operation_state == "in_flight" and isinstance(exc, ReviewRouteUnavailable) and exc.held_before_send
+                        and not (getattr(exc, "delegated_start_attempted", False) or failure_custody.get("engine_claim"))):
+                    failure_custody["held_before_send"] = True
             actor = ReviewActorRecord(
                 slot_id=slot.slot_id,
                 model=slot.model,

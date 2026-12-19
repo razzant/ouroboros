@@ -340,6 +340,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/chat_chain.py" = "D15"
 "ouroboros/chronicle_store.py" = "D15"
 "ouroboros/chronicle_pages.py" = "D15"  # byte pages of captured chronicle projections
+"ouroboros/chronicle_heads.py" = "D15"  # slim tail facts and exact second-pass reads
 "ouroboros/chronicle_records.py" = "D15"  # record frames and derived page bodies for the automatic view
 "ouroboros/chronicle_quotes.py" = "D15"
 "ouroboros/chronicle_rules.py" = "D15"

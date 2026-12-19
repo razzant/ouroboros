@@ -15,12 +15,6 @@ _SESSION_ANSWER = "review_session_answer"
 REVIEW_START_LOOKUP_ONLY = "review_start_lookup_only"  # a new POST is fenced, not the original handoff
 
 
-def review_lookup_only(actor: Any) -> bool:
-    """An already handed-off claim may be observed, without admitting another handoff."""
-    return (getattr(actor, "failure_code", "") == REVIEW_START_LOOKUP_ONLY
-            or (getattr(actor, "usage", None) or {}).get("engine_claim") in {"unknown", "accepted"})
-
-
 def with_transport_status(actor: Any, status: Any, *, recorded_failure: Any = None) -> Any:
     """``actor`` of an unresolved start, its error led once by the transport status (400-599) its verified producer
     recorded. A neutral fact: a lookup may have answered and a 503 may be the client's own, so it proves neither an
@@ -508,7 +502,7 @@ def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record
     if not run_id and record.get("state") == "pending":
         from ouroboros.delegate_accepted import NO_REPLAY
         from ouroboros.delegate_engine_claims import first_handoff, settle_saved, words
-        from ouroboros.delegate_invocation import HANDOFF_UNSENT
+        from ouroboros.delegate_invocation import start_is_unsent
 
         token = str((getattr(invocation, "retry_state", None) or {}).get("pending_invocation_id") or "")
         claimed = opted_in(record)
@@ -539,8 +533,8 @@ def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record
             raise ReviewRouteUnavailable(f"the engine answered for this review's recorded start ({read['lookup']}) but no "
                                          "run could be bound to it now; nothing was re-sent and its outcome stays unknown",
                                          code=read["reason"])
-        elif (credit and not (continuation_send(invocation) and record.get("handoff") == HANDOFF_UNSENT)
-              or getattr(invocation, "first_send_only", False) and record.get("handoff") != HANDOFF_UNSENT):
+        elif ((credit or getattr(invocation, "first_send_only", False)) and
+              (not start_is_unsent(record) or (credit and not continuation_send(invocation)))):
             from ouroboros.review_execution import ReviewRouteUnavailable
 
             raise ReviewRouteUnavailable("this review's recorded start is not proven unsent and no accepted run "
@@ -672,6 +666,7 @@ def review_start_submission(invocation, end, root, launch_source, submit, *, req
             credit_controls()
         entered = continuation_send_admitted(invocation, end, root, start=start, launch_source=launch_source,
                                              replay_source=replay_source, token=token, request=request,
+                                             fresh_request=request if first and (fresh_credit or request.get("access") == "full") else None,
                                              prepare_claim_create=prepare_claim_create if fresh_credit and claimed else None)
         return (submit_first if entered and submit_first is not None else submit)()
 
@@ -771,11 +766,12 @@ def _start_token(invocation: Any) -> str:
 
 
 def never_handed_off(root: Any, invocation: Any) -> bool:
-    """Whether a selected continuation's START is durably proven never handed to a transport: still pending, recorded
-    ``unsent`` by its choice and never marked (``delegate_invocation.HANDOFF_UNSENT``, read now from the shared store).
-    An unreadable record, an older row without the fact or any entered handoff proves nothing."""
+    """Only an explicit unsent fact on this continuation's pending START proves it was never handed off.
+
+    An unreadable record, an older row without that fact or an entered handoff proves nothing.
+    """
+    from ouroboros.delegate_invocation import start_is_unsent
     from ouroboros.delegate_custody import invocation_record
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
 
     token = _start_token(invocation)
     if root is None or not token or not continuation_send(invocation):
@@ -784,7 +780,7 @@ def never_handed_off(root: Any, invocation: Any) -> bool:
         record = invocation_record(root, token) or {}
     except Exception:  # an unread record is no proof
         return False
-    return record.get("state") == "pending" and record.get("handoff") == HANDOFF_UNSENT
+    return start_is_unsent(record)
 
 
 def review_start_failure(exc, root, invocation, end, *, recovering, claimed, attempted, run_id):
@@ -932,7 +928,7 @@ def continuation_generation_end(invocation: Any, record: Optional[Dict[str, Any]
 
 def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any = None, *, start: Any = None,
                                launch_source: Any = None, replay_source: Any = None, token: str = "", request=None,
-                               prepare_claim_create=None) -> bool:
+                               fresh_request=None, prepare_claim_create=None) -> bool:
     """Record a continuation handoff under its reader hold; only claim create entry can price that handoff."""
     from functools import partial
 
@@ -954,14 +950,18 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
     if claimed:
         check = partial(_check_review_send, invocation, end, root, start, launch_source, replay_source,
                         continuing, claim_egress=True)
-        fresh = prepare_claim_create is not None
-        if fresh or continuing and "creditApproval" in (request or {}):
-            before_create(token, check, on_create=note, prepare_create=prepare_claim_create,
-                          check_payment=partial(require_review_credit, request),
-                          before_arm=partial(_review_claim_create_controls, invocation, launch_source, end,
-                                             request if fresh else None))
-        else:
-            before_create(token, check, on_create=note)
+        gates = {}
+        if fresh_request is not None or continuing:
+            gates["before_arm"] = partial(_review_claim_create_controls, invocation, launch_source, end, fresh_request)
+        if continuing or prepare_claim_create is not None:
+            def check_payment():  # after trust and outside launch locks, on every create admission
+                if "creditApproval" in (request or {}):
+                    require_review_credit(request)
+                else:
+                    _continuation_ended(invocation, end)
+
+            gates.update(prepare_create=prepare_claim_create, check_payment=check_payment)
+        before_create(token, check, on_create=note, **gates)
     elif note is not None:
         note()
     return first
@@ -1032,7 +1032,7 @@ def _review_start_clock(invocation, end=None, fresh_request=None):
     if owner_deadline_exhausted(deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec()):
         raise _deadline_exhausted_error()
     if fresh_request is not None:
-        fresh_review_seconds(frozen=fresh_request.get("maxSeconds"))
+        fresh_review_seconds(frozen=fresh_request.get("maxSeconds") if "creditApproval" in fresh_request else None)
     _refuse_past(end)
 
 
@@ -1109,7 +1109,7 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
     from ouroboros.delegate_custody import START_HANDOFF, actor_decision_lock, emit, invocation_record
     from ouroboros.delegate_custody_current import defer_outbox
     from ouroboros.delegate_engine_claims import first_handoff, opted_in
-    from ouroboros.delegate_invocation import CLAIM_SENDER, HANDOFF_UNSENT
+    from ouroboros.delegate_invocation import CLAIM_SENDER, start_is_unsent
     from ouroboros.owner_pause import remember_review_launch_fence
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import controller_identity
@@ -1128,7 +1128,7 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
         if launch_source is not None:
             prepare_live_review_reader(invocation, root, record, launch_source)
         credit_refusal = None
-        if credit and record.get("handoff") == HANDOFF_UNSENT:
+        if credit and start_is_unsent(record):
             try:
                 # The payer's rolling allowance may require a window read. Never do it under the actor lock.
                 require_review_credit(body, first_handoff=True)
@@ -1141,7 +1141,7 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
         except Exception as exc:
             raise ReviewRouteUnavailable(f"the continuation's handoff could not be serialized ({exc}); nothing was "
                                          "POSTed", code="review_continuation_handoff_unrecorded") from exc
-        unsent = current.get("handoff") == HANDOFF_UNSENT
+        unsent = start_is_unsent(current)
         first_only = claimed or credit or getattr(invocation, "first_send_only", False)
         if (current.get("state") != "pending" or current.get("request") != body or current.get("resume_decisions")
                 or (request is not None and opted_in(current) != claimed)

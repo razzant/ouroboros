@@ -121,6 +121,21 @@ def start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked):
     return handoff_check(ctx, gateway, recovering, evidence, held, linked)
 
 
+def submit_start(ctx, drive, gateway, key, body, *, recovering, evidence, held, linked, workspace):
+    """Apply the local start's read-only create check; the staging gateway checks its own wire scope."""
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_plan import read_start_scope_trust
+
+    hook = start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked)
+    staged = getattr(gateway, "stages_workspace", False)
+    if not staged and body.get("access") == "full":
+        before_create(key, create_check=partial(read_start_scope_trust, gateway, drive, body, workspace))
+    return gateway.start_run(body, idempotency_key=key, **({"recovering": True} if staged and recovering else {}),
+                             **({"before_post": hook} if hook else {}))
+
+
 def withdrawn_before_post(ctx: Any, evidence: Dict[str, Any]) -> None:
     from ouroboros.delegate_resume import StartHeld
     from ouroboros.gateways.claudexor import ClaudexorUnavailable

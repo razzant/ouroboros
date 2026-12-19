@@ -385,6 +385,21 @@ def plan_roster_rows(ask):
             for p in ask.get("participants") or [] if p.get("seat_id")}
 
 
+def held_choice_handoff(root: Any, task_id: str, participant: Mapping[str, Any]) -> str:
+    """One addressed START read for a frame about a previously held choice. No proof on a read gap."""
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT, start_is_unsent
+    from ouroboros.plan_record import read_choice_start
+    from ouroboros.store import StoreError
+
+    try:
+        start = read_choice_start(root, task_id, participant)
+    except (OSError, StoreError, ValueError):
+        return ""  # the prior refusal remains evidence; unreadable is not still unsent
+    if start_is_unsent(start):
+        return HANDOFF_UNSENT
+    return HANDOFF_ENTERED if start.get("handoff") == HANDOFF_ENTERED or start.get("run_id") else ""
+
+
 def lost_continuation_facts(custody, request, seat, operation, invocation_id):
     """No transport call: the exact START receipt can still prove acceptance or refusal."""
     from ouroboros.delegate_custody import invocation_record

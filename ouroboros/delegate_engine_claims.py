@@ -34,6 +34,7 @@ _LOCK = Lock()
 @dataclass
 class _Submission:
     checks: list = field(default_factory=list)
+    create_checks: list = field(default_factory=list)
     prepare_create: Callable[[], None] | None = None  # one-time work, e.g. consent and the review stamp
     check_payment: Callable[[], None] | None = None  # a fresh read before each final admission attempt
     before_arm: Callable[[], None] | None = None  # nonwaiting controls and clocks only
@@ -276,20 +277,27 @@ def _record_return(root, key, task_id, request_event_id, sender, state):
             return
         except Exception:
             continue
-    state = replace(state, checks=[], prepare_create=None, check_payment=None, before_arm=None, on_create=None)
+    state = replace(state, checks=[], create_checks=[], prepare_create=None, check_payment=None, before_arm=None, on_create=None)
     custody_owed.owe(("engine_claim_return", realpath(root), key, request_event_id), publish, label=key)
 
 
-def before_create(key: str, check=None, *, on_create=None, prepare_create=None, check_payment=None, before_arm=None) -> None:
-    """Bind checks to this submission. Only the open slot takes the one-time preparation and paid-create gate."""
+def before_create(key: str, check=None, *, on_create=None, create_check=None, prepare_create=None,
+                  check_payment=None, before_arm=None) -> None:
+    """Bind egress checks and open-slot-only work to the exact submission.
+
+    The scope read and payment gate follow the saved claim. Neither authorizes or prevents reading its outcome.
+    """
     current = _SUBMISSION.get()
     if current is not None and current[0] == key:
         if check is not None:
             current[1].checks.append(check)
+        if create_check is not None:
+            current[1].create_checks.append(create_check)
         if prepare_create is not None:
             current[1].prepare_create = prepare_create
         if check_payment is not None:
             current[1].check_payment = check_payment
+        if before_arm is not None:
             current[1].before_arm = before_arm
         if on_create is not None:
             current[1].on_create = on_create
@@ -345,38 +353,54 @@ def _send(root, key, task_id, state, history, gateway, operation, thread_id, bod
                                                     CLAIM: claim, CLAIM_SENDER: controller_identity()}):
         raise StartHeld("engine_claim_save_unconfirmed")  # no read-back can award this sender the write
     state.saved = True
-    error = None
+    error = scope_refusal = None
     if issued["state"] == "open":
         if state.prepare_create is not None:
             _admit(root, key, task_id, claim, gateway, state.checks)
             state.prepare_create()  # Consent or stamp can wait; this work happens only once, before the final gate.
-        with ExitStack() as wait_observation:
-            if state.check_payment is None:
-                _admit(root, key, task_id, claim, gateway, state.checks, create=True)
-            else:
-                def before_admission():
-                    _require_claim_slot(root, key, task_id, claim, gateway, state.checks)
-                    state.check_payment()  # The last off-lock read, repeated after a failed admission.
 
-                admitted_again(create=True, before_admission=before_admission, before_arm=state.before_arm,
-                               wait_observation=wait_observation)
-            if state.on_create is not None:
-                state.on_create()
+        def before_admission():
+            nonlocal scope_refusal
+            _require_claim_slot(root, key, task_id, claim, gateway, state.checks)
             try:
-                return wire.create(gateway, claim, body, key)  # one create; only settle after loss or refusal
+                for check in state.create_checks:
+                    check()
             except ClaudexorUnavailable as exc:
-                error = exc
-        state.failure = {**_transport_failure(error),
-                         **_continuation_hint(root, gateway, key, claim, raw, body, error, allow_alias=False)}
-        note_limit_failure(error.code, getattr(error, "problem", None))
+                scope_refusal = exc
+                state.failure = {"code": exc.code}  # this read says nothing about the start's transport
+                raise
+            if state.check_payment is not None:
+                state.check_payment()
+
+        with ExitStack() as wait_observation:
+            try:
+                if state.check_payment is None and state.before_arm is None and not state.create_checks:
+                    _admit(root, key, task_id, claim, gateway, state.checks, create=True)
+                else:
+                    admitted_again(create=True, before_admission=before_admission, before_arm=state.before_arm,
+                                   wait_observation=wait_observation)
+            except ClaudexorUnavailable as exc:
+                if exc is not scope_refusal:
+                    raise
+            else:
+                if state.on_create is not None:
+                    state.on_create()
+                try:
+                    return wire.create(gateway, claim, body, key)  # one create; only settle after loss or refusal
+                except ClaudexorUnavailable as exc:
+                    error = exc
+        if error is not None:
+            state.failure = {**_transport_failure(error),
+                             **_continuation_hint(root, gateway, key, claim, raw, body, error, allow_alias=False)}
+            note_limit_failure(error.code, getattr(error, "problem", None))
     try:
         _admit(root, key, task_id, claim, gateway, state.checks)  # authority may have changed while create answered
     except Exception as refusal:
         if error is not None:
             error.engine_claim = "unknown"  # ordinary caller may check its already-bound local invocation, never replay
             refusal.claim_create_error = error
-        raise refusal from error
-    return _send_decision(root, gateway, key, claim, raw, error, history, body)
+        raise refusal from (error or scope_refusal)
+    return _send_decision(root, gateway, key, claim, raw, error, history, body, scope_refusal=scope_refusal)
 
 
 def _decided(gateway, claim, key, *, observe_only=False):
@@ -452,22 +476,26 @@ def _continuation_hint(root, gateway, key, claim, raw, body, error, *, allow_ali
     return {"continuation_of": pred, "superseded_by_head": head}
 
 
-def _send_decision(root, gateway, key, claim, raw, error, history, body):
+def _send_decision(root, gateway, key, claim, raw, error, history, body, *, scope_refusal=None):
     decision = _decided(gateway, claim, key)
     if decision is None:
+        if scope_refusal is not None:
+            raise _error(scope_refusal.code, f"{scope_refusal} This claim remains pending; no create was sent.") from scope_refusal
         raise _error("engine_claim_unsettled", "The start is still pending; no create will be repeated.") from error
     receipt = {**claim, **decision}
     if decision["status"] in _CLOSED:
         code = "engine_claim_turn_sealed" if decision["status"] == "turn_sealed" else "engine_claim_refused"
         facts = resolution(receipt)
         hint = _continuation_hint(root, gateway, key, claim, raw, body, error)
-        failure = {**_transport_failure(error), **hint}
+        failure = ({"code": scope_refusal.code} if scope_refusal is not None else {**_transport_failure(error), **hint})
         if _close(root, gateway, key, raw, code, receipt, history, failure=failure):
             detail = words({"action": "invocation_closed", "claim_resolution": facts})
             if error is not None:
                 error.engine_claim, error.claim_resolution, error.claim_failure = "refused", facts, failure
                 error.args = (f"{error} {detail}",)
                 raise error  # keep the transport subtype, cause, response, reset and advice
+            if scope_refusal is not None:
+                raise _error(scope_refusal.code, f"{scope_refusal} {detail}", "refused", resolution=facts) from scope_refusal
             raise _error(code, detail, "refused", resolution=facts)
         raise _error("engine_claim_close_not_recorded", "The original command cannot start, but the custody closure was not recorded.",
                      resolution=facts) from error

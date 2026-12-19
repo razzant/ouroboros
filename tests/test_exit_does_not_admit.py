@@ -17,15 +17,15 @@ TASK = "t-ended"
 INVOCATION = "inv-pending"
 
 
-def _pending(root, task_id=TASK, invocation_id=INVOCATION, **extra):
+def _pending(root, task_id=TASK, invocation_id=INVOCATION, *, request=None, project_id="p", **extra):
     from ouroboros import delegate_custody as dc
 
     dc._CUSTODY.clear()
     assert dc.record_start_requested(
         root, run_id="", task_id=task_id, root_task_id=task_id, invocation_id=invocation_id,
-        idempotency_key=invocation_id, route="r", project_id="p", project_owned=False,
+        idempotency_key=invocation_id, route="r", project_id=project_id, project_owned=False,
         daemon_store_id="fixture-store",  # this suite tests admission/Stop, on a receipt-bound store
-        request={"prompt": "stored request", "primaryHarness": "r", "model": "m"}, **extra)
+        request=request or {"prompt": "stored request", "primaryHarness": "r", "model": "m"}, **extra)
     dc._CUSTODY.clear()
     return dc
 
@@ -121,16 +121,42 @@ def test_the_terminal_boundary_defaults_to_the_attach_only_transport(tmp_path, t
     assert result["open_run_ids"] == ["run-terminal"]
 
 
-def test_the_admitted_sweep_recovers_an_ended_tasks_pending_row_under_the_same_key(tmp_path):
-    dc = _pending(tmp_path)
+@pytest.mark.parametrize("kind", ["legacy", "full-allowed", "full-denied"])
+def test_the_admitted_sweep_recovers_an_ended_tasks_pending_row_under_the_same_key(tmp_path, kind):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    request = {"prompt": "stored request", "primaryHarness": "r", "model": "m"}
+    full = kind != "legacy"
+    scope, copy = tmp_path / "ordinary-project", tmp_path / "copy"
+    if full:
+        scope.mkdir()
+        copy.mkdir()
+        request.update(access="full", scope={"kind": "project", "root": str(scope)},
+                       execution={"isolation": "live", "delegated": True, "workspaceRoot": str(copy)})
+    dc = _pending(tmp_path, request=request, project_id="" if full else "p")
     ensured = _Recorder()
+    ensured.trust_source_named = full
+    reads = []
+
+    def trust(root, *, temporary=False):
+        reads.append((root, temporary))
+        if kind == "full-denied":
+            raise ClaudexorUnavailable("trust_full_access_required", "fixture denial", status_code=403)
+
+    ensured.ensure_full_access = trust
 
     outcomes = dc.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: ensured,
                                           replay_pending=lambda: True)
 
-    assert ensured.started == [({"prompt": "stored request", "primaryHarness": "r", "model": "m"}, INVOCATION)]
-    assert [row["action"] for row in outcomes] == ["left_live"]  # recovered, then judged like any run
-    assert _pending_ids(tmp_path) == []
+    assert reads == ([(str(scope), True)] if full else [])
+    if kind == "full-denied":
+        assert not ensured.started and _pending_ids(tmp_path) == [INVOCATION]
+        assert [(row["action"], row["reason"]) for row in outcomes] == [
+            ("invocation_retained", "trust_full_access_required")]
+    else:
+        assert ensured.started == [(request, INVOCATION)]
+        assert [row["action"] for row in outcomes] == ["left_live"]  # recovered, then judged like any run
+        assert _pending_ids(tmp_path) == []
 
 
 @pytest.mark.parametrize("admission", [None, lambda: False], ids=["no-predicate", "refused"])

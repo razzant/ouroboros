@@ -318,8 +318,8 @@ def _dialogue_run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[s
 
 
 def _tail_due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """The chronicle index's stored tail facts are absent, unfinished or of another dialogue store or frontier
-    (``memory_inventory.tail_owed``: an update, a rebuilt index, a replaced store). A failed fill waits for the
+    """The chronicle owes tail facts for its current source or heads for stored rows (``memory_inventory.tail_owed``).
+    The due check reads state and the tail anchor, not history pages. A failed fill waits for the
     child to run for another reason; an unreadable fact defers to the next look, never blocking the other jobs."""
     from ouroboros.memory_inventory import tail_owed
 

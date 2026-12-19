@@ -9,6 +9,7 @@ from __future__ import annotations
 from itertools import chain
 
 from ouroboros import chat_chain, memory_inventory
+from ouroboros.chronicle_heads import HeadPage, HeadsUnproven, read_whole
 from ouroboros.chronicle_rules import mapping
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, capture_memo
 from ouroboros.dialogue_provenance import owner_speech, recorded_finality, row_author
@@ -61,8 +62,82 @@ class LocalSealFacts:
         return sorted(selected.items())
 
 
-def materialize_seals(closed, ordered_seals, full):
-    """Resolve only selected handles; partial histories cannot certify bounds for a room join."""
+class WholeRows:
+    """The whole stored rows behind the heads an automatic view grouped (``chronicle_heads``). Until it is read, a
+    head's entry is ``(head fact, head metadata, pos)``; the rows the view keeps are read whole by position, each
+    once, in bounded batches for the rows shown and the quiet finishes (``entries``) and for the selected seals
+    (``handles``). Each read proves the rows against their heads. A row read whole has one entry, as a fact has."""
+
+    def __init__(self, store, source):
+        self.store, self.source, self.read, self.addressed = store, source, {}, {}
+
+    @classmethod
+    def of(cls, store, pages):
+        """For the pages one capture groups, or None when none of them holds heads."""
+        if not any(isinstance(page, HeadPage) for page in pages):
+            return None
+        snapshot = store._pinned()  # the pages are this capture's: its tail state is theirs
+        tail = snapshot.state("tail") if snapshot is not None else None
+        if not isinstance(tail, dict) or tail.get("source") is None:
+            raise HeadsUnproven("the capture that read the heads holds no tail state")
+        return cls(store, tail["source"])
+
+    def entry(self, fact):
+        return (fact, fact[4], fact[0]) if len(fact) == 5 else memory_inventory._addressed_fact(fact)
+
+    def _fetch(self, heads):  # ``{pos: head fact}``: the rows not read yet, in one read transaction
+        wanted = {pos: (fact[1], fact[2]) for pos, fact in heads.items() if pos not in self.read}
+        if wanted:
+            self.read.update(read_whole(self.store, self.source, wanted))
+
+    def _entry(self, pos):
+        if pos not in self.addressed:
+            self.addressed[pos] = memory_inventory._addressed_fact(self.read[pos])
+        return self.addressed[pos]
+
+    def _whole(self, entry):
+        """A grouped entry as the full reader has it: a head's is its row's, with the rank the grouping gave it."""
+        if not isinstance(entry[0], list):
+            return entry
+        whole, rank = self._entry(entry[2]), entry[1].get("_event_reader_rank")
+        return whole if rank is None else memory_inventory._event_reader_rank(whole, rank)
+
+    def entries(self, *groups):
+        """Each of ``groups`` (``{room: entries}``) with its heads' rows read whole, together."""
+        self._fetch({entry[2]: entry[0] for rows_by_room in groups for rows in rows_by_room.values()
+                     for entry in rows if isinstance(entry[0], list)})
+        return tuple({room: [self._whole(entry) for entry in rows] for room, rows in rows_by_room.items()}
+                     for rows_by_room in groups)
+
+    def handles(self, closed):
+        """``closed`` (``materialize_seals``) with every head, placeholder and handle into a page of heads replaced
+        by its row read whole; whole facts and a live page's handles stay as they are."""
+        at, heads = {}, {}
+        for entries in closed.values():
+            for _rank, row in entries:
+                if len(row) == 2 and isinstance(row[0], HeadPage):
+                    at.setdefault(row[0], set()).add(row[1])
+                elif len(row) == 5 or len(row) == 3 and isinstance(row[0], list):
+                    fact = row if len(row) == 5 else row[0]
+                    heads[fact[0]] = fact
+        held = {page: page.heads_at(positions) for page, positions in at.items()}
+        heads.update((pos, fact) for facts in held.values() for pos, fact in facts.items() if len(fact) == 5)
+        self._fetch(heads)
+
+        def whole(row):
+            if len(row) == 2 and isinstance(row[0], HeadPage):
+                fact = held[row[0]][row[1]]
+                return self._entry(fact[0]) if len(fact) == 5 else fact
+            return self._entry(row[0]) if len(row) == 5 else self._whole(row) if len(row) == 3 else row
+
+        return {room: [(rank, whole(row)) for rank, row in entries] for room, entries in closed.items()}
+
+
+def materialize_seals(closed, ordered_seals, full, whole=None):
+    """Resolve only selected handles; partial histories cannot certify bounds for a room join. ``whole``
+    (``WholeRows``) reads the rows behind heads first."""
+    if whole is not None:
+        closed = whole.handles(closed)
     need = {}
     for entries in closed.values():
         for _rank, row in entries:

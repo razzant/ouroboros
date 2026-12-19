@@ -40,6 +40,14 @@ class _Engine:
         self.keys, self.posts, self.fates = {}, [], {"run-1": "stop"}
         self.refuse_next, self.lose_next = None, False
         self.store = ""  # "": an engine whose receipts name no store; else the store that admits every start
+        self.trust, self.denied = [], False  # its scoped trust reads; ``denied``: the owner's denial written since
+
+    def trust_read(self, root, temporary=False):
+        """A source-naming engine's trust answer for a scope: an absent record, or the denial written since."""
+        self.trust.append((str(root), temporary))
+        if self.denied:
+            raise ClaudexorUnavailable("trust_full_access_required", "denied since the seat began", status_code=403)
+        return {"repoRoot": str(root), "allowFullAccess": False, "source": "default"}
 
     def start(self, gateway, request, idempotency_key):
         gateway.start_requests.append(dict(request))
@@ -82,7 +90,7 @@ def stopped_wave(author, fake_route, monkeypatch, request):
     api, session = ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION
     assignments = [("first", "m1", api), ("second", "fake-review=fake-small", session)]
     variant = getattr(request, "param", False)
-    access = "workspace_write" if variant == "writable" else "readonly"
+    access = {"writable": "workspace_write", "full": "full"}.get(variant, "readonly")
     if variant is True:  # a real quorum can settle even with the session seat stopped
         assignments.append(("third", "m2", api))
     elif variant == "two-sessions":
@@ -118,7 +126,7 @@ def stopped_wave(author, fake_route, monkeypatch, request):
     monkeypatch.setattr(FakeGateway, "get_run", lambda self, run_id, **_kw: engine.detail(self, run_id))
     monkeypatch.setattr(FakeGateway, "agent_capabilities", lambda self: {
         "harnesses": [dict(FakeGateway.catalog_entry)], "runControlKeys": ["continueFrom"]})
-    if variant == "writable":
+    if variant in ("writable", "full"):
         monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
         original_init = FakeGateway.__init__
 
@@ -126,6 +134,9 @@ def stopped_wave(author, fake_route, monkeypatch, request):
             original_init(self, *args, **kwargs)
             self.engine_version = "3.22.0"
             self.ensure_full_access = lambda root: {"allowFullAccess": True}
+            if variant == "full":  # its trust answer names its source: the checkout's trust is only read
+                self.engine_version, self.trust_source_named = "5.1.0", True
+                self.ensure_full_access = engine.trust_read
 
         monkeypatch.setattr(FakeGateway, "__init__", init)
     _git(a.repo, "add", "change.py")
@@ -2923,6 +2934,116 @@ def test_live_reader_drift_does_not_block_lookup_of_its_already_accepted_run(sto
     result = _call(a, review_reference=reference)
     assert result["state"] == "settled" and _seat(a, reference["record_id"])["status"] == "responded", result
     assert len(a.engine.posts) == 2 and delegate_custody.invocation_record(a.data, token)["run_id"] == run
+
+
+# --- a full seat on its review checkout: the trust its scope may have been denied since (claudexor#772) --------------
+
+def _lookup_answers(monkeypatch, answer, lookups):
+    monkeypatch.setattr(FakeGateway, "operations", lambda _self: [{"method": "POST", "path": "/v2/runs/lookup"}],
+                        raising=False)
+
+    def lookup(_gateway, request, *, idempotency_key):
+        lookups.append((idempotency_key, request))
+        return answer
+
+    monkeypatch.setattr(FakeGateway, "lookup_run", lookup, raising=False)
+
+
+@pytest.mark.parametrize("stopped_wave", ["full"], indirect=True)
+def test_a_full_successor_denied_before_its_first_post_is_held_and_sent_once_when_allowed(stopped_wave):
+    """The checkout is a folder this installation made, so its trust is only read: when the seat began and before the
+    successor's first POST. A denial written since sends nothing and keeps that START unsent and resumable under its
+    key, read once per call (the wave's second attempt would meet the same denial); allowed again, a collection sends
+    the same START once."""
+    a = stopped_wave
+    first = _wave(a)
+    reference, record_id = first["review_reference"], first["record_id"]
+    [offer] = first["continuable_seats"]
+    checkout = a.engine.posts[0][0]["scope"]["root"]
+    assert a.engine.posts[0][0]["access"] == "full" and a.engine.trust == [(checkout, True)]  # read, never granted
+    a.engine.denied = True
+    held = _call(a, review_reference=reference, continue_seats=_selected(offer))
+    [decision] = _seat(a, record_id)["continuations"]
+    token = decision["invocation_id"]
+    start = delegate_custody.invocation_record(a.data, token)
+    assert held["state"] == "pending" and "trust_full_access_required" in json.dumps(held), held
+    assert held["cost"] == {"usd": 0.0, "unknown": False}, "a refused send hands nothing off and prices nothing"
+    assert (start["state"], start["handoff"]) == ("pending", "unsent") and len(a.engine.posts) == 1
+    assert a.engine.trust == [(checkout, True)] * 2  # read again before the POST, and only once
+    seat = _seat(a, record_id)
+    assert (seat["operation_id"], seat["status"], seat["operation_state"]) == (
+        decision["operation_id"], "pending", "in_flight")
+    a.engine.denied = False
+    sent = _call(a, review_reference=reference)
+    assert sent["state"] == "settled" and _seat(a, record_id)["status"] == "responded", sent
+    assert a.engine.posts[1:] == [(start["request"], token)] and a.engine.trust == [(checkout, True)] * 3
+    assert _seat(a, record_id)["continuations"] == [decision]  # one decision, one run
+
+
+@pytest.mark.parametrize("stopped_wave", ["full"], indirect=True)
+def test_a_full_successor_replayed_after_a_lookup_miss_reads_a_new_denial_and_is_only_looked_up(
+        stopped_wave, monkeypatch):
+    """An entered successor's POST answered 404 (#3138); the author's repeated choice may replay it under its key once
+    the engine's lookup misses. A denial written since refuses that replay before any POST, and its earlier handoff is
+    never called unsent: the START stays pending and entered, and is from then on only looked up."""
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    a = stopped_wave
+    a.engine.store = "store-a"
+    monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)
+    first = _wave(a)
+    reference, record_id = first["review_reference"], first["record_id"]
+    [offer] = first["continuable_seats"]
+    checkout = a.engine.posts[0][0]["scope"]["root"]
+    a.engine.refuse_next = ClaudexorUnavailable("predecessor_unknown", "no run owned by this daemon", status_code=404)
+    refused = _call(a, review_reference=reference, continue_seats=_selected(offer))
+    [decision] = _seat(a, record_id)["continuations"]
+    token = decision["invocation_id"]
+    entered = delegate_custody.invocation_record(a.data, token)
+    assert (entered["state"], entered["handoff"]) == ("pending", HANDOFF_ENTERED) and len(a.engine.posts) == 2, refused
+    lookups, reads = [], len(a.engine.trust)
+    _lookup_answers(monkeypatch, {"status": "not_found", "storeId": "store-a"}, lookups)
+    a.engine.denied = True
+    replay = _call(a, review_reference=reference, continue_seats=_selected(offer))
+    assert len(a.engine.posts) == 2 and lookups and {key for key, _body in lookups} == {token}, replay
+    assert all(body == entered["request"] for _key, body in lookups)
+    assert len(a.engine.trust) > reads and set(a.engine.trust) == {(checkout, True)}  # read before the replay's POST
+    after = delegate_custody.invocation_record(a.data, token)
+    assert (after["state"], after["handoff"], after["request"]) == ("pending", HANDOFF_ENTERED, entered["request"])
+    assert REVIEW_START_LOOKUP_ONLY in json.dumps(replay) and replay["cost"] == {"usd": 0.0, "unknown": False}, replay
+    seat = _seat(a, record_id)
+    assert (seat["operation_id"], seat["status"], seat["operation_state"]) == (
+        decision["operation_id"], "pending", "in_flight")
+
+
+@pytest.mark.parametrize("stopped_wave", ["full"], indirect=True)
+def test_a_full_successor_the_engine_already_accepted_is_collected_without_another_trust_read(stopped_wave, monkeypatch):
+    """Accepted work is only observed: a denial written since does not stop collecting the run the engine accepted
+    under the successor's key, and nothing reads its scope's trust for it."""
+    from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
+
+    a = stopped_wave
+    a.engine.store = "store-a"
+    monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)
+    first = _wave(a)
+    reference, [offer] = first["review_reference"], first["continuable_seats"]
+    checkout = a.engine.posts[0][0]["scope"]["root"]
+    root, attempt, record = resolve_reference(a.ctx, reference)
+    continue_or_repair(a.ctx, root, attempt, record, _selected(offer))
+    [decision] = _seat(a, reference["record_id"])["continuations"]
+    token = decision["invocation_id"]
+    body = delegate_custody.invocation_record(a.data, token)["request"]
+    assert delegate_custody.emit(a.data, delegate_custody.START_HANDOFF, {"invocation_id": token, "task_id": a.ctx.task_id})
+    run = FakeGateway().start_run(body, idempotency_key=token)["runId"]  # accepted; the host lost the reply
+    lookups = []
+    _lookup_answers(monkeypatch, {"status": "found", "storeId": "store-a", "handle": {
+        "jobId": "job-continued", "runId": run, "state": "succeeded"}}, lookups)
+    a.engine.denied = True
+    result = _call(a, review_reference=reference)
+    assert result["state"] == "settled" and _seat(a, reference["record_id"])["status"] == "responded", result
+    assert len(a.engine.posts) == 2 and delegate_custody.invocation_record(a.data, token)["run_id"] == run
+    assert lookups and a.engine.trust == [(checkout, True)]  # read once, when the seat began
 
 
 @pytest.mark.parametrize(("store", "replay"), [

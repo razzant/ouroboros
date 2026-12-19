@@ -773,8 +773,9 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     from ouroboros.review_dispatch import recorded_invocation_tokens
     from ouroboros.review_live_join import recorded_live_review_attempt
     from ouroboros.review_operation import collect_recorded_review_actor, recover_review_producer
+    from ouroboros.review_records import review_lookup_only
     from ouroboros.review_session_custody import (
-        lookup_recorded_continuation_start, observe_recorded_review_start, open_review_checkout_gap, review_lookup_only,
+        lookup_recorded_continuation_start, observe_recorded_review_start, open_review_checkout_gap,
     )
     from ouroboros.review_substrate import run_review_request
     from ouroboros.review_custody import _row_is_pending, custody_root, worker_custodian

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Any, Dict
 
@@ -24,8 +23,7 @@ def require_delegated_review_threads(gateway: Any) -> None:
     from ouroboros.review_execution import ReviewRouteUnavailable
 
     version = str(getattr(gateway, "engine_version", "") or "")
-    if (not re.fullmatch(r"\d+\.\d+\.\d+", version)
-            or not engine_at_least(version, DELEGATED_REVIEW_THREAD_MIN_VERSION)):
+    if not engine_at_least(version, DELEGATED_REVIEW_THREAD_MIN_VERSION, release=True):
         raise ReviewRouteUnavailable(
             "Persistent writable review requires Claudexor "
             f"{DELEGATED_REVIEW_THREAD_MIN_VERSION} or newer; "

@@ -28,6 +28,7 @@ from ouroboros.delegate_custody import custody_root, invocation_record, run_timi
 from ouroboros.observability import new_call_id
 from ouroboros import review_pause, usage_accounting
 from ouroboros.review_pause import author_detaches
+from ouroboros.delegate_registration_policy import SCOPE_REFUSALS
 from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
 from ouroboros.review_session_preparation import review_first_start_window
 from ouroboros.model_wait import (
@@ -710,9 +711,9 @@ def retryable_review_exception(
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.owner_pause import OwnerPauseRefused
 
-    # A claimed send can only be looked up, even if its original provider error normally retries.
+    # A claimed send is lookup-only; owner controls and a scope refusal also end this send attempt.
     if (getattr(exc, "engine_claim", "") or isinstance(exc, OwnerPauseRefused) or isinstance(exc.__cause__, OwnerPauseRefused)
-            or captured_create_refusal(exc) or getattr(exc, "code", "") == REVIEW_START_LOOKUP_ONLY or review_retry_cancelled(usage_ctx)):
+            or captured_create_refusal(exc) or getattr(exc, "code", "") in (REVIEW_START_LOOKUP_ONLY, *SCOPE_REFUSALS) or review_retry_cancelled(usage_ctx)):
         return False
 
     history = attempt_history
@@ -1248,13 +1249,13 @@ def review_dispatch_plan(request: Any, slots: List[Any], usage_ctx: Any) -> Dict
         for slot in slots:
             key = _attempt_key(request, slot)
             entry = _ACTIVE.get(key)
+            retry = pending.get(key) if isinstance(pending.get(key), dict) else {}
             if entry is not None:
                 plan[str(slot.slot_id)] = ("relay", entry.operation)
-            elif _NO_RESEND.get(key) or (key in settled and (pending.get(key) or not _another_purchase(
-                    request, usage_ctx, str(slot.slot_id), settled[key]))):  # as ``start`` below decides
+            elif not retry.get("observe_bound_run_id") and (_NO_RESEND.get(key) or (key in settled and (retry or not _another_purchase(
+                    request, usage_ctx, str(slot.slot_id), settled[key])))):  # as ``start`` below decides
                 plan[str(slot.slot_id)] = ("settled", None)
             else:
-                retry = pending.get(key) if isinstance(pending.get(key), dict) else {}
                 row = _slot_record(usage_ctx, "_review_frozen_rows", request, str(slot.slot_id)) if cold else None
                 retry = retry or (row if isinstance(row, dict) and _row_is_pending(row) else {})
                 plan[str(slot.slot_id)] = ("send", str(retry.get("operation_id") or ""))
@@ -1401,25 +1402,25 @@ def _run_custodied_review_slots(
             # Only a delegated invocation can rejoin live work after process loss.
             # API rows recover complete CAS outcomes; a token never authorizes a send.
             joined = getattr(usage_ctx, "_review_live_join_only", None)
-            exact_recovery = bool(
-                retry_token and retry_operation_id and route_value == "agent_session"
-                and joined is None
-            )
-            retry_payload = {name: value for name, value in retry_state.items() if name != "operation_id"}
+            exact_recovery = bool(retry_token and retry_operation_id and route_value == "agent_session" and joined is None)
+            bound_run = retry_state.get("observe_bound_run_id") if exact_recovery else None
+            if bound_run and (getattr(cached_actor, "usage", None) or {}).get("delegated_run_id") != bound_run:
+                cached_actor = None
             if cached_actor is not None:
                 try:
                     cached_actor = copy.deepcopy(cached_actor)
                 except Exception:
                     log.debug("cached review actor copy failed", exc_info=True)
-            if cached_actor is not None and not binding_matches(
-                    getattr(cached_actor, "recovery_binding", {}), cached_actor.operation_id):
-                cached_actor, custody_lost = None, True
-            if cached_actor is not None and retry_operation_id and cached_actor.operation_id != retry_operation_id:
+            if cached_actor is not None and (
+                    not binding_matches(getattr(cached_actor, "recovery_binding", {}), cached_actor.operation_id)
+                    or retry_operation_id and cached_actor.operation_id != retry_operation_id):
                 cached_actor, custody_lost = None, True
             entry = _ACTIVE.get(key)
             if entry is not None and not binding_matches(entry.recovery_binding, entry.operation_id):
                 entry, custody_lost = None, True
             no_resend_operation_id = str(_NO_RESEND.get(key) or "")
+            if bound_run and no_resend_operation_id == retry_operation_id:
+                no_resend_operation_id = ""  # the executor can only read the already-bound run; leave the resend fence intact
             owner = False
             # The live join was already bound to this producer. Its returned receipt survives
             # removal from _ACTIVE, including a lookup-only result published after the CAS read.
@@ -1457,7 +1458,7 @@ def _run_custodied_review_slots(
                         key=key,
                         operation_id=retry_operation_id or reserved_operation_id or new_call_id(
                             f"review_{getattr(request, 'surface', 'review')}_{getattr(slot, 'slot_id', 'slot')}"),
-                        retry_state=retry_payload,
+                        retry_state={name: value for name, value in retry_state.items() if name != "operation_id"},
                         # A rejoin inherits an EARLIER process's send; only a new
                         # physical operation is sent from here, and only now.
                         started_at="" if exact_recovery else utc_now_iso(),

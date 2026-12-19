@@ -974,6 +974,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         """Stage once, measure the outgoing body, then hand off; retire a new copy only on proven non-start."""
         from ouroboros import remote_deadline
         from ouroboros.delegate_engine_claims import before_create
+        from ouroboros.delegate_registration_policy import prepare_remote_scope_trust
         from ouroboros.gateways.claudexor_start_claims import routed
         from ouroboros.owner_pause import OwnerPauseRefused
         from ouroboros.remote_workspace import remove_unstarted_folder
@@ -988,8 +989,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             self._record_phase(idempotency_key, "staging")
             phase = "staging"
             staged = self._prepare_start(request, idempotency_key, prepared_transfer=prepared_transfer)
-            if staged.get("access") == "full":
-                super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
+            prepare_remote_scope_trust(self, super().ensure_full_access, staged, idempotency_key)
             if before_post is not None:
                 before_post()  # staging can outlive the replay's first authority check
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
@@ -1196,8 +1196,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             staged["taskGroupId"] = task_group_id(str(idempotency_key))
         return staged
 
-    def ensure_full_access(self, root: str) -> Dict[str, Any]:
-        """Deferred: the grant is made for the run's staged copy when the run starts (``start_run``)."""
+    def ensure_full_access(self, root: str, *, temporary: bool = False) -> Dict[str, Any]:
+        """Deferred: ``start_run`` settles the trust of the run's own staged copy once it is prepared."""
         return {"repoRoot": str(root), "allowFullAccess": True, "deferred": "remote_staged_copy"}
 
     def register_project(self, root: str) -> str:

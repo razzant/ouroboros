@@ -518,7 +518,7 @@ class RoomResolver:
     one registry read (``reserved``, rows by id) answers Project membership, not a parse per task."""
 
     __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved",
-                 "_reply_homes")
+                 "_reply_homes", "_pending_answers")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None,
                  current: bool = False) -> None:
@@ -526,6 +526,7 @@ class RoomResolver:
         self.current = strict or current
         self._bindings = self._answers = None  # read at the first question: a resolver asked nothing reads nothing
         self._reply_homes = None
+        self._pending_answers: Optional[Dict[str, int]] = None
         self.misses: set = set()
         self._projects: Optional[AbstractSet[int]] = (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
@@ -582,6 +583,21 @@ class RoomResolver:
         self.bindings  # the map first: the answers are keyed by it
         return self._answers
 
+    @contextmanager
+    def defer_answers(self) -> Iterator[None]:
+        """Reuse warm answers; nested reads join the enclosing read's pending answers until it succeeds."""
+        if self._pending_answers is not None:
+            yield
+            return
+        self._pending_answers = pending = {}
+        try:
+            yield
+        finally:
+            self._pending_answers = None
+        # Publish to the captured revision's dict without replacing another reader's accepted answer.
+        for tid, answer in pending.items():
+            self._answers.setdefault(tid, answer)
+
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
         facts = _TASK_LINEAGE.get((str(self.root), task_id))
@@ -632,7 +648,10 @@ class RoomResolver:
         tid = str(task_id or "").strip()
         if not tid:
             return 0
-        answer = self.answers.get(tid)
+        answers, pending = self.answers, self._pending_answers
+        answer = pending.get(tid) if pending is not None else None
+        if answer is None:
+            answer = answers.get(tid)
         if answer is not None:
             return answer
         reads: List[Optional[Dict[str, Any]]] = []  # ``None``: an ancestor the store could not answer
@@ -658,7 +677,7 @@ class RoomResolver:
                                       else project_thread_chat_ids(self.root))
                 chat = own["chat_id"] if own["chat_id"] in self._projects else 0
         if (chat or own) and None not in reads:  # an incomplete ancestry read is never memoized
-            self.answers[tid] = chat
+            (answers if pending is None else pending)[tid] = chat
         return chat
 
     def warm(self, task_ids: Any) -> bool:

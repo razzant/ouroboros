@@ -65,6 +65,27 @@ def reported_review_cost(usage: Mapping[str, Any], headers: Mapping[str, Any] | 
                  if key.lower() == "x-openrouter-cost"), None)
 
 
+def actor_held_before_send(actor: Any) -> bool:
+    """Producer proof of a released, unsent choice, not the general in-flight state."""
+    state, usage = ((actor.get("operation_state"), actor.get("usage")) if isinstance(actor, Mapping)
+                    else (getattr(actor, "operation_state", None), getattr(actor, "usage", None)))
+    return (state == "in_flight" and isinstance(usage, Mapping) and usage.get("held_before_send") is True
+            and not usage.get("delegated_run_id"))
+
+
+def review_lookup_only(actor: Any, *, queued_plan: bool = False) -> bool:
+    """An actor's returned handoff can be observed without admitting another send."""
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+    from ouroboros.review_session_usage import START_UNBOUND
+
+    code, usage = getattr(actor, "failure_code", ""), getattr(actor, "usage", None) or {}
+    return (code == REVIEW_START_LOOKUP_ONLY or (queued_plan and code == QUEUED_WITHOUT_RUN_ID)
+            or usage.get("engine_claim") in {"unknown", "accepted"}
+            or (usage.get("custody_state") == START_UNBOUND and usage.get("delegated_start_attempted") is True
+                and not usage.get("delegated_run_id")))
+
+
 def build_author_disposition(
     *,
     disposition: str,
