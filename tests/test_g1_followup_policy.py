@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -338,3 +339,198 @@ def test_stop_action_retry_and_later_action_across_release(world, monkeypatch, d
         cancel('one-action')  # Delayed older replay must not replace the later control.
         assert active_intent(root, ORIGIN)['followup_stop'] == later['followup_stop']
         assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+
+
+@pytest.mark.parametrize('case', ['restored', 'later_press', 'legacy_before_first_scan'])
+def test_restored_followup_stays_released_after_retry_cancel_publication(world, monkeypatch, case):
+    from ouroboros.gateway.tasks import _record_stop
+    from supervisor import task_lifecycle, terminal_delivery, workers
+    from tests._cancel_intents_shared import _CaptureQueue, _write_root_retry_pair, stub_worker_retirement
+
+    _, root, pending = world
+    sid = register(world)['id']
+    physical = 'running-retry'
+    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+    write_task_result(root, ORIGIN, 'interrupted', chat_id=77)
+    write_task_result(root, physical, 'running', chat_id=77)
+    task = {'id': physical, 'type': 'task', 'chat_id': 77, 'depth': 0, 'root_task_id': ORIGIN,
+            'parent_task_id': '', 'delegation_role': 'root', 'original_task_id': ORIGIN,
+            'timeout_retry_from': ORIGIN, '_attempt': 2}
+    state = {'alive': True}
+    proc = SimpleNamespace(pid=None, is_alive=lambda: state['alive'],
+                           terminate=lambda: state.update(alive=False), join=lambda **_: None)
+    stub_worker_retirement(queue, workers, monkeypatch)
+    monkeypatch.setattr(workers, 'WORKERS', {7: SimpleNamespace(wid=7, busy_task_id=physical, proc=proc, reaping=False)})
+    monkeypatch.setattr(task_lifecycle, 'CANCELLED_ROOT_FENCES', {})
+    monkeypatch.setattr(task_lifecycle, '_ACTIVE_CASCADE_FENCES', {})
+    bus = _CaptureQueue()
+    monkeypatch.setattr(workers, 'get_event_q', lambda *, create=True: bus)
+    queue.RUNNING[physical] = {'task': task, 'worker_id': 7, 'attempt': 2}
+
+    single = request_cancel(root, ORIGIN, source='agent_tool', stop_action_id='single')
+    widened = _record_stop(ORIGIN, cascade=True, stop_action_id='widen')
+    assert (single['task_id'], widened['task_id'], widened['request_id']) == (physical, ORIGIN, single['request_id'])
+    key = 'stop:' + ORIGIN
+    if case == 'legacy_before_first_scan':
+        # The released v7.4.5 intent had the request id and source, but no followup_stop.
+        path = root / 'state' / 'cancel_intents.json'
+        legacy = json.loads(path.read_text())
+        legacy['intents'][ORIGIN].pop('followup_stop')
+        path.write_text(json.dumps(legacy), encoding='utf-8')
+        assert not row(root, sid).get('followup_hold')
+    else:
+        queue.check_scheduled_tasks()
+        held = row(root, sid)['followup_hold']
+        assert held['controls'] == {key: widened['followup_stop']['control_id']}
+        assert restore(root, sid, held['hold_id'])['status'] == 'hold_released'
+        assert not pending and load_task_result(root, physical)['status'] == 'running'
+        assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+
+    if case == 'later_press':
+        later = _record_stop(physical, cascade=False, stop_action_id='later')
+        assert later['request_id'] == widened['request_id']
+        assert later['followup_stop']['control_id'] != widened['followup_stop']['control_id']
+
+    assert task_lifecycle.cancel_task_by_id(ORIGIN)
+    stored = load_task_result(root, physical, strict=True)
+    assert (stored['status'], stored['cancel_origin']['source'], stored['cancel_origin']['request_id']) == (
+        'cancelled', 'agent_tool', single['request_id'])
+    assert not stored.get('parent_decision') and not active_intent(root, ORIGIN, strict=True)
+    owed, = terminal_delivery.pending_deliveries(root, strict=True)
+    assert owed['delivery_id'] == f"cascade:{ORIGIN}:{single['request_id']}"
+    view = observed_store(root, schedules.load_schedule_store(root))['tasks'][0]
+    if case == 'legacy_before_first_scan':
+        assert view.get('followup_hold', {}).get('controls') == {key: single['request_id']}
+        original = load_task_result(root, ORIGIN, strict=True)
+        assert original['status'] == 'interrupted' and original['followup_stop']['control_id'] == single['request_id']
+        queue.check_scheduled_tasks()
+        assert not pending
+        assert restore(root, sid, row(root, sid)['followup_hold']['hold_id'])['status'] == 'hold_released'
+    elif case == 'later_press':
+        assert view['followup_hold']['controls'] == {key: later['followup_stop']['control_id']}
+        queue.check_scheduled_tasks()
+        assert not pending
+        assert restore(root, sid, row(root, sid)['followup_hold']['hold_id'])['status'] == 'hold_released'
+    else:
+        assert not view.get('followup_hold')
+
+    queue.check_scheduled_tasks()
+    [fired] = pending
+    assert fired['metadata']['schedule_id'] == sid
+    assert fired['metadata']['billing_group'] == BINDING and fired['deadline_at'] == DEADLINE
+    assert not row(root, sid).get('followup_hold')
+
+
+@pytest.mark.parametrize('physical, answer, later_press', [
+    ('a-retry', True, False), ('z-retry', False, False),
+    ('a-retry', False, True), ('z-retry', True, True),
+], ids=['completed', 'failed', 'failed_later_stop', 'completed_later_stop'])
+def test_restore_before_retry_wrap_up_publication(world, monkeypatch, physical, answer, later_press):
+    from ouroboros import agent_task_pipeline as pipeline
+    from ouroboros.cancel_intents import settle_intent
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION as OWNER_STOP
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    _, root, pending = world
+    sid = register(world)['id']
+    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+    intent = request_cancel(root, ORIGIN, source='http_graceful', scope='cascade', requested_by='owner',
+                            requested_stop_policy='finalize_then_cancel', stop_action_id='wrap')
+    key, rid = 'stop:' + ORIGIN, intent['request_id']
+    queue.check_scheduled_tasks()
+    hold = row(root, sid)['followup_hold']
+    assert hold['controls'] == {key: intent['followup_stop']['control_id']}
+    assert restore(root, sid, hold['hold_id'])['status'] == 'hold_released'
+    assert load_task_result(root, physical)['status'] == 'running'
+
+    # Drive the real worker finalization/storage seam, with an already selected answer or fallback.
+    monkeypatch.setattr(pipeline, '_run_post_task_processing_async', lambda *a, **k: None)
+    task = {'id': physical, 'type': 'task', 'chat_id': 1, 'root_task_id': ORIGIN, 'parent_task_id': '',
+            'delegation_role': 'root', 'original_task_id': ORIGIN, 'timeout_retry_from': ORIGIN, '_attempt': 2}
+    usage = {'rounds': 3, 'execution_status': 'failed', 'reason_code': OWNER_STOP}
+    if answer:
+        usage['_best_effort_extracted'] = True
+    trace = {'tool_calls': [], 'reasoning_notes': []}
+    pipeline.emit_task_results(SimpleNamespace(drive_root=root, repo_dir=root), None, None, [], task,
+                               'Wrap up answer' if answer else 'No answer before Stop', usage, trace, 0.0,
+                               root / 'logs', ctx=SimpleNamespace(_skip_post_task_synthesis=True))
+    result = load_task_result(root, physical, strict=True)
+    assert result['status'] == ('completed' if answer else 'failed') and result['cancel_origin']['request_id'] == rid
+    assert not pending
+    # Even before the intent retires, the newly published copy cannot leave a hold under the physical key.
+    assert not observed_store(root, schedules.load_schedule_store(root))['tasks'][0].get('followup_hold')
+    assert result['cancel_origin_copy'] == {'task_id': ORIGIN, 'request_id': rid}
+    if later_press:
+        latest = request_cancel(root, physical, source='http_single', requested_by='owner', stop_action_id='later')
+        assert latest['task_id'] == ORIGIN and latest['request_id'] == rid
+        assert latest['followup_stop']['control_id'] != intent['followup_stop']['control_id']
+    assert settle_intent(root, ORIGIN, outcome='already_settled', request_id=rid, allow_cascade_scope=True)
+    assert not active_intent(root, ORIGIN, strict=True)
+    # Rebuild the runtime queue over the same on-disk schedule and result records.
+    queue.init(root)
+    pending = []
+    queue.init_queue_refs(pending, {}, {'value': 0})
+    queue.check_scheduled_tasks()
+    if later_press:
+        held = row(root, sid)['followup_hold']
+        assert not pending and held['controls'] == {key: latest['followup_stop']['control_id']}
+        assert restore(root, sid, hold['hold_id'])['status'] == 'stale_hold'
+        assert restore(root, sid, held['hold_id'])['status'] == 'hold_released'
+        queue.check_scheduled_tasks()
+    assert [task['metadata']['schedule_id'] for task in pending] == [sid]
+
+
+def test_saved_retry_copy_preserves_logical_legacy_stop_and_independent_leaf_control(world):
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    _, root, pending = world
+    sid = register(world)['id']
+    physical = 'a-retry-before-logical-key'
+    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+    # Retained state from a body that wrote the copy but retired the old intent without its control.
+    write_task_result(root, physical, 'cancelled',
+                      cancel_origin={'source': 'agent_tool', 'scope': 'cascade', 'request_id': 'old-request'},
+                      cancel_origin_copy={'task_id': ORIGIN, 'request_id': 'old-request'})
+    separate = request_cancel(root, physical, source='http_single', allow_settled_target=True,
+                              stop_action_id='independent')
+    assert separate['task_id'] == physical
+    queue.check_scheduled_tasks()
+    assert not pending
+    hold = row(root, sid)['followup_hold']
+    assert hold['controls'] == {'stop:' + ORIGIN: 'old-request',
+                                'stop:' + physical: separate['followup_stop']['control_id']}
+    assert restore(root, sid, hold['hold_id'])['status'] == 'hold_released'
+    queue.check_scheduled_tasks()
+    assert [task['metadata']['schedule_id'] for task in pending] == [sid]
+
+
+def test_retry_copy_without_reciprocal_pair_defers_instead_of_releasing(world):
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    _, root, pending = world
+    sid = register(world)['id']
+    physical = 'broken-retry-pair'
+    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+    write_task_result(root, physical, 'cancelled', supersedes_task_id='unrelated-root',
+                      cancel_origin={'source': 'agent_tool', 'scope': 'cascade', 'request_id': 'old-request'},
+                      cancel_origin_copy={'task_id': ORIGIN, 'request_id': 'old-request'})
+    queue.check_scheduled_tasks()
+    assert not pending
+    assert row(root, sid)['followup_wait'] == 'followup_authority_unavailable'
+
+
+@pytest.mark.parametrize('copy_proof', [{}, {'task_id': ORIGIN, 'request_id': 'an-older-stop'}],
+                         ids=['legacy', 'other_request'])
+def test_independent_retry_cancel_origin_still_holds_followup(world, copy_proof):
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    _, root, pending = world
+    sid = register(world)['id']
+    physical = 'cancelled-retry'
+    _write_root_retry_pair(root, ORIGIN, physical, new_status='running')
+    write_task_result(root, physical, 'cancelled',
+                      cancel_origin={'source': 'agent_tool', 'scope': 'cascade', 'request_id': 'legacy-stop'},
+                      **({'cancel_origin_copy': copy_proof} if copy_proof else {}))
+    queue.check_scheduled_tasks()
+    assert not pending
+    assert row(root, sid)['followup_hold']['controls'] == {'stop:' + physical: 'legacy-stop'}

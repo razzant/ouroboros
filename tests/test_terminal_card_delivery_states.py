@@ -561,17 +561,20 @@ def _decided(tmp_path_factory, kind):
     return copy.deepcopy(_DECISIONS[kind])
 
 
-def _stored(root, tid, answer, axes, **fields):
-    """A stored final of room 7 and the event that owes it (``build_completed_result_event``). The install keeps a
-    Project registry, as every booted one does (without it the strict room rule cannot prove room 7 is no Project's
-    while this fake transport's raw chat log waits for its import, and the room stays unknown)."""
+def _store_final(root, tid, answer, axes, **fields):
+    """Save a final of room 7 in an install with a readable Project registry."""
     from ouroboros.projects_registry import create_project, get_project
 
     get_project(root, "elsewhere") or create_project(root, "elsewhere", name="Elsewhere")
-    stored = write_task_result(root, tid, "completed", **{
+    return write_task_result(root, tid, "completed", **{
         "_terminal_observed": True, "chat_id": 7, "result": answer, "outcome_axes": axes,
         "terminal_origin": "model_final", "task_attempt": ATTEMPT, **fields})
-    event = td.build_completed_result_event(root, None, tid, stored)
+
+
+def _stored(root, tid, answer, axes, **fields):
+    """Save a final of a root that already owes an ordinary answer and build the event."""
+    event = td.build_completed_result_event(root, None, tid, _store_final(root, tid, answer, axes, **fields))
+    assert event is not None
     assert event["delivery_id"] == td.delivery_id_for(tid, answer)
     return event
 
@@ -1161,36 +1164,74 @@ def test_a_late_confirmed_sending_outlives_the_warning_its_card_was_published_wi
 
 
 @pytest.mark.parametrize("presence", [False, True], ids=["ordinary", "presence"])
-def test_the_project_room_a_root_lives_in_is_where_its_final_is_confirmed(tmp_path_factory, presence):
-    """A root placed into a Project keeps its admitted chat on the row (a Presence root its conversation's): the room
-    rule, not that number, names where its local final went and is confirmed."""
+def test_the_project_room_a_root_lives_in_is_where_its_final_is_confirmed(tmp_path_factory, monkeypatch, presence):
+    """An ordinary final can be owed before placement. A Presence final is only rebuilt for a proven Project;
+    an outbox replay sends the answer once and confirms the room where it actually landed."""
     from ouroboros.projects_registry import bind_task_to_project, create_project
+    from tests._cancel_intents_shared import local_answer_host
 
     answer, axes = _decided(tmp_path_factory, "revised")
     root, tid = tmp_path_factory.mktemp("room"), f"finish-placed-{presence}"
-    event = _stored(root, tid, answer, axes, **({"metadata": {"presence": {"place": "p"}}} if presence else {}))
+    stored = _store_final(root, tid, answer, axes, **({"metadata": {"presence": {"place": "p"}}} if presence else {}))
+    event = td.build_completed_result_event(root, None, tid, stored)
+    if presence:
+        assert event is None
+    else:
+        assert event is not None and event["chat_id"] == 7
     project = create_project(root, "launch", name="Launch")
-    bind_task_to_project(root, tid, project["id"], project["chat_id"], origin={"absent": "system"})
-    assert _send(root, event) == [project["chat_id"]]
-    settle_terminal_projection(root, tid)  # the room's own card; the portal Main owes is another row's
+    room = project["chat_id"]
+    bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+    if presence:
+        event = td.build_completed_result_event(root, None, tid, load_task_result(root, tid, strict=True))
+        assert event is not None and event["chat_id"] == room
+    did = td.delivery_id_for(tid, answer)
+    assert event["delivery_id"] == did and event["text"] == answer
+    sender, broadcast = local_answer_host(root, monkeypatch)
+    queue = sender.EVENT_Q
+    assert td.register_pending_delivery(root, event)
+    monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0)
+    assert td.replay_pending_deliveries(root, event_queue=queue) == [did]
+    assert td.replay_pending_deliveries(root, event_queue=queue) == []  # still queued
+    replay = queue.get_nowait()
+    assert replay["delivery_id"] == did and replay["_delivery_replay"] is True
+    assert delivery._handle_send_message(replay, sender)
+    queue.release_delivery(did)
+    (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+    assert (receipt["delivery_id"], receipt["chat_id"], receipt["task_attempt"]) == (did, room, ATTEMPT)
+    settle_terminal_projection(root, tid, event_queue=queue)  # Main's portal is a separate row
     (card,) = _terminal_rows(root, tid)
-    assert _stated(card["outcome_axes"]) == ["answer_sent"] == _reloaded(root, tid, project["chat_id"])
+    assert _stated(card["outcome_axes"]) == ["answer_sent"] == _reloaded(root, tid, room)
+    stored = load_task_result(root, tid, strict=True)
+    assert stored["canonical_terminal_projection"]["answer_sent_to"] == {"chat_id": room, "delivery_id": did}
+    assert not td.deliver_completed_result(root, None, tid, stored, event_queue=queue)
+    assert did not in td.replay_pending_deliveries(root, event_queue=queue)
+    assert [row["chat_id"] for row in _chat_rows(root) if row.get("task_id") == tid
+            and row.get("direction") == "out" and row.get("text") == answer] == [room]
+    assert [(f["chat_id"], f["content"]) for f in broadcast if f.get("type") == "chat"
+            and f.get("task_id") == tid and f.get("role") == "assistant"
+            and not f.get("system_type") and not f.get("is_progress")] == [(room, answer)]
 
 
 @pytest.mark.parametrize("fields", [{"metadata": {"presence": {"place": "p"}}}, {"wake_silent": True}],
                          ids=["presence", "silent"])
-def test_a_finish_that_owes_its_room_no_final_says_nothing_of_a_local_sending(tmp_path_factory, fields):
+def test_a_finish_that_owes_its_room_no_final_says_nothing_of_a_local_sending(tmp_path_factory, monkeypatch, fields):
     """A Presence root outside a Project speaks through its conversation's own sender and a silent finish sends nothing:
     neither has a local sending to confirm or leave unconfirmed, whatever receipt another sender may hold."""
     answer, axes = _decided(tmp_path_factory, "pending")
+    from tests._cancel_intents_shared import DeliveryBus
+
     root, tid = tmp_path_factory.mktemp("room"), "finish-elsewhere"
-    _stored(root, tid, answer, axes)  # only the registry of rooms; this root's own row follows
-    write_task_result(root, f"{tid}-own", "completed", _terminal_observed=True, chat_id=7, result=answer,
-                      outcome_axes=axes, terminal_origin="model_final", task_attempt=ATTEMPT, **fields)
-    assert settle_terminal_projection(root, f"{tid}-own") == SETTLEMENT_SETTLED
-    (card,) = _terminal_rows(root, f"{tid}-own")
+    stored = _store_final(root, tid, answer, axes, **fields)
+    bus = DeliveryBus()
+    assert td.build_completed_result_event(root, None, tid, stored) is None
+    assert not td.deliver_completed_result(root, None, tid, stored, event_queue=bus)
+    assert settle_terminal_projection(root, tid, event_queue=bus) == SETTLEMENT_SETTLED
+    monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0)
+    assert td.pending_deliveries(root, strict=True) == []
+    assert td.replay_pending_deliveries(root, event_queue=bus) == [] and bus.empty()
+    (card,) = _terminal_rows(root, tid)
     assert _stated(card["outcome_axes"]) == []
-    assert "answer_sent_to" not in load_task_result(root, f"{tid}-own")["canonical_terminal_projection"]
+    assert "answer_sent_to" not in load_task_result(root, tid)["canonical_terminal_projection"]
 
 
 def test_ordinary_finish_sent_to_main_before_project_binding(tmp_path_factory, monkeypatch):

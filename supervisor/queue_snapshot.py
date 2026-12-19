@@ -311,6 +311,7 @@ def _fence_snapshot_running_rows(rows: Any, *, restored_ids: "set[str]") -> "lis
     that never happens. Returns the fenced task ids.
     """
     from ouroboros.cancel_intents import request_cancel
+    from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, load_task_result
     from supervisor.ended_work_helpers import restore_custody_owns
 
@@ -336,7 +337,7 @@ def _fence_snapshot_running_rows(rows: Any, *, restored_ids: "set[str]") -> "lis
                 unrecorded.append(task_id)
                 continue
             status = str(stored.get("status") or "")
-            if status in _TRULY_TERMINAL_STATUSES or status == STATUS_CANCEL_REQUESTED:
+            if status in _TRULY_TERMINAL_STATUSES or status == STATUS_CANCEL_REQUESTED or discharged_retry_latch(stored):
                 continue
             if restore_custody_owns(_queue().DRIVE_ROOT, task_id, running=True):
                 continue  # cancellation custody already owns this row (a closure owns only a parked one)
@@ -1393,6 +1394,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                       restored=0, direct_incomplete=False, *, late=False, wait_looks=None, selected_running=()):
     """Admit retained work against the boot fences and current result and cancel custody, whenever its envelope arrives."""
     from ouroboros.budget_pause import RESTORE_REFUSAL_RECORD_UNREADABLE
+    from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.delegate_restart_records import receiver_revoked
     from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
     from ouroboros.work_stop import continuation_refusal
@@ -1514,6 +1516,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                 from supervisor.ended_work_helpers import restore_custody_owns
                 try:
                     if (existing_status in _TRULY_TERMINAL_STATUSES or existing_status == STATUS_CANCEL_REQUESTED
+                            or discharged_retry_latch(existing or {})
                             or restore_custody_owns(_queue().DRIVE_ROOT, task_id)):
                         skipped_terminal += 1
                         continue

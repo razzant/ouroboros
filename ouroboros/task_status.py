@@ -554,8 +554,11 @@ def _still_orphan_at_write(drive_root: pathlib.Path, task_id: str, observed: tup
     restarted as a new attempt even under the same status, settled by another writer), cancels the write:
     ``observed`` is the row's attempt basis plus ``updated_at`` at decision time. ``applied`` gets True
     only on a real write."""
+    from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.task_custody import attempt_basis
 
+    if discharged_retry_latch(existing):
+        return None  # the boot discharge may have committed since selection without changing updated_at
     execution = task_execution_observation(drive_root, existing)
     inferred_orphan = fields.get("reason_code") in {"orphaned_running_after_worker_restart", "interrupted_retry_lost"}
     owned = execution["state"] == "active" or execution.get("status") == STATUS_SCHEDULED

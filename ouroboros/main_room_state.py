@@ -456,7 +456,7 @@ def _main_questions(
             quizzes = result.get("owner_quiz") or {}
             if not isinstance(quizzes, dict):
                 continue
-            retained = {qid: blk for qid, blk in quizzes.items() if isinstance(blk, dict) and quiz_needs_retention(blk)}
+            retained = {qid: blk for qid, blk in quizzes.items() if quiz_needs_retention(blk, (task_id, qid))}
             if not retained:
                 continue
             proof = question_display_rooms(root, task_id, retained, rooms=resolver, project_ids=project_ids)

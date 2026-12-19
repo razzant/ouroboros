@@ -45,7 +45,7 @@ def test_deliver_unreviewed_salvage_builds_honest_message(tmp_path):
     from supervisor import terminal_delivery as td
 
     preserved = tmp_path / "full.txt"
-    long_text = "line of salvage\n" * 600
+    long_text = "    " + "line of salvage\n" * 600 + "\t "
     preserved.write_text(long_text, encoding="utf-8")
     write_task_result(tmp_path, "task-a", "cancelled", result="stopped")
     queue = _CaptureQueue()
@@ -69,6 +69,7 @@ def test_deliver_unreviewed_salvage_builds_honest_message(tmp_path):
     assert "WITHOUT review" in text
     assert "last persisted intermediate model message" in text
     assert "NOT a final answer" in text
+    assert text.split("\n\n", 2)[1] == long_text.strip()[:3500]
     omitted = len(long_text.strip()) - td.SALVAGE_PREVIEW_CHARS
     assert f"{omitted} chars omitted" in text           # exact disclosed count
     assert "1 descendant task(s) were settled with it" in text
@@ -601,6 +602,7 @@ def test_cascade_receipt_dedups_the_actual_destination_and_preserves_main(qenv, 
         qenv.drive, "live-kid", "scheduled",
         parent_task_id="settled-root", root_task_id="settled-root",
     )
+    ci.request_cancel(qenv.drive, "settled-root", scope=ci.SCOPE_CASCADE, allow_settled_target=True)
     assert qenv.tl.cancel_task_by_id("settled-root")
     event = next(e for e in queue.events if e.get("system_type") == "cancel_receipt")
     assert event["chat_id"] == 77 and text in event["text"]
@@ -843,7 +845,7 @@ def test_cancel_receipt_promises_a_preview_only_when_it_carries_one(tmp_path, se
     head = f"✅ Task {tid} {outcome}." if completed else f"⚠️ Task {tid} was {outcome}."
     if salvage:
         lead = head + (" Its completed result is preserved below." if completed else _UNREVIEWED_LEAD)
-        stable = [lead, "", salvage, "", td._preview_note_line("", 0)]
+        stable = [lead, "", salvage, "", td._preview_note_line("", 0, completed=completed)]
         shown = lead if completed else lead + " This saved task text may come from an earlier attempt."
         assert text.startswith("\n".join([shown, *stable[1:]]) + "\n"), text
         assert event["delivery_id"] == td.delivery_id_for(tid, "\n".join(stable))  # the legacy fallback ID

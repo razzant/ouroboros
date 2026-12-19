@@ -21,8 +21,10 @@ import datetime
 import json
 from pathlib import Path
 from typing import Any, Iterable
+from uuid import uuid4
 
 from ouroboros import store
+from ouroboros.cancel_retry_lineage import discharged_retry_latch
 from ouroboros.store import StoreError
 
 BOOT_SETS = ("nonterminal", "synthesis", "terminal_projection", "delegated_runs",
@@ -33,6 +35,15 @@ COST_ARRIVALS = "cost_projection_arrivals"
 SAFETY_FLAGS = "safety_flags"  # a work's Safety flags its folders refused (``safety_records._keep``); rows that all leave
 ObligationsUnavailable = store.StoreError  # the sets are rows: unavailable exactly when the store is
 _FACT_COLUMNS = ("task_id", "headless_child_drive_root", "child_drive_root", "drive_root")
+RESULT_READ_GAP = "result-read"
+ABSENT_GAP_TASK = object()  # opt-in observation, never a signed document
+# Older result_rows writers kept the exception class under task:<id>. Unknown shapes
+# (including a future producer's reason) are never reclassified as read failures.
+_LEGACY_RESULT_READ_REASONS = frozenset({
+    "result_missing", "OSError", "FileNotFoundError", "PermissionError", "NotADirectoryError",
+    "ValueError", "JSONDecodeError", "UnicodeDecodeError", "CaptureTypeError", "TaskResultSetAside",
+    "StoreError", "StoreBusy", "StoreLost", "StoreMigrating", "StoreRetired", "StoreForeign",
+})
 
 
 def task_written(txn, task_id, columns=None, *, current=None, document=None):
@@ -101,6 +112,7 @@ def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = 
     ``delegated_runs`` survive until the backfill acknowledges them). A caller comparing held
     rows separately can pass its explicit snapshot from this same transaction."""
     rows = dict(txn.set_rows(_check_name(name)) if explicit is None else explicit)
+    columns = ",".join(_FACT_COLUMNS)
     if name in store.FLAG_COLUMNS:
         where = f"{store.FLAG_COLUMNS[name]}=1"
     elif name == "nonterminal":
@@ -108,9 +120,17 @@ def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = 
         # maintenance child's ANALYZE statistics would otherwise trade for a walk of every task in task_id order
         # (any SQLite, by the table's shape: tests/test_store_capture_readers.py).
         where = "unlikely(status IN ('running', 'interrupted'))"
+        # The one possible extra fact is on interrupted retry candidates only; no scan of settled bodies.
+        columns += (",status,superseded_by,retry_task_id,CASE WHEN status='interrupted' AND superseded_by IS NOT NULL THEN "
+                    "(SELECT CASE WHEN json_valid(body) THEN CASE WHEN json_extract(body,'$.task_id')=tasks.task_id "
+                    "AND json_extract(body,'$.status')=tasks.status AND trim(json_extract(body,'$.superseded_by'))="
+                    "tasks.superseded_by THEN json_extract(body,'$.status_reconciled_from') END END "
+                    "FROM task_bodies WHERE task_bodies.task_id=tasks.task_id) END AS status_reconciled_from")
     else:
         return rows
-    for record in txn.conn.execute(f"SELECT {','.join(_FACT_COLUMNS)} FROM tasks WHERE {where} ORDER BY task_id"):
+    for record in txn.conn.execute(f"SELECT {columns} FROM tasks WHERE {where} ORDER BY task_id"):
+        if name == "nonterminal" and discharged_retry_latch(dict(record)):
+            continue
         facts = {key: record[key] for key in _FACT_COLUMNS if record[key]}
         if exporting and name == "pending_drives" and record["task_id"] not in rows:
             facts["discovery_only"] = True  # the old body still gets the candidate, but not a new handoff on re-import
@@ -149,10 +169,124 @@ def remove(root: Any, name: str, identity: str) -> None:
         txn.delete_row(_check_name(name), str(identity))
 
 
+def gap_task(identity: str, facts: dict, owner: str, legacy_reasons) -> str:
+    """Recognize one producer's current key or its own reason on the ambiguous legacy key."""
+    if not isinstance(facts, dict):
+        return ""
+    tid, reason = facts.get("task_id"), facts.get("reason")
+    if isinstance(tid, str) and tid and (identity == f"{owner}:{tid}" or (
+            identity == f"task:{tid}" and isinstance(reason, str) and reason in legacy_reasons)):
+        return tid
+    return ""
+
+
+def record_gap(root: Any, identity: str, *, stable_for: tuple | None = None, **facts) -> None:
+    """Publish a fresh claim against the result observed by its owner."""
+    with store.open_store(root, write=True) as txn:
+        record_gap_in(txn, identity, stable_for=stable_for, **facts)
+
+
+def record_gap_in(txn: store.Txn, identity: str, *, stable_for: tuple | None = None, **facts) -> None:
+    """Use the writer's transaction when it owns additional claim or result preconditions."""
+    if stable_for is not None:
+        from ouroboros.task_store import signature
+
+        if signature(txn.root, facts["task_id"], txn=txn) != stable_for:
+            return  # the witness is no longer current
+        facts["result_signature"] = list(stable_for)
+        previous = txn.get_row("unknowns", identity) or {}
+        claim = previous.pop("claim", None)
+        if claim and store.machine_json(previous) == store.machine_json(facts):
+            return
+    put_gap(txn, identity, facts)
+
+
+def put_gap(txn: store.Txn, identity: str, facts: dict) -> dict:
+    """A fresh failure is a new claim even if its diagnostic facts are identical."""
+    stamped = {**facts, "claim": uuid4().hex}
+    txn.put_row("unknowns", identity, stamped)
+    return stamped
+
+
+def gap_holds(txn: store.Txn, identity: str, observed: dict | None) -> bool:
+    """Compare stored JSON facts without treating true as 1 or false as 0."""
+    return store.machine_json(txn.get_row("unknowns", identity)) == store.machine_json(observed)
+
+
+def retire_gaps(root: Any, proofs: list) -> int:
+    """Retire only both the observed claim and the signed document that discharges it."""
+    if not proofs:
+        return 0
+    from ouroboros.task_store import signature
+
+    removed = 0
+    with store.open_store(root, write=True) as txn:
+        for identity, facts, stamp in proofs:
+            if (stamp is not None and gap_holds(txn, identity, facts)
+                    and signature(root, facts["task_id"], txn=txn) == stamp):
+                txn.delete_row("unknowns", identity)
+                removed += 1
+    return removed
+
+
+def retire_workspace_admission_gaps(root: Any, proofs: list, *, absent_phases: tuple) -> None:
+    """Discharge claims selected by the preparation owner, allowing absence only for its admitted/uncertain phases."""
+    from ouroboros.store_import import OCCUPIED
+    from ouroboros.task_store import signature
+
+    def nonce(value):
+        return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+
+    retire_gaps(root, [proof for proof in proofs if proof[2] is not ABSENT_GAP_TASK])
+    # The old task:<id> writer carried the preparation nonce, but not a separate claim nonce.
+    absent = [(identity, facts) for identity, facts, stamp in proofs if stamp is ABSENT_GAP_TASK
+              and facts.get("phase") in absent_phases and nonce(facts.get("preparation_token"))
+              and ((identity == f"workspace-admission:{facts['task_id']}" and nonce(facts.get("claim")))
+                   or (identity == f"task:{facts['task_id']}"
+                       and facts.keys() == {"task_id", "reason", "phase", "preparation_token"}))]
+    if not absent:
+        return
+    with store.open_store(root, write=True) as txn:
+        occupied = txn.meta(OCCUPIED)
+        if occupied is not None and not isinstance(occupied, dict):
+            raise StoreError("task result occupied identities are unreadable")
+        for identity, facts in absent:
+            tid = facts["task_id"]
+            if (tid not in (occupied or {}) and gap_holds(txn, identity, facts)
+                    and signature(root, tid, txn=txn) is None and txn.body_text(tid) is None):
+                txn.delete_row("unknowns", identity)
+
+
+def read_gap_task(root: Any, task_id: str, *, distinguish_absence: bool = False) -> tuple:
+    """A strict, schema-admitted snapshot. An index with no readable body is never absence."""
+    from ouroboros.task_result_schema import task_result_schema_refusal
+    from ouroboros.task_results import load_task_result, validate_task_id
+
+    try:
+        if distinguish_absence and validate_task_id(task_id) != task_id:
+            return None, None
+        row, stamp = load_task_result(root, task_id, strict=True, signed=True)
+    except (OSError, ValueError, StoreError):
+        return None, None
+    if distinguish_absence and row is None and stamp is None:
+        return None, ABSENT_GAP_TASK
+    return (row, stamp) if not task_result_schema_refusal(row) else (None, None)
+
+
+def recover_result_gaps(root: Any, gaps: dict) -> int:
+    """Recheck even a task no longer in the source set; absence and corruption settle no read."""
+    proofs = []
+    for identity, facts in gaps.items():
+        tid = gap_task(identity, facts, RESULT_READ_GAP, _LEGACY_RESULT_READ_REASONS)
+        if tid and (stamp := read_gap_task(root, tid)[1]) is not None:
+            proofs.append((identity, facts, stamp))
+    return retire_gaps(root, proofs)
+
+
 def result_memberships(row: dict) -> set[str]:
     """The result-owning writers share these predicates, including direct patches."""
     names = set()
-    if row.get("status") in {"running", "interrupted"}:
+    if row.get("status") in {"running", "interrupted"} and not discharged_retry_latch(row):
         names.add("nonterminal")
     checkpoint = row.get("root_phase_checkpoint")
     checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
@@ -176,7 +310,7 @@ def result_memberships(row: dict) -> set[str]:
     quizzes = row.get("owner_quiz")
     if isinstance(quizzes, dict):
         from ouroboros.owner_quiz import quiz_needs_retention
-        if any(quiz_needs_retention(block) for block in quizzes.values()):
+        if any(quiz_needs_retention(block, (str(row.get("task_id") or ""), qid)) for qid, block in quizzes.items()):
             names.add("owner_questions")
     if row.get("payload_release"):
         from ouroboros.payload_release_state import flagged
@@ -196,13 +330,27 @@ def pending_drive(root: Path, task_id: str, document: dict) -> bool | None:
 
     status = document.get("status")
     if status in {"running", "interrupted"}:
-        return True
+        return not discharged_retry_latch(document) or _has_retry_drive_source(root, task_id, document)
     if status in SETTLED_STATUSES:
         try:
             return not terminal_task_files_ready(root, {**document, "id": task_id}, document)
         except Exception:
             return True  # unknown readiness keeps the drive pending
     return None
+
+
+def _has_retry_drive_source(root, task_id, document):
+    """Retiring a false cancel latch is not proof of adoption of a physical drive."""
+    from ouroboros.confined_files import physical_path
+    from ouroboros.task_custody import child_drive_candidates, own_child_drives
+    from ouroboros.workspace_capture_result import restored_store_spellings
+
+    try:
+        spellings = restored_store_spellings(root)
+        return (any(physical_path(spellings, path) != spellings[0] for path in child_drive_candidates(document))
+                or bool(own_child_drives(root, task_id, strict=True, spellings=spellings)))
+    except (OSError, ValueError, RuntimeError):
+        return True  # an unknown source still needs custody; explicit handoff rows are separate
 
 
 def pending_drive_rule(txn: store.Txn, current: dict, updated: dict) -> bool:
@@ -307,13 +455,14 @@ def result_rows(root: Any, name: str, *, exclude=(), ids: Iterable[str] | None =
     for tid in wanted:
         try:
             row = batch.get(tid) or load_task_result(root, tid, strict=True)
+        except (OSError, ValueError, StoreError) as exc:
+            record_gap(root, f"{RESULT_READ_GAP}:{tid}", task_id=tid, reason=type(exc).__name__)
+            logging.getLogger(__name__).warning("Obligation %s/%s is unreadable", name, tid)
+        else:
             if row:
                 yield row
             else:
-                add(root, "unknowns", f"task:{tid}", {"task_id": tid, "reason": "result_missing"})
-        except (OSError, ValueError, StoreError) as exc:
-            add(root, "unknowns", f"task:{tid}", {"task_id": tid, "reason": type(exc).__name__})
-            logging.getLogger(__name__).warning("Obligation %s/%s is unreadable", name, tid)
+                record_gap(root, f"{RESULT_READ_GAP}:{tid}", task_id=tid, reason="result_missing")
 
 
 def _instant(value: Any) -> datetime.datetime | None:

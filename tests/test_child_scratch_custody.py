@@ -471,7 +471,7 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
     from ouroboros import force_remove, review_thread_retention, subagent_worktrees
 
     data, scratch, entry = _handed_child(tmp_path)
-    original, lock = review_thread_retention._continued_roots, task_custody.task_custody_lock
+    original_continued_roots, lock = review_thread_retention._continued_roots, task_custody.task_custody_lock
     reads, blocked, removed = [], [], []
     prove = subagent_worktrees._task_proven_over
 
@@ -483,7 +483,7 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
     monkeypatch.setattr(subagent_worktrees, "_task_proven_over", prove_off_lock)
 
     def interleave(root, task):
-        result = original(root, task)
+        result = original_continued_roots(root, task)
         reads.append(task)
         if len(reads) == 2:  # final read under the predecessor's custody lock
             with pytest.raises(ValueError, match="continuation_custody_busy"):
@@ -491,10 +491,10 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
             blocked.append(True)
         return result
 
-    remove = force_remove.force_rmtree
+    original_force_remove_child = force_remove.force_remove_child
 
-    def remove_off_lock(path):
-        if pathlib.Path(path) == scratch.parent:
+    def remove_off_lock(path, *, remove):
+        if pathlib.Path(path) == scratch:
             record = entry / SESSION_SCRATCH_DIRNAME / "snap-1" / "scratch.json"
             assert json.loads(record.read_text())[session_scratch.RELEASE_ACCEPTED]
             # Physical deletion holds neither lock, and a later Continue is allowed.
@@ -502,10 +502,10 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
             with lock(data, CHILD, timeout_sec=0) as held:
                 assert held
             removed.append(True)
-        return remove(path)
+        return original_force_remove_child(path, remove=remove)
 
     monkeypatch.setattr(review_thread_retention, "_continued_roots", interleave)
-    monkeypatch.setattr(force_remove, "force_rmtree", remove_off_lock)
+    monkeypatch.setattr(force_remove, "force_remove_child", remove_off_lock)
     assert task_custody.remove_custody_trash(data)["removed"] == 1
     assert blocked == removed == [True] and not scratch.exists()
 
@@ -564,21 +564,21 @@ def test_accepted_child_removal_retries_without_claiming_keep_can_rescue_it(tmp_
     from ouroboros import force_remove
 
     data, scratch, entry = _handed_child(tmp_path)
-    original, answers = force_remove.force_rmtree, []
+    original, answers = force_remove.force_remove_child, []
 
-    def failed(path):
-        if pathlib.Path(path) == scratch.parent:
+    def failed(path, *, remove):
+        if pathlib.Path(path) == scratch:
             answers.append(owner_keep.set_owner_keep(data, CHILD, keep=True, source={"basis": "test"}))
             raise PermissionError("synthetic interrupted removal")
-        return original(path)
+        return original(path, remove=remove)
 
-    monkeypatch.setattr(force_remove, "force_rmtree", failed)
+    monkeypatch.setattr(force_remove, "force_remove_child", failed)
     assert _classes(task_custody.remove_custody_trash(data)) == ["removal_failed"]
     assert str(scratch.parent) in answers[0]["retired"] and str(scratch.parent) not in answers[0]["retained"]
     assert scratch.is_dir() and entry.is_dir()
     _claim_lead(data)  # a claim after acceptance cannot undo it, including after a remover restart
     _next(data, "running")
-    monkeypatch.setattr(force_remove, "force_rmtree", original)
+    monkeypatch.setattr(force_remove, "force_remove_child", original)
     assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
 
 

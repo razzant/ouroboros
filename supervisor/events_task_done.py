@@ -1193,7 +1193,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["typed_routing_action"] = str(evt.get("typed_routing_action") or "").strip()
     if isinstance(artifact_bundle, dict):
         task_done_event["artifact_bundle"] = artifact_bundle
-    for name in ("cancel_origin", "finalization_recovery"):  # what the status fold reads beside the axes
+    for name in ("cancel_origin", "cancel_observation", "finalization_recovery"):  # stored terminal evidence
         if isinstance(final_task_result.get(name), dict):
             task_done_event[name] = dict(final_task_result[name])
     if final_task_result.get("terminal_origin"):

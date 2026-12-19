@@ -389,20 +389,17 @@ def scratch_capture_owed(owner: pathlib.Path, owed: Any) -> str:
 
 def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str = "",
                             accept: Optional[Callable[[str, pathlib.Path], str]] = None) -> List[Dict[str, Any]]:
-    """Delete the scratch every ownership record under DRIVE (and its nested child layouts) names:
-    the drive's custody retired (``task_custody.remove_custody_trash`` calls this on each trash entry,
-    the handoff entries of single records included, always with its pass's ``owed`` selection).
-
-    Returns the records whose scratch stays in place, each with ``owner`` (the record's folder) and
-    ``path``: a kept service's outputs still owed a capture (``_capture_owed_hold``), a producer retention
-    marker's (``retention_hold``, #2708), a task-keyed record whose holder's task (TASK_ID for DRIVE, each
-    nested layout's own) still holds (``accept(task, record)`` at the effect) and a real container whose record cannot confirm identity
-    (``identity_hold``; neither it nor its markers are touched). Every task-keyed row names that holder's
-    ``task_id``, whatever holds it, so its handoff entry carries its own task (a seat-keyed one's does
-    not). The caller keeps each as a visible hold, never deleting its record with the entry; the other records are still
-    released. An unreadable or malformed record, a foreign, linked or non-directory path, or an
-    incomplete removal is ``OSError``: the entry and its pointer wait for the next pass; no temp-root scan, link following or independent sweeper."""
+    """Release recorded scratch under retired DRIVE custody, including nested child layouts.
+    ``task_custody.remove_custody_trash`` passes its ``owed`` selection to every trash entry, even single-record handoffs.
+    Return visible holds with ``owner`` (record folder) and ``path``: kept outputs awaiting capture (``_capture_owed_hold``),
+    producer markers (``retention_hold``, #2708), a task still held by ``accept(task, record)`` at release, or an
+    unconfirmed container identity (``identity_hold`` keeps both the container and its markers untouched).
+    Each held task-keyed row carries its holder's ``task_id`` (TASK_ID for DRIVE, the nested layout's own otherwise);
+    seat-keyed rows omit it. The caller keeps held records while the others are released. Unreadable or malformed
+    records, foreign, linked or non-directory paths and incomplete removal raise ``OSError``: the entry and pointer
+    wait for the next pass. No temp-root scan, link following or independent sweeper."""
     from ouroboros.force_remove import force_rmtree
+    from ouroboros.session_scratch_removal import remove_nonce_container
     from ouroboros.workspace_preflight import SEAT_SCRATCH_KEY_PREFIX
 
     retained: List[Dict[str, Any]] = []
@@ -411,7 +408,8 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         record = owner / "scratch.json"
         keyed = {"task_id": task_id} if task_id and not owner.name.startswith(SEAT_SCRATCH_KEY_PREFIX) else {}
         try:
-            path = recorded_scratch(record)
+            row = _scratch_record(record)
+            path = _recorded_scratch(record, row)
         except FileNotFoundError:  # a prior pass, or a person, already removed this scratch (never the record)
             continue
         except ScratchIdentityMismatch as exc:  # ownership unproven: kept, and so is its record, never deleted
@@ -430,13 +428,13 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         if hold is not None:
             retained.append({**hold, **keyed, "owner": owner, "path": str(path)})  # another's to keep: never deleted here
             continue
-        if work_domain.is_work(path):  # a work scratch is removed by the work domain, its identity checked above
+        if row.get("schema_version") == 2:
+            remove_nonce_container(path, SCRATCH_MARKER, verify=lambda: _recorded_scratch(record, row))
+        elif work_domain.is_work(path):
             work_domain.remove_tree(path)
-            if work_domain.exists(path):
-                raise OSError(f"session scratch removal incomplete: {path}")
-            continue
-        force_rmtree(path)
-        if os.path.lexists(path):
+        else:
+            force_rmtree(path)
+        if work_domain.lexists(path):
             raise OSError(f"session scratch removal incomplete: {path}")
     for nested in _nested_drives(drive):
         retained += release_session_scratch(nested, owed=owed, task_id=_layout_task(drive, nested), accept=accept)

@@ -14,13 +14,16 @@ import uuid
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 
+from ouroboros.cancel_retry_lineage import discharged_retry_latch
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.owner_wait import governing_continuation  # re-export for admission callers
 from ouroboros.task_results import (
     STATUS_CANCELLED,
+    STATUS_CANCEL_REQUESTED,
     STATUS_FAILED,
     STATUS_REQUESTED,
     STATUS_SCHEDULED,
+    _TRULY_TERMINAL_STATUSES,
     load_task_result,
     initial_card,
     write_task_result,
@@ -386,7 +389,6 @@ def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
     delivered final or Stop, and a non-terminal result complete it; a later attempt, continuation, wake, call, Presence,
     child or any unreadable fact keeps the interrupted path."""
     from ouroboros.consciousness_authority import wake_cause
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
     from ouroboros.working_checkpoint import checkpoint_path, final_answer_registered, live_park
     from supervisor.restart_retention import _cancel_intent_active, presence_turn
 
@@ -413,8 +415,6 @@ def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
 
 def _seed_unsent(task: dict, seed: dict, stored: Optional[dict]) -> dict:
     """The D5 proof holds until the attempt it gave back launches (a launch marks or records that attempt)."""
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
-
     attempt = task.get("_attempt")
     if (not task.get("_is_direct_chat") or governing_continuation(task) or type(attempt) is not int
             or seed.get("from_attempt") != attempt - 1):
@@ -549,7 +549,6 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     if not task.get("project_id") and task.get("_project_scope_none") is not True and "_working_recovery" not in task:
         return None
     from supervisor import queue
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
     from ouroboros.working_checkpoint import final_answer_registered
 
     attempt = task.get("_attempt") or 1
@@ -561,7 +560,7 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     mark = uuid.uuid4().hex[:12]  # this commit's own: an earlier mark of the same attempt never verifies it
 
     def project(current, _incoming):
-        if (current.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
+        if (current.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED} or discharged_retry_latch(current)
                 or current.get("_owner_hold")):
             if current.get("_owner_hold"):
                 task["_owner_hold"] = current["_owner_hold"]
@@ -582,7 +581,7 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 and type(stored.get("admitted_dispatch_attempt")) is int
                 and stored["admitted_dispatch_attempt"] == attempt and stored.get("admitted_dispatch_mark") == mark
                 and stored.get("status") not in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
-                and not stored.get("_owner_hold")
+                and not (stored.get("_owner_hold") or discharged_retry_latch(stored))
                 and (source is None or not final_answer_registered(outbox, task_id)))
 
     return SimpleNamespace(project=project, verify=verify, dispatch_mark=mark)
@@ -665,15 +664,13 @@ def _working_attempt_refusal(task: dict, stored: dict, source: dict) -> str:
     A direct or carried Presence first launch stores 0 (agent), while its checkpoint
     names 1 (owner_wait). Only that unmarked, owner-bound launch uses the source's 1.
     """
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
-
     if not source:
         return "saved_work_unverified"
     if stored.get("task_id") != task.get("id") or not stored.get("status"):
         return "resume_evidence_unavailable"
     if stored.get("admission_outcome") == "never_admitted":
         return "never_admitted"
-    if stored.get("status") in _TRULY_TERMINAL_STATUSES:
+    if stored.get("status") in _TRULY_TERMINAL_STATUSES or discharged_retry_latch(stored):
         return "task_terminal"
     if stored.get("status") == STATUS_CANCEL_REQUESTED:
         return "cancel_requested"
@@ -736,7 +733,6 @@ def _exact_resume_granted(task: dict, drive_root: Any, *, existing: Optional[dic
     An unreadable pause raises, keeping the hold.
     """
     from ouroboros.budget_pause import STATE_RESUME_GRANTED
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
 
     handoff = task.get("_budget_pause_resume")
     if not isinstance(handoff, dict) or not str(handoff.get("grant_id") or ""):

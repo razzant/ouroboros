@@ -22,6 +22,7 @@ from ouroboros.review_execution import (
     review_session_route,
     run_delegated_review_session,
 )
+from tests._private_scratch import use_synthetic_temp_parent
 from tests._review_session_route_shared import (  # noqa: F401 - imported pytest fixtures
     FakeGateway,
     _owned_gateway_uses_each_test_transport,
@@ -49,7 +50,8 @@ def repo(tmp_path):
 
 
 @pytest.fixture
-def writable_engine(fake_route):  # noqa: F811
+def writable_engine(fake_route, tmp_path, monkeypatch):  # noqa: F811
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     FakeGateway.catalog_entry["accessProfilesSupported"] = ["readonly", "workspace_write", "full"]
     original = FakeGateway.__init__
 
@@ -71,6 +73,9 @@ def _invocation(**overrides):
 
 
 def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path, writable_engine):
+    from ouroboros import test_environment
+
+    assert test_environment.session_scratch_parent() == tmp_path / "temp"
     drive = tmp_path / "drive"
     source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
     facts = run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive,
@@ -79,6 +84,8 @@ def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path
     area = review_checking.seat_dir(drive, "task-1", "op-1") / "area.noindex"
     assert body["mode"] == "agent" and body["access"] == "full" and body["scope"]["root"] == str(repo)
     assert body["execution"] == {"isolation": "live", "delegated": True, "workspaceRoot": str(area)}
+    [scratch] = (tmp_path / "temp").resolve().iterdir()
+    assert str(scratch / "w") in body["instructions"]
     assert "CHECKING COPY" in body["instructions"] and source["tree"] in body["instructions"]
     assert FakeGateway.instances[-1].trust == [str(repo)]
     row = custody.invocation_record(drive, FakeGateway.instances[-1].start_keys[0])
