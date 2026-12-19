@@ -86,3 +86,31 @@ def test_peek_preserves_full_review_request_binding(tmp_path, monkeypatch):
     out = _peek_task(ctx, "mine")
     assert "artifact:interface" in out
     assert "b" * 64 in out
+
+
+def test_peek_names_an_unreadable_ledger_instead_of_an_empty_beacon_list(tmp_path, monkeypatch):
+    """A failed ledger read is a gap the beacon views report, never an empty list: the observed
+    status and the result tail stay the reads they were, and a readable ledger keeps its silence."""
+    import ouroboros.task_tree_ledger as ledger
+    from ouroboros.tools.join_ledger import _peek_task
+
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    _write_child(tmp_path, "mine", "parent1", result="owned answer")
+    ctx = _ctx(tmp_path)
+    note = "⚠️ Latest beacons unavailable: the task tree ledger could not be read"
+    assert note not in _peek_task(ctx, "mine", "summary")
+
+    def broken(*_args, **_kwargs):
+        raise OSError("ledger temporarily unreadable")
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", broken)
+    for view in ("partials", "summary"):
+        out = _peek_task(ctx, "mine", view)
+        assert out.count(note) == 1, out
+        assert "Task mine [" in out, "the observed status is not lost"
+    summary = _peek_task(ctx, "mine", "summary")
+    assert "owned answer" in summary, "the result tail is not lost"
+    # A view claiming no beacons says nothing about them; a ledger that reads says nothing either.
+    assert note not in _peek_task(ctx, "mine", "tail")
+    monkeypatch.setattr(ledger, "tree_ledger_rows", lambda *_a, **_k: [])
+    assert note not in _peek_task(ctx, "mine", "summary")

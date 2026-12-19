@@ -33,13 +33,13 @@ import zipfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import append_published_text, completed_local_read
+from ouroboros.tools.tool_result import ToolResult, append_published_text, completed_local_read
 from ouroboros.tool_access_paths import entry_path
 from ouroboros.task_results import cancellation_blocks_child_result, load_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.tools.join_ledger import (
-    _cancelled_result_facts, _cancelled_result_note, _cancelled_result_refusal, _child_result_sha256,
-    _record_child_result_disposition,
+    _cancelled_result_facts, _cancelled_result_note, _cancelled_result_refusal,
+    _child_disposition_outcome, _child_result_sha256,
 )
 from ouroboros.workspace_file_outputs import (
     file_output_states, file_return_sources, prepare_file_outputs, verify_file_outputs,
@@ -94,14 +94,15 @@ def _record_integration_disposition(
             retained = ("a later Continue successor can read the retained verdict artifact above"
                         if verdict else "the verdict artifact was not written either; no retained decision "
                         "has been confirmed")
-            return ("\n⚠️ INTEGRATE_DISPOSITION_FAILED: this decision's custody record did not land or cannot "
+            return (f"{gap}\n⚠️ INTEGRATE_DISPOSITION_FAILED: this decision's custody record did not land or cannot "
                     f"be read, so acceptance evidence omits it; {retained}.")
         return (f"{gap}\nDecided as the owner-Continue successor of {lineage['original_parent_task_id']}: "
                 "the verdict is the decision record; that task's tree ledger is unchanged.")
-    recorded = _record_child_result_disposition(ctx, {
+    outcome = _child_disposition_outcome(ctx, {
         "type": "child_result_disposition", "child_task_id": child_task_id,
         "disposition": disposition, "child_result_sha256": result_sha,
     }, reason)
+    recorded = outcome.text if isinstance(outcome, ToolResult) else outcome
     if recorded.startswith("OK:"):
         return gap
     return f"{gap}\n⚠️ INTEGRATE_DISPOSITION_FAILED: {recorded}"
@@ -1015,6 +1016,8 @@ def _continued_lineage(
           or str(current.get("artifact_status") or "") in ARTIFACT_NONTERMINAL_STATUSES
           or task_has_live_queue_ownership(drive, child_task_id)):
         problem = f"it is not provably finished (status {status or 'unknown'!r}; a worker may still own it)"
+    elif current.get("child_result_disposition_read_status") == "unavailable":
+        problem = f"the task-tree disposition for this exact result could not be read from {child_parent}'s ledger"
     elif (decided := _current_child_result_disposition(current)) in ("integrated", "irrelevant"):
         problem = f"{child_parent} already marked this exact result {decided}; inspect the target instead"
     else:

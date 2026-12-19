@@ -430,11 +430,7 @@ _TREE_MIRROR_KINDS = {
 
 
 def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: str = "") -> None:
-    """F2 (v6.39): mirror the EPHEMERAL task-tree ledger's durable-worthy swarm coordination
-    (attention beacons blocker/question/interface_contract + interface contracts) into the
-    DURABLE project journal, so a swarm's decisions/blockers survive the tree's GC. Call once
-    on the swarm ROOT's terminal (not per sibling) to avoid re-mirroring the same rows.
-    Fail-soft and bounded (each row goes through the same per-row journal contract)."""
+    """At root completion, preserve attention beacons and contracts before ledger retirement."""
     pid = sanitize_project_id(project_id)
     rid = str(root_id or "").strip()
     if not pid or not rid:
@@ -443,7 +439,9 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
         from ouroboros.task_tree_ledger import tree_ledger_rows
         rows = tree_ledger_rows(rid)
     except Exception:
-        log.debug("mirror_tree_coordination_to_journal read failed", exc_info=True)
+        log.debug("Swarm mirror could not read ledger", exc_info=True)
+        append_journal_milestone(pid, "note", f"[swarm mirror gap] ({rid}): the coordination ledger "
+                                 "could not be read at root completion; entries were not mirrored.", task_id=task_id)
         return
     for r in rows:
         kind = str(r.get("kind") or "").strip().lower()

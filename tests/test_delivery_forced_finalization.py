@@ -1440,6 +1440,119 @@ def test_forced_round_limit_resolves_explicit_answer_request(tmp_path, monkeypat
     assert usage["reason_code"] == "round_limit"
 
 
+@pytest.mark.parametrize("choice", ["hash_recovered", "hash_recovered_ack", "hash_recovered_same_nomination",
+                                   "hash_complete_ack", "hash_unchanged", "literal", "author_stop", "owner_stop"])
+def test_forced_door_compares_a_retained_selector_against_the_final_child_sample(tmp_path, monkeypatch, choice):
+    from ouroboros import task_tree_ledger
+    from ouroboros.finalization_timing import finalization_pass_active
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    repeat_nomination = choice == "hash_recovered_same_nomination"
+    if repeat_nomination:
+        trace["tool_calls"] = [{"tool": "read_file", "status": "ok", "result": text} for text in ("First", "Second")]
+        registry._ctx._delivery_material_tool_indices = (0, 1)
+        registry._ctx._delivery_effective_criteria = "Include both observations."
+    _write_child(tmp_path)
+    _write_confirmed_disposition(tmp_path, disposition="integrated", rationale="Read it.")
+    read, real_current = task_tree_ledger.child_result_disposition_row, loop._current_delivery_candidate
+    replied, recovered = False, choice == "hash_complete_ack"
+    early, final_reads = [], []
+
+    def ledger(*args, **kwargs):
+        if args[2] == "child1":
+            if replied and finalization_pass_active():
+                final_reads.append(recovered)
+            if not recovered:
+                raise OSError("temporary decision gap")
+        return read(*args, **kwargs)
+
+    def current(*args, **kwargs):
+        nonlocal recovered
+        scoped = finalization_pass_active()
+        if replied and early and scoped and choice != "hash_unchanged":
+            recovered = True  # after parsing the selection, before the actual publication pass samples children
+        candidate = real_current(*args, **kwargs)
+        if replied and not scoped and not early:
+            early.append(candidate)
+        return candidate
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", ledger)
+    monkeypatch.setattr(loop, "_current_delivery_candidate", current)
+    monkeypatch.setattr("ouroboros.tools.control_runtime._confirmed_handoff", lambda _ctx, work: work == "linked-work")
+    dispatched = []
+    monkeypatch.setattr("ouroboros.tools.control_runtime.commit_forced_work_replies",
+                        lambda *_args: dispatched.append(True))
+    old = loop._replace_delivery_candidate(registry, ctx, trace, "Retained body.", control="candidate")
+    original = old.revision, old.evidence_revision, old.evidence_fingerprint, dict(old.acceptance_binding)
+    recovered = False  # acknowledgement cases prepare the final prompt during a gap
+    args = {"action": "finish", "summary": "The forced author chose this.", "fold_read": True,
+            "relay_replies": {"test-relay": "A synthetic reply."}}
+    if choice == "literal":
+        args["answer"] = old.full_text  # same words, newly authored, different semantics from selecting a hash
+    else:
+        args["answer_sha256"] = old.content_sha256
+    if choice == "author_stop":
+        args.update(action="stop", rationale="More is owed.")
+    else:
+        args["about_work"] = "linked-work"
+
+    def forced_model(_llm, messages, *_args, **_kwargs):
+        nonlocal replied, recovered
+        assert not replied, "no repeat or repair request"
+        replied = True
+        if repeat_nomination or choice in {"hash_recovered_ack", "hash_complete_ack"}:
+            source = registry._ctx._acceptance_observation["owner_source_sha256"]
+            assert source in str(messages) and "children_disposition_unavailable=1" in str(messages)
+            subject = args["acceptance_subject"] = {"owner_source_sha256": source}
+            if repeat_nomination:
+                assert old.evidence_fingerprint.startswith("partial:")
+                subject.update(effective_criteria=old.effective_criteria, material_tool_indices=[1, 0, 1])
+            recovered = True  # before even the source acknowledgement can take its sample
+        if choice == "owner_stop":
+            write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, ctx.task_id, kind=KIND_FINALIZE_NOW)
+        return {"role": "assistant", "content": json.dumps(args)}, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
+    text, usage, returned = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="Fallback.",
+                                                     reason_code="round_limit")
+    # A literal has its own dispatch. A hash needs complete matching material for its keyed reply.
+    assert dispatched == ([True] if choice in {"hash_complete_ack", "literal"} else [])
+    assert early == ([None] if repeat_nomination or choice == "hash_recovered_ack" else [old])
+    if "acceptance_subject" in args:
+        assert returned["forced_acceptance_subject"] == {"applied": True, "reason": ""}
+        assert registry._ctx._acceptance_ack_source_sha256 == args["acceptance_subject"]["owner_source_sha256"]
+    if choice == "owner_stop":
+        assert usage["reason_code"] == "owner_requested_finalization" and registry._ctx._skip_post_task_synthesis
+    else:
+        assert text == old.full_text and final_reads == [choice != "hash_unchanged"]
+    if choice in {"hash_complete_ack", "hash_unchanged", "literal"}:
+        assert returned["forced_completion_request"]["status"] == "selected"
+        assert usage["wake_summary"] == args["summary"] and usage["fold_read"] is True
+        assert usage["about_work_task_id"] == "linked-work"
+        if choice == "hash_complete_ack":
+            assert returned["delivery_candidate"]["evidence_current"] is True
+            assert old.evidence_revision == original[1]
+        elif choice == "literal":
+            assert returned["delivery_candidate"]["evidence_current"] is True
+            assert registry._ctx._delivery_candidate.evidence_revision > old.evidence_revision
+        else:
+            assert not returned["delivery_candidate"]["subject_sha256"]
+            assert "could not verify child result decisions" in usage["terminal_host_notice"]
+    else:
+        assert (old.revision, old.evidence_revision, old.evidence_fingerprint, old.acceptance_binding) == original
+        assert returned["forced_completion_request"]["reason"] == "stale_evidence"
+        assert "task_completion" not in returned
+        assert not {"wake_summary", "fold_read", "about_work_task_id", "wake_silent"} & usage.keys()
+        if choice != "owner_stop":
+            assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+            assert "could not verify child result decisions" not in usage["terminal_host_notice"]
+            assert returned["delivery_candidate"]["evidence_fingerprint"] == old.evidence_fingerprint
+            assert returned["delivery_candidate"]["acceptance_binding"]["stale_evidence"] is True
+            assert not returned["forced_finalization"]["evidence_current"]
+
+
 def test_forced_finalization_resolves_explicit_retained_selector(tmp_path, monkeypatch):
     loop, registry, limit_ctx, trace = _forced_test_context(tmp_path)
     candidate = _arm_latch_with_candidate(loop, registry, limit_ctx, trace)

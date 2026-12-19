@@ -1043,14 +1043,9 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     deferred_child_count = int(disposition_projection.get("deferred_count") or 0)
     degraded_reason = str(delivery_candidate.get("degraded_reason") or "")
     deferred_child_suffix = bool(deferred_child_count and degraded_reason == "host_child_status_suffix")
-    forced_best_effort_with_deferred_child = bool(
-        deferred_child_count
-        # provider_unavailable left the best-effort set (2026-08-10 saga:
-        # a provider-killed task is failed, not best-effort), but a forced
-        # provider rail must still not erase the more specific
-        # deferred-child objective below.
-        and (degraded_reason in BEST_EFFORT_REASON_CODES or degraded_reason == "provider_unavailable")
-    )
+    # A provider-killed task can fail execution while the known deferral still limits the objective.
+    forced_best_effort_with_deferred_child = deferred_child_count and (
+        degraded_reason in BEST_EFFORT_REASON_CODES or degraded_reason == "provider_unavailable")
     verification_failures: List[Dict[str, Any]] = []
     for event in llm_trace.get("verification_events") or []:
         if not isinstance(event, dict):
@@ -1149,6 +1144,8 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     if usage_reason in ACCEPTANCE_BYPASS_REASON_BY_RAIL:  # a rail ended the task before its delivery's review step
         review.update(trigger="forced_rail", rail=usage_reason)
     _merge_objective_warning(objective := _objective_axis(review), _outcome_receipts.required_not_sent(review))
+    if disposition_projection.get("unavailable"):
+        _merge_objective_warning(objective, "child_dispositions_unavailable")
     # The planning gate holds or releases the final answer; it names no objective of its
     # own (plans have no cycle cap, no quorum and no author stop: the stop path is the
     # task's). Its open objections and pending asks ride ``execution.plan_review`` below.
@@ -1265,6 +1262,8 @@ def collect_trace_refs(usage: Dict[str, Any], llm_trace: Dict[str, Any]) -> Dict
     for key in ("timeout_repeat", "output_recovery", "forced_finalization", "forced_completion_request"):
         if isinstance(llm_trace.get(key), dict):
             refs[key] = copy.deepcopy(llm_trace[key])
+    if unavailable := _trace_mapping(llm_trace, "child_result_dispositions").get("unavailable"):
+        refs["child_result_dispositions"] = {"unavailable": copy.deepcopy(unavailable)}
     llm_refs = [
         {key: item.get(key) for key in (
             "llm_call_id", "execution_id", "round_id", "round", "request_ref",

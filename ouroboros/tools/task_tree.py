@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import completed_local_read
+from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 
 
 def tree_root_id(ctx: ToolContext) -> str:
@@ -71,17 +71,18 @@ def _tree_read(
     rid = tree_root_id(ctx)
     if not rid:
         return "⚠️ TOOL_ARG_ERROR (tree_read): no task-tree scope."
-    page = tree_ledger_page(
-        rid,
-        limit=limit,
-        offset=offset,
-        snapshot=snapshot,
-        data_root=canonical_data_root(ctx),
-    )
+    data_root = canonical_data_root(ctx)
+    try:
+        page = tree_ledger_page(rid, limit=limit, offset=offset, snapshot=snapshot, data_root=data_root)
+    except OSError:
+        return _publish_tool_result(ctx, ToolResult(
+            status="error", code="TOOL_ERROR",
+            text="⚠️ TOOL_ERROR (tree_read): the task-tree ledger could not be read. Retry tree_read.",
+        ))
     if not page:
         return f"(task-tree coordination ledger [{rid}] is empty)"
     if page.startswith("TREE_READ_SNAPSHOT_CHANGED"):
-        return page
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text=page))
     return f"## Task-tree coordination ledger ({rid})\n\n{page}"
 
 

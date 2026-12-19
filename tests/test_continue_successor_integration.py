@@ -519,6 +519,79 @@ def test_unreadable_decision_records_refuse_and_an_unlanded_decision_is_disclose
     assert verdict(world, successor, "shared")["custody_row_write_failed"] is True
 
 
+def test_successor_refuses_unreadable_tree_disposition_even_without_a_custody_verdict(world, monkeypatch):
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools import subagent_integration as integration
+
+    interrupted_root(world.data)
+    copy_child(world)
+    pred = successor_ctx(world, task_id="pred")
+    assert _record_current_child_result_disposition(pred, "child", "irrelevant", "independent decision").startswith("OK:")
+    assert not dispositions(world, "pred")
+    successor = continue_from(world.data)
+    before = load_effective_task_result(world.data, "child")
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("fixture: task-tree read interrupted")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ledger, "tree_ledger_rows", unavailable)
+        effective = load_effective_task_result(world.data, "child")
+        assert effective["child_result_disposition_read_status"] == "unavailable"
+        assert "child_result_disposition" not in effective and "child_result_disposition_source" not in effective
+        assert _child_result_sha256(effective) == _child_result_sha256(before)
+        patched.setattr(integration, "_apply_to_parent_repo", lambda *a, **k: pytest.fail("apply was attempted"))
+        for decision in ("apply", "reject"):
+            out = invoke(successor_ctx(world), task_id="child", decision=decision)
+            assert "INTEGRATE_LINEAGE_FORBIDDEN" in out and "task-tree disposition" in out, out
+
+    assert (world.project / "a.txt").read_bytes() == b"base\n"
+    assert not (task_artifact_dir_path(world.data, successor) / "subagent_patch_verdict_child.json").exists()
+    assert "already marked this exact result irrelevant" in invoke(successor_ctx(world), task_id="child")
+
+
+@pytest.mark.parametrize("after_append", [False, True])
+def test_parent_apply_receipt_survives_disposition_read_error(world, monkeypatch, after_append):
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools import join_ledger
+    from ouroboros.tools import subagent_integration as integration
+
+    interrupted_root(world.data)
+    copy_child(world)
+    rows, append = ledger.tree_ledger_rows, join_ledger.tree_ledger_append
+    applies, appends = [], []
+
+    def apply_once(*_args, **_kwargs):
+        applies.append(True)
+        return {"proc": SimpleNamespace(returncode=0), "transfer_reached": True}
+
+    def append_once(*args, **kwargs):
+        appends.append(kwargs["payload"])
+        return append(*args, **kwargs)
+
+    def interrupted(*args, **kwargs):
+        if applies and (appends or not after_append):
+            raise OSError("fixture: task-tree read interrupted")
+        return rows(*args, **kwargs)
+
+    ctx = successor_ctx(world, task_id="pred")
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+    with monkeypatch.context() as patched:
+        patched.setattr(integration, "_locked_apply", apply_once)
+        patched.setattr(join_ledger, "tree_ledger_append", append_once)
+        patched.setattr(ledger, "tree_ledger_rows", interrupted)
+        result = registry.execute_result("integrate_subagent_patch", {"task_id": "child", "reason": "use it"})
+
+    assert result.status == "ok" and result.text.startswith("✅ Integrated subagent patch from child"), result
+    assert "INTEGRATE_DISPOSITION_FAILED" in result.text, result
+    assert ("remains unconfirmed" if after_append else "no decision append was attempted") in result.text
+    assert verdict(world, "pred", "child")["outcome"] == "applied"
+    assert len(applies) == 1 and len(appends) == int(after_append)
+    assert len(rows("pred", data_root=world.data)) == int(after_append)
+    assert (world.project / "a.txt").read_bytes() == b"base\n"  # The effect boundary was a test double.
+
+
 def test_a_decision_whose_custody_row_never_landed_still_stands(world, monkeypatch):
     interrupted_root(world.data)
     shared_child(world, repo(world.tmp / "shared", {"a.txt": b"base\n"}))

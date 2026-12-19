@@ -150,11 +150,10 @@ def _child_drive_candidates(result: Dict[str, Any]) -> List[pathlib.Path]:
     return child_drive_candidates(result)
 
 
-# Legacy mirrored disposition/sha fields stripped from every effective read; the
-# typed task-tree ledger row is the sole disposition authority (re-projected below
-# only on full `materialize_artifacts=True` reads).
+# Strip carried values; only full reads project the current ledger observation.
 _CHILD_DISPOSITION_FIELDS = (
     "child_result_disposition",
+    "child_result_disposition_read_status",
     "child_result_disposition_sha256",
     "child_result_disposition_reason",
     "child_result_disposition_source",
@@ -169,12 +168,7 @@ def _project_child_result_disposition(
     drive_root: pathlib.Path,
     result: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Derive the current exact-hash disposition from the task-tree ledger.
-
-    The raw task result is never a disposition authority. Legacy mirrored fields
-    are removed from the effective read before the sole typed decision row is
-    projected for existing consumers.
-    """
+    """Derive exact-hash disposition or a read gap without trusting stored result fields."""
 
     projected = dict(result)
     for field in _CHILD_DISPOSITION_FIELDS:
@@ -197,15 +191,15 @@ def _project_child_result_disposition(
             semantic_hash,
             data_root=pathlib.Path(drive_root),
         )
-        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
-        if not payload:
-            return projected
-        projected.update(
-            child_result_disposition=str(payload.get("disposition") or ""),
-            child_result_disposition_sha256=semantic_hash,
-            child_result_disposition_reason=str(row.get("text") or ""),
-            child_result_disposition_source="task_tree_ledger",
-        )
+        if payload := row.get("payload"):
+            projected.update(
+                child_result_disposition=payload["disposition"],
+                child_result_disposition_sha256=semantic_hash,
+                child_result_disposition_reason=str(row.get("text") or ""),
+                child_result_disposition_source="task_tree_ledger",
+            )
+    except OSError:
+        projected["child_result_disposition_read_status"] = "unavailable"
     except Exception:
         return projected
     return projected

@@ -925,29 +925,56 @@ def test_a_wake_names_the_resume_that_woke_it_and_only_for_a_control_wake(by, ou
     assert f"were woken by {woken}" in text, text
 
 
-def test_a_wake_before_the_first_result_says_the_queue_holds_the_child(tmp_path):
+def test_a_wake_before_the_first_result_says_the_queue_holds_the_child(tmp_path, monkeypatch):
+    from ouroboros import task_status
     from ouroboros.native_task_wait import deliver_owed
+    from ouroboros.tools import join_ledger
     from ouroboros.tools.control_task_results import _wait_for_task, _wait_for_tasks
+    from supervisor import state
 
     _child(tmp_path, "parent", parent="")
     _child(tmp_path, "kid-a")
-    _queue(tmp_path, {"id": "queued", "parent_task_id": "parent", "root_task_id": "parent"})
+    _queue(tmp_path, {"id": "queued", "parent_task_id": "parent", "root_task_id": "parent",
+                      "accounted_upper_bound_usd": 9, "cost_final": True, "child_result_sha256": "0" * 64})
+    compute_sha, reconstruct = join_ledger._child_result_sha256, state.reconstruct_task_cost
+    load_result = task_status.load_effective_task_result
+
+    def load_status(root, task_id, **kwargs):
+        if task_id == "queued":
+            assert kwargs.get("materialize_artifacts") is False, "only the status observation may check for a row"
+        return load_result(root, task_id, **kwargs)
+
+    def result_sha(row):
+        assert (row.get("task_id") or row.get("id")) != "queued", "the queue has no result to fingerprint"
+        return compute_sha(row)
+
+    def reconstruct_cost(task_id, *args, **kwargs):
+        assert task_id != "queued", "a queue-only projection should not reconstruct usage"
+        return reconstruct(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(join_ledger, "_child_result_sha256", result_sha)
+    monkeypatch.setattr(state, "reconstruct_task_cost", reconstruct_cost)
+    monkeypatch.setattr(task_status, "load_effective_task_result", load_status)
     ctx = _ctx(tmp_path)
     assert json.loads(_wait_for_tasks(ctx, ["kid-a", "queued"], sleep_mode="warm"))["reason"] == "sleep_armed"
     messages = _woken(ctx, lambda: _mail(tmp_path, "parent", "status?", sender="peer"))
     assert deliver_owed(_limit(ctx, messages)) is True
     (notice,) = _notices(messages)
     facts = {row["task_id"]: row for row in _header(notice)["children"]}
-    assert facts["queued"] == {"task_id": "queued", "status": "scheduled", "pre_first_result": True}
+    expected = {"task_id": "queued", "status": "scheduled", "pre_first_result": True,
+                "accounted_upper_bound_usd": None, "cost_final": False}
+    assert facts["queued"] == expected and facts["queued"]["cost_final"] is False
     assert facts["kid-a"]["status"] == "running"
     payload = json.loads(notice.split("[BEGIN_TASK_WAIT_OUTPUT]\n", 1)[1].rsplit("\n[END_TASK_WAIT_OUTPUT]", 1)[0])
-    assert payload["all_terminal"] is False and payload["tasks"]["queued"]["status"] == "scheduled"
-    assert payload["tasks"]["queued"]["pre_first_result"] is True and payload["live_child_status"]["queued"] == "scheduled"
+    queued = {**expected, "note": "The queue holds this task; it has no result record yet."}
+    assert payload["all_terminal"] is False and payload["live_child_status"]["queued"] == "scheduled"
+    assert payload["tasks"]["queued"] == queued and payload["tasks"]["queued"]["cost_final"] is False
     # The same child through the single wait, answered at the call by the mail still unread.
     text = _wait_for_task(_ctx(tmp_path), "queued", sleep_mode="warm")
     lead, _end = json.JSONDecoder().raw_decode(text)
     assert lead["woke_by"] == "mail:peer" and "Task wait returned before terminal" in text
-    assert '"pre_first_result": true' in text and "unknown or not yet registered" not in text
+    immediate = json.loads(text.rsplit("\n\n", 1)[-1])
+    assert immediate == queued and immediate["cost_final"] is False
 
 
 def test_a_named_successor_with_no_record_is_never_a_sleep_on_nothing(tmp_path):

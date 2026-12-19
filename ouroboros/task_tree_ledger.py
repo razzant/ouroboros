@@ -15,18 +15,21 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
+import stat
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any, Dict, List
+from typing import Any, BinaryIO, Dict, List
+from uuid import uuid4
 
 from ouroboros.config import DATA_DIR
 from ouroboros.task_results import validate_task_id
 from ouroboros.utils import (
     append_jsonl,
-    iter_jsonl_objects,
-    jsonl_generation_signature,
+    file_identity,
     utc_now_iso,
 )
 
@@ -70,8 +73,23 @@ _MAX_TEXT_CHARS = 4000
 # Bound runaway growth — this is a coordination ledger, not a bulk-data store.
 _MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _MAX_EVIDENCE_REF_CHARS = 1000
-_ROWS_CACHE: OrderedDict = OrderedDict()
+_MAX_CACHE_BYTES = 8 * 1024 * 1024
 _ROWS_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _LedgerRead:
+    rows: List[Dict[str, Any]]
+    gaps: Counter[str]
+    size: int
+    first_line_sha256: str
+
+
+_ROWS_CACHE: OrderedDict[pathlib.Path, tuple[tuple, _LedgerRead]] = OrderedDict()
+
+
+class _LedgerMoved(OSError):
+    """Neither attempt read a stable generation of the ledger."""
 
 
 def normalize_review_request_payload(payload: Any) -> Dict[str, str] | None:
@@ -386,43 +404,101 @@ def record_subscription_window_exhausted(
         return False
 
 
+def _scan_ledger(handle: BinaryIO, expected_size: int) -> _LedgerRead:
+    """Read physical LF-delimited rows to EOF or the first evidence of growth."""
+    rows: List[Dict[str, Any]] = []
+    gaps: Counter[str] = Counter()
+    size = 0
+    first_line = ""
+    for raw in handle:
+        size += len(raw)
+        if size > expected_size:
+            break  # the caller must retry or report an unavailable generation
+        valid_utf8 = True
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            gaps["unreadable_bytes"] += 1
+            valid_utf8 = False
+            line = "" if first_line else raw.decode("utf-8", errors="replace")
+        if not first_line:
+            # v1 used a separate universal-newline reader with errors="replace".
+            first_line = next(filter(None, map(str.strip, line.split("\r"))), "")
+        if not valid_utf8 or not (line := line.strip()):
+            continue
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            gaps["malformed_jsonl"] += 1
+            continue
+        if isinstance(entry, dict):
+            rows.append(entry)
+        else:
+            gaps["invalid_jsonl_row"] += 1
+    return _LedgerRead(rows, gaps, size, sha256(first_line.encode("utf-8")).hexdigest())
+
+
+def _read_ledger(path: pathlib.Path, *, cache: bool = False) -> _LedgerRead | None:
+    """Only initial absence reads empty. Cache callers hold _ROWS_LOCK; views read live."""
+    try:
+        observed = path.stat()
+    except OSError as exc:
+        if cache:
+            _ROWS_CACHE.pop(path, None)
+        if isinstance(exc, FileNotFoundError):
+            return None
+        raise
+    for _ in range(2):
+        if not stat.S_ISREG(observed.st_mode):  # a pipe in place of a ledger could block open
+            raise OSError("task-tree ledger is not a regular file")
+        identity = file_identity(observed)
+        if cache:
+            held = _ROWS_CACHE.get(path)
+            if held is not None and held[0] == identity:
+                _ROWS_CACHE.move_to_end(path)
+                return held[1]
+            _ROWS_CACHE.pop(path, None)
+        with path.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            capture = _scan_ledger(handle, opened.st_size) if file_identity(opened) == identity else None
+        observed = path.stat()  # after close; even FileNotFoundError here means unavailable
+        if capture is None or file_identity(observed) != identity:
+            continue
+        if capture.size != observed.st_size:
+            raise OSError("task-tree ledger byte count did not match its observed size")
+        if cache and capture.size <= _MAX_CACHE_BYTES:
+            _ROWS_CACHE[path] = (identity, capture)
+            while len(_ROWS_CACHE) > 32 or sum(held.size for _, held in _ROWS_CACHE.values()) > _MAX_CACHE_BYTES:
+                _ROWS_CACHE.popitem(last=False)
+        return capture
+    raise _LedgerMoved("task-tree ledger changed while being read")
+
+
 def tree_ledger_rows(
     root_id: str,
     *,
     data_root: pathlib.Path | None = None,
     strict: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Read-only rows cached by (path, st_size, st_mtime_ns): an unchanged file costs one stat.
+    """Read-only rows cached by path and file identity: an unchanged file costs one stat.
 
     Physical cache bounds: 32 ledgers and 8 MiB of source bytes in total.
     Larger ledgers are still read whole, but not retained. An append invalidates the cached generation.
-    Reads are fail-soft; ``strict`` raises instead for a malformed root id, an unreadable file or a line
-    that is no JSON object (an absent ledger still has no rows).
+    An I/O failure raises in either mode. ``strict`` also raises on a malformed root id or row.
     """
     try:
-        path = tree_ledger_path(root_id, data_root=data_root)  # raises on malformed root_id
-        stat = path.stat()
-    except (ValueError, OSError) as exc:
-        if strict and not isinstance(exc, FileNotFoundError):
+        path = tree_ledger_path(root_id, data_root=data_root)
+    except ValueError:
+        if strict:
             raise
-        return []  # a bad/unknown scope simply has no rows
-    identity = (stat.st_size, stat.st_mtime_ns)
+        return []
     with _ROWS_LOCK:
-        cached = _ROWS_CACHE.get(path)
-        if cached is not None and cached[0] == identity:
-            _ROWS_CACHE.move_to_end(path)
-            rows, gaps = cached[1], cached[2]
-        else:
-            gaps = set()
-            rows = [r for r in iter_jsonl_objects(path, gap_reasons=gaps) if isinstance(r, dict)]
-            _ROWS_CACHE.pop(path, None)
-            if stat.st_size <= 8 * 1024 * 1024:
-                _ROWS_CACHE[path] = (identity, rows, gaps)
-                while len(_ROWS_CACHE) > 32 or sum(value[0][0] for value in _ROWS_CACHE.values()) > 8 * 1024 * 1024:
-                    _ROWS_CACHE.popitem(last=False)
-    if strict and gaps:
-        raise ValueError(f"task-tree ledger {path} holds lines that cannot be read: {sorted(gaps)}")
-    return rows
+        capture = _read_ledger(path, cache=True)
+    if capture is None:
+        return []
+    if strict and capture.gaps:
+        raise ValueError(f"task-tree ledger {path} holds lines that cannot be read: {sorted(capture.gaps)}")
+    return capture.rows
 
 
 def tree_ledger_row_id(row: Dict[str, Any]) -> str:
@@ -495,46 +571,16 @@ def _tree_ledger_snapshot_rows(
     root_id: str,
     *,
     data_root: pathlib.Path | None = None,
-) -> tuple[List[Dict[str, Any]], str, bool, int]:
+) -> tuple[List[Dict[str, Any]], str, int]:
     try:
         path = tree_ledger_path(root_id, data_root=data_root)
     except ValueError:
-        return [], "", True, 0
-    if not path.is_file():
-        return [], "", True, 0
-    rows: List[Dict[str, Any]] = []
-    snapshot = ""
-    unreadable = 0
-    for _attempt in range(2):
-        before = jsonl_generation_signature(path)
-        rows = []
-        unreadable = 0
-        try:
-            with path.open("rb") as handle:
-                for raw in handle:
-                    try:
-                        line = raw.decode("utf-8").strip()
-                    except UnicodeDecodeError:
-                        unreadable += 1
-                        continue
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except (json.JSONDecodeError, ValueError):
-                        unreadable += 1
-                        continue
-                    if not isinstance(entry, dict):
-                        unreadable += 1
-                        continue
-                    rows.append(entry)
-        except OSError:
-            unreadable += 1
-        after = jsonl_generation_signature(path)
-        snapshot = _tree_ledger_snapshot(after, root_id)
-        if before and before == after:
-            return rows, snapshot, True, unreadable
-    return rows, snapshot, False, unreadable
+        return [], "", 0
+    capture = _read_ledger(path)
+    if capture is None:
+        return [], "", 0
+    source = {"first_line_sha256": capture.first_line_sha256, "size": capture.size}
+    return capture.rows, _tree_ledger_snapshot(source, root_id), sum(capture.gaps.values())
 
 
 def _format_tree_ledger_row(row: Dict[str, Any]) -> str:
@@ -572,22 +618,22 @@ def tree_ledger_page(
     snapshot: str = "",
     data_root: pathlib.Path | None = None,
 ) -> str:
-    rows, current_snapshot, stable, unreadable = _tree_ledger_snapshot_rows(
-        root_id, data_root=data_root,
-    )
-    if not rows and not current_snapshot:
+    """Render a complete page or stale-cursor notice. Whole-file I/O failures raise."""
+    try:
+        rows, current_snapshot, unreadable = _tree_ledger_snapshot_rows(root_id, data_root=data_root)
+    except _LedgerMoved:
+        return (
+            "TREE_READ_SNAPSHOT_CHANGED_DURING_READ: the task-tree ledger changed "
+            "while the page was captured; no mixed page was returned; retry with "
+            "offset=0 and no snapshot."
+        )
+    if not current_snapshot:
         if str(snapshot or "").strip():
             return (
                 "TREE_READ_SNAPSHOT_CHANGED: the task-tree ledger source is no longer "
                 "available; no mixed page was returned; restart with offset=0 and no snapshot."
             )
         return ""
-    if not stable:
-        return (
-            "TREE_READ_SNAPSHOT_CHANGED_DURING_READ: the task-tree ledger changed "
-            "while the page was captured; no mixed page was returned; retry with "
-            "offset=0 and no snapshot."
-        )
     requested_snapshot = str(snapshot or "").strip().lower()
     if requested_snapshot and requested_snapshot != current_snapshot:
         return (
@@ -617,7 +663,7 @@ def tree_ledger_page(
     if unreadable:
         lines.append(
             f"TREE_READ_GAP: coverage is partial; {unreadable} non-empty physical "
-            "row(s) were malformed or non-object JSON. Valid rows remain pageable."
+            "row(s) could not be read as UTF-8 JSON objects. Valid rows remain pageable."
         )
     if remaining:
         lines.append(
@@ -648,9 +694,11 @@ def tree_ledger_tail(
     """``tree_ledger_tail_digest`` entry by entry, after what it says of the rest, and, from the same read, the identity
     of each delegation constraint admission enforces now (open and not advisory, as ``effective_delegation_budget``
     reads them), however old: what of the tree binds its works (``start_lease.stated_authority``)."""
-    rows, snapshot, stable, unreadable = _tree_ledger_snapshot_rows(
-        root_id, data_root=data_root,
-    )
+    try:
+        rows, snapshot, unreadable = _tree_ledger_snapshot_rows(root_id, data_root=data_root)
+    except OSError:
+        # An unknown hold cannot match another capture's authority, even if it also failed.
+        return (("- ⚠ task-tree ledger unavailable; retry with tree_read",), (f"unread:{uuid4().hex}",))
     binds = tuple(sorted(tree_ledger_row_id(row) for row in _open_constraints(rows)
                          if not (row.get("payload") if isinstance(row.get("payload"), dict) else {}).get("advisory")))
     if not rows and not unreadable:
@@ -665,17 +713,11 @@ def tree_ledger_tail(
             "inspect valid rows with tree_read"
         )
     if omitted:
-        if stable:
-            lines.append(
-                f"- …[{omitted} earlier ledger entries; source=tree_read; next="
-                f"tree_read(limit={page_size}, offset={len(take)}, "
-                f"snapshot='{snapshot}') ]"
-            )
-        else:
-            lines.append(
-                f"- …[{omitted} observed earlier ledger entries; ledger changed during "
-                f"capture; restart with tree_read(limit={page_size})]"
-            )
+        lines.append(
+            f"- …[{omitted} earlier ledger entries; source=tree_read; next="
+            f"tree_read(limit={page_size}, offset={len(take)}, "
+            f"snapshot='{snapshot}') ]"
+        )
     return (*lines, *map(_format_tree_ledger_row, take)), binds
 
 
@@ -722,7 +764,7 @@ def open_delegation_constraints(root_id: str) -> List[Dict[str, Any]]:
 
     New decisions address the emitter as well as the constraint ID. Historical
     decisions addressed every earlier constraint with that ID in the tree. Ignore
-    malformed records so an unreadable coordination hint cannot block admission.
+    individual malformed rows; an unavailable ledger raises OSError.
     """
 
     return _open_constraints(tree_ledger_rows(root_id))

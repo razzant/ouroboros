@@ -805,6 +805,7 @@ TASK_CAUSE_PHRASES = {
     # limitation of the answer rather than the thing that ended the task.
     "terminal_plan_review_open": "The plan review was still open when this answer was delivered",
     "child_results_deferred": "Some sub-task results were deferred instead of being folded into this answer",
+    "child_dispositions_unavailable": "Some decisions about sub-task results could not be read.",
     "tool_failure": "A tool this task used failed and nothing recovered it",
     "receipt_absent": "No confirmed check run or result review examined the latest result; other checks may have run.",
     "verification_red_unreconciled": "A check did not pass and no later run recorded as the same check passed; this record does not say whether other checks passed after it.",
@@ -1308,12 +1309,11 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     warnings = list(objective.get("warnings") or []) if isinstance(objective.get("warnings"), list) else []
     warnings.append(objective.get("warning") or "")
     from ouroboros.project_completion_facts import FINISH_DELIVERY, finish_cause
-    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted", *FINISH_DELIVERY}
+    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted",
+                *FINISH_DELIVERY, *(DETAIL_ONLY_WARNINGS if not include_review_details else ())}
     context = [f"Earlier recorded stop: {_cause_phrase(earlier, undescribed)}"] if isinstance(earlier, str) and earlier else []
     if phase == "cancelled" and execution.get("cancel_policy_reason") == "evolution_disabled_in_light_mode":
         context.insert(0, TASK_CAUSE_PHRASES["evolution_disabled_in_light_mode"])
-    if not include_review_details:
-        excluded |= DETAIL_ONLY_WARNINGS
     # The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     named = {WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW: residual_tool_errors_phrase(execution), WARN_VERIFICATION_RED: red_check_phrase(objective)}
     warning_clauses = [named.get(str(w)) or TASK_CAUSE_PHRASES.get(str(w), str(w)) for w in warnings if str(w) not in excluded]

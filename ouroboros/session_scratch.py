@@ -640,10 +640,9 @@ def _line_member_open(root: pathlib.Path, member: str, live: Any, *, reads: Any 
 
 def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
                 members: Any = None, basis: Optional[List[str]] = None, _check_processes: bool = True) -> str:
-    """An exact disposition releases a child's scratch; otherwise its parent's line must be over (``line_hold``).
-    BASIS receives the authority for release: the physical deciding result, or the closed chain. Acceptance
-    compares the same basis under the child's and the deciding result or tail's locks, reusing only the
-    preliminary process proofs there: the probe under custody must not take Q."""
+    """The full physical result supplies BASIS: its release decision or the closed parent line.
+    If the decision is unreadable, the child's cancellation cannot substitute for it. Acceptance
+    rechecks the same basis under custody locks, reusing process proofs without taking Q."""
     from ouroboros.task_results import load_task_result, validate_task_id
     from ouroboros.task_status import effective_task_result
     from ouroboros.tools.join_ledger import (
@@ -660,10 +659,10 @@ def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
         parent = _child_disposition_lineage(record)[1] if record else ""
         if not parent or parent == task_id:
             return ""
-        # The full result includes the physical retry/replica bytes the deciding writer hashed.
         result = effective_task_result(root, record)
         exact = _current_child_result_disposition(result)
-        if (exact or _child_disposition_state(result)) in ("integrated", "irrelevant", "cancelled"):
+        if (exact or (not result.get("child_result_disposition_read_status")
+                      and _child_disposition_state(result))) in ("integrated", "irrelevant", "cancelled"):
             physical = str(result.get("task_id") or result.get("id") or "")
             if not physical:
                 return PARENT_UNREADABLE

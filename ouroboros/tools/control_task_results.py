@@ -1123,62 +1123,53 @@ _WAIT_TASK_CLAMP_SEC = 3600
 _WAIT_TASKS_CLAMP_SEC = 7200
 
 
-def _unminted_wait_ids(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> List[str]:
-    """Ids with no trace on ANY surface this tree mints ids through: no task
-    result, no queue-snapshot row, and no tree-ledger row naming them (v6.91).
+def _unminted_wait_probe(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> tuple[List[str], List[str]]:
+    """Split unregistered IDs into proven absences and ledger-unvalidated IDs.
 
-    wave2's root blocked 900s slices on three hallucinated ids that wait_tasks
-    silently polled as 'unknown' — while the real lead was missing from the wait
-    set. The typed marker (plus the actual children roster) lets the parent
-    repair its wait set instead of starving on phantoms. Fail-soft per probe: an
-    unreadable surface treats the id as KNOWN — a real child must never be
-    branded unknown on an I/O error."""
+    A result or queue row confirms an ID. If either source fails, keep waiting.
+    The repair roster helps callers recover from waiting on IDs never minted.
+    """
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
 
     try:
         snapshot = _load_queue_snapshot(status_drive_root)
     except Exception:
         snapshot = {"_snapshot_invalid": True}
-    ledger_ids: set = set()
     try:
         from ouroboros.task_tree_ledger import tree_ledger_rows
         from ouroboros.tools.task_tree import tree_root_id
 
-        for row in tree_ledger_rows(tree_root_id(ctx)):
-            for key in ("task_id", "child_task_id", "parent_task_id"):
-                value = str(row.get(key) or "").strip()
-                if value:
-                    ledger_ids.add(value)
+        ledger_ids = {value for row in tree_ledger_rows(tree_root_id(ctx))
+                      for key in ("task_id", "child_task_id", "parent_task_id")
+                      if (value := str(row.get(key) or "").strip())}
     except Exception:
-        pass
-    unknown: List[str] = []
+        ledger_ids = None
+    missing = []
     for tid in task_ids:
         try:
             if load_effective_task_result(status_drive_root, tid):
                 continue
             queue_status, _ = _queue_task_status(snapshot, tid)
-            if queue_status:  # running/scheduled row, or "unknown" on a missing snapshot (fail-soft)
-                continue
-            if tid in ledger_ids:
+            if queue_status or tid in (ledger_ids or ()):  # a missing snapshot is itself inconclusive
                 continue
         except Exception:
-            continue  # unreadable surface: treat as known
-        unknown.append(tid)
-    return unknown
+            continue
+        missing.append(tid)
+    return ([], missing) if ledger_ids is None else (missing, [])
+
+
+def _unminted_wait_ids(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> List[str]:
+    """Only proven absences can refuse a sleeping wait as unminted."""
+    return _unminted_wait_probe(ctx, status_drive_root, task_ids)[0]
 
 
 def _children_roster_projection(
     ctx: ToolContext, status_drive_root: Path, *, limit: int = 30,
 ) -> Dict[str, Any]:
-    """This parent's DIRECT children in the v6.71.2 compact field set (task_id/
-    status/accounted_upper_bound_usd/sha/outcome_axes, ABI-3 honest name) —
-    never result envelopes; missing
-    accounting projects null, never a confirmed-looking $0. The bound is
-    DISCLOSED through the shared ``disclosed_list_projection`` (BIBLE P1): the
-    payload carries ``children_roster`` plus ``children_roster_omitted``, the
-    exact count of real children the cap hid — a silent ``[:limit]`` here could
-    hide the very replacement id this repair surface exists to show. Fail-soft:
-    an empty roster with omitted=0."""
+    """Compact direct children, null for missing cost, exact omitted count.
+
+    This repair roster omits envelopes; unreadable sources return an empty roster.
+    """
     from ouroboros._outcome_receipts import disclosed_list_projection
     from ouroboros.task_status import find_child_tasks
     from ouroboros.tools.join_ledger import _child_result_sha256
@@ -1328,11 +1319,10 @@ def _wait_for_tasks(
     """Wait for multiple subtasks and return a compact structural projection per child (settled ones in
     ``view`` when one is chosen); an omitted window is 600 s.
 
-    A wait set whose ids were ALL unminted at entry ends after the registration
-    grace instead of the full requested window (disclosed as
-    ``wait_short_circuited``); any id that turns real during the grace makes it
-    an ordinary wait again, with the remaining window intact; that is the named
-    in_slot wait. Otherwise it sleeps and refuses unminted ids (``native_task_wait``)."""
+    In-slot waits on an entirely unregistered set re-probe after a registration grace.
+    A confirmed ID gets the remaining window; otherwise reuse the grace decision and
+    disclose ``wait_short_circuited``.
+    Sleeping waits refuse proven unminted IDs in ``native_task_wait``."""
     if not isinstance(task_ids, list) or not task_ids:
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
@@ -1390,89 +1380,73 @@ def _wait_for_tasks(
     timeout, bound = _wait_window(ctx, int(requested_timeout), clamp=_WAIT_TASKS_CLAMP_SEC, minimum=0,
                                   margin=NESTED_SETTLEMENT_MARGIN_SEC)
     status_drive_root = _status_root(ctx)
-    # Typed unknown-id detection (v6.91): flagged ids KEEP polling — "not YET
-    # registered" is a real state for a just-scheduled child — but a phantom id
-    # is disclosed instead of silently starving the wait (wave2: three
-    # hallucinated ids blocked 900s slices while the real lead went unwaited).
-    entry_unknown_ids = _unminted_wait_ids(ctx, status_drive_root, normalized_ids)
-    # One beacon cursor for the whole wait, so a two-phase window cannot skip an
-    # attention beacon emitted during its first phase.
-    _wait_since = ""
-    # A wait set in which EVERY id is unminted cannot be satisfied by waiting —
-    # nothing was ever scheduled to terminate. Spend only the registration-race
-    # grace on it (wave1's root blocked its whole window on three hallucinated
-    # ids), then re-probe; the moment any id turns real this becomes an ordinary
-    # wait and gets the rest of the requested window.
-    _phantom_only = bool(entry_unknown_ids) and len(entry_unknown_ids) == len(normalized_ids)
-    first_window = min(float(timeout), _UNMINTED_WAIT_GRACE_SEC) if _phantom_only else float(timeout)
-    with in_slot_wait(ctx, first_window, "tasks", task_ids=normalized_ids):
-        waited = wait_for_effective_tasks(
-            status_drive_root, normalized_ids, timeout_sec=first_window, mode=normalized_mode,
-            terminal_probe=_terminal_probe(ctx, normalized_ids),
-            on_poll=_wait_attention_poll(ctx, _wait_since, normalized_ids), poll_interval_sec=2.0,
-        )
-    if _phantom_only and first_window < float(timeout) and waited.get("early_return") is None:
-        entry_unknown_ids = _unminted_wait_ids(ctx, status_drive_root, normalized_ids)
-        if len(entry_unknown_ids) < len(normalized_ids):
-            elapsed = float(waited.get("elapsed_sec") or 0.0)
-            with in_slot_wait(ctx, max(0.0, float(timeout) - elapsed), "tasks", task_ids=normalized_ids):
-                resumed = wait_for_effective_tasks(
-                    status_drive_root, normalized_ids,
-                    terminal_probe=_terminal_probe(ctx, normalized_ids),
-                    timeout_sec=max(0.0, float(timeout) - elapsed), mode=normalized_mode,
-                    on_poll=_wait_attention_poll(ctx, _wait_since, normalized_ids), poll_interval_sec=2.0,
-                )
-            resumed["elapsed_sec"] = float(resumed.get("elapsed_sec") or 0.0) + elapsed
-            resumed["timeout_sec"] = float(timeout)
-            waited = resumed
+
+    def wait(window: float) -> dict:
+        with in_slot_wait(ctx, window, "tasks", task_ids=normalized_ids):
+            return wait_for_effective_tasks(
+                status_drive_root, normalized_ids, timeout_sec=window, mode=normalized_mode,
+                terminal_probe=_terminal_probe(ctx, normalized_ids),
+                on_poll=_wait_attention_poll(ctx, "", normalized_ids), poll_interval_sec=2.0,
+            )
+
+    unknown_ids, unvalidated_ids = _unminted_wait_probe(ctx, status_drive_root, normalized_ids)
+    needs_grace = len(unknown_ids) + len(unvalidated_ids) == len(normalized_ids)
+    first_window = min(float(timeout), _UNMINTED_WAIT_GRACE_SEC) if needs_grace else float(timeout)
+    waited = wait(first_window)
+    if first_window < timeout and waited.get("timed_out") and waited.get("early_return") is None:
+        unknown_ids, unvalidated_ids = _unminted_wait_probe(ctx, status_drive_root, normalized_ids)
+        elapsed = float(waited.get("elapsed_sec") or 0.0)
+        if len(unknown_ids) + len(unvalidated_ids) < len(normalized_ids):
+            waited = wait(max(0.0, float(timeout) - elapsed))
+            waited["elapsed_sec"] = float(waited.get("elapsed_sec") or 0.0) + elapsed
+            waited["timeout_sec"] = float(timeout)
         else:
-            # Disclosed, not silent: the wait ended early and says why.
             waited["wait_short_circuited"] = {
-                "reason": "all_task_ids_unminted",
+                "reason": "all_task_ids_unvalidated" if unvalidated_ids else "all_task_ids_unminted",
                 "requested_timeout_sec": float(timeout),
-                "waited_sec": round(float(waited.get("elapsed_sec") or 0.0), 1),
-                "note": (
-                    "Every requested task_id was unminted at entry and still unminted after "
-                    f"the {int(_UNMINTED_WAIT_GRACE_SEC)}s registration grace, so the wait "
-                    "returned instead of blocking for the full timeout. Fix the wait set from "
-                    "children_roster / your schedule_subagent results, then wait again."
-                ),
+                "waited_sec": round(elapsed, 1),
+                "note": (f"Wait ended after the {int(_UNMINTED_WAIT_GRACE_SEC)}s registration grace. "
+                         + ("The tree ledger could not be read to verify these IDs; retry once readable."
+                            if unvalidated_ids else
+                            "No requested ID is registered. Check children_roster or schedule results.")),
             }
     from ouroboros.child_result_handoff import whole_batch_meta
 
     hold_meta, withdrawn = _held_return(ctx, waited.get("early_return"))
     complete: set[str] = set()
-    _batch_wait_payload(ctx, waited, normalized_ids, known_result_sha256_by_task, entry_unknown_ids, view=selected_view,
+    _batch_wait_payload(ctx, waited, normalized_ids, known_result_sha256_by_task, unknown_ids,
+                        entry_unvalidated_ids=unvalidated_ids, view=selected_view,
                         withdrawn=withdrawn, expiry=(requested_timeout, float(timeout), bound), complete=complete)
     return _with_held(ctx, json_dumps_utf8(waited, ensure_ascii=False, indent=2),
                       {**hold_meta, **whole_batch_meta(waited, complete)})
 
 
 def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[str], known_result_sha256_by_task: Any,
-                        entry_unknown_ids: List[str], *, view: str = "", withdrawn: str = "",
+                        entry_unknown_ids: List[str], *, entry_unvalidated_ids: List[str] | None = None,
+                        view: str = "", withdrawn: str = "",
                         expiry: Optional[tuple] = None, complete: set[str] | None = None) -> Dict[str, Any]:
     """Project one batch observation in place: each child compact (a settled one in ``view`` when
     chosen), unknown ids with the roster repair surface, an in-slot window's expiry facts (``expiry``:
     requested, window, bound; a sleep had no window and passes none), notes. The in-slot batch wait
     and a sleeping one (``native_task_wait``) share it."""
+    from ouroboros.cost_projection import cost_projection
+
     status_drive_root = _status_root(ctx)
     tasks = waited.get("tasks")
     if isinstance(tasks, dict):
-        # Re-probe the entry-time unknowns once: an id minted mid-wait (queue
-        # row or result appeared) is a real child, not a phantom.
-        unknown_ids = [tid for tid in entry_unknown_ids if not tasks.get(tid)]
-        if unknown_ids:
-            unknown_ids = _unminted_wait_ids(ctx, status_drive_root, unknown_ids)
+        live = waited.get("live_child_status")
+        live = live if isinstance(live, dict) else {}
+        unknown_ids = [tid for tid in entry_unknown_ids if not tasks.get(tid) and live.get(tid) in (None, "unknown")]
+        unvalidated_ids = [tid for tid in entry_unvalidated_ids or ()
+                           if not tasks.get(tid) and live.get(tid) in (None, "unknown")]
+        if (unknown_ids or unvalidated_ids) and not waited.get("wait_short_circuited"):
+            # A mixed wait can outlast an absence or a read failure; refresh both groups together.
+            # A short-circuited wait already has a fresh post-grace observation for this reply.
+            unknown_ids, unvalidated_ids = _unminted_wait_probe(
+                ctx, status_drive_root, unknown_ids + unvalidated_ids,
+            )
 
-        # Compact STRUCTURAL projection (v6.71.2): the full public_task_result
-        # envelope duplicated forensics (trace_refs, loop_outcome internals,
-        # verification_ledger) into the parent context on every batch absorb.
-        # The parent decision needs the semantic handoff only; the full envelope
-        # stays in the current task store, addressable by
-        # child_result_sha256 (the join-ledger SSOT hash), and is fetched with
-        # get_task_result — a DISCLOSED omission (BIBLE P1), not silent
-        # truncation. get_task_result and a SETTLED wait_task stay full; an
-        # unsettled wait_task returns this same projection.
+        # Batch and early single waits project structure; get_task_result and settled single waits keep the envelope.
         public_tasks: Dict[str, Any] = {}
         reader = str(getattr(ctx, "task_id", "") or "")
         dispatch = reader_dispatch(ctx)
@@ -1493,6 +1467,17 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
                 continue
             if not isinstance(data, dict):
                 public_tasks[str(tid)] = data
+                continue
+            if not data:
+                # Only queue proof can call an absent result live. Never invent a
+                # result hash; project cost uncertainty like any compact child.
+                _cost = cost_projection(data)
+                public_tasks[str(tid)] = {
+                    "task_id": str(tid),
+                    "status": live.get(str(tid)) or "unknown",
+                    "accounted_upper_bound_usd": _cost["accounted_upper_bound_usd"],
+                    "cost_final": _cost["cost_final"],
+                }
                 continue
             known = (known_result_sha256_by_task.get(str(tid))
                      if isinstance(known_result_sha256_by_task, dict) else None)
@@ -1515,25 +1500,17 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
         )
         if unknown_ids:
             waited["unknown_task_ids"] = unknown_ids
-            # The repair surface: the ACTUAL direct children, compact v6.71.2
-            # field set only (never envelopes), so the parent can fix its wait
-            # set instead of re-polling phantoms. Carries children_roster plus
-            # the disclosed children_roster_omitted count (never a silent cap).
             waited.update(_children_roster_projection(ctx, status_drive_root))
-    # Disclosed, not silent: the window ended while children were still live.
-    # FACTS only, and deliberately no advisory note — how wide a window to ask
-    # for next is the mind's call (unlike the short-circuit above, whose note
-    # names a broken wait SET); the long-term orientation lives in the schema
-    # description the model reads BEFORE it chooses a window. An id this tree
-    # never minted is disclosed as unknown, never counted as a live child.
+        if unvalidated_ids:
+            waited["unvalidated_task_ids"] = unvalidated_ids
+    # Expiry reports only observed live children. The next window is the caller's choice.
     projected = waited.get("tasks")
     if (expiry is not None and waited.get("timed_out") and not waited.get("all_terminal")
             and isinstance(projected, dict) and projected):
         live_ids = [
             tid for tid in normalized_ids
-            if not (projected.get(tid) or {}).get("unknown_task_id")
-            and str((projected.get(tid) or {}).get("status") or "").strip().lower()
-            not in SETTLED_STATUSES
+            if not (proj := projected.get(tid) or {}).get("unknown_task_id")
+            and str(proj.get("status") or "").strip().lower() not in SETTLED_STATUSES | {"unknown", ""}
         ]
         if live_ids:
             waited["wait_expired_with_live_children"] = {

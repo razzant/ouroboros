@@ -365,10 +365,10 @@ def completion_offer_selection(ctx: Any, request: dict) -> tuple[str | None, str
 
 
 def apply_forced_completion_subject(live: Any, ctx: Any, trace: dict | None, parsed: Any, candidate: Any) -> bool:
-    """An offered hash is selectable only on a successful fresh acknowledgement, even on a hard rail.
+    """An offered hash requires fresh ingress acknowledgement even on a hard rail.
 
-    For the pre-existing literals/retained selectors, a refused subject still degrades their binding as before.
-    """
+    An acknowledgement alone leaves a retained hash bound to its earlier material; the final sample checks it.
+    A refused subject still degrades a literal or retained selection's binding."""
     from ouroboros.loop_delivery import DeliveryCandidate, _forced_unaccepted_binding, apply_delivery_subject_decision
     from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED
 
