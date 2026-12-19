@@ -84,14 +84,20 @@ def bind_thread(gateway, request, route, invocation_id, *, workspace_root="", pr
     return {"thread_id": thread_id}
 
 
-def bind_start(gateway, request, route, invocation, continuation, authority, ceiling, actor, target, workspace):
-    """Freeze the ceiling before the first read-only turn; successors inherit it verbatim."""
-    facts = plan_facts(continuation.custody)
-    execution = request.get("execution") or {}
-    if facts.get("thread_id") and execution.get("workspaceKind") == "directory" and execution.get("isolation") != "live":
+def start_uses_thread(continuation, authority, directory_options) -> bool:
+    """Read the prepared geometry before registration or trust, without creating a thread."""
+    continued = bool(continuation.custody.get("thread_id"))
+    if (continued and directory_options.get("workspaceKind") == "directory"
+            and directory_options.get("isolation") != "live"):
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
         raise ClaudexorUnavailable("same_session_promotion_unsupported", "The plan thread is bound to its folder; use a fresh executor for a selected copy.")
+    return authority.mode == "plan" or continued
+
+
+def bind_start(gateway, request, route, invocation, continuation, authority, ceiling, actor, target, workspace):
+    """Bind the admitted thread; freeze the first ceiling and carry it unchanged on successors."""
+    facts = plan_facts(continuation.custody)
     if authority.mode == "plan" and not facts.get("thread_id") and not facts.get("authority_ceiling"):
         facts["authority_ceiling"] = {"task_authority_fingerprint": actor["authority_fingerprint"],
             "allowed_access": ceiling.access, "target_root": target}
@@ -257,7 +263,33 @@ def continuation(ctx, drive, entry, gateway, authority, actor, invocation_id, te
     return ContinuationStart(facts={**facts, "continuation_of": entry.run_id, "resource_ref": copy.deepcopy(entry.resource_ref)}, prompt=text, request=request,
         custody={**facts, "continuation_of": entry.run_id, "capture_id": invocation_id,
                  "snapshot_task_id": entry.snapshot_task_id or entry.task_id}, snapshot=snapshot,
-        folder=thread_folder(thread))
+        folder=thread_folder(thread), thread=thread)
+
+
+def start_full_access(gateway, drive, continuation, authority, scope_root, readonly_root, workspace) -> None:
+    """A full start's trust on ``scope_root`` (``scope_full_access``): fresh when that is the inputs folder this start
+    made (no thread's folder); delegated by the marker its request sends, else, for a continued thread whose turns send
+    none, by that thread's own record on that root: at ``workspace`` (its snapshot), or in place without one."""
+    from ouroboros.delegate_registration_policy import delegated_thread, scope_full_access
+
+    thread_id = continuation.custody.get("thread_id")
+    scope_full_access(gateway, scope_root, drive, fresh=bool(readonly_root) and readonly_root == scope_root
+                      and continuation.folder is None, delegated=lambda: delegated_thread(
+                          continuation.thread, thread_id, scope_root, workspace, in_place=True)
+                      if thread_id else bool(authority.isolation) and authority.delegated is True)
+
+
+def read_start_scope_trust(gateway, drive, body, workspace) -> None:
+    """Read full trust from the start it can still admit: the exact body, and a thread's current engine binding."""
+    from ouroboros.delegate_registration_policy import delegated_thread, scope_full_access
+
+    if body.get("access") != "full":
+        return
+    execution, thread_id = body.get("execution") or {}, str(body.get("_thread_id") or "")
+    root = str((body.get("scope") or {}).get("root") or "")
+    scope_full_access(gateway, root, drive, read_only=True, delegated=lambda: delegated_thread(
+        gateway.get_thread(thread_id), thread_id, root, workspace, in_place=True) if thread_id
+        else bool(execution.get("isolation")) and execution.get("delegated") is True)
 
 
 def thread_folder(thread) -> str:

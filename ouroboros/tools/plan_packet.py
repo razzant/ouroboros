@@ -497,14 +497,24 @@ def plan_user_stable_len(user_content: str) -> int:
     return index if index > 0 else 0
 
 
+def frame_send_holds(participants: Sequence[Mapping[str, Any]], custody: Mapping[str, str]) -> dict[str, Mapping[str, Any]]:
+    """Recorded holds that could still affect this frame; an actual result takes precedence."""
+    from ouroboros.plan_record import HELD_BEFORE_SEND, awaits_dispatch, recorded_send_hold
+
+    return {sid: p for p in participants if (sid := str(p.get("seat_id") or "")) and awaits_dispatch(p)
+            and (custody.get(sid) == HELD_BEFORE_SEND or not custody.get(sid) and recorded_send_hold(p))}
+
+
 def settled_frame(ask_id: str, participants: Sequence[Mapping[str, Any]], objections: Sequence[Mapping[str, Any]],
-                  custody: Optional[Mapping[str, str]] = None) -> str:
+                  custody: Optional[Mapping[str, str]] = None, *, hold_handoffs: Optional[Mapping[str, str]] = None) -> str:
     """The mailbox frame when the counted council finishes: who answered,
     who could not be read, who failed — and a seat whose outcome is UNKNOWN (custody lost, or
     the dispatch lost after the hand-off) is named as unresolved (neither a failure nor a
     reply), never counted as settled; a new ask to it may pay twice. ``custody`` is the wave
-    as custody settled it: a seat it settled that the record has not taken is named so — the
-    answer exists and plan_task() collects it at $0 — never reported as still owed."""
+    as custody settled it. A hold can outlive its truth in either snapshot: the exact
+    START answers for the handoff, and a read gap leaves the refusal as history."""
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+    from ouroboros.plan_record import HELD_BEFORE_SEND
     from ouroboros.review_custody import RELEASED_UNRESOLVED
 
     recorded = {str(p.get("seat_id") or "?"): p for p in participants}
@@ -512,20 +522,34 @@ def settled_frame(ask_id: str, participants: Sequence[Mapping[str, Any]], object
     unread = sum(1 for p in participants if p.get("status") == "unparseable")
     failed = sum(1 for p in participants if p.get("status") == "failed")
     unsent = sum(1 for p in participants if p.get("status") == "not_dispatched")
+    handoffs = hold_handoffs if hold_handoffs is not None else dict.fromkeys(frame_send_holds(participants, custody or {}), "")
+    unsent_holds = [sid for sid, state in handoffs.items() if state == HANDOFF_UNSENT]
+    earlier_holds = [sid for sid, state in handoffs.items() if not state]
+    entered_retries = [sid for sid, state in handoffs.items() if state == HANDOFF_ENTERED]
     unresolved = [sid for sid, p in recorded.items() if p.get("status") == "pending" and p.get("unresolved")]
     unresolved += [sid for sid, state in (custody or {}).items() if state == RELEASED_UNRESOLVED and sid not in unresolved
                    and (sid not in recorded or recorded[sid].get("status") == "pending")]
-    held = [sid for sid, state in (custody or {}).items() if state and state != RELEASED_UNRESOLVED
+    held = [sid for sid, state in (custody or {}).items() if state and state not in {RELEASED_UNRESOLVED, HELD_BEFORE_SEND}
             and (sid not in recorded or (recorded[sid].get("status") == "pending" and not recorded[sid].get("unresolved")))]
-    waiting = [sid for sid, p in recorded.items() if p.get("status") == "pending" and sid not in unresolved and sid not in held]
+    waiting = [sid for sid, p in recorded.items() if p.get("status") == "pending" and sid not in unresolved and sid not in held
+               and sid not in handoffs]
     advisers = [sid for sid in waiting if not recorded[sid].get("owner_marked")]
     waiting = [sid for sid in waiting if recorded[sid].get("owner_marked")]
     own = [o for o in objections if o.get("ask_id") == ask_id]
-    head = (f"Plan ask {ask_id}: counted participants settled" if advisers and not waiting
+
+    def refusal_names(seats: Sequence[str]) -> str:
+        return ", ".join(f"{sid} [{code}]" if (code := recorded[sid].get("failure_code")) else sid for sid in seats)
+
+    head = (f"Plan ask {ask_id}: counted participants settled" if (advisers or handoffs) and not waiting
             else f"Plan ask {ask_id}: every participant settled" if not unresolved and not waiting and not advisers and not held
             else f"Plan ask {ask_id}: custody has nothing more to deliver")
     return (f"{head} — {answered} answered" + (f", {unread} unreadable" if unread else "") + (f", {failed} failed" if failed else "")
             + (f", {unsent} not sent" if unsent else "")
+            + (f", held before sending ({refusal_names(unsent_holds)}: start was still unsent when checked; "
+               "repeat the same choice once allowed if it is still held)" if unsent_holds else "")
+            + (f", prior attempt held before sending ({refusal_names(earlier_holds)}: current handoff not confirmed; "
+               "check plan_task() and reuse the same choice if still held)" if earlier_holds else "")
+            + (f", retry handoff recorded ({', '.join(entered_retries)}: read plan_task() for the outcome)" if entered_retries else "")
             + (f", {len(unresolved)} unresolved ({', '.join(unresolved)}: outcome unknown — neither a failure nor a reply; nothing waits on it, "
                "a new ask may pay twice)" if unresolved else "")
             + (f", {len(held)} settled in custody but not yet in the plan record ({', '.join(held)}: plan_task() collects them at $0)"

@@ -52,7 +52,7 @@ def repo(tmp_path):
 @pytest.fixture
 def writable_engine(fake_route, tmp_path, monkeypatch):  # noqa: F811
     use_synthetic_temp_parent(tmp_path, monkeypatch)
-    FakeGateway.catalog_entry["accessProfilesSupported"] = ["readonly", "workspace_write", "full"]
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
     original = FakeGateway.__init__
 
     def init(self, *args, **kwargs):
@@ -61,9 +61,7 @@ def writable_engine(fake_route, tmp_path, monkeypatch):  # noqa: F811
         self.trust = []
         self.ensure_full_access = lambda root: self.trust.append(root) or {"allowFullAccess": True}
 
-    FakeGateway.__init__ = init
-    yield
-    FakeGateway.__init__ = original
+    monkeypatch.setattr(FakeGateway, "__init__", init)
 
 
 def _invocation(**overrides):
@@ -94,6 +92,93 @@ def test_a_writable_seat_runs_in_its_own_copy_and_leaves_evidence(repo, tmp_path
     assert not area.exists()  # the copy goes once its receipt is written
     assert pathlib.Path(facts["checking_evidence"]["evidence_dir"], "summary.json").is_file()
     assert (repo / "f.txt").read_text() == "A staged\nB unstaged\n" and _git(repo, "write-tree") == source["tree"]
+
+
+@pytest.fixture
+def source_naming_engine(fake_route, monkeypatch):  # noqa: F811
+    """A writable engine whose scoped trust answer names its source (claudexor#772); each trust call is recorded."""
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
+    original = FakeGateway.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.engine_version, self.trust_source_named, self.trust = "5.1.0", True, []  # the floor that names it
+        self.ensure_full_access = lambda root, temporary=False: self.trust.append((root, temporary)) or {
+            "allowFullAccess": True}
+
+    monkeypatch.setattr(FakeGateway, "__init__", init)
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_a_writable_seat_only_reads_the_trust_of_its_temporary_scope(repo, tmp_path, source_naming_engine, temporary):
+    """Its run is delegated in its own checking copy, so a scope this installation made (a folder in a task's own
+    drive) is read, never granted; the owner's own folder keeps its trust contract."""
+    drive = tmp_path / "drive"
+    if temporary:
+        (drive / "task_drives" / "task-1").mkdir(parents=True)
+        repo = repo.rename(drive / "task_drives" / "task-1" / "repo")
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive,
+                                 invocation=_invocation(access="full", checking_source=source))
+    gateway = FakeGateway.instances[-1]
+    assert gateway.trust == [(str(repo), temporary)] and gateway.start_requests[0]["execution"]["delegated"] is True
+
+
+@pytest.mark.parametrize("case", ["allowed", "denied", "accepted"])
+def test_a_first_start_replayed_under_its_key_reads_its_temporary_scope_first(repo, tmp_path, source_naming_engine,
+                                                                               monkeypatch, case):
+    """An engine naming no store lets a seat's pending first START replay under its key, as an old row does. On its
+    full delegated seat's temporary scope that replay first reads, read only, a denial written since the seat began:
+    allowed, the same body is sent once more under the same key; denied, nothing is sent and the start, its outcome
+    still unknown, is from then on only looked up. Work the engine accepted under that key is joined without it."""
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    drive = tmp_path / "drive"
+    (drive / "task_drives" / "task-1").mkdir(parents=True)
+    repo = repo.rename(drive / "task_drives" / "task-1" / "repo")
+    source = review_checking.freeze_checking_source(repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    FakeGateway.start_error = TimeoutError("accepted response lost")  # the first POST's outcome is unknown
+    state = {}
+    with pytest.raises(TimeoutError):
+        run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=_invocation(
+            access="full", checking_source=source, retry_state=state))
+    token, first = state["pending_invocation_id"], FakeGateway.instances[-1]
+    assert first.trust == [(str(repo), True)] and first.start_keys == [token]  # read when the seat began
+    if case == "accepted":
+        monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)  # the store its lookup answer names
+        _engine_reads(monkeypatch, {"status": "found", "storeId": "store-a", "handle": {
+            "jobId": "job-7", "runId": "run-7", "state": "succeeded", "runDir": None, "taskId": None}})
+    if case != "allowed":  # the owner's denial, written since the seat began
+        seated = FakeGateway.__init__
+
+        def denying(self, *args, **kwargs):
+            seated(self, *args, **kwargs)
+            self.ensure_full_access = lambda root, temporary=False: self.trust.append((root, temporary)) or _raise(
+                ClaudexorUnavailable("trust_full_access_required", "denied since the seat began", status_code=403))()
+        monkeypatch.setattr(FakeGateway, "__init__", denying)
+    seen = len(FakeGateway.instances)
+
+    def replay():
+        run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=_invocation(
+            access="full", checking_source=source, retry_state=state))
+        return ([(key, body) for gateway in FakeGateway.instances[seen:]
+                 for key, body in zip(gateway.start_keys, gateway.start_requests)],
+                [read for gateway in FakeGateway.instances[seen:] for read in gateway.trust])
+
+    if case == "denied":
+        with pytest.raises(ReviewRouteUnavailable) as refused:
+            replay()
+        assert (refused.value.code, refused.value.held_before_send) == (REVIEW_START_LOOKUP_ONLY, False)
+        assert not [body for gateway in FakeGateway.instances[seen:] for body in gateway.start_requests]
+        assert [read for gateway in FakeGateway.instances[seen:] for read in gateway.trust] == [(str(repo), True)]
+        record = custody.invocation_record(drive, token)
+        assert (record["state"], record.get("run_id") or "", state["pending_invocation_id"]) == ("pending", "", token)
+        return
+    posts, reads = replay()
+    if case == "accepted":
+        assert (posts, reads) == ([], []) and custody.invocation_record(drive, token)["run_id"] == "run-7"
+    else:
+        assert posts == [(token, first.start_requests[0])] and reads == [(str(repo), True)]
 
 
 def test_a_read_only_seat_keeps_the_exact_ask_request(repo, tmp_path, fake_route):  # noqa: F811

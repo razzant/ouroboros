@@ -299,20 +299,22 @@ def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> b
 
 
 def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None, decide_claim: bool = False) -> Optional[Dict[str, Any]]:
-    """Project a pending seat for collection without sending, using its original dispatch facts.
+                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None,
+                             decide_claim: bool = False) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
+    """Return the observation and the exact seat used to read it, including any checkpoint refresh.
     An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
     from types import SimpleNamespace
 
     from ouroboros import plan_record
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_operation import collect_recorded_review_actor, controller_state
+    from ouroboros.review_records import actor_held_before_send
 
     seat_id = str(participant.get("seat_id") or "")
     if _missing_plan_checkpoint(participant):
         controller = ask.get("dispatch_controller")
         if controller_state(controller) != "dead":
-            return None  # reserving a seat proves neither a start nor a lost controller
+            return None, participant  # reserving a seat proves neither a start nor a lost controller
         # The old dispatcher could have checkpointed and sent between the caller's
         # read and our proof of its death. No writer there can checkpoint after this read.
         fresh = plan_record.load_plan_record(root, task_id)
@@ -327,10 +329,10 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
                     # Keep the barrier's source receipts as evidence; they are not a start.
                     "prompt_ref": dict(participant.get("prompt_ref") or {}),
                     "response_ref": dict(participant.get("response_ref") or {}),
-                    "recovery_binding": dict(participant.get("recovery_binding") or {})}
+                    "recovery_binding": dict(participant.get("recovery_binding") or {})}, participant
 
     if not participant.get("operation_id"):
-        return None  # legacy or a changed address without a collectable operation
+        return None, participant  # legacy or a changed address without a collectable operation
 
     slot = SimpleNamespace(slot_id=seat_id, model=plan_request_model(participant),
                            route=ReviewRouteKind(str(participant.get("route") or "api_chat")))
@@ -357,14 +359,16 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
     if actor.get("operation_state") == "custody_lost" and actor.get("failure_code") == UNREAD_OUTCOME:
         # A recorded controller may still own the unread seat; it is not proven lost.
         if (controller := row["usage"].get("review_controller")) and controller_state(controller) in {"alive", "unknown"}:
-            return None
+            return None, participant
     state = str(actor.get("operation_state") or "")
     if (state == "custody_lost" and actor.get("failure_code") in {"review_custody_lost", UNREAD_OUTCOME}
             and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
-        return None  # without its outcome, a reserved address proves neither a send nor a loss while its dispatcher may live
+        return None, participant  # a reserved address proves neither a send nor a loss while its dispatcher may live
+    if not participant.get(plan_record.HELD_BEFORE_SEND) and actor_held_before_send(actor):
+        return _plan_row_from_actor(actor, slot), participant  # the refusal was never linked, or only a read gap landed
     if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
         if actor.get("operation_id") != participant["operation_id"]:
-            return None
+            return None, participant
         usage = actor.get("usage") or {}
         if on_external_pending is not None and usage.get("start_lookup") in {"not_found", "unavailable", "found", "bound"}:
             on_external_pending(str(participant["operation_id"]))
@@ -373,11 +377,11 @@ def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str,
                 and _actor_prompt_paged(usage, slot_is_session(slot))):
             delivery["prompt_paged"] = True
         if (run := str(usage.get("delegated_run_id") or "")) and run != str(participant.get("delegated_run_id") or ""):
-            delivery["delegated_run_id"] = run  # this operation's verified run binding outdates its start's diagnostic
+            delivery["delegated_run_id"] = run
         elif usage.get("engine_claim") == "unknown" and actor.get("error"):
-            delivery["error"] = actor["error"]  # a recorded cause can precede the engine's decision
-        return {"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None
-    return _plan_row_from_actor(actor, slot)
+            delivery["error"] = actor["error"]
+        return ({"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None), participant
+    return _plan_row_from_actor(actor, slot), participant
 
 
 def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
@@ -401,7 +405,13 @@ def _actor_prompt_paged(usage: dict, session: bool) -> bool:
 
 
 def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_records import actor_held_before_send
+    from ouroboros.review_session_usage import START_UNBOUND
+
     usage = actor.get("usage") or {}
+    unbound = (usage.get("custody_state") == START_UNBOUND and usage.get("delegated_start_attempted") is True
+               and not usage.get("delegated_run_id"))
     provenance = usage.get("verdict_provenance") or {}
     text = actor.get("raw_text") or ""
     error = actor.get("error") or ""
@@ -474,6 +484,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # success and on pre-typed engines) so downstream never regresses to matching
         # the error prose for the code or the reset instant.
         **_typed_facts_from(actor, lambda source, key: source.get(key)),
+        **({"failure_code": "provider_outcome_unknown"} if unbound and actor.get("failure_code") != QUEUED_WITHOUT_RUN_ID else {}),
         "physical_attempt_state": physical_attempt_state,
         "provider_status_code": provider_status_code,
         "capability_delta": usage.get("capability_delta") or [],
@@ -491,8 +502,9 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # collector defers to it while it lives instead of reading the seat as dead.
         "review_controller": dict(usage.get("review_controller") or {}) if isinstance(usage.get("review_controller"), dict) else {},
         "operation_id": str(actor.get("operation_id") or ""),
-        "operation_state": str(actor.get("operation_state") or "settled"),
+        "operation_state": "custody_lost" if unbound else str(actor.get("operation_state") or "settled"),
         "late_result_pending": bool(actor.get("late_result_pending")),
+        **({"held_before_send": True} if actor_held_before_send(actor) else {}),
         "error_event_logged": actor.get("error_event_logged") is True,  # #1578 append receipt
         "awaiting_since": str(actor.get("awaiting_since") or ""),
         "pending_invocation_id": str(
@@ -582,6 +594,7 @@ def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
         "error": str(row.get("error") or ""), "failure_code": str(row.get("failure_code") or ""),
         "reset_at": str(row.get("reset_at") or ""), "review_thread_id": str(row.get("review_thread_id") or ""),
         "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
+        **({"held_before_send": True} if row.get("held_before_send") is True else {}),
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
         **{k: row[k] for k in ("reported_model", "resolved_model", "executions", "cost_kind") if k in row},

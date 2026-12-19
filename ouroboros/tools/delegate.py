@@ -115,8 +115,8 @@ from ouroboros.delegate_shared import (  # noqa: F401
 )
 from ouroboros.engine_facts import engine_pool_line
 from ouroboros.delegate_continuation import NO_CONTINUATION, continuation_floors, floor_refusal, payload_predecessor, start_binding
-from ouroboros.delegate_plan import bind_start, plan_facts
-from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, start_input_handoff
+from ouroboros.delegate_plan import bind_start, plan_facts, start_full_access, start_uses_thread
+from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, submit_start
 from ouroboros.delegate_start_claims import (
     _CLAUDEXOR_MAX_SECONDS as _CLAUDEXOR_MAX_SECONDS, MaxSecondsBound as MaxSecondsBound,
     admit_fresh_credit_claim, bounded_max_seconds, claimed_start_request, freeze_start_cap,
@@ -541,7 +541,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 target_root, authority_source = record_auth["target_root"], "readonly"
             execution_root = (root if directory_options.get("isolation") == "live" else "") if directory_options else delegated_execution_workspace_root(gateway, authority, root)
             scope_root = (readonly_root or target_root) if execution_root or directory_options or (snapshot and authority.mode == "plan") else root
-            sticky = authority.mode == "plan" or bool(continuation.custody.get("thread_id"))  # a thread's turn carries no grant
+            sticky = start_uses_thread(continuation, authority, directory_options)
             service = service or session_service_directories(  # one preparation per start: an in-place one is made above
                 ctx, gateway, route, authority, snapshot=snapshot, payload=authority_source == "skill_payload", execution_root=execution_root or root, thread=sticky)
             beside = recorded_beside({**(actor.get("effort_fact") or {}),
@@ -565,8 +565,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 persistent=bool(directory_options or is_in_place_run({"resource_ref": resource_ref})),
                 task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation,
                 used_workspace=used_workspace)
-            if authority.access == "full":
-                gateway.ensure_full_access(scope_root)
+            if authority.access == "full":  # a delegated run's own temporary scope is read, never granted
+                start_full_access(gateway, drive, continuation, authority, scope_root, readonly_root, root if snapshot else "")
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
             from ouroboros.held_note_sources import session_selection
 
@@ -640,23 +640,23 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 return _fail("delegate_start", reason, detail, **facts, **settlement)
             def submit():
                 nonlocal start_attempted
-                hook = start_input_handoff(ctx, gateway, invocation_id, recovering, replay_evidence, held, linked_sources)
                 if not recovering and "creditApproval" in request_body:
                     admit_fresh_credit_claim(ctx, invocation_id, request_body, max_seconds, seconds, claimed=claimed)
                 start_attempted = True  # The durable request is not physical submission.
-                remote_retry = recovering and getattr(gateway, "stages_workspace", False)
-                return gateway.start_run(request_body, idempotency_key=invocation_id, **(
-                    {"recovering": True} if remote_retry else {}), **({"before_post": hook} if hook else {}))
+                return submit_start(ctx, drive, gateway, invocation_id, request_body, recovering=recovering,
+                    evidence=replay_evidence, held=held, linked=linked_sources, workspace=root if snapshot_id else "")
             handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit, first=not recovering,
                                                        claimed=claimed, history=history_facts, ordinary=sender))
         run_id = str(handle.get("runId") or handle.get("jobId") or "")
         if not run_id:
-            return _fail("delegate_start", "queued_without_run_id",
+            from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+
+            return _fail("delegate_start", QUEUED_WITHOUT_RUN_ID,
                          f"Claudexor returned a queued handle without a run id: {handle!r}",
                          pending_invocation_id=invocation_id, retry_hint=_RETRY_HINT,
                          **service_gap_fact(beside),
                          **_retire_orphaned_registration(ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
-                             definite_refusal=False, reason="queued_without_run_id", invocation_id=invocation_id))
+                             definite_refusal=False, reason=QUEUED_WITHOUT_RUN_ID, invocation_id=invocation_id))
     except BaseException as exc:
         registry_preparation.close()
         # A refused legacy executor admission can close its own new, unsubmitted credit request.

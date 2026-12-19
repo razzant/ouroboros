@@ -36,9 +36,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from typing import Any, Dict, Iterator, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, NamedTuple, Optional, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
+
+# An existing scope denial or a thread whose recorded workspace cannot admit another send.
+SCOPE_REFUSALS = frozenset({"trust_full_access_required", "thread_binding_unproven"})
 
 log = logging.getLogger(__name__)
 
@@ -192,16 +195,139 @@ def minted_root(root: str, drive: Any) -> bool:
 
 def minted_shape(root: str, drive: Any) -> bool:
     """``minted_root``'s data-root half: the tree's place under the data root alone, no registry read."""
+    parts = _data_parts(root, drive)
+    return _host_place(parts) or any(parts[i:i + 2] == ("source_handles", "review_inputs") for i in range(len(parts) - 1))
+
+
+def _data_parts(root: str, drive: Any) -> Tuple[str, ...]:
     import pathlib
 
+    path, data = pathlib.Path(root).resolve(), pathlib.Path(drive).resolve()
+    return path.relative_to(data).parts if path.is_relative_to(data) else ()
+
+
+def _host_place(parts: Tuple[str, ...]) -> bool:
+    """An isolated review checkout or a folder inside a task's own drive, by its place under the data root."""
     from ouroboros.tools.review_subject import CHECKOUT_SUBDIR
 
-    path, data = pathlib.Path(root).resolve(), pathlib.Path(drive).resolve()
-    parts = path.relative_to(data).parts if path.is_relative_to(data) else ()
-    return (parts[:2] == ("state", CHECKOUT_SUBDIR)
-            or any(parts[i:i + 2] == ("source_handles", "review_inputs") for i in range(len(parts) - 1))
-            or (len(parts) > 1 and parts[0] == "task_drives")
+    return (parts[:2] == ("state", CHECKOUT_SUBDIR) or (len(parts) > 1 and parts[0] == "task_drives")
             or (len(parts) > 2 and parts[:2] == ("state", "headless_tasks")))
+
+
+def temporary_scope(root: str, drive: Any) -> bool:
+    """Did this installation make ``root`` for one task, run or review? Its place under the canonical data root
+    ``drive``: ``_host_place`` except the folders holding all review checkouts, seats and views, or exactly a task's
+    retained results (``task_results/artifacts/<task>/source_handles/tool_results``, a result review's root when no
+    workspace changed); else a private copy or body candidate whose own record in that root names ``root`` or the
+    folder holding it. Nothing is listed; an unreadable record proves nothing."""
+    import pathlib
+
+    from ouroboros.private_copy_read import record_at
+    from ouroboros.tools.review_subject import CHECKOUT_SUBDIR
+
+    if not str(root or "").strip() or not drive:
+        return False
+    parts = _data_parts(root, drive)
+    shared = (("state", CHECKOUT_SUBDIR), ("state", CHECKOUT_SUBDIR, "seats"), ("state", CHECKOUT_SUBDIR, "views"))
+    results = ("task_results", "artifacts")
+    if ((_host_place(parts) and parts not in shared)
+            or (len(parts) == 5 and parts[:2] == results and parts[3:] == ("source_handles", "tool_results"))):
+        return True
+    path = pathlib.Path(root).resolve()
+    for folder in (path, *path.parents):
+        try:
+            row = record_at(folder, drive) if folder.name else None
+        except (OSError, ValueError):
+            return False
+        if row is not None:
+            return pathlib.Path(str(row["path"])).resolve() == folder and bool(row.get("task_id"))
+    return False
+
+
+def delegated_thread(detail: Any, thread_id: Any, root: str, workspace_root: str, *, in_place: bool = False) -> bool:
+    """Is a reused thread's run delegated, by the engine's own record of it (``GET /v2/threads/:id``)? True when it
+    binds the thread to ``root``, the ``repoRoot`` its turns are checked on, in delegated mode at ``workspace_root``;
+    False when an ``in_place`` caller expecting no copy (``workspace_root`` "") finds it in place on ``root``. Any other
+    record (another thread or root, no copy or another one) proves no binding and refuses: nothing is granted or sent."""
+    thread = detail.get("thread") if isinstance(detail, dict) else None
+    if isinstance(thread, dict) and thread_id and thread.get("id") == thread_id and thread.get("repoRoot") == root:
+        bound = (thread.get("workspaceMode"), thread.get("workspaceRoot"))
+        if workspace_root and bound == ("delegated", workspace_root):
+            return True
+        if in_place and not workspace_root and bound == ("in_place", None):
+            return False
+    raise _thread_unproven()
+
+
+def _thread_unproven() -> Exception:
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    return ClaudexorUnavailable("thread_binding_unproven", "The engine's record of this thread does not bind it to this "
+                                "scope and its expected copy; nothing was granted or sent.")
+
+
+def thread_full_access(gateway: Any, root: str, drive: Any, thread_id: str, workspace_root: str, *,
+                       read_only: bool = False) -> None:
+    """A new review thread is prepared as delegated. On a source-naming engine, a reused thread must prove its
+    checking copy and only read trust, even on an ordinary project. Read a distinct creation scope first: the
+    thread still runs there even when its checking copy now carries a different subject."""
+    if thread_id and getattr(gateway, "trust_source_named", False) is True:
+        detail = gateway.get_thread(thread_id)
+        thread = detail.get("thread") if isinstance(detail, dict) else None
+        made_on = thread.get("repoRoot") if isinstance(thread, dict) else None
+        if not isinstance(made_on, str) or not made_on.strip():
+            raise _thread_unproven()
+        delegated_thread(detail, thread_id, made_on, workspace_root)
+        if made_on != root:
+            gateway.ensure_full_access(made_on, temporary=True)
+        read_only = True
+    scope_full_access(gateway, root, drive, delegated=lambda: True, read_only=read_only)
+
+
+def scope_full_access(gateway: Any, root: str, drive: Any, *, delegated: Callable[[], bool], fresh: bool = False,
+                      read_only: bool = False) -> None:
+    """Check full access on a scope. For a fresh dispatch, only a delegated scope that the host made for the work
+    skips the durable grant. Before a later send of a delegated request, read even an ordinary scope without writing:
+    the engine may ignore trust for delegated execution, but an explicit denial still binds. Older engines keep
+    their preparation and replay rules. ``fresh`` identifies the input folder made by this call."""
+    if (getattr(gateway, "trust_source_named", False) is True
+            and (read_only or fresh or temporary_scope(root, drive)) and delegated()):
+        gateway.ensure_full_access(root, temporary=True)
+    elif not read_only:
+        gateway.ensure_full_access(root)
+
+
+def read_review_scope_trust(gateway, drive, body, execution_root) -> None:
+    """Read a full seat's scoped trust from its exact request; a thread must attest its checking copy."""
+    if body.get("access") != "full":
+        return
+    execution, thread = body.get("execution") or {}, str(body.get("_thread_id") or "")
+    root = str((body.get("scope") or {}).get("root") or "")
+    if thread:
+        copies = {str(path) for path in (execution.get("workspaceRoot"), execution_root) if path}
+        thread_full_access(gateway, root, drive, thread, next(iter(copies)) if len(copies) == 1 else "", read_only=True)
+    else:
+        scope_full_access(gateway, root, drive, read_only=True, delegated=lambda: execution.get("delegated") is True)
+
+
+def prepare_remote_scope_trust(gateway, ensure: Callable, staged: dict, key: str) -> None:
+    """Check the mapped wire scope, not the local path; reread it for a delegated create."""
+    if staged.get("access") != "full":
+        return
+    import posixpath
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.remote_workspace import run_folder
+
+    root = str((staged.get("scope") or {}).get("root") or "")
+    execution = staged.get("execution") if isinstance(staged.get("execution"), dict) else {}
+    delegated = execution.get("delegated") is True
+    temporary = (not (gateway.engine_ref or {}).get("workspace") and delegated
+                 and root == posixpath.join(run_folder(str(gateway.tunnel.get("remote_root") or ""), key), "work"))
+    ensure(root, temporary=temporary)
+    if delegated and gateway.trust_source_named:
+        before_create(key, create_check=partial(ensure, root, temporary=True))
 
 
 def ephemeral_scope(gateway: Any, *, thread: bool = False) -> bool:

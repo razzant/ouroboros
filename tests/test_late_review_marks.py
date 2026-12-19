@@ -29,6 +29,7 @@ from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_re
 from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
 from tests._memory_view_context import blocks, room_text, world
+from tests._plan_council import _Council
 from tests._store_shared import seed_result
 from tests._chronicle_pages import read_everything
 
@@ -1121,31 +1122,6 @@ def _until(predicate, timeout=20.0):
             return value
         time.sleep(0.02)
     raise AssertionError("expected state did not arrive")
-
-
-class _Council:
-    """The seats' chat transport under the REAL review substrate: a seat answers its reply only once its gate
-    opens, so its producer writes its own retained outcome and settles through custody, as in production."""
-
-    def __init__(self, replies):
-        self.replies, self.calls = dict(replies), []
-        self.workers = []
-        self.gates = {model: threading.Event() for model in replies}
-
-    def __call__(self):  # LLMClient()
-        return self
-
-    def chat(self, **kwargs):
-        model = kwargs["model"]
-        self.calls.append(model)
-        self.workers.append(threading.current_thread())
-        assert self.gates[model].wait(30), f"{model} was never released"
-        return {"content": self.replies[model]}, {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01,
-                                                  "resolved_model": model}
-
-    def release(self, *models):
-        for model in models or tuple(self.gates):
-            self.gates[model].set()
 
 
 @pytest.fixture

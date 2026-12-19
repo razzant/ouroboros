@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 
@@ -25,6 +25,7 @@ EVENTS = "custody_event_ordinals"
 ORDINAL = "custody_append_ordinal"
 COMPLETE = "custody_invocations_complete"
 LEGACY_GAP = "legacy_gap"
+QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned before giving the host a run address
 # A newly selected review Continue's START is recorded ``unsent``; START_HANDOFF, written right before its first
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
@@ -34,7 +35,13 @@ MODE, CLAIM = "settles_by_claim", "engine_claim"
 CLAIM_SENDER = "engine_claim_sender"
 CLAIM_RETURNED = "engine_claim_send_returned"
 RECEIPT = "engine_claim_receipt"
-CLAIM_FAILURE = "engine_claim_failure"  # preceding transport failure, not the engine's settlement
+CLAIM_FAILURE = "engine_claim_failure"  # preceding admission or transport failure, not the engine's settlement
+
+
+def start_is_unsent(record: Mapping[str, Any]) -> bool:
+    """Handoff proof on an already-read START; callers establish its identity."""
+    return ((record.get("state"), record.get("handoff")) == ("pending", HANDOFF_UNSENT)
+            and record.get(CLAIM) is None and not record.get("run_id"))
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:
@@ -219,7 +226,10 @@ def _answer(root, record: Optional[dict], request_facts) -> Optional[dict]:
             "state": record["state"], "run_id": record["run_id"], **bound_facts(record)}
 
 
-def read(root, invocation_id: str, request_facts) -> Optional[dict]:
+def read(root, invocation_id: str, request_facts, *, txn=None) -> Optional[dict]:
+    """Read one START, optionally in the caller's transaction on this same store."""
+    if txn is not None:
+        return _answer(root, _read(txn, invocation_id), request_facts)
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:

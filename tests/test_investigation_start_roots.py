@@ -572,3 +572,40 @@ def test_a_starting_folder_outside_the_snapshot_is_refused_and_released(tmp_path
     assert not [p for p in (tmp_path / "snaps").rglob("*") if p.is_dir() and p.name != COPIES]  # no copy is left
     assert _git(project, "worktree", "list", "--porcelain").count("worktree ") == 1  # no admin dir left
     custody._CUSTODY.clear()
+
+
+# --- trust on a source-naming engine: the run's own prepared folder against the owner's folder ----------------------
+
+def _reading(engine):
+    engine.trust_source_named = True
+    engine.ensure_full_access = lambda root, temporary=False: engine.grants.append((root, temporary))
+
+
+def test_a_full_investigation_of_a_folderless_task_only_reads_its_prepared_copy(tmp_path, monkeypatch):
+    _scratch, metadata = _folderless(tmp_path)
+    _ctx, engine, start = _consumer(tmp_path, monkeypatch, "full", metadata=metadata)
+    _reading(engine)
+    try:
+        result = start()
+    finally:
+        custody._CUSTODY.clear()
+    assert result["status"] == "started", result
+    [request] = engine.starts
+    staged = request["scope"]["root"]
+    assert request["execution"]["delegated"] is True and request["scope"]["ephemeral"] is True
+    assert engine.grants == [(staged, True)]
+
+
+def test_a_full_investigation_of_an_owner_folder_keeps_its_grant(tmp_path, monkeypatch):
+    """A private execution copy is no temporary trust key: the scope is the owner's folder, whose contract stays."""
+    _root, folder = _project(tmp_path)
+    _ctx, engine, start = _consumer(tmp_path, monkeypatch, "full", workspace=folder)
+    _reading(engine)
+    try:
+        result = start()
+    finally:
+        custody._CUSTODY.clear()
+    assert result["status"] == "started", result
+    [request] = engine.starts
+    assert request["scope"] == {"kind": "project", "root": str(folder)} and request["execution"]["delegated"] is True
+    assert engine.grants == [(str(folder), False)]
