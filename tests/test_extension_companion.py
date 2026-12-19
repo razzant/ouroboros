@@ -5000,16 +5000,17 @@ def test_a_token_saved_back_during_a_mini_app_refresh_leaves_no_companion_on_the
             return outcomes[-1]
 
         monkeypatch.setattr(supervisor, "refresh", refresh)
-        spawning, spawn = _held(monkeypatch, supervisor, "start",
-                                lambda descriptor: descriptor.env.get(key) == other and armed.pop("start", False))
-        held_start = supervisor.start
+        # The final read of Settings is the launch scope's, at the physical spawn: hold and record after it.
+        spawning, spawn = _held(monkeypatch, supervisor, "_start",
+                                lambda descriptor, *_: descriptor.env.get(key) == other and armed.pop("start", False))
+        held_launch = supervisor._start
 
-        def start(descriptor, **kwargs):
-            started = held_start(descriptor, **kwargs)
+        def launch(descriptor, *args, **kwargs):
+            started = held_launch(descriptor, *args, **kwargs)
             spawned.append((descriptor.env.get(key, ""), runtime().process if started else None))
             return started
 
-        monkeypatch.setattr(supervisor, "start", start)
+        monkeypatch.setattr(supervisor, "_start", launch)
         assert extension_loader.load_extension(world.skill, world.load_settings, drive_root=world.drive,
                                                skills=[world.skill], repo_path="") is None
         until(lambda: outcomes == ["unchanged"], "the observer's first refresh never concluded")

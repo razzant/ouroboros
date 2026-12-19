@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shutil
-import socket
 from pathlib import Path
 
 import pytest
@@ -16,6 +15,7 @@ from ouroboros.skill_grant_follow import installation_token
 from ouroboros.skill_loader import compute_content_hash
 from ouroboros.tools.registry import ToolRegistry
 from tests._review_session_route_shared import FakeGateway, _terminal_detail
+from tests._socket_seal import block_network_except_socketpair
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 
 
@@ -26,15 +26,13 @@ def _files(root):
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
-    connect, unexpected = socket.socket.connect, []
+    unexpected = []
 
-    def guard(sock, address):
-        if sock.family in (socket.AF_INET, socket.AF_INET6):
-            unexpected.append(address)
-            raise AssertionError("fixture must stay offline")
-        return connect(sock, address)
+    def guard(sock, *args, **_kwargs):
+        unexpected.append(args[:1])
+        raise AssertionError("fixture must stay offline")
 
-    monkeypatch.setattr(socket.socket, "connect", guard)
+    block_network_except_socketpair(monkeypatch, guard)
     yield
     assert not unexpected
 
@@ -179,7 +177,7 @@ def test_candidate_activation_requires_delivered_or_addressable_payload(tmp_path
     resource = "Forecast text with a distinct marker.\n" * (18_000 if large else 2)
     if literal_backslash:
         (stage / "resources/section/reference.txt").write_text("Neighbour, not the reviewed file.\n", encoding="utf-8")
-    (stage / path).write_text(resource, encoding="utf-8")
+    (stage / path).write_bytes(resource.encode("utf-8"))
     frozen, live = _files(stage), _files(installed)
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path.resolve()))
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")

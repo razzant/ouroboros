@@ -615,6 +615,13 @@ def _isolate_companion_platform(monkeypatch, *, windows: bool, honours_kill: lis
     return spawned, jobs
 
 
+def _synthetic_spawn_env(settings_env):
+    """Only the settings-derived part of the spawn env is synthetic. As in ``companion_spawn_env``, each launch carries
+    the Host Service token minted for it; a was-live reconcile refreshes a companion that lacks the skill's current
+    token (``repair_host_service_bindings``)."""
+    return lambda _spec, token, **_kwargs: {**settings_env, "HOST_SERVICE_TOKEN": token}
+
+
 def _join_companion_monitors():
     for thread in threading.enumerate():
         if thread.name.startswith("companion-monitor-"):
@@ -715,7 +722,7 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
                                                 ledger=ledger)
     # Only the spawn env is synthetic (model-capable); the registration and rollback are real.
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
-                        lambda *_args, **_kwargs: {"OPENROUTER_API_KEY": "test-provider-key"})
+                        _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
     loaded, repo, drive_root = _prepare_extension(
         tmp_path, "unmetered", "def register(api):\n    api.register_companion_process('daemon')\n",
         permissions=["companion_process"],
@@ -798,7 +805,7 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
     spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, False, True],
                                                 ledger=ledger)
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
-                        lambda *_args, **_kwargs: {"OPENROUTER_API_KEY": "test-provider-key"})
+                        _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
     # Reconcile's health stamp and the journal's would run git through the patched spawn seam.
     for stamp in ("code_stamp", "fresh_code_stamp"):
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
@@ -912,7 +919,7 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
     clean_extension_runtime_state()
     spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
                                                 ledger={"down": False})
-    monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", _synthetic_spawn_env({}))
     for stamp in ("code_stamp", "fresh_code_stamp"):  # git would run through the patched spawn seam
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
     loaded, repo_root, drive_root = _prepare_extension(

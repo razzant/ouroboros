@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import socket
 import stat
 import threading
 from pathlib import Path
@@ -26,6 +25,7 @@ from ouroboros.tools.registry import ToolRegistry
 
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401 (autoload fixture)
 from tests._extension_loader_shared import _write_ext_skill, version_plugin
+from tests._socket_seal import block_network_except_socketpair
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 
 
@@ -127,13 +127,11 @@ def world(tmp_path, monkeypatch, request):
         return capability_read(*args, **{**kwargs, "allow_fetch": False})
 
     monkeypatch.setattr(capability_evidence, "probe", cache_only)
-    connect = socket.socket.connect
 
-    def reject_network(sock, address):
-        assert sock.family not in (socket.AF_INET, socket.AF_INET6), f"unexpected network call: {address!r}"
-        return connect(sock, address)
+    def reject_network(sock, *args, **_kwargs):
+        raise AssertionError(f"unexpected network call: {args[:1]!r}")
 
-    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    block_network_except_socketpair(monkeypatch, reject_network)
     set_review_pool(monkeypatch, pool_roster(*(pool_seat(f"seat-{i}", route) for i, route in enumerate(SEATS))))
     writer, consumer = ToolRegistry(repo, drive), ToolRegistry(repo, drive)
     writer._ctx.task_id = "candidate-writer"

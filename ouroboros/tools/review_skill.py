@@ -88,11 +88,9 @@ def skill_contract_fingerprint() -> str:
 
 
 def skill_contract_words() -> Tuple[list, list, list]:
-    """``(every seat, packet, retrieving)``: the skill brief's own text over fixed placeholders in these branches (the
-    brief with each re-review state, its cuts for size and the author's words, the install origin of each kind, the
-    payload pasted or not on each delivery and address, the required-source section with and without unchanged
-    files), and what selects the governance the layer owes. The rubric and every other guide body, the payload, the
-    manifest and the records are data."""
+    """``(every seat, packet, retrieving)``: render the brief over fixed facts for each re-review state, size cut,
+    origin, layout, delivery, source address and unchanged-file variant. Guide bodies, authored words, records,
+    manifest, inventory and payload are data; include the instructions and governance selectors here."""
     from ouroboros.tools import governance_context as governance
     from ouroboros.tools.review_multi_model import triad_stable_head
 
@@ -111,7 +109,9 @@ def skill_contract_words() -> Tuple[list, list, list]:
                for by in ("ouroboros", "owner") for basis in (*skill_review_packs.INSTALL_TRUST_WORDS, "⟨basis⟩")]
     row = [{"path": "⟨path⟩", "disposition": "⟨disposition⟩", "complete_chars": 1}]
     cuts = [rule.format(count=1, plural="s", where="⟨where⟩", record_id="⟨record⟩") for rule in _REREVIEW_RULES.values()]
-    own = [SKILL_CHECKLIST_SECTION, *(text for brief in briefs for text in brief), *cuts, *origins,
+    own = [SKILL_CHECKLIST_SECTION, *(text for brief in briefs for text in brief), *cuts, *origins, _CANDIDATE_ORIGIN,
+           skill_review_packs.candidate_layout_section({"⟨script⟩": "executable", "⟨dir⟩": "directory"}),
+           skill_review_packs.payload_layout_section({"owner_executable_files": [], "empty_directories": []}),
            *governance.SKILL_REQUIRED_CHAPTERS, governance.SKILL_PLUGIN_API_PATH, *governance.SKILL_PLUGIN_API_FACTS,
            governance.SKILL_UI_VALIDATION_PATH, *governance.SKILL_UI_FACTS]
     packet = [SKILL_USER_TURN, triad_stable_head(SKILL_LAYER, ""), _packet_prompt("⟨stable⟩", "⟨body⟩", "⟨dynamic⟩"),

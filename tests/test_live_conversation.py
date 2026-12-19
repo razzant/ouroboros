@@ -444,9 +444,11 @@ def test_active_call_reload_waits_and_owner_disable_cancels(host_world, monkeypa
     from ouroboros.contracts.live_conversation import LiveOptions
     host = host_world.host
     provider_name, feature_name = 'fixture', 'fixture-feature'
+    api_instances = registry._extensions[provider_name].api_instances  # a loaded skill's api carries its drive root
     provider_bundle = registry._ExtensionRegistrations(generation_digest='generation',
-        realtime_providers=['fixture:voice'], api_instances=registry._extensions[provider_name].api_instances)
-    feature_bundle = registry._ExtensionRegistrations(generation_digest='generation', conversation_features=['fixture:call'])
+        realtime_providers=['fixture:voice'], api_instances=api_instances)
+    feature_bundle = registry._ExtensionRegistrations(generation_digest='generation',
+        conversation_features=['fixture:call'], api_instances=api_instances)
     monkeypatch.setitem(registry._extensions, provider_name, provider_bundle)
     monkeypatch.setitem(registry._extensions, feature_name, feature_bundle)
     monkeypatch.setitem(host.turn.feature, 'skill', feature_name)

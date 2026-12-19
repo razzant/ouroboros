@@ -5,7 +5,6 @@ import hashlib
 import json
 import pathlib
 import shutil
-import subprocess
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -278,16 +277,7 @@ def test_catalog_reload_counts_and_declared_input_invalidation(tmp_path, monkeyp
             extra_frontmatter=f"dependencies: [dummy_pkg]\ncatalog_inputs:\n  settings: [{label_keys[name]}]\n  environment: [LANG]\n",
         )
         _mark_isolated_deps_installed(drive, skill)
-    children = []
-    popen = subprocess.Popen
-
-    def counted(cmd, *args, **kwargs):
-        if "ouroboros.extension_process_runner" in cmd:
-            payload = json.loads(pathlib.Path(cmd[-1]).read_text(encoding="utf-8"))
-            children.append(payload["skill_name"])
-        return popen(cmd, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", counted)
+    children = _catalog_children(monkeypatch)
     settings = {label_keys["first"]: "one", label_keys["second"]: "one"}
 
     def reload():
@@ -362,15 +352,17 @@ def _on_the_server(monkeypatch, drive, repo, settings, name):
 
 
 def _catalog_children(monkeypatch) -> list:
-    """The catalog children spawned from now on, by skill."""
-    children, popen = [], subprocess.Popen
+    """Count launches without replacing Popen: containment needs its identity to retire each child."""
+    from ouroboros import extension_process_runner as runner
 
-    def counted(cmd, *args, **kwargs):
+    children, launch = [], runner.contained_popen
+
+    def counted(popen_cls, cmd, *args, **kwargs):
         if "ouroboros.extension_process_runner" in cmd:
             children.append(json.loads(pathlib.Path(cmd[-1]).read_text(encoding="utf-8"))["skill_name"])
-        return popen(cmd, *args, **kwargs)
+        return launch(popen_cls, cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "Popen", counted)
+    monkeypatch.setattr(runner, "contained_popen", counted)
     return children
 
 
