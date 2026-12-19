@@ -819,8 +819,7 @@ def _read_sealed(root: Path, store: ChronicleStore, record: Mapping[str, Any], r
         except (chat_chain.RowAddressError, ValueError):  # a bound that no longer resolves
             stored = []
 
-    # For an address-only range, a resolved window still fences its interior; do not replace a missing interior row.
-    # Without a window each edge the page proves bounds this first read too: a window already clipped ``stored``.
+    # A resolved window fences an address-only range's interior; without one, each proven edge bounds this read.
     fenced = window is not None or (fences and bool(stored))
     held, copies, firsts = members(stored, fenced, [] if window is not None else proof)
     if not fenced and {entry[0]["row_sha256"] for entry in held} != wanted:
