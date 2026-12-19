@@ -212,6 +212,7 @@ def _inject_once(monkeypatch, owner, name, act, *, after=False, when=lambda *a, 
 
 @pytest.mark.parametrize("boundary,kind", [
     ("services", "registration"), ("review", "status"), ("drain", "late_output"), ("services", "deletion"),
+    ("pause_return", "status"),
     ("inside_first_segment", "status"),
     ("last_projection", "status"), ("last_projection", "registration"),
     ("last_projection", "late_output"), ("last_projection", "deletion"),
@@ -240,6 +241,11 @@ def test_a_child_change_between_or_inside_segments_holds_the_retained_answer(tre
         done = _inject_once(monkeypatch, loop, "_drain_incoming_messages", act,  # the final close's drain only
                             when=lambda *a, **k: getattr(getattr(k.get("owner_ctx"), "owner_message_admission_agent",
                                                                  None), "_accepting_owner_messages", True) is False)
+    elif boundary == "pause_return":
+        from ouroboros import delegate_resume
+
+        # Evidence can change beside a selected answer while it is parked, even without an owner's new words.
+        done = _inject_once(monkeypatch, delegate_resume, "selected_answer_context", act, after=True)
     elif boundary == "last_projection":
         projections = []
 
