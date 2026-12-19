@@ -35,6 +35,7 @@ from scripts.contributor_review_evidence import (
     write_contributor_packet,
 )
 from tests import _contributor_packet_shared as shared
+from tests._private_scratch import use_synthetic_temp_parent
 from tests._review_session_route_shared import FakeGateway, fake_route  # noqa: F401 - imported pytest fixture
 from tests._socket_seal import block_network_except_socketpair
 from tests.review_pool_rosters import pool_roster, pool_seat
@@ -309,13 +310,22 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
     root itself is the only scope a seat may claim."""
     import subprocess
 
-    from ouroboros import claudexor_daemon, delegate_invocation, review_checking
+    from ouroboros import claudexor_daemon, delegate_invocation, review_checking, session_scratch, session_scratch_allocation
     from ouroboros.gateways import claudexor as gateway_module
     from ouroboros.review_execution import (
         SessionInvocation,
         run_delegated_review_session,
     )
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
+    temp = (tmp_path / "temp").resolve()
+    stage = session_scratch_allocation.stage_scratch
+
+    def stage_in_test(parent, *args, **kwargs):
+        assert parent == temp, "a test must not allocate its seat scratch outside tmp_path"
+        return stage(parent, *args, **kwargs)
+
+    monkeypatch.setattr(session_scratch_allocation, "stage_scratch", stage_in_test)
     repo = tmp_path / "repo"
     repo.mkdir()
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
@@ -362,6 +372,9 @@ def test_the_real_writer_binds_a_full_access_auto_seat_until_its_scope_is_redire
     assert start["target_root"] == str(repo) and start["execution_root"] == body["execution"]["workspaceRoot"]
     assert facts["requested_access"] == "full" and facts["applied_access"] == "full"
     assert facts["applied_profile"] == "auto-1" and facts["checking_evidence"]["status"] == "retained"
+    [scratch_record] = (drive / "state" / "custody_trash").rglob("scratch.json")
+    scratch = session_scratch.recorded_scratch(scratch_record)
+    assert scratch.parent == temp and scratch.is_dir()
 
     # The panel's receipts of that real run, as review_operation persists them: the dispatched slot, the
     # request it rode, and the usage the writer returned (its checking receipt and provenance included).

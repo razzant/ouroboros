@@ -66,6 +66,13 @@ def new_stop_fields(source, *, previous=None, action_id="", action_binding=()):
             "requested_at": utc_now_iso(), **({"action_receipts": receipts} if receipts else {})}}, False
 
 
+def legacy_stop_control(cause):
+    """A Stop from before explicit schedule controls keeps its original release identity."""
+    if cause.get("source") in STOP_SOURCES and cause.get("request_id"):
+        return {"control_id": cause["request_id"]}
+    return {}
+
+
 def legacy_unrecorded(record):
     """No relationship decision was ever recorded: the published row shape."""
     return "followup_relation" not in record
@@ -230,8 +237,10 @@ def policy_view(root, data, record, *, read_result=None):
         origin = origin_of(record)
         origin_ids = set(origin.values()) - {""}
         reader = SimpleNamespace(load=read)
-        control_ids = origin_ids | {_validated_single_cancel_target(root, tid, txn=reader) for tid in origin_ids}
+        retry_leaves = {tid: _validated_single_cancel_target(root, tid, txn=reader) for tid in origin_ids}
+        control_ids = origin_ids | set(retry_leaves.values())
         intents = active_intents(root, strict=True) if control_ids else {}
+        copies = {}
         for tid in sorted(control_ids):
             row = read(tid)
             # A published row outlives its collected origin (no recorded Stop
@@ -240,13 +249,22 @@ def policy_view(root, data, record, *, read_result=None):
                 raise ValueError("followup_origin_unavailable")
             row = row or {}
             intent = intents.get(str(tid).strip()) or {}
-            stop = intent.get("followup_stop") or row.get("followup_stop") or {}
-            if not stop:
-                old = intent or row.get("cancel_origin") or {}
-                if old.get("source") in STOP_SOURCES and old.get("request_id"):
-                    stop = {"control_id": old["request_id"]}
+            cause = row.get("cancel_origin") or {}
+            copied = row.get("cancel_origin_copy")
+            if (row.get("status") in _TRULY_TERMINAL_STATUSES and cause.get("scope") == "cascade"
+                    and isinstance(copied, dict)):
+                owner = copied.get("task_id")
+                if (isinstance(owner, str) and owner != tid and retry_leaves.get(owner) == tid
+                        and copied.get("request_id") == cause.get("request_id")
+                        and (legacy := legacy_stop_control(cause))):
+                    copies["stop:" + owner] = legacy["control_id"]
+                    cause = {}  # this provenance never owns the leaf's independent control
+            stop = intent.get("followup_stop") or row.get("followup_stop") or legacy_stop_control(intent or cause)
             if stop:
                 controls["stop:" + tid] = stop["control_id"]
+        # A settled old copy can supply an otherwise missing logical control. A direct
+        # control wins regardless of ID order, including when Restore already released it.
+        controls = {**copies, **controls}
         root_id = str(origin.get("root_task_id") or "")
         fence = read_fence(root, root_id) if root_id else {}
         if fence_closed(fence):

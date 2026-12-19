@@ -318,12 +318,14 @@ def _intent_outcome_fields(intent: Dict[str, Any]) -> Dict[str, Any]:
     time — so a child that finished first keeps a decision-free completed record."""
     if not isinstance(intent, dict):
         return {}
-    fields = {"cancel_observation": dict(intent["observation"])} if isinstance(intent.get("observation"), dict) else {}
+    origin_snapshot = intent.get("cascade_origin")
+    cause = origin_snapshot if isinstance(origin_snapshot, dict) else intent  # not custody or parent authority
+    fields = {"cancel_observation": dict(cause["observation"])} if isinstance(cause.get("observation"), dict) else {}
     # Preserve the recorded cause after the active intent is removed. Actor
     # evidence is independent of requested_by, which also drives parent decisions.
-    origin = {key: str(intent[key]) for key in (
+    origin = {key: str(cause[key]) for key in (
         "source", "requested_by", "scope", "reason", "requested_at", "request_id", "stop_policy",
-    ) if intent.get(key)}
+    ) if cause.get(key)}
     request_origin = (fields.get("cancel_observation") or {}).get("request_origin")
     if isinstance(request_origin, dict):
         origin["request_origin"] = dict(request_origin)
@@ -335,6 +337,29 @@ def _intent_outcome_fields(intent: Dict[str, Any]) -> Dict[str, Any]:
     if intent.get("reason"):
         fields["parent_decision_reason"] = str(intent.get("reason") or "")
     return fields
+
+
+def _cascade_result_guard(q, task_id, intent, *, covering_retry_stop=None):
+    """Keep the cascade's cause separate from the exact claim that may settle or stamp a parent decision."""
+    intent = intent or {}
+    if not (intent.get("cascade_latch") or covering_retry_stop):
+        return {}
+    from ouroboros import cancel_intents
+    from ouroboros.store import acquisition_budget
+
+    def commit(write, *args, wait=False, **kwargs):
+        # Keep the shared lock only across the final store write, not file recovery or custody.
+        with cancel_intents.cancellation_projection_lock(q.DRIVE_ROOT, wait=False), acquisition_budget(0):
+            return write(*args, **kwargs)
+
+    def origin(txn, _before, after):
+        covering = (cancel_intents.claimed_cascade(q.DRIVE_ROOT, txn, task_id, intent) if intent.get("cascade_latch")
+                    else cancel_intents.covering_retry_stop(q.DRIVE_ROOT, txn, task_id, covering_retry_stop))
+        return {**after, **_intent_outcome_fields({**intent, "cascade_origin": covering}),
+                # The physical result reports the cause; the logical root still owns the schedule Stop.
+                "cancel_origin_copy": {"task_id": covering["task_id"], "request_id": covering["request_id"]}}
+
+    return {"_publication": commit, "_last_word": origin}
 
 
 def _reconstructed_cost_fields(q: Any, task_id: str, task: Dict[str, Any]) -> Dict[str, Any]:
@@ -435,7 +460,7 @@ def _register_owed_terminal_delivery(
             pathlib.Path(q.DRIVE_ROOT) / "logs" / "supervisor.jsonl",
             {"ts": utc_now_iso(), "type": "terminal_delivery_handoff",
              "task_id": task_id, "settled_status": stored_status,
-             "reason": "no_lineage_chat"},
+             "reason": "no_ordinary_final_owed" if stored_status == STATUS_COMPLETED else "no_lineage_chat"},
         ))
     except Exception:
         log.warning("owed terminal-delivery registration failed for %s", task_id, exc_info=True)
@@ -713,6 +738,36 @@ def _reconcile_delegated_runs_on_kill(q: Any, task_id: str) -> List[str]:
     return list(_audit_delegated_runs_on_kill(q, task_id).get("unreconciled") or [])
 
 
+def _recover_cascade_retry_leaf(q, task_id, intent, outcomes) -> bool:
+    """A verified physical retry can outlive the live maps, even with no legacy latch."""
+    from ouroboros.cancel_intents import _LATCH_SOURCE, request_cancel
+    from supervisor.queue_transitions import settled_status_of
+    from supervisor.task_ownership import cascade_retry_leaf
+
+    root = q.DRIVE_ROOT
+    try:
+        leaf = cascade_retry_leaf(root, task_id)
+        if leaf is None:
+            return True
+        physical = leaf["task_id"]
+        if settled_status_of(leaf):
+            return _settled_retry_files_ready(q, physical)
+        if physical in outcomes:
+            return False  # do not add a fifth retry to the ordinary custody sweep
+        exact = request_cancel(root, physical, source=_LATCH_SOURCE,
+                               reason="physical retry of a stopped tree", latch_cascade_request=intent["request_id"])
+        if not exact.get("already_settled"):
+            if exact.get("cascade_latch") != intent["request_id"]:
+                return False  # Close, an independent Stop or changed authority owns its own replay
+            outcomes[physical] = state = q.cancel_task_custody(physical, deliver=False)
+            if state not in _CANCEL_TERMINALIZED:
+                return False
+        return _settled_retry_files_ready(q, physical)
+    except Exception:
+        log.warning("Cascade retry recovery could not be confirmed for %s", task_id, exc_info=True)
+        return False
+
+
 def _stop_open_tree_runs(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The cascade's verdict over its tree's open delegated runs, before its postcondition.
 
@@ -922,7 +977,7 @@ def _finish_captured_chat_turn(
         return CANCEL_FAILED
     stored = load_task_result(q.DRIVE_ROOT, task_id) or {}
     if str(stored.get("status") or "") not in SETTLED_STATUSES:
-        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent)
+        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent, deliver=deliver)
     _settle_intent(q, task_id, outcome=SETTLED_ALREADY,
                    detail=str(stored.get("status") or ""), intent=intent)
     return CANCEL_ALREADY_SETTLED if outcome == DIRECT_TURN_STOP_GONE else CANCEL_CANCELLED
@@ -1007,25 +1062,195 @@ def live_presence_row(row: Any) -> bool:
             and not queue_kept(row))
 
 
+def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> None:
+    """A claimed Stop can reach the gone author's own runs without deciding its result."""
+    from ouroboros import cancel_intents as ci
+    from ouroboros.delegate_custody_current import task_snapshot
+    from ouroboros.delegate_custody_reconcile import reconcile_task_runs
+    from ouroboros.task_results import STATUS_CANCELLED
+
+    try:
+        root = pathlib.Path(q.DRIVE_ROOT)
+        # Recheck after copy-back's wait; an obsolete claim or any live/unknown owner grants nothing here.
+        current = ci.active_intent(root, task_id, strict=True) if intent else None
+        if (not current or current["state"] != ci.INTENT_CLAIMED
+                or any(current.get(key) != intent.get(key) for key in ("request_id", "generation"))
+                or q.task_has_live_ownership(task_id)):
+            return
+        # Finishing normally also closes an ordinary run. An unread author verdict is not enough
+        # to speak for a review panel or a lookup-only recovered start.
+        run_ids = {run.run_id for run in task_snapshot(root, task_id)["runs"].values()
+                   if not run.settled and not run.review_owned and run.resume_start_state is None}
+        if run_ids:
+            reconcile_task_runs(root, task_id, deliberate_terminal=STATUS_CANCELLED, run_ids=run_ids)
+    except Exception:
+        log.warning("Could not reconcile bound runs while copy-back for %s is pending", task_id, exc_info=True)
+
+
+class MissCopybackPending(RuntimeError):
+    """An addressed file recovery whose proof is still owed (messages contain no paths)."""
+
+
+def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False):
+    """Recover the stopped attempt's files, or verify that another custodian already recovered them."""
+    from ouroboros.cancel_intents import claimed_cascade
+    from ouroboros.cancel_retry_lineage import retry_root_shape, validated_retry_root
+    from ouroboros.confined_files import physical_path
+    from ouroboros.headless import (
+        _startup_child_drive, adopt_child_drive, prepare_terminal_task_files, terminal_task_files_ready,
+    )
+    from ouroboros.obligations import capture_gap_owes_debt
+    from ouroboros.task_custody import child_layout_owner
+    from ouroboros.task_results import (
+        STATUS_RUNNING, STATUS_SCHEDULED, cancellation_blocks_child_result, load_task_result, task_result_ended,
+    )
+
+    root = pathlib.Path(q.DRIVE_ROOT)
+    if cancellation_blocks_child_result(current):
+        return current  # do not re-open a confirmed cancellation to read or capture a producer
+    child = str(current.get("child_drive_root") or "").strip()
+    ended = task_result_ended(current)
+    retry = retry_root_shape(task_id, current)["is_retry_root_attempt"]
+    unmirrored_retry = not child and retry and (ended or current["status"] in {STATUS_SCHEDULED, STATUS_RUNNING})
+    file_debt = ended and not terminal_task_files_ready(root, current, current)
+    if not (unmirrored_retry or file_debt):
+        if not child or ended:
+            return current if ended else None
+        if verify_only:
+            raise MissCopybackPending("terminal source or file receipt still unconfirmed")
+        adopted = adopt_child_drive(root, pathlib.Path(child), task_id, strict_source=True)
+        # Adoption returns the canonical row observed or committed under custody. A ready
+        # ending from the addressed drive needs no second, independently contended read.
+        if adopted and terminal_task_files_ready(root, {**adopted, "id": task_id, "drive_root": child}, adopted):
+            return adopted
+        adopted, adopted_stamp = load_task_result(root, task_id, strict=True, signed=True)
+        if not adopted:
+            raise MissCopybackPending("result disappeared during adoption")
+        if task_result_ended(adopted) and not terminal_task_files_ready(root, adopted, adopted):
+            return _copy_back_on_miss(q, task_id, adopted, intent, adopted_stamp)
+        return adopted
+
+    from ouroboros.store import open_store
+    from ouroboros.task_store import signature
+    from ouroboros.terminal_time import execution_owner_attempt
+    from ouroboros.workspace_capture_result import restored_store_spellings
+
+    with open_store(root, write=False) as txn:
+        if signature(root, task_id, txn=txn) != stamp:
+            raise MissCopybackPending("result changed before file recovery")
+        debt = txn.get_row("pending_drives", task_id)
+        predecessor = ""
+        if retry and (debt is not None or child):
+            predecessor = (claimed_cascade(root, txn, task_id, intent)["task_id"] if intent.get("cascade_latch")
+                           else validated_retry_root(root, task_id, txn=txn, legacy_pair=True)[0])
+            if not predecessor:
+                raise MissCopybackPending("retry lineage unproven")
+    if unmirrored_retry:
+        if debt is None:
+            if not file_debt:
+                return current if ended else None  # no recorded handoff
+            unmirrored_retry = False  # the canonical workspace may still owe its own capture
+        elif (not isinstance(debt, dict) or debt.get("task_id") != task_id or debt.get("discovery_only") or debt.get("capture_only")
+                or not (debt.get("execution_drive_root") if debt.get("handoff") else debt.get("drive_root"))
+                or bool(debt.get("handoff")) != bool(debt.get("execution_drive_root"))):
+            if not (isinstance(debt, dict) and ended and debt.get("capture_only")
+                    and not (debt.get("drive_root") or debt.get("execution_drive_root"))):
+                raise MissCopybackPending("retry execution placement unproven")
+            unmirrored_retry = False  # a capture-only row locates no separate producer
+    spellings = restored_store_spellings(root)
+    selected = _startup_child_drive(root, current, debt)
+    if unmirrored_retry and selected != _startup_child_drive(root, {}, debt):
+        raise MissCopybackPending("retry result and recorded handoff disagree on placement")
+    split = selected is not None and selected != spellings[0]
+    if (split and (not selected.is_relative_to(spellings[0])
+                   or child_layout_owner(selected.relative_to(spellings[0]).parts) not in {task_id, predecessor} - {""})
+            or child and selected != physical_path(spellings, child)):
+        raise MissCopybackPending("execution drive does not match the stopped attempt")
+    task = {**current, "id": task_id, **({"drive_root": str(selected)} if selected is not None else {})}
+    if not split and not ended:
+        return None  # no separate producer; the canonical result is checked again before settlement
+    if ended and terminal_task_files_ready(root, task, current) and not capture_gap_owes_debt(current, debt):
+        return current
+    if verify_only:
+        raise MissCopybackPending("terminal source or file receipt still unconfirmed")
+    source_recovery = "terminal"
+    if unmirrored_retry and split:
+        attempt = current.get("task_attempt")
+        mark = current.get("admitted_dispatch_attempt", attempt)
+        owner = current.get("execution_owner")
+        if (current["status"] == STATUS_SCHEDULED and attempt is None and owner is None
+                and not debt.get("handoff") and not debt.get("capture_started")
+                and ("admitted_dispatch_attempt" not in current or type(mark) is int and mark >= 1)):
+            # The old RUNNING mirror could fail after recording placement. An admission mark
+            # is not the missing attempt witness: only an empty, readable source can settle Stop.
+            source_recovery = "absent_only"
+        elif (type(attempt) is not int or attempt < 0 or type(mark) is not int or mark != attempt
+                or current["status"] == STATUS_RUNNING and (not isinstance(owner, dict) or owner.get("kind") != "pooled")
+                or owner is not None and execution_owner_attempt(task_id, owner) != attempt):
+            raise MissCopybackPending("retry handoff locates the drive but proves no physical attempt")
+        elif not ended:
+            source_recovery = "terminal_or_absent"
+    if q.task_has_live_ownership(task_id):
+        raise MissCopybackPending("terminal file producer still owns work")
+    prepared = prepare_terminal_task_files(root, task, startup_result=current, startup_debt=debt,
+                                           source_recovery=source_recovery)
+    if prepared.get("terminal_source_absent") is True:
+        return None  # the producer is gone and its exact source has no current terminal
+    if source_recovery == "absent_only":
+        raise MissCopybackPending("retry handoff proves no physical attempt and source absence is unconfirmed")
+    if prepared["error"] or not terminal_task_files_ready(root, task, prepared["result"]):
+        raise MissCopybackPending("terminal source or file receipt still unconfirmed")
+    return prepared["result"]
+
+
+def _settled_retry_files_ready(q, physical) -> bool:
+    from ouroboros.task_results import load_task_result, task_result_ended
+
+    current, stamp = load_task_result(q.DRIVE_ROOT, physical, strict=True, signed=True)
+    if not task_result_ended(current):
+        return False
+    _copy_back_on_miss(q, physical, current, {}, stamp)  # returns only after proving readiness or raises
+    return True
+
+
+def failed_cancel_is_resolved(q, task_id):
+    """A concurrent teardown may close a refusal, but a terminal checkpoint alone cannot."""
+    from ouroboros.cancel_retry_lineage import retry_root_shape
+    from ouroboros.headless import terminal_task_files_ready
+    from supervisor.queue_transitions import task_has_live_ownership
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    reads = TaskOwnershipRead(q.DRIVE_ROOT)
+    try:
+        row = reads.load(task_id)
+        if not terminal_task_files_ready(reads.root, row, row) or task_has_live_ownership(task_id, ownership=reads):
+            return False
+        if retry_root_shape(task_id, row)["is_retry_root_attempt"]:
+            # An early terminal may omit its inherited producer. Confirm the same proof as custody without adopting.
+            _copy_back_on_miss(q, task_id, row, {}, reads.stamps[task_id], verify_only=True)
+        return True
+    except Exception:
+        log.warning("Could not confirm teardown of %s", task_id, exc_info=True)
+        return False
+
+
 def _finalize_cancel_intent_on_miss(
-    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None,
+    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
 ) -> str:
     """Neither queued nor running: settle an open cancel intent (or a legacy
     ``cancel_requested`` latch file) as cancelled with reconstructed cost.
 
     Three things this lane must NOT do. It must not invent a task: an intent for
-    an id that has no durable result at all names a task that never existed, and
-    fabricating a ``cancelled`` row with $0 for it would put a phantom task in the
-    ledger — it settles as ``not_found`` instead. It must not take a row whose
+    an id with no result may still be in a saved queue. Once absence is proved,
+    settle ``not_found`` instead of fabricating a ``cancelled`` row. It must not take a row whose
     execution owner is a live Presence turn (no supervisor map knows it): that
     settles ``not_found`` too, the row untouched. And it must not bury a child
-    that finished: when the row names a child drive, the child's own result is
-    copied back BEFORE the cancelled write, so a crash of the split-drive
-    copy-back window cannot cost a completed answer. Nor does a direct restore fence
-    bury an answer the host already owes or delivered under cancel text and a
+    that finished: reconcile its verified drive and file debt before the cancelled write.
+    Nor does a direct restore fence bury an answer the host already owes or delivered under cancel text and a
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
-    from supervisor.queue_transitions import _settled_status
+    from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
         SETTLED_ALREADY,
         _active_intent,
@@ -1043,17 +1268,21 @@ def _finalize_cancel_intent_on_miss(
         active = dict(intent or {})
         if not active:
             active = _active_intent(q, task_id)
-        existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
+        existing, stamp = load_task_result(q.DRIVE_ROOT, task_id, strict=True, signed=True)
+        existing = existing or {}
         legacy_latch = str(existing.get("status") or "") == STATUS_CANCEL_REQUESTED
         if not active and not legacy_latch:
             return CANCEL_NOT_FOUND
         if not existing:
-            # No durable row ANYWHERE for this id: nothing was ever scheduled
-            # under it (a mistyped/stale id reaching the cancel ingress). Settle
-            # the intent honestly rather than minting a cancelled task.
-            _settle_intent(q, task_id, outcome="not_found",
-                           detail="no durable task result for this id", intent=intent)
-            return CANCEL_NOT_FOUND
+            # The tree owns its root miss and the summary. The scope CAS also
+            # returns a matching member claim if a single Stop widened meanwhile.
+            cascade = active.get("scope") == SCOPE_CASCADE
+            if not cascade and single_stop_miss_queue_blocked(task_id):
+                _release_intent_claim(q, task_id, error="queue custody unresolved after Stop miss", intent=intent)
+                return CANCEL_FAILED
+            settled = _settle_intent(q, task_id, outcome=SETTLED_NOT_FOUND,
+                                     detail="no durable task result for this id", intent=intent)
+            return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
         if live_presence_row(existing):
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only
@@ -1077,23 +1306,30 @@ def _finalize_cancel_intent_on_miss(
                 "Cancel finalize-on-miss for %s yielded to a newer custody claim", task_id,
             )
             return CANCEL_FAILED
-        # A4/completion-wins on the split-drive lane: promote the child's own
-        # terminal result first when the row names a child drive. The rows' own
-        # facts decide the merge: a bare task would let the child's rows replace
-        # the row's current capture and history.
+        # Completion wins on the split-drive lane, including verified boot file debt.
         try:
-            from ouroboros.headless import adopt_child_drive
+            saved = _copy_back_on_miss(q, task_id, existing, active, stamp)
+            if saved is None:
+                # As on the healthy miss path, re-read canonical truth before deciding what the Stop still owns.
+                saved, now = load_task_result(q.DRIVE_ROOT, task_id, strict=True, signed=True)
+                if not saved:
+                    raise MissCopybackPending("result disappeared before custody audit")
+                if now != stamp:
+                    from ouroboros.task_results import task_result_ended
 
-            if child := str(existing.get("child_drive_root") or "").strip():
-                adopt_child_drive(pathlib.Path(q.DRIVE_ROOT), pathlib.Path(child), task_id)
+                    if task_result_ended(saved):
+                        saved = _copy_back_on_miss(q, task_id, saved, active, now)
+            existing = saved
         except Exception:
-            log.debug("Finalize-on-miss child copy-back failed for %s", task_id, exc_info=True)
+            # Unknown is not a verdict for panel-owned or lookup-only runs.
+            _stop_bound_runs_after_copyback_failure(q, task_id, intent)
+            raise
         # GR5-3: neither queued nor running — the worker is gone, but its
         # delegated runs may still be live; audit custody like the kill path
         # and thread the disclosure into every miss-lane delivery below.
         # Read after child copyback: only an unsettled task will receive our
         # cancelled write. An existing terminal keeps its own custody verdict.
-        settled = _settled_status(q.DRIVE_ROOT, task_id)
+        settled = settled_status_of(existing)
         audit = _audit_delegated_runs_on_kill(
             q, task_id, **({} if settled else {"deliberate_terminal": STATUS_CANCELLED}),
         )
@@ -1113,14 +1349,13 @@ def _finalize_cancel_intent_on_miss(
             except Exception:
                 log.debug("Miss-lane custody-disclosure refresh failed for %s",
                           task_id, exc_info=True)
-            owed_ok = _deliver_on_miss(
-                q, task_id, load_task_result(q.DRIVE_ROOT, task_id) or existing, settled,
+            owed_ok = not deliver or _deliver_on_miss(
+                q, task_id, existing, settled,
                 unreconciled_runs=unreconciled,
             )
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
-        existing = load_task_result(q.DRIVE_ROOT, task_id) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
@@ -1132,6 +1367,12 @@ def _finalize_cancel_intent_on_miss(
         adopt = (isinstance(owner, dict) and owner.get("kind") == "direct"
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
+        if not deliver and not adopt:
+            # The cascade owes the message; keep this attempt's text before its row settles.
+            _, text, path = _salvage_cancelled_output(q, existing, task_id)
+            if text and not path:
+                _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
+                return CANCEL_FAILED
         adopted: Optional[Dict[str, Any]] = None
         fresh_child = False
 
@@ -1154,6 +1395,7 @@ def _finalize_cancel_intent_on_miss(
                 if not replaying and not adopted:
                     stored = write_task_result(
                         q.DRIVE_ROOT, task_id, STATUS_CANCELLED, _field_projector=observe_transition,
+                        **_cascade_result_guard(q, task_id, intent),
                         **_cancel_result_fields(
                             existing, existing=existing, **cost_fields,
                             **_intent_outcome_fields(active),
@@ -1184,7 +1426,11 @@ def _finalize_cancel_intent_on_miss(
         stored_status = str((stored or {}).get("status") or "")
         if stored_status != STATUS_CANCELLED:
             # The monotonic guard refused: something settled it while we worked.
-            owed_ok = _deliver_on_miss(q, task_id, stored or existing, stored_status,
+            from ouroboros.headless import terminal_task_files_ready
+
+            if not terminal_task_files_ready(q.DRIVE_ROOT, stored or existing, stored):
+                raise MissCopybackPending("concurrent completion still owes terminal files")
+            owed_ok = not deliver or _deliver_on_miss(q, task_id, stored or existing, stored_status,
                                        unreconciled_runs=unreconciled)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=stored_status)
@@ -1194,7 +1440,7 @@ def _finalize_cancel_intent_on_miss(
         # both the watchdog trigger and the answer. GR4-1: an unowed answer
         # reopens the intent; the publication below still proceeds — the
         # terminal truth is on disk.
-        owed_ok = _deliver_on_miss(q, task_id, stored or existing, STATUS_CANCELLED,
+        owed_ok = not deliver or _deliver_on_miss(q, task_id, stored or existing, STATUS_CANCELLED,
                                    unreconciled_runs=unreconciled)
         _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                  outcome="cancelled", detail="finalized on miss")
@@ -1205,7 +1451,8 @@ def _finalize_cancel_intent_on_miss(
                                      published_at=utc_now_iso() if fresh_child else None)
         q.persist_queue_snapshot(reason="cancel_finalize")
         return CANCEL_CANCELLED
-    except Exception:
+    except Exception as exc:
         log.debug("Cancel finalize-on-miss failed for %s", task_id, exc_info=True)
-        _release_intent_claim(q, task_id, error="finalize-on-miss failed", intent=intent)
+        cause = str(exc) if isinstance(exc, MissCopybackPending) else type(exc).__name__
+        _release_intent_claim(q, task_id, error=f"finalize-on-miss failed: {cause}", intent=intent)
         return CANCEL_FAILED

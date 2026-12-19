@@ -13,16 +13,10 @@ import os
 import pathlib
 import shutil
 import stat
-from typing import Any
+from typing import Any, Callable
 
 
-def force_rmtree(path: Any) -> None:
-    """Best-effort recursive delete that also removes read-only files (module docstring). It only
-    adds owner bits, only inside the tree and never through a link (a target may live outside it):
-    a removal its folder refuses makes that folder writable, and a folder that could not be
-    listed is made listable and removed in turn."""
-    root = os.path.abspath(os.fspath(path))
-
+def _permission_retry(root: str) -> Callable:
     def _linked(info):  # a link, or a Windows junction (reparse point)
         return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
@@ -45,10 +39,30 @@ def force_rmtree(path: Any) -> None:
         except Exception:
             pass
 
+    return _on_error
+
+
+def force_rmtree(path: Any) -> None:
+    """Best-effort recursive delete, granting owner bits only inside the tree; never follows links."""
+    root = os.path.abspath(os.fspath(path))
     try:
-        shutil.rmtree(pathlib.Path(path), onerror=_on_error)
+        shutil.rmtree(pathlib.Path(path), onerror=_permission_retry(root))
     except Exception:
         pass
+
+
+def force_remove_child(path: pathlib.Path, *, remove: Callable) -> None:
+    """Remove one child of a verified disposable container. The same permission retry may grant its
+    parent (the container), but the remover never traverses siblings. The caller verifies absence.
+    Only a real directory uses ``shutil.rmtree``; a file/link uses ``os.unlink`` (junction: ``os.rmdir``)."""
+    retry = _permission_retry(os.path.abspath(path.parent))
+    if remove is shutil.rmtree:
+        shutil.rmtree(path, onerror=retry)
+    else:
+        try:
+            remove(path)
+        except PermissionError:
+            retry(remove, path, None)
 
 
 __all__ = ["force_rmtree"]

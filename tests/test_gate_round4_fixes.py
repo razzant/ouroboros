@@ -91,30 +91,73 @@ def test_gr4_1_cascade_summary_registration_failure_keeps_the_intent(qenv, monke
     """A cascade whose summary could NOT be durably owed must leave the root's
     cascade intent OPEN (watchdog re-runs it, loudly via the typed event) —
     settling would replay the incident to silence. A healed registry converges."""
-    from supervisor import workers
+    from ouroboros.gateway.tasks import _drive_stop
+    from supervisor import terminal_delivery as td, workers
 
     queue = _CaptureQueue()
     monkeypatch.setattr(workers, "get_event_q", lambda *, create=True: queue, raising=False)
     monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *a, **kw: None)
-    write_task_result(qenv.drive, "cs1", STATUS_CANCELLED, chat_id=6, result="killed")
-    ci.request_cancel(qenv.drive, "cs1", scope=ci.SCOPE_CASCADE, allow_settled_target=True)
+    write_task_result(qenv.drive, "cs1", STATUS_CANCELLED, chat_id=6,
+                      result="killed", terminal_origin="host_salvage")
+    member = {"chat_id": 6, "parent_task_id": "cs1", "root_task_id": "cs1"}
+    qenv.q.PENDING.append({"id": "cs1-kid", **member})
+    write_task_result(qenv.drive, "cs1-kid", "scheduled", **member)
+    intent = ci.request_cancel(qenv.drive, "cs1", scope=ci.SCOPE_CASCADE, allow_settled_target=True)
+    request_id = intent["request_id"]
+    delivery_id = f"cascade:cs1:{request_id}"
+    root = load_task_result(qenv.drive, "cs1", strict=True)
+    assert (root["task_id"], root["status"], root["result"], root["terminal_origin"]) == (
+        "cs1", STATUS_CANCELLED, "killed", "host_salvage",
+    )
+    assert "cancel_receipt" not in root
+    children = [{"task_id": "cs1-kid", "outcome": STATUS_CANCELLED, "salvaged": False}]
+
+    def check_receipt():
+        saved = load_task_result(qenv.drive, "cs1", strict=True)
+        receipt = saved.pop("cancel_receipt")
+        assert saved == root  # The task-store write adds a receipt, not a new outcome.
+        assert receipt["delivery_id"] == delivery_id
+        assert receipt["settled_status"] == STATUS_CANCELLED
+        assert receipt["children"] == children
+        assert "delivered_chat_id" not in receipt  # the capture queue never sends
+
     store = _corrupt_delivery_registry(qenv.drive)
 
-    assert qenv.tl.cancel_task_by_id("cs1") is True, (
-        "the teardown itself is not gated on the registry"
+    response = _drive_stop("cs1", intent, cascade=True)
+    ack = json.loads(response.body)
+    assert response.status_code == 202 and ack["cancel_state"] == "pending"
+    assert (ack["task_id"], ack["request_id"], ack["reason_code"], ack["cascade"]) == (
+        "cs1", request_id, "teardown_unconfirmed", True,
     )
-    row = ci.active_intent(qenv.drive, "cs1")
-    assert row is not None and row["scope"] == ci.SCOPE_CASCADE, (
-        "GR4-1: unowed summary → the cascade intent stays OPEN"
-    )
-    assert any(
-        r.get("type") == "terminal_delivery_unregistered" for r in _event_rows(qenv.drive)
-    ), "the durability gap is a loud typed event"
+    assert not qenv.q.PENDING
+    child = load_task_result(qenv.drive, "cs1-kid", strict=True)
+    assert (child["task_id"], child["status"], child["parent_task_id"]) == ("cs1-kid", STATUS_CANCELLED, "cs1")
+    check_receipt()
+    assert store.read_text(encoding="utf-8") == "[1, 2, 3]"
+    row = ci.active_intent(qenv.drive, "cs1", strict=True)
+    assert row is not None and (row["scope"], row["state"], row["request_id"]) == (
+        ci.SCOPE_CASCADE, ci.INTENT_REQUESTED, request_id,
+    ), "GR4-1: unowed summary → the cascade intent stays OPEN"
+    events = _event_rows(qenv.drive)
+    assert any(r.get("type") == "terminal_delivery_registry_corrupt"
+               and r.get("op") == "register_pending_delivery" and r.get("delivery_id") == delivery_id for r in events)
+    assert any((r.get("type"), r.get("task_id"), r.get("delivery_id")) == (
+        "terminal_delivery_unregistered", "cs1", delivery_id,
+    ) for r in events), "the durability gap for this receipt is a loud typed event"
 
     # Healed registry: the watchdog replay owes the summary and settles.
     store.unlink()
+    queue.events.clear()  # Drop the first pass's best-effort live enqueue.
     assert qenv.tl.cancel_task_by_id("cs1") is True
-    assert ci.active_intent(qenv.drive, "cs1") is None, "healed registry converges"
+    assert ci.active_intent(qenv.drive, "cs1", strict=True) is None, "healed registry converges"
+    [owed] = td.pending_deliveries(qenv.drive, strict=True)
+    [sent] = [event for event in queue.events if event.get("type") == "send_message"]
+    for event in (owed, sent):
+        assert (event["delivery_id"], event["task_id"], event["chat_id"], event["system_type"]) == (
+            delivery_id, "cs1", 6, "cancel_receipt",
+        )
+    assert owed["text"] == sent["text"]
+    check_receipt()
 
 
 # --------------------------------------------------------------------------
@@ -127,6 +170,7 @@ def test_gr4_2_same_intent_replay_dedups_by_the_per_intent_delivery_id(qenv, mon
     the summary (content may differ) but mints the SAME ``cascade:<tid>:<rid>``
     id, so the delivered registry suppresses a second copy. A later separate
     cancel request (new request_id) legitimately delivers its own."""
+    from ouroboros.gateway.tasks import _drive_stop
     from supervisor import terminal_delivery as td
     from supervisor import workers
 
@@ -151,17 +195,23 @@ def test_gr4_2_same_intent_replay_dedups_by_the_per_intent_delivery_id(qenv, mon
 
     monkeypatch.setattr("ouroboros.cancel_intents.settle_intent", _crashy)
 
-    assert qenv.tl.cancel_task_by_id("cr2") is True
+    response = _drive_stop("cr2", minted, cascade=True)
+    ack = json.loads(response.body)
+    assert response.status_code == 202 and ack["cancel_state"] == "pending"
+    assert ack["request_id"] == minted["request_id"]
     sends = [e for e in queue.events if e.get("type") == "send_message"]
     assert [e["delivery_id"] for e in sends] == [did]
-    assert ci.active_intent(qenv.drive, "cr2") is not None, "crash shape: intent open"
+    (owed,) = td.pending_deliveries(qenv.drive, strict=True)
+    assert (owed["delivery_id"], owed["chat_id"], owed["text"]) == (did, 6, sends[0]["text"])
+    assert ci.active_intent(qenv.drive, "cr2", strict=True)["request_id"] == minted["request_id"]
 
     # Confirmed send → the same-intent replay delivers NOTHING new and settles.
-    td.register_delivery(qenv.drive, did)
+    assert td.register_delivery(qenv.drive, did)
     queue.events.clear()
-    assert qenv.tl.cancel_task_by_id("cr2") is True
+    assert _drive_stop("cr2", minted, cascade=True).status_code == 200
     assert [e for e in queue.events if e.get("type") == "send_message"] == []
     assert ci.active_intent(qenv.drive, "cr2") is None
+    assert not td.pending_deliveries(qenv.drive, strict=True)
 
     # A LATER separate cancel request mints a new intent → its own summary.
     second = ci.request_cancel(

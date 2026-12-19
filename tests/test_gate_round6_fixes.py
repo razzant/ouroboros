@@ -81,9 +81,8 @@ def qenv(tmp_path, monkeypatch):
 
 
 def test_gr6_1_every_ingress_passes_the_live_ownership_fact():
-    """Source pins for the ingress wiring (the custody behavior itself is
-    functionally tested above): agent tool, HTTP single, evolution stop,
-    project delete, cascade descendants."""
+    """Keep the agent, HTTP, and descendant wiring pins; exercise the two
+    supervisor ingresses at the durable intent boundary below."""
     jl = (REPO_ROOT / "ouroboros" / "tools" / "join_ledger.py").read_text(encoding="utf-8")
     assert "task_has_live_queue_ownership(status_drive_root, tid)" in jl
     assert "allow_settled_target=live_ownership" in jl
@@ -96,11 +95,6 @@ def test_gr6_1_every_ingress_passes_the_live_ownership_fact():
     assert "return task_has_live_ownership(task_id) or (cascade and task_subtree_is_live(task_id))" in gw
     assert ('if intent.get("already_settled") and still_owned():\n'
             '        intent = record(allow_settled_target=True)') in gw
-
-    qt = (REPO_ROOT / "supervisor" / "queue_transitions.py").read_text(encoding="utf-8")
-    assert qt.count("allow_settled_target=task_has_live_ownership(task_id)") == 2, (
-        "evolution stop AND project delete both pass the live-ownership fact"
-    )
 
     tl = (REPO_ROOT / "supervisor" / "task_lifecycle.py").read_text(encoding="utf-8")
     assert 'source="cascade_descendant", requested_by=task_id,\n                allow_settled_target=True' in tl
@@ -120,6 +114,47 @@ def _patch_project_registry(monkeypatch):
         lambda root, pid, detail: done["fail"].append((str(pid), str(detail))),
     )
     return done
+
+
+@pytest.mark.parametrize("source,scope", [
+    ("evolution_stop", ci.SCOPE_SINGLE),
+    ("project_delete", ci.SCOPE_CASCADE),
+])
+def test_gr6_1_settled_but_running_target_reaches_custody(qenv, monkeypatch, source, scope):
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue_transitions as qt
+
+    tid = "gr6-settled"
+    write_task_result(qenv.drive, tid, "completed", result="Original answer")
+    original = load_task_result(qenv.drive, tid, strict=True)
+    task_type = "evolution" if source == "evolution_stop" else "task"
+    qenv.q.RUNNING[tid] = {
+        "task": {"id": tid, "type": task_type, "project_id": "gr6-project"},
+        "worker_id": 0,
+    }
+    intents = []
+
+    def release_worker(task_id, **_kwargs):
+        intents.append(ci.active_intent(qenv.drive, task_id, strict=True))
+        qenv.q.RUNNING.pop(task_id)
+        return qenv.q.CANCEL_ALREADY_SETTLED
+
+    if source == "evolution_stop":
+        monkeypatch.setattr(qenv.q, "cancel_task_custody", release_worker)
+        assert qt.stop_evolution_tasks()["already_settled"] == [tid]
+    else:
+        done = _patch_project_registry(monkeypatch)
+        monkeypatch.setattr(qt, "_broadcast_projects_changed", lambda *_args: None)
+        # The custody double releases immediately; a missed cancel need not sleep.
+        monkeypatch.setattr(qt, "_WIND_DOWN_MAX_ROUNDS", 0)
+        monkeypatch.setattr(qenv.q, "cancel_task_by_id", release_worker)
+        qt.run_project_deletion(qenv.drive, "gr6-project", 8)
+        assert done == {"complete": ["gr6-project"], "fail": []}
+
+    (intent,) = intents
+    assert intent is not None and intent["request_id"]
+    assert (intent["task_id"], intent["source"], intent["scope"]) == (tid, source, scope)
+    assert load_task_result(qenv.drive, tid, strict=True) == original
 
 
 def test_gr6_1_crash_mid_delete_leaves_a_replayable_cascade_intent(

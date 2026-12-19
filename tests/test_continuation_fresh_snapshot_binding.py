@@ -330,6 +330,9 @@ def test_full_lowered_to_workspace_write_restates_access_and_the_newly_granted_s
     first, _p = _leg(tmp_path, monkeypatch, ctx, "run-1", prompt="start", access="full", row=_GRANT_ROW)
     assert first["access"] == "full" and not first["execution"].get("auxiliaryWritableRoots")
     [owned] = _GRANTED.findall(first["instructions"])  # full access: named, never granted
+    workspace = pathlib.Path(owned)
+    assert workspace.parent.parent == (tmp_path / "temp").resolve()
+    (workspace / "sentinel").write_bytes(b"same scratch across the continuation")
     _settle(tmp_path, "run-1", ctx.task_id)
     request, payload = _leg(tmp_path, monkeypatch, ctx, "run-2", prompt="continue", access="workspace_write",
                             row=_GRANT_ROW, continue_from="run-1")
@@ -338,6 +341,8 @@ def test_full_lowered_to_workspace_write_restates_access_and_the_newly_granted_s
     assert request["access"] == "workspace_write" and request["execution"]["auxiliaryWritableRoots"]
     # The same snapshot keys the same owned scratch: lowered access now grants exactly that folder.
     assert _GRANTED.findall(facts["binding"]) == [owned] == request["execution"]["auxiliaryWritableRoots"][:1]
+    assert (pathlib.Path(request["execution"]["auxiliaryWritableRoots"][0]) / "sentinel").read_bytes() == (
+        b"same scratch across the continuation")
     assert access_instruction("full") in first["instructions"] and access_instruction("full") not in request["prompt"]
     _pairings([first], request, facts)
 
