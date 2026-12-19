@@ -10,7 +10,8 @@ import { createChatInstance } from '../modules/chat.js';
 import { createChatHistoryPager } from '../modules/chat_history.js';
 import { messageRow } from '../modules/message_actions.js';
 import { holdsHistory } from '../modules/chat_history_replay.js';
-import { createCatchUp, roomSocket } from '../modules/room_retire.js';
+import { createCatchUp, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, layOut, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 const { createCallCards } = await import('../../skills/live_conversation/ui/call_card.js');
 
@@ -43,7 +44,7 @@ function withSignal(promise, signal) {
 }
 
 function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferences = null, initialRows = null, hasMore = false, afterCursor = true,
-    decide = null, detail = null, around = null, hidden = false } = {}) {
+    decide = null, detail = null, around = null, hidden = false, firstOpen = false, census = null, timelineText = false } = {}) {
     const rows = initialRows ? [...initialRows] : [{
         role: 'assistant', chat_id: chatId, text: 'initial 1', content: 'initial 1',
         ts: ts(1), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 },
@@ -90,9 +91,9 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
                 coverage: null,
             }),
         });
-        const waiter = held.get(mode);
+        const waiter = held.get(mode) || held.get('all');
         if (waiter) {
-            held.delete(mode);
+            if (held.get(mode) === waiter) held.delete(mode);
             return withSignal(waiter.promise.then(deliver), init.signal);
         }
         return withSignal(Promise.resolve().then(deliver), init.signal);
@@ -114,10 +115,11 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         if (address.pathname === '/api/decisions' && decide) return decide(JSON.parse(init.body));
         if (address.pathname.startsWith('/api/tasks/') && detail) return detail(decodeURIComponent(address.pathname.slice(11)));
         if (address.pathname === '/api/state') {
-            return { ok: true, status: 200, json: async () => ({ active_direct_turns: [] }) };
+            stateFetches += 1;
+            return { ok: true, status: 200, json: async () => census?.() || { active_direct_turns: [] } };
         }
         return { ok: true, status: 200, json: async () => ({}) };
-    });
+    }, { timelineText });
     const priorSocket = globalThis.WebSocket;
     const priorQuery = ElementStub.prototype.querySelector;
     ElementStub.prototype.querySelector = function (selector) {
@@ -151,12 +153,12 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         windowListeners.get(type).add(fn);
     };
     globalThis.window.removeEventListener = (type, fn) => windowListeners.get(type)?.delete(fn);
-    let credits = 0, stateReads = 0;
+    let credits = 0, stateReads = 0, stateFetches = 0;
 
-    let connected = true, opened = true, seq = 0;
+    let connected = !firstOpen, opened = connected, seq = 0;
     const listeners = new Map();
     const rawWs = {
-        ws: { readyState: 1 },
+        ws: { readyState: connected ? 1 : 0 },
         on(type, fn) {
             if (!listeners.has(type)) listeners.set(type, new Set());
             listeners.get(type).add(fn);
@@ -174,11 +176,13 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
     const ws = roomSocket(rawWs);
     // A window already hidden when the room mounts (no visibilitychange: the room is live, reading no state until shown).
     if (hidden) Object.assign(globalThis.document, { hidden: true, visibilityState: 'hidden' });
+    const state = { activePage: 'chat', projectChatIds: new Set(chatId === 1 ? [] : [chatId]), unreadCount: 0 };
     const instance = createChatInstance({
         ws,
-        state: { activePage: 'chat', projectChatIds: new Set(chatId === 1 ? [] : [chatId]), unreadCount: 0 },
+        state,
         updateUnreadBadge() {},
-        stateSnapshots: {
+        stateSnapshots: census ? createStateSnapshotSequencer((body, at, _generation, _carried, order) =>
+            instance.hydrateStateSnapshot(body, at, order)) : {
             begin: () => ({ generation: 1, requestedAt: Date.now() }),
             gate() { stateReads += 1; return Promise.resolve(this.begin()); },
             isCurrent: () => true,
@@ -218,10 +222,15 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         return release;
     };
     return {
-        instance, ws, rawWs, rows, reads, messages, mount, status, send, hold,
+        instance, state, ws, rawWs, rows, reads, messages, mount, status, send, hold,
+        holdHistory() {
+            const release = hold('all');
+            return () => { held.delete('all'); release(); };
+        },
         prefRequests: () => prefRequests,
         credits: () => credits,
         stateReads: () => stateReads,
+        stateFetches: () => stateFetches,
         setHidden(hidden) {
             globalThis.document.hidden = hidden;
             globalThis.document.visibilityState = hidden ? 'hidden' : 'visible';
@@ -251,6 +260,12 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
             });
         },
         disconnect() { connected = false; rawWs.ws.readyState = 3; rawWs.emit('close'); },
+        firstConnect() {
+            assert.equal(opened, false);
+            connected = opened = true;
+            rawWs.ws.readyState = 1;
+            rawWs.emit('open', { previouslyConnected: false });
+        },
         reconnect() { connected = true; opened = true; rawWs.ws.readyState = 1; rawWs.emit('open', { previouslyConnected: true }); },
         setAfterCursor(enabled) { emitAfterCursor = Boolean(enabled); },
         setWindow(next) { windowOverride = next; },
@@ -574,12 +589,12 @@ test('a mouse held between the two return frames keeps the text in place until r
 });
 
 // Feed geometry for an actual chat instance: rows share one scroll, and the Details toggle changes its card's height.
-function returnWithReadingPlace(t) {
+function returnWithReadingPlace(t, options = {}) {
     const rows = Array.from({ length: 26 }, (_, i) => ({ role: 'assistant', chat_id: 2, text: `row ${i + 1}`,
         ts: ts(i + 1), history_id: `chat:${i + 1}`, history_position: { source: 'chat', offset: i + 1 } }));
     rows.push({ role: 'assistant', chat_id: 2, is_progress: true, narration: true, task_id: 'the-card',
         text: 'Earlier task', content: 'Earlier task', ts: ts(3), history_id: 'progress:1' });
-    const r = makeReconnectRoom(t, { initialRows: rows }), feed = r.messages;
+    const r = makeReconnectRoom(t, { ...options, initialRows: rows }), feed = r.messages;
     const box = (top, height) => ({ top, bottom: top + height, height, width: 100, left: 0, right: 100 });
     feed.getBoundingClientRect = () => box(0, 120);
     globalThis.document.byId.get('chat-input-area').getBoundingClientRect = () => box(120, 40);
@@ -875,6 +890,417 @@ function quizRoom(t, chatId, { asked = true, live = false, projectMirror = false
     };
     return { r, host, frame, answer, card, note, press, hold, settles };
 }
+
+// Feed the real room lifetime, with the same ordering as app.js: leave before covering, restore after
+// uncovering and only once the document is visible. The DOM double owns no navigation or socket policy.
+function mainNavigation(t, r, cover, unread = () => false) {
+    const rooms = createRoomRetirement({ instances: new Map() });
+    const { page } = r.instance;
+    // The layout double gives the overlay bar and feed the same box by default. Here the newest row has space to read.
+    page.querySelector('.chat-page-header').getBoundingClientRect = () => ({
+        top: -40, bottom: 0, height: 40, left: 0, right: 100, width: 100,
+    });
+    let covered = false;
+    const restore = () => {
+        if (covered || document.hidden || !r.ws.paused) return;
+        rooms.restore(r.instance);
+        void r.instance.resume(unread());  // app.js enterMain restores the reading place after bringing the room back.
+    };
+    document.addEventListener('visibilitychange', restore);
+    t.after(() => page.ownerDocument.removeEventListener('visibilitychange', restore));
+    return {
+        away() {
+            rooms.suspend(r.instance);
+            covered = true;
+            if (cover === 'Settings') {
+                r.state.activePage = 'settings'; page.classList.remove('active'); r.messages.offsetParent = null;
+            } else {
+                page.inert = true;
+                document.body.classList.add('project-panel-open');
+            }
+        },
+        back() {
+            covered = false;
+            if (cover === 'Settings') {
+                r.state.activePage = 'chat'; page.classList.add('active'); r.messages.offsetParent = page;
+            } else {
+                page.inert = false;
+                document.body.classList.remove('project-panel-open');
+            }
+            restore();
+        },
+    };
+}
+
+// ws.js emits the wire frame; /history returns the stored row. In particular send_quiz puts the question and
+// options at top level on the wire, while history.py puts the words in text and the form in quiz.
+function mainDelivery(r, n, type, data) {
+    const stamp = { role: 'assistant', chat_id: 1, ts: ts(n), row_address: `row:1@${ts(n)}#00000000000${n}` };
+    const frame = { type, ...stamp, ...data };
+    const { question, task_id, ...quiz } = data;
+    const stored = type === 'quiz' ? { ...stamp, task_id, text: question, msg_type: type, quiz }
+        : { ...frame, text: frame.content };
+    r.rows.push({ ...stored,
+        history_id: `chat:${n}`, history_position: { source: 'chat', offset: n } });
+    r.rawWs.emit('message', frame);
+    r.rawWs.emit(type, frame);
+}
+
+for (const [cover, overlap] of [['Settings', ''], ['Project', ''], ['Settings', 'hide first'], ['Settings', 'cover first']]) {
+    test(`Main return from ${cover}${overlap ? ` (${overlap})` : ''} paints delivered rows before saved history`, async (t) => {
+        const { r, frame, card } = quizRoom(t, 1, { asked: false });
+        await until(() => r.instance.hasPaintedHistory());
+        await quiet();
+        const nav = mainNavigation(t, r, cover);
+        const words = ['Reply from the same connection', 'The Project shipped'];
+        const bubbles = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes(word));
+        const absent = () => assert.deepEqual([...words.map(word => bubbles(word).length), card()], [0, 0, null]);
+        const first = overlap === 'hide first' ? () => r.setHidden(true) : nav.away;
+        const second = overlap === 'hide first' ? nav.away : () => r.setHidden(true);
+        const undoFirst = overlap === 'hide first' ? () => r.setHidden(false) : nav.back;
+        const undoSecond = overlap === 'hide first' ? nav.back : () => r.setHidden(false);
+        const credit = r.credits();
+        const release = r.holdHistory();
+        t.after(release);
+
+        first();
+        mainDelivery(r, 2, 'chat', { content: words[0], task_id: 'main-reply', root_task_id: 'main-reply' });
+        if (overlap) second();
+        mainDelivery(r, 3, 'chat', { role: 'system', system_type: 'project_completion_summary', markdown: false,
+            content: 'Launch › Ship · Done', completion_answer: `**${words[1]}**`, project_id: 'launch',
+            project_name: 'Launch', task_id: 'launch-root', delivery_id: 'project-completion:launch-root' });
+        mainDelivery(r, 4, 'quiz', { stake: '', assumption: '', ...frame.quiz });
+        const revision = r.rows.length;
+        const awayReceipt = await r.instance.refreshHistory({ revision });
+        assert.equal(Boolean(awayReceipt.read), false, 'the covered or hidden question and messages were not read');
+        assert.equal(r.credits(), credit, 'no read-edge callback while covered or hidden');
+        absent();
+        if (overlap) {
+            undoFirst();
+            absent();  // one reason still keeps the room away
+            assert.equal(r.credits(), credit, 'clearing one of two covers earns no read credit');
+            undoSecond();
+        } else undoFirst();
+
+        for (const word of words) {
+            const [bubble] = bubbles(word);
+            assert.ok(bubble?.isConnected, `${word}: visible on return while every history response is held`);
+            assert.ok(bubble.querySelector('.chat-message-copy'), `${word}: Copy is ready with the text`);
+        }
+        assert.ok(card()?.isConnected && !card().hidden, 'the live question is mounted and shown before history');
+        assert.equal(card()?.dataset.state, 'open', 'the delivered question is visible');
+        assert.ok(card().querySelector('.chat-quiz-option'), 'the question has its actual answer control');
+        let read = false;
+        const receipt = r.instance.refreshHistory({ revision }).then(result => { read = result.read === true; });
+        // Let existing delayed feedback run while the server reply remains blocked. This isn't a latency bound.
+        if (cover === 'Settings' && !overlap) await new Promise(resolve => setTimeout(resolve, 800));
+        else await quiet();
+        assert.notEqual(r.status(), 'Updating…', 'reconciling a live connection does not report a gap');
+        assert.equal(read, false, 'displaying the live rows has not acknowledged the saved revision');
+        release();
+        await receipt;
+        await until(() => r.shown().includes('chat:2'));
+        if (!read) read = (await r.instance.refreshHistory({ revision })).read;  // a competing return paint can supersede the first offer
+        assert.equal(read, true, 'a covering paint in the focused room can acknowledge the saved revision');
+        for (const word of words) assert.equal(bubbles(word).length, 1, `${word}: live and stored copies merged`);
+        assert.equal(r.messages.querySelectorAll('.chat-quiz-card').length, 1, 'one question after reconciliation');
+    });
+}
+
+for (const answered of [true, false]) test(`Main: the first press after Settings checks the question (${answered
+    ? 'settled on the phone' : 'newly delivered, still open'})`, async (t) => {
+    const { r, host, frame, answer, card, press, hold, settles } = quizRoom(t, 1, { asked: answered, live: true });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const nav = mainNavigation(t, r, 'Settings');
+    const release = r.holdHistory();
+    t.after(release);
+    nav.away();
+    if (answered) assert.equal(answer(1), true);  // no live settlement frame reached this socket
+    else mainDelivery(r, 2, 'quiz', { stake: '', assumption: '', ...frame.quiz });
+    nav.back();
+    assert.equal(card()?.dataset.state, 'open', 'the form is visible before history');
+    assert.equal(host.detailReads, 0, 'return alone did not check this form');
+    const detail = hold();
+    t.after(detail);
+    await press(0);
+    assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'the press waits for current authority');
+    detail();
+    await settles(answered);
+});
+
+for (const [when, cold] of [['behind Settings', false], ['behind Settings', true], ['after returning', false]])
+test(`Main: the first socket open ${when} covers the ${cold ? 'cold room' : 'early HTTP paint'} once`, async t => {
+    let ready = false;
+    const first = `row:1@${ts(1)}#000000000001`;
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true, initialRows: [{
+        role: 'assistant', chat_id: 1, text: 'The old saved line', ts: ts(1), row_address: first,
+        history_id: 'chat:1', history_position: { source: 'chat', offset: 1 }, task_id: 'early-row', root_task_id: 'early-row',
+    }],
+        census: () => ({ supervisor_ready: ready }) });
+    const nav = mainNavigation(t, r, 'Settings');
+    if (!cold) await until(() => r.instance.hasPaintedHistory());
+    nav.away();
+    const before = r.reads.length;
+    r.pushAssistant(2);  // there was no socket to deliver this row
+    r.pushAssistant(3, { text: 'The corrected saved line', row_address: `row:1@${ts(3)}#000000000003`,
+        version_of: { address: first, version: 2 }, task_id: 'early-row', root_task_id: 'early-row' });
+    const release = r.holdHistory();
+    t.after(release);
+    if (!cold) r.setWindow({ complete: false, truncated_by: ['chat_projection_failed'] });
+    let censusBeforeOpen;
+    if (when === 'after returning') {
+        nav.back();
+        await quiet();
+        assert.equal(r.reads.length, before, 'the return kept the old paint while the first socket was still opening');
+        censusBeforeOpen = r.stateFetches();
+        r.firstConnect();
+    } else {
+        r.firstConnect();
+        mainDelivery(r, 4, 'quiz', { task_id: 't-kept', quiz_id: 'q-kept', question: 'The kept question', options: [{ label: 'Yes' }] });
+        await quiet();
+        assert.equal(r.reads.length, before, 'the real open stays held behind Settings');
+        censusBeforeOpen = r.stateFetches();
+        assert.equal(censusBeforeOpen, 1, 'the boot census is already taken');
+        nav.back();
+        assert.ok(r.messages.querySelector('.chat-quiz-option'), 'the kept question is usable while history waits');
+    }
+    await until(() => r.reads.length > before);
+    await quiet();
+    assert.equal(r.stateFetches() - censusBeforeOpen, 1, 'the open asks for one census, including any replayed deliveries');
+    assert.match(r.status(), /Starting…/, 'a first open does not invent readiness');
+    ready = true;
+    r.instance.hydrateStateSnapshot({ supervisor_ready: ready });
+    assert.notEqual(r.status(), 'Starting…', 'the positive census still settles the first boot');
+    assert.equal(r.shown().includes('chat:2'), false, 'the missed row must come from history');
+    if (!cold) {
+        await new Promise(resolve => setTimeout(resolve, 350));
+        assert.equal(r.status(), 'Updating…', 'the first open also shows a real gap while its new read is pending');
+    }
+    release();
+    await until(() => r.shown().includes('chat:2'));
+    const bubbles = words => r.messages.querySelectorAll('.chat-bubble').filter(node => node.querySelector('.message')?.innerHTML.includes(words));
+    assert.deepEqual([bubbles('The corrected saved line').length, bubbles('The old saved line').length], [1, 0]);
+    assert.deepEqual(r.reads.slice(before).map(({ mode }) => mode), ['newest']);
+    assert.equal(r.reads[before].reason, cold ? 'open' : 'reconnect');
+    if (!cold) {
+        const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+        const retry = () => latest.getAttribute('aria-label') === 'Retry loading latest messages';
+        await until(retry);
+        assert.ok(latest.classList.contains('visible'));
+        r.setWindow(null);
+        r.pushAssistant(5);
+        latest.click();
+        await until(() => r.shown().includes('chat:5') && !retry());
+        assert.deepEqual(r.reads.slice(before).map(({ mode }) => mode), ['newest', 'newest']);
+    }
+});
+
+test('Main: a healthy Settings return reads preferences and one census for its linked typing receipts after replay', async t => {
+    let finishPreferences;
+    const preferences = new Promise(resolve => { finishPreferences = resolve; });
+    t.after(() => finishPreferences({}));
+    const r = makeReconnectRoom(t, { chatId: 1, census: () => ({ supervisor_ready: true }),
+        onPreferences: count => count === 1 ? {} : preferences });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const nav = mainNavigation(t, r, 'Settings');
+    const cmid = r.send('Start work');
+    await quiet();
+    const counts = [r.prefRequests(), r.stateFetches(), r.reads.length];
+    nav.away();
+    for (let n = 0; n < 2; n++) r.rawWs.emit('typing', { chat_id: 1, client_message_id: cmid });
+    mainDelivery(r, 2, 'chat', { content: 'Already delivered' });
+    mainDelivery(r, 3, 'quiz', { task_id: 't-kept', quiz_id: 'q-kept', question: 'Already delivered question', options: [{ label: 'Yes' }] });
+    const release = r.holdHistory();
+    t.after(release);
+    nav.back();
+    assert.ok(r.messages.querySelector('.chat-quiz-option'), 'the question paints with its controls before the slow reads');
+    assert.ok(r.messages.querySelectorAll('.chat-bubble').some(row => row.innerHTML.includes('Already delivered')));
+    await quiet();
+    assert.deepEqual([r.prefRequests(), r.stateFetches(), r.reads.length], counts.map(count => count + 1));
+    assert.notEqual(r.status(), 'Sending…', 'the linked start is settled after the shared census');
+    release();
+    await until(() => r.shown().includes('chat:2'));
+    assert.equal(r.reads.at(-1).reason, 'resume');
+});
+
+test('Main: a known unread arrival on a healthy return shows pending ↓ and then Retry if the saved source was cut', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, census: () => ({ supervisor_ready: true }) });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const nav = mainNavigation(t, r, 'Settings', () => true);
+    nav.away();
+    r.setWindow({ complete: false, truncated_by: ['chat_projection_failed'], latest_message: null });
+    const release = r.hold('newest');
+    t.after(release);
+    nav.back();
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    assert.ok(latest.classList.contains('visible'), 'pending unread is visible even at the retained end');
+    assert.equal(latest.getAttribute('aria-busy'), 'true');
+    assert.equal(latest.getAttribute('aria-label'), 'Loading latest messages…');
+    assert.deepEqual(r.shown(), ['chat:1'], 'the missing saved row is not yet on screen');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.notEqual(r.status(), 'Updating…', 'known unread does not turn a live connection into a reconnect');
+    release();
+    await until(() => latest.getAttribute('aria-label') === 'Retry loading latest messages');
+    assert.equal(latest.getAttribute('aria-busy'), 'false');
+    r.setWindow(null);
+    r.pushAssistant(2);
+    latest.click();
+    await until(() => r.shown().includes('chat:2') && latest.getAttribute('aria-busy') === 'false');
+    assert.notEqual(latest.getAttribute('aria-label'), 'Retry loading latest messages');
+    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'newest', 'newest']);
+});
+
+for (const cancel of [false, true]) test(`Main: missing task jump ${cancel ? 'yields to focus' : 'joins the quiet return'}`, async t => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.instance.hasPaintedHistory());
+    const nav = mainNavigation(t, r, 'Settings');
+    const address = 'task:update-writer';
+    nav.away();
+    r.rows.push({ role: 'assistant', chat_id: 1, task_id: 'update-writer', is_progress: true, narration: true,
+        text: 'Saved update preparation', ts: ts(3), history_id: 'progress:3', history_position: { source: 'progress', offset: 3 } });
+    const release = r.hold('newest');
+    t.after(release);
+    nav.back();
+    assert.equal(r.instance.drawsSource(address), false, 'there was no frame and the task card has not painted');
+    const jump = r.instance.forJump();
+    assert.ok(jump, 'the jump finds the return already in progress');
+    let finished = false;
+    void jump.then(() => { finished = true; });
+    await quiet();
+    assert.equal(finished, false, 'fallback around must wait for this paint');
+    if (cancel) (document.activeElement === r.messages ? document.byId.get('chat-input') : r.messages).focus();
+    release();
+    assert.equal(await jump, !cancel);
+    await until(() => r.instance.drawsSource(address));
+    assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'resume']]);
+});
+
+test('an expanded timeline paints a retained burst before HTTP with one scroll snapshot', async t => {
+    const r = returnWithReadingPlace(t, { timelineText: true });
+    await until(() => r.instance.hasPaintedHistory());
+    const card = walkCard(r.feed, 'the-card');
+    const details = card.querySelector('[data-live-disclosure]');
+    details.click();
+    details.focus();
+    const timeline = card.querySelector('[data-live-timeline]');
+    const earlier = timeline.firstElementChild;
+    const before = timeline.children.length;
+    assert.equal(before, 1);
+    timeline.clientHeight = 40;
+    timeline.scrollTop = 12; // mid-timeline, more than 24px from the end
+    const scrollReads = [];
+    Object.defineProperty(timeline, 'scrollHeight', {
+        get() { scrollReads.push(timeline.children.length); return timeline.children.length * 80; },
+        set() {}, // ElementStub updates this on insert; the geometry above owns the measured value.
+    });
+    const progress = (n, step = n) => r.rawWs.emit('chat', {
+        role: 'assistant', chat_id: 2, task_id: 'the-card', is_progress: true, narration: true,
+        content: `Kept line ${n}`, ts: ts(step + 50),
+    });
+    const release = r.holdHistory();
+    t.after(release);
+    r.setHidden(true);
+    for (let n = 1; n <= 12; n++) progress(n);
+    progress(12, 13); // Ordinary root progress with the same words updates the existing line.
+    assert.equal(timeline.children.length, before);
+    scrollReads.length = 0;
+    r.setHidden(false);
+    assert.deepEqual(timeline.children.slice(before).map(row => row.querySelector('.chat-live-line-title')?.textContent.trim()),
+        Array.from({ length: 12 }, (_, i) => `Kept line ${i + 1}`), 'each distinct row is mounted in order while history is held');
+    assert.deepEqual(scrollReads, [before], 'one scroll snapshot before any of the retained rows is drawn');
+    assert.equal(timeline.scrollTop, 12);
+    assert.equal(timeline.firstElementChild, earlier);
+    assert.equal(card.querySelector('[data-live-disclosure]'), details);
+    assert.equal(globalThis.document.activeElement, details);
+    assert.equal(r.reads.at(-1).reason, 'resume');
+});
+
+test('Main: showing while Settings still covers it keeps later arrivals through a near-full progress hold', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, census: () => ({ supervisor_ready: true }) });
+    await until(() => r.instance.hasPaintedHistory());
+    const nav = mainNavigation(t, r, 'Settings');
+    nav.away();
+    r.setHidden(true);
+    for (let i = 0; i < 490; i += 1) r.rawWs.emit('chat', {
+        role: 'assistant', chat_id: 1, task_id: 'held-work', is_progress: true, content: `Step ${i}`, ts: ts(i + 3),
+    });
+    r.setHidden(false);  // this removes only the window's hold; Settings still covers Main
+    mainDelivery(r, 2, 'chat', { content: 'Arrived after show', task_id: 'kept', root_task_id: 'kept' });
+    mainDelivery(r, 3, 'quiz', { task_id: 'q-work', quiz_id: 'q-second', question: 'Still covered?', options: [{ label: 'Yes' }] });
+    const delivered = () => r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes('Arrived after show')).length;
+    await quiet();
+    const bootReads = r.stateFetches();
+    assert.deepEqual([delivered(), r.reads.length, bootReads], [0, 1, 1]);
+    const release = r.holdHistory();
+    t.after(release);
+    nav.back();
+    assert.equal(delivered(), 1, 'ordinary dialogue paints before the HTTP read');
+    assert.ok(r.messages.querySelector('.chat-quiz-option'), 'the retained question also paints on uncover');
+    await until(() => r.reads.length === 2);
+    await quiet();
+    assert.equal(r.stateFetches() - bootReads, 1, 'a burst plus a quiz and return do not buy a follow-up census');
+    release();
+    await until(() => r.shown().includes('chat:2'));
+    assert.equal(delivered(), 1, 'saved and retained arrivals keep one node');
+    assert.deepEqual(r.reads.map(read => read.mode), ['newest', 'newest']);
+});
+
+test('Main: leaving again during a real reconnect does not turn the outstanding gap into a quiet return', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    const nav = mainNavigation(t, r, 'Settings');
+    nav.away();
+    r.disconnect();
+    r.pushAssistant(2);  // saved during the break; the server does not resend it on the new socket
+    r.rawWs.ws = { readyState: 0 };
+    r.rawWs.servingProfileScope = () => '';
+    r.reconnect();
+    r.rawWs.servingProfileScope = () => PREVIEW_SCOPE;
+    r.rawWs.emit('connection_profile', { type: 'connection_profile', profile_scope: PREVIEW_SCOPE });
+    const release = r.holdHistory();
+    t.after(release);
+    nav.back();
+    await until(() => r.reads.some(read => read.reason === 'reconnect'));
+    assert.equal(r.shown().includes('chat:2'), false, 'the missed row is not live');
+    nav.away();  // the first reconnect read is still in flight
+    const before = r.reads.length;
+    r.pushAssistant(3);  // the old response cannot contain this later durable row
+    r.setAfterCursor(false);  // a covering recovery still serves a receipt when the server cannot offer a delta
+    nav.back();
+    // The app immediately offers read credit for the visible Main revision. It joins recovery, not the aborted read.
+    const receipt = r.instance.refreshHistory({ revision: r.rows.length });
+    await until(() => r.reads.length > before);
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(r.status(), 'Updating…', 'an outstanding gap is visible while the covering read is pending');
+    assert.equal(r.shown().includes('chat:3'), false, 'the fresh recovery response is still pending');
+    release();
+    assert.equal((await receipt).read, true, 'only the new covering paint acknowledges the visible revision');
+    await until(() => r.shown().includes('chat:3'));
+    assert.deepEqual(r.shown().filter(id => id === 'chat:2' || id === 'chat:3'), ['chat:2', 'chat:3']);
+    assert.deepEqual(r.reads.slice(before).map(({ mode, reason }) => [mode, reason]), [['newest', 'reconnect']],
+        'the interrupted recovery owns one new whole read even with the overlapping receipt');
+    assert.notEqual(r.status(), 'Updating…', 'the covering read clears the gap');
+
+    r.disconnect();
+    r.setWindow({ complete: false, truncated_by: ['chat_projection_failed'], latest_message: null });
+    r.reconnect();
+    const latest = r.instance.page.querySelector('.chat-scroll-bottom-btn');
+    const retry = () => latest.getAttribute('aria-label') === 'Retry loading latest messages';
+    await until(retry);
+    assert.ok(latest.classList.contains('visible'), 'a partial recovery offers a visible Retry after the read ends');
+    assert.deepEqual(r.shown().filter(id => id === 'chat:2' || id === 'chat:3'), ['chat:2', 'chat:3'],
+        'Retry does not replace rows already shown');
+    r.setWindow(null);
+    r.pushAssistant(4);
+    const retryAt = r.reads.length;
+    latest.click();
+    await until(() => r.shown().includes('chat:4') && !retry());
+    assert.deepEqual(r.reads.slice(retryAt).map(read => read.mode), ['newest'], 'one Retry reads the newest page and clears the gap');
+});
 
 const RETURNS = [
     ['hidden and shown', (r) => r.setHidden(true), (r) => r.setHidden(false)],
@@ -1278,9 +1704,9 @@ test('a room mounted hidden that leaves before it is shown keeps no state read w
     assert.equal(r.stateReads(), before + 1, 'no read it owed before it left comes later');
 });
 
-// Mounted in a window already hidden (no visibilitychange), or back from away while it still is, the room keeps its own
-// frames undrawn and its return's open with them; shown, they are drawn at once, before any read, and the open reads.
-for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} mounted or back in a hidden window keeps its frames until shown`, async (t) => {
+// Mounted in a window already hidden (no visibilitychange), the room keeps its own frames undrawn; shown, they are
+// drawn at once. A Project back from away while still hidden also keeps its return's open with those frames.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} mounted${chatId === 2 ? ' or back' : ''} in a hidden window keeps its frames until shown`, async (t) => {
     const r = makeReconnectRoom(t, { chatId, hidden: true });
     await until(() => r.reads.length === 1);
     await quiet();
@@ -1297,6 +1723,7 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} moun
     assert.equal(holding('Said while mounted hidden').length, 1, 'shown, drawn before any read');
     release();
     await new Promise(resolve => setTimeout(resolve, 1100));
+    if (chatId === 1) return;  // Main's covered/hidden interleavings are exercised through real retirement above.
     const reads = r.reads.length;
     r.setHidden(true);
     r.instance.leave(); r.ws.pause();

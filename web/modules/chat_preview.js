@@ -500,15 +500,8 @@ export function createRoomProfileLifecycle({
         await awaitInitialHydration();
     }
 
-    // Preferences refresh independently of history; history starts on the next microtask so open/resume hooks finish first.
-    function openHistory(run) {
-        if (isDestroyed()) return Promise.resolve(false);
-        void refreshPreferences();
-        return Promise.resolve().then(() => (isDestroyed() ? false : run()));
-    }
-
     const lifecycle = {
-        profileScope, storeKey, foreignProfile, fetchHistory, awaitInitialHydration, waitForHydrationWindow, startOpening, openHistory,
+        profileScope, storeKey, foreignProfile, fetchHistory, awaitInitialHydration, waitForHydrationWindow, startOpening, refreshPreferences,
         get initialHydration() { return initialHydrationPromise; },
         settleInitialHydration(promise) { initialHydrationPromise = promise; },
         resetInitialHydration() { initialHydrationPromise = null; },

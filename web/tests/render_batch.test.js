@@ -237,9 +237,13 @@ test('sticky single-flight never swallows the post-completion resync', () => {
     // chat_history_arrivals.test.js 'a card finish takes one read of what arrived' (real 700 ms debounce, reason 'settled').
     assert.match(fn, /run: tags => historyPager\.read\(\{ \.\.\.tags[,} ]/);
     assert.doesNotMatch(fn, /awaitInitialHydration|syncHistory\(/);
-    // The reconnect branch of the open handler reads the newest page whole (frames sent while away are lost),
-    // through the pager. chat_history_integration.test.js exercises queued reconnects and the actual re-fetch.
-    assert.match(chatSource, /isReconnect \? historyPager\.read\(\{ fromReconnect: true, whole: true,/);
+    // Recovery (including a first open across a gap) must go through the pager. Check the socket handler,
+    // the injected reader and the recovery branch. chat_history_integration exercises the actual re-fetch.
+    const open = chatSource.slice(chatSource.indexOf("onWs('open'"), chatSource.indexOf("onWs('close'"));
+    assert.match(open, /roomReturn\.open\(msg, historyUpdating\(\)\)/);
+    assert.match(chatSource, /const roomReturn = createRoomHistoryReturn\(\{[^;]+read: args => historyPager\.read\(args\)/);
+    const lifetime = readFileSync(new URL('../modules/room_retire.js', import.meta.url), 'utf8');
+    assert.match(lifetime, /open\(event, replaying\)[\s\S]*?return read\(\{ fromReconnect: true, whole: true,/);
     // Every failed sync resets the sticky promise, which the room's profile lifecycle holds (chat_preview.js).
     assert.ok((chatSource.match(/roomProfile\.resetInitialHydration\(\);/g) || []).length >= 3);
 });

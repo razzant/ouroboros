@@ -34,7 +34,7 @@ import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui  # pytest fixture: the real SPA
-from tests.test_subscription_setup_browser import PREVIEW_SCOPE
+from tests.test_subscription_setup_browser import PREVIEW_SCOPE, held_route
 from tests.test_update_letter_browser import WEB
 from tests.test_update_description import BASE, NEWER, TARGET, _checked, _key, _offer
 from tests.test_update_description import _no_git_for_versions as _no_git_for_versions  # autouse pytest fixture
@@ -645,24 +645,43 @@ def _successor(root, handle, task, lineage):
     return current, {**task, "id": current, "root_task_id": current}
 
 
-@pytest.mark.parametrize(("engine", "width", "height", "owner_chat", "lineage", "reply"), [
-    ("webkit", 1044, 653, None, "", "held"), ("chromium", 1044, 653, None, "", "lost"),
-    ("webkit", 390, 844, None, "", "held"), ("chromium", 1044, 653, 1, "", "held"),
-    ("chromium", 1044, 653, 1, "retry", "held"), ("chromium", 1044, 653, 1, "continue", "held")])
+def _assert_update_door_newest(query, *, warm=False):
+    assert query.get("chat_id", "1") == "1" and query.get("mode") == "newest", query
+    assert query.get("repair") == "settled", query
+    assert {"around", "cursor", "n_human", "n_progress"}.isdisjoint(query), query
+    assert query.get("reason") in ({"resume"} if warm else {"open", "reconnect"}), query
+
+
+def _open_update_door_with_history_held(page, button, held):
+    with page.expect_request(lambda req: urlparse(req.url).path == "/api/chat/history") as request:
+        button.click()
+    route = held_route(page, lambda: [r for r, _ in held], request.value, "GET")
+    page.wait_for_selector("#page-chat.active")
+    page.evaluate(FRAMES)
+    assert not page.get_by_text("This task is unavailable.", exact=True).count()
+    [(_, answer)] = held
+    return route, answer
+
+
+@pytest.mark.parametrize(("engine", "width", "height", "owner_chat", "lineage", "reply", "warm"), [
+    ("webkit", 1044, 653, None, "", "held", False), ("chromium", 1044, 653, None, "", "lost", False),
+    ("webkit", 390, 844, None, "", "held", False), ("chromium", 1044, 653, 1, "", "held", False),
+    ("chromium", 1044, 653, 1, "retry", "held", False), ("chromium", 1044, 653, 1, "continue", "held", False),
+    pytest.param("chromium", 1044, 653, 1, "", "held", True, id="chromium-warm-main")])
 def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monkeypatch, engine, width, height,
-                                                                      owner_chat, lineage, reply, tmp_path, request):
+                                                                      owner_chat, lineage, reply, warm, tmp_path, request):
     """Describe this update pressed before any owner message (the binding known empty) or after the web owner bound
     Main, through the real gateway: the server admits the request as Main's work with no fetch, and the status frame
     it broadcasts reaches the window before the answer does, so the writer and its door show while the press is
     still unanswered; an answer that never arrives is said beside that writer, never taken for it. The request's
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
-    the note's door lands on the card Main draws for that task, focused under the header, without a second history read
-    (around-history has no row of it yet and answers absent)."""
+    the note's door waits for the covering newest read and lands on the card, focused under the header, without a second
+    history read (around-history has no row of it yet). Compare a cold Dashboard start with leaving an already drawn Main."""
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
         pytest.skip("Set OUROBOROS_RUN_UI_SMOKE=1")
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
     ui = request.getfixturevalue("subscription_ui")
-    from ouroboros import update_letter as ul
+    from ouroboros import dialogue_store, update_letter as ul
     from ouroboros.task_results import write_task_result
     from tests.test_update_description import _read_only
     from ouroboros.tool_call_log import append_call_row, invocation_fields, new_invocation
@@ -673,7 +692,8 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     reads = _read_only(monkeypatch, _checked(monkeypatch))  # the server reads what its last check recorded
     output = diagnostic_directory(tmp_path, "update-description-door", publish=True)
     case = {"key": _key(), "commits": 1, "version": "6.114.0", "qualification": None}
-    history_reads, held, sockets = [], [], []
+    history_reads, held, held_history, sockets = [], [], [], []
+    hold_history = False
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -689,13 +709,30 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
             if url.path == "/api/update/description":
                 held.append((route, answer))  # the server has answered; the window has not heard it yet
                 return
+            if hold_history and not held_history:
+                held_history.append((route, answer))
+                return
             route.fulfill(status=answer.status_code, json={**answer.json(), "profile_scope": PREVIEW_SCOPE})
 
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 980, timezone_id="UTC")
     page.route_web_socket("**/ws", lambda socket: (sockets.append(socket), _open_serving_socket(socket)))
     for path in ("update/status", "update/description", "chat/history*"):
         page.route("**/api/" + path, respond)
-    page.goto(ui["url"] + "/#dashboard")
+    previously_read = "Main was already open before the update."
+    visible_reads = 0
+    if warm:
+        dialogue_store.append(door.root, "chat", {
+            "chat_id": 1, "direction": "out", "text": previously_read, "ts": "2026-10-30T09:50:00Z",
+        })
+        page.goto(ui["url"] + "/")
+        page.wait_for_function("scope => window.__ouroWs?.servingProfileScope() === scope", arg=PREVIEW_SCOPE)
+        feed = page.locator('#page-chat.active #chat-messages[data-history-hydrated="true"]')
+        feed.get_by_text(previously_read, exact=True).wait_for()
+        assert history_reads and len(sockets) == 1
+        visible_reads = len(history_reads)
+        page.click('[data-nav-page="dashboard"]')
+    else:
+        page.goto(ui["url"] + "/#dashboard")
     page.click('[data-dashboard-tab="updates"]')
     action = page.locator("#updates-letter-action")
     assert action.inner_text() == "Describe this update"
@@ -747,15 +784,28 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
         assert append_call_row(meta, door.root / "logs", {**call, **row})["task_log"] is True
     around = door.client.get("/api/chat/history", params={"chat_id": 1, "around": f"task:{task_id}"}).json()
     assert around["anchor"]["state"] == "absent", "around-history has no row of it before it speaks"
-    # Main is away, so its task is first drawn from the ordinary return read after the press.
+    # No live task frame was sent; only the covering history can draw this writer in Main.
     card = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"]')
     assert not card.count()
     sockets[-1].send(SAVED)
     page.wait_for_function(f"document.querySelector('#updates-letter-note').textContent.includes('{task_id}')")
-    before = len(history_reads)
-    shot = output / f"main-card-{engine}-{width}-{owner_chat}-{lineage or 'first'}.png"
+    assert not [read for read in history_reads if "around" in read], history_reads
+    assert len(history_reads) == visible_reads, "Main does not read history while covered by Dashboard"
+    visit = "warm" if warm else lineage or "first"
+    shot = output / f"main-card-{engine}-{width}-{owner_chat}-{visit}.png"
 
-    door_button.click()
+    hold_history = True
+    route, answer = _open_update_door_with_history_held(page, door_button, held_history)
+    [query] = history_reads[visible_reads:]
+    _assert_update_door_newest(query, warm=warm)
+    if warm:
+        assert page.get_by_text(previously_read, exact=True).is_visible()
+    assert not card.count(), "the tool-only writer is absent while the covering response is held"
+    payload = answer.json()
+    if not lineage:
+        assert any(row.get("task_id") == task_id and row.get("system_type") == "task_evidence"
+                   and row.get("tool_evidence") for row in payload["messages"])
+    route.fulfill(status=answer.status_code, json={**payload, "profile_scope": PREVIEW_SCOPE})
     unavailable = page.get_by_text("This task is unavailable.", exact=True)
     page.wait_for_function("document.querySelector('#page-chat .is-quote-target') || document.body.innerText.includes('This task is unavailable.')")
     assert not unavailable.count(), history_reads
@@ -768,9 +818,8 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     }""")
     assert landing["focused"] and landing["page"] and landing["address"] == f"task:{task_id}", landing
     assert landing["feedTop"] - 2 <= landing["top"] < min(height, landing["feedBottom"]), landing
-    assert not [read for read in history_reads if "around" in read], history_reads
-    assert [read.get("reason") for read in history_reads[before:]] == ["resume"], history_reads
     page.screenshot(path=str(shot), full_page=False)
+    assert history_reads[visible_reads:] == [query] and len(sockets) == 1, history_reads
     print(f"UPDATE_DESCRIPTION_SCREENSHOT={shot}")
     assert ui["errors"].unexpected() == []
 
@@ -786,21 +835,20 @@ def test_update_task_door_waits_for_a_return_without_stealing_a_later_choice(sub
         query = dict(parse_qsl(urlparse(route.request.url).query))
         reads.append(query)
         answer = door.client.get("/api/chat/history", params=query)
-        payload = {**answer.json(), "profile_scope": PREVIEW_SCOPE}
-        if query.get("reason") == "resume":
-            held.append((route, payload))
+        if len(reads) == 1:
+            held.append((route, answer))
         else:
-            route.fulfill(status=answer.status_code, json=payload)
+            route.fulfill(status=answer.status_code, json={**answer.json(), "profile_scope": PREVIEW_SCOPE})
 
     page.route_web_socket("**/ws", _open_serving_socket)
     page.route("**/api/update/status", lambda route: route.fulfill(json=_status(case, _letter(case, "writing"))))
     page.route("**/api/chat/history*", history)
     page.goto(subscription_ui["url"] + "/#dashboard")
     page.click('[data-dashboard-tab="updates"]')
-    with page.expect_request(lambda r: "reason=resume" in r.url):
-        page.click("#updates-letter-task button")
-    page.wait_for_selector("#page-chat.active")
-    [(route, payload)] = held
+    assert not reads, "cold Main did not read history while covered"
+    route, answer = _open_update_door_with_history_held(page, page.locator("#updates-letter-task button"), held)
+    [covering] = reads
+    _assert_update_door_newest(covering)
     if choice == "leave":
         page.click('[data-nav-page="dashboard"]')
         page.wait_for_selector("#page-dashboard.active")
@@ -810,16 +858,16 @@ def test_update_task_door_waits_for_a_return_without_stealing_a_later_choice(sub
         page.locator("#chat-messages").hover()
         page.mouse.wheel(0, -120)
         page.evaluate(FRAMES)
-    route.fulfill(json=payload)
+    route.fulfill(status=answer.status_code, json={**answer.json(), "profile_scope": PREVIEW_SCOPE})
     unavailable = page.get_by_text("This task is unavailable.", exact=True)
     if choice == "missing":
         unavailable.wait_for()
-        assert [r.get("around") for r in reads if "around" in r] == [f"task:{TASK}"]
+        assert reads == [covering, {"around": f"task:{TASK}", "reason": "navigate", "mode": "around"}], reads
     else:
         if choice != "leave":
             page.wait_for_selector('#chat-messages[data-history-hydrated="true"]')
         page.evaluate(FRAMES)
-        assert not unavailable.count() and not any("around" in r for r in reads), reads
+        assert not unavailable.count() and reads == [covering], reads
         if choice == "write":
             assert page.locator("#chat-input").evaluate("el => el === document.activeElement && el.value === 'still writing'")
         if choice == "leave":

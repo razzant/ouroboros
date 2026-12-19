@@ -1639,13 +1639,13 @@ its Retry while it is true.
 
 A room opens at its newest arrival. Back in the same page session it follows the
 fresh end or keeps the older passage, disclosures and selection (unless dismissed),
-↓ marked and arrivals unread. It catches up as on reconnect: a slow gap shows
-`Updating…`. A hidden room settles send echoes and keeps its frames without reading
-or painting. On show they appear at once, with Copy and links. Show or focus quietly
-reconciles the newest page; loss of socket/profile proof or overflow needs recovery.
-After return, the first answer, close or secret cancellation needs a fresh read of
-the question’s state, not the saved ask. An old routing choice checks its row in this
-profile. A late read informs a new press; it never sends one.
+↓ marked and arrivals unread. A hidden window holds the selected room's deliveries
+undrawn and settles send echoes. Main does the same while covered. On show, kept
+deliveries appear at once, with Copy and links. A room that stays visible paints even
+without focus. Show or returning focus quietly checks the newest page; a break, lost
+coverage or unfinished catch-up still needs recovery. The first answer, close or
+secret cancellation after return reads the current question before sending. An old
+routing choice checks its row in this profile. A late read never replays a press.
 History owns order, controls and read credit. A mirrored question, exact quote,
 search match or work row takes priority: its bounded page becomes the room's
 history, `Load more history` goes older, ↓ goes to the present.
@@ -1719,10 +1719,9 @@ the question glyph in the amber dot's place, in the same hue; moving dots keep t
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
 action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
-client alone knows lies over the
-server's mark: `Reconnecting…` (a ring; `· server answers` once the core answered and a later
-attempt still failed: an observation, never a cause), `Updating…` (a ring) while a room shown again or
-reconnected still reads what it missed after 300 ms, the owner's own unconfirmed send and the
+client alone knows lies over the server's mark: `Reconnecting…` (a ring; `· server answers`
+once the core answered and a later attempt still failed: an observation, never a cause),
+`Updating…` (a ring) after 300 ms of history recovery, the owner's own unconfirmed send and the
 owner's own Stop press (moving), and `Starting…` with the boot phases that refine it
 (no work mark; the owner's amber stays). The transcript's typing bubble shows only while the room's work moves and
 no card speaks for it. The title
@@ -4000,16 +3999,15 @@ On a phone a place picked in the open drawer selects
 its row at once (no travelling pill or hold) and changes inside the room card as
 the drawer closes: the leaving room's words fade out and the arriving room fades
 in with one breath (scale .97 → 1) while the drawer's own close brings the card
-home (owner 20.10, 4A; 21.10; `web/modules/shell_motion.js`). The stack,
-history and Back change at the tap; only the covered room's inert waits for the
-card, because it restyles the whole room. A room that is left keeps its
-rows through its exit and stays whole and quiet for its return; only its tasks'
-incidents still toast (§4). A reader a room opened closes when another place covers it; a Project room left also
-pauses what it plays, Main plays on, and a hidden window closes and pauses nothing. Visited rooms keep
-their state until page teardown or project deletion; memory grows with visits;
-past the page the preview and draft can keep words. Main is quiet only while
-nothing of it shows: beside a docked Project it stays live; covered by a Project (the
-phone's card, a finger's docked column) or behind another page it is away; a hidden window changes neither (History edges). Docked,
+home (owner 20.10, 4A; 21.10; `web/modules/shell_motion.js`). Stack, history and Back
+change at the tap; the covered room's inert waits for the card, since it restyles
+the room. A leaving room keeps its rows and place; task incidents still toast (§4).
+Covering a room closes its reader. Leaving a Project pauses its media; Main plays on.
+Hiding the window does neither. Rooms stay mounted until teardown or Project deletion,
+so memory grows with visits. Beyond teardown, preview and draft can keep words.
+Main paints live beside a docked Project. Behind another page or fully covered (the
+phone's card, a finger's docked column), it holds deliveries until uncovered and shown
+(History edges). Docked,
 moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
 and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has

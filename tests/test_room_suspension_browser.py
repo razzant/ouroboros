@@ -491,9 +491,8 @@ def _main_cards(page, phase):
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_return(direct_server_with_data, engine):
-    """Covered by a phone Project, Main hears no work frames. Its return reads the server's saved history: a task whose
-    progress the supervisor saved has its card again, exactly as on a fresh page load. A task heard only through live
-    log frames (never saved) has none until its next frame, also as on a fresh load; Main left live draws both."""
+    """Main covered by a phone Project keeps both cards undrawn for its same-socket, same-profile return.
+    A fresh load can rebuild only the card backed by saved progress, whether Main was covered or visible."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]
@@ -521,20 +520,32 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
         page.locator("#chat-messages[data-history-hydrated=true]").wait_for()
         page.evaluate(_SETTLE_RESTORE_FRAMES)
 
+    def confirmed_connection(page):
+        # OPEN alone does not let roomSocket release held frames. Wait for the fixture's real profile proof.
+        return page.wait_for_function("""() => {
+            const ws = window.__ouroWs;
+            const scope = ws?.servingProfileScope();
+            const expected = document.querySelector('meta[name="ouroboros-chat-preview-scope"]')?.content;
+            const socket = window.__testSockets.indexOf(ws?.ws);
+            return socket >= 0 && ws.isConnected() && scope && scope === expected && {scope, socket};
+        }""").json_value()
+
     readouts = {}
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            # Negative control: Main on screen draws both cards from their frames.
+            # Positive control: Main on screen draws both cards from their frames.
             page, _ = _client(browser, direct_server_with_data["url"], "cover", [])
             hydrated(page)
+            confirmed_connection(page)
             work(page, "live")
             readouts["live"] = _main_cards(page, "live")
             page.close()
-            # Covered on a phone: nothing is drawn; then the return's catch-up read.
+            # Covered on a phone: nothing is drawn; returning to Main releases what it kept.
             page, _ = _client(browser, direct_server_with_data["url"], "cover", [])
             hydrated(page)
             readouts["fresh_after_live"] = _main_cards(page, "live")
+            readouts["connection_before"] = confirmed_connection(page)
             back = _cover_main(page, data, "phone")
             page.evaluate(_WATCH_MAIN)
             work(page, "covered")
@@ -542,10 +553,11 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
             readouts["covered_writes"] = page.evaluate("mainWrites")
             page.evaluate("mainWatch.disconnect()")
             back()
-            _wait_for(page, lambda: "saved-covered" in _main_cards(page, "covered"))
+            _wait_for(page, lambda: "logged-covered" in _main_cards(page, "covered"))
             page.wait_for_timeout(800)
             readouts["returned"] = _main_cards(page, "covered")
-            # A fresh page load reads the same saved sources.
+            readouts["connection_after"] = confirmed_connection(page)
+            # Reload loses the live hold; only saved progress can rebuild a card.
             page.reload(wait_until="domcontentloaded")
             hydrated(page)
             page.wait_for_timeout(800)
@@ -557,7 +569,9 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
     assert readouts["live"] == ["logged-live", "saved-live"], readouts
     assert readouts["fresh_after_live"] == ["saved-live"], ("a fresh load has no source for a log-only task", readouts)
     assert readouts["covered"] == [] and readouts["covered_writes"] == 0, readouts
-    assert readouts["returned"] == readouts["fresh_load"] == ["saved-covered"], readouts
+    assert readouts["connection_before"] == readouts["connection_after"], readouts
+    assert readouts["returned"] == ["logged-covered", "saved-covered"], readouts
+    assert readouts["fresh_load"] == ["saved-covered"], readouts
 
 
 # A hidden window as the page sees it (the tab or app in the background, a locked phone): `document.hidden` and the
@@ -684,9 +698,9 @@ def _hidden_then_shown(page, counts):
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direct_server_with_data, engine):
     """The page reads its state only while it is shown (app.js): hidden past its 20 s read, Settings and the Dashboard
-    ask nothing, and shown again each reads once (Settings' own home read joins that one). Main, which a hidden window
-    leaves live, reads once too: its quiet history reconcile reads no state. Each place gets a fresh page whose clock is
-    installed before the page's own timers start, so its one 21 s jump stays under ws.js's 45 s silence watchdog."""
+    ask nothing, and shown again each reads once (Settings' own home read joins that one). When a hidden window shows
+    Main again, it reads state once too: its quiet history reconcile adds no state read. Each place gets a fresh page
+    whose clock is installed before the page's own timers start, so its one 21 s jump stays under ws.js's 45 s watchdog."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]

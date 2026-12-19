@@ -512,6 +512,20 @@ def test_a_failed_page_ends_the_reach_and_its_repair_moves_no_one(direct_server_
 # page (a desk's sidebar, a phone's ☰ drawer) or a Project closed over it. Before, it went to its bottom and read the
 # reply there unseen. Real server, real producer seam, real history endpoint and read cursor.
 MAIN_REPLY = "MAIN REPLY: show this when Main opens"
+# Freeze only Main's arriving cover, leaving the drawer transform and its inert release to finish naturally.
+_HOLD_MAIN_COVER = """() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+        const a = animate.apply(this, args);
+        if (this.matches('#page-chat > .shell-cover') && args[0]?.[0]?.opacity === 1) {
+            Element.prototype.animate = animate;
+            a.pause();
+            a.currentTime = 0;
+            window.__heldMainCover = a;
+        }
+        return a;
+    };
+}"""
 _MAIN_SHOWN = """(messages, text) => {
     const header = document.querySelector('#page-chat .chat-page-header');
     const composer = document.getElementById('chat-input-area');
@@ -616,7 +630,21 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
                 if opening == "project-closed":
                     page.locator("#project-panel-close").evaluate("el => el.click()")
                 else:
+                    if phone:
+                        page.evaluate(_HOLD_MAIN_COVER)
                     go("chat")
+                    if phone:
+                        page.wait_for_function("""text => {
+                            const room = document.querySelector('#page-chat.active');
+                            const cover = room?.querySelector(':scope > .shell-cover');
+                            const feed = room?.querySelector('#chat-messages');
+                            return cover && getComputedStyle(cover).opacity === '1' && !feed.closest('[inert]')
+                                && document.hasFocus() && feed.textContent.includes(text);
+                        }""", arg=MAIN_REPLY)
+                        page.evaluate(_SETTLE_RESTORE_FRAMES)
+                        assert page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)["onScreen"]
+                        assert news not in writes, ("the feed is still behind an opaque cover", writes)
+                        page.evaluate("() => window.__heldMainCover.cancel()")
             facts["read"] = _wait_for(page, lambda: news in writes, attempts=200)
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             facts["shown"] = page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)

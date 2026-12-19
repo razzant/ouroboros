@@ -122,7 +122,8 @@ bindPageBack({ layers, currentHeader: () => navState.activeProjectId
 const primarySidebar = document.getElementById('primary-sidebar');
 // The phone shell's motion between places (shell_motion.js): presentation only.
 const shellMotion = createShellMotion({ content: document.getElementById('content'),
-    isStack: () => isStackLayout() });
+    isStack: () => isStackLayout(),
+    projectRoom: (id) => (rooms.retiring.get(id) || projectInstances.get(id))?.page });
 // The places come from the one registry (pages.js): Main into the pinned head, the tools into the rail beside the
 // Projects (owner 24.11), and the version row into the column's own one-line foot after the Projects list (owner
 // 25.11): the version never wraps the rail's glyphs. Nothing below looks a row up before this.
@@ -203,8 +204,6 @@ let focusedProjectRow = null;
 document.addEventListener('focusin', (event) => {
     focusedProjectRow = event.target.closest?.('[data-nav-project-id]') ? event.target : null;
 });
-// The place the last navigation sync showed: the room a handover leaves (shell_motion.js).
-let lastScene = { page: 'chat', project: null };
 // The running exit of a closed Project's panel: every sync during it waits for this one motion; an open, or a new layout
 // (its own motion), voids it, and a voided exit puts nothing away.
 let panelExit = null;
@@ -273,6 +272,15 @@ function mainUnreadCount() {
 // messages count on its row and in ☰'s dot (DESIGN "Shell"), where the owner sees them from the Project.
 function mainOnScreen() {
     return state.activePage === 'chat' && !navState.activeProjectId;
+}
+
+// Selection commits before the drawer, inert layer and arriving room finish moving. A feed may load underneath;
+// only its exposure can earn read credit. Main beside a non-covering Project still shows.
+function isReadExposed(page) {
+    if (state.activePage !== 'chat' || !page.isConnected || page.hidden || page.closest('[inert], [data-leaving]')) return false;
+    if (navState.mobileDrawerOpen || shellMotion.coversReading()) return false;
+    if (page !== mainChat?.page) return page === shownRoom()?.page;
+    return projectPanel?.hidden !== false || !roomCoversMain();
 }
 
 function updateUnreadBadge() {
@@ -379,7 +387,9 @@ async function acknowledgeMainAfterPaint() {
         try { paint = await mainChat.refreshHistory({ revision }); } catch (err) {
             console.error('Main history paint failed:', err);
         }
-        if (paint?.read && Number(paint.revision) === revision && mainOnScreen()) await markMainViewed(revision);
+        if (paint?.read && Number(paint.revision) === revision && mainOnScreen() && mainChat.readExposed?.() !== false) {
+            await markMainViewed(revision);
+        }
     })().finally(() => { if (mainPaintRequest?.promise === promise) mainPaintRequest = null; });
     mainPaintRequest = { revision, promise };
     return promise;
@@ -397,35 +407,12 @@ function syncDrawerScrim(painted, settled) {
     });
 }
 
-// What a place picked in the open drawer hands over inside the room card (shell_motion.js): the leaving and arriving
-// rooms (a page, the Project panel, a Project room in it) and what of it takes the breath.
-function handoverBetween(from, to) {
-    const room = (scene, other) => (scene.project
-        ? (other.project ? (rooms.retiring.get(scene.project) || projectInstances.get(scene.project))?.page : projectPanel)
-        : document.getElementById(`page-${scene.page}`));
-    const arriving = room(to, from);
-    const breathe = arriving === projectPanel ? [...projectPanel.children].filter((el) => !el.classList.contains('room-veil')) : [arriving];
-    return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
-}
-
 function syncNavigationState() {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
     const activeProjectId = navState.activeProjectId;
     syncMainLifetime();
     const drawerOpen = Boolean(navState.mobileDrawerOpen);
-    // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
-    const scene = { page: state.activePage, project: activeProjectId || null };
-    const handingOver = document.body.classList.contains('nav-drawer-open') && !drawerOpen && isStackLayout()
-        && (scene.page !== lastScene.page || scene.project !== lastScene.project);
-    if (handingOver) {
-        if (activeProjectId && projectPanel) {
-            projectPanel.hidden = false;
-            projectPanel.classList.add('open');
-            void projectPanel.offsetWidth;
-        }
-        shellMotion.handover(handoverBetween(lastScene, scene));
-    }
-    lastScene = scene;
+    const exposureChanged = shellMotion.syncScene({ page: state.activePage, project: activeProjectId || null }, drawerOpen, projectPanel);
     document.body.classList.toggle('nav-drawer-open', drawerOpen);
     primarySidebar?.classList.toggle('open', drawerOpen);
     document.querySelectorAll('[data-mobile-nav-toggle]').forEach((button) => {
@@ -513,6 +500,10 @@ function syncNavigationState() {
         const selected = room?.keptRanges ? room : state.activePage === 'chat' && !roomCoversMain() ? mainChat : room;
         rooms.restoreSelection(selected);
         room?.showHistoryNotice?.();
+    });
+    if (exposureChanged || leaving) shellMotion.afterExposure(settled, exit, () => {
+        const room = shownRoom();
+        if (room?.readExposed?.()) room.offerExposedRead?.();
     });
     // Last: the list's pin group and an open row menu settle, and a closed Project's focus finds its place.
     projectsNav.markPinGroup();
@@ -669,6 +660,7 @@ const ctx = {
     ws,
     state,
     showPage,
+    isReadExposed,
     onReadingLatest: () => void acknowledgeMainAfterPaint(),
     openSettings, openExtensions,
     openDashboardTab,
@@ -1095,6 +1087,8 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
             && navState.activeProjectId === project.id
             && projectInstances.get(project.id) === inst
             && !inst.page.hidden
+            && !globalThis.document?.hidden && globalThis.document?.hasFocus?.() !== false
+            && inst.readExposed?.() !== false
             // A destroyed instance's page reports hidden===false but is detached;
             // a late paint must never ACK a revision nobody saw (GPT#15).
             && inst.page.isConnected

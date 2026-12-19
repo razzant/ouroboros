@@ -1,4 +1,4 @@
-/** The phone shell's motion between places (docs/DESIGN.md §10 "Motion"; owner 20.10, 4A; 21.10 floating shell),
+/** The shell's motion between places (docs/DESIGN.md §10 "Moving between places"; owner 20.10, 4A; 21.10 floating shell),
  * presentation only.
  *
  * On a phone the room is the card the drawer pushes aside. A place chosen in the open drawer selects its row at once
@@ -10,7 +10,8 @@
  * Every animation here is WAAPI on the real elements and ends in the stylesheet's own state, so a cancel (a new
  * navigation, a finger on the drawer, the layout switching, the motion preference changing, the page going away)
  * leaves nothing behind. It chooses no destination, writes no history, reads nothing from the server and keeps no
- * timer. Docked it does nothing; under reduced motion there is only a short fade of the arriving room. */
+ * timer. Docked it adds no motion; under reduced motion there is only a short fade of the arriving room.
+ * `afterExposure()` tells the caller when to sample the current room, after the shell and layers can release it. */
 
 import { afterMotion, onReducedMotionChange, reducedMotion } from './motion.js';
 
@@ -24,10 +25,12 @@ export const MOTION = Object.freeze({
 const SHEET = 'cubic-bezier(0.32, 0.72, 0, 1)';  // --ease-sheet's own value, where the token cannot be read
 
 export function createShellMotion({ doc = globalThis.document, win = globalThis.window, content,
-    isStack = () => true } = {}) {
-    let painted = Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+    isStack = () => true, projectRoom } = {}) {
+    const drawerIsPainted = () => Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+    let painted = drawerIsPainted();
+    let lastScene = null;  // the scene the next handover will leave
     let wait = null;      // the motion settled() answers for: { done, cancel }
-    let beat = null;      // the handover in flight
+    let beat = null;      // the handover in flight; its cover can outlast the drawer's transform
     let disposed = false;
     const ease = () => {
         try { return win.getComputedStyle(doc.documentElement).getPropertyValue('--ease-sheet').trim() || SHEET; } catch { return SHEET; }
@@ -42,7 +45,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         next.done.then(() => { if (wait === next) wait = null; });
     }
     function settled() {
-        const now = Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+        const now = drawerIsPainted();
         if (now !== painted) {
             painted = now;
             if (content) arm(afterMotion(content, { property: 'transform', win }));
@@ -50,10 +53,50 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         return wait ? wait.done : Promise.resolve('none');
     }
 
+    // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
+    function handoverBetween(from, to, panel) {
+        const room = (scene, other) => (scene.project
+            ? (other.project ? projectRoom?.(scene.project) : panel)
+            : doc.getElementById(`page-${scene.page}`));
+        const arriving = room(to, from);
+        const breathe = panel && arriving === panel ? [...panel.children].filter((el) => !el.classList.contains('room-veil')) : [arriving];
+        return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
+    }
+
+    /** Before the drawer class is painted, hand over to the selected scene. Report possible exposure changes even
+     *  when the real navigation runs without animation. */
+    function syncScene(scene, drawerOpen, panel) {
+        const from = lastScene;
+        lastScene = scene;
+        const changed = from !== null && (from.page !== scene.page || from.project !== scene.project);
+        const closing = drawerIsPainted() && !drawerOpen;
+        if (changed && closing && isStack()) {
+            if (scene.project && panel) {
+                panel.hidden = false;
+                panel.classList.add('open');
+                void panel.offsetWidth;
+            }
+            handover(handoverBetween(from, scene, panel));
+        } else if (changed) cancel();
+        return changed || closing;
+    }
+
+    function afterExposure(settle, panelExit, sample) {
+        // A cancelled beat resolves too. Register after the layer commit, and sample after its inert release and a paint.
+        Promise.all([settle, panelExit, beat?.done]).then(() => {
+            if (disposed) return;
+            win.requestAnimationFrame(() => win.requestAnimationFrame(() => {
+                if (!disposed) sample();
+            }));
+        });
+    }
+
     // ---- one beat at a time: what it animates and marks, so the next navigation or its end undoes it all
     function newBeat() {
         finish();
-        const b = { anims: [], covers: [], marks: [] };
+        let uncover;
+        const done = new Promise((resolve) => { uncover = resolve; });
+        const b = { anims: [], covers: [], marks: [], done, uncover };
         b.animate = (el, frames, timing) => {
             if (!animatable(el)) return null;
             const anim = el.animate(frames, timing);
@@ -71,6 +114,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         for (const anim of b.anims) { try { anim.cancel(); } catch { /* gone */ } }
         b.covers.forEach((node) => node.remove());
         b.marks.forEach((el) => el.removeAttribute('data-leaving'));
+        b.uncover();
     }
 
     // A room's words fade. Main lies under every other room, so its words fade under a cover of the room's own
@@ -126,7 +170,9 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
 
     return {
         settled,
-        handover,
+        syncScene,
+        afterExposure,
+        coversReading: () => drawerIsPainted() || (isStack() && Boolean(wait || beat)),
         cancel,
         destroy() {
             disposed = true;

@@ -1157,6 +1157,7 @@ export function createChatMedia({
         buildQuizCard,
         applyQuizStateFrame,
         messagesRoot,
+        captureCardVisit,
         deliverContentMutation = (mutate) => mutate(),
         // A live question or its lifecycle changed what waits for the owner: the caller re-reads the state.
         onQuestionFrame = () => {},
@@ -1251,8 +1252,8 @@ export function createChatMedia({
         onWs('card', deliver(appendCardMessage));
         // A shown card changed (a new body or a recorded press): the existing row only, no unread bump.
         onWs('card_state', (msg) => deliverContentMutation(() => cards.applyCardState(msg)));
-        onWs('extension_lifecycle', cards.lifecycle);
-        onWs('open', cards.reconnect);
+        onWs('extension_lifecycle', msg => cards.lifecycle(msg, captureCardVisit));
+        onWs('open', () => cards.reconnect(captureCardVisit));
         onWs('message', cards.relay);
         if (applyQuizStateFrame && messagesRoot) {
             // Lifecycle updates address an EXISTING card by quiz_id — no
@@ -1275,6 +1276,7 @@ export function createChatMedia({
         attachCopyControl,
         mountAttachments,
         wireDeliveries,
+        replayCards: cards.replayCards,
         reset,
         release,
         closeTransient,

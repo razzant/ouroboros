@@ -55,7 +55,7 @@ def _running_row(meta):
     return ("lane" if meta.get("lane") == "conversation" else "running") if isinstance(meta, dict) else ""
 
 
-def copy_queue_custody_inputs(drive_root: Path):
+def copy_queue_custody_inputs(drive_root: Path, *, queue_deadline: float = 0.0):
     """Freeze just the whereabouts of IDs; the history worker still reads durable custody."""
     from ouroboros.utils import in_worker_process
     from supervisor import queue as q
@@ -65,10 +65,10 @@ def copy_queue_custody_inputs(drive_root: Path):
         return None
     if Path(q.DRIVE_ROOT).resolve() != drive_root.resolve() or saved_queue_decision() is True:
         return "saved"
-    if not q._queue_lock.acquire(blocking=False):
+    if not q._queue_lock.acquire(**q.queue_read_options(queue_deadline)):
         if saved_queue_decision() is True:  # restore may have claimed the saved queue between the checks
             return "saved"
-        raise RuntimeError("live queue custody unavailable for the history reader")
+        raise q.QueueReadTimeout("live queue custody unavailable for the history reader")
     try:
         decision = saved_queue_decision()
         if decision is True:

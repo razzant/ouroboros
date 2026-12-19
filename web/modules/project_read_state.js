@@ -28,6 +28,8 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  *   isUnopened?: () => boolean,   // true before any first socket open: healthy HTTP reads and one-shot landing may proceed
  *   isShown: () => boolean,      // the feed can earn a paint receipt or land an opening
  *   isVisible?: () => boolean,   // a mounted feed may refresh under the archive without earning read credit
+ *   isExposed?: () => boolean,   // shell cover and inert release: loading/landing need not wait for them
+ *   isCoverageCurrent?: () => boolean, // the history reader still trusts its coverage
  *   isReadingLatest: (latest: undefined|null|object) => boolean,  // the reader is at `latest`
  *   onReadingLatest?: () => void,
  *   land?: (latest: undefined|null|object, token: number) => void,  // the opening `token` lands on `latest`
@@ -40,7 +42,7 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  */
 export function createProjectReadReceipt({ read, isShown, isVisible = isShown, isReadingLatest, onReadingLatest = () => {}, land = () => {},
     arriving = () => null, older = async () => ({}), present = async () => {}, delivered = () => false, onNote = () => {},
-    isConnected = () => true, isUnopened = () => false }) {
+    isConnected = () => true, isUnopened = () => false, isExposed = () => true, isCoverageCurrent = () => false }) {
     const canRead = () => isConnected() || isUnopened();
     const canRefresh = () => isVisible() && canRead();
     let generation = 0;
@@ -110,6 +112,7 @@ export function createProjectReadReceipt({ read, isShown, isVisible = isShown, i
     // Scroll edges report arrivals only; a discrete change (the page or the
     // window shown again, another newest message) reports the current position once.
     const note = ({ discrete = false } = {}) => {
+        if (!isExposed()) { readingLatest = false; return; }
         onNote();
         const latest = isConnected() && isReadingLatest(newest());
         if (latest && (discrete || !readingLatest)) onReadingLatest();
@@ -151,21 +154,29 @@ export function createProjectReadReceipt({ read, isShown, isVisible = isShown, i
         async refresh({ revision = 0, why = null } = {}) {
             const own = ++generation;
             const target = Math.max(0, Number(revision) || 0);
-            if (!canRefresh()) return { painted: false, revision: target };
-            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRefresh);
-            if (!canRefresh()) return { painted: false, revision: target };
+            const unpainted = { painted: false, revision: target };
+            if (!canRefresh()) return unpainted;
+            // A shell/focus change can withhold credit without invalidating the bytes. A covered revision needs
+            // a fresh paint, not another GET; an explicit read (e.g. Retry) still goes through the pager.
+            const repaint = !why && target > 0 && target <= coveredRevision && isCoverageCurrent();
+            const readable = repaint || await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRefresh);
+            if (!canRefresh()) return unpainted;
             const covered = isConnected() && readable && newest() !== null;
             if (covered && target > coveredRevision) coveredRevision = target;
-            if (own !== generation || !isShown()) return { painted: false, revision: target };
+            if (own !== generation || !isShown()) return unpainted;
             void arrive(readable);
-            if (!covered) return { painted: false, revision: target };
+            if (!covered) return unpainted;
+            if (!isExposed()) { readingLatest = false; return unpainted; }
             // Two frames cover layout followed by paint/composite.
-            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            const painted = own === generation && isShown() && isConnected();
+            const exposed = await new Promise((resolve) => requestAnimationFrame(() => {
+                if (!isExposed()) resolve(false);
+                else requestAnimationFrame(() => resolve(isExposed()));
+            }));
+            const painted = own === generation && isShown() && isConnected() && exposed && isExposed();
             if (painted) onNote();
             const atLatest = painted && isReadingLatest(newest());
             // A withheld read lowers the edge, so the next arrival retries it.
-            if (painted && !atLatest) readingLatest = false;
+            if (own === generation && !atLatest) readingLatest = false;
             return { painted, read: atLatest, revision: target };
         },
         note,

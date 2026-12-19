@@ -82,6 +82,39 @@ test('a hidden document neither paints nor reads; showing it again reports the r
     assert.ok(r.shown().includes('chat:2'));
 });
 
+test('a previously covered revision earns credit only after shell exposure, without a new read', async (t) => {
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => setImmediate(fn);
+    t.after(() => { globalThis.requestAnimationFrame = raf; });
+    let exposed = true, focused = false, current = true, offered = 0, sampled = 0;
+    const requests = [];
+    const receipt = createProjectReadReceipt({
+        read: async (fresh) => { requests.push(fresh); return true; },
+        isShown: () => true, isExposed: () => exposed, isCoverageCurrent: () => current,
+        isReadingLatest: (latest) => focused && latest?.history_id === 'chat:2',
+        onReadingLatest: () => { offered += 1; }, onNote: () => { sampled += 1; },
+    });
+    receipt.recent({ window: { latest_message: { history_id: 'chat:2' } } });
+    assert.deepEqual(await receipt.refresh({ revision: 2 }), { painted: true, read: false, revision: 2 });
+
+    focused = true;
+    exposed = false; // the latest message is in the feed's band, but behind the phone's cover
+    const before = sampled;
+    receipt.note({ discrete: true });
+    assert.deepEqual(await receipt.refresh({ revision: 2 }), { painted: false, revision: 2 });
+    assert.deepEqual([offered, sampled, requests], [0, before, [true]], 'covered: no read, no shared sampling and no GET');
+
+    exposed = true;
+    receipt.note({ discrete: true });
+    assert.equal(offered, 1, 'uncovering offers the known revision without a scroll');
+    assert.equal((await receipt.refresh({ revision: 2 })).read, true);
+    assert.deepEqual(requests, [true], 'already covered: only a new paint');
+    current = false;
+    await receipt.refresh({ revision: 2 });
+    await receipt.refresh({ revision: 3 });
+    assert.deepEqual(requests, [true, false, true], 'invalidated coverage and a new revision still consult history');
+});
+
 // Owner 2026-12-10: a window on screen beside another app's shows what comes at once; read credit is the owner's own.
 test('an unfocused window paints but does not read; focused again it reports the reader once', async (t) => {
     let arrivals = 0;
