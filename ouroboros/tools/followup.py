@@ -563,8 +563,8 @@ def get_tools() -> List[ToolEntry]:
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
                 "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message; cite exact words or the complete pressed label for the new "
-                    "assignment or watch change. One message can give two requests. A spent press cannot authorize "
+                    "Update: read the whole message; cite verbatim words or the complete pressed label for a new "
+                    "assignment or watch change. A message can give two requests. A spent press cannot authorize "
                     "a new assignment. Ordinary edits keep the author; independent owner work does not wait for Consciousness.")},
                 "owner_choice": owner_choice,
                 "mine": {"type": "boolean", "description": (
