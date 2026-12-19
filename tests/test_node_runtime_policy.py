@@ -917,7 +917,7 @@ def test_the_boot_step_selects_locally_and_prepares_off_the_serial_path(tmp_path
     monkeypatch.setattr(server_boot, "finish_pinned_node", lambda root: finished.append(root))
     document = BootDocument()
     run_boot_steps([("pinned_node", lambda: server_boot.prepare_pinned_node(tmp_path)),
-                    ("skills", lambda: calls.append("next"))], stop=threading.Event(), document=document)
+                    ("skills", lambda: calls.append("next"))], stop=threading.Event().is_set, document=document)
     assert calls == ["prepared", "next"] and finished == []  # under pytest: a lookup only, no preparation thread
     assert document._steps["pinned_node"]["state"] == "done" and os.environ["PLAYWRIGHT_NODEJS_PATH"] == PLANNED
     blocked = threading.Event()  # a download that has not finished, or a blackholed nodejs.org

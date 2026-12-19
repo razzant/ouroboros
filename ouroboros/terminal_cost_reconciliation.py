@@ -24,8 +24,9 @@ _PROBING: set[tuple[str, str]] = set()
 _PROBE_LOCK = threading.Lock()
 _UNRESOLVED_LOCK = threading.Lock()
 # (root, subject) -> the last observed id->reason map, the last published
-# signature, the last publication failure and (attempts) the last gateway-close
-# failure; current entries only.
+# signature, the last publication failure, (attempts) the last gateway-close
+# failure and (costs) the absence rest and the last clean pass's inputs;
+# current entries only.
 _LAST_UNRESOLVED: dict[tuple[str, str], dict] = {}
 ATTEMPTS, COST_PROJECTIONS = "attempt", "cost_projection"
 _ID_FIELDS = {ATTEMPTS: "attempt_ids", COST_PROJECTIONS: "task_ids"}
@@ -178,6 +179,9 @@ def _publish_unresolved(root, observations, *, subject=ATTEMPTS, faults=None, ke
     try:
         with _UNRESOLVED_LOCK:
             if state["published"] == signature or state["published"] is None and not ids:
+                if subject == COST_PROJECTIONS and not ids:
+                    # Nothing to retry once no nonempty map is owed or left published.
+                    state["fault"] = None
                 return
             # 50 is the hard identifier-list size limit of one log row. Compare
             # the FULL id->reason map above so changes beyond this display cap still emit.
@@ -301,6 +305,11 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
         money_marker = txn.marker()
         with _UNRESOLVED_LOCK:
             state = _subject_state(root, COST_PROJECTIONS)
+            # A repeat over exactly the inputs of a clean full pass has nothing to select or read (#5613).
+            # Any changed input voids that proof; the clean pass left no absence rest, so the change reads in full.
+            if state.get("clean") == [arrivals, money_marker]:
+                return
+            state["clean"] = None
             inputs = state.get("absence_inputs")
             resting = bool(inputs and inputs[0] == arrivals and inputs[1][0] == money_marker[0]
                            and inputs[1][1] <= money_marker[1])
@@ -387,6 +396,12 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
             return
         kept = pending | state.get("absent_owners", set()) if resting else pending
     _publish_unresolved(root, failures, subject=COST_PROJECTIONS, faults=faults, keep=kept)
+    if not resting and not ids and rest.readable and not rest.marks:
+        with _UNRESOLVED_LOCK:
+            # Clean needs no task id, a read with no rest of this duty and no publication owed: the empty
+            # map published, or none ever needed. A cleanup or publication failure proves nothing.
+            if state["fault"] is None and state["published"] in (None, ()):
+                state["clean"] = [arrivals, money_marker]
 
 
 def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:

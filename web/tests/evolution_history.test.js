@@ -133,6 +133,14 @@ test('the campaign object says one honest sentence per state', () => {
     assert.deepEqual([owner.chip.text, owner.chip.tone, owner.note], ['Budget', 'warn', 'Evolution auto-stopped because only $1.00 remains.']);
 });
 
+test('an unreadable budget check keeps the campaign control and shows Unknown', () => {
+    const detail = 'Could not check the spending limit for Evolution.';
+    const on = campaignView({ evolution_state: { status: 'accounting_unavailable', enabled: true, detail } });
+    assert.deepEqual([on.enabled, on.chip, on.note], [true, { text: 'Unknown', tone: 'neutral' }, detail]);
+    const off = campaignView({ evolution_state: { status: 'disabled', enabled: false, cost_accounting_status: 'unavailable' } });
+    assert.deepEqual([off.enabled, off.chip], [false, { text: 'Off', tone: 'neutral' }]);
+});
+
 test('the campaign paints from the state while the history is still being read, and nothing survives disposal', async () => {
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;

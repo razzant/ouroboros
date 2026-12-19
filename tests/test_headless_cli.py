@@ -512,9 +512,8 @@ def test_queue_restore_accepts_headless_chat_zero(tmp_path, monkeypatch):
     assert queue.PENDING[0]["id"] == "headless1"
 
 
-def test_cli_start_waits_on_the_dialogue_while_the_server_lives(monkeypatch):
-    """``--start`` waits for the started server's own readiness (``boot.dialogue_ready``), not for a
-    clock; the wait ends with the process's exit or the boot's failed verdict."""
+def test_cli_start_waits_while_the_server_lives_and_supports_old_health(monkeypatch, capsys):
+    """The wait follows the started server's health, its exit or failed boot, without a timer."""
     from types import SimpleNamespace
 
     from ouroboros import cli
@@ -535,20 +534,172 @@ def test_cli_start_waits_on_the_dialogue_while_the_server_lives(monkeypatch):
             return answer
 
     alive = SimpleNamespace(poll=lambda: None, returncode=None)
-    assert cli._wait_for_dialogue(FakeClient(), alive) is not None
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None
+    capsys.readouterr()  # the boot step it named while it waited
 
     answers = iter([{"status": "ok"}])
-    assert cli._wait_for_dialogue(FakeClient(), alive) is not None, "an older core counts at its first answer"
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None, "an older core counts at its first answer"
 
     answers = iter([{"status": "ok", "boot": {"phase": "ready", "dialogue_ready": False}}])
-    assert cli._wait_for_dialogue(FakeClient(), alive) is not None, "a providerless boot ends the wait at ready"
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None, "legacy providerless boot returns at ready"
+    assert "configure a model provider" in capsys.readouterr().err  # drained: the next case must say it itself
 
-    answers = iter([{"status": "ok", "boot": {"phase": "failed", "dialogue_ready": False, "error": "store not published"}}])
-    with pytest.raises(cli.CLIError, match="server start failed"):
-        cli._wait_for_dialogue(FakeClient(), alive)
+    # server.py's providerless recovery sets the readiness latch without starting the supervisor: the boot
+    # is task-ready while its chat stays closed. The guidance stays visible and the client is still returned,
+    # so the caller sends its one POST (which is what meets the gateway's worker-pool 503).
+    answers = iter([{"boot": {"phase": "ready", "dialogue_ready": False, "tasks_ready": True}}])
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None, "providerless task readiness needs no chat"
+    err = capsys.readouterr().err
+    assert "configure a model provider" in err and "/api/health" in err
+
+    # The latch can be set while the phase is still serving: the return stays immediate (no extra poll),
+    # with the same guidance; a second request here would stop the iterator and fail loudly.
+    answers = iter([{"boot": {"phase": "serving", "dialogue_ready": False, "tasks_ready": True}}])
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None, "a set latch returns before the phase flips"
+    assert "configure a model provider" in capsys.readouterr().err
+
+    answers = iter([{"boot": {"phase": "ready", "dialogue_ready": True, "tasks_ready": True}}])
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None, "an open chat needs no guidance"
+    assert capsys.readouterr().err == ""
+
+    answers = iter([{"boot": {"phase": "ready", "dialogue_ready": True, "tasks_ready": False}}])
+    with pytest.raises(cli.CLIError, match="pooled tasks are unavailable"):
+        cli._wait_for_started_tasks(FakeClient(), alive)
+
+    answers = iter([{"boot": {"phase": "failed", "dialogue_ready": True, "tasks_ready": False, "error": "init failed"}}])
+    with pytest.raises(cli.CLIError, match="server start failed.*init failed"):
+        cli._wait_for_started_tasks(FakeClient(), alive)
 
     exits = iter([None, None, 3])
     dead_soon = SimpleNamespace(poll=lambda: next(exits), returncode=3)
     answers = iter([cli.ConnectionCLIError("refused")] * 5)
     with pytest.raises(cli.CLIError, match="exited with code 3"):
-        cli._wait_for_dialogue(FakeClient(), dead_soon)
+        cli._wait_for_started_tasks(FakeClient(), dead_soon)
+
+
+def test_source_cli_start_posts_only_after_task_readiness(monkeypatch, capsys):
+    from ouroboros import cli
+
+    phases = iter([None, False, True])
+    calls = []
+    url = "http://127.0.0.1:8765"
+
+    class FakeClient:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+        def request(self, method, path, body=None):
+            calls.append((method, path))
+            if path == "/api/health":
+                tasks_ready = next(phases)
+                if tasks_ready is None:
+                    raise cli.ConnectionCLIError("not listening")
+                return {"boot": {"phase": "serving", "dialogue_ready": True, "tasks_ready": tasks_ready}}
+            assert method == "POST" and path == "/api/tasks" and body["description"] == "hello"
+            return {"task_id": "one"}
+
+    monkeypatch.setattr(cli, "OuroborosHTTPClient", FakeClient)
+    monkeypatch.setattr(cli, "_start_local_server", lambda _url: SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
+    assert cli.main(["--url", url, "run", "--start", "--detach", "hello"]) == 0
+    assert calls == [("GET", "/api/health")] * 3 + [("POST", "/api/tasks")]
+    assert capsys.readouterr().out == "one\n"
+
+
+def test_cli_start_names_a_running_step_wait_on_stderr(monkeypatch, capsys):
+    """A running step's wait (health's ``BootStep.wait``: its closed code and the owner's step)
+    reaches stderr, also when it appears after the phase line was already named; the phase alone
+    would leave an owner-ended wait invisible to a source launch."""
+    from types import SimpleNamespace
+
+    from ouroboros import cli
+
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    step = {"name": "startup:queue_restore", "state": "running"}
+    newer = {**step, "wait": {"code": "newer", "step": "update_ouroboros"}}
+    damaged = {**step, "wait": {"code": "damaged", "step": "restore_saved_queue"}}
+    unreadable = {**step, "wait": {"code": "unreadable"}}
+    unknown = {**step, "wait": {"code": "unrecognized", "step": "unrecognized"}}
+    serving = {"phase": "serving", "dialogue_ready": True, "tasks_ready": False}
+    steps = [step, newer, newer, damaged, unreadable, unknown]
+    answers = iter([*({"boot": {**serving, "steps": [s]}} for s in steps),
+                    {"boot": {"phase": "ready", "dialogue_ready": True, "tasks_ready": True}}])
+
+    class FakeClient:
+        base_url = "http://127.0.0.1:8765"
+
+        def request(self, method, path, body=None):
+            assert (method, path) == ("GET", "/api/health")
+            return next(answers)
+
+    alive = SimpleNamespace(poll=lambda: None, returncode=None)
+    assert cli._wait_for_started_tasks(FakeClient(), alive) is not None
+    named = [line for line in capsys.readouterr().err.splitlines() if line.startswith("server boot:")]
+    assert len(named) == 4 and named[0] == "server boot: serving"
+    assert "written by a newer version" in named[1] and "Update Ouroboros" in named[1]
+    assert "saved task queue was damaged" in named[2] and "restore the task queue from a working backup" in named[2]
+    assert named[3] == "server boot: serving (waiting for a startup step)"
+
+
+@pytest.mark.parametrize("dialogue_ready", [False, True], ids=["providerless", "chat-open"])
+def test_source_cli_start_keeps_the_provider_guidance_and_posts_once(monkeypatch, capsys, dialogue_ready):
+    """The task-ready providerless boot keeps the conditional guidance on stderr and still sends exactly
+    one task POST; with the chat open the same shape stays silent."""
+    from ouroboros import cli
+
+    calls = []
+    url = "http://127.0.0.1:8765"
+
+    class FakeClient:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+        def request(self, method, path, body=None):
+            calls.append((method, path))
+            if path == "/api/health":
+                if len(calls) == 1:
+                    raise cli.ConnectionCLIError("not listening")
+                return {"boot": {"phase": "ready", "dialogue_ready": dialogue_ready, "tasks_ready": True}}
+            assert method == "POST" and path == "/api/tasks" and body["description"] == "hello"
+            return {"task_id": "one"}
+
+    monkeypatch.setattr(cli, "OuroborosHTTPClient", FakeClient)
+    monkeypatch.setattr(cli, "_start_local_server", lambda _url: SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
+    assert cli.main(["--url", url, "run", "--start", "--detach", "hello"]) == 0
+    out, err = capsys.readouterr()
+    assert out == "one\n"
+    assert calls == [("GET", "/api/health"), ("GET", "/api/health"), ("POST", "/api/tasks")]
+    assert ("configure a model provider" in err and "/api/health" in err) is (not dialogue_ready)
+
+
+@pytest.mark.parametrize("dialogue_ready", [False, True], ids=["chat-closed", "chat-open"])
+def test_source_cli_start_explains_ready_without_tasks(monkeypatch, capsys, dialogue_ready):
+    from ouroboros import cli
+
+    answers = iter([cli.ConnectionCLIError("not listening"), {
+        "status": "ok", "boot": {"phase": "ready", "dialogue_ready": dialogue_ready, "tasks_ready": False},
+    }])
+
+    class FakeClient:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+        def request(self, method, path, body=None):
+            assert (method, path) == ("GET", "/api/health")
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(cli, "OuroborosHTTPClient", FakeClient)
+    monkeypatch.setattr(cli, "_start_local_server", lambda _url: SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: pytest.fail("terminal boot must not keep waiting"))
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
+    assert cli.main(["--url", "http://127.0.0.1:8765", "run", "--start", "--detach", "hello"]) == 2
+    out, err = capsys.readouterr()
+    assert not out
+    assert "pooled tasks are unavailable" in err and "/api/health" in err
+    assert ("configure a model provider if none is set up" in err) is (not dialogue_ready)

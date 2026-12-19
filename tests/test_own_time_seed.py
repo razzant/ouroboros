@@ -1,9 +1,10 @@
 """The seed note for my own time: owed by a fresh install's first accepted Start, written once and held in every own-clock
 wake, never written on an install that predates it, which hears its text once in a direct Main turn of my human.
 
-One isolated data root carries the real state store (mint, adoption, locked writes), the real alarm's Start and boot,
-the real note writer, the real request builder (``test_held_notes``'s world) and the real loop over a stub transport
-that records each physical candidate as the send path does; no model, server or pool runs."""
+One isolated data root carries the real state store (mint, adoption, locked writes) and the real usage store (the
+server's lifespan import, so a ``Start`` reads a real allowance), the real alarm's Start and boot, the real note
+writer, the real request builder (``test_held_notes``'s world) and the real loop over a stub transport that records
+each physical candidate as the send path does; no model, server or pool runs."""
 from __future__ import annotations
 
 import itertools
@@ -36,11 +37,16 @@ def install(world, monkeypatch):  # noqa: F811 -- the imported fixture is this o
     from supervisor import queue as task_queue
     from supervisor import state, workers
     from supervisor.active_activity import get_direct_activity_registry
+    from ouroboros import usage_store
 
     root = world[0].drive_root
     prior_state, prior_queue = state.DRIVE_ROOT, task_queue.DRIVE_ROOT
     state.init(root)
     task_queue.init(root)
+    # The server's lifespan boot (``server``'s ``migrate_from_journal(..., initialize_journal=True)``): the ledger is
+    # published before any ``Start``, so its allowance sentence reads real money and never the unknown outcome a
+    # missing store yields.
+    usage_store.migrate_from_journal(root, initialize_journal=True)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     monkeypatch.setitem(lifecycle._STOP_LATCH, "stopped", False)
     for module in (workers, task_queue):

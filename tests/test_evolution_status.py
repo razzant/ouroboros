@@ -7,6 +7,8 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests._queue_state import gateway  # noqa: F401
+
 
 def test_evolution_status_waits_for_owner_chat(monkeypatch):
     from supervisor import queue as queue_module
@@ -62,9 +64,12 @@ def test_evolution_status_reports_waiting_for_idle(monkeypatch):
     (True, 0, 0.0, "budget_blocked"),  # the ordinary exhausted limit
     (True, 0, 0.003, "idle_ready"),  # shown as $0.00, yet positive money the tick admits on
 ])
-def test_evolution_status_names_no_count_stop_or_reserve(monkeypatch, enabled, failures, remaining, status):
+def test_evolution_status_names_no_count_stop_or_reserve(tmp_path, monkeypatch, enabled, failures, remaining, status):
+    from ouroboros import usage_store
     from supervisor import queue as queue_module
 
+    monkeypatch.setattr(queue_module, "DRIVE_ROOT", tmp_path)
+    usage_store.migrate_from_journal(tmp_path)
     monkeypatch.setattr(queue_module, "PENDING", [])
     monkeypatch.setattr(queue_module, "RUNNING", {})
     monkeypatch.setattr(
@@ -165,17 +170,21 @@ def test_evolution_control_restart_and_running_precede_a_parked_cycle(queued_cyc
     assert queue.get_evolution_status_snapshot()["status"] == "budget_stopped"
 
 
-def test_a_subscription_main_is_not_budget_blocked_at_the_reached_limit(monkeypatch):
-    from supervisor import queue as queue_module
+def test_a_subscription_main_is_not_budget_blocked_at_the_reached_limit(tmp_path, monkeypatch):
+    from ouroboros import usage_store
+    from supervisor import queue as queue_module, state
 
+    monkeypatch.setattr(queue_module, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
+    usage_store.migrate_from_journal(tmp_path)
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     monkeypatch.setattr(queue_module, "PENDING", [])
     monkeypatch.setattr(queue_module, "RUNNING", {})
     monkeypatch.setattr(queue_module, "load_state", lambda: {
         "evolution_mode_enabled": True, "owner_chat_id": 7, "evolution_cycle": 6})
-    monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
-    assert queue_module.get_evolution_status_snapshot()["status"] == "idle_ready"
+    snapshot = queue_module.get_evolution_status_snapshot()
+    assert (snapshot["budget_remaining_usd"], snapshot["status"]) == (0.0, "idle_ready")
 
 
 @pytest.mark.parametrize("readable, status", [(True, "budget_blocked"), (False, "accounting_unavailable")])
@@ -196,6 +205,7 @@ def test_a_reached_limit_whose_money_read_fails_is_unavailable_not_blocked(tmp_p
     monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     fresh_tariff_reads(monkeypatch)
+    usage_store.migrate_from_journal(tmp_path)  # the status display only inspects a published ledger
     if not readable:
         def held(_root, *, allow_stale=False):
             raise UsageLockUnavailable("display wait elapsed", reason="contention")
@@ -209,6 +219,7 @@ def test_a_reached_limit_whose_money_read_fails_is_unavailable_not_blocked(tmp_p
     ("positive_subcent", 4.997, "idle_ready", 0.0, True),
     ("overspent", 5.25, "budget_blocked", 0.0, False),  # the store reports no room, never a negative one
     ("unknown", 4.997, "accounting_unavailable", None, False),
+    ("disabled_unknown", 4.997, "disabled", None, False),
 ])
 def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypatch, case, settled, status, shown, admitted):
     """The real GET /api/state handler classifies the money the real tick admits on; its
@@ -227,11 +238,12 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
 
     pending, notices, _ctx = _owner_campaign(tmp_path, monkeypatch)
     monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")
     tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff
     _settle(tmp_path, "earlier-work", settled)
-    if case == "disabled":
+    if case == "disabled_unknown":
         state.update_state(lambda live: live.update(evolution_mode_enabled=False))
-    if case == "unknown":
+    if case in {"unknown", "disabled_unknown"}:
         def unreadable(*_args, **_kwargs):
             raise OSError("usage store unreadable")
         monkeypatch.setattr(ua, "usage_projection", unreadable)
@@ -244,11 +256,171 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
 
     assert [row["type"] for row in pending] == (["evolution"] if admitted else [])
     assert (evolution["status"], evolution["budget_remaining_usd"]) == (status, shown)
+    assert evolution["enabled"] is (case != "disabled_unknown")
+    if case in {"unknown", "disabled_unknown"}:
+        assert evolution["cost_accounting_status"] == "unavailable" and "paused" not in evolution["detail"].lower()
     assert tariffs.settled() and all(thread == "pricing-warm" for _model, thread, _q in tariffs.reads)  # never the GET
     assert notices == []
     events_path = tmp_path / "logs" / "events.jsonl"
     events = events_path.read_text(encoding="utf-8") if events_path.exists() else ""
     assert ("evolution_accounting_unavailable" in events) is (case == "unknown")
+
+
+def test_state_retries_an_unavailable_evolution_observation_at_the_same_revision(tmp_path, monkeypatch):
+    """The revision probe and totals succeed; only the late, bounded at-limit read meets a held lock."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import store, store_access, usage_admission, usage_store, utils
+    from ouroboros.gateway.state import api_state
+    from ouroboros.gateway.state_publication import GENERATION_HEADER
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from tests._usage_store_testing import fresh_tariff_reads
+    from tests.test_evolution_redesign import _owner_campaign, _settle
+
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    tariffs = fresh_tariff_reads(monkeypatch)
+    _owner_campaign(tmp_path, monkeypatch)
+    _settle(tmp_path, "earlier-work", 5.25)
+    with store.open_store(tmp_path, write=True):  # the current revision must exist before the first probe
+        pass
+    path = tmp_path / usage_store.STORE_REL
+    with usage_store.read(tmp_path) as txn:
+        assert txn.exceeds_limit(5.0) and str(path) in usage_store._READY
+
+    offset = 0.0
+    contended = []
+    monkeypatch.setattr(store_access, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    real = usage_admission._display_read
+    lock = usage_store._process_lock(path)
+
+    def late_read(root, decide):
+        nonlocal offset
+        # Force the cold acquisition path only after totals have already answered. The main test
+        # thread holds this same migration lock, without a write or change to the published ledger.
+        assert usage_store._READY.pop(str(path), None) is not None
+        offset = USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+        try:
+            assert store_access.published_usage_reads() and store_access.bounded_wait(10) == 0.0
+            with pytest.raises(UsageLockUnavailable) as error:
+                real(root, decide)
+            contended.append(error.value.reason)
+            raise error.value
+        finally:
+            offset = 0.0
+
+    app = Starlette(routes=[Route("/api/state", endpoint=api_state)])
+    app.state.drive_root = tmp_path
+    client = TestClient(app)
+
+    def poll():
+        response = client.get("/api/state")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["accounting"]["available"] and data["spent_usd"] == 5.25
+        evo = data["evolution_state"]
+        assert evo["enabled"] is True and evo["budget_remaining_usd"] == 0.0
+        return response.headers[GENERATION_HEADER], evo["status"], evo["cost_accounting_status"]
+
+    with lock, monkeypatch.context() as patch:
+        patch.setattr(usage_admission, "_display_read", late_read)
+        initial = poll()
+    publisher = app.state.state_publication
+    key = publisher.held.key
+    assert ("stores", None) not in key and ("usage", None) not in key
+    assert contended == ["contention"] and initial[1:] == ("accounting_unavailable", "unavailable")
+    assert not publisher.held.census_reusable
+    recovered = poll()
+    assert publisher.held.key == key and recovered[0] != initial[0]
+    assert recovered[1:] == ("budget_blocked", "available")
+    assert poll() == recovered  # a healthy publication of the same key is reusable again
+    assert tariffs.reads == []
+
+
+def test_state_retries_the_queued_evolution_pause_read_at_the_same_revision(gateway, monkeypatch):  # noqa: F811
+    """A name-tier reader blocks Evolution's addressed read, then lets this same poll's Activity census succeed."""
+    from ouroboros import store, store_access, store_hot_facts, utils
+    from ouroboros.gateway.state_publication import GENERATION_HEADER
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.task_results import write_task_result
+    from supervisor import state
+    from tests.test_store import publish
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    root = gateway.root
+    state.update_state(lambda live: live.update(owner_chat_id=1, evolution_mode_enabled=True))
+    publish(root, tier=store.TIER_NAME)
+    write_task_result(root, "cycle", "scheduled", chat_id=1, root_task_id="cycle")
+    gateway.pending.append({"id": "cycle", "type": "evolution", "chat_id": 1, "root_task_id": "cycle",
+                            "_budget_pause": {"status": "paused_before_dispatch", "replay_safe": True}})
+
+    read_ahead, refused = store_hot_facts.read_ahead, []
+
+    def with_contending_reader(requests):
+        if not store_access.published_usage_reads() or requests != ((root, "cycle"), (root, "cycle")):
+            return read_ahead(requests)
+        assert store_access.bounded_wait(10) <= USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+        with store.open_store(root, write=False), store.acquisition_budget(0), store.observe_name_lock_refusals(
+            lambda error: refused.append(error.lock_name)
+        ):
+            return read_ahead(requests)
+
+    def poll():
+        response = gateway.client.get("/api/state")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["accounting"]["available"] and data["spent_usd"] == 0
+        assert data["active_chat_activities_complete"] is True
+        [cycle] = data["active_chat_activities"]
+        assert (cycle["activity_id"], cycle["phase"], cycle["can_resume"]) == ("cycle", "budget_paused", True)
+        evolution = data["evolution_state"]
+        assert evolution["cost_accounting_status"] == "available" and evolution["queued_task_id"] == "cycle"
+        assert "_pause_unconfirmed" not in evolution
+        return response.headers[GENERATION_HEADER], evolution["status"], evolution["detail"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_hot_facts, "read_ahead", with_contending_reader)
+        initial = poll()
+    publisher = gateway.client.app.state.state_publication
+    key = publisher.held.key
+    assert ("stores", None) not in key and ("usage", None) not in key
+    assert refused == [store.LOCK_NAME]
+    assert initial[1] == "state_unknown" and "Resume" not in initial[2]
+
+    recovered = poll()
+    assert publisher.held.key == key and recovered[0] != initial[0]
+    assert recovered[1] == "budget_stopped" and "Resume" in recovered[2]
+    assert poll() == recovered  # the healthy publication of that same key is reusable again
+
+
+def test_state_and_evolution_leave_the_first_usage_publication_to_boot(tmp_path, monkeypatch):
+    from ouroboros import usage_store
+    from ouroboros.gateway.state import api_state
+    from supervisor import queue, state
+
+    root = tmp_path / "unpublished"
+    (root / "state").mkdir(parents=True)
+    app = Starlette(routes=[Route("/api/state", endpoint=api_state)])
+    app.state.drive_root = root
+    monkeypatch.setattr(state, "DRIVE_ROOT", root)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)
+    client = TestClient(app)
+
+    def read():
+        response = client.get("/api/state")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        return body["spent_usd"], body["evolution_state"]["budget_remaining_usd"]
+
+    assert read() == (None, None)
+    assert not (root / usage_store.STORE_REL).exists()
+    usage_store.migrate_from_journal(root, initialize_journal=True)
+    assert read() == (0.0, 10.0)
 
 
 def test_consciousness_status_snapshot_exposes_the_alarm_facts(monkeypatch, tmp_path):

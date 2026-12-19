@@ -1118,22 +1118,18 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     if answered:
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
-    client = _wait_for_dialogue(client, proc, data_dir=own)
+    client = _wait_for_started_tasks(client, proc, data_dir=own)
     client.started_here = True
     return client
 
 
-def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:
-    """Wait until the started server accepts owner messages (``/api/health`` answers and its
-    ``boot`` says ``dialogue_ready``; an older core without ``boot`` counts at its first answer),
-    or its boot is ``ready`` without them (no model provider configured yet).
-    No clock: the wait ends with readiness, with the boot's own ``failed`` verdict, or with the
-    server process's exit. Started for ``data_dir`` with no URL named, it follows the port that
-    root's server took (its port file; a busy port moves it to a fallback) and counts an answer
-    only from that server, never from another installation on the port it left."""
+def _wait_for_started_tasks(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:
+    """Wait for this source server's task recovery (older health: dialogue or ready), failure or exit.
+    Follow only the launched root even when it takes a fallback port."""
+    from ouroboros.host_notice import SAVED_QUEUE_WORDS, step_catalog
     if data_dir is not None:
         from ouroboros.server_process import serves_data_root
-    last_phase = ""
+    last_line = ""
     while proc.poll() is None:
         if data_dir is not None:
             url = _default_base_url().rstrip("/")
@@ -1147,20 +1143,35 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> O
             time.sleep(0.5)
             continue
         boot = health.get("boot") if isinstance(health, dict) else None
-        if not isinstance(boot, dict) or boot.get("dialogue_ready") is True:
+        if not isinstance(boot, dict):
             return client
-        if boot.get("phase") == "ready":  # no model provider yet, or the dialogue's opening failed
-            print("server ready, but its chat is not accepting messages yet: configure a model provider, "
-                  "or see the failed boot step in /api/health", file=sys.stderr, flush=True)
-            return client
-        if boot.get("phase") == "failed":
+        phase = str(boot.get("phase") or "")
+        if phase == "failed":
             error = boot.get("error") or "unknown"
             raise CLIError(f"server start failed at {client.base_url}: {error}")
-        phase = str(boot.get("phase") or "")
-        if phase != last_phase:
-            print(f"server boot: {phase}", file=sys.stderr, flush=True)
-            last_phase = phase
-        time.sleep(0.5)
+        tasks_ready = boot.get("tasks_ready")
+        chat_closed = boot.get("dialogue_ready") is False  # health does not report provider configuration
+        if tasks_ready is False and phase == "ready":
+            raise CLIError(f"server boot finished at {client.base_url}, but pooled tasks are unavailable"
+                           f"{'; configure a model provider if none is set up' if chat_closed else ''}; see /api/health")
+        if tasks_ready is True or (tasks_ready is None and boot.get("dialogue_ready") is True):
+            if not chat_closed:
+                return client
+        elif phase != "ready":  # still booting: name the step it waits on and keep waiting
+            held = next((row["wait"] for row in boot.get("steps") or ()
+                         if isinstance(row, dict) and isinstance(row.get("wait"), dict)), {})
+            cause = SAVED_QUEUE_WORDS.get(str(held.get("code", "")), ("(waiting for a startup step)" if held else "",))[0]
+            action = step_catalog().get(str(held.get("step", "")), "") if held else ""
+            shown = " ".join(filter(None, (phase, cause, action)))
+            if shown != last_line:
+                print(f"server boot: {shown}", file=sys.stderr, flush=True)
+                last_line = shown
+            time.sleep(0.5)
+            continue
+        # Ready, but the chat never opened (providerless, or its opening failed): keep the guidance visible
+        print("server ready, but its chat is not accepting messages yet: configure a model provider, "
+              "or see the failed boot step in /api/health", file=sys.stderr, flush=True)
+        return client
     raise CLIError(f"server exited with code {proc.returncode} before it became ready at {client.base_url}")
 
 

@@ -545,8 +545,8 @@ def init_state(*, origin: str = "first_boot") -> StateRead:
     witness completed. Both copies absent create a first state ONLY on positive
     evidence (``state_initialization``); otherwise the answer is ``unavailable``
     and nothing is minted — the supervisor keeps serving independent work.
-    The diagnostic ledger observation precedes the lock; its network check runs
-    off-thread after initialization. Until it succeeds the baseline is unknown."""
+    The bounded diagnostic read precedes the lock; its network check runs
+    off-thread after initialization. An unavailable ledger leaves its baseline unknown."""
     from supervisor import state_initialization as witness
 
     global _OPENROUTER_DIAGNOSTIC
@@ -613,6 +613,7 @@ def budget_remaining(
     strict: bool = False,
     projection: Optional[Dict[str, Any]] = None,
     allow_stale: bool = False,
+    display_only: bool = False,
     refuse_below: float = 0.0,
     drive_root: Optional[pathlib.Path] = None,
 ) -> float:
@@ -634,7 +635,8 @@ def budget_remaining(
     ``usage_projection`` stamps for the limit this call resolved; any other value, however close,
     falls through to the read below.
 
-    ``allow_stale`` is for a loop-thread pre-check that must not wait on money: it rides the
+    ``display_only`` reads published usage within the display allowance, with no exact retry.
+    Otherwise ``allow_stale`` is a loop-thread pre-check: it rides the
     last validated snapshot against the LIVE limit. A snapshot may only ADMIT (every paid
     attempt still passes ``reserve_attempt``): an answer at or below ``refuse_below`` and a cold
     memo are decided on the exact locked read; a passed ``projection`` is display, never re-read.
@@ -652,14 +654,21 @@ def budget_remaining(
             from ouroboros.usage_accounting import usage_projection
             from ouroboros.usage_ledger import UsageLockUnavailable
 
-            with contextlib.suppress(*((UsageLockUnavailable,) if allow_stale else ())):
-                projection = usage_projection(root, global_limit_usd=total, allow_stale=allow_stale)
-            if projection is None or (
-                    allow_stale and float(projection.get("remaining_known_usd") or 0.0) <= refuse_below):
-                projection = usage_projection(root, global_limit_usd=total)
+            if display_only:
+                from ouroboros.usage_store import published_display_reads
+
+                with published_display_reads():
+                    projection = usage_projection(root, global_limit_usd=total, allow_stale=True)
+            else:
+                with contextlib.suppress(*((UsageLockUnavailable,) if allow_stale else ())):
+                    projection = usage_projection(root, global_limit_usd=total, allow_stale=allow_stale)
+                if projection is None or (
+                        allow_stale and float(projection.get("remaining_known_usd") or 0.0) <= refuse_below):
+                    projection = usage_projection(root, global_limit_usd=total)
         return float(projection.get("remaining_known_usd") or 0.0)
     except Exception:
-        log.exception("Budget ledger unavailable; refusing new model dispatch")
+        if not display_only:
+            log.exception("Budget ledger unavailable; refusing new model dispatch")
         if strict:
             raise
         return 0.0
@@ -771,9 +780,11 @@ def _openrouter_ledger_settled(breakdown: Optional[Dict[str, Any]] = None) -> Op
     the tracked side of the drift comparison."""
     try:
         if breakdown is None:
+            from ouroboros.store_access import inspect_published_usage
             from ouroboros.usage_accounting import usage_writer_snapshot
 
-            breakdown = usage_writer_snapshot(DRIVE_ROOT)
+            with inspect_published_usage():  # Dialogue does not own, join or wait out usage migration.
+                breakdown = usage_writer_snapshot(DRIVE_ROOT, allow_stale=True)
         bucket = dict(breakdown.get("by_provider") or {}).get("openrouter") or {}
         return float(bucket.get("settled_usd") or 0.0)
     except Exception:

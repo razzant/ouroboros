@@ -825,8 +825,8 @@ class BootDocument:
     step ended and the supervisor reached readiness, ``failed`` when the generation cannot
     become ready (the store did not publish, the supervisor init failed, the loop died).
     ``dialogue_ready``: an owner message is accepted durably (the chat bridge is published).
-    ``tasks_ready``: pooled task starts are admitted (the supervisor's readiness latch, read
-    from the caller at snapshot time so one latch serves the API and this document).
+    ``tasks_ready``: startup task recovery reached readiness (the caller's supervisor latch).
+    A task POST still checks the worker pool, which can be absent on a providerless boot.
     ``supervisor_load``: the latest load row's ``ts`` and ``max_event_lag_sec``
     (None before this generation's first row). ``steps``: every named boot step in the order
     it started, with its outcome, and what a running one waits on (``wait``). A failed
@@ -994,15 +994,15 @@ def reset_boot_failed(document: Dict[str, Any]) -> bool:
 BootStep = Tuple[str, Callable[[], Any]]
 
 
-def run_boot_steps(steps: Sequence[BootStep], *, stop: threading.Event, document: BootDocument = BOOT) -> None:
+def run_boot_steps(steps: Sequence[BootStep], *, stop: Callable[[], bool], document: BootDocument = BOOT) -> None:
     """Run the boot steps in order on the calling thread, each one recorded in the document.
 
     A step's exception is logged and recorded as that step's failure; the next step still
     runs (every step is fail-soft, as the lifespan ran them), so one broken extension never
-    hides the supervisor. A stop set between steps ends the walk: the generation is ending
+    hides the supervisor. A shutdown or Panic observed between steps ends the walk: the generation is ending
     and nothing more of it starts. ``steps_done`` is recorded only after the last step."""
     for name, step in steps:
-        if stop.is_set():
+        if stop():
             log.info("Boot steps stopped before %s: the generation is ending", name)
             return
         document.step_started(name)
@@ -1013,12 +1013,13 @@ def run_boot_steps(steps: Sequence[BootStep], *, stop: threading.Event, document
             document.step_ended(name, error=f"{type(exc).__name__}: {exc}")
         else:
             document.step_ended(name)
-    document.steps_done()
+    if not stop():
+        document.steps_done()
 
 
-def start_boot_coordinator(steps: Sequence[BootStep], *, stop: threading.Event) -> threading.Thread:
+def start_boot_coordinator(steps: Sequence[BootStep], *, stop: Callable[[], bool]) -> threading.Thread:
     """The lifespan's boot coordinator: a daemon thread running ``run_boot_steps`` while the
-    socket already serves; the lifespan owns ``stop`` and sets it at teardown."""
+    socket already serves; the lifespan supplies its shutdown and Panic checks."""
     thread = threading.Thread(target=run_boot_steps, args=(steps,), kwargs={"stop": stop},
                               daemon=True, name="boot-coordinator")
     thread.start()

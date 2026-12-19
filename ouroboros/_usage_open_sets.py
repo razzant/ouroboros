@@ -1,7 +1,9 @@
-"""Access paths over open money rows. None decides settlement or execution custody."""
+"""Indexed selections for money recovery, custody and projection debt."""
 from __future__ import annotations
 
 import json
+import sqlite3
+from typing import Callable
 
 from ouroboros._usage_rows import REVIEW_CUSTODY_KEYS
 from ouroboros.store_capture import Captured, capture
@@ -43,12 +45,22 @@ RECEIVER_ROOT_INDEX = "attempts_open_receiver_root"
 WORKING_INDEX = "attempts_open_working_v2"
 WORKING_DDL = (f"CREATE INDEX {WORKING_INDEX} ON attempts({_COST_CLOSED}, provider, seq, task_id, attempt_id)"
                f" WHERE {WORKING}")
+PROJECTION_TASK_INDEX = "attempts_projection_task"
+PROJECTION_ROOT_INDEX = "attempts_projection_root"
+# Projection debt also uses imported aggregates, and a wave alone is not review custody.
+_PROJECTION_ROWS = f"COALESCE(kind, 'attempt') IN ('attempt', 'usage_baseline_group') AND {_NOT_REVIEW}"
+_PROJECTION_KEYS = (
+    (PROJECTION_TASK_INDEX, "task_id", _PROJECTION_ROWS),
+    # A same-ID attempt is already found by task. A NULL task can still owe its root.
+    (PROJECTION_ROOT_INDEX, "root_task_id", f"{_PROJECTION_ROWS} AND root_task_id IS NOT task_id"),
+)
 INDEXES = {name: f"CREATE INDEX IF NOT EXISTS {name} ON attempts({keys}) WHERE {predicate}"
            for name, keys, predicate in (
                (ROOT_INDEX, "root_task_id, task_id", OPEN),
                (HANDOFF_ROOT_INDEX, "root_task_id", AWAITING_ANSWER),
                (RECEIVER_PID_INDEX, RECEIVER_PID_KEY, f"{RECEIVERS} AND {BOUND_RECEIVER}"),
-               (RECEIVER_ROOT_INDEX, "root_task_id", RECEIVERS))}
+               (RECEIVER_ROOT_INDEX, "root_task_id", RECEIVERS),
+               *_PROJECTION_KEYS)}
 
 
 def index_clause(conn, name: str) -> str:
@@ -56,6 +68,20 @@ def index_clause(conn, name: str) -> str:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone():
         return f" INDEXED BY {name}"
     return ""
+
+
+def dirty_owners(conn, *, since: int | None) -> list[tuple[str, int]]:
+    """Seek a projection witness for each dirty owner, retaining debt on a miss."""
+    witness = " OR ".join(
+        f"EXISTS (SELECT 1 FROM attempts{index_clause(conn, name)} WHERE {key}=d.owner_id AND {predicate})"
+        for name, key, predicate in _PROJECTION_KEYS
+    )
+    changed = "revision > ? AND " if since is not None else ""
+    order = "revision, owner_id" if since is not None else "owner_id"
+    return [(row["owner_id"], row["revision"]) for row in conn.execute(
+        f"SELECT owner_id, revision FROM dirty_owners AS d WHERE {changed}({witness}) ORDER BY {order}",
+        (since,) if since is not None else (),
+    )]
 
 
 def working_select(conn, selection: str, *, remote: bool = False) -> str:
@@ -86,7 +112,28 @@ def closed_assignment(conn, recovery) -> str:
     return ""
 
 
-def upgrade_working_index(conn) -> str:
+def create_read_index(conn, ddl: str, stop_requested: Callable[[], bool] | None = None) -> None:
+    """Make the missing index's CREATE interruptible inside its boot write transaction."""
+    if stop_requested is not None:
+        if stop_requested():
+            raise sqlite3.OperationalError("index build stopped")
+        # Each callback reacquires the GIL while dialogue and other boot work run.
+        conn.set_progress_handler(stop_requested, 100_000)
+    try:
+        conn.execute(ddl)
+        if stop_requested is not None and stop_requested():
+            raise sqlite3.OperationalError("index build stopped")  # Small DDL may not reach a VM callback.
+    except sqlite3.OperationalError as exc:
+        # Interrupted DDL can already have rolled back the transaction.
+        if not conn.in_transaction:
+            exc.rollback_confirmed = True
+        raise
+    finally:
+        if stop_requested is not None:
+            conn.set_progress_handler(None, 0)
+
+
+def upgrade_working_index(conn, stop_requested: Callable[[], bool] | None = None) -> str:
     """Under the boot write transaction, derive only from open engine rows.
 
     A rollback writer's revisions still read exactly. On return, refresh those
@@ -102,7 +149,7 @@ def upgrade_working_index(conn) -> str:
     conn.execute(f"UPDATE attempts{source} SET {CLOSED_REVISION}=revision WHERE {WORKING} AND {ABANDONED_ENGINE} "
                  f"AND {_DUTY_ROWS} AND ({_CLOSED_FACT}){pending}")
     if not current:
-        conn.execute(WORKING_DDL)
+        create_read_index(conn, WORKING_DDL, stop_requested)
     return "present" if current else "created"
 
 
