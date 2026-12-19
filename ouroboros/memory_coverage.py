@@ -14,6 +14,7 @@ no note.
 """
 from __future__ import annotations
 
+from collections import Counter
 from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
@@ -108,14 +109,16 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     note_tasks = {ref: str((store.get(ref[5:]) or {}).get("task_id") or "") for ref in notes}
     held = [ref for ref in notes if record is not None and ref[5:] in (record.get("nodes") or ())
             and note_tasks[ref] not in busy]
-    left = {reason: {"count": len(items), "from": chat_chain.format_address(items[0][0]),
-                     "to": chat_chain.format_address(items[-1][0])}
-            for reason, items in (("not shown to this writer whole or read", unread), ("running work", live)) if items}
+    first = chat_chain.first_copies(root, [entry for items in (unread, live) if items for entry in (items[0], items[-1])])
+    left = {reason: {"count": len(items), "from": chat_chain.reader_address(items[0], first),
+                     "to": chat_chain.reader_address(items[-1], first)}
+            for reason, items in ((UNREAD_LEFT, unread), (RUNNING_LEFT, live)) if items}
     if len(held) < len(notes) and record is not None:
         left[NOTES_LEFT] = [r[5:] for r in notes if r not in held]
     if not kept and not held:
         raise NotShown(left)
-    return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held], root=root), kept, left
+    return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held], root=root,
+                    selected=rows), kept, left
 
 
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
@@ -174,16 +177,18 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     reasons = ((UNREAD_LEFT, groups[UNREAD]), (RUNNING_LEFT, groups[RUNNING]))
     if covers.get("mode") in STREAM_ORDER:  # their left-open readers need coordinate order, as the kept rows' bounds
         order_reader_groups(root, (items for _, items in reasons), position=lambda item: item[1][2])
+    by_reason: Dict[str, Dict[str, List[Any]]] = {}
     for reason, items in reasons:
-        if items:
-            by_room: Dict[str, List[Any]] = {}
-            for where, entry in items:
-                by_room.setdefault(where, []).append(entry)
-            left[reason] = {"count": len(items), "from": chat_chain.format_address(items[0][1][0]),
-                            "to": chat_chain.format_address(items[-1][1][0]),
-                            "readers": [f"memory_read(room_id='{where}', rows=true, from='"
-                                        f"{chat_chain.format_address(held[0][0])}', to='"
-                                        f"{chat_chain.format_address(held[-1][0])}')" for where, held in by_room.items()]}
+        for where, entry in items:
+            by_reason.setdefault(reason, {}).setdefault(where, []).append(entry)
+    first = chat_chain.first_copies(root, [entry for by_room in by_reason.values() for held in by_room.values()
+                                           for entry in (held[0], held[-1])])
+    for reason, items in reasons:
+        if items:  # a copy no row address reads back is named by its copy address (``chat_chain.reader_address``)
+            start, end = (chat_chain.reader_address(item[1], first) for item in (items[0], items[-1]))
+            left[reason] = {"count": len(items), "from": start, "to": end, "readers": [
+                f"memory_read(room_id='{where}', rows=true, from='{chat_chain.reader_address(held[0], first)}', "
+                f"to='{chat_chain.reader_address(held[-1], first)}')" for where, held in by_reason[reason].items()]}
     store = ChronicleStore(root) if notes else None
     found = {ref: store.get(ref[5:]) or {} for ref in notes}
     held = [ref for ref in notes if knows(record, author, {**found[ref], "id": ref[5:]})
@@ -193,7 +198,7 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     if not kept and not held:
         raise NotShown(left)
     out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held],
-                   root=root)
+                   root=root, selected=rows)
     if through:
         gists = record.get("gists") or {}
         out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
@@ -213,9 +218,10 @@ def _representatives(root: Any, classified: Sequence[Tuple[str, str, RowEntry]])
     """Keep one classified occurrence per room and digest, in the kept occurrences' input order.
 
     Read credit belongs to its actual position. A running restriction wins, then a read outranks a gist. Among
-    equally eligible copies the first physical copy is preferred when present, since a printed address resolves
-    to that copy. A later eligible copy keeps its own position when the evidence does not support the first.
-    Only tied eligible positions need a coordinate lookup; this adds no candidate to the selection.
+    copies under one name, in every group (one left open or running too), the first by physical coordinate is
+    kept, so the bounds and readers printed over a group run forward; a later copy keeps its own position when the
+    evidence does not support the first, and a reader names it by its copy address (``chat_chain.reader_address``).
+    Only tied positions need a coordinate lookup; this adds no candidate to the selection.
     """
     choices: Dict[Tuple[str, str], Tuple[str, List[int]]] = {}
     for index, (name, room, entry) in enumerate(classified):
@@ -223,7 +229,7 @@ def _representatives(root: Any, classified: Sequence[Tuple[str, str, RowEntry]])
         current = choices.get(key)
         if current is None or _COVERAGE_RANK[name] < _COVERAGE_RANK[current[0]]:
             choices[key] = name, [index]
-        elif name in (READ, GIST) and name == current[0]:
+        elif name == current[0]:
             current[1].append(index)
     order_reader_groups(root, (copies for _, copies in choices.values()), position=lambda i: classified[i][2][2])
     kept = {copies[0] for _, copies in choices.values()}
@@ -301,14 +307,17 @@ def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], reco
 
 
 def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, Any], int]], *,
-             notes: Sequence[str] = (), note_tasks: Sequence[str] = (), root: Any = None) -> Dict[str, Any]:
+             notes: Sequence[str] = (), note_tasks: Sequence[str] = (), root: Any = None,
+             selected: Iterable[RowEntry] = ()) -> Dict[str, Any]:
     """Covers over exactly ``kept`` (``(address, row, pos)``, in its selector's order, which the rows keep) and the
     named notes (with their tasks): the rows, their bounds and stream span (``reader_ends``, which reads coordinates
     under ``root`` for a selector of ``STREAM_ORDER``), tasks and times; a conversation's room map keeps only what
-    is kept."""
+    is kept. ``copies`` (digest -> stream position, ``copy_hints``) names the copy kept of a row the selection
+    (``selected``) held more than once or no row address reads back; ``memory_members`` reads that copy, no other."""
     from ouroboros.chronicle_store import source_time_span
 
     shas = [entry[0]["row_sha256"] for entry in kept]
+    copied = {sha for sha, count in Counter(entry[0]["row_sha256"] for entry in selected).items() if count > 1}
     first, last, span = (reader_ends(root, kept, ordered=covers.get("mode") not in STREAM_ORDER) if kept
                          else (None, None, None))
     out = {**covers, "rows": shas + list(notes), "note_ids": [str(n)[5:] for n in notes], "count": len(kept),
@@ -317,9 +326,24 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
                                            *(task for task in note_tasks if task)]))}
     if kept:  # a notes-only page keeps the stream and time spans its notes were named with
         out.update(ts_span=source_time_span(e[1].get("ts") for e in kept), stream_span=span)
+    if kept and root is not None and (named := copy_hints(root, kept, copied)):
+        out["copies"] = named
     if isinstance(covers.get("rooms"), dict):
         held = set(shas)
         out["rooms"] = {room: [ref for ref in refs if ref in held or ref in notes]
                         for room, refs in covers["rooms"].items()}
         out["rooms"] = {room: refs for room, refs in out["rooms"].items() if refs}
     return out
+
+
+def copy_hints(root: Any, kept: Iterable[RowEntry], copied: Iterable[str], first: Optional[set] = None
+               ) -> Dict[str, int]:
+    """``{digest: stream position}`` of the kept copies a row address cannot name alone: a row the selection held
+    more than once (``copied``) or a copy no row address reads back (``first``, else read: ``chat_chain.first_copies``).
+    Every other kept row is its row address's own copy, so a record names it by digest alone."""
+    from ouroboros import chat_chain
+
+    kept, copied = list(kept), set(copied)
+    first = chat_chain.first_copies(root, kept) if first is None else first
+    return {entry[0]["row_sha256"]: int(entry[2]) for entry in kept
+            if entry[0]["row_sha256"] in copied or entry[2] not in first}

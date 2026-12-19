@@ -254,14 +254,29 @@ def note_listed(ctx: Any, entries: Iterable[Tuple[Any, str, Any]]) -> None:
              "revision": str(revision or "")} for ident, text, revision in entries if ident and text)
 
 
-def _delivered(content: str, staged: Mapping[str, Any]) -> bool:
-    """Whether ``content`` holds the staged text whole: its opening found, the slice from there matching its digest."""
+def _delivered(content: str, staged: Mapping[str, Any], copies: int = 1) -> bool:
+    """Whether ``content`` holds enough separate whole copies of this staged text."""
     start = content.find(staged["key"])
     while start >= 0:
         if _digest(content[start:start + staged["length"]]) == staged["sha"]:
-            return True
-        start = content.find(staged["key"], start + 1)
+            copies -= 1
+            if not copies:
+                return True
+            start += max(1, staged["length"])
+        else:
+            start += 1
+        start = content.find(staged["key"], start)
     return False
+
+
+def _whole_rows(content: str, rows: Sequence[Sequence[Any]]) -> List[int]:
+    # Older in-flight reads can stage identical text for different positions. If fewer copies arrived,
+    # their text cannot tell us which ones. Newly rendered pages distinguish duplicate row headers.
+    by_text: Dict[str, Tuple[Mapping[str, Any], List[int]]] = {}
+    for pos, _sha, text in rows:
+        by_text.setdefault(text["sha"], (text, []))[1].append(pos)
+    return [pos for text, positions in by_text.values() if _delivered(content, text, len(positions))
+            for pos in positions]
 
 
 def _tool_texts(messages: Sequence[Mapping[str, Any]], calls: Iterable[str]) -> Dict[str, str]:
@@ -325,7 +340,7 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
                 record["windows"].pop(window, None)
         if staged.get("node"):
             continue
-        whole = [pos for pos, _sha, text in staged["rows"] if _delivered(content, text)]
+        whole = _whole_rows(content, staged["rows"])
         if (window := staged.get("window")) and isinstance(window[-1], str) and window[-1].startswith("row:"):
             # Old staged windows ended in a text receipt, not a rendered-row identity. They never complete a new read.
             pos, begin, end, total, text, key = window

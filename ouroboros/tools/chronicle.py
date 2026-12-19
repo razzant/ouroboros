@@ -45,11 +45,9 @@ names what was left. A delegated focus's telling is its draft; over a record tha
 neither a legacy section nor its own draft it is an offer the mind takes by a decision
 or in its own telling.
 
-``memory_read`` answers in text, one header line per record or row, and never
-JSON. Every mode bounds itself at the source to ``tool_result_limit`` and names
-its continuation on the second line (``next_after_seq``, ``next: from=…`` or
-``next_start``); a single record or row larger than one page is reached by its
-own address. Once the chronicle is active, reading writes nothing to disk.
+``memory_read`` returns text with a header per record or row, limited at source to
+``tool_result_limit``. Line two gives the continuation (``next_after_seq``, ``next: from=…``
+or ``next_start``); oversized records and rows page by address. Once active, reads write nothing.
 
 Each tool first makes sure the chronicle is activated (``memory_read`` of a
 retained source, or of my human's words for this work with ``owner_words=true``,
@@ -185,8 +183,8 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
     return _published(ctx, result, rows=covers["count"], notes=len(covers["note_ids"]), coverage_facts=facts,
                       through_gist=covers.get("through_gist"),
                       rooms=sorted(covers["rooms"]) if covers.get("rooms") else None,
-                      first=chat_chain.format_address(covers["first"]) if covers["first"] else None,
-                      last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
+                      first=chat_chain.address_text(covers["first"], covers.get("copies")) if covers["first"] else None,
+                      last=chat_chain.address_text(covers["last"], covers.get("copies")) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
                           result.record, lambda: receipts.page_lines(result.record, rows, root=root)))
 
@@ -625,12 +623,9 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> Tuple[st
 
 def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None,
                fingerprint: str = "") -> str:
-    """One room's chat rows by address in stored order: from/to and ``next: from=`` bound stored positions
-    (``chat_chain.iter_room_rows``). A room holding imported earlier messages reads by send time in its
-    view and ``chat_history``; here they stand where they were stored, and every page names the order.
-    One row asked by itself (from = to, no task or period) that this room's selection does not hold is named as
-    not returned by this reading, never lost or held elsewhere: its ``row:`` address names the chat it was written
-    in, not always a room showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact."""
+    """One room's rows in stored order, including from/to (``chat_chain.iter_room_rows``). A row address
+    names its written chat, not necessarily the room showing it. Name gaps and absent singletons; distinguish
+    copies on one page so a partial delivery credits only the positions it carried whole."""
     try:
         int(room)
     except ValueError as exc:
@@ -648,10 +643,14 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     offset = max(int(start or 0), 0)
     alone = bool(bounds.get("from") and bounds.get("from") == bounds.get("to") and not (task_id or bounds.get("period")))
     first_header = first_words = first_fingerprint = ""
+    seen: set[str] = set()
 
     def render(entry: Any) -> str:
         nonlocal first_header, first_words, first_fingerprint
         header, body = _row_line(*entry, lineage, root=root, addressed=alone)
+        if entry[0]["row_sha256"] in seen:
+            header = f"[copy at position {entry[2]}; {header[1:]}"
+        seen.add(entry[0]["row_sha256"])
         if not first_header:
             first_header, first_words = header, body
             if offset or fingerprint:
@@ -676,7 +675,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     def continuation(k: int, done: bool) -> str:
         if done:
             return f"complete: no further rows ({_ROW_ORDER})"
-        return f"next: from={chat_chain.format_address(kept[k][0])} (same room and filters; {_ROW_ORDER})"
+        return f"next: from={chat_chain.reader_address_of(root, kept[k])} (same room and filters; {_ROW_ORDER})"
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
     total = len(first_words)
@@ -684,10 +683,10 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
               window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
     if shown or not kept:
         return text
-    address = kept[0][0]  # one row larger than a page: its words by character window
+    address = chat_chain.reader_address_of(root, kept[0])  # one row larger than a page: its words by character window
     first_fingerprint = first_fingerprint or row_window_fingerprint(room, kept[0], first_header + " " + first_words)
     after = continuation(1, exhausted and len(kept) == 1)
-    resume = f"next: from={chat_chain.format_address(address)} start="
+    resume = f"next: from={address} start="
     suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
     marker = f"(chars {total}–{total} of {total}) "
     room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
@@ -741,8 +740,8 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
     if kind == "page":
         task_ids, held = [str(task) for task in covers.get("task_ids") or []], {str(e.get("task_id")) for e in stamped}
         unstamped = [task for task in task_ids if task not in held]  # the ids no stamp line after the text names
-        sections.append(f"covers ({covers.get('mode')}): {covers.get('count')} rows, "
-                        f"{chat_chain.address_text(covers.get('first'))} – {chat_chain.address_text(covers.get('last'))}; "
+        start, end = (chat_chain.address_text(covers.get(key), covers.get("copies")) for key in ("first", "last"))
+        sections.append(f"covers ({covers.get('mode')}): {covers.get('count')} rows, {start} – {end}; "
                         f"tasks: {len(task_ids)}" + (" (one stamp line each, after the text)" if stamped else "")
                         + (f", without a stamp: {', '.join(unstamped)}" if unstamped else "") + "; "
                         f"notes: {', '.join(covers.get('note_ids') or []) or 'none'}")
@@ -1221,8 +1220,8 @@ def chronicle_tools() -> List[ToolEntry]:
         "node_id": {"type": "string", "description": "One record: as it acts now — its coverage as counts, its text, the corrections and decisions under it, then the host stamp one line per task and its sources."},
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and the marks placed in it after this sequence (the previous page's next_after_seq)."},
-        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id and period filter stored order, also used by next: from=. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
-        "from": address, "to": address,
+        "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id, period and next: from= use stored order. Imported rows appear by send time in the room view and chat_history.'},
+        **dict.fromkeys(("from", "to"), {**string, "description": "row:<chat_id>@<ts>#<sha12> or copy:<pos>#<sha256> as printed by the reader."}),
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},

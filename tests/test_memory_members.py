@@ -779,10 +779,9 @@ def test_an_address_only_range_with_live_bounds_does_not_take_an_interior_rows_l
 @pytest.mark.parametrize("between", [0, 2])
 def test_a_later_copy_of_a_sealed_row_is_named_and_no_reader_or_continuation_returns_the_row_it_would_skip_to(
         tmp_path, monkeypatch, between):
-    """A row address names a chat, a time and a digest, so it reads a row's first copy and a byte-identical copy stored
-    later has no address of its own. A task page over A, U (a row it does not seal), the middle rows, A again and T
-    names the copy apart; its readers, followed page by page through ``next: from=``, return its rows alone. Had the
-    copy begun a reader, or been a reader's next row, ``from=`` would have read from the first A, through U."""
+    """A plain row address names a chat, time and digest, so it reads the first copy. A task page over A, U (a row
+    it does not seal), the middle rows, A again and T names the other copy apart. Its readers, followed through
+    ``next: from=``, return its rows alone. A plain ``from=`` at the second A would restart before U."""
     said = [f"{name} " + " ".join(["word"] * 20) for name in ("Alpha", "Unread", *(f"Sigma{n}" for n in range(between)),
                                                               "Tau")]  # a whole row is wider than a continuation
     rows = [{"chat_id": 1, "direction": "in" if n == 1 else "out", "ts": ts(10 + n), "text": text,

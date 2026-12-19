@@ -87,10 +87,18 @@ def _parse(over: Any, cite: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, A
     return selectors, records, rooms, cited
 
 
-def _span(room: str, entries: List[Entry], **more: Any) -> Dict[str, Any]:
-    first, last = (chat_chain.format_address(entry[0]) for entry in (entries[0], entries[-1]))
+def _span(room: str, entries: List[Entry], first_copies: set, **more: Any) -> Dict[str, Any]:
+    first, last = (chat_chain.reader_address(entry, first_copies) for entry in (entries[0], entries[-1]))
     return {"room": room, "count": len(entries), "from": first, "to": last, **more,
             "reader": f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"}
+
+
+def _once(entries: List[Entry]) -> List[Entry]:
+    """Each row's first copy among ``entries`` (in coordinate order: the one a reader reaches first), in that order."""
+    kept: Dict[str, Entry] = {}
+    for entry in entries:
+        kept.setdefault(entry[0]["row_sha256"], entry)
+    return list(kept.values())
 
 
 def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = True) -> Dict[_RoomKey, List[Entry]]:
@@ -133,8 +141,8 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
             "last_human": waiting}
 
 
-def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
-           held: List[Mapping[str, Any]], bounded: Mapping[str, List[Entry]]) -> Dict[str, Any]:
+def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]], held: List[Mapping[str, Any]],
+           bounded: Mapping[str, List[Entry]], first: set, copied: set) -> Dict[str, Any]:
     """Where the telling stands, as facts its readers cannot recompute once its rows are sealed; no verdict.
 
     ``conversations``: the conversation of each room it takes rows or notes in and of each record it holds, by the
@@ -144,7 +152,9 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     none (through a telling under it, that one's own), and a record of the import's pseudo-room, whose provenance
     is unknown (a mixed era, a flat summary, a part over them). ``ts_span`` and ``stream_span``: of the rows it takes;
     ``rooms``: each room's first and last taken row by physical coordinate (``bounded``, ordered so), the bounds its
-    rows are read back within."""
+    rows are read back within, as a reader names them (``chat_chain.reader_address``), and ``copies``, the copy taken
+    of a row the selection held more than once (``copied``) or no row address reads back (``first``;
+    ``memory_coverage.copy_hints``)."""
     from ouroboros import memory_inventory
     from ouroboros.chronicle_store import source_time_span
     from ouroboros.memory_view_conversations import conversation_of
@@ -182,7 +192,9 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     return {"conversations": sorted(keys), **({"across": across} if across else {}),
             **({"ts_span": source_time_span(entry[1].get("ts") for entry in entries),
                 "stream_span": [min(entry[2] for entry in entries), max(entry[2] for entry in entries)],
-                "rooms": {room: {"from": chat_chain.format_address(held[0][0]), "to": chat_chain.format_address(held[-1][0])}
+                "rooms": {room: {"from": chat_chain.reader_address(held[0], first),
+                                 "to": chat_chain.reader_address(held[-1], first),
+                                 **({"copies": hints} if (hints := coverage.copy_hints(root, held, copied, first)) else {})}
                           for room, held in bounded.items()}} if entries else {})}
 
 
@@ -252,8 +264,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     for room, ref in [*picked, *((room, "note:" + note) for room, note in notes)]:
         asked.setdefault(room, []).append(ref)
     sealed = store.row_holders(asked) if asked else {}
-    held_rows = _by_room((((sealed[key], key[0]), next(iter(copies.values())))
-                          for key, copies in picked.items() if key in sealed), stream_order=False)
+    held_rows = _by_room((((sealed[key], key[0]), entry) for key, copies in picked.items() if key in sealed
+                          for entry in copies.values()), stream_order=False)
     # --- the read floor ------------------------------------------------------------------------------------------
     sorted_rows = coverage.sort_rows(root, reading, author, ((key[0], entry) for key, copies in picked.items()
                                      if key not in sealed for entry in copies.values()), lineage, opening_refs(ctx),
@@ -263,13 +275,17 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     bounded = _by_room(taken, stream_order=False)  # each room's taken rows again, for its reader bounds (``_scope``)
     coverage.order_reader_groups(root, (*held_rows.values(), *bounded.values(), *(
         entries for rooms in left_rows.values() for entries in rooms.values())), position=lambda entry: entry[2])
+    held_rows = {key: _once(entries) for key, entries in held_rows.items()}  # a held row's first copy, as the left
+    spans = [*held_rows.values(), *(entries for rooms in left_rows.values() for entries in rooms.values())]
+    first = chat_chain.first_copies(root, [*(entry for _room, entry in taken), *(
+        entry for entries in spans for entry in (entries[0], entries[-1]))])  # a reader names any other by its copy
     for (holder, room), entries in held_rows.items():
-        left.setdefault("held", []).append(_span(room, entries, holder=holder))
+        left.setdefault("held", []).append(_span(room, entries, first, holder=holder))
     for room, note in notes:
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
     for name, rooms in left_rows.items():
-        left.setdefault(name, []).extend(_span(room, entries) for room, entries in rooms.items())
+        left.setdefault(name, []).extend(_span(room, entries, first) for room, entries in rooms.items())
     rooms_out: Dict[str, List[str]] = {room: [entry[0]["row_sha256"] for entry in entries]
                                        for room, entries in _by_room(taken).items()}
     busy = set()
@@ -381,7 +397,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in {m["id"] for m in members}],
         accept_reason=str(a.get("reason") or ""), host_stamp=host_stamp(root, tasks, rows=entries) if tasks else None,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
-        scope=_scope(root, rooms_out, taken, held_records, bounded),
+        scope=_scope(root, rooms_out, taken, held_records, bounded, first,
+                     {ref for (_room, ref), copies in picked.items() if len(copies) > 1}),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})

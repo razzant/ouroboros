@@ -26,6 +26,7 @@ from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.utils import json_dumps_utf8
 
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
+_COPY_ADDRESS = re.compile(r"copy:(\d+)#([0-9a-f]{64})")  # ``reader_address`` of a copy no row address reads back
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
 _FULL_DIGEST = re.compile(r"[0-9a-f]{64}")
 _HINT_FIELDS = ("task_id", "client_message_id", "type")
@@ -94,10 +95,11 @@ def format_address(address: Dict[str, Any]) -> str:
     return f"row:{int(address['chat_id'])}@{address['ts']}#{str(address['row_sha256'])[:12]}"
 
 
-def address_text(address: Any) -> str:
-    """A recorded address as a reader prints it: ``format_address`` of a stored address, a text one as it is, ``?``
-    for none or for a stored one missing its parts (``memory_read`` covers, ranges and member listings)."""
+def address_text(address: Any, copies: Any = None) -> str:
+    """A stored address (pinned when the page names the copy), a text address as is, or ``?`` for a missing one."""
     try:
+        if isinstance(copies, dict) and isinstance(address, dict) and type(pos := copies.get(address["row_sha256"])) is int:
+            return _copy_address(pos, address)
         return format_address(address) if isinstance(address, dict) else str(address or "?")
     except (KeyError, TypeError, ValueError):
         return "?"
@@ -280,9 +282,38 @@ def stream_position_of(root: Any, address: Any) -> Optional[int]:
     return None if ordinal is None else ordinal.pos
 
 
-def _bound(root: Any, address: Any) -> Optional[int]:
+def _copy_address(pos: int, address: dict) -> str:
+    return f"copy:{pos}#{address['row_sha256']}"
+
+
+def reader_address(entry: Tuple[Dict[str, Any], Any, int], first: set) -> str:
+    """How a reader names ``entry`` (``(address, row, pos)``): its row address when that reads it back (``first``:
+    ``first_copies``), else ``copy:<stream position>#<full row_sha256>``, which names that one copy."""
+    address, _row, pos = entry
+    return format_address(address) if pos in first else _copy_address(pos, address)
+
+
+def reader_address_of(root: Any, entry: Tuple[Dict[str, Any], Any, int]) -> str:
+    """``reader_address`` of one entry, reading only where its own copies stand (``first_copies``)."""
+    return reader_address(entry, first_copies(root, [entry]))
+
+
+def _bound(root: Any, address: Any, room_id: Any = None) -> Optional[int]:
+    """A range bound's coordinate. A copy address reads its own position: the row there while it holds that digest
+    and (``room_id``) belongs to that room, never another copy in its place."""
     if address is None:
         return None
+    if isinstance(address, str) and address.strip().startswith("copy:"):
+        named = _COPY_ADDRESS.fullmatch(address.strip())
+        if named is None or len(named[1]) > 19 or int(named[1]) >= 1 << 63:
+            raise ValueError("a copy address reads copy:<stream position>#<full row_sha256>, as a reader prints it")
+        entry = dp.row_at_position(root, int(named[1]))
+        status = ("row_missing" if entry is None else "row_mismatch" if source_row_id(entry.row) != named[2]
+                  else "row_not_in_room" if room_id is not None and not list(room_holds(root, room_id)([entry]))
+                  else "")
+        if status:
+            raise RowAddressError({"status": status})
+        return entry.seq
     row, found = resolve_row(root, address)
     if row is None:
         raise RowAddressError(found)
@@ -464,7 +495,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     candidates to what that binding newly admits: its tree and origin. ``stamp_matches`` excludes other dated
     openings before reading them; a reference saved without a time is still resolved. Word recall passes a checked
     resolver and ``gaps``: unreadable membership is unknown per row, while the other indexed candidates still answer.
-    Gaps include Project appearances and, for checked Main reads, pending appearances that may supply its rows."""
+    Gaps include Project appearances and pending Main appearances that may supply its rows."""
     from ouroboros.project_dialogue import owner_message_entries, room_membership, source_refs_for_project
     from ouroboros.projects_registry import list_reserved_projects, project_task_bindings, RoomResolver
     from ouroboros.store import open_store, store_path
@@ -500,7 +531,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     if chat == 1 and chat not in projects:
         stored_rooms = ds.rooms(root)
         keys = main_chat_probes(stored_rooms, projects, chat_stream=stream == "chat")
-        if checked and stream == "chat":
+        if gaps is not None and stream == "chat":
             # Only a Project's physical chat rows may be missed by Main's ordinary and inbound probes.
             last_collision = max((r["last_seq"] for r in stored_rooms
                                   if r["chat_id"] in projects and r["last_seq"] is not None), default=-1)
@@ -871,42 +902,57 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
     return {source_row_id(entry.row) for entry in room_holds(root, room_id)(copies)}
 
 
-def first_copies(root: Any, entries: Iterable[tuple]) -> set:
+def first_copies(root: Any, entries: Iterable[tuple], memo: Optional[Dict[str, dict]] = None) -> set:
     """The stream positions of ``entries`` (``(address, row, pos)``) that their printed address reads back:
     ``resolve_row`` takes the first row of an identity, and every copy is filed under its row's key (``row_slot``).
     One read finds each key's rows; a key holding only its entries, each a different row (as rows sharing a time
     are), answers there. Only a contested key, with more rows than entries or two entries of one row, has its rows'
-    positions read, then the bodies of its other rows stored before its last entry, where an earlier copy stands."""
+    positions read, then the bodies of its other rows stored before its last entry, where an earlier copy stands.
+    An entry given twice counts once. ``memo``, one answer's own (never kept past it), holds what was read of each
+    key, so many records sharing a time read each key, position and body once."""
     mine: Dict[tuple, list] = {}
-    for address, row, pos in entries:
+    for address, row, pos in {entry[2]: entry for entry in entries}.values():
         mine.setdefault(row_slot(row), []).append((pos, address["row_sha256"]))
-    slots, upper = list(mine), ds.stream_end(root, "chat")
-    with ds.transaction(root, write=False) as conn:
-        filed = conn.execute("SELECT json_group_array(json_array(slot.key, seq))" + _AT_SLOTS,
-                             (json.dumps(slots), 0, upper)).fetchone()[0]
-    held: Dict[tuple, list] = {}
-    for index, seq in json.loads(filed or "[]"):
-        held.setdefault(slots[index], []).append(seq)
+    memo = {} if memo is None else memo
+    held, seq_of, pending, earliest = (memo.setdefault(name, {}) for name in ("slots", "seq", "pending", "first"))
+    slots = [slot for slot in mine if slot not in held]
+    if slots:
+        upper = ds.stream_end(root, "chat")
+        with ds.transaction(root, write=False) as conn:
+            filed = conn.execute("SELECT json_group_array(json_array(slot.key, seq))" + _AT_SLOTS,
+                                 (json.dumps(slots), 0, upper)).fetchone()[0]
+        held.update((slot, []) for slot in slots)
+        for index, seq in json.loads(filed or "[]"):
+            held[slots[index]].append(seq)
     contested = {slot for slot, listed in mine.items()
-                 if len(held.get(slot, ())) > len(listed) or len({sha for _pos, sha in listed}) < len(listed)}
+                 if len(held[slot]) > len(listed) or len({sha for _pos, sha in listed}) < len(listed)}
     first = {pos for slot, listed in mine.items() if slot not in contested for pos, _sha in listed}
     if not contested:
         return first
-    at = dp.ordinals_of(root, "chat", [seq for slot in contested for seq in held.get(slot, ())])
-    seq_of = {counts.pos: seq for seq, counts in at.items() if counts.pos is not None}
-    copies, rivals = [], {}  # ``(seq, slot, row_sha256)`` of the rows that may read first; unread rows' slots
+    # Consume each contested key's coordinates in order, only as far as this request needs. Later records
+    # at the same time can extend the prefix or look up an earlier result without walking it again.
+    new = contested - pending.keys()
+    if new:
+        at = dp.ordinals_of(root, "chat", [seq for slot in new for seq in held[slot]])
+        seq_of.update((order.pos, seq) for seq, order in at.items() if order.pos is not None)
+        pending.update((slot, sorted(held[slot], reverse=True)) for slot in new)
+    rivals = {}
     for slot in contested:
         own = {seq_of[pos]: sha for pos, sha in mine[slot] if pos in seq_of}
-        copies += [(seq, slot, sha) for seq, sha in own.items()]
         last = max(own, default=-1)
-        rivals.update((seq, slot) for seq in held.get(slot, ()) if seq < last and seq not in own)
-    bodies = ds.rows_at(root, "chat", rivals) if rivals else {}
-    copies += [(seq, rivals[seq], source_row_id(entry.row)) for seq, entry in bodies.items()]
-    earliest: Dict[tuple, int] = {}
-    for seq, slot, sha in sorted(copies, key=lambda copy: copy[0]):
-        earliest.setdefault((slot, sha), seq)
+        rest = pending[slot]
+        while rest and rest[-1] <= last:
+            seq = rest.pop()
+            if seq in own:
+                earliest.setdefault((slot, own[seq]), seq)
+            else:
+                rivals[seq] = slot
+    if rivals:
+        for seq, entry in ds.rows_at(root, "chat", rivals).items():
+            key = (rivals[seq], source_row_id(entry.row))
+            earliest[key] = min(seq, earliest.get(key, seq))
     return first | {pos for slot in contested for pos, sha in mine[slot]
-                    if pos in seq_of and earliest[(slot, sha)] == seq_of[pos]}
+                    if pos in seq_of and earliest.get((slot, sha)) == seq_of[pos]}
 
 
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:
@@ -931,7 +977,8 @@ def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: A
     """One room's rows with inclusive content-address bounds and original stream positions (``gaps``: ``room_rows``).
     A task filter reads only the tasks' lineage candidates and a period the candidates' stored stamps before their bodies
     (``room_rows``); both keep the same rows, order and positions."""
-    first, last = _bound(root, from_addr), _bound(root, to_addr)
+    first = _bound(root, from_addr, room_id)
+    last = first if from_addr == to_addr else _bound(root, to_addr, room_id)
     lower = lower if first is None else first
     upper = (ds.stream_end(root, "chat") if upper is None else upper) if last is None else last + 1
     ds.require_imported(root, "chat", lower=lower, upper=upper)
