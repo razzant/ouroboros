@@ -16,6 +16,8 @@ import pytest
 from tests.test_project_folder import _promote
 from tests.test_v6590_projects_entry import _fake_git, _post_project
 
+SETTINGS_ROW = "Settings → Agents → More: subagent limits and folders → Folder for new projects"
+
 
 @pytest.fixture
 def allocation(tmp_path, monkeypatch):
@@ -119,7 +121,7 @@ def test_refuses_copy_root_alias_before_any_allocation(allocation, git_calls, mo
         detail = response["error"]
         assert get_reserved_project(data, "seed") is None
         assert not registry.exists()
-    assert "working-copy" in detail and "Settings → Folder for new projects" in detail
+    assert "working-copy" in detail and SETTINGS_ROW in detail
     assert not git_calls and set(parent.rglob("*")) == before
     assert not copies.exists() or not list(copies.iterdir())
 
@@ -283,7 +285,7 @@ def test_clone_checks_the_actual_destination_and_temporary_folder(allocation, gi
     before = set(parent.rglob("*"))
     status, response = _post_project(data, repo, {"id": "seed", "git_url": "https://example.invalid/seed.git"})
     assert (status, response.get("error_code")) == (400, "work_root_unavailable"), response
-    assert "Settings → Folder for new projects" in response["error"]
+    assert SETTINGS_ROW in response["error"]
     assert not git_calls and set(parent.rglob("*")) == before
     assert get_reserved_project(data, "seed") is None
 
@@ -484,9 +486,9 @@ def test_mapped_staging_policy_compares_pinned_paths(allocation, monkeypatch, ca
                 return
             if relation == "shadowed":
                 assert "<staging_root>/copies" in detail and "deployment operator" in detail
-                assert "Settings → Folder for new projects" not in detail
+                assert "Folder for new projects" not in detail and "Settings →" not in detail
                 return
-            assert "Settings → Folder for new projects" in detail
+            assert SETTINGS_ROW in detail
             assert "is inside the working-copies staging area" in caplog.text
     finally:
         deployment_policy.reset_for_tests()
