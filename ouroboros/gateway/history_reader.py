@@ -445,12 +445,15 @@ class HistoryReader:
     async def _dispatch(self, root, selectors, capture):
         from ouroboros.gateway.history_attribution import count_read_path
         from ouroboros.gateway.history_paging import DECODED_CURSOR
+        from supervisor.queue import QueueReadTimeout
 
         started = time.perf_counter()
         try:
             live = await asyncio.to_thread(self._server_read, root, capture, root, selectors)
         except ReaderSwitching:
             raise
+        except QueueReadTimeout as exc:
+            raise ReaderUnavailable("live_queue_timeout") from exc
         except Exception as exc:
             raise ReaderUnavailable("live_inputs_unavailable") from exc
         request_id, future = next(self._next_id), Future()

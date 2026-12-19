@@ -6,12 +6,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { createChatCards, createFrameBudget, readCardBody } from '../modules/chat_cards.js';
 import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 import { createHolds, HELD_LINES, HOLDS_KEY } from '../modules/holds.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { messageRow } from '../modules/message_actions.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
+import { createHeldAdmission, roomSocket } from '../modules/room_retire.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { joinFrame } from './helpers/fake_channel.js';
 
@@ -39,6 +41,29 @@ function feed({ composer = null, holds = undefined, settleMs = 5 } = {}) {
         return bubble;
     };
     return createChatCards({ frameNode, composer: () => composer, ...(holds ? { holds } : {}), settleMs });
+}
+
+function liveCards(chatId, captureCardVisit) {
+    const root = document.createElement('div');
+    const media = createChatMedia({
+        chatSessionId: 's', durableChatMediaUrl: () => '', formatMsgTime: () => null, senderLabel: () => 'Owner',
+        insertMessageNode: (node) => root.append(node), stampNodeTimestamp,
+    });
+    const handlers = new Map();
+    const emit = (event, msg) => { for (const fn of [...handlers.get(event) || []]) fn(msg); };
+    const ws = roomSocket({ ws: {}, isConnected: () => true, servingProfileScope: () => 'profile', on(event, fn) {
+        const group = handlers.get(event) || new Set();
+        handlers.set(event, group); group.add(fn); return () => group.delete(fn);
+    } });
+    const thread = (msg) => msg.chat_id === chatId;
+    const admission = createHeldAdmission({ feed: root, chatId, thread, log: () => false, showsQuestion: () => false });
+    const seen = new Set();
+    media.wireDeliveries({
+        onWs: ws.on, isMyThread: thread, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+        seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key), chatMediaMessageKey: () => '',
+        documentMessageKey: () => '', messagesRoot: () => root, captureCardVisit,
+    });
+    return { root, media, emit, ws, admission };
 }
 
 // A ledger over one storage map, as the next page opening on this device would read it.
@@ -511,6 +536,430 @@ test('the live card frame and its history row are one row; replay draws it befor
         server.restore();
         dom.restore();
     }
+});
+
+for (const mode of ['warm', 'synthetic open', 'kept open', 'warm with kept open']) {
+    test(`return (${mode}) quietly recovers a missed living-card press`, async () => {
+        const dom = installCardDom();
+        const suffix = mode.replaceAll(' ', '_');
+        const old = `card_return_${suffix}`, gone = `card_return_gone_${suffix}`;
+        const card = identity(old, 'components');
+        const action = { type: 'action', label: 'Choose Pro', submit: { id: 'pro', once: true } };
+        const basic = { ...action, label: 'Choose Basic', submit: { id: 'basic', once: true } };
+        const live = { action_id: 'basic', request_id: 'ordinary', label: 'Choose Basic', delivery: 'delivered', at: 't' };
+        let summary = [];
+        const server = serve({ [`GET /api/cards/${old}`]: () => json(200, componentsBody(old, {
+            components: [action, basic], submissions_summary: summary,
+        })) });
+        const { root, media, emit, ws: s, admission } = liveCards(1);
+        try {
+            emit('card', { ...card, chat_id: 1 });
+            await flush();
+            const row = root.children[0], [button, ordinary] = row.querySelectorAll('[data-widget-action]');
+            summary = [live];
+            emit('card_state', { card: card.card, submissions_summary: summary });
+            assert.equal(server.calls.length, 1, 'an ordinary same-revision frame applies without a body GET');
+            assert.equal(ordinary.disabled, true);
+            assert.equal(button.disabled, false);
+
+            s.pause(admission.admits);
+            summary = [live, { action_id: 'pro', request_id: 'missed', label: 'Choose Pro', delivery: 'delivered', at: 'u' }];
+            emit('card', { ...identity(gone, 'components'), chat_id: 1 }); // body gone before the first GET
+            if (mode.endsWith('kept open')) emit('open', { previouslyConnected: true });
+            assert.equal(root.children.length, 1, 'while away, nothing is drawn or requested');
+            assert.equal(server.calls.length, 1);
+            s.resume();
+            const opened = media.replayCards(undefined, () => s.release(mode === 'synthetic open'), { refresh: mode.startsWith('warm') });
+            assert.equal(opened, mode !== 'warm');
+            await flush();
+            assert.equal(row.querySelector('[data-widget-action]'), button);
+            assert.equal(button.disabled, true, 'an authoritative same-revision change is recovered without replaying the press');
+            assert.equal(root.children[1].querySelector('[data-widget-action]'), null, 'a card gone before its first GET is inert');
+            assert.equal(root.children[1].querySelector('.chat-card-status').textContent, 'This card is no longer available.');
+            assert.deepEqual(server.calls, [`GET /api/cards/${old}`, `GET /api/cards/${gone}`, `GET /api/cards/${old}`]);
+        } finally { media.destroy(); server.restore(); dom.restore(); }
+    });
+}
+
+test('50 mounted cards: a healthy hide uses the retained frame; Settings recovers a missed press serially', async (t) => {
+    const dom = installCardDom();
+    const ids = Array.from({ length: 50 }, (_, i) => `card_return_tally_${i}`);
+    const action = { type: 'action', label: 'Choose Pro', submit: { id: 'pro', once: true } };
+    const pressed = new Map();
+    let visit = 0, shown = true, measure = null;
+    const capture = () => { const at = visit; return () => shown && visit === at; };
+    const { root, media, emit, ws, admission } = liveCards(1, capture);
+    const summary = (id) => pressed.get(id) || [];
+    const tellPress = (id) => pressed.set(id, [{ action_id: 'pro', request_id: `receipt-${id}`, delivery: 'delivered', at: 't' }]);
+    const tally = () => ({ requests: 0, active: 0, peak: 0 });
+    const server = serve(Object.fromEntries(ids.map(id => [`GET /api/cards/${id}`, () => {
+        const response = json(200, componentsBody(id, { components: [action], submissions_summary: summary(id) }));
+        const count = measure;
+        if (!count) return response;
+        count.requests += 1;
+        count.peak = Math.max(count.peak, ++count.active);
+        return { ...response, async json() { try { return await response.json(); } finally { count.active -= 1; } } };
+    }])));
+    const show = (refresh) => { shown = true; media.replayCards(capture(), () => ws.release(), { refresh }); };
+    try {
+        for (const id of ids) emit('card', identity(id, 'components', { chat_id: 1 }));
+        await flush();
+        const buttons = root.children.map(row => row.querySelector('[data-widget-action]'));
+        assert.equal(buttons.length, 50);
+        assert.ok(buttons.every(button => button && !button.disabled));
+
+        const hidden = measure = tally();
+        visit += 1; shown = false; ws.hold(admission.admits);
+        tellPress(ids[0]);
+        emit('card_state', { card: { card_id: ids[0], revision: 1 }, submissions_summary: summary(ids[0]) });
+        assert.equal(buttons[0].disabled, false, 'held frame has not painted behind the window');
+        show(false);
+        await flush();
+        assert.equal(buttons[0].disabled, true);
+        assert.deepEqual(hidden, { requests: 0, active: 0, peak: 0 });
+
+        const settings = measure = tally();
+        visit += 1; shown = false; ws.pause(admission.admits);
+        tellPress(ids.at(-1)); // this receipt exists in the body but never reached the socket
+        assert.equal(buttons.at(-1).disabled, false);
+        ws.resume(); show(true);
+        await flush();
+        assert.equal(buttons.at(-1).disabled, true);
+        assert.deepEqual(settings, { requests: ids.length, active: 0, peak: 1 });
+        assert.deepEqual(root.children.map(row => row.querySelector('[data-widget-action]')), buttons);
+        t.diagnostic(`50 mounted cards: Hide ${hidden.requests} body GETs, peak ${hidden.peak}; Settings ${settings.requests} body GETs, peak ${settings.peak}`);
+    } finally { media.destroy(); server.restore(); dom.restore(); }
+});
+
+test('a warm card read supersedes a pending pre-return read and cannot paint after its visit ends', async () => {
+    const dom = installCardDom();
+    const id = 'card_return_visits', url = `GET /api/cards/${id}`;
+    const pending = [];
+    const body = (label, revision = 1) => json(200, componentsBody(id, {
+        revision, components: [{ type: 'action', label, submit: { id: 'pro' } }],
+    }));
+    const server = serve({ [url]: () => new Promise((resolve) => pending.push(resolve)) });
+    const cards = feed();
+    try {
+        const row = cards.buildCard(identity(id, 'components'));
+        const refresh = (current) => cards.replayCards(current, () => false, { refresh: true });
+        refresh();
+        await flush();
+        assert.deepEqual(server.calls, [url, url], 'a pre-return read in the same turn cannot cover this return');
+        pending[1](body('From the return'));
+        pending[0](body('From before the return'));
+        await flush();
+        const button = row.querySelector('[data-widget-action]');
+        assert.equal(button.textContent, 'From the return');
+
+        let visiting = true;
+        refresh(() => visiting);
+        await flush();
+        visiting = false;
+        pending[2](body('From a visit the owner already left', 2));
+        await flush();
+        assert.equal(button.textContent, 'From the return');
+
+        visiting = true;
+        refresh(() => visiting);
+        await flush();
+        visiting = false;
+        cards.applyCardState({ card: { card_id: id, revision: 3 }, submissions_summary: [] });
+        await flush();
+        pending[3](body('Abandoned quiet response', 2));
+        pending[4](body('Newer live revision', 3));
+        await flush();
+        assert.equal(button.textContent, 'Newer live revision', 'abandoning a read does not retire newer live evidence');
+        assert.equal(row.querySelector('[data-widget-action]'), button);
+    } finally { cards.destroy(); server.restore(); dom.restore(); }
+});
+
+test('a same-revision frame joins a replayed body without replacing its visit; a newer frame keeps its own visit', async () => {
+    const dom = installCardDom(), pending = [];
+    const id = 'card_receipt_join_during_return', url = `GET /api/cards/${id}`;
+    const server = serve({ [url]: () => new Promise((resolve) => pending.push(resolve)) });
+    let visit = 0, shown = true;
+    const capture = () => { const at = visit; return () => shown && visit === at; };
+    const { root, media, emit, ws, admission } = liveCards(1, capture);
+    const leave = () => { shown = false; visit += 1; ws.pause(admission.admits); };
+    const show = () => { shown = true; ws.resume(); media.replayCards(capture(), () => ws.release()); };
+    const body = (revision) => json(200, componentsBody(id, { revision, title: `Plans ${revision}` }));
+    const state = (revision) => emit('card_state', { card: { card_id: id, revision }, submissions_summary: [
+        { action_id: 'pro', request_id: 'another-client', delivery: 'delivered', at: 't' },
+    ] });
+    try {
+        leave();
+        emit('card', identity(id, 'components', { chat_id: 1 }));
+        show();
+        const row = root.children[0];
+        state(1); // a different client presses the just-replayed card while its GET is out
+        assert.equal(pending.length, 1, 'joining the in-flight revision sends no new GET');
+        leave();
+        pending[0](body(1));
+        await flush();
+        assert.equal(pending.length, 1, 'the covered room does not ask for a post-signal body');
+        assert.equal(row.querySelector('[data-widget-action]'), null, 'the covered room draws no controls');
+
+        show();
+        assert.equal(pending.length, 2);
+        state(2);
+        assert.equal(pending.length, 3, 'a genuinely newer live revision starts its own read');
+        leave();
+        pending[1](body(1));
+        pending[2](body(2));
+        await flush();
+        assert.equal(row.querySelector('[data-widget-action]'), null, 'neither retired visit paints');
+        show();
+        assert.equal(pending.length, 4, 'this visit asks once for the newest known revision');
+        pending[3](body(2));
+        await flush();
+        assert.equal(row.querySelector('.chat-card-title').textContent, 'Plans 2');
+        assert.ok(row.querySelector('[data-widget-action]'));
+        assert.deepEqual(server.calls, [url, url, url, url]);
+    } finally { media.destroy(); server.restore(); dom.restore(); }
+});
+
+test('a healthy document show recovers only interrupted body and widget reads, even before the previous GET settles', async () => {
+    const dom = installCardDom();
+    const id = 'card_replay_visit', url = `GET /api/cards/${id}`, widgetUrl = 'GET /api/widgets';
+    const steady = 'card_replay_steady', steadyUrl = `GET /api/cards/${steady}`;
+    const bodies = [], lists = [];
+    const body = json(200, { card_id: id, kind: 'widget', title: 'Clock', fallback_text: '10:00', revision: 1,
+        widget: { skill: 'clock', tab_id: 'face' } });
+    const activeTab = { skill: 'clock', tab_id: 'face', revision: '1', render: { kind: 'module' } };
+    const server = serve({ [steadyUrl]: json(200, componentsBody(steady)),
+        [url]: () => new Promise(resolve => bodies.push(resolve)),
+        [widgetUrl]: () => new Promise(resolve => lists.push(resolve)) });
+    const cards = feed();
+    let visit = 0;
+    const show = (run = () => {}) => { const at = ++visit; return cards.replayCards(() => visit === at, run, { refresh: false }); };
+    try {
+        cards.lifecycle({ skill: 'clock', action: 'enabled' }); // invalidate the page-wide widget list cache
+        const steadyRow = cards.buildCard(identity(steady, 'components'));
+        await flush();
+        let row;
+        show(() => { row = cards.buildCard(identity(id, 'widget')); });
+        visit += 1;
+        show();
+        assert.deepEqual(server.calls, [steadyUrl, url, url], 'the next show replaces an unfinished read without a sweep or open');
+        bodies[0](body);
+        await flush();
+        assert.equal(lists.length, 0, 'the late body cannot even start the widget catalog read');
+        assert.equal(row.querySelector('.chat-card-title').textContent, 'Plans');
+        bodies[1](body);
+        await flush();
+        visit += 1;
+        show();
+        assert.deepEqual(server.calls, [steadyUrl, url, url, widgetUrl, widgetUrl]);
+        lists[0](json(200, { ui_tabs: [] }));
+        await flush();
+        assert.equal(row.querySelector('[data-card-open]'), null);
+        assert.notEqual(row.querySelector('.chat-card-status').textContent, 'This skill is off.', 'the stale catalog never paints');
+        lists[1](json(200, { ui_tabs: [activeTab] }));
+        await flush();
+        assert.ok(row.querySelector('[data-card-open]'));
+        assert.equal(steadyRow.querySelector('[data-widget-action]').textContent, 'Choose Pro');
+        show();
+        await flush();
+        assert.deepEqual(server.calls, [steadyUrl, url, url, widgetUrl, widgetUrl], 'an uneventful show touches no card or widget endpoint');
+    } finally { cards.destroy(); server.restore(); dom.restore(); }
+});
+
+for (const trigger of ['live lifecycle', 'kept lifecycle', 'kept reconnect']) {
+    test(`${trigger}: a stale widget catalog cannot replace a painted tab; healthy show reads again`, async () => {
+        const dom = installCardDom();
+        const id = `card_catalog_${trigger.replace(' ', '_')}`, url = `GET /api/cards/${id}`, widgetUrl = 'GET /api/widgets';
+        const tab = { skill: 'clock', tab_id: 'face', revision: '1', render: { kind: 'module' } };
+        const body = json(200, { card_id: id, kind: 'widget', revision: 1, widget: { skill: 'clock', tab_id: 'face' } });
+        const pending = [];
+        let initial = true;
+        const server = serve({ [url]: body, [widgetUrl]: () => initial ? json(200, { ui_tabs: [tab] })
+            : new Promise(resolve => pending.push(resolve)) });
+        const cards = feed();
+        const change = { skill: 'clock', action: 'disabled' };
+        let visit = 0;
+        const capture = () => { const at = visit; return () => visit === at; };
+        try {
+            cards.lifecycle(change);
+            const row = cards.buildCard(identity(id, 'widget'));
+            await flush();
+            const open = row.querySelector('[data-card-open]');
+            assert.ok(open);
+            initial = false;
+            if (trigger === 'live lifecycle') cards.lifecycle(change, capture);
+            else cards.replayCards(capture(), () => {
+                if (trigger === 'kept lifecycle') cards.lifecycle(change, () => () => true);
+                else cards.reconnect(capture);
+            });
+            await flush();
+            assert.equal(pending.length, 1, 'one catalog lookup for the trigger');
+            visit += 1;
+            if (trigger !== 'live lifecycle') {
+                pending[0](json(200, { ui_tabs: [] }));
+                await flush();
+            }
+            assert.equal(row.querySelector('[data-card-open]'), open, 'leaving retains the last mounted tab');
+            cards.replayCards(capture(), () => {});
+            assert.equal(pending.length, 2);
+            pending[1](json(200, { ui_tabs: [{ ...tab, revision: '2' }] }));
+            await flush();
+            const replacement = row.querySelector('[data-card-open]');
+            assert.ok(replacement, 'the current tab still offers Open');
+            assert.notEqual(replacement, open, 'the newest tab replaces the old one');
+            if (trigger === 'live lifecycle') {
+                pending[0](json(200, { ui_tabs: [] }));
+                await flush();
+                assert.equal(row.querySelector('[data-card-open]'), replacement, 'the old disabled lookup cannot dispose the new tab');
+            }
+            assert.equal(server.calls.filter(call => call === url).length, trigger === 'kept reconnect' ? 2 : 1,
+                'widget recovery does not reread its body; reconnect has its own single quiet sweep');
+        } finally { cards.destroy(); server.restore(); dom.restore(); }
+    });
+}
+
+test('a Project reopened before panel layout recovers both widgets from one current catalog', async () => {
+    const dom = installCardDom(), pending = [], widgetUrl = 'GET /api/widgets';
+    const chatId = 72, ids = ['card_panel_clock_left', 'card_panel_clock_right'];
+    const routes = Object.fromEntries(ids.map(id => [`GET /api/cards/${id}`, json(200, { card_id: id, kind: 'widget',
+        title: 'Clock', revision: 1, widget: { skill: 'clock', tab_id: 'face' } })]));
+    routes[widgetUrl] = () => new Promise((resolve) => pending.push(resolve));
+    const server = serve(routes);
+    let visit = 0, laidOut = false;
+    const capture = () => { const at = visit; return () => laidOut && visit === at; };
+    const { root, media, emit, ws, admission } = liveCards(chatId, capture);
+    const leave = () => { laidOut = false; visit += 1; ws.pause(); };
+    const show = () => {
+        const prior = pending.length;
+        ws.resume(); // the resumed open runs now, while the Project still has no offsetParent
+        assert.equal(pending.length, prior);
+        laidOut = true; // the shell unhides the panel later in the same turn
+    };
+    const catalog = (face) => json(200, { ui_tabs: [{ skill: 'clock', tab_id: 'face', revision: face,
+        render: { kind: 'declarative', components: [{ type: 'callout', text: face }] } }] });
+    try {
+        emit('extension_lifecycle', { skill: 'clock', action: 'enabled' }); // fresh catalog for this fixture
+        ws.hold(admission.admits);
+        emit('card', identity(ids[0], 'widget', { chat_id: chatId }));
+        laidOut = true;
+        media.replayCards(capture(), () => ws.release());
+        emit('card', identity(ids[1], 'widget', { chat_id: chatId }));
+        await flush();
+        assert.equal(pending.length, 1, 'first display shares the catalog');
+
+        leave();
+        pending[0](json(503, { error: 'first visit lost its list' }));
+        await flush();
+        for (const row of root.children) assert.equal(row.querySelector('[data-card-retry]'), null, 'the old visit cannot paint a failure');
+        show();
+        await flush();
+        assert.equal(pending.length, 2, 'the same turn unhide starts one replacement');
+        leave();
+        show();
+        await flush();
+        assert.equal(pending.length, 3, 'returning again does not wait on the retired visit');
+
+        pending[1](catalog('Retired clock'));
+        await flush();
+        for (const row of root.children) assert.equal(row.querySelector('.chat-card-widget'), null);
+        pending[2](catalog('Current clock'));
+        await flush();
+        assert.equal(root.children.length, 2);
+        for (const row of root.children) {
+            assert.equal(row.querySelector('.chat-card-widget')?.textContent, 'Current clock');
+            assert.equal(row.querySelector('.chat-card-status').hidden, true);
+        }
+        assert.equal(server.calls.filter(call => call === widgetUrl).length, 3);
+    } finally { media.destroy(); server.restore(); dom.restore(); }
+});
+
+for (const interrupted of [false, true]) test(`covered Main ${interrupted ? 'resumes an interrupted' : 'defers and serializes a'} quiet card sweep`, async () => {
+    const dom = installCardDom(), routes = {}, pending = [];
+    const ids = ['previous', 'recent', 'latest'].map(name => `card_sweep_${interrupted}_${name}`);
+    const urls = ids.map(id => `GET /api/cards/${id}`);
+    const action = { type: 'action', label: 'Choose Pro', submit: { id: 'pro', once: true } };
+    let initial = true;
+    for (const [i, url] of urls.entries()) {
+        routes[url] = () => {
+            const body = json(200, componentsBody(ids[i], { components: [action], submissions_summary: initial ? []
+                : [{ action_id: 'pro', request_id: `receipt-${i}`, delivery: 'delivered', at: 't' }] }));
+            return initial ? body : new Promise(resolve => pending.push(() => resolve(body)));
+        };
+    }
+    const server = serve(routes), cards = feed();
+    try {
+        const buttons = ids.map(id => cards.buildCard(identity(id, 'components')));
+        await flush();
+        const actionNodes = buttons.map(row => row.querySelector('[data-widget-action]'));
+        initial = false;
+        let firstVisit = true;
+        cards.replayCards(() => firstVisit, () => false, { refresh: true });
+        assert.deepEqual(server.calls, urls, 'a covered return releases frames before the card GETs');
+        await flush();
+        assert.equal(pending.length, 1, 'one GET can start while the newest card is held');
+        const skipped = interrupted ? 1 : 0;
+        if (interrupted) {
+            firstVisit = false;
+            pending[0]();
+            await flush();
+            assert.equal(pending.length, 1, 'suspending the room does not start the tail of the sweep');
+            assert.equal(actionNodes.at(-1).disabled, false);
+            cards.replayCards(() => true, () => false, { refresh: false });
+            await flush();
+            assert.deepEqual(server.calls.slice(urls.length), [urls.at(-1), urls.at(-1), urls[1]],
+                'a plain show recovers the old GET and starts only the next unfinished sweep read');
+            pending[1]();
+        }
+        for (const [i, url] of [...urls].reverse().entries()) {
+            if (interrupted && i === 0) continue;
+            await flush();
+            assert.equal(pending.length, i + 1 + skipped, 'resolving one GET admits just one more');
+            assert.equal(server.calls.at(-1), url);
+            pending[i + skipped]();
+        }
+        await flush();
+        assert.deepEqual(server.calls, [...urls, ...(interrupted ? [urls.at(-1)] : []), ...urls.toReversed()]);
+        buttons.forEach((row, i) => {
+            assert.equal(row.querySelector('[data-widget-action]'), actionNodes[i]);
+            assert.equal(actionNodes[i].disabled, true, 'the same-revision press was recovered in place');
+        });
+    } finally { cards.destroy(); server.restore(); dom.restore(); }
+});
+
+test('a quiet sweep keeps a painted card on a stalled response body and still recovers the next card', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const dom = installCardDom(), cards = feed();
+    const ids = ['card_sweep_timeout_older', 'card_sweep_timeout_newest'], urls = ids.map(id => `GET /api/cards/${id}`);
+    const action = { type: 'action', label: 'Choose Pro', submit: { id: 'pro', once: true } };
+    const body = (id, submissions_summary = []) => componentsBody(id, { components: [action], submissions_summary });
+    let returning = false, stalledSignal, finishStalled;
+    const server = serve({
+        [urls[0]]: () => json(200, body(ids[0], returning ? [{ action_id: 'pro', request_id: 'missed', delivery: 'delivered' }] : [])),
+        [urls[1]]: ({ signal }) => {
+            if (!returning) return json(200, body(ids[1]));
+            stalledSignal = signal;
+            // It returned successful headers; this transport does not even settle its JSON read on abort.
+            return { ok: true, status: 200, json: () => new Promise((resolve) => { finishStalled = resolve; }) };
+        },
+    });
+    try {
+        const rows = ids.map(id => cards.buildCard(identity(id, 'components')));
+        await flush();
+        const [older, newest] = rows.map(row => row.querySelector('[data-widget-action]'));
+        returning = true;
+        cards.replayCards(() => true, () => false, { refresh: true });
+        await flush();
+        assert.deepEqual(server.calls, [...urls, urls[1]]);
+        t.mock.timers.tick(STATE_READ_LIFETIME_MS);
+        await flush();
+        assert.deepEqual(server.calls, [...urls, urls[1], urls[0]], 'the next card reads after the timeout');
+        assert.equal(stalledSignal.aborted, true);
+        assert.equal(rows[1].querySelector('[data-widget-action]'), newest);
+        assert.equal(newest.disabled, false, 'quiet failure leaves the rendered control untouched');
+        assert.equal(older.disabled, true, 'the next card still recovers its missed press');
+        finishStalled(body(ids[1], [{ action_id: 'pro', request_id: 'too-late', delivery: 'delivered' }]));
+        await flush();
+        assert.equal(newest.disabled, false, 'late bytes from the timed-out GET do not paint');
+    } finally { cards.destroy(); server.restore(); dom.restore(); }
 });
 
 test('a replaced card shows its new title and words: heading, label, Copy, a message action, its face, Make it a skill', async () => {

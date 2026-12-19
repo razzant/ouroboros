@@ -1,40 +1,82 @@
-// Docked, the Project panel comes in from the window's edge once its room has painted its words, its history or this
-// browser's saved text of it (chat.js hasPaintedWords, chat_preview.js), or at its read's bound (DESIGN "Shell", owner
-// 20.10 Q2 A). app.js is a boot script, so arrivePanel is lifted out of its source and run against stubbed module
-// state and frames 16 ms apart, as project_history_ack.test.js lifts its functions.
+// Real shell ownership with a controllable clock and transition end.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import vm from 'node:vm';
+import { createShellMotion } from '../modules/shell_motion.js';
 
-const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
-// The bound, the running arrival and the function, as app.js states them.
-const from = source.indexOf('const PANEL_ARRIVAL_BOUND_MS = ');
-const until = source.indexOf('\n}\n', source.indexOf('function arrivePanel(', from));
-assert.ok(from >= 0 && until > from, 'arrivePanel and its bound are top-level in app.js');
-const arrival = source.slice(from, until + 3);
-
-function arrive(instance) {
-    const frames = [], opened = [];
-    let now = 0;
-    const names = new Set();
-    const context = vm.createContext({
-        navState: { activeProjectId: 'p1' },
-        projectInstances: new Map([['p1', instance]]),
-        projectPanel: { classList: { contains: (name) => names.has(name), add: (name) => { names.add(name); opened.push(now); } } },
-        isStackLayout: () => false, reducedMotion: () => false,
-        afterMotion: () => ({ done: Promise.resolve() }),
-        requestAnimationFrame: (fn) => frames.push(fn),
+function shell(t) {
+    let now = 0, seq = 0;
+    const frames = new Map(), classes = new Set(), opened = [], listeners = new Map();
+    const panel = {
+        hidden: false,
+        classList: { contains: (name) => classes.has(name), add(name) { classes.add(name); opened.push(now); } },
+        addEventListener: (kind, fn) => listeners.set(kind, fn),
+        removeEventListener: (kind, fn) => { if (listeners.get(kind) === fn) listeners.delete(kind); },
+    };
+    const win = {
         performance: { now: () => now },
-    });
-    vm.runInContext(`${arrival}\narrivePanel('p1', 0);`, context);
-    while (frames.length && !opened.length && now < 1000) { now += 16; frames.shift()(); }
-    return opened[0];
+        requestAnimationFrame(fn) { frames.set(++seq, fn); return seq; },
+        cancelAnimationFrame: (id) => frames.delete(id),
+        getComputedStyle: () => ({ transitionProperty: 'transform', transitionDuration: '340ms' }),
+        // This fixture sends the shell's real transitionend; its fallback must not be needed.
+        setTimeout: () => ++seq, clearTimeout() {},
+    };
+    const motion = createShellMotion({ doc: {}, win, isStack: () => false });
+    t.after(() => motion.destroy());
+    return { motion, panel, opened,
+        frame() {
+            now += 16;
+            for (const id of [...frames.keys()]) {
+                const run = frames.get(id);
+                frames.delete(id);
+                run?.(now);
+            }
+        },
+        end: () => listeners.get('transitionend')?.({ target: panel, propertyName: 'transform' }),
+    };
 }
 
-test('docked, a room whose saved text painted comes in at once; one with no words waits for its read\'s bound', () => {
-    assert.equal(arrive({ hasPaintedHistory: () => false, hasPaintedWords: () => true }), 16, 'it sets off at the first frame');
-    const bound = Number(/const PANEL_ARRIVAL_BOUND_MS = (\d+);/.exec(arrival)[1]);
-    const cold = arrive({ hasPaintedHistory: () => false, hasPaintedWords: () => false });
-    assert.ok(cold >= bound && cold < bound + 32, `without words it sets off at the bound (${cold} ms)`);
+for (const saved of [true, false]) {
+    test(`docked Project with ${saved ? 'saved words' : 'a held read'} is exposed only after its own arrival`, async t => {
+        const s = shell(t);
+        const arrived = s.motion.arrivePanel(s.panel, 'one', () => saved);
+        let offers = 0;
+        s.motion.afterExposure([arrived], () => { offers += 1; });
+        assert.equal(s.motion.panelExposed(s.panel), false, 'mounted behind the edge looks unread');
+        for (let i = 0; i < 19 && !s.opened.length; i += 1) s.frame();
+        assert.equal(s.opened[0], saved ? 16 : 304, 'saved words set off at once; a held read waits 300 ms');
+        assert.equal(s.motion.panelExposed(s.panel), false, '`open` means moving, not arrived');
+        assert.equal(offers, 0);
+        s.end();
+        await arrived;
+        await Promise.resolve();
+        assert.equal(s.motion.panelExposed(s.panel), true);
+        s.frame();
+        assert.equal(offers, 0, 'the first frame after arrival is not a completed paint');
+        s.frame();
+        assert.equal(offers, 1, 'arrival itself reoffers the read');
+    });
+}
+
+test('a replaced wait makes no old offer and a room selected mid-slide joins the existing entrance', async t => {
+    const s = shell(t);
+    const offers = [];
+    const first = s.motion.arrivePanel(s.panel, 'one', () => true);
+    s.motion.afterExposure([first], () => offers.push('one'));
+    const current = s.motion.arrivePanel(s.panel, 'two', () => false);
+    s.motion.afterExposure([current], () => offers.push('two'));
+    await first;
+    s.frame();
+    assert.deepEqual(s.opened, [], 'the cancelled first room cannot start the second room’s slide');
+    for (let i = 0; i < 19 && !s.opened.length; i += 1) s.frame();
+    assert.deepEqual(s.opened, [304]);
+    const next = s.motion.arrivePanel(s.panel, 'three', () => true);
+    assert.equal(next, current, 'a room replaces content, not the already-running panel motion');
+    s.motion.afterExposure([next], () => offers.push('three'));
+    assert.equal(s.motion.panelExposed(s.panel), false);
+    assert.deepEqual(offers, []);
+    s.end();
+    await next;
+    await Promise.resolve();
+    s.frame(); s.frame();
+    assert.deepEqual(offers, ['three'], 'only the current room gets the release');
 });

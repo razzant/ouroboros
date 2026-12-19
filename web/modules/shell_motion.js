@@ -1,4 +1,4 @@
-/** The phone shell's motion between places (docs/DESIGN.md §10 "Motion"; owner 20.10, 4A; 21.10 floating shell),
+/** The shell's motion between places (docs/DESIGN.md §10 "Moving between places"; owner 20.10, 4A; 21.10 floating shell),
  * presentation only.
  *
  * On a phone the room is the card the drawer pushes aside. A place chosen in the open drawer selects its row at once
@@ -7,10 +7,11 @@
  *
  * `settled()` is the end of what the shell is doing: the room card's own transform transition (motion.js). The layer
  * stack waits for it before it makes the covered room inert, and the app before it puts away a room that was left.
- * Every animation here is WAAPI on the real elements and ends in the stylesheet's own state, so a cancel (a new
+ * The handover uses WAAPI on the real elements and ends in the stylesheet's own state, so a cancel (a new
  * navigation, a finger on the drawer, the layout switching, the motion preference changing, the page going away)
- * leaves nothing behind. It chooses no destination, writes no history, reads nothing from the server and keeps no
- * timer. Docked it does nothing; under reduced motion there is only a short fade of the arriving room. */
+ * leaves nothing behind. It chooses no destination, writes no history and reads nothing from the server. Docked, the
+ * panel's CSS arrival waits for text or the loading bound. `afterExposure()` offers the current room after the
+ * shell and layers can release it; selection and mounted words alone are not an exposed reading surface. */
 
 import { afterMotion, onReducedMotionChange, reducedMotion } from './motion.js';
 
@@ -22,12 +23,17 @@ export const MOTION = Object.freeze({
     reducedIn: 160,  // reduced motion: the arriving room's fade, nothing else
 });
 const SHEET = 'cubic-bezier(0.32, 0.72, 0, 1)';  // --ease-sheet's own value, where the token cannot be read
+const PANEL_ARRIVAL_BOUND_MS = 300;
 
 export function createShellMotion({ doc = globalThis.document, win = globalThis.window, content,
-    isStack = () => true } = {}) {
-    let painted = Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+    isStack = () => true, projectRoom } = {}) {
+    const drawerIsPainted = () => Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+    let painted = drawerIsPainted();
+    let lastScene = null;  // the scene the next handover will leave
     let wait = null;      // the motion settled() answers for: { done, cancel }
-    let beat = null;      // the handover in flight
+    let beat = null;      // the handover in flight; its cover can outlast the drawer's transform
+    let arrival = null;   // the Project panel's current wait for words and its CSS entrance
+    let exposure = null;  // only the most recent shell/layer release can offer a read
     let disposed = false;
     const ease = () => {
         try { return win.getComputedStyle(doc.documentElement).getPropertyValue('--ease-sheet').trim() || SHEET; } catch { return SHEET; }
@@ -42,7 +48,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         next.done.then(() => { if (wait === next) wait = null; });
     }
     function settled() {
-        const now = Boolean(doc?.body?.classList.contains('nav-drawer-open'));
+        const now = drawerIsPainted();
         if (now !== painted) {
             painted = now;
             if (content) arm(afterMotion(content, { property: 'transform', win }));
@@ -50,10 +56,94 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         return wait ? wait.done : Promise.resolve('none');
     }
 
+    // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
+    function handoverBetween(from, to, panel) {
+        const room = (scene, other) => (scene.project
+            ? (other.project ? projectRoom?.(scene.project) : panel)
+            : doc.getElementById(`page-${scene.page}`));
+        const arriving = room(to, from);
+        const breathe = panel && arriving === panel ? [...panel.children].filter((el) => !el.classList.contains('room-veil')) : [arriving];
+        return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
+    }
+
+    /** Before the drawer class is painted, hand over to the selected scene. Report possible exposure changes even
+     *  when the real navigation runs without animation. */
+    function syncScene(scene, drawerOpen, panel) {
+        const from = lastScene;
+        lastScene = scene;
+        const changed = from !== null && (from.page !== scene.page || from.project !== scene.project);
+        const closing = drawerIsPainted() && !drawerOpen;
+        if (changed && closing && isStack()) {
+            if (scene.project && panel) {
+                panel.hidden = false;
+                panel.classList.add('open');
+                void panel.offsetWidth;
+            }
+            handover(handoverBetween(from, scene, panel));
+        } else if (changed) cancel();
+        return changed || closing;
+    }
+
+    // While a docked room fetches, it lays out behind the edge. After paint (or the bound) the very same arrival
+    // owns the CSS entrance. Switching rooms during the slide joins it; closing or replacing a not-yet-open room
+    // cancels the old wait. Neither the wait nor its completion holds up the room's fetch or landing.
+    function arrivePanel(panel, pid, hasWords) {
+        if (arrival && (arrival.pid === pid || panel.classList.contains('open'))) return arrival.done;
+        cancelArrival();
+        if (panel.classList.contains('open')) return Promise.resolve();
+        const since = win.performance.now();
+        let frame, motion, resolve;
+        const done = new Promise((end) => { resolve = end; });
+        const mine = arrival = { pid, done, cancel: finishArrival };
+        function finishArrival() {
+            if (arrival !== mine) return;
+            arrival = null;
+            win.cancelAnimationFrame(frame);
+            motion?.cancel();
+            resolve();
+        }
+        function step() {
+            if (arrival !== mine) return;
+            if (panel.classList.contains('open')) return finishArrival();  // the phone's handover opened it
+            const reduce = reducedMotion(win);
+            if (!isStack() && !reduce && !hasWords() && win.performance.now() - since < PANEL_ARRIVAL_BOUND_MS) {
+                frame = win.requestAnimationFrame(step);
+                return;
+            }
+            panel.classList.add('open');
+            motion = afterMotion(panel, { property: reduce ? 'opacity' : 'transform', win });
+            motion.done.then(finishArrival);
+        }
+        frame = win.requestAnimationFrame(step);
+        return done;
+    }
+
+    function cancelArrival() { arrival?.cancel(); }
+
+    function afterExposure(motions, sample) {
+        // Register after the layer commit. A cancelled motion resolves too, but cannot spend its successor's offer.
+        if (exposure?.frame) win.cancelAnimationFrame(exposure.frame);
+        const offer = exposure = { frame: 0 };
+        const current = () => !disposed && exposure === offer;
+        Promise.all([...motions, beat?.done]).then(() => {
+            if (!current()) return;
+            offer.frame = win.requestAnimationFrame(() => {
+                if (!current()) return;
+                offer.frame = win.requestAnimationFrame(() => {
+                    if (!current()) return;
+                    exposure = null;
+                    sample();
+                });
+            });
+        });
+    }
+
     // ---- one beat at a time: what it animates and marks, so the next navigation or its end undoes it all
     function newBeat() {
         finish();
-        const b = { anims: [], covers: [], marks: [] };
+        let uncover;
+        const done = new Promise((resolve) => { uncover = resolve; });
+        const b = { anims: [], covers: [], marks: [], done, uncover };
         b.animate = (el, frames, timing) => {
             if (!animatable(el)) return null;
             const anim = el.animate(frames, timing);
@@ -71,6 +161,7 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
         for (const anim of b.anims) { try { anim.cancel(); } catch { /* gone */ } }
         b.covers.forEach((node) => node.remove());
         b.marks.forEach((el) => el.removeAttribute('data-leaving'));
+        b.uncover();
     }
 
     // A room's words fade. Main lies under every other room, so its words fade under a cover of the room's own
@@ -126,10 +217,18 @@ export function createShellMotion({ doc = globalThis.document, win = globalThis.
 
     return {
         settled,
-        handover,
+        syncScene,
+        arrivePanel,
+        cancelArrival,
+        afterExposure,
+        panelExposed: (panel) => !arrival && panel?.hidden === false && panel.classList.contains('open'),
+        coversReading: () => drawerIsPainted() || (isStack() && Boolean(wait || beat)),
         cancel,
         destroy() {
             disposed = true;
+            cancelArrival();
+            if (exposure?.frame) win.cancelAnimationFrame(exposure.frame);
+            exposure = null;
             cancel();
             wait?.cancel();
             disposeReduce();

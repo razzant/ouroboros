@@ -512,6 +512,20 @@ def test_a_failed_page_ends_the_reach_and_its_repair_moves_no_one(direct_server_
 # page (a desk's sidebar, a phone's ☰ drawer) or a Project closed over it. Before, it went to its bottom and read the
 # reply there unseen. Real server, real producer seam, real history endpoint and read cursor.
 MAIN_REPLY = "MAIN REPLY: show this when Main opens"
+# Freeze only Main's arriving cover, leaving the drawer transform and its inert release to finish naturally.
+_HOLD_MAIN_COVER = """() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+        const a = animate.apply(this, args);
+        if (this.matches('#page-chat > .shell-cover') && args[0]?.[0]?.opacity === 1) {
+            Element.prototype.animate = animate;
+            a.pause();
+            a.currentTime = 0;
+            window.__heldMainCover = a;
+        }
+        return a;
+    };
+}"""
 _MAIN_SHOWN = """(messages, text) => {
     const header = document.querySelector('#page-chat .chat-page-header');
     const composer = document.getElementById('chat-input-area');
@@ -544,6 +558,88 @@ def _bury_main(bus, children=160, cards=40):
         child = f"child-{index % cards}"
         bus.send_with_budget(1, f"Child word {index}", task_id=child, progress_meta={
             "delegation_role": "subagent", "subagent_task_id": child, "parent_task_id": "root-1", "root_task_id": "root-1"})
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_docked_project_credits_a_shared_notice_only_after_arrival(direct_server_with_data, monkeypatch, engine):
+    """The newest message is on a laid-out feed, but off the right edge until the docked touch panel arrives.
+
+    Keep the real CSS transition at its first frame so the browser cannot accidentally make the assertion after
+    the transition. Neither the Project cursor nor the shared row (which clears Main) may be posted then.
+    """
+    from playwright.sync_api import sync_playwright
+
+    from ouroboros import dialogue_store
+    from ouroboros.projects_registry import create_project, get_project
+    from ouroboros.utils import utc_now_iso
+    from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
+
+    data, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
+    pid, notice = "joining-room", "One notice shared by Main and the joining Project."
+    chat_id = create_project(data, pid, name="Joining room")["chat_id"]
+    _main_bus(data, monkeypatch).send_with_budget(1, "Initial message in Main")
+    writes, reads = [], []
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1187, "height": 734}, has_touch=True)
+            page.emulate_media(reduced_motion="no-preference")
+            page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+            page.on("request", lambda r: writes.append(r.post_data_json)
+                    if r.method == "POST" and r.url.endswith("/api/ui/preferences") else None)
+            page.on("request", lambda r: reads.append(r.url) if _OLDER in r.url
+                    and parse_qs(urlparse(r.url).query).get("chat_id") == [str(chat_id)] else None)
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+            assert _wait_for(page, lambda: any("main_seen_revision" in r for r in writes))
+            page.locator('#primary-sidebar [data-nav-page="files"]').evaluate("el => el.click()")
+            page.locator("#page-files.active").wait_for(state="attached")
+            page.add_style_tag(content='html[data-layout="docked"] .project-panel.open { transition-duration: 30s; }')
+            dialogue_store.append(data, "chat", {"ts": utc_now_iso(), "chat_id": 1, "direction": "out",
+                                  "type": "main_notice", "text": notice}, feed=True, also_feed=[chat_id],
+                                  appearances=[f"room:{chat_id}"], shown_in=[chat_id], room_revisions=True)
+            revision = get_project(data, pid)["visible_revision"]
+            _emit_ws_frame(page, {"type": "projects_changed"})
+            row = page.locator(f'.nav-project-row[data-project-id="{pid}"]')
+            _unread(row).wait_for(state="attached")
+            assert page.evaluate("() => document.documentElement.dataset.layout === 'docked' && matchMedia('(pointer: coarse)').matches")
+            row.evaluate("el => el.click()")
+            message = page.locator(f"{PANEL} [data-room-revisions][data-row-address]", has_text=notice)
+            message.wait_for(state="attached")
+            address = message.get_attribute("data-row-address")
+            revisions = json.loads(message.get_attribute("data-room-revisions"))
+            assert address and revisions[str(chat_id)] == revision and revisions["1"] > 0
+            page.wait_for_function("""() => {
+                const panel = document.getElementById('project-panel');
+                const slide = panel.getAnimations().find(a => a.transitionProperty === 'transform');
+                if (!panel.classList.contains('open') || !slide) return false;
+                slide.pause(); slide.currentTime = 0; window.__heldProjectSlide = slide;
+                return true;
+            }""")
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            box = page.locator(PANEL).evaluate(_SHOWN, notice)
+            assert _on_screen(box), ("the vertical reading band has the message", box)
+            assert page.locator("#project-panel").evaluate("el => el.getBoundingClientRect().left >= innerWidth - 1")
+
+            def credits():
+                return (any(pid in (r.get("project_seen_revision") or {}) for r in writes),
+                        any(address in r.get("shared_read", []) for r in writes))
+
+            assert credits() == (False, False), ("still out of view", writes)
+            before = list(reads)
+            assert before, "the Project has its covering history read"
+            page.evaluate("() => window.__heldProjectSlide.finish()")
+            assert _wait_for(page, lambda: credits() == (True, True)), ("arrival reoffers both credits", writes)
+
+            def saved():
+                prefs = page.request.get(f"{url}/api/ui/preferences").json()
+                return (prefs["project_seen_revision"].get(pid) == revision and prefs["main_seen_revision"] < revisions["1"]
+                        and prefs["read_ahead_revisions"].get("1") == [[revisions["1"], revisions["1"]]])
+
+            assert _wait_for(page, saved), "the shared credit is durable without advancing Main's cursor"
+            assert reads == before, ("neither credit repeats the already-covered history read", reads)
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize("opening, engine", [("start", "chromium"), ("files", "chromium"), ("files-phone", "webkit"),
@@ -616,7 +712,21 @@ def test_an_unread_main_opens_on_the_reply_its_cards_buried(direct_server_with_d
                 if opening == "project-closed":
                     page.locator("#project-panel-close").evaluate("el => el.click()")
                 else:
+                    if phone:
+                        page.evaluate(_HOLD_MAIN_COVER)
                     go("chat")
+                    if phone:
+                        page.wait_for_function("""text => {
+                            const room = document.querySelector('#page-chat.active');
+                            const cover = room?.querySelector(':scope > .shell-cover');
+                            const feed = room?.querySelector('#chat-messages');
+                            return cover && getComputedStyle(cover).opacity === '1' && !feed.closest('[inert]')
+                                && document.hasFocus() && feed.textContent.includes(text);
+                        }""", arg=MAIN_REPLY)
+                        page.evaluate(_SETTLE_RESTORE_FRAMES)
+                        assert page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)["onScreen"]
+                        assert news not in writes, ("the feed is still behind an opaque cover", writes)
+                        page.evaluate("() => window.__heldMainCover.cancel()")
             facts["read"] = _wait_for(page, lambda: news in writes, attempts=200)
             page.evaluate(_SETTLE_RESTORE_FRAMES)
             facts["shown"] = page.locator("#chat-messages").evaluate(_MAIN_SHOWN, MAIN_REPLY)

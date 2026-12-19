@@ -21,7 +21,7 @@ import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
 import { createTextBubbles } from './chat_text_bubble.js';
 import { endLetters, letterRow } from './peer_letter_card.js';
 import { noticeLine } from './host_notice_text.js';
-import { createCatchUp, createHeldAdmission, createLookAway } from './room_retire.js';
+import { createCatchUp, createHeldAdmission, createLookAway, createRoomHistoryReturn } from './room_retire.js';
 import { createChatPreview, createRoomProfileLifecycle } from './chat_preview.js';
 import { createUnconfirmedSends } from './chat_attachments.js';
 import { createOwnerSendReceipts } from './chat_send_receipts.js';
@@ -179,13 +179,7 @@ import {
     resayLiveCard,
 } from './chat_activity.js';
 
-
-
-
-export function initChat(ctx) {
-    // Back-compat main-chat entry: one full-page instance bound to chat 1.
-    return createChatInstance(ctx);
-}
+export { createChatInstance as initChat };
 
 const taskKey = (value) => String(value || '').trim();
 
@@ -198,7 +192,7 @@ export function createChatInstance({
     // defers its first hydration to it (bounded by an unconditional deadline).
     isProjectOpening = null,
     onHistoryRetry = null,
-    onReadingLatest, revealQuotedSource,
+    onReadingLatest, revealQuotedSource, isReadExposed = () => true,
 }) {
     const container = mountEl || document.getElementById('content');
     const chatSessionId = getOrCreateChatSessionId(sessionStorage, globalThis.crypto);
@@ -212,7 +206,7 @@ export function createChatInstance({
         getPreview: () => preview, reconcileSavedSends, kept: () => unconfirmed,
         onPreviewShown: () => { updateMessagesPadding(); reading.followAfterLayout(true); },
     });
-    const { storeKey, foreignProfile, fetchHistory, awaitInitialHydration, waitForHydrationWindow } = roomProfile;
+    const { storeKey, foreignProfile, fetchHistory, awaitInitialHydration } = roomProfile;
 
     const page = document.createElement('div');
     page.id = asPanel ? `panel-${idPrefix}` : 'page-chat';
@@ -263,8 +257,6 @@ export function createChatInstance({
     const wsDisposers = [];
     const onWs = (event, fn) => wsDisposers.push(ws.on(event, fn));
     const wsUp = () => ws.isConnected?.() !== false;
-    let wsHasConnectedOnce = false, closedSinceOpen = false, wsSeen = wsUp();
-    const unopened = () => !wsSeen && ws.previouslyConnected?.() === false;
     const replies = createChatReplies({ chatId, feed: messagesDiv, input, composerArea: inputArea, key: storeKey('ouro_chat_reply'),
         reading: () => reading, onDomWrite: withStableViewport, history: () => historyReveal,
         navigate: revealQuotedSource, present: () => !destroyed && isInstanceVisible(), onDraftChange: () => composer?.invalidateDraft() });
@@ -342,8 +334,8 @@ export function createChatInstance({
     // A room leaving the screen or away (room_retire.js): not shown, not read; `outageAway`: the sends a disconnect doubted.
     let leaving = false;
     let visit = 0, historyReadAbort = null, outageAway = null;
-    const isInstanceVisible = () =>
-        !leaving && Boolean(messagesDiv) && messagesDiv.offsetParent !== null && !document.hidden;
+    const roomVisit = () => { const at = visit; return () => !destroyed && !leaving && at === visit; };
+    const isInstanceVisible = () => !leaving && Boolean(messagesDiv) && messagesDiv.offsetParent !== null && !document.hidden;
     // Read for its owner: shown, and the window focused (one beside another app's shows what comes, read by no one yet).
     const attended = () => isInstanceVisible() && document.hasFocus?.() !== false;
     const isProtected = (node) => historyNodeIsProtected(node, messagesDiv);
@@ -355,12 +347,12 @@ export function createChatInstance({
         surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel, feed: messagesDiv });
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
-    const reread = () => void refreshHeaderControlState();
-    const held = createHeldAdmission({ feed: messagesDiv, chatId, thread: m => isMyThread(m),
-        showsQuestion: chatDecision.showsQuestion, routingSend,
+    const held = createHeldAdmission({ feed: messagesDiv, chatId, thread: m => isMyThread(m), stored: durableChatMediaUrl, census: refreshHeaderControlState,
+        showsQuestion: chatDecision.showsQuestion, routingSend, foreign: foreignProfile, outcome: (m, user) => ownerSends.outcome(m, user),
         row: (m, seen) => portals.rememberHeldBinding(m, seen),
         log: (m, seen) => m.data.type === 'owner_continue_admitted' ? portals.keepsContinue(m.data, seen)
             : isMain && m.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(m.data.task_id)) || isMyLogThread(m) });
+    const { reread } = held;
     const modelWaits = createModelWaitController({
         chatId,
         getRecord: (id, create = true) => (create ? getLiveCardRecord(id) : liveCardRecords.get(id)),
@@ -440,6 +432,10 @@ export function createChatInstance({
     }
     // A stored row's ts is its creation, not its receipt.
     const settleChildFrom = (id, d) => withStableViewport(() => routeSubagentTerminalToCard(id, { ...d, task_id: id, ts: d.updated_at || d.ts }, true));
+    function readManagedChild(id, record, take) {
+        managedTaskDetailReads.add(id);
+        readCardDetail(record).then(take).catch(() => {}).finally(() => managedTaskDetailReads.delete(id));
+    }
     // A terminal root reads each open descendant once; only proven child terminality changes its state (#300).
     function settleTerminalRootChildren(rootId) {
         for (const [childId, info] of subagentChildParents) {
@@ -447,10 +443,9 @@ export function createChatInstance({
             settleTerminalRootChildren(childId);
             const record = liveCardRecords.get(childId);
             if (!record || record.finished || record.managedDetail?.current() || managedTaskDetailReads.has(childId)) continue;
-            managedTaskDetailReads.add(childId);
-            readCardDetail(record).then((detail) => {
+            readManagedChild(childId, record, detail => {
                 if (!destroyed && !leaving && isTerminalTaskDetail(detail)) settleChildFrom(childId, detail);
-            }).catch(() => {}).finally(() => managedTaskDetailReads.delete(childId));
+            });
         }
     }
     // Root census rows omit children; complete work membership can admit their own result read before the root ends.
@@ -478,9 +473,8 @@ export function createChatInstance({
             // until actual recovery or terminal evidence, not just absence.
             record.projectHoldQueued = false;
             const observation = record.childDetailRead = { updates };
-            managedTaskDetailReads.add(childId);
-            readCardDetail(record).then((detail) => {
-                if (destroyed || ws.isConnected?.() === false || !workState.complete
+            readManagedChild(childId, record, detail => {
+                if (destroyed || !wsUp() || !workState.complete
                         || liveCardRecords.get(childId) !== record || record.finished
                         || workState.members.has(childId) || record.updates !== updates
                         || record.childDetailRead !== observation) return;
@@ -488,7 +482,7 @@ export function createChatInstance({
                     observation.missing = true;
                     withStableViewport(() => settleMissingTaskRecord(record));
                 } else if (isTerminalTaskDetail(detail)) settleChildFrom(childId, detail);
-            }).catch(() => {}).finally(() => managedTaskDetailReads.delete(childId));
+            });
         }
     }
     let activeLiveGroupId = '';
@@ -501,6 +495,10 @@ export function createChatInstance({
     // as a hidden feed reads as at its end).
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
         () => ({ chatId, sessionId: chatSessionId, localOwnerRow: ownerSends.local }));
+    const roomReturn = createRoomHistoryReturn({ ws, connected: wsUp, isHidden: () => document.hidden, catchUp,
+        profile: roomProfile, visit: roomVisit, inFlight: () => historySyncPromise,
+        read: args => historyPager.read(args), whenIdle: () => historyPager.whenIdle() });
+    const { unopened, canRead: canReadLive } = roomReturn;
     let pendingRestartNotice = '';
     try {
         pendingRestartNotice = restartNoticeText(new URL(window.location.href).searchParams.get('_ouro_reason') || '');
@@ -608,11 +606,11 @@ export function createChatInstance({
     }
 
     // A page-wide state read taken after this room's own change, coalesced behind one in flight (app.js polls). Hidden, it
-    // waits to be shown (`handleVisibility`).
-    async function refreshHeaderControlState(openEvent) {
+    // waits to be shown (`present`).
+    async function refreshHeaderControlState(openEvent, showEvent) {
         if (destroyed || leaving) return;
-        if (document.hidden) { await (shownAgain ||= new Promise(resolve => { showAgain = resolve; })); if (destroyed || leaving) return; }
-        const request = await stateSnapshots.gate(true, openEvent);
+        if (document.hidden) { await looks.whenShown(); if (destroyed || leaving) return; }
+        const request = await stateSnapshots.gate(true, openEvent, showEvent);
         if (request) await readStateSnapshot(stateSnapshots, request);
     }
 
@@ -622,7 +620,8 @@ export function createChatInstance({
     const { captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor, serializeTimelineAnchor, anchorOwnersReady } =
         createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop });
     // Far rows skipped once laid out (style.css); a restyle may change every row's size at once, and the reading owner
-    // places the passage again.
+    // places the passage again. Main away keeps its feed laid out (style.css), so its rows keep their sleep (`suspend`);
+    // a Project put away is hidden, and its rows are laid out anew on its return.
     let rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
@@ -645,7 +644,9 @@ export function createChatInstance({
     function withRemoteActivity(mutate) {
         _remoteActivityDepth += 1;
         try {
-            return withStableViewport(mutate, { remoteContent: true });
+            const changed = withStableViewport(mutate, { remoteContent: true });
+            if (historyUpdating() && changed) noteHistoryActivity();
+            return changed;
         } finally {
             _remoteActivityDepth -= 1;
         }
@@ -669,7 +670,7 @@ export function createChatInstance({
         appendTimelineItem,
         patchLastTimelineItem,
         patchTimelineItemAt,
-        oweTimeline, drawOwedTimelines, releaseTimeline, bindHeldTimelines,
+        oweTimeline, drawOwedTimelines, releaseTimeline, bindHeldTimelines, replayTimelines,
     } = createLiveCardTimelineRenderer({
         withStableViewport, buildTimelineItemHtml, isReplayActive, measureTimelinePin, retainedRanges: () => self?.keptRanges,
     });
@@ -1438,28 +1439,32 @@ export function createChatInstance({
         });
     }
 
-    // Only the selected room keeps frames while hidden, mounted or back so too. Shown, it paints them; an open they gave
-    // reads what was missed, else one quiet whole read follows, on focus too: a window left visible drew what came, but
-    // a delta would miss older rows corrected meanwhile.
-    let shownAgain = null, showAgain = null;
-    const looks = createLookAway({ look: () => chatDecision.look(), back: returnHistory });
-    const holdHidden = () => document.hidden && ws.hold?.(held.admits, msg => heldReceipt(msg)); holdHidden();
-    const shown = () => { const resume = showAgain; shownAgain = showAgain = null; resume?.(); };
-    const handleVisibility = () => {
-        if (leaving) return;
-        if (document.hidden) { looks.hide(); reading.land(() => 0, reading.arriving); historyResyncScheduler.cancel(); return void holdHidden(); }
-        shown();
+    let returned = false, cardHide = 0;
+    function captureCardVisit() {
+        const at = visit, hide = cardHide, socket = ws.ws;
+        return () => at === visit && hide === cardHide && socket === ws.ws && canRefreshRoom() && wsUp() && !foreignProfile();
+    }
+    const looks = createLookAway({ look: () => { chatDecision.look(); readReceipt.attentionChanged(); }, back: () => {
+        roomReturn.back(); historyResyncScheduler.cancel();
+    } });
+    const offerExposedRead = () => readReceipt.note({ discrete: true });
+    const holdHidden = () => document.hidden && ws.hold?.(held.admits, held.receipt); holdHidden();
+    const present = (showEvent) => {
+        const back = returned; returned = false;
+        looks.wake();
         reading.shown();
-        const opened = ws.release?.();
-        if (held.owed()) reread();
+        const opened = held.replay(() => withHistoryRoomUpdate(() => chatMedia.replayCards(captureCardVisit(),
+            () => ws.release?.(back && (!lastHistorySyncSucceeded || catchUp.owed), draw => replayTimelines(draw, noteHistoryActivity)),
+            { refresh: isMain && back })), back, showEvent);
+        if (back && !opened && canReadLive()) void roomProfile.refreshPreferences();
+        reviewHydrator.resume();
         historyControls.showNotice();
         looks.show(opened);  // after the kept frames: theirs was the look that ended
-        if (!reading.pending) requestAnimationFrame(() => !destroyed && attended() && readReceipt.note({ discrete: true }));
+        if (!reading.pending) requestAnimationFrame(() => !destroyed && attended() && offerExposedRead());
     };
-    document.addEventListener('visibilitychange', handleVisibility);
-    const handleFocus = (e) => leaving || (e?.type !== 'focus' ? looks.blur(document)
-        : (looks.focus(document), readReceipt.note({ discrete: true })));
-    window.addEventListener?.('focus', handleFocus); window.addEventListener?.('blur', handleFocus);
+    const unwatch = looks.watch(document, window, { left: () => leaving, shown: present,
+        hidden: () => { cardHide += 1; reading.land(() => 0, reading.arriving); historyResyncScheduler.cancel(); holdHidden(); },
+        focused: offerExposedRead });
 
     function discloseLine(record, key, open = true) {
         const keys = record.expandedLineKeys;
@@ -1518,22 +1523,16 @@ export function createChatInstance({
         }
     }
 
-    // A hidden window asks for none: shown again, it reads the whole newest page once (`handleVisibility`).
+    // A hidden window asks for none: shown again, it reads the whole newest page once (`present`).
     function scheduleHistorySync(reason, tags = {}) {
         if (destroyed || leaving || document.hidden) return;
         historyResyncScheduler.schedule(liveCardBound.isArmed(), { reason, ...tags });
     }
 
-    function returnHistory(opened) {
-        if (opened || !(historyLoaded || historySyncPromise) || !wsUp()) return;
-        historyResyncScheduler.cancel();
-        void historyPager.read({ reason: 'resume', whole: true, current: () => !closedSinceOpen && wsUp() && !document.hidden });
-    }
-
     const historyResyncScheduler = createHistoryResyncScheduler({
         isReplayActive,
         // Re-arm if the joined sync fetched its window before the arm.
-        run: tags => historyPager.read({ ...tags, current: () => !closedSinceOpen && wsUp() && !document.hidden }).catch(() => {}).then(() => {
+        run: tags => historyPager.read({ ...tags, current: canReadLive }).catch(() => {}).then(() => {
             if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
         }),
     });
@@ -2413,13 +2412,17 @@ export function createChatInstance({
     const newestFacts = { delivered: id => retainedHistoryIds().has(id), nodes: id => historyNodes(id),
         viewport: messagesDiv, header: pageHeader, composer: inputArea };
     const canRefreshRoom = () => !destroyed && isInstanceVisible() && !page.hidden;
+    const readExposed = () => isReadExposed(page);
     const sharedRead = createSharedReadTracker({ chatId, feed: messagesDiv, band,
-        shown: () => !destroyed && !page.hidden && attended() });
+        shown: () => !destroyed && !page.hidden && attended() && readExposed() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
     const readReceipt = createProjectReadReceipt({ onNote: sharedRead.sample, isConnected: wsUp, isUnopened: unopened,
+        isExposed: readExposed, isAttended: attended, isCoverageCurrent: () => lastHistorySyncSucceeded && !catchUp.owed,
         read: async (fresh, whole, why, current) => {
-            await (!fresh && (catchUp.wait || !catchUp.owed && roomProfile.initialHydration)
-                || historyPager.read({ whole, ...RECEIPT, ...why, current, decision: 'latest_unknown' }));
+            const pending = !fresh && (catchUp.wait || !catchUp.owed && roomProfile.initialHydration)
+                || historyPager.read({ whole, ...RECEIPT, ...why, current, decision: 'latest_unknown' });
+            if (fresh && isMain) catchUp.noteUnread(pending);
+            await pending;
             return lastHistorySyncSucceeded && !catchUp.owed;
         },
         isVisible: canRefreshRoom, isShown: () => canRefreshRoom() && !archive?.active,
@@ -2492,7 +2495,7 @@ export function createChatInstance({
     function updateScrollButton() {
         if (!scrollBottomBtn) return;
         _hasNewActivity &&= !reading.nearBottom(ACTUAL_BOTTOM_TOLERANCE_PX);
-        const busy = reading.returning;
+        const busy = reading.returning || catchUp.unreadPending;
         const retry = historyWindow?.failed || catchUp.retry && !historyWindow?.waiting;
         const visible = Boolean(isInstanceVisible() && (busy || retry || !reading.nearBottom() || (!reading.stick && historyWindow?.gaps)));
         paintLatestButton(scrollBottomBtn, scrollActivityDot, { visible, busy, retry, newActivity: _hasNewActivity });
@@ -2503,8 +2506,8 @@ export function createChatInstance({
     }
     async function showLatest({ arrive = false, reason = 'navigate' } = {}) {
         if (reading.returning && reading.arriving === null && !arrive) { reading.followAfterLayout(); return; }
-        const at = visit, claim = reading.claim(arrive === true);
-        const current = () => !destroyed && at === visit && claim();
+        const here = roomVisit(), claim = reading.claim(arrive === true);
+        const current = () => here() && claim();
         historyPager.toPresent();
         cardRowAnchors.toPresent();
         const needed = !presentHeld();
@@ -2521,7 +2524,8 @@ export function createChatInstance({
             const shared = catchUp.wait || historySyncPromise || !historyLoaded && opening.then(awaitInitialHydration);
             await shared;
             await catchUp.settled(current);
-            if (!current() || !wsUp() && !unopened() || shared && !lastHistorySyncSucceeded) return;
+            if (!current() || !wsUp() && !unopened()) return;
+            if (shared && (!lastHistorySyncSucceeded || reason === 'resume' && catchUp.retry)) return;
             if (!presentHeld() && (await historyPager.latest(current, { reason })).status !== 'applied') return;
             await catchUp.settled(current);  // a reconnect during that read still owes feedback
             if (current() && !catchUp.owed && arrive) follow();
@@ -2530,6 +2534,7 @@ export function createChatInstance({
     scrollBottomBtn?.addEventListener('click', showLatest);
     // Return as left: older reading or following.
     function resume(arrive = false) {
+        if (arrive) catchUp.noteUnread(catchUp.reading);
         if ((reading.target || reading).stick === false) {
             _hasNewActivity ||= arrive; reading.position(); updateScrollButton(); return;
         }
@@ -2611,7 +2616,8 @@ export function createChatInstance({
     const syncComposerReserve = () => updateMessagesPadding();
     inputArea?.addEventListener('ouro:composer-reserve', syncComposerReserve);
     installChatResizeObservers();
-    const unwatchEdges = watchRoomEdges(window, () => placeRoomEdges(pageHeader, inputArea), () => refreshLatestLabels(scrollBottomBtn), scheduleReflow);
+    // Away, the edges wait: back, the observers' first reports place them (`reflowViewport`).
+    const unwatchEdges = watchRoomEdges(window, () => !leaving && placeRoomEdges(pageHeader, inputArea), () => refreshLatestLabels(scrollBottomBtn), scheduleReflow);
 
     // Open Project room's feed holds the keys (app.js focusProjectRoom), focus drawn as two corners
     // (style.css): a pointer in panel quiets them; any key restores them (Back to reading from the
@@ -3018,15 +3024,13 @@ export function createChatInstance({
         // `Sending...` only when that read answers: room steps from Sending... to server's word.
         const cmid = String(msg.client_message_id || '');
         if (!cmid) return;
-        void refreshHeaderControlState().then(() => {
+        reread(undefined, () => {
             if (pendingSubmissions.delete(cmid)) syncChatStatus();
         });
     });
 
     const isMyThread = msg => chatThreadAccepts(msg, isMain, chatId, state.projectChatIds);
     const isMyLogThread = msg => chatLogThreadAccepts(msg, isMain, chatId, state.projectChatIds);
-
-    const heldReceipt = msg => !foreignProfile() && isMyThread(msg) && ownerSends.outcome(msg, msg.role === 'user');
 
     onWs('chat', (msg) => {
         if (foreignProfile()) return;  // live frames of another profile never render (#3294)
@@ -3207,44 +3211,29 @@ export function createChatInstance({
         messagesRoot: () => messagesDiv,
         deliverContentMutation: withRemoteActivity,
         onQuestionFrame: reread,
+        captureCardVisit,
     });
 
     onWs('open', (msg) => {
-        const openedVisit = visit, readOnOpen = catchUp.newestRequest;
-        // A return across a close it heard (shown or away) is a reconnect.
-        const reason = msg?.resumed && !closedSinceOpen ? 'resume' : 'reconnect';
-        closedSinceOpen = false;
-        // The socket's previouslyConnected covers newly mounted Projects too;
-        // per-instance state is only the fallback for legacy open events.
-        const isReconnect = typeof msg?.previouslyConnected === 'boolean'
-            ? msg.previouslyConnected
-            : wsHasConnectedOnce;
+        const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
         // A body polled during a real outage may predate the restart.
-        if (isReconnect && reason === 'reconnect') hostStart.forget();
+        if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);
-        refreshHeaderControlState(msg); chatDecision.look(true);
+        reread(msg); chatDecision.look(true);
         syncChatStatus();
         // Main owes a changed-code notice even if away at first open; a Project mounted later owes none.
-        if (isReconnect && !wsHasConnectedOnce && !isMain) pendingRestartNotice = '';
+        if (reconnect && first && !isMain) pendingRestartNotice = '';
         const restartNotice = pendingRestartNotice;
-        wsHasConnectedOnce = wsSeen = true;
         updateMessagesPadding();
-        const settled = () => {
-            if (destroyed || openedVisit !== visit) return;  // left meanwhile: a return opens again
-            catchUp.end(read);
+        void flight.then(() => {
+            if (!current()) return;
             if (restartNotice && pendingRestartNotice === restartNotice) {
                 pendingRestartNotice = '';
                 addMessage(restartNotice, 'system', false, null, false, { ephemeral: true, systemType: 'reconnect',
                     reply: { notice: { code: 'reconnect', template: restartNotice } } });
             }
             clearReloadParams();
-        };
-        const read = roomProfile.openHistory(() => (openedVisit !== visit || closedSinceOpen || !wsUp() ? false
-            : reason === 'resume' && catchUp.newestRequest > readOnOpen ? historySyncPromise || historyPager.whenIdle()
-            : isReconnect ? historyPager.read({ fromReconnect: true, whole: true, reason, current: () => catchUp.reading === read })
-                : waitForHydrationWindow().then(awaitInitialHydration)))
-            .then(settled, settled);
-        if (isReconnect) catchUp.begin(() => !destroyed && openedVisit === visit, read, undefined, reason === 'reconnect');
+        });
     });
 
     // A disconnect: written sends not yet saved say so and the room shows the outage; away, which sends it doubts is
@@ -3253,8 +3242,7 @@ export function createChatInstance({
         chatDecision.look(true);
         mainWaiting?.setConnected(false);
         modelWaits.roomSnapshot(null);
-        if (!unopened()) {
-            closedSinceOpen = true; catchUp.cancel(undefined, true);
+        if (roomReturn.disconnected()) {
             historyReadAbort?.abort(); historyPager.cancelArrivals();
         }
         historyResyncScheduler.cancel();
@@ -3316,48 +3304,49 @@ export function createChatInstance({
         captureReading: () => reading.capture(),
         showHistoryNotice: () => { if (!destroyed) historyControls.showNotice(); },
         refreshHistory: readReceipt.refresh,
+        offerExposedRead, readExposed,
         revealQuestion,
         revealSource: replies.reveal,
         drawsSource: replies.draws,
-        forJump: () => catchUp.forJump(reading),
+        forJump: () => leaving ? null : catchUp.forJump(reading, historySyncPromise || !historyLoaded && opening, roomVisit()),
         search: replies.search,
         cancelHistoryPaint: readReceipt.cancel,
         // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
         hydrateStateSnapshot,
-        // True once a history snapshot has actually been fetched and painted;
-        // app.js uses it to decide whether a reopen needs a forced repaint.
         hasPaintedHistory: () => historyLoaded && lastHistorySyncSucceeded,
-        // That, or this browser's saved text of the room (chat_preview.js): the docked panel comes in with either.
+        // A docked panel can open on saved text; only a canonical read earns credit.
         hasPaintedWords: () => (historyLoaded && lastHistorySyncSucceeded) || preview.shown(),
         archiveOpen: () => archive?.active,
-        // Unsendable state (staged Files, an upload in flight, an unsaved send and its Send again): room_retire.js keeps
-        // such a room even when its project goes away.
+        // An unfinished send or draft keeps the room even if its project goes away (room_retire.js).
         hasPendingWork: () => composer.hasPendingWork() || unconfirmed.count > 0,
         // Another place covers the room: a reader or file dialog its card opened closes, its place is kept; `pause`
         // (another place replaces it) also pauses what plays. Staged files stay.
         closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause);
             historyControls.hideNotice(); taskMaps.closeLists(); },
-        // Away keeps the place, pausing paint and reads (room_retire.js).
+        // Away keeps the place, pausing paint and reads (room_retire.js); Main also keeps what it would draw (`back`).
+        keeps: isMain ? held : null,
+        back: (showEvent) => { if (isMain && ws.holding) { returned = true; if (!document.hidden) present(showEvent); } },
         leave: () => {
             if (leaving) return;
             sharedRead.flush();
             modelWaits.roomSnapshot(null);
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
-            catchUp.cancel();  // its return reads, and says so, anew
-            // Left in an outage (down after the page's socket opened), it will not hear the reconnect that forgets a
-            // readiness polled meanwhile. Before the first open there is none: that open keeps the boot read.
+            roomReturn.left(isMain);
+            // Leaving during an outage can miss the readiness reset. Keep the boot read before the first open.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
-            roomWork?.leave(); keepPlace(); leaving = true; shown(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
+            roomWork?.leave(); keepPlace(); leaving = true; looks.wake(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
             readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
-            rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
+            if (isMain) rowSleep.suspend(); else rowSleep.destroy();
+            chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
             reading.suspend();
         },
         stay: () => {
             if (!leaving || destroyed) return;
             leaving = false;
-            rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
+            if (isMain) rowSleep.resume(); else rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
             installChatResizeObservers();
-            reviewHydrator.resume(); drawOwedTimelines();
+            if (!ws.holding) reviewHydrator.resume();  // otherwise after release in present()
+            drawOwedTimelines();
             if (outageAway) { const doubted = outageAway; outageAway = null; showOutage(doubted); }
             else if ((ws.socket ?? ws).isConnected?.() === false) retranslateStatus(); // no open to repaint
             roomProfile.stayed();  // an opening's saved text owed since paints at once (chat_preview.js)
@@ -3397,8 +3386,7 @@ export function createChatInstance({
             chatDecision.destroy();
             modelWaits.destroy();
             mainWaiting?.destroy();
-            looks.reset(); document.removeEventListener('visibilitychange', handleVisibility); window.removeEventListener?.('focus', handleFocus);
-            window.removeEventListener?.('blur', handleFocus); shown();
+            unwatch(); looks.wake();
             header?.destroy();
             focusPanel?.removeEventListener('pointerdown', quietFocus);
             focusPanel?.removeEventListener('keydown', showFocus);

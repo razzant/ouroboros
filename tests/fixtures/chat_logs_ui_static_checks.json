@@ -895,15 +895,15 @@
   },
   {
     "id": "test_history_replay_resyncs_after_reconnect",
-    "path": "web/modules/chat.js",
-    "kind": "contains",
-    "value": "const isReconnect = typeof msg?.previouslyConnected === 'boolean'"
+    "path": "web/modules/room_retire.js",
+    "kind": "regex",
+    "value": "function createRoomHistoryReturn\\b.*?typeof \\w+\\?\\.previouslyConnected\\s*===\\s*'boolean'"
   },
   {
     "id": "test_history_replay_resyncs_after_reconnect",
-    "path": "web/modules/chat.js",
-    "kind": "contains",
-    "value": "isReconnect ? historyPager.read({ fromReconnect: true, whole: true,"
+    "path": "web/modules/room_retire.js",
+    "kind": "regex",
+    "value": "function createRoomHistoryReturn\\b.*?\\bread\\(\\{[^}]*fromReconnect:\\s*\\w+\\s*===\\s*'reconnect',\\s*whole:\\s*true\\b"
   },
   {
     "id": "test_history_replay_resyncs_after_reconnect",

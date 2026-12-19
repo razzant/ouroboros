@@ -1157,6 +1157,7 @@ export function createChatMedia({
         buildQuizCard,
         applyQuizStateFrame,
         messagesRoot,
+        captureCardVisit,
         deliverContentMutation = (mutate) => mutate(),
         // A live question or its lifecycle changed what waits for the owner: the caller re-reads the state.
         onQuestionFrame = () => {},
@@ -1218,10 +1219,10 @@ export function createChatMedia({
             rememberBubble(bubble, keys);
             return insertMessageNode(bubble) !== false;
         }
-        function appendCardMessage(msg) {
+        function appendCardMessage(msg, current) {
             const keys = keysFor(msg, `card:${msg.card?.card_id || ''}`);
             if (alreadyRendered(msg, keys)) return false;
-            const bubble = cards.buildCard(msg);
+            const bubble = cards.buildCard(msg, current);
             if (!bubble) return false;
             rememberBubble(bubble, keys);
             return insertMessageNode(bubble) !== false;
@@ -1232,7 +1233,7 @@ export function createChatMedia({
             card: appendCardMessage, photo: appendMediaBubble, video: appendMediaBubble };
         function appendDelivery(msg, requestedAt) {
             const append = Object.hasOwn(replayed, msg?.msg_type || '') ? replayed[msg.msg_type] : null;
-            if (append) append(msg, requestedAt);
+            append?.(msg, append === appendQuizMessage ? requestedAt : undefined);
             return Boolean(append);
         }
         // Media frames carry no activity identity: hide the dots row but keep
@@ -1248,11 +1249,11 @@ export function createChatMedia({
         onWs('links', deliver(appendLinksMessage));
         const question = deliver(appendQuizMessage);
         onWs('quiz', (msg) => { question(msg); if (isMyThread(msg)) onQuestionFrame(msg); });
-        onWs('card', deliver(appendCardMessage));
+        onWs('card', deliver((msg) => appendCardMessage(msg, captureCardVisit?.())));
         // A shown card changed (a new body or a recorded press): the existing row only, no unread bump.
-        onWs('card_state', (msg) => deliverContentMutation(() => cards.applyCardState(msg)));
-        onWs('extension_lifecycle', cards.lifecycle);
-        onWs('open', cards.reconnect);
+        onWs('card_state', (msg) => deliverContentMutation(() => cards.applyCardState(msg, captureCardVisit)));
+        onWs('extension_lifecycle', msg => cards.lifecycle(msg, captureCardVisit));
+        onWs('open', () => cards.reconnect(captureCardVisit));
         onWs('message', cards.relay);
         if (applyQuizStateFrame && messagesRoot) {
             // Lifecycle updates address an EXISTING card by quiz_id — no
@@ -1275,6 +1276,7 @@ export function createChatMedia({
         attachCopyControl,
         mountAttachments,
         wireDeliveries,
+        replayCards: cards.replayCards,
         reset,
         release,
         closeTransient,

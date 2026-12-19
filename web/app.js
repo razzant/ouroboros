@@ -47,7 +47,7 @@ import { createRoomHeader, panicButtonHtml } from './modules/chat_header.js';
 import { bindKeyboardViewport } from './modules/keyboard_viewport.js';
 import { isCoarsePointer, isStackLayout, measurePinnedBars, onLayoutChange, roomCoversMain } from './modules/layout.js';
 import { createLayerStack } from './modules/layers.js';
-import { afterMotion, reducedMotion } from './modules/motion.js';
+import { afterMotion } from './modules/motion.js';
 import { createShellMotion } from './modules/shell_motion.js';
 import { createRoomRetirement, roomSocket } from './modules/room_retire.js';
 import { initPagePlaces } from './modules/page_places.js';
@@ -120,9 +120,10 @@ leave: () => rooms.rememberSelection(shownRoom()) });
 bindPageBack({ layers, currentHeader: () => navState.activeProjectId
     ? document.querySelector('.project-panel-bar') : document.querySelector(`#page-${state.activePage} > .app-page-header`) });
 const primarySidebar = document.getElementById('primary-sidebar');
-// The phone shell's motion between places (shell_motion.js): presentation only.
+// The shell's motion and exposure (shell_motion.js): presentation only.
 const shellMotion = createShellMotion({ content: document.getElementById('content'),
-    isStack: () => isStackLayout() });
+    isStack: () => isStackLayout(),
+    projectRoom: (id) => (rooms.retiring.get(id) || projectInstances.get(id))?.page });
 // The places come from the one registry (pages.js): Main into the pinned head, the tools into the rail beside the
 // Projects (owner 24.11), and the version row into the column's own one-line foot after the Projects list (owner
 // 25.11): the version never wraps the rail's glyphs. Nothing below looks a row up before this.
@@ -203,8 +204,6 @@ let focusedProjectRow = null;
 document.addEventListener('focusin', (event) => {
     focusedProjectRow = event.target.closest?.('[data-nav-project-id]') ? event.target : null;
 });
-// The place the last navigation sync showed: the room a handover leaves (shell_motion.js).
-let lastScene = { page: 'chat', project: null };
 // The running exit of a closed Project's panel: every sync during it waits for this one motion; an open, or a new layout
 // (its own motion), voids it, and a voided exit puts nothing away.
 let panelExit = null;
@@ -273,6 +272,15 @@ function mainUnreadCount() {
 // messages count on its row and in ☰'s dot (DESIGN "Shell"), where the owner sees them from the Project.
 function mainOnScreen() {
     return state.activePage === 'chat' && !navState.activeProjectId;
+}
+
+// Selection commits before the drawer, inert layer and arriving room finish moving. A feed may load underneath;
+// only its exposure can earn read credit. Main beside a non-covering Project still shows.
+function isReadExposed(page) {
+    if (state.activePage !== 'chat' || !page.isConnected || page.hidden || page.closest('[inert], [data-leaving]')) return false;
+    if (navState.mobileDrawerOpen || shellMotion.coversReading()) return false;
+    if (page !== mainChat?.page) return page === shownRoom()?.page && shellMotion.panelExposed(projectPanel);
+    return projectPanel?.hidden !== false || !roomCoversMain();
 }
 
 function updateUnreadBadge() {
@@ -379,7 +387,9 @@ async function acknowledgeMainAfterPaint() {
         try { paint = await mainChat.refreshHistory({ revision }); } catch (err) {
             console.error('Main history paint failed:', err);
         }
-        if (paint?.read && Number(paint.revision) === revision && mainOnScreen()) await markMainViewed(revision);
+        if (paint?.read && Number(paint.revision) === revision && mainOnScreen() && mainChat.readExposed?.() !== false) {
+            await markMainViewed(revision);
+        }
     })().finally(() => { if (mainPaintRequest?.promise === promise) mainPaintRequest = null; });
     mainPaintRequest = { revision, promise };
     return promise;
@@ -397,35 +407,13 @@ function syncDrawerScrim(painted, settled) {
     });
 }
 
-// What a place picked in the open drawer hands over inside the room card (shell_motion.js): the leaving and arriving
-// rooms (a page, the Project panel, a Project room in it) and what of it takes the breath.
-function handoverBetween(from, to) {
-    const room = (scene, other) => (scene.project
-        ? (other.project ? (rooms.retiring.get(scene.project) || projectInstances.get(scene.project))?.page : projectPanel)
-        : document.getElementById(`page-${scene.page}`));
-    const arriving = room(to, from);
-    const breathe = arriving === projectPanel ? [...projectPanel.children].filter((el) => !el.classList.contains('room-veil')) : [arriving];
-    return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
-}
-
-function syncNavigationState() {
+function syncNavigationState(resample = false) {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
     const activeProjectId = navState.activeProjectId;
     syncMainLifetime();
     const drawerOpen = Boolean(navState.mobileDrawerOpen);
-    // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
     const scene = { page: state.activePage, project: activeProjectId || null };
-    const handingOver = document.body.classList.contains('nav-drawer-open') && !drawerOpen && isStackLayout()
-        && (scene.page !== lastScene.page || scene.project !== lastScene.project);
-    if (handingOver) {
-        if (activeProjectId && projectPanel) {
-            projectPanel.hidden = false;
-            projectPanel.classList.add('open');
-            void projectPanel.offsetWidth;
-        }
-        shellMotion.handover(handoverBetween(lastScene, scene));
-    }
-    lastScene = scene;
+    const exposureChanged = shellMotion.syncScene(scene, drawerOpen, projectPanel);
     document.body.classList.toggle('nav-drawer-open', drawerOpen);
     // Main and its Project layers share the chat page. Page overlays sit outside either room's DOM.
     document.body.classList.toggle('chat-page-active', scene.page === 'chat');
@@ -463,8 +451,9 @@ function syncNavigationState() {
             if (projectPanelBackdrop) projectPanelBackdrop.hidden = false;
             // A frame later the scrim shows, if the Project is still the one open (a close in between keeps it clear).
             requestAnimationFrame(() => navState.activeProjectId === activeProjectId && projectPanelBackdrop?.classList.add('open'));
-            arrived = arrivePanel(activeProjectId, performance.now());
+            arrived = shellMotion.arrivePanel(projectPanel, activeProjectId, () => projectInstances.get(activeProjectId)?.hasPaintedWords?.());
         } else if (!projectPanel.hidden) {
+            shellMotion.cancelArrival();
             // The panel leaves with its room in it and is hidden once its own motion has run (motion.js): docked it
             // slides home, on a phone or with reduced motion it fades. A sync during the exit waits for that same
             // motion: a wait armed again on a property that has already ended would run out its whole duration.
@@ -516,6 +505,10 @@ function syncNavigationState() {
         rooms.restoreSelection(selected);
         room?.showHistoryNotice?.();
     });
+    if (exposureChanged || leaving || resample) shellMotion.afterExposure([settled, exit, arrived], () => {
+        const room = shownRoom();
+        if (room?.readExposed?.()) room.offerExposedRead?.();
+    });
     // Last: the list's pin group and an open row menu settle, and a closed Project's focus finds its place.
     projectsNav.markPinGroup();
     if (shownProjectId && !activeProjectId) focusAfterProjectClosed(shownProjectId, focused);
@@ -541,28 +534,6 @@ function focusAfterProjectClosed(closedId, focused) {
     if (home && !home.closest('[inert]')) home.focus({ preventScroll: true });
 }
 
-// Docked, the panel comes in from the window's edge with its room in it (owner 20.10, Q2 A): it starts once the room
-// has painted (its saved text too, chat_preview.js), or at a slow read's bound, when it comes in with its loading row
-// (a read seen to take seconds). Its promise is the panel's arrival (its motion's end, at once when it was already in):
-// a room that covers Main makes it inert only then.
-const PANEL_ARRIVAL_BOUND_MS = 300;
-let panelArrival = Promise.resolve();  // the running arrival's end: a sync again mid-slide waits for the same one
-function arrivePanel(pid, since) {
-    return new Promise((resolve) => {
-        const step = () => requestAnimationFrame(() => {
-            if (navState.activeProjectId !== pid) { resolve(); return; }
-            if (projectPanel.classList.contains('open')) { panelArrival.then(() => resolve()); return; }
-            const waits = !isStackLayout() && !reducedMotion() && !projectInstances.get(pid)?.hasPaintedWords?.();
-            if (waits && performance.now() - since < PANEL_ARRIVAL_BOUND_MS) { step(); return; }
-            projectPanel.classList.add('open');
-            const property = reducedMotion() ? 'opacity' : 'transform';
-            panelArrival = afterMotion(projectPanel, { property }).done;
-            panelArrival.then(() => resolve());
-        });
-        step();
-    });
-}
-
 // Keys scroll what is being read: an opened Project focuses its room's feed (out of the tab order; the panel only until
 // the room mounts), so End, PageDown and the arrows move the messages (#1998). Whether that focus shows is set by the
 // opening (openProjectPanel's `pointer`) and then by the room itself (chat.js, its focus corners).
@@ -578,7 +549,7 @@ onLayoutChange((layout) => {
     if (layout === 'docked') navState.mobileDrawerOpen = false;
     shellMotion.cancel();
     panelExit = null;  // a leaving panel now runs the new layout's motion: the exit waits for that one
-    syncNavigationState();
+    syncNavigationState(true);
 });
 
 // A page pressed in the sidebar. A section with levels pressed while it is shown (`pressedAgain`: Settings, and
@@ -671,6 +642,7 @@ const ctx = {
     ws,
     state,
     showPage,
+    isReadExposed,
     onReadingLatest: () => void acknowledgeMainAfterPaint(),
     openSettings, openExtensions,
     openDashboardTab,
@@ -770,23 +742,23 @@ const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: c
 
 // Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
 // changes neither: Main shown in it stays live (chat.js reconciles it quietly once shown), Main away waits to be shown.
-function syncMainLifetime(how = 'return') {
+function syncMainLifetime(how = 'return', showEvent) {
     if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
-        rooms.restore(mainChat);
+        rooms.restore(mainChat, showEvent);
         enterMain(how, false);
     }
 }
-document.addEventListener('visibilitychange', () => {
-    syncMainLifetime('window');
+document.addEventListener('visibilitychange', (event) => {
+    syncMainLifetime('window', event);
     if (document.hidden) return;
     // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden.
     rooms.restore(projectInstances.get(navState.activeProjectId));
     // Back on screen the live selection is the rooms' own; a copy kept for a room away would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
     rooms.forgetShownSelections([mainChat], { keepCovered: true });
-    // Hidden, the page reads no state; shown again it reads once.
-    refreshProjectsNav(true);
+    // Share this show's read with any room that replayed state-changing frames.
+    refreshProjectsNav(true, event);
 });
 
 let projectNavigationGeneration = 0;
@@ -1097,6 +1069,8 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
             && navState.activeProjectId === project.id
             && projectInstances.get(project.id) === inst
             && !inst.page.hidden
+            && !globalThis.document?.hidden && globalThis.document?.hasFocus?.() !== false
+            && inst.readExposed?.() !== false
             // A destroyed instance's page reports hidden===false but is detached;
             // a late paint must never ACK a revision nobody saw (GPT#15).
             && inst.page.isConnected
@@ -1420,8 +1394,8 @@ document.getElementById('nav-projects-add')?.addEventListener('click', async (ev
 // socket open) force one, coalesced behind an in-flight read; the boot prefetch
 // and the periodic poll join whatever page-wide read is in flight. Every read
 // settles within its lifetime, so the boot's socket connect never waits forever.
-async function refreshProjectsNav(force = true) {
-    const request = await stateSnapshots.gate(force);
+async function refreshProjectsNav(force = true, showEvent) {
+    const request = await stateSnapshots.gate(force, undefined, showEvent);
     if (request) await readStateSnapshot(stateSnapshots, request);
 }
 

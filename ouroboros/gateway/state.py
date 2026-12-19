@@ -825,26 +825,26 @@ def _owner_inputs(row):
 
 
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
-                         queue_nowait=False, authors=None, folder_waits=None):
-    """Copy process-owned census inputs before resolving their bindings or loading their stores."""
+                         queue_deadline=None, authors=None, folder_waits=None):
+    """Copy census inputs. A deadline selects the history capture order with a bounded Q wait."""
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
     from supervisor.owner_pause_control import warm_paused_member
 
     direct_rows = direct_turns
-    if not queue_nowait:  # ordinary in-server census keeps its existing read order
+    if queue_deadline is None:  # ordinary in-server census keeps its existing read order
         direct_rows = direct_turns if direct_turns is not None else _direct_turns_snapshot_safe(availability=availability)
         presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
                                                       listed={row.get("activity_id") for row in direct_rows})
     lane_rows = []
     lock = queue_mod._queue_lock
-    if queue_nowait and not lock.acquire(blocking=False):
-        raise RuntimeError("live activity inputs unavailable for the history reader")
+    if queue_deadline is not None and not lock.acquire(**queue_mod.queue_read_options(queue_deadline)):
+        raise queue_mod.QueueReadTimeout("live activity inputs unavailable for the history reader")
     try:
-        with nullcontext() if queue_nowait else lock:
+        with lock if queue_deadline is None else nullcontext():
             from supervisor.queue_publication import note_lane_waits
 
-            if queue_nowait and direct_rows is None:
+            if queue_deadline is not None and direct_rows is None:
                 from supervisor.conversation_lane import lane_turn_rows
 
                 lane_rows = lane_turn_rows(queue_held=True)
@@ -875,9 +875,9 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
         _gap(availability)
         pending_rows, fence_rows, running_rows = [], {}, []
     finally:
-        if queue_nowait:
+        if queue_deadline is not None:
             lock.release()
-    if queue_nowait:  # direct handles and Presence may consult their stores; Q is already released
+    if queue_deadline is not None:  # direct handles and Presence may consult their stores; Q is already released
         if direct_rows is None:
             direct_rows = _direct_turns_snapshot_safe(availability=availability, lane_rows=lane_rows)
         presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
