@@ -26,7 +26,8 @@ from ouroboros.answer_facts import (
 from ouroboros.chat_references import _same_selection as _same_selection, accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, REPLY_ADDRESS, REPLY_FACTS,
-                                                  WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, reply_context)
+                                                  WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, reply_context,
+                                                  unconfirmed_words)
 from ouroboros.store import StoreError
 from ouroboros.owner_source import (
     conflicting_living_card_alias, exact_twin_mail_kind, held_twin, list_safety_reading, original_owner_ts, safety_addressed_reading,
@@ -512,7 +513,7 @@ def _dated_directives(ctx: Any, *, unconfirmed=None):
         unconfirmed = unconfirmed_place_rows(_place_evidence(ctx, held), root)
     reference, by_digest = _door_ref(ctx), {}
     for index, item in enumerate(getattr(ctx, "_owner_directives", None) or []):
-        if not isinstance(item, dict) or item.get("source") not in OWNER_SOURCES or item.get("row_sha256") in unconfirmed:
+        if not isinstance(item, dict) or item.get("source") not in OWNER_SOURCES or unconfirmed_words(item, unconfirmed):
             continue
         if _opening(item, origin_ref, first=index == 0):
             yield {**item, **_opening_identity(ctx)}, str(origin_ref.get("ts") or ""), reference, item["source"] == "initial_user"
@@ -596,7 +597,7 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
         held = _with_named_place_opening(held, root, origin, snapshot)
     unconfirmed = unconfirmed_place_rows(held, root)
     owner = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)
-             and row.get("source") in OWNER_SOURCES and row.get("row_sha256") not in unconfirmed]
+             and row.get("source") in OWNER_SOURCES and not unconfirmed_words(row, unconfirmed)]
     _forget_place_kinds(owner, held)
     # The run's own door row is the first it recorded itself; a door row carried into it is carried words.
     door = next((row for row in owner if row.get("source") == "initial_user" and not row.get("carried")), None)
@@ -824,7 +825,7 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False, un
     raw = holder.get(FIELD)
     rows = []
     for item in raw if isinstance(raw, list) else ():
-        if not isinstance(item, Mapping) or item.get("row_sha256") in unconfirmed:
+        if not isinstance(item, Mapping) or unconfirmed_words(item, unconfirmed):
             continue
         row = _row(item.get("text"), source=item.get("source"), carrier=str(item.get("carrier") or ""),
                    task_id=item.get("task_id"), ts=item.get("ts"), ref=item.get("ref"), author=item.get("author"),
@@ -1114,7 +1115,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
 
     def add(row: Mapping[str, Any], *, field_answer=None) -> Dict[str, Any]:
         nonlocal cite_row
-        if row.get("row_sha256") in unconfirmed:
+        if unconfirmed_words(row, unconfirmed):
             row = place_mail_context(row)
         row = unrecorded_entry_input(row)
         target = _mapping(row.get("reply_to"))
@@ -1145,7 +1146,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
         if not target and (body := bodies.get(_reply_body_key(row.get(REPLY_ADDRESS)))):
             target = {"address": body["ref"], "author": body.get("author") or "", "text": body["text"]}
         add({"source": row["source"], "content": row["text"], "msg_id": row["ref"], **came,
-             **{key: row[key] for key in ("row_sha256", "mail_kind", *WORD_CLOCK_FIELDS) if row.get(key)},
+             **{key: row[key] for key in ("row_sha256", COPY_EVENT, "mail_kind", *WORD_CLOCK_FIELDS) if row.get(key)},
              **accepted_answer_stamp(row, retained=True),
              **({"ts": when} if (when := stamp_when(row)) else {}), **({"reply_to": target} if target else {})}, field_answer=fact)
     prior_cite = kept.get(f"row-sha256:{cites}")
@@ -1497,7 +1498,7 @@ def task_owner_projection(drive_root: Any, task_id: str, *, task=None, include_m
         absent = _absent_marker(basis) if not rows and not held else ""
     # Attribution is a fresh projection, not a reason to switch carriers or reinterpret stored answer limits.
     if unconfirmed:
-        rows = [row for row in rows if row.get("row_sha256") not in unconfirmed]
+        rows = [row for row in rows if not unconfirmed_words(row, unconfirmed)]
     return _deduped([row if row["carrier"].startswith("went to ") else with_answer_limits(row, limits)
                      for row in rows + held]), "" if rows or held else absent, None if incomplete else limits
 

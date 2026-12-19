@@ -38,7 +38,7 @@ from ouroboros.answer_facts import (
 from ouroboros.api_continuation import accepted_api_opening, valid_api, valid_occasion
 from ouroboros.chat_uploads import answer_evidence, stored_refs
 from ouroboros.delegated_owner_projection import (COPY_EVENT, COPY_WORDS, continuation_line, copy_facts, copy_fields,
-                                                 finish_spans, remember_span, with_cited_events)
+                                                 finish_spans, remember_span, unconfirmed_words, with_cited_events)
 from ouroboros.owner_quiz import late_answer_owner_text, secret_outcome_block
 from ouroboros.owner_source import (DELIVERED_KEYS, carded, continued_card_reply, exact_twin_mail_kind, legacy_form_receipt_check,
                                     legacy_form_variant, same_opening, selected_quiz_opening, start_answer, start_answer_source, start_citations)
@@ -1200,7 +1200,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
                "source": original.get("input_source", "origin_message")}
     for row in [opening, *(start.get("answers") or []), *(sources.get("later") or [])]:
         if (isinstance(row, dict) and (str(row.get("content") or "").strip() or row.get("attachments"))
-                and row.get("row_sha256") not in sources.get("unconfirmed_place_rows", ())):
+                and not unconfirmed_words(row, sources.get("unconfirmed_place_rows", ()))):
             row = unrecorded_entry_input(row)
             card = continued_card_reply(row)
             source = row.get("source") or "owner_mailbox"
@@ -1407,7 +1407,7 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
     if later:
         kinds = [(row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind"))
                   and (row.get("row_sha256"), row["content"]) not in sources.get("confirmed_place_mail", ()),
-                  row.get("source") == OWNER_CARD_INPUT or closure_notice(row), row.get("row_sha256") in unconfirmed) for row in later]
+                  row.get("source") == OWNER_CARD_INPUT or closure_notice(row), unconfirmed_words(row, unconfirmed)) for row in later]
         has_notice = any(any(kind) for kind in kinds)
         lines += ["", "Later inputs in that task's record (in order):" if has_notice else
                       "Other owner words in that task's record (verbatim, in order):"]

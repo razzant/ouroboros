@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 
 
-COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source
+COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus identity or a Safety source (it only withholds: unconfirmed_words)
 CONTINUE_SPANS = "continuation_objective_word_spans"
 WORK_ORDER_PROJECTION = "work_order_owner_body_projection"
 REPLY_ADDRESS = "reply_address"  # the message a whole-message Reply answers; presentation only, as COPY_EVENT is
@@ -152,6 +152,13 @@ def copy_facts(row, *more, cited=False):
 def _event(row):
     physical, copy = _digest(row.get("row_sha256")), _digest(row.get(COPY_EVENT))
     return "" if physical and copy and physical != copy else physical or copy
+
+
+def unconfirmed_words(row, unconfirmed):
+    """Whether ``row``'s words are an event ``unconfirmed`` names (``owner_words.unconfirmed_place_rows``): its own
+    physical row, else the event a copy without one copies (``COPY_EVENT``). This only withholds authority; the copy
+    never takes that row's identity, quote handle or files from it."""
+    return (row.get("row_sha256") or row.get(COPY_EVENT)) in unconfirmed
 
 
 def _plain(row):
