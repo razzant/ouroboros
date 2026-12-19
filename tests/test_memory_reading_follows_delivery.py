@@ -986,14 +986,20 @@ def test_integrator_and_catalogue_materialize_only_needed_place_seals(tmp_path, 
 
 
 @pytest.mark.parametrize("where", ["main", "project"])
-def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, monkeypatch, where):
+@pytest.mark.parametrize("heads", [False, True], ids=["full", "heads"])
+def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, monkeypatch, where, heads):
     """A Place report retains local joins; identical owner answers never cause a repeat reread in Main."""
     from ouroboros import memory_inventory as inventory, memory_view as mv
+    from ouroboros import memory_sealing
+    from ouroboros.chronicle_heads import HeadPage
     from ouroboros.chronicle_pages import FactPage
     from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.platform_layer import kernel_file_locks_enforced
     from ouroboros.terminal_projection import _project_row
 
     rooms, _ = _install(tmp_path)
+    if heads and not kernel_file_locks_enforced(ChronicleStore(tmp_path).lock_path):
+        pytest.skip("two-pass capture requires enforced kernel locks")
     chat = 1 if where == "main" else rooms["alpha"]
     place, said, delivered = _thread()
     bulk = [shared.msg(_ts(30), "да" if where == "main" else f"Older unrelated input {n}.",
@@ -1033,14 +1039,30 @@ def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, 
                 author=shared.MIND, covers={"rows": refs, "stream_span": [min(covered), max(covered)]}).ok
     assert inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
 
-    revisited, revisit = set(), FactPage.at_positions
-    monkeypatch.setattr(FactPage, "at_positions", lambda page, wanted: revisited.update(wanted) or revisit(page, wanted))
+    revisited, revisited_heads, hydrated = set(), set(), set()
+    full_at, heads_at = FactPage.at_positions, HeadPage.heads_at
+    read_whole = memory_sealing.read_whole
+    monkeypatch.setattr(FactPage, "at_positions", lambda page, wanted: revisited.update(wanted) or full_at(page, wanted))
+    monkeypatch.setattr(HeadPage, "heads_at", lambda page, wanted: revisited_heads.update(wanted) or heads_at(page, wanted))
+    monkeypatch.setattr(memory_sealing, "read_whole",
+                        lambda store, source, wanted: hydrated.update(wanted) or read_whole(store, source, wanted))
     task = {"id": "other-room", "type": "task", "chat_id": rooms["beta"]}
-    scoped, rendered = _view(tmp_path, task)
+
+    def view(*, heads):
+        snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path), heads=heads)
+        return snapshot, mv.render_room(snapshot)
+
+    scoped, rendered = view(heads=heads)
     expected = {positions[chat_chain.source_row_id(finish)]}
     if where == "project":
         expected.add(positions[chat_chain.source_row_id(old)])
-    assert revisited & set(covered) == expected
+    assert (revisited_heads if heads else revisited) & set(covered) == expected
+    assert not (revisited if heads else revisited_heads)
+    if heads:
+        ordinary_repeat = expected - {positions[chat_chain.source_row_id(finish)]}  # terminal stays whole in the page
+        assert hydrated and hydrated & set(covered) == ordinary_repeat
+    else:
+        assert not hydrated
     assert [_rank(scoped, place, row) for row in (known, unknown)] == [1, 2]
     words = {word["address"]: word for word in _room(scoped, str(chat))["words"]}
     assert words[_addr(local_reply)]["gist"]["address"] == _addr(gist)
@@ -1065,7 +1087,7 @@ def test_a_sealed_place_schedule_report_does_not_reopen_local_history(tmp_path, 
 
     monkeypatch.setattr(inventory, "open_rows_by_room", full_seals)
     revisited.clear()
-    unfiltered, full_text = _view(tmp_path, task)
+    unfiltered, full_text = view(heads=False)
     assert positions[refs[0]] in revisited  # the unfiltered control does read the old ordinary seals again
     assert mv.snapshot_json(scoped) == mv.snapshot_json(unfiltered) and rendered == full_text
     assert _memory_read(ctx, room_id="*") == catalogue

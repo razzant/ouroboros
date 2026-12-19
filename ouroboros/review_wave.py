@@ -184,6 +184,7 @@ class ReviewWave:
         minted: a slot settling at once then finds the complete roster and cannot split the
         wave into two frames. A settled slot or one past its own window is not released."""
         from ouroboros.review_custody import RELEASED_UNRESOLVED, _ACTIVE_LOCK, _RELEASED_WAVES, _wave_key, released_slot_unresolved
+        from ouroboros.review_records import actor_held_before_send
 
         released_ids = set()
         with _ACTIVE_LOCK:
@@ -204,7 +205,7 @@ class ReviewWave:
             for sid in released_ids:
                 roster["slots"].setdefault(sid, "")
                 if plan:
-                    _bind_released_plan_slot(roster, sid, slot_entries[sid].operation_id)
+                    _bind_released_plan_slot(roster, sid, slot_entries[sid].operation_id, worker_released=True)
             if plan:
                 # A fast answer has no released callback; carry its evidence in the same wave, even when
                 # every seat in this continuation's own subset already returned.
@@ -212,7 +213,7 @@ class ReviewWave:
                     sid = slot.slot_id
                     entry = slot_entries.get(sid)
                     actor = returned.get(sid) or (entry.actor if entry is not None and entry.event.is_set() else None)
-                    if actor is not None and actor.operation_state not in {"pending_dispatch", "in_flight"}:
+                    if actor is not None and (actor.operation_state not in {"pending_dispatch", "in_flight"} or actor_held_before_send(actor)):
                         if sid in released_ids:  # the registered worker, not the barrier, will publish this seat
                             continue
                         _bind_released_plan_slot(roster, sid, actor.operation_id)
@@ -221,13 +222,17 @@ class ReviewWave:
         return released_ids
 
 
-def _bind_released_plan_slot(roster, seat_id, operation_id):
-    """Under the release lock, a successor replaces the old operation; same-operation joins keep its outcome."""
+def _bind_released_plan_slot(roster, seat_id, operation_id, *, worker_released=False):
+    """Bind under the release lock. A live worker supersedes a pre-send hold, not a real same-key outcome."""
+    from ouroboros.review_records import actor_held_before_send
+
     operations = roster.setdefault("operations", {})
-    if operations.get(seat_id) != operation_id:
+    actors = roster.get("actors") or {}
+    if operations.get(seat_id) != operation_id or (
+            worker_released and actor_held_before_send(actors.get(seat_id, {}).get("actor"))):
         operations[seat_id] = operation_id
         roster["slots"][seat_id] = ""
-        (roster.get("actors") or {}).pop(seat_id, None)
+        actors.pop(seat_id, None)
 
 
 @contextmanager

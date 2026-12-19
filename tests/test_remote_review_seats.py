@@ -987,7 +987,8 @@ def test_a_result_seat_of_a_changed_project_reads_it_beside_the_exact_copies(hos
     assert sorted(path.name for path in (folder / "inputs").iterdir()) == ["0", "1", "2"]
 
 
-def test_a_writable_result_seat_checks_its_staged_copy_with_the_exact_copies_beside_it(host, tmp_path):
+@pytest.mark.parametrize("access", ["workspace_write", "full"])
+def test_a_writable_result_seat_checks_its_staged_copy_with_the_exact_copies_beside_it(host, tmp_path, access):
     """A writable seat of a result in a Git project checks its staged private copy (``session_checking``) with its
     configured access and mode; the exact copy its brief names travels beside it, bound to its digest. Reserved
     review views in that copy stay here; paged result text instead travels as a pinned input."""
@@ -998,11 +999,20 @@ def test_a_writable_result_seat_checks_its_staged_copy_with_the_exact_copies_bes
     kept.write_bytes(b"# the report\n")
     row = {"path": str(kept), "kind": "input", "type": "file", "root": str(kept.parent),
            "sha256": hashlib.sha256(kept.read_bytes()).hexdigest(), "size": kept.stat().st_size}
-    seat = _remote_seat(host, tmp_path, host_sources={"_host_inputs": [row], "_result_source": {
+    seat = _remote_seat(host, tmp_path, access=access, host_sources={"_host_inputs": [row], "_result_source": {
         "neutral": False, "drive": str(tmp_path / "data"), "store": str(kept.parent), "task_id": "t-seat"}})
     there = host.remote_root / "inv-seat" / "inputs" / "0" / kept.name
-    shape, body = delegated_run_shape(False, "workspace_write"), _sent(host)
+    shape, body = delegated_run_shape(False, access), _sent(host)
     assert (body["access"], body["mode"]) == (shape.access, shape.mode)
+    assert body["execution"]["delegated"] is True
+    assert body["execution"]["workspaceRoot"] == body["scope"]["root"] == str(seat.work)
+    assert body["scope"]["ephemeral"] is True
+    wire = [(c["method"], c["path"], c["query"]) for c in host.state["calls"]
+            if c["path"] == "/v2/trust" or (c["path"] == "/v2/runs" and c["method"] == "POST")]
+    sent = [("POST", "/v2/runs", {})]
+    if access == "full":
+        sent.insert(0, ("GET", "/v2/trust", {"repoRoot": [str(seat.work)]}))
+    assert wire == sent
     assert _git(seat.work, "show", "HEAD:f.txt") == "v1 subject\n" and there.read_bytes() == kept.read_bytes()
     assert (seat.area / ".review-drive" / "t-seat" / f"{_VIEW}.txt").read_bytes() == _DIFF  # held in its copy here,
     assert not (seat.work / ".review-drive").exists()  # never sent: no result brief names it

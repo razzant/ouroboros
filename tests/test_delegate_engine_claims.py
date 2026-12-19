@@ -320,6 +320,71 @@ def test_legacy_credit_retry_uses_only_lookup_after_miss_and_payer_change(tmp_pa
     assert len(transport._rows(tmp_path, custody.STARTED, key)) == 1
 
 
+@pytest.mark.parametrize("settlement_available", [True, False], ids=["sealed", "read-gap"])
+def test_full_temporary_scope_denied_after_issue_closes_only_by_exact_settlement(tmp_path, settlement_available):
+    from ouroboros import owner_pause
+    from ouroboros.delegate_pending import submit_start
+    from ouroboros.task_results import write_task_result
+
+    task, key = "ordinary-owner", "full-start"
+    scope = str(tmp_path / "task_drives" / task / "inputs")
+    reads, create_entries = [], []
+
+    class ScopedEngine(ClaimEngine):
+        def __call__(self, request):
+            if request.url.path == "/v2/handshake":
+                answer = super().__call__(request).json()
+                return httpx.Response(200, json={**answer, "engine": {"version": "6.8.0"}})
+            if request.url.path == "/v2/trust":
+                assert request.method == "GET" and request.url.params["repoRoot"] == scope
+                saved = c_record(tmp_path, key)
+                assert saved[inv.CLAIM]["claim_id"] == CLAIM_ID, "trust must be checked after saving the issued tuple"
+                reads.append(request.method)
+                return httpx.Response(200, json={"entries": [{"repoRoot": scope, "path": "fixture.yaml",
+                    "source": "file", "allowFullAccess": False, "accessDefault": "workspace_write"}]})
+            return super().__call__(request)
+
+    engine = ScopedEngine(tmp_path)
+    write_task_result(tmp_path, task, "running", root_task_id=task, task_attempt=1)
+    if not settlement_available:
+        engine.settle_result = (503, {})
+    source = SimpleNamespace(task_id=task, root_task_id=task, drive_root=tmp_path)
+    body = {"prompt": "Read this temporary scope.", "mode": "agent", "access": "full",
+            "scope": {"kind": "project", "root": scope, "ephemeral": True},
+            "execution": {"delegated": True, "isolation": "live"}}
+    with engine.gateway() as gateway:
+        with claims.ordinary_sender(tmp_path, key, task, claims.opt_in(gateway)) as (sender, fields):
+            assert custody.record_start_requested(tmp_path, task_id=task, root_task_id=task, invocation_id=key,
+                idempotency_key=key, request=body, route="some-route", handshake_store_id=engine.store, **fields)
+
+            def submit():
+                claims.before_create(key, on_create=lambda: create_entries.append(key))
+                return submit_start(source, tmp_path, gateway, key, body, recovering=False, evidence=None,
+                                    held=None, linked={}, workspace="")
+
+            with pytest.raises(ClaudexorUnavailable) as refused:
+                owner_pause.run_operation(source, claims.armed(tmp_path, key, task, submit,
+                                          first=True, required=True, ordinary=sender))
+        assert refused.value.code == "trust_full_access_required" and not refused.value.status_code
+        saved = c_record(tmp_path, key)
+        assert saved[inv.CLAIM_FAILURE] == {"code": "trust_full_access_required"}
+        assert engine.settle_requests == [(key, None)] and reads == ["GET"]
+        assert engine.claim_requests == [BASE + "/runs", f"{BASE}/{CLAIM_ID}/settle"]
+        assert not create_entries and not engine.creates and not engine.commands and not engine.lookups
+        if not settlement_available:
+            assert saved["state"] == "pending" and saved[inv.CLAIM_RETURNED] is True
+            assert refused.value.engine_claim == "unknown" and not getattr(refused.value, "claim_resolution", None)
+            engine.settle_result = None
+            held, decision = claims.settle_saved(tmp_path, gateway, {**saved, "invocation_id": key})
+            assert held is None and decision["reason"] == "trust_full_access_required"
+            assert decision["claim_resolution"]["cost_kind"] == "unknown"
+            assert reads == ["GET"] and engine.settle_requests == [(key, None), (key, None)]
+        else:
+            assert refused.value.engine_claim == "refused" and refused.value.claim_resolution["cost_kind"] == "unknown"
+        assert c_record(tmp_path, key)["state"] == "failed_definite" and engine.pending[key]["sealed"]
+        assert not create_entries and not engine.creates and not transport._rows(tmp_path, custody.STARTED, key)
+
+
 _PERSISTENT_WORDS = "Use Persistent for this run."
 _PERSISTENT_START = {"requested": "persistent", "submitted": "persistent", "origin": "owner_words",
                      "basis": {"source": "initial_user", "msg_id": "msg claimed-opt-in"}}
@@ -2460,6 +2525,61 @@ def test_review_claim_immediate_acceptance_requires_local_binding(tmp_path, monk
         assert started["source"] == "review_substrate" and started["daemon_store_id"] == engine.store
         assert started["window_started_at"] == c_record(tmp_path, key)["requested_at"]
         assert c_record(tmp_path, key)["state"] == "started" and state == {}
+
+
+def test_first_full_review_does_not_create_after_its_window_ends_during_trust(tmp_path, monkeypatch):
+    from ouroboros import execution_domain
+    from ouroboros.owner_pause import episode_armed, review_episode
+    from ouroboros.review_checking import freeze_checking_source
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.review_session_preparation import review_first_start_window
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.task_results import write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    task, clock, trust_reads = "review-owner", [100.0], []
+    root = tmp_path / "task_drives" / task / "subject"
+    root.mkdir(parents=True)
+    (root / "README.md").write_text("A frozen review subject.", encoding="utf-8")
+
+    class FullReviewEngine(ClaimEngine):
+        def __call__(self, request):
+            path = request.url.path
+            if path == "/v2/handshake":
+                answer = super().__call__(request).json()
+                return httpx.Response(200, json={**answer, "engine": {"version": "6.8.0"}})
+            if path == "/v2/agent-capabilities":
+                return httpx.Response(200, json={"harnesses": [{"id": "some-route", "enabled": True, "status": "ok",
+                    "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]})
+            if path == "/v2/trust":
+                assert request.method == "GET" and request.url.params["repoRoot"] == str(root)
+                trust_reads.append(bool(self.pending))
+                if self.pending:
+                    [key] = self.pending
+                    record = c_record(tmp_path, key)
+                    assert record[inv.CLAIM] and record["request"]["access"] == "full"
+                    assert record["request"]["maxSeconds"] == 20 and "creditApproval" not in record["request"]
+                    clock[0] += 20  # the successful, post-issue GET uses the remainder of the original slot
+                return httpx.Response(200, json={"entries": [{"repoRoot": str(root), "path": "fixture.yaml",
+                    "source": "default", "allowFullAccess": False, "accessDefault": "workspace_write"}]})
+            return super().__call__(request)
+
+    write_task_result(tmp_path, task, "running", root_task_id=task, task_attempt=1)
+    engine, state = FullReviewEngine(tmp_path), {}
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_kw: ({}, engine.gateway()))
+    invocation = SessionInvocation(task, "scope_review", "seat", 20, operation_id="review-op", retry_state=state,
+                                   access="full", checking_source=freeze_checking_source(root, data_root=tmp_path),
+                                   session_route=DelegationRoute("some-route"))
+    with (usage_scope(UsageScope(drive_root=tmp_path, task_id=task, root_task_id=task)),
+          review_episode(task) as episode, review_first_start_window(20.0, 100.0, lambda: clock[0]),
+          pytest.raises(ReviewRouteUnavailable) as refused):
+        run_delegated_review_session(prompt="Review the frozen subject", root=str(root),
+                                     custody_drive=tmp_path, invocation=invocation)
+    assert trust_reads == [False, True]
+    assert refused.value.code == "deadline_exhausted" and not episode_armed(episode)
+    assert not engine.creates and not engine.commands and not engine.settle_requests
+    [key] = engine.pending
+    assert key == state["pending_invocation_id"] and c_record(tmp_path, key)[inv.CLAIM_RETURNED] is True
 
 
 def test_review_claim_rejoins_with_its_measured_remote_body(tmp_path, monkeypatch):

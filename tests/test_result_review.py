@@ -411,6 +411,48 @@ def test_a_required_root_result_is_reviewed_through_a_real_session_seat(tmp_path
     assert len(starts) == 1 and all(body["outputSchema"]["required"] == ["findings"] for body in starts), starts
 
 
+@pytest.mark.parametrize("denied", [False, True], ids=["absent", "denied"])
+def test_a_full_seat_only_reads_the_trust_of_its_tasks_own_result_folder(tmp_path, monkeypatch, fake_route, denied):
+    """A result with no workspace change is reviewed in its task's own folder of retained results in the data root
+    (``task_results/artifacts/<task>/source_handles/tool_results``). A full seat runs delegated in its own checking
+    area, so where the engine's scoped trust answer names its source that folder is only read: with no record the seat
+    starts; a denial written since refuses it before any start. No other folder (the data root, the owner's own
+    folder) is read or granted."""
+    import pathlib
+
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.tools.review_result import result_review_at_delivery
+
+    ctx = _floor_ctx(tmp_path, monkeypatch)
+    _produced_answer_protocol(monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(pool_seat(
+        "independent", "fake-review=fake-small", kind="agent_session", access="full")))
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
+    trust, init = [], FakeGateway.__init__
+
+    def scoped(root, temporary=False):
+        trust.append((root, temporary))
+        if denied:
+            raise ClaudexorUnavailable("trust_full_access_required", "Full access is disabled", status_code=403)
+        return {"allowFullAccess": True}
+
+    def source_naming(self, *args, **kwargs):  # the engine floor whose scoped trust answer names its source
+        init(self, *args, **kwargs)
+        self.engine_version, self.trust_source_named, self.ensure_full_access = "5.1.0", True, scoped
+
+    monkeypatch.setattr(FakeGateway, "__init__", source_naming)
+    result_review_at_delivery(ctx, "FINAL ANSWER: 2", {"tool_calls": []}, [].append)
+    results = pathlib.Path(ctx.drive_root, "task_results", "artifacts", ctx.task_id, "source_handles", "tool_results")
+    starts = [body for gateway in FakeGateway.instances for body in gateway.start_requests]
+    assert trust and set(trust) == {(str(results), True)}, trust
+    if denied:
+        assert not starts
+    else:
+        [body] = starts
+        assert len(trust) == 1 and body["scope"]["root"] == str(results) and body["access"] == "full"
+        assert body["execution"]["delegated"] is True and body["execution"]["workspaceRoot"] != str(results)
+
+
 def test_required_hands_back_a_seats_failed_preparation_beside_a_pass_once(tmp_path, monkeypatch):
     """#5353: the session seat's start could not prepare its scratch (DELEGATED_ADMISSION §2). The Required handback
     of a PASS names that seat's gap in the receipts' words, once; the received outcome is not handed back again."""

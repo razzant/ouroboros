@@ -527,12 +527,21 @@ def test_the_terminal_index_is_created_on_tail_replacement_only(tmp_path, monkey
             connection.set_trace_callback(traced.append)
             return connection
 
+        clears, execute = [], chronicle_store.store._StoreConnection.execute
+
+        def observe_clear(connection, sql, *args):
+            if sql == "DELETE FROM tail_rows":
+                clears.append({op[1] for op in execute(connection, "EXPLAIN " + sql)})
+            return execute(connection, sql, *args)
+
         monkeypatch.setattr(sqlite3, "connect", observe)
+        monkeypatch.setattr(chronicle_store.store._StoreConnection, "execute", observe_clear)
         row = before[1][0]
         state = {**before[0], "source": {**SOURCE, "meta": 16}, "upper": row[1] + 1, "anchor": row[1:3]}
         assert store.extend_tail(before[0], [row], state, replace=True)
         phases = [sql for sql in traced if sql.startswith(("DELETE FROM tail_rows", "CREATE INDEX IF NOT EXISTS tail_terminal"))]
         assert len(phases) == 2 and phases[0] == "DELETE FROM tail_rows"
+        assert len(clears) == 1 and "Clear" in clears[0] and "Delete" not in clears[0]
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='tail_terminal'").fetchone() == (1,)
         assert db.execute("PRAGMA user_version").fetchone() == version
         assert store.tail_facts(state["source"]) == (state, [row])
@@ -1013,18 +1022,32 @@ def test_native_page_does_not_retire_a_partial_legacy_backfill(tmp_path, monkeyp
 def test_older_writer_and_reset_cannot_reuse_a_page_projection(tmp_path, monkeypatch):
     import sqlite3
 
+    from ouroboros.chronicle_heads import HEADS_SCHEMA
     from ouroboros.chronicle_records import PAGE_VIEW_SCHEMA, store_page_view
 
     store, view = ChronicleStore(tmp_path), ChronicleViewReader(tmp_path)
     first = _page(store, "ref-first", at=0)
     with monkeypatch.context() as old:
-        # Keep the installed triggers in the DB, but let the previous body write/replay with its own schema and DML.
-        old.setattr(chronicle_store, "_SCHEMA", chronicle_store._SCHEMA.removesuffix(PAGE_VIEW_SCHEMA))
+        # Keep the installed projection and heads in the DB, but let the writer from before either write, replay
+        # and reset with its own statements: its schema carried neither suffix, and its reset cleared the tail
+        # rows without managing heads or the projection.
+        older_schema = chronicle_store._SCHEMA.removesuffix(PAGE_VIEW_SCHEMA + HEADS_SCHEMA)
+        older_reset = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; DELETE FROM folded; "
+                       "DELETE FROM tail_rows; DELETE FROM told; DELETE FROM held_by; DELETE FROM sqlite_sequence WHERE name='records'; "
+                       "PRAGMA user_version=5;")
+        assert older_schema != chronicle_store._SCHEMA  # the probe simulates the older writer, not the current one
+        assert "page_view" not in older_schema and "tail_heads" not in older_schema + older_reset
+        old.setattr(chronicle_store, "_SCHEMA", older_schema)
+        old.setattr(chronicle_store, "_RESET", older_reset)
         old.setattr(chronicle_store, "PAGE_VIEW_RESET", "")
         old.setattr(chronicle_store, "store_page_view", lambda *_a: None)
         old.setattr(chronicle_store, "backfill_page_views", lambda *_a: None)
         second = _page(store, "ref-second", at=1, author=LIGHT)
         second_exact = store.get(second)
+        with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+            # The preexisting projection and heads outlive the older writer, which adds no projection of its own.
+            assert db.execute("SELECT count(*) FROM page_view").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='tail_heads'").fetchone()[0] == 1
         with capture(tmp_path, tail="none", compact_pages=True):
             assert "rows" not in view.get(first)["covers"] and view.get(second) == second_exact
             assert store.get(first)["covers"]["rows"] == ["ref-first"]
@@ -1279,20 +1302,52 @@ def _frozen_facts(value):
     return _Frozen({key: _frozen_facts(item) for key, item in value.items()}) if isinstance(value, dict) else value
 
 
-def test_a_capture_s_tail_facts_are_its_readers_own_and_no_reader_changes_them(root, monkeypatch):
+@pytest.mark.parametrize("heads", [False, True], ids=["full", "heads"])
+def test_a_capture_s_tail_facts_are_its_readers_own_and_no_reader_changes_them(root, monkeypatch, heads):
     """A capture holds the stored tail facts once; a read copies each row (``tail_facts`` hands it out) and shares
     what it holds: with every list and dict in them refusing change, a real view is drawn as the plain facts draw it,
     and a stored ``source_keys`` becomes tuples on a copy."""
+    from ouroboros import memory_sealing
+    from ouroboros.chronicle_heads import HeadPage
+    from ouroboros.chronicle_pages import FactPage
+    from ouroboros.platform_layer import kernel_file_locks_enforced
+
     assert memory_inventory.fill_tail(root, lambda: False)["state"] == "done"
     store = ChronicleStore(root)
+    if heads and not kernel_file_locks_enforced(store.lock_path):
+        pytest.skip("two-pass capture requires enforced kernel locks")
     assert any("source_keys" in fact[4] for fact in store.tail_facts(store.tail_state()["source"])[1])
-    from ouroboros.chronicle_pages import FactPage
 
-    spec, real, terminals = mv.view_spec_for_task(MAIN, root), FactPage.rows, FactPage.terminals
+    spec = mv.view_spec_for_task(MAIN, root)
     mv._STORIES.clear()
-    plain = mv.snapshot_json(mv.capture_memory_view(root, MAIN, spec))
-    monkeypatch.setattr(FactPage, "rows", lambda self: map(_frozen_facts, real(self)))
-    monkeypatch.setattr(FactPage, "terminals", lambda self: _frozen_facts(terminals(self)))
+    plain = mv.snapshot_json(mv.capture_memory_view(root, MAIN, spec, heads=False))
+    scanned, hydrated, snapshots = [], [], []
+    rows, facts, terminals = FactPage.rows, HeadPage.facts, FactPage.terminals
+    read_whole, read_snapshot = memory_sealing.read_whole, chronicle_store._read_snapshot
+
+    def freeze_rows(reader):
+        def observe(page):
+            for row in reader(page):
+                scanned.append(len(row))
+                yield _frozen_facts(row)
+        return observe
+
+    def freeze_whole(*args):
+        found = read_whole(*args)
+        hydrated.extend(found.values())
+        return _frozen_facts(found)
+
+    def observe_capture(*args, **kwargs):
+        snapshots.append(1)
+        return read_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(chronicle_store, "_read_snapshot", observe_capture)
+    monkeypatch.setattr(FactPage, "rows", freeze_rows(rows))
+    monkeypatch.setattr(FactPage, "terminals", lambda page: _frozen_facts(terminals(page)))
+    monkeypatch.setattr(HeadPage, "facts", freeze_rows(facts))
+    monkeypatch.setattr(memory_sealing, "read_whole", freeze_whole)
     mv._STORIES.clear()
-    snapshot = mv.capture_memory_view(root, MAIN, spec)
+    snapshot = mv.capture_memory_view(root, MAIN, spec, heads=heads)
+    assert snapshots == [1] and scanned and (5 in scanned) == heads
+    assert any("source_keys" in row[4] for row in hydrated) == heads
     assert mv.render_story(snapshot) and mv.render_room(snapshot) and mv.snapshot_json(snapshot) == plain

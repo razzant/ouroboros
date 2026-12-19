@@ -1029,13 +1029,13 @@ def open_review_checkout_gap(ctx, root, attempt, invocation):
 
 def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: Dict[str, Any], token: str,
                                        *, subject_error: str = "", attach_only: bool = False,
-                                       decision_attempt: Any = None, usage_ctx: Any = None) -> tuple[bool, Any]:
-    """Observe the exact recorded invocation, never handing off a start.
+                                       decision_attempt: Any = None, usage_ctx: Any = None,
+                                       decide_plan_claim: bool = False) -> tuple[str, Any]:
+    """Reconcile the exact recorded invocation without handing off a start.
 
-    Returns ``(True, None)`` once ``delegate_accepted.recover`` binds an accepted run (``STARTED``) so the caller
-    joins and observes it without a create. A miss keeps the seat open. Only an addressed adviser collection may
-    supply ``decision_attempt``; damage leaves lookup only. Both can bind by the same key; ``service_gap`` comes
-    only from a verified start (``review_recovery_facts``).
+    Returns ``(run_id, None)`` for a corroborated ``STARTED``; otherwise returns the seat's observation.
+    The addressed author may seek a claim decision through adviser collection or a repeated Plan choice.
+    Other reads only observe. Source delivery comes from the verified invocation.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
@@ -1081,7 +1081,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
             custody, root, token, str(request.task_id or ""), str(request.surface or ""),
             slot_id=str(slot.slot_id or ""), operation_id=operation_id, record=current)
         if run_id:
-            return True, None
+            return run_id, None
         if record is not None and record.get("state") == "pending":
             run_request = record.get("request")
             review_recovery_facts(
@@ -1099,27 +1099,29 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
                 if not attach_only:
                     code = REVIEW_START_LOOKUP_ONLY
             addressed = {**record, "invocation_id": token}
-            decide = (claimed and decision_attempt is not None and not subject_error
-                      and record["task_id"] == getattr(usage_ctx, "task_id", None) and not operation_id.startswith(PREFIX))
+            successor = operation_id.startswith(PREFIX)
+            plan_choice = decide_plan_claim and request.surface == "plan_review" and successor
+            decide = (claimed and not subject_error and record["task_id"] == getattr(usage_ctx, "task_id", None)
+                      and (plan_choice or (decision_attempt is not None and not successor)))
 
-            def adviser_check():
+            def decision_check():
                 nonlocal subject_error, code, reason
                 if recorded_live_review_attempt(request, slot, row) is not None:
                     return False
-                if subject_error := open_review_checkout_gap(usage_ctx, root, decision_attempt, record):
+                if not plan_choice and (subject_error := open_review_checkout_gap(usage_ctx, root, decision_attempt, record)):
                     code, reason = "review_subject_unavailable", f"the recorded checkout is unavailable ({subject_error})"
                     return False
                 return _can_decide_review_claim(root, record, usage_ctx)
 
-            held, read = (settle_saved(root, gateway, addressed, decide=decide, adviser_check=adviser_check)
+            held, read = (settle_saved(root, gateway, addressed, decide=decide, adviser_check=decision_check)
                           if claimed else _recover_recorded_review_start(root, gateway, addressed, token))
             lookup = str(read.get("lookup") or "unavailable")
             if held is not None:
-                return True, None
+                return held.run_id, None
             if claimed and read["action"] == "invocation_closed":
                 actor = claim_closure_actor(slot, operation_id, row, words(read), read.get("claim_resolution"),
                                             code=read["reason"], reset_at=read.get("reset_at", ""))
-                return False, join_pending_source_delivery(actor, owned)
+                return "", join_pending_source_delivery(actor, owned)
             if facts := read.get("claim_resolution") or facts:
                 reason = f"{reason}. {words(read)}" if subject_error else words(read)
             if not claimed and read["reason"] in NO_REPLAY:
@@ -1130,7 +1132,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if getattr(exc, "engine_claim", "") in {"refused", "unsent"}:
             actor = claim_closure_actor(slot, operation_id, row, str(exc), getattr(exc, "claim_resolution", None),
                                         code=exc.code, reset_at=getattr(exc, "reset_at", ""))
-            return False, actor
+            return "", actor
     except Exception:
         pass
     finally:
@@ -1146,7 +1148,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         actor.usage.update(engine_claim="accepted" if facts.get("accepted_as") else "unknown", **review_cost_gap(facts))
         actor.failure_details.update(claim_failure_details(actor.usage))
         with_transport_status(actor, None, recorded_failure=current.get(CLAIM_FAILURE))
-    return False, join_pending_source_delivery(actor, owned)
+    return "", join_pending_source_delivery(actor, owned)
 
 
 def observe_recorded_review_start(root, request, slot, row, *, usage_ctx, subject_error="", decision_attempt=None):

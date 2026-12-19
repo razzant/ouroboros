@@ -52,6 +52,7 @@ PLAN_RECORD_VERSION = 3
 _PLAN_RECORD_MAX_BYTES = 1_000_000
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PARTICIPANT_STATUSES = frozenset({"pending", "answered", "unparseable", "failed", "not_dispatched"})
+HELD_BEFORE_SEND = "held_before_send"  # Plan's interpretation of a released worker's pre-send refusal
 LEGACY_ASK_ID = "legacy"
 _DONE_WHEN_KEYS = ("id", "claim", "support", "surface")
 
@@ -389,6 +390,21 @@ def awaits_dispatch(participant: Mapping[str, Any]) -> bool:
         participant.get("operation_id") and participant.get("delegated_run_id"))
 
 
+def unbound_choice(participant: Mapping[str, Any]) -> bool:
+    """Only a successor's missing start receipt, never a gap reading its answer."""
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    return bool(participant.get("superseded_operation_ids") and participant.get("unresolved")
+                and participant.get("pending_invocation_id") and participant.get("failure_code") in {
+                    "provider_outcome_unknown", "accepted_start_unbound", REVIEW_START_LOOKUP_ONLY, QUEUED_WITHOUT_RUN_ID})
+
+
+def recorded_send_hold(participant: Mapping[str, Any]) -> bool:
+    """The last recorded refusal was before submission; this does not observe a later retry's handoff."""
+    return participant.get(HELD_BEFORE_SEND) is True and awaits_dispatch(participant)
+
+
 def unknown_outcome_asks(record: Mapping[str, Any]) -> List[str]:
     """Asks with a seat whose outcome is unknown (pending and unresolved: custody lost, or the
     dispatch lost after the hand-off) — a new ask to them may pay twice."""
@@ -605,6 +621,8 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "room_delivery", "room_read_coverage")},
                                     "request_model": plan_request_model(p),
                                     "awaits_dispatch": awaits_dispatch(p),
+                                    **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}
+                                       if recorded_send_hold(p) else {}),
                                     **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
                                     "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
@@ -902,6 +920,27 @@ def _paged_room(participant: Mapping[str, Any], paged: Any) -> Dict[str, Any]:
     return {}
 
 
+def observes_bound_run(participant: Mapping[str, Any], run_id: Any) -> bool:
+    """A roster snapshot can account for a bound seat only with evidence of that run."""
+    return not (bound := participant.get("delegated_run_id")) or bound == run_id
+
+
+def read_choice_start(root: Any, task_id: str, participant: Mapping[str, Any], *, txn=None) -> Mapping[str, Any]:
+    """Read the exact START of this Plan operation, not a sibling's projection of it."""
+    from ouroboros.delegate_invocation import read
+    from ouroboros.review_dispatch import invocation_mismatch, recorded_invocation_tokens
+
+    tokens = recorded_invocation_tokens(dict(participant))
+    if len(tokens) != 1 or not (operation := participant.get("operation_id")):
+        return {}
+    expected = {"task_id": task_id, "surface": "plan_review", "slot_id": participant.get("seat_id"), "operation_id": operation}
+    if root_task_id := (participant.get("recovery_binding") or {}).get("root_task_id"):
+        expected["root_task_id"] = root_task_id
+    start = read(root, next(iter(tokens)), lambda _root, row: {key: row.get(key) for key in expected},
+                 **({"txn": txn} if txn is not None else {}))
+    return start if start and not invocation_mismatch(start, expected, set()) else {}
+
+
 def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) -> Mapping[str, Any]:
     """Reduce one seat observation the same way in the free reader and under the record lock."""
     if participant.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != str(participant.get("operation_id") or ""):
@@ -914,10 +953,13 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     if facts.get("delivery_only"):
         if not same_operation or participant["status"] != "pending":
             return {}
-        if awaits_dispatch(participant) and facts.get("delegated_run_id"):
-            # Its bound run is this operation's start receipt: the seat stays pending, the start's diagnostic is stale.
-            cleared = {"error": ""} if participant.get("error") else {}
-            return {**room_observation, "delegated_run_id": facts["delegated_run_id"], **cleared}
+        if run := facts.get("delegated_run_id"):
+            if unbound_choice(participant) and not (participant.get("delegated_run_id") or participant.get("settlement_deferred")):
+                return {**room_observation, "delegated_run_id": run, "operation_state": "in_flight",
+                        "late_result_pending": True, "unresolved": False, "error": "", "failure_code": ""}
+            if awaits_dispatch(participant):
+                cleared = {"error": ""} if participant.get("error") else {}
+                return {**room_observation, "delegated_run_id": run, **cleared}
         if awaits_dispatch(participant) and facts.get("error") and participant.get("error") != facts["error"]:
             return {**room_observation, "error": facts["error"]}
         return room_observation
@@ -925,14 +967,24 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         facts = {**facts, **room}
     pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
-        unbound, state = not facts.get("delegated_run_id"), facts.get("operation_state")
-        # An unbound start (also a sibling's replay of its in-flight copy) never unbinds a run or restores its start error.
-        if participant["status"] != "pending" or (unbound and (
-                (state == "pending_dispatch" and participant.get("unresolved"))
-                or (state in {"pending_dispatch", "in_flight"} and participant.get("delegated_run_id")))):
+        from ouroboros.review_seat_outcome import UNREAD_OUTCOME
+
+        observed_run = facts.get("delegated_run_id")
+        held, bound, unresolved = participant.get(HELD_BEFORE_SEND), participant.get("delegated_run_id"), participant.get("unresolved")
+        waiting_echo = not observed_run and (facts.get("operation_state") == "pending_dispatch"
+                        or (facts.get("operation_state") == "in_flight" and not facts.get("failure_code")))
+        had_read_gap = participant.get("failure_code") == UNREAD_OUTCOME
+        read_gap = facts.get("failure_code") == UNREAD_OUTCOME
+        # A gap on this operation can be recorded without replacing its run binding.
+        same_read_gap = pending and read_gap and same_operation
+        if (participant["status"] != "pending" or (bound and not observed_run and not same_read_gap)
+                or (waiting_echo and (unresolved or held)) or (facts.get(HELD_BEFORE_SEND) and (bound or (unresolved and not had_read_gap)))
+                or (read_gap and (held or (unresolved and not had_read_gap)))):
             return room_observation if participant["status"] == "pending" else {}
         if participant.get("settlement_deferred") and not facts.get("settlement_deferred"):
             return room_observation  # delivery alone cannot retract the returned operation
+    if participant.get(HELD_BEFORE_SEND) and facts.get("status") is not None and not facts.get(HELD_BEFORE_SEND):
+        facts = {**facts, HELD_BEFORE_SEND: False}
     if same_operation and facts.get("status") in {"pending", "not_dispatched", "failed"}:
         facts = {**facts, **{key: participant[key] for key in ("http_status", "transport_status")
                             if participant.get(key) and not facts.get(key)}}
@@ -996,7 +1048,7 @@ _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
                       "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred",
-                      "review_turn_id", "review_thread_receipt")
+                      "review_turn_id", "review_thread_receipt", HELD_BEFORE_SEND)
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -1026,7 +1078,8 @@ def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, su
 
 
 def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[str, str],
-                         retry_key: str = "", operations: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
+                         retry_key: str = "", operations: Optional[Mapping[str, str]] = None,
+                         runs: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, Any]]:
     """Claim this ask's one completion frame under the record lock, using ask-time standing.
 
     An adviser-only consultation still announces its own completion. A council with
@@ -1034,15 +1087,27 @@ def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[
     Another dispatch's callback (``retry_key``) claims nothing and writes nothing; neither does a missing ask or
     a claim not taken, so a lost record is never recreated under the lock.
     """
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+
     def accounted(seat: Mapping[str, Any]) -> bool:
         sid, operation = str(seat.get("seat_id") or ""), seat.get("operation_id")
-        # The preceding release can finish before an explicit continuation re-releases its successor.
-        # The recorded producer's unknown outcome still accounts for its own seat, not an answer or $0.
-        if seat.get("unresolved") and (seat.get("operation_state"), seat.get("failure_code")) == ("custody_lost", "provider_outcome_unknown"):
+        if not observes_bound_run(seat, (runs or {}).get(sid)):
+            return False  # the same operation key's unbound outcome cannot account for its accepted run
+        # A sibling callback may carry a snapshot from before the resumed worker was released.
+        # The recorded producer's unknown outcome takes precedence; a missing reader does not.
+        if (not seat.get("delegated_run_id") and seat.get("unresolved") and seat.get("operation_state") == "custody_lost"
+                and seat.get("failure_code") in {"provider_outcome_unknown", QUEUED_WITHOUT_RUN_ID}):
             return True
-        return bool(custody.get(sid)) and (not operation or sid not in (operations or {}) or operations[sid] == operation)
+        state = custody.get(sid)
+        if not state or state == HELD_BEFORE_SEND:
+            return False
+        # An exact released outcome can supersede the same key's recorded hold before its Plan link lands.
+        exact = (operations or {}).get(sid)
+        return (not seat.get(HELD_BEFORE_SEND) or exact == operation) and (not operation or exact is None or exact == operation)
 
     claimed = False
+    bound_since_snapshot = {}
+
     def claim(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         nonlocal claimed
         claimed = False
@@ -1055,8 +1120,36 @@ def claim_ask_completion(root: Any, task_id: str, ask_id: str, custody: Mapping[
                 p.get("status") == "pending" and not accounted(p) for p in counted):
             ask["completion_announced"] = claimed = True
         return record if claimed else None
-    record = _update_plan_record(root, task_id, claim)
-    return record if claimed else None
+
+    def confirm_starts(txn, _current, updated):
+        from ouroboros.review_custody import RELEASED_UNRESOLVED
+
+        # STARTED and the completion claim commit on the same store. A callback's old unknown outcome
+        # cannot claim completion merely because the accepted run has not reached the Plan row yet.
+        ask = next(a for a in updated[PLAN_RECORD_KEY]["asks"] if a["ask_id"] == ask_id)
+        participants = ask["participants"]
+        counted = [p for p in participants if p.get("owner_marked")] or participants
+        for p in participants:
+            sid = p["seat_id"]
+            if (p["status"] != "pending" or p.get("delegated_run_id") or not p.get("superseded_operation_ids")
+                    or (runs or {}).get(sid) or not (p.get("unresolved") or custody.get(sid) == RELEASED_UNRESOLVED)):
+                continue
+            start = read_choice_start(root, task_id, p, txn=txn)
+            if start.get("state") == "started" and (run_id := start.get("run_id")):
+                if p in counted:
+                    return None
+                bound_since_snapshot[sid] = run_id
+        return updated
+
+    record = _update_plan_record(root, task_id, claim, last_word=confirm_starts)
+    ask = next((a for a in record.get("asks", []) if a["ask_id"] == ask_id), {})
+    if not claimed or not ask.get("completion_announced"):
+        return None
+    for p in ask["participants"]:
+        if run_id := bound_since_snapshot.get(p["seat_id"]):
+            # Only the notice's view changes; the original collector still owns the reply.
+            p.update(delegated_run_id=run_id, unresolved=False, **{HELD_BEFORE_SEND: False})
+    return record
 
 
 def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str = "", *, claimed_operations=None) -> None:

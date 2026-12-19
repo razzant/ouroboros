@@ -1241,7 +1241,7 @@ def test_cold_review_collection_retains_the_original_claim_quota_reset(tmp_path,
         from ouroboros.tools.plan_review_runtime import collect_plan_participant, plan_participant_observation
 
         seat = {**row, "seat_id": slot.slot_id, "status": "pending"}
-        pending = collect_plan_participant(tmp_path, COLLECT_TASK, {"retry_key": request.retry_key}, seat, usage_ctx=ctx)
+        pending, _ = collect_plan_participant(tmp_path, COLLECT_TASK, {"retry_key": request.retry_key}, seat, usage_ctx=ctx)
         facts = plan_participant_observation(pending)
         update = participant_patch(seat, facts)
         assert set(update) == {"error"} and update["error"].startswith("Recorded transport status 429. ")
@@ -1335,13 +1335,15 @@ def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_s
 
     monkeypatch.setattr(review_operation, "collect_recorded_review_actor", still_running)
     assert awaits_dispatch(seat) and f"dispatch not confirmed ({stale})" in shown(seat)
-    facts = plan_participant_observation(collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None))
+    row, _ = collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None)
+    facts = plan_participant_observation(row)
     assert participant_patch(seat, facts) == {"delegated_run_id": "run-1", "error": ""}
     bound = {**seat, **participant_patch(seat, facts)}
     assert bound["status"] == "pending" and not awaits_dispatch(bound)
     assert "dispatch not confirmed" not in shown(bound) and "Recorded transport status" not in shown(bound)
     assert not participant_patch(bound, facts)  # a repeat writes nothing
-    assert collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None) is None  # nothing new to deliver
+    row, observed = collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)
+    assert row is None and observed == bound  # nothing new to deliver
     for other in ({"operation_id": "a later operation"}, {"status": "answered"}, {"unresolved": True},
                   {"settlement_deferred": True}, {"delegated_run_id": "run-0"}):
         assert not participant_patch({**seat, **other}, facts), other
@@ -1370,8 +1372,8 @@ def test_a_bound_run_supersedes_its_plan_seats_unconfirmed_start_until_the_run_s
     answer = ReviewActorRecord(slot.slot_id, slot.model, "ok", raw_text=reply, operation_id=operation,
                                usage={"delegated_run_id": "run-1"})
     monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda _root, **_kw: asdict(answer))
-    settled = participant_patch(bound, reply_facts_from_row(
-        collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)))
+    row, _ = collect_plan_participant(tmp_path, "task-1", ask, bound, usage_ctx=None)
+    settled = participant_patch(bound, reply_facts_from_row(row))
     assert (settled["status"], settled["reply"]["prose"], settled["delegated_run_id"]) == (
         "answered", "The rollback path is missing.", "run-1")
     assert not settled["error"]

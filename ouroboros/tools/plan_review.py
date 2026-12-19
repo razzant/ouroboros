@@ -359,7 +359,7 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
                        "Read plan_task before deciding on another ask.")
     ask_id, ask_record = outcome["ask_id"], outcome["record_id"]
     by_seat = {p["seat_id"]: p for p in _own_ask(outcome["record"], ask_id, ask_record).get("participants") or ()}
-    unknown, awaiting, refused, deferred, live = [], [], [], [], []
+    unknown, awaiting, refused, held, deferred, live = [], [], [], [], [], []
     for item in outcome["continued"]:
         participant = by_seat.get(item["seat_id"], {})
         if participant.get("operation_id") != item["operation_id"]:
@@ -367,12 +367,18 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
                                 if p.get("operation_id") == item["operation_id"]), {})
         if participant.get("status") == "not_dispatched" and participant.get("continuation_return_lost"):
             refused.append(item["seat_id"])  # a definite refusal is not necessarily a POST never attempted
+        elif participant.get("status") == "failed" and (
+                (participant.get("failure_details") or {}).get("claim_resolution") or {}
+        ).get("status") in {"refused", "turn_sealed"}:
+            refused.append(item["seat_id"])
         elif item["window_spent"] or item["not_sent"]:
             continue
         elif not participant or (participant.get("status") == "pending" and participant.get("unresolved")):
             unknown.append(item["seat_id"])
         elif participant.get("settlement_deferred"):
             deferred.append(item["seat_id"])
+        elif plan_record.recorded_send_hold(participant):
+            held.append(item["seat_id"])
         elif plan_record.awaits_dispatch(participant):
             awaiting.append(item["seat_id"])
         elif participant.get("status") == "not_dispatched":
@@ -381,12 +387,12 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
             live.append(item["seat_id"])
     names = ", ".join(f"{item['seat_id']} as {item['operation_id']}" + (" (rejoined)" if item["rejoined"] else "")
                       for item in outcome["continued"] if not (item["window_spent"] or item["not_sent"]
-                                                               or item["seat_id"] in unknown + awaiting + refused + deferred))
+                                                               or item["seat_id"] in unknown + awaiting + refused + held + deferred))
     spent = ", ".join(item["seat_id"] for item in outcome["continued"] if item["window_spent"])
     unsent = ", ".join(item["seat_id"] for item in outcome["continued"] if item["not_sent"] and item["seat_id"] not in refused)
     notes = [f"Continued in ask {ask_id}: {names}. Same ask, revision and seat."] if names else []
     if live:
-        notes.append(f"Still working: {', '.join(live)}. The reply arrives in your mailbox.")
+        notes.append(f"Still working: {', '.join(live)}. Read plan_task() for the reply.")
     if deferred:
         notes.append(_deferred_summary(deferred))
     notes += [f"Not sent in ask {outcome['ask_id']}: {spent}. The original review window ended first; no reply will arrive."] if spent else []
@@ -394,12 +400,14 @@ def _continue(ctx: ToolContext, record: Mapping[str, Any], selections: Any, *, s
               "again from the offer below to start it within what remains of the original window."] if unsent else []
     if refused:
         notes.append(f"No reviewer started in ask {ask_id}: {', '.join(refused)}. See the recorded refusal below.")
+    if held:
+        notes.append(f"Recorded hold before sending in ask {ask_id}: {', '.join(held)}. See the same choice below.")
     for seats, action in ((awaiting, "Awaiting dispatch confirmation"), (unknown, "Continuation outcome unknown")):
         if seats:
             notes.append(f"{action} in ask {ask_id}: {', '.join(seats)}. Read plan_task to collect any reply; "
                          "a new ask to these participants may pay twice.")
     return _publish(ctx, outcome["record"], effect="continue", notes=notes, ask_id=ask_id, ask_record=ask_record,
-                    operation_unknown=bool(unknown or awaiting))
+                    operation_unknown=bool(unknown or awaiting or held))  # a recorded hold does not prove a later handoff
 
 
 def _refuse_unroutable(ctx: ToolContext, exc: Any, *, revision_fields: Optional[Dict[str, Any]], body: bool, body_note: str,
@@ -443,8 +451,8 @@ def _ask_summary(prepared: Any, record: Mapping[str, Any], record_id: str) -> st
         return (f"Ask {prepared.ask_id}: dispatch outcome unknown — the plan record no longer holds it (ledger record {record_id}), "
                 f"so its replies cannot be shown here; any ask {prepared.ask_id} below is another dispatch. A new ask may pay twice.")
     rows = ask.get("participants") or []
-    awaiting = [p["seat_id"] for p in rows if plan_record.awaits_dispatch(p)]
-    sent = [p for p in rows if p.get("dispatched") and p["seat_id"] not in awaiting and not p.get("unresolved")]
+    awaiting = [p["seat_id"] for p in rows if plan_record.awaits_dispatch(p) and not plan_record.recorded_send_hold(p)]
+    sent = [p for p in rows if p.get("dispatched") and not (plan_record.awaits_dispatch(p) or p.get("unresolved"))]
     skipped = [p for p in rows if p.get("status") == "not_dispatched"]
     heading = "sent to " if sent and all(p.get("status") in {"answered", "unparseable"} for p in sent) else "participants: "
     lines = [f"Ask {prepared.ask_id} on {plan_record.ask_subject(ask.get('revision'))}: {heading}"
@@ -581,6 +589,12 @@ def render_record(record: Mapping[str, Any], decision: Mapping[str, Any], legacy
             elif p["status"] == "pending" and p.get("unresolved"):
                 tag = ("pending — outcome unknown" + (f" ({p['error']})" if p.get("error") else "")
                        + "; a reply may still arrive, and a new ask to it may pay twice")
+            elif p.get(plan_record.HELD_BEFORE_SEND):
+                cause, prior = p.get("failure_code"), p.get("repeats_choice")
+                choice = ("plan_task(continue_seats=" + json.dumps([{"seat_id": p["seat_id"], "operation_id": prior}]) + ")"
+                          if prior else "the same continue_seats selection")
+                tag = ("pending — earlier attempt held before sending" + (f" ({cause})" if cause else "")
+                       + f"; if still held, repeat {choice} once allowed.")
             elif p.get("awaits_dispatch"):
                 tag = "pending — dispatch not confirmed" + (f" ({p['error']})" if p.get("error") else "")
             elif p.get("settlement_deferred"):

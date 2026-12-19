@@ -127,6 +127,7 @@ class ContinuationStart(NamedTuple):
     owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
     heads: Optional[list] = None    # a continuation's: the held heads its instructions hand to its prompt
+    thread: Optional[Dict[str, Any]] = None  # a plan turn's: the engine's own record of its thread (``GET /v2/threads/:id``)
 
 
 NO_CONTINUATION = ContinuationStart()
