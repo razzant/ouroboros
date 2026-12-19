@@ -40,7 +40,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Op
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import reader_newest, stored_row_fields
+from ouroboros.memory_view_work import Readers, reader_field, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -75,9 +75,10 @@ def conversation_of(room: str, entries: List[Entry], notes: List[Dict[str, Any]]
     return (key.rsplit(":", 1)[0], {}) if key.count(":") >= 3 else (f"room:{room}", {})
 
 
-def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any]) -> Dict[str, Any]:
+def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any],
+               names: Callable[[Entry], str]) -> Dict[str, Any]:
     """One line for a task's lane-2 rows in another conversation: the host's word for its ending from its stored
-    facts, the root's closing sentence and its reader; children by count, never their words."""
+    facts, the root's closing sentence and its reader (``names``: ``Readers.of``); children by count, never their words."""
     from ouroboros.memory_view import _minute, _task_status_row
     from ouroboros.memory_view_work import first_sentence
 
@@ -94,7 +95,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
     return {"task": root_id, "line": head + "; ".join([status, *([f"«{sentence}»"] if sentence else []), *parts]),
             "line_without_gist": head + "; ".join([status, *parts]),
             "first": chat_chain.format_address(first[0]), "last": chat_chain.format_address(last[0]),
-            **stored_row_fields([entry for entry, _ in group]),
+            **stored_row_fields([entry for entry, _ in group], names),
             "pos": first[2], "last_pos": last[2], "chars": sum(int(e[1].get("text_chars") or 0) for e, _c in group)}
 
 
@@ -102,10 +103,11 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
 def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
             notes: Mapping[str, List[Dict[str, Any]]], lineage: Mapping[str, Any], *, quiet: Mapping[str, List[Entry]],
             sealed: Mapping[str, List[Entry]], gaps: Mapping[str, set], projects: Any,
-            summaries: Optional[Mapping[str, Any]] = None,
+            summaries: Optional[Mapping[str, Any]] = None, readers: Optional[Readers] = None,
             ordered_seals: AbstractSet[str] = frozenset()) -> List[Dict[str, Any]]:
     """The other conversations, by key. The full catalogue includes the focus room when calculating event readers;
-    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture."""
+    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for
+    this capture; ``readers``: how their bounds and newest rows read back, the capture's (``Readers``) or its own."""
     from ouroboros import memory_view as mv
     from ouroboros import memory_reading as reading
     from ouroboros.memory_room_activity import quiet_finishes, running_by_room
@@ -113,6 +115,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     from ouroboros.memory_view_work import gists
 
     summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
+    readers = Readers(store, root, by_room, sealed, ordered_seals) if readers is None else readers
     membership = memory_inventory.membership_facts(root)
     running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
@@ -150,7 +153,6 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
               for room in unnamed)
     getattr(label, "warm", lambda _rooms: None)([*unnamed, *(_conversation_chat(place) for place in places if place)])
     warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
-    newest_rows: List[Tuple[Dict[str, Any], List[Entry]]] = []
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
     for room in rooms:
@@ -227,10 +229,8 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                                 "overheard": overheard,
                                 "first": lowest if lowest is not None else -1,
                                 "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
-                                "newest": "",
+                                "newest": readers.newest(room, entries) if room != str(spec.room_id) else "",
                                 "last": max((entry[2] for entry in entries), default=-1)}
-        if entries and room != str(spec.room_id):
-            newest_rows.append((item, entries))
         stated = _room_route(room, in_hand[room]) if place and engaged else ""
         if stated:
             item["via"] = stated  # its room line states the route once (``render_group``)
@@ -238,7 +238,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
         group["rooms"].append(item)
         if not engaged:
             previous = [(e, row_class(e[1], pos=e[2], **lineage)) for e in sealed.get(room, ())]
-            item["events"] = events.capture([*previous, *spoken])
+            item["events"] = events.capture([*previous, *spoken], readers.of(room))
         item["notes"] = list(notes.get(room, ()))
         again = _repeats(sorted((*sealed.get(room, ()), *held), key=lambda entry: entry[2]))
         folded_rows: Dict[int, List[Entry]] = {}  # by the fold that first counted them: each keeps its sentence
@@ -283,17 +283,14 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                                   "task": str(fold[1].get("task_id") or ""), "finish_address": chat_chain.format_address(fold[0]),
                                   "count": len(rows), "owing": sum(1 for e in rows if not overheard or debt.considers(e)), "chars": sum(int(e[1].get("text_chars") or 0) for e in rows),
                                   "from": chat_chain.format_address(rows[0][0]), "to": chat_chain.format_address(rows[-1][0]),
-                                  **stored_row_fields(rows), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
+                                  **stored_row_fields(rows, readers.of(room)), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
         tasks: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
         for entry, cls in classed:
             task = str(entry[1].get("root_task_id") or entry[1].get("task_id") or "")
             if cls["lane"] == 2 and task:
                 tasks.setdefault(task, []).append((entry, cls))
-        item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
-    # One batch for the other rooms' cutoffs. A later copy must not cut a page at the first copy.
-    named = reader_newest(store, root, {item["room_id"]: entries for item, entries in newest_rows})
-    for item, _entries in newest_rows:
-        item["newest"] = named[item["room_id"]]
+        item["tasks"] = sorted((_task_line(task, rows, summaries, readers.of(room)) for task, rows in tasks.items()),
+                               key=lambda line: line["pos"])
     focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")
@@ -304,7 +301,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     texts = timed("memory_view.conversations.read_rows", mv._row_texts, root,
                   [entry for _item, entry, _author, earlier in shown if earlier is None]
                   + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
-    _write_lines(shown, event_rooms, texts, root)
+    _write_lines(shown, event_rooms, texts, root, readers)
     ordered = [groups[key] for key in sorted(groups)]
     if event_rooms or any(room["overheard"] or len(group["rooms"]) > 1 for group in ordered for room in group["rooms"]):
         events.locate_catalogue(ordered)  # event, unread and several-room headers read their place in it
@@ -318,8 +315,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
 
 @timed_section("memory_view.conversations.render_rows")
-def _write_lines(shown, event_rooms, texts, root):
-    """Render words and their exact reader references after selecting and reading their source rows."""
+def _write_lines(shown, event_rooms, texts, root, readers):
+    """Render words and their exact reader references (``readers``: the capture's ``Readers``) after selecting and
+    reading their source rows."""
     from ouroboros import memory_view as mv
     from ouroboros.host_notice import coalesce_room_host_items
 
@@ -335,8 +333,8 @@ def _write_lines(shown, event_rooms, texts, root):
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
             word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
                         f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
-                 "counted": author.get("counted", False)}
+        built = {**word, **reader_field(entry, readers.of(item["room_id"])), "id": f"{item['room_id']}:{word['address']}",
+                 "rank": author["rank"], "counted": author.get("counted", False)}
         by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
     from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 

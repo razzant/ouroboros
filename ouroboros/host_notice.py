@@ -704,9 +704,12 @@ def coalesce_room_host_items(
             a, b = (first, last) if reordered else (members[0], members[-1])
             first_ts = str(a.get("ts") or "time not recorded")
             last_ts = str(b.get("ts") or "time not recorded")
+            # Each occurrence as a reader names it (``reader``: a later copy's ``copy:``), never the representative's.
+            readers = tuple(member.get("reader") or member["address"] for member in (first, last))
             note = (
                 f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
+                f"first {a.get('reader') or a['address']} .. last {b.get('reader') or b['address']}; "
+                "interleaved rows remain in place]"
             )
             item = {
                 **item,
@@ -718,6 +721,7 @@ def coalesce_room_host_items(
                 "last_ts": str(last.get("ts") or ""),
                 "last_pos": max(positions),
                 "stored_bounds": (first["address"], last["address"]),
+                **({"reader_bounds": readers} if readers != (first["address"], last["address"]) else {}),
                 **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
                 "positions": positions,
                 "occurrences": len(members),

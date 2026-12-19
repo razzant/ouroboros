@@ -15,9 +15,10 @@ MAIN = 1
 ROOMS = 241  # Main and the 240 other rooms of the owner's view
 
 
-def open_rows(root: pathlib.Path, rows: int, *, rooms: int = ROOMS) -> Dict[str, Any]:
+def open_rows(root: pathlib.Path, rows: int, *, rooms: int = ROOMS, stamped: bool = False) -> Dict[str, Any]:
     """An activated chronicle, then ``rows`` open rows over ``rooms`` rooms (half of them a task's
-    outgoing words, half the owner's); returns Main's direct turn and its view spec."""
+    outgoing words, half the owner's), all at one empty time or (``stamped``) each at its own second;
+    returns Main's direct turn and its view spec."""
     from ouroboros import dialogue_store as ds, memory_view as mv
     from ouroboros.chronicle_store import ChronicleStore
 
@@ -26,7 +27,9 @@ def open_rows(root: pathlib.Path, rows: int, *, rooms: int = ROOMS) -> Dict[str,
     chats = [MAIN, *range(1000, 1000 + rooms - 1)]
     for i in range(rows):
         ds.append(root, "chat", {"chat_id": chats[i % len(chats)], "direction": "in" if i % 2 else "out",
-                                 "text": f"message {i}", **({"task_id": f"task{i % 300:04d}"} if i % 2 == 0 else {})})
+                                 "text": f"message {i}", **({"task_id": f"task{i % 300:04d}"} if i % 2 == 0 else {}),
+                                 **({"ts": f"2026-10-24T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}+00:00"}
+                                    if stamped else {})})
     task = {"id": "current01", "chat_id": MAIN, "_is_direct_chat": True}
     return {"task": task, "spec": mv.view_spec_for_task(task, root)}
 

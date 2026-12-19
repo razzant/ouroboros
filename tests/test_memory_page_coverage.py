@@ -547,6 +547,52 @@ def test_a_projects_newest_is_a_row_its_own_read_holds_when_a_later_copy_of_its_
     assert set(chronicle._expand(tmp_path, "1", {}, to_addr=seen.room["newest"])[0]["rows"]) == {shas[0]}
 
 
+@pytest.mark.parametrize("frontier", [1, 2], ids=["reply-before-the-copy", "only-the-copy-open"])
+def test_a_projects_newest_behind_a_later_frontier_is_a_row_its_own_read_holds(tmp_path, monkeypatch, frontier):
+    """As above, with the legacy frontier past the first copy of the opening: the open set holds the later copy as the
+    opening's first occurrence in hand, and its own row address does not read it back. The Project's own read does not
+    hold that copy (``chat_chain.room_holds``), so the Project's newest is the reply when the reply is open (a page up
+    to it takes the reply), and nothing when only the copy is open, in the Project's own view and in Main's alike; the
+    conversations listing reads without failing and names the copy only as Main's newest."""
+    from dataclasses import replace
+
+    from ouroboros import memory_inventory, memory_view as mv
+    from ouroboros.projects_registry import create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()["kind"] == "activation"
+    project = create_project(tmp_path, "opened-twice")
+    room = int(project["chat_id"])
+    opening = {"ts": "2026-11-29T00:01:00Z", "chat_id": 1, "direction": "in", "text": "Open this project"}
+    work = {"ts": "2026-11-29T00:02:00Z", "chat_id": room, "direction": "out", "text": "its work", "task_id": "t-keep"}
+    for row in (opening, work, opening):
+        ds.append(tmp_path, "chat", dict(row))
+    _bindings(tmp_path, project, {"t-keep": _owner_ref(opening)})
+    monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": frontier})
+    shas, reply = [cc.source_row_id(opening), cc.source_row_id(work)], cc.format_address(cc.row_address(work))
+    expected = reply if frontier == 1 else ""
+    assert [pos for _address, _meta, pos in memory_inventory.open_rows_by_room(tmp_path)[str(room)]] == list(range(frontier, 3))
+    assert [pos for _address, _meta, pos in memory_inventory.open_room_rows(tmp_path, str(room))] == [1][:2 - frontier]
+    own = mv.capture_memory_view(tmp_path, {"id": "turn0002", "chat_id": room},
+                                 replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(room)))
+    assert own.active, own.store_status
+    assert own.room["newest"] == expected
+    main = {"id": "turn0001", "chat_id": 1}
+    seen = mv.capture_memory_view(tmp_path, main, mv.view_spec_for_task(main, tmp_path))
+    assert seen.active, seen.store_status
+    newest = {item["room_id"]: item["newest"] for group in seen.conversations for item in group["rooms"]}
+    assert newest[str(room)] == expected
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
+    listing = chronicle._memory_read(ctx, room_id="conversations")  # read without a room failing on a copy it lacks
+    assert listing.count(f"newest open row copy:2#{shas[0]}") == 1, listing  # Main's own later copy, never the Project's
+    if expected:
+        assert f"newest open row {expected}" in listing, listing
+        assert chronicle._expand(tmp_path, str(room), {}, to_addr=expected)[0]["rows"] == shas[1:]
+        talk = chronicle._expand(tmp_path, str(room), {}, to_addr=expected, conversation=True)[0]
+        assert (talk["rows"], talk["rooms"]) == (shas[1:], {str(room): shas[1:]})
+    assert seen.room["newest"] == f"copy:2#{shas[0]}"  # Main's read holds every copy: its newest is the later one
+
+
 def test_a_conversation_page_bounds_by_a_copy_another_thread_prints_even_sealed_there(tmp_path, monkeypatch):
     """One event reached a place conversation's second thread twice; that thread's reader prints the second copy. A page
     in the first thread bounds the conversation by it while the copy is open there and after it is sealed, when that

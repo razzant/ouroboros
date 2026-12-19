@@ -1,5 +1,5 @@
-"""A work's own telling and replies, from one capture; no task inference. Only ``reader_newest`` reads the store,
-where the captured rows cannot name a room's newest row.
+"""A work's own telling and replies, from one capture; no task inference. Only ``Readers`` reads the store, where the
+captured rows cannot say which copy of a row its address reads back.
 
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
@@ -17,61 +17,91 @@ def entry_reader_rank(entry):
     return meta.get("_reader_rank", pos)
 
 
-def stored_row_fields(entries):
-    """Inclusive reader endpoints; keep their rank and time when display endpoints are not sufficient. A last entry
-    that is a later copy of a row these entries hold reads back as the earlier copy by its row address, so the reader
-    ends at its ``copy:`` (``reader_bounds``); ``stored_bounds`` keep the row identities."""
-    from ouroboros.chat_chain import format_address, reader_address
+def stored_row_fields(entries, name):
+    """Inclusive reader endpoints; keep their rank and time when display endpoints are not sufficient. ``name``: how
+    the room's reader names a row (``Readers.of``); where that is not the row address of an end (a later copy of an
+    identical row, which that address reads back as the earlier copy) the reader takes it (``reader_bounds``), from
+    the outermost rows the room's own read holds; ``stored_bounds`` keep the row identities."""
+    from ouroboros.chat_chain import format_address
 
     ends = (min(entries, key=entry_reader_rank), max(entries, key=entry_reader_rank))
     fields = {"stored_bounds": [format_address(entry[0]) for entry in ends]}
-    copy = any(entry[0]["row_sha256"] == ends[1][0]["row_sha256"] and entry[2] != ends[1][2] for entry in entries)
+    held = sorted((entry for entry in entries if name(entry)), key=entry_reader_rank)
+    readers = [name(held[0]), name(held[-1])] if held else fields["stored_bounds"]
+    copy = readers != fields["stored_bounds"]
     if copy or ends[0] is not entries[0] or ends[1] is not entries[-1] or any(
             "_reader_rank" in meta for _address, meta, _pos in entries):
         fields.update(stored_rank=[entry_reader_rank(entry) for entry in ends],
                       stored_times=[entry[1].get("ts") for entry in ends])
     if copy:
-        fields["reader_bounds"] = [fields["stored_bounds"][0], reader_address(ends[1], ())]
+        fields["reader_bounds"] = readers
     return fields
 
 
-def reader_newest(store, root, by_room):
-    """``{room: how a reader names its newest open row}`` (``chat_chain.reader_address``) for each room given rows.
+class Readers:
+    """How a reader names each open row of one capture (``chat_chain.reader_address``), the one rule of every bound and
+    newest row it prints: ``first``, the positions of the capture's rows (``{room: [(address, meta, pos)]}``) that their
+    row address reads back, any other copy by its ``copy:``; ``dropped``, the ``(room, position)`` of a copy that room's
+    own read does not hold, which nothing of that room names. ``sealed`` arrivals bound a room's events too.
 
-    Open rows hold every stored copy after the legacy frontier outside the room's sealed set (sealed by digest): a
-    copy with an earlier copy in hand is not the one its row address reads back, and with the frontier at the start
-    each row's first copy is in hand. Behind a later frontier the newest rows are probed (``first_copies``). The
-    view shows a Project each copy of an owner message its binding names; a later copy is the Project's newest only
-    when its own read holds it (``_held_copies``, the rule ``chat_chain._bound`` applies there), else the row before.
+    A room's open rows hold every stored copy after the legacy frontier outside its sealed set (sealed by digest): with
+    the frontier at the start an identity's first copy a room holds, in reading order, is its first stored copy, read
+    from the rows alone, and so is a sealed one in a room whose whole sealed history is in hand (``full``, the
+    ``ordered_seals``); a sealed copy of any other room reads by its ``copy:``. Behind a later frontier one batched read
+    over all these rows says (``first_copies``, one memo a capture). The view shows a Project each copy of an owner
+    message its binding names; its own read holds the first stored copy and each its probes reach (``_held_copies``,
+    the rule ``chat_chain._bound`` applies there).
     """
-    from ouroboros import chat_chain, memory_inventory
 
-    first, newest, doubt, facts = set(), {}, [], None
-    for room, entries in by_room.items():
-        seen, later = set(), []
-        for entry in sorted(entries, key=entry_reader_rank):
-            address, meta, pos = entry
-            if address["row_sha256"] not in seen:
-                seen.add(address["row_sha256"])
-                first.add(pos)
-            elif meta.get("source_keys"):
-                facts = facts or memory_inventory.membership_facts(root)
-                if any(room == str(chat) for key in meta["source_keys"]
-                       for chat in facts.projects_by_source_key.get(tuple(key), ())):
-                    later.append((address, meta, pos, room))
-                    continue
-            newest[room], later = entry, []
-        doubt += later
-    if doubt:  # in reading order, so the latest copy a Project holds is its newest
-        from ouroboros.dialogue_positions import chat_coordinates
-        from ouroboros.tools.chronicle_coverage import _held_copies
+    def __init__(self, store, root, by_room, sealed=None, full=()):
+        from ouroboros import chat_chain, memory_inventory
+        from ouroboros.chronicle_store import capture_memo
 
-        held = _held_copies(root, doubt, chat_coordinates(root, (entry[2] for entry in doubt)), facts)[0]
-        newest.update((room, (address, meta, pos)) for address, meta, pos, room in held)
-    unproven = [entry for entry in newest.values() if entry[2] in first]
-    if unproven and (memory_inventory._active_frontier(store) or {}).get("pos"):  # the projection's own frontier
-        first = (first - {entry[2] for entry in unproven}) | chat_chain.first_copies(root, unproven)
-    return {room: chat_chain.reader_address(entry, first) for room, entry in newest.items()}
+        arrivals = {room: [entry for entry in entries if entry[1].get("direction") == "in"]
+                    for room, entries in (sealed or {}).items()}  # what of a room's sealed rows its events bound
+        named = [*by_room.items(), *arrivals.items()]
+        rows = [entry for _room, entries in named for entry in entries]
+        if rows and (memory_inventory._active_frontier(store) or {}).get("pos"):  # the projection's own frontier
+            self.first = chat_chain.first_copies(root, rows, capture_memo(root, "first_copies", dict))
+        else:
+            self.first = set()
+            for entries in (*by_room.values(), *(entries for room, entries in arrivals.items() if room in full)):
+                seen = set()
+                self.first.update(pos for address, _meta, pos in sorted(entries, key=entry_reader_rank)
+                                  if not (address["row_sha256"] in seen or seen.add(address["row_sha256"])))
+        later = [(address, meta, pos, str(room)) for room, entries in named
+                 for address, meta, pos in entries if pos not in self.first and meta.get("source_keys")]
+        facts = memory_inventory.membership_facts(root) if later else None
+        doubt = [entry for entry in later if any(entry[3] == str(chat) for key in entry[1]["source_keys"]
+                                                 for chat in facts.projects_by_source_key.get(tuple(key), ()))]
+        self.dropped = set()
+        if doubt:
+            from ouroboros.dialogue_positions import chat_coordinates
+            from ouroboros.tools.chronicle_coverage import _held_copies
+
+            held = _held_copies(root, doubt, chat_coordinates(root, (entry[2] for entry in doubt)), facts)[0]
+            self.dropped = {entry[2:] for entry in doubt} - {entry[2:] for entry in held}
+
+    def of(self, room):
+        """``room``'s reader name of one row: its row address or ``copy:``, "" for a copy that room does not hold."""
+        from ouroboros.chat_chain import reader_address
+
+        room = str(room)
+        return lambda entry: "" if (entry[2], room) in self.dropped else reader_address(entry, self.first)
+
+    def newest(self, room, entries):
+        """How ``room``'s reader names the newest of ``entries`` it holds, "" when it holds none."""
+        name = self.of(room)
+        return next((named for entry in sorted(entries, key=entry_reader_rank, reverse=True)
+                     if (named := name(entry))), "")
+
+
+def reader_field(entry, name):
+    """A projected row's ``reader`` (``name``: ``Readers.of``) where it is not its row address (``stored_row_extents``)."""
+    from ouroboros.chat_chain import format_address
+
+    named = name(entry)
+    return {} if named == format_address(entry[0]) else {"reader": named}
 
 
 def word_reader_rank(word):
@@ -80,7 +110,9 @@ def word_reader_rank(word):
 
 
 def stored_row_extents(items):
-    """Time and address of the lowest and highest stored row in projected words or task facts.
+    """Time and reader address of the lowest and highest stored row in projected words or task facts: a word's
+    ``reader`` or an item's ``reader_bounds`` where its row address reads back another copy; a word its room's own
+    read does not hold (``reader`` "") bounds nothing while another can.
 
     Exceptional reader ranks are in the same room-local order as the unchanged ordinals around them.
     """
@@ -101,14 +133,16 @@ def stored_row_extents(items):
         return item[key] if key in item else choose(item.get("positions") or (item["pos"],))
 
     def edge(last):
-        item = (max if last else min)(items, key=lambda item: rank(item, last))
+        item = (max if last else min)(held, key=lambda item: rank(item, last))
         bound = item.get("stored_bounds")
         address = bound[last] if bound else item.get("last" if last else "first") or item["address"]
         times = item.get("stored_times")
         at_last = address == item.get("last") if bound else last
         ts = times[last] if times else item.get("last_ts" if at_last else "first_ts") or item.get("ts")
-        return str(ts or ""), item["reader_bounds"][last] if "reader_bounds" in item else address
+        named = item["reader_bounds"][last] if "reader_bounds" in item else address if bound else None
+        return str(ts or ""), named or item.get("reader") or address  # ``reader``: one row's, never a range's
 
+    held = [item for item in items if item.get("reader") != ""] or items
     return edge(0), edge(1)
 
 

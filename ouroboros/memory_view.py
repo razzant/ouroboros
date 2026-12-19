@@ -57,7 +57,7 @@ from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _mar
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import reader_newest, stored_row_fields
+from ouroboros.memory_view_work import reader_field, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -682,9 +682,9 @@ def _task_status_row(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]]) ->
 
 
 def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: Mapping[str, Dict[str, Any]],
-               summaries: Mapping[str, Any], notes: str = "") -> Dict[str, Any]:
-    """One line for a task's lane-2 rows: the host's status, never a child's report or a retelling; ``notes``: the
-    working notes its result names (``_working_notes``)."""
+               summaries: Mapping[str, Any], names: Callable[[Entry], str], notes: str = "") -> Dict[str, Any]:
+    """One line for a task's lane-2 rows: the host's status, never a child's report or a retelling; ``names``: the
+    room's reader names (``Readers.of``); ``notes``: the working notes its result names (``_working_notes``)."""
     chosen = _task_status_row(root_id, group)
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
@@ -707,7 +707,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     if children:
         parts.append(f"children {len(children)}" + (" (" + ", ".join(f"{name} {n}" for name, n in sorted(tally.items()))
                                                     + ")" if tally else ""))
-    reader = stored_row_fields([entry for entry, _cls in group])
+    reader = stored_row_fields([entry for entry, _cls in group], names)
     start, end = reader.get("reader_bounds") or reader["stored_bounds"]
     parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')", f"{start}..{end}"]
     parts += [f"{name}: {chat_chain.format_address(entry[0])}" for entry, _cls in group
@@ -731,11 +731,10 @@ def _loose_line(entry: Entry, cls: Mapping[str, Any], texts: Mapping[str, Dict[s
     return f"{head} {meta.get('type') or meta.get('direction') or 'row'}, {meta.get('text_chars', 0)} chars, read by address"
 
 
-def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
-           summaries: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any], summaries: Mapping[str, Any],
+           names: Callable[[Entry], str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Lane 1 verbatim (people and my words to them) and lane 2 as one line per root task; ``summaries``: the
-    capture's gists by work (``memory_view_work.gists``), none when a caller gives none."""
-    summaries = summaries or {}
+    capture's gists by work (``memory_view_work.gists``); ``names``: the room's reader names (``Readers.of``)."""
     classed = [(entry, row_class(entry[1], pos=entry[2], **lineage)) for entry in entries]
     groups: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
     order: List[Tuple[int, str, Any]] = []
@@ -761,16 +760,16 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
     texts = _row_texts(root, needed)
     notes = _working_notes(root, list(groups))
     lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
-        [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root)) for entry, cls in classed if cls["lane"] == 1],
-        texts))
+        [(entry[0]["row_sha256"], {**_spoken(entry, cls["author"], texts, root), **reader_field(entry, names)})
+         for entry, cls in classed if cls["lane"] == 1], texts))
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
-        lines = _task_line(task, rows, texts, summaries, notes.get(task, "")) if task else {"line": _loose_line(loose[0], loose[1], texts)}
+        lines = _task_line(task, rows, texts, summaries, names, notes.get(task, "")) if task else {"line": _loose_line(loose[0], loose[1], texts)}
         lane2.append({**lines, "task": task, "ts": rows[0][0][1].get("ts"), "pos": pos,
                       "first": chat_chain.format_address(rows[0][0][0]), "last_ts": rows[-1][0][1].get("ts"),
                       "last": chat_chain.format_address(rows[-1][0][0]), "last_pos": rows[-1][0][2],
-                      **(stored_row_fields([loose[0]]) if not task and "_reader_rank" in loose[0][1] else {})})
+                      **(stored_row_fields([loose[0]], names) if not task and ("_reader_rank" in loose[0][1] or reader_field(loose[0], names)) else {})})
     return lane1, lane2
 
 
@@ -816,7 +815,7 @@ def _origins(root: pathlib.Path, room: str, lane_rows: List[Entry], *, gaps=None
 def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, label: Callable[..., str],
                   entries: List[Entry], notes: Mapping[str, List[Dict[str, Any]]],
                   lineage: Mapping[str, Any], story: List[Dict[str, Any]] = (),
-                  gaps: Optional[Mapping[str, set]] = None, *, summaries: Mapping[str, Any]) -> Dict[str, Any]:
+                  gaps: Optional[Mapping[str, set]] = None, *, summaries: Mapping[str, Any], readers: Any) -> Dict[str, Any]:
     """The current room: head, standing facts, page (retold records, pages under parts, notes), origins, lanes. A record
     whole in my story is not retold; a selected account carries its records, a part its members, at their source readers
     (``told`` counts them, ``told_here`` names them, folded records too). A standing part (the mind's, or a helper's
@@ -839,7 +838,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "legacy": [], "under_parts": [], "notes": [], "origins": [], "since": "",
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
-        facts["newest"] = reader_newest(store, root, {room: entries})[room]
+        facts["newest"] = readers.newest(room, entries)
     counts, facts["sealed_by"] = room_seals(store, room, label)
     facts["facts"].update(counts)
     if spec.room_page:
@@ -884,7 +883,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             facts["origin_gaps"] = sorted(origin_gaps)
     if spec.room_lanes and entries:
         facts["since"] = _minute(facts["facts"]["earliest"])  # the rows' first stored time, not the first row read
-        facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries)
+        facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries, readers.of(room))
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
         from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
@@ -940,13 +939,14 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     # The authors of rows written before the lineage epoch, read at once for every room (not one task at a time).
     warm_lineage(lineage, ((meta, pos) for entries in by_room.values() for _address, meta, pos in entries))
     warm_lineage(lineage, ((meta, pos) for entries in quiet.values() for _address, meta, pos in entries))
-    from ouroboros.memory_view_work import bind, gists
+    from ouroboros.memory_view_work import Readers, bind, gists
     summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
-    room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
-            if spec.room_id is not None else None)
+    readers = Readers(store, root, by_room, sealed, ordered_seals)  # how every bound and newest row here reads back
+    room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps,
+                          summaries=summaries, readers=readers) if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
-                                    gaps=gaps, projects=projects, summaries=summaries,
+                                    gaps=gaps, projects=projects, summaries=summaries, readers=readers,
                                     ordered_seals=ordered_seals) if spec.other_conversations else [])
     bind(room, groups, summaries, proofs)
     if integrating:
@@ -1125,7 +1125,7 @@ def _repeat_tag(item: Mapping[str, Any]) -> str:
     n = int(item.get("occurrences") or 1)
     if n <= 1:
         return ""
-    lo, hi = item.get("stored_bounds") or (item.get("first") or item["address"], item.get("last") or item["address"])
+    lo, hi = item.get("reader_bounds") or item.get("stored_bounds") or (item.get("first") or item["address"], item.get("last") or item["address"])
     return f", repeated ×{n}, {lo}..{hi}"
 
 

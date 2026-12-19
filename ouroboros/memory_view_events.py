@@ -26,12 +26,13 @@ def starts_conversation(author):
             author.get("kind") == "ouroboros" and author.get("via") != "own_account")
 
 
-def capture(spoken):
+def capture(spoken, name=None):
     """Select samples and arrival bounds from entries already in hand, never enumerate/copy their bodies.
 
-    Bounds use the common reader order of captured open and sealed arrivals. Counts and samples
-    still use the recorded ordinals. A range reader can include interleaved non-arrivals.
-    Arrivals without a recorded author are counted here too (owner choice A).
+    Bounds use the common reader order of captured open and sealed arrivals the room's read holds, each with its
+    ``reader`` where ``name`` (how that read names a row: ``memory_view_work.Readers.of``) is not its row address (a
+    later copy's ``copy:``). Counts and samples still use the recorded ordinals. A range reader can include
+    interleaved non-arrivals. Arrivals without a recorded author are counted here too (owner choice A).
     """
     first = last = first_text = last_known = first_unknown = last_unknown = None
     count = unknown_count = unknown_chars = 0
@@ -42,10 +43,11 @@ def capture(spoken):
             continue
         count += 1
         rank = row.get("_event_reader_rank", pos)
-        if first_rank is None or rank < first_rank:
-            first, first_rank = entry, rank
-        if last_rank is None or rank > last_rank:
-            last, last_rank = entry, rank
+        if name is None or name(entry):  # a copy the room's read does not hold bounds nothing there
+            if first_rank is None or rank < first_rank:
+                first, first_rank = entry, rank
+            if last_rank is None or rank > last_rank:
+                last, last_rank = entry, rank
         if row.get("text_chars") and (first_text is None or pos < first_text[0][2]):
             first_text = (entry, cls["author"])
         if recorded_speaker(row):
@@ -59,8 +61,9 @@ def capture(spoken):
             if last_unknown is None or pos > last_unknown[2]:
                 last_unknown = entry
     return {"count": count, "unknown_count": unknown_count,
-            "bounds": [{"address": chat_chain.format_address(e[0]), "pos": e[2],
-                        "ts": str(e[1].get("ts") or "")} for e in (first, last) if e is not None],
+            "bounds": [{"address": chat_chain.format_address(e[0]), "pos": e[2], "ts": str(e[1].get("ts") or ""),
+                        **({"reader": name(e)} if name and name(e) != chat_chain.format_address(e[0]) else {})}
+                       for e in (first, last) if e is not None],
             "unknown_chars": unknown_chars, "unknown_last": str(last_unknown[1].get("ts") or "") if last_unknown else "",
             "_samples": {"first": first_text, "last": last_known, "unknown_first": first_unknown}}
 

@@ -378,3 +378,146 @@ def test_event_reader_uses_coordinate_bounds_but_keeps_ordinal_samples(tmp_path,
         assert check() == cold
         assert mi.fill_tail(tmp_path, lambda: False)['state'] == 'done'
         assert check() == cold
+
+
+def _redelivered_reply_room(tmp_path):
+    """My replies A, B and A again in Main (one outbound row delivered twice, no client id: a second stored copy)."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    said = dict(direction='out', task_id='speaker01', root_task_id='speaker01', delegation_role='root')
+    a, b = [shared.msg(f'2026-11-29T00:0{n}:00Z', words + 'x' * 300, **said)
+            for n, words in ((1, 'Said. '), (2, 'Between. '))]
+    for row in (a, b, a):
+        ds.append(tmp_path, 'chat', dict(row))
+    return a, b
+
+
+@pytest.mark.parametrize('retained', [False, True], ids=['captured', 'retained'])
+def test_a_folded_range_ending_at_a_later_copy_reads_the_row_between(tmp_path, retained):
+    """The range of folded replies A, B, A' ends at the later copy as a reader names it (``copy:``): its row address
+    reads back the first copy, and the range would lose B. ``stored_bounds`` keep the row identities."""
+    from ouroboros import memory_floor as mf
+
+    a, b = _redelivered_reply_room(tmp_path)
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    if retained:
+        snap = mv.snapshot_from_json(mv.snapshot_json(snap))
+    start = chat_chain.format_address(chat_chain.row_address(a))
+    copies = [word for word in snap.room['lane1'] if word['address'] == start]
+    assert [word['pos'] for word in copies] == [0, 2]
+    level = mf.level_with(snap, mv.FULL_VIEW, ['F2:' + chat_chain.format_address(chat_chain.row_address(row))
+                                               for row in (a, b)] + ['F7a:1'])
+    line = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier rows, oldest first' in line)
+    observed, args = _read_unit(tmp_path, line)
+    assert args == {'room_id': '1', 'from': start, 'to': f"copy:2#{chat_chain.source_row_id(a)}"}
+    assert observed.count('Said. ') == 2 and 'Between. ' in observed
+
+
+def test_folds_over_a_later_copy_read_it_on_their_own_and_together(tmp_path):
+    """Three finishes fold my replies A, B, A' (a second stored copy of A) and C: [A], [B, A'], [C]. The second fold
+    ends at the copy as a reader names it, though the copy's earlier one is another fold's row (its row address reads A
+    back: a reversed range); the earlier folds' joint reader spans A..A' and reads B between them."""
+    a, b = _redelivered_reply_room(tmp_path)
+    said = dict(direction='out', task_id='speaker01', root_task_id='speaker01', delegation_role='root')
+    ds.append(tmp_path, 'chat', shared.msg('2026-11-29T00:04:00Z', 'After. ' + 'x' * 300, **said))
+    for n, span in enumerate(([0, 0], [1, 2], [3, 3]), 5):
+        ds.append(tmp_path, 'chat', shared.msg(f'2026-11-29T00:0{n}:00Z', 'Finished.', direction='system',
+                  type='task_summary', task_id=f'fold{n}', status='completed', wake_summary=f'Fold {n}.', fold_read=True,
+                  summary_kind='terminal_root_projection', wake_summary_own=True,
+                  read_spans={'room': '1', 'spans': [span], 'events': [], 'messages': []}))
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 999},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='999'))
+    room = next(room for group in snap.conversations for room in group['rooms'] if room['room_id'] == '1')
+    assert [fold['count'] for fold in room['folds']] == [1, 2, 1]
+    start, between = [chat_chain.format_address(chat_chain.row_address(row)) for row in (a, b)]
+    copy = f"copy:2#{chat_chain.source_row_id(a)}"
+    assert room['folds'][1]['stored_bounds'] == [between, start] and room['folds'][1]['reader_bounds'] == [between, copy]
+    observed, _args = _read_unit(tmp_path, f"memory_read(room_id='1', from='{between}', to='{copy}')")
+    assert observed.count('Said. ') == 1 and 'Between. ' in observed
+    line = next(line for line in _fold_line(room).splitlines() if 'earlier folds' in line)
+    observed, args = _read_unit(tmp_path, line)
+    assert args == {'room_id': '1', 'from': start, 'to': copy}
+    assert observed.count('Said. ') == 2 and 'Between. ' in observed and 'After. ' not in observed
+
+
+def test_an_exact_copy_of_a_coalesced_notice_bounds_its_range_as_a_reader_names_it(tmp_path, monkeypatch):
+    """As ``test_coalesced_notice_ranges_read_both_occurrences_after_an_interrupted_import``, with the later notice an
+    exact copy of the delayed one: its row address reads the delayed copy back, so the notice's note, its composition
+    reader and the folded range all end at the later copy's ``copy:`` and read the row between."""
+    from ouroboros import host_notice
+    from ouroboros.memory_form_facts import memory_composition
+
+    first = shared.msg('2026-11-29T00:01:00Z', 'Before the notices.')
+    older = shared.msg('2026-11-29T00:02:00Z', 'The checkout moved.', direction='system',
+                       type='worker_readiness_notice',
+                       notice=host_notice.notice('worker_checkout_drift', step='restart', details='Moved.'))
+    middle = shared.msg('2026-11-29T00:03:00Z', 'Between the notices.')
+    outside = shared.msg('2026-11-29T00:05:00Z', 'After the notices.')
+    resume_import_behind_live_rows(tmp_path, monkeypatch, first, older, [middle, dict(older), outside])
+    assert [pos for _address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1')] == [0, 4, 1, 2, 3]
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    [repeat] = [word for word in snap.room['lane1'] if word.get('occurrences') == 2]
+    start, copy = chat_chain.format_address(chat_chain.row_address(older)), f"copy:2#{chat_chain.source_row_id(older)}"
+    assert repeat['stored_bounds'] == (start, start) and repeat['reader_bounds'] == (start, copy)
+    assert f"first {start} .. last {copy};" in repeat['line'] and f"repeated ×2, {start}..{copy}" in mv._repeat_tag(repeat)
+    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+    source = next(s for p in parts for s in p['sources'] if s.get('occurrences') == 2)
+    bounds = {'room_id': '1', 'from': start, 'to': copy}
+    assert source['read']['arguments'] == {**bounds, 'rows': True}
+    level = mv.FloorLevel((('F7p', (repeat['address'],)), ('F7a', ('1',))))
+    line = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier rows, oldest first' in line)
+    observed, args = _read_unit(tmp_path, line)
+    assert args == bounds and observed.count('The checkout moved.') == 2
+    assert middle['text'] in observed and outside['text'] not in observed
+
+
+@pytest.mark.parametrize('sealed', [False, True], ids=['open', 'copies-sealed'])
+def test_event_bounds_ending_at_a_redelivered_arrival_read_the_arrival_between(tmp_path, sealed):
+    """A place's arrivals A, B and A again (delivered twice, no client id: a second stored copy) in a room I never
+    spoke in. The last bound is the later copy, whose row address reads A back: the events' range names it by its
+    ``copy:`` and reads B, whether the copies are open or sealed beside an open B."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.places import conversation_chat_id
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.tools.chronicle import page_covers
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    key = conversation_key('slack', 'T1', 'C1', '1730700000.000000')
+    room_id = str(conversation_chat_id(key))
+    route = {'provider': 'slack', 'account_id': 'T1', 'conversation_id': 'C1',
+             'thread_id': '1730700000.000000', 'conversation_key': key}
+    bot = {'platform_actor_id': 'B1', 'display_name': 'Tracker', 'is_bot': True}
+    said, between = [shared.msg(f'2026-11-29T00:0{n}:00Z', text, chat_id=int(room_id), source='presence:slack',
+                                type='place_arrival', transport={**route, 'actor': bot})
+                     for n, text in ((1, 'Build failed.'), (2, 'Build fixed.'))]
+    for row in (said, between, said):
+        ds.append(tmp_path, 'chat', dict(row))
+    entries = list(chat_chain.iter_room_rows(tmp_path, room_id))
+    assert [pos for _address, _row, pos in entries] == [0, 1, 2]
+    assert entries[2][0]['row_sha256'] == entries[0][0]['row_sha256']
+    start, copy = chat_chain.format_address(entries[0][0]), f"copy:2#{chat_chain.source_row_id(said)}"
+    if sealed:
+        covers = page_covers(tmp_path, room_id, from_addr=start, to_addr=start)['covers']
+        assert ChronicleStore(tmp_path).publish_page(room_id=room_id, text='A failed build.', covers=covers,
+                                                     author=shared.MIND).ok
+    snap = mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+    [room] = next(g for g in snap.conversations if g['key'] == 'slack:T1:C1')['rooms']
+    assert not room['engaged'] and room['events']['count'] == 3
+    assert [bound['address'] for bound in room['events']['bounds']] == [start, start]  # the row identities
+    snap = mv.snapshot_from_json(mv.snapshot_json(snap))
+    parts = memory_composition(snap, mv.FULL_VIEW)['blocks']['room']['parts']
+    source = next(s for part in parts if part['kind'] == 'conversation_events' for s in part['sources']
+                  if s['room_id'] == room_id)['events']
+    reader = source['range_read']['arguments']
+    assert reader == {'room_id': room_id, 'rows': True, 'from': start, 'to': copy}
+    text = _memory_read(_ctx(tmp_path, 'reader01'), **reader)
+    assert between['text'] in text and text.count(said['text']) == 2

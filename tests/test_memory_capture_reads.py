@@ -50,6 +50,41 @@ def test_main_view_reads_its_open_rows_a_page_at_a_time_and_reads_as_before(tmp_
     assert mv.capture_memory_view(tmp_path, made["task"], made["spec"]) == batched
 
 
+def test_behind_a_later_frontier_the_view_asks_once_which_copies_its_rows_are_and_reads_no_body_a_row(tmp_path, monkeypatch):
+    """The owner's shape with its first row behind the frontier, its rows at one empty time and each at its own
+    second. Which copy each address reads back is one batched ask for the whole capture (``Readers``): a key
+    holding only open rows answers from the index; only Main's key, also holding the row behind the frontier,
+    reads its positions and that one body. Beyond the start's ceiling: the projection's position window and
+    that ask's end and keys; the shared time adds the contested key's positions and body."""
+    from ouroboros import memory_inventory
+    from tests._dialogue import confirm_first_use
+
+    opened, probes, bodies, views = {}, {}, {}, {}
+    for stamped in (False, True):
+        root = tmp_path / ("stamped" if stamped else "shared")
+        confirm_first_use(root)
+        made = shape.open_rows(root, 1_301, stamped=stamped)
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": 1})
+            opened[stamped], probes[stamped] = _counted(patch, ds, "transaction"), _counted(patch, cc, "first_copies")
+            bodies[stamped], rows_at = collections.Counter(), ds.rows_at
+
+            def counted_rows_at(root, stream, seqs, read=bodies[stamped]):
+                seqs = list(seqs)
+                read[sys._getframe(1).f_code.co_name] += len(seqs)
+                return rows_at(root, stream, seqs)
+
+            patch.setattr(ds, "rows_at", counted_rows_at)
+            views[stamped] = mv.capture_memory_view(root, made["task"], made["spec"])
+    for stamped, view in views.items():
+        assert view.active and sum(len(group["rooms"]) for group in view.conversations) == shape.ROOMS - 1
+        assert len(probes[stamped]) == 1 and bodies[stamped]["rows_by_address"] == 1_300  # the open rows, once each
+    assert (bodies[False]["first_copies"], bodies[True]["first_copies"]) == (1, 0)
+    pages = -(-1_300 // cc._ADDRESS_PAGE)
+    assert len(opened[True]) <= 3 * pages + 8 + 3, collections.Counter(opened[True])
+    assert len(opened[False]) <= len(opened[True]) + 2, collections.Counter(opened[False])
+
+
 def test_the_views_cutoffs_name_first_and_later_copies_from_the_open_rows_alone(tmp_path, monkeypatch, healthy_main):
     """With the frontier at the start every stored copy is an open row of the rooms that hold it. A room's newest is
     its row address, or its ``copy:`` when an earlier copy is open there (the row address reads that one back); no

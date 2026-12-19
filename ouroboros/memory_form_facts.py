@@ -69,12 +69,12 @@ def _composition_source(source, room_id=None, *, citation=False):
     elif "from" in source or (source.get("task") and isinstance(first, str) and isinstance(last, str)):
         result.update(_aggregate_source(source, room_id))
     elif room_id is not None and int(source.get("occurrences") or 1) > 1 and isinstance(first, str) and first:
-        lo, hi = source.get("stored_bounds") or (first, address or first)
+        lo, hi = source.get("reader_bounds") or source.get("stored_bounds") or (first, address or first)
         result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": lo, "to": hi}}
         result["row_membership_gap"] = "Interleaved rows between first and last occurrence are returned by this range reader."
     elif room_id is not None and (address or (isinstance(first, str) and first and first == last)):
-        result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True,
-                                                               "from": address or first, "to": address or first}}
+        one = source.get("reader") or address or first  # a later copy by its ``copy:``, as its room's reader names it
+        result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": one, "to": one}}
     elif isinstance(address, str) and address.startswith("row:"):
         # A row's address names the chat it was written in; a moved or held row shows
         # elsewhere, so only a captured showing room makes an exact reader.
@@ -129,7 +129,7 @@ def _composition_source(source, room_id=None, *, citation=False):
             result["events"]["selection"] = "Inbound lane-1 arrivals in captured open and sealed entries; bounds are inclusive, not an enumeration."
             if bounds and room_id is not None:
                 result["events"]["range_read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True,
-                    "from": bounds[0]["address"], "to": bounds[-1]["address"]}}
+                    "from": bounds[0].get("reader") or bounds[0]["address"], "to": bounds[-1].get("reader") or bounds[-1]["address"]}}
         result["events"]["membership_gap"] = "Capture keeps samples and counts, not every arrival address."
     if "facts" in source:
         result["facts"] = {key: source["facts"][key] for key in
