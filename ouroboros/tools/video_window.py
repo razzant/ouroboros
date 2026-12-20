@@ -52,14 +52,16 @@ def parse_window(window: dict) -> tuple[_Interval | None, int, bool]:
     if any(type(window.get(key)) not in (int, float) for key in fields):
         raise ValueError("A detail window requires numeric start_seconds, end_seconds and fps.")
     start, end, fps = window["start_seconds"], window["end_seconds"], window["fps"]
-    if not (0 <= start < end <= 86400 and end - start <= 120 and 0.01 <= fps <= 120):
-        raise ValueError("Use 0 <= start_seconds < end_seconds <= 86400, at most 120 seconds and 0.01–120 fps.")
-    count = max(1, math.ceil((end - start) * fps - 1e-8))
+    if not (0 <= start < end <= 86400 and 0.01 <= fps <= 120):
+        raise ValueError("Use 0 <= start_seconds < end_seconds <= 86400 and 0.01–120 fps.")
+    start_us, end_us = round(start * _US), round(end * _US)
+    if start_us >= end_us or end_us - start_us > 120 * _US:
+        # One scale for the limit, the bin count and the decoder: 128.3 - 8.3 is
+        # 120.00000000000001 in seconds, and rounding the bounds may land on the limit.
+        raise ValueError("The interval is empty at microsecond precision or longer than 120 seconds.")
+    count = max(1, math.ceil((end_us - start_us) * fps / _US - 1e-8))
     if count > 16:
         raise ValueError("Request at most 16 frames: shorten the interval or lower fps.")
-    start_us, end_us = round(start * _US), round(end * _US)
-    if start_us >= end_us:
-        raise ValueError("The interval is empty at microsecond precision.")
     return _Interval(start_us, end_us, fps, count), width, audio
 
 

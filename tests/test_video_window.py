@@ -21,10 +21,37 @@ def _detail(start=0, end=1, fps=4, **options):
 
 
 @pytest.mark.parametrize("request_value", [
+    # At 0.1 fps these need at most 13 bins, so only the length can reject them.
+    _detail(0, 121, 0.1), _detail(0, 120.000001, 0.1), _detail(8.3, 128.300001, 0.1),
+])
+def test_detail_window_longer_than_120_seconds_is_rejected_by_its_length(request_value):
+    with pytest.raises(ValueError, match="longer than 120 seconds"):
+        video.parse_window(request_value)
+
+
+@pytest.mark.parametrize("request_value, reason", [
+    (_detail(86399.9, 86400.000001), "86400"),  # one microsecond past the day
+    (_detail(8.3, 128.3, 1), "16 frames"), (_detail(0, 120, 0.15), "16 frames"),  # 120 and 18 bins
+])
+def test_detail_window_limit_and_frame_cap_still_bind(request_value, reason):
+    with pytest.raises(ValueError, match=reason):
+        video.parse_window(request_value)
+
+
+def test_exact_120_second_window_is_accepted_in_microseconds():
+    for start, end in ((8.3, 128.3), (0, 120), (0.1, 120.1), (8.8, 128.8), (0, 120.0000005)):
+        interval, _, _ = video.parse_window(_detail(start, end, 0.1))
+        assert interval.end - interval.start == 120 * video._US and interval.count == 12
+    # A sub-microsecond float tail rounds onto the limit; a short tail near the day's
+    # end is one real bin, never an empty interval.
+    assert video.parse_window(_detail(86399.9, 86400, 1))[0].count == 1
+
+
+@pytest.mark.parametrize("request_value", [
     [], {"url": "external"}, {"fps": 1}, {"audio": 1}, {"width": 768.0}, {"width": 63}, {"width": 1281},
     _detail(False), _detail(end=True), _detail(fps=True), _detail(fps="1"), _detail(fps=float("nan")),
     _detail(end=float("inf")), _detail(-1), _detail(1, 1), _detail(0, 0.0000001), _detail(fps=0.009),
-    _detail(0, 0.1, 121), _detail(0, 121, 0.01), _detail(0, 4.1, 4),
+    _detail(0, 0.1, 121), _detail(0, 4.1, 4),
 ])
 def test_invalid_window_never_opens_media(monkeypatch, request_value):
     monkeypatch.setattr(video.media, "_resolve_ffmpeg", lambda: pytest.fail("unexpected decode"))
