@@ -1179,9 +1179,11 @@ revision, so this counter guarantees no delivery durability.
   between works does not count either: the host saves it without marking the room
   new (`publish_relay` logs it without `feed=True`), so a stack of notes lights no
   crimson number; the card itself is where the owner sees that works are talking.
-- **Read:** a covering history read must paint the newest arrival clear of header
-  and composer in the visible room of a focused window. Later cards can bury it
-  even at the bottom. An unread opening lands on that message, paging older if
+- **Read:** a covering history read must paint the newest arrival clear of the header,
+  composer and covers in the visible room of a focused window: the drawer under a finger or
+  springing back, a Project panel sliding in or out, an open modal such as the document
+  reader. Credit waits until the cover has gone, then is offered again without another
+  history read. Later cards can bury it even at the bottom. An unread opening lands on that message, paging older if
   needed (the page limit bounds retention, not reach); a read room opens at the
   bottom. A gesture (even in an inner box), question, leaving the room or window,
   or page failure (bottom and Retry) ends this intent. Later reads and arrivals
@@ -1212,7 +1214,7 @@ revision, so this counter guarantees no delivery durability.
 - **One message in two rooms** counts in each until read, then is read in both
   (owner 28.10, A): shown whole in either room, every part on screen at some moment
   (a long one by scrolling, a wide block by panning it; a folded or hidden part, or
-  rows under a notice, a menu or the Project sheet, do not count). Only it: no
+  rows under a notice, a menu or the Project sheet, do not count; history must first take the row, and a moment counts only in a focused paint, so a live frame waits for the read that returns it). Only it: no
   cursor moves, so the other room's unseen messages stay unread and its opening
   lands on its newest unread message instead. Read is not an answer or done.
 
@@ -1489,12 +1491,10 @@ preference when it opens and on every reconnect; there is no file watcher.
   wide-screen gutters; the column, not the viewport, decides.
 - **A wide room reads in one column.** Where a room is wider than its reading
   column (`--room-reading-width`) and the ordinary insets, the column stands
-  centred in it: the conversation, composer and bar controls share its edges.
-  On a wide desk in Main, the status capsule alone takes the starting margin at
-  the room's ordinary inset when there is space, so it clears the words scrolling
-  beneath the bar. Its place does not depend on the status word. A Back control,
-  Telegram and narrower rooms keep the usual alignment. The feed and its edges
-  still span the room.
+  centred in it: the bar's contents, the conversation and the composer share
+  its edges — Ouroboros starts at one edge, the owner's message ends at the
+  other — while the feed still scrolls across the whole room and the room's
+  edges span it. A narrower room keeps the ordinary inset.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
@@ -1641,13 +1641,14 @@ its Retry while it is true.
 
 A room opens at its newest arrival. Back in the same page session it follows the
 fresh end or keeps the older passage, disclosures and selection (unless dismissed),
-↓ marked and arrivals unread. It catches up as on reconnect: a slow gap shows
-`Updating…`. A hidden room settles send echoes and keeps its frames without reading
-or painting. On show they appear at once, with Copy and links. Show or focus quietly
-reconciles the newest page; loss of socket/profile proof or overflow needs recovery.
-After return, the first answer, close or secret cancellation needs a fresh read of
-the question’s state, not the saved ask. An old routing choice checks its row in this
-profile. A late read informs a new press; it never sends one.
+↓ marked and arrivals unread. A hidden window holds the selected room's deliveries
+undrawn and settles send echoes. Main does the same while covered. On show, kept
+deliveries appear at once, with Copy and links. A room that stays visible paints even
+without focus. Show or returning focus quietly checks the newest page; a break, lost
+coverage or unfinished catch-up still needs recovery. The first answer, close or
+secret cancellation after return reads the current question before sending. An old
+routing choice checks its row in this profile. A late read never replays a press, yet
+a pending jump to a card still waits for the covering read and learns from it.
 History owns order, controls and read credit. A mirrored question, exact quote,
 search match or work row takes priority: its bounded page becomes the room's
 history, `Load more history` goes older, ↓ goes to the present.
@@ -1686,10 +1687,10 @@ Refresh and other reads' Retry preserve place. New reading gestures,
 even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
-Wheels, swipes and keys scroll bounded boxes until their edge. Following starts
-when scrolling ends at the live edge (for drags, on release). A gesture towards
-an end already followed keeps following through a simultaneous reply. A desktop
-resize that clamps a passage does not start following. Replies stay below without moving the passage shown at their arrival.
+Wheels, swipes and keys scroll bounded boxes first. Follow when scrolling ends
+at the live edge (on release for drags). A downward gesture there follows even
+if a reply arrives before the next frame. A resize alone never starts following:
+new replies stay below the passage being read.
 Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
 Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
 passage or down in it.
@@ -1722,10 +1723,9 @@ the question glyph in the amber dot's place, in the same hue; moving dots keep t
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
 action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
-client alone knows lies over the
-server's mark: `Reconnecting…` (a ring; `· server answers` once the core answered and a later
-attempt still failed: an observation, never a cause), `Updating…` (a ring) while a room shown again or
-reconnected still reads what it missed after 300 ms, the owner's own unconfirmed send and the
+client alone knows lies over the server's mark: `Reconnecting…` (a ring; `· server answers`
+once the core answered and a later attempt still failed: an observation, never a cause),
+`Updating…` (a ring) after 300 ms of history recovery, the owner's own unconfirmed send and the
 owner's own Stop press (moving), and `Starting…` with the boot phases that refine it
 (no work mark; the owner's amber stays). The transcript's typing bubble shows only while the room's work moves and
 no card speaks for it. The title
@@ -2151,7 +2151,10 @@ an app in a tray — and a foot that says `Ouroboros made this` in meta ink with
 the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
 app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
 Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
-screen. An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
+screen. Each room fetches at most two bodies at once. Queued reads wait while the room is away;
+a row leaving the feed drops its read. A reported press invalidates earlier requests already sent.
+Rooms can share the next fetch, even if queued before the press.
+An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
 refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
 it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
 the honest failure, and a control meant once locks after it counted. An app's
@@ -2812,13 +2815,13 @@ end and operation settlement are independent: late success retires the
 provisional timeout notice but keeps “wait ended” in the evidence row, and late
 failure keeps its operation error, in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
-`web/modules/chat_activity.js::toolEvidenceView` supplies one count for the
-card and its evidence row, live and on replay. Host invocation IDs join start/wait/settlement; legacy observations
-without sufficient identity stay separate even with matching names and
-arguments. Host metrics fill absent counts field by field; canonical
-per-invocation evidence reconstructs later settlements on history/reconnect
-without resurrecting frozen wait errors. Reads are bounded and carry coverage;
-absent evidence is no proof of success. Start-only (live or legacy) and
+`web/modules/chat_activity.js::toolEvidenceView` gives the card and Details one
+task count. A retry drops the previous estimate, retaining observed calls.
+Mark a lower bound on both faces when coverage is uncertain; explain gaps and
+partial names in the row. Invocation IDs join start, wait and settlement; a
+host-marked unstarted invocation adds no call. Unidentified legacy observations
+stay separate even with matching names and arguments. Host metrics fill missing
+fields. Bounded reads state coverage; replay folds later outcomes. Start-only and
 incomplete replay evidence keep a known aggregate error; only complete
 settlement evidence can replace an earlier wait error. Typed tool evidence after
 task terminal updates counts and diagnostics on root and child cards, keeping
@@ -4003,16 +4006,15 @@ On a phone a place picked in the open drawer selects
 its row at once (no travelling pill or hold) and changes inside the room card as
 the drawer closes: the leaving room's words fade out and the arriving room fades
 in with one breath (scale .97 → 1) while the drawer's own close brings the card
-home (owner 20.10, 4A; 21.10; `web/modules/shell_motion.js`). The stack,
-history and Back change at the tap; only the covered room's inert waits for the
-card, because it restyles the whole room. A room that is left keeps its
-rows through its exit and stays whole and quiet for its return; only its tasks'
-incidents still toast (§4). A reader a room opened closes when another place covers it; a Project room left also
-pauses what it plays, Main plays on, and a hidden window closes and pauses nothing. Visited rooms keep
-their state until page teardown or project deletion; memory grows with visits;
-past the page the preview and draft can keep words. Main is quiet only while
-nothing of it shows: beside a docked Project it stays live; covered by a Project (the
-phone's card, a finger's docked column) or behind another page it is away; a hidden window changes neither (History edges). Docked,
+home (owner 20.10, 4A; 21.10; `web/modules/shell_motion.js`). Stack, history and Back
+change at the tap; the covered room's inert waits for the card, since it restyles
+the room. A leaving room keeps its rows and place; task incidents still toast (§4).
+Covering a room closes its reader. Leaving a Project pauses its media; Main plays on.
+Hiding the window does neither. Rooms stay mounted until teardown or Project deletion,
+so memory grows with visits. Beyond teardown, preview and draft can keep words.
+Main paints live beside a docked Project. Behind another page or fully covered (the
+phone's card, a finger's docked column), it holds deliveries until uncovered and shown
+(History edges). Docked,
 moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
 and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has

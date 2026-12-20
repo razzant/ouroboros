@@ -16,6 +16,7 @@ import {
 } from '../modules/chat_activity.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { upsertToolFoldRow } from '../modules/chat_render_batch.js';
+import { adoptCardAttempt, selectCardAttempt } from '../modules/settled_card.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -64,7 +65,9 @@ Object.defineProperty(ElementStub.prototype, 'innerHTML', {
 const TS = '2026-09-15T12:00:00Z';
 const TASK = 'turn-a';
 
-function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1) {
+// `dom` passes installDom's options: `timelineText` gives timeline rows real text nodes, so a row the keyed patcher
+// rewrites in place reads its new words (the flat parse keeps a row's first markup; neither models a class patch).
+function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1, dom = {}) {
     let historyReads = 0;
     const requests = [];
     const env = installDom(async (url) => {
@@ -74,7 +77,7 @@ function fixture(history = [], detail = { active_direct_turns: [] }, chatId = 1)
         return { ok: true, json: async () => isHistory
             ? { profile_scope: PREVIEW_SCOPE, messages: history, window: { complete: true } }
             : detail };
-    });
+    }, dom);
     const handlers = new Map();
     let generation = 0;
     const instance = createChatInstance({
@@ -1116,6 +1119,110 @@ test('a timeout and a failure for one call are one error', () => {
         'an error is counted once and no later frame can take it back');
 });
 
+test('a known minimum names its reason in the row\'s details; a whole read of the journal makes it exact', () => {
+    const record = { toolsRetried: true };
+    noteToolCall(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
+    let view = noteToolHostMetrics(record, { calls: 1, errors: 0 });
+    assert.deepEqual([view.headline, view.atLeast, view.fullBody],
+        ['≥1 tool call', true, 'Earlier attempts count only the calls seen here. read_file']);
+    view = noteToolHostMetrics(record, { evidence: { observations: [], legacy: { calls: 0 }, coverage: {
+        source: 'logs/tools.jsonl', live_size: 10, live_window: 10, archives: 0, archives_available: 0, shown: 2, matched: 2 } } });
+    assert.deepEqual([view.headline, view.atLeast, view.fullBody], ['1 tool call', false, 'read_file']);
+    const unread = {};  // one attempt, no host total, a read that stopped at a bound: the calls read are a minimum too
+    view = noteToolHostMetrics(unread, { evidence: { observations: [{ key: 'b', tool: 'read_file', fact: 'settled', status: 'ok' }],
+        coverage: { source: 'logs/tools.jsonl', live_size: 900, live_window: 300, archives: 0, archives_available: 0, shown: 1, matched: 1 } } });
+    assert.deepEqual([view.headline, view.atLeast], ['≥1 tool call', true]);
+    assert.match(view.fullBody, /^Only recent tool history was read\./);
+});
+
+test('overlapping reads keep each legacy fact at its largest window, never their sum', () => {
+    const record = {};
+    const read = (legacy, coverage = {}) => noteToolHostMetrics(record, { evidence: { observations: [], legacy, coverage: {
+        source: 'logs/tools.jsonl', live_size: 10, live_window: 10, archives: 0, archives_available: 0, shown: 0, matched: 0, ...coverage } } });
+    assert.equal(read({ calls: 3, errors: 1, wait_ended: true, unknown: false }).headline, '3 tool calls · 1 error · wait ended');
+    const later = read({ calls: 2, errors: 0, wait_ended: false, unknown: true }, { live_size: 40 });  // an older legacy row fell out
+    assert.deepEqual(record.toolFold.legacy, { calls: 3, errors: 1, wait_ended: true, unknown: true });
+    assert.equal(later.headline, '≥3 tool calls · 1 error · wait ended · outcome unknown');
+    read({ calls: 3, errors: 1, wait_ended: true, unknown: false });
+    assert.equal(record.toolFold.legacy.calls, 3, 'the same rows read again are not counted again');
+});
+
+test('a counted call no list names is said beside the named ones, never dropped from the breakdown', () => {
+    const record = {};
+    noteToolCall(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
+    const view = noteToolHostMetrics(record, { calls: 4, evidence: { observations: [], legacy: { calls: 3, errors: 0, wait_ended: false,
+        unknown: false }, coverage: { source: 'logs/tools.jsonl', live_size: 10, live_window: 10, archives: 0, archives_available: 0, shown: 4, matched: 4 } } });
+    assert.deepEqual([view.headline, view.fullBody], ['4 tool calls', 'read_file · 3 more calls'], 'three legacy rows carry no tool name');
+});
+
+test('a later breakdown naming fewer calls keeps the richer one, and one naming as many corrects a name', () => {
+    const record = {};
+    assert.equal(noteToolHostMetrics(record, { calls: 3, counts: { read_file: 2, web_search: 1 } }).fullBody, 'read_file ×2 · web_search');
+    assert.equal(noteToolHostMetrics(record, { calls: 3, counts: { read_file: 1 } }).fullBody, 'read_file ×2 · web_search');
+    assert.equal(noteToolHostMetrics(record, { calls: 3, counts: { read_file: 2, list_dir: 1 } }).fullBody, 'read_file ×2 · list_dir');
+    const seen = {};  // identified calls that cover the count outrank a host breakdown naming them otherwise
+    noteToolCall(seen, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
+    assert.equal(noteToolHostMetrics(seen, { calls: 1, counts: { web_search: 1 } }).fullBody, 'read_file');
+    const fewer = {};  // and a whole host breakdown outranks fewer identified calls
+    noteToolCall(fewer, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
+    assert.equal(noteToolHostMetrics(fewer, { calls: 3, counts: { read_file: 2, web_search: 1 } }).fullBody, 'read_file ×2 · web_search');
+});
+
+test('a later attempt named after calls were seen repaints the folded row with the minimum the line says', () => {
+    for (const [name, tell] of [['adopted', adoptCardAttempt], ['selected first', selectCardAttempt]]) {
+        const record = { groupId: TASK, items: [] };
+        noteToolCall(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'u1' }).toolCall);
+        upsertToolFoldRow(record, toolEvidenceView(record.toolFold), '12:00:00', TS);
+        assert.equal(record.items[0].headline, '1 tool call', name);
+        tell(record, 2);
+        assert.deepEqual([record.items[0].headline, record.toolCallsAtLeast], ['≥1 tool call', 1], name);
+    }
+});
+
+test('a switch to a new attempt rests the call the earlier one was making: its folded row no longer says calling', () => {
+    const record = { groupId: TASK, items: [] };
+    selectCardAttempt(record, 1);
+    noteToolCall(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'w1' }).toolCall);
+    upsertToolFoldRow(record, toolEvidenceView(record.toolFold), '12:00:00', TS);
+    assert.deepEqual([record.items[0].headline, record.items[0].phase], ['1 tool call', 'calling']);
+    selectCardAttempt(record, 2);
+    const [row] = record.items;
+    assert.deepEqual([row.headline, row.phase, row.fullBody, record.toolCalls, record.toolCallsAtLeast],
+        ['≥1 tool call · outcome unknown', 'result', 'Earlier attempts count only the calls seen here. read_file', 1, 1]);
+    noteToolCall(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'w1' }).toolCall);
+    assert.equal(toolEvidenceView(record.toolFold).phase, 'result', 'a repeated start must not revive an old invocation');
+    noteToolCall(record, frame('tool_call_started', TASK, { tool: 'read_file', tool_call_id: 'w2' }).toolCall);
+    assert.equal(toolEvidenceView(record.toolFold).phase, 'calling', 'a distinct invocation is live');
+});
+
+test('a host routing scalar never turns an observed content call into a receipt', () => {
+    const record = {};
+    noteToolCall(record, { key: 'p1', status: 'ok', receipt: true, tool: 'promote_chat_to_task' });
+    noteToolCall(record, { key: 'r1', status: 'ok', receipt: false, tool: 'read_file' });
+    const view = noteToolHostMetrics(record, { calls: 2, errors: 0, routing: 2, completion: 0 });
+    assert.deepEqual([view.headline, view.receipt], ['2 tool calls', false]);
+});
+
+test('a call refused before it started leaves the count and takes its name out of the folded row', () => {
+    const record = { groupId: TASK, items: [] };
+    const apply = row => {
+        noteToolCall(record, frame(row.type, TASK, row).toolCall);
+        upsertToolFoldRow(record, toolEvidenceView(record.toolFold), '12:00:00', TS);
+    };
+    apply({ type: 'tool_call_started', tool: 'read_label', tool_call_id: 'r1' });
+    assert.deepEqual([record.items[0].headline, record.items[0].fullBody], ['1 tool call', 'read_label']);
+    apply({ type: 'tool_call', tool: 'read_label', tool_call_id: 'r1', status: 'host_error', is_error: true, invocation_not_started: true });
+    assert.deepEqual([record.items.length, record.items[0].headline, record.items[0].fullBody], [1, '0 tool calls · 1 error', '']);
+    assert.equal(record.items[0].phase, 'warn', 'its error stays; the diagnostic row keeps the cause (log_events.js)');
+});
+
+test('a registry refusal that names a Pause is a call that ran and failed: one call, one error', () => {
+    const view = fold(frame('tool_call', TASK, { tool: 'commit', tool_call_id: 'g1', status: 'blocked', is_error: true,
+        result_preview: '⚠️ OWNER_PAUSE_NOT_STARTED: Commit NOT STARTED', tool_result_meta: { code: 'OWNER_PAUSE_NOT_STARTED' } }).toolCall);
+    assert.deepEqual([view.calls, view.errors, view.headline], [1, 1, '1 tool call · 1 error'],
+        'only the host\'s invocation_not_started fact takes a call out of the count, never a code or its words');
+});
+
 test('a recycled card counts no invocation from the cycle before it', () => {
     const record = { rounds: 8, toolCalls: 3 };
     noteToolCall(record, { key: 'a', status: 'ok', receipt: false, tool: 'read_file' });
@@ -1187,6 +1294,82 @@ test('an open attempt keeps the live count its journal states, then its own scal
         assert.match(f.meta(), /2 tool calls/, 'the two observed invocations remain, not the earlier estimate of seven');
         f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 3 });
         assert.match(f.meta(), /3 tool calls/, 'a newer attempt\'s scalar fences the older attempt\'s numbers');
+    } finally { f.close(); }
+});
+
+// A retry keeps the earlier attempt's invocations, not its estimate; the selected attempt's aggregate counts its own. Until a
+// whole read of the task's journal shows every attempt, their greater is a known minimum, said alike on the line and the row.
+const allCalls = Array.from({ length: 17 }, (_, n) => ({ key: `tool:${TASK}:host-c${n + 1}`,
+    tool: n < 12 ? 'read_file' : 'web_search', fact: 'settled', status: 'ok' }));
+const wholeRead = { source: 'logs/tools.jsonl', live_size: 10, live_window: 10, archives: 0, archives_available: 0,
+    shown: 34, matched: 34 };
+const exactly = n => new RegExp(`(^|[^≥])${n} tool calls`);
+// The words of the card's rows as drawn now (a `timelineText` fixture), and of the folded tool row among them.
+const lineTitles = f => f.rows().map(node => node.querySelector('.chat-live-line-title')?.textContent || '');
+const foldedTitle = f => lineTitles(f).find(words => /tool call/.test(words)) || '';
+test('a retried task says its known minimum until a whole journal read counts each call of every attempt once', async () => {
+    const f = fixture([toolCarrier({ observations: allCalls, legacy: { calls: 0 }, coverage: wholeRead })], undefined, 1,
+        { timelineText: true });
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        f.log({ type: 'tool_call_started', tool: 'read_file', tool_call_id: 'c1' });
+        f.log({ type: 'task_metrics_event', task_attempt: 1, tool_calls: 12 });
+        assert.match(f.meta(), exactly(12));
+        assert.match(foldedTitle(f), exactly(12));
+        f.log({ type: 'task_started', task_attempt: 2 });
+        assert.match(f.meta(), /≥1 tool call(?!s)/, 'the estimate leaves with its attempt; the call seen stays, as a minimum');
+        assert.match(foldedTitle(f), /≥1 tool call · outcome unknown/, 'the call the earlier attempt was making is no longer running');
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 5 });
+        assert.match(f.meta(), /≥5 tool calls/);
+        assert.match(foldedTitle(f), /≥5 tool calls/, 'one count in both projections');
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.meta(), exactly(17), 'twelve and five: the call seen live is one of them, not an eighteenth');
+        assert.match(foldedTitle(f), exactly(17));
+        assert.doesNotMatch(foldedTitle(f), /outcome unknown/, 'the restored journal settles the call seen live');
+        assert.equal(lineTitles(f).filter(words => /tool calls?/.test(words)).length, 1, 'still one evidence row');
+    } finally { f.close(); }
+});
+
+test('a page that opens on a later attempt says the minimum before and after the earlier attempt\'s history arrives', async () => {
+    const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: { ...wholeRead,
+        live_size: 900, live_window: 300 } })]);
+    try {
+        f.log({ type: 'task_started', task_attempt: 2 });
+        f.log({ type: 'tool_call_started', tool: 'web_search', tool_call_id: 'c13' });
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 5 });
+        assert.match(f.meta(), /≥5 tool calls/, 'a second attempt means a first one whose calls this page has not seen');
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.meta(), /≥13 tool calls/, 'a bounded read of the journal adds what it read and stays a minimum');
+    } finally { f.close(); }
+});
+
+test('a whole read before a retry no longer makes the count exact once the new attempt runs', async () => {
+    const f = fixture([toolCarrier({ observations: allCalls.slice(0, 12), legacy: { calls: 0 }, coverage: wholeRead })],
+        undefined, 1, { timelineText: true });
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.match(f.meta(), exactly(12), 'the whole read counts the first attempt exactly');
+        assert.match(foldedTitle(f), exactly(12));
+        f.log({ type: 'task_started', task_attempt: 2 });
+        f.log({ type: 'task_metrics_event', task_attempt: 2, tool_calls: 5 });
+        assert.match(f.meta(), /≥12 tool calls/, 'that read saw the journal before the second attempt\'s calls');
+        assert.match(foldedTitle(f), /≥12 tool calls/);
+    } finally { f.close(); }
+});
+
+test('a child that runs again keeps its earlier calls as a minimum on its own card', () => {
+    const f = fixture();
+    try {
+        f.census(managed());
+        f.emit('chat', childNote({ content: 'Reading the spec.', narration: true }));
+        f.log({ type: 'task_started', task_id: CHILD, task_attempt: 1 });
+        f.log({ type: 'tool_call_started', task_id: CHILD, tool: 'read_file', tool_call_id: 'k1' });
+        f.log({ type: 'task_metrics_event', task_id: CHILD, task_attempt: 1, tool_calls: 4 });
+        assert.match(f.meta(CHILD), exactly(4));
+        f.log({ type: 'task_started', task_id: CHILD, task_attempt: 2 });
+        assert.match(f.meta(CHILD), /≥1 tool call(?!s)/);
+        assert.doesNotMatch(f.meta(), /tool call/, 'the root counts none of its child\'s calls');
     } finally { f.close(); }
 });
 

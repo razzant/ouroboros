@@ -12,7 +12,7 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * Main orders question evidence, including unavailable reads, by actual dispatch
  * against its look and other question sources, not by admission or arrival time.
  *
- * `gate(force, openEvent)` is the page-wide single-flight admission for readers: it
+ * `gate(force, openEvent, showEvent)` is the page-wide single-flight admission for readers: it
  * resolves to a request when the caller may read now. A periodic tick that
  * lands while a read is in flight is never queued: it resolves to null once
  * that read settles, so a caller that only needs some fresh read to have
@@ -22,6 +22,8 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * the follow-up has applied or failed. Only listeners of the actual socket open can also join
  * an undispatched read of the current generation. `readForOpen()` observes that flight's wire outcome;
  * its waiters (including joiners) all receive the outcome, or null if the flight is retired.
+ * The shell and room replay of one actual window show share the first caller's forced read by event identity.
+ * An earlier flight, even before dispatch, and unrelated forced reads keep their ordinary admission rules.
  * `readForRecovery(signal, socketOpen)` neither joins nor holds the gate; only its successful
  * body can publish. The offered read and its retries publish only while their socket is still open.
  * Only `fail` fans out `onUnavailable`; socket changes and confirmed mutations `retire()` older bodies.
@@ -65,6 +67,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     let asked = null;
     let inflight = null;
     let followUp = null;
+    const shownReads = new WeakMap();
     // Told after `latest()` changed; a watcher that throws neither skips another nor fails the read that changed it,
     // and says so in the console (as ws.js does for a message handler).
     const watchers = new Set();
@@ -119,9 +122,11 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             previous?.controller.abort();
             tell();
         },
-        gate(force = false, openEvent) {
+        gate(force = false, openEvent, showEvent) {
+            if (showEvent && shownReads.has(showEvent)) return shownReads.get(showEvent);
             // WS removes its offer before a held or resumed room can replay the open.
             const { flight, owns } = admit(force, typeof openEvent?.offerStateRead === 'function');
+            if (showEvent) shownReads.set(showEvent, Promise.resolve(flight).then(({ done }) => done.promise).then(() => null));
             if (owns && flight.request) return Promise.resolve(flight.request);
             return Promise.resolve(flight).then(({ request, done }) => owns ? request : done.promise.then(() => null));
         },

@@ -464,8 +464,12 @@ export function paintCardFactMarkup(el, html, { kept, retained, keyed = false } 
 export function createLiveCardTimelineRenderer({ withStableViewport, buildTimelineItemHtml, isReplayActive = () => false,
     measureTimelinePin = measure, retainedRanges = () => null }) {
     const { remember, patchNode } = createCardNodePatcher(), generated = new WeakMap();
+    let replayed = null;
     const defer = (record) => {
-        if (!isReplayActive() && (!record?.isSubagent || record.root?.dataset?.expanded === '1')) return false;
+        if (!isReplayActive() && (!record?.isSubagent || record.root?.dataset?.expanded === '1')) {
+            if (!replayed) return false;
+            replayed.add(record);
+        }
         record._timelineDirty = true;
         return true;
     };
@@ -580,9 +584,30 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
     };
     return {
         renderLiveCardTimeline: render,
+        // Held frames still update their facts in order. Draw each affected timeline once in the same viewport write.
+        replayTimelines(draw, changed) {
+            if (replayed) return draw();
+            const dirty = replayed = new Set();
+            try { return draw(); }
+            finally {
+                replayed = null;
+                const cards = [...dirty];
+                if (cards.length) {
+                    const kept = keepSelection(cards[0].timelineEl.ownerDocument);
+                    const places = cards.map(timelineScroll);
+                    let failure;
+                    cards.forEach((record, index) => {
+                        try { if (render(record, { scroll: places[index], kept })) changed(); }
+                        catch (error) { record._timelineDirty = true; failure ||= { error }; }
+                    });
+                    if (failure) throw failure.error;  // the release owner's gap recovery still applies
+                }
+            }
+        },
         oweTimeline: (record) => { owedAway.add(record); },
         releaseTimeline(record) {
             owedAway.delete(record);
+            replayed?.delete(record);
             heldLines.delete(record);
             for (const line of record.timelineEl.children) releaseTimelineLine(line);
         },
@@ -593,6 +618,7 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
             item, record, record.timelineEl.lastElementChild,
         ),
         patchTimelineItemAt: (item, record) => {
+            if (defer(record)) return false;
             const current = Array.from(record.timelineEl.children)
                 .find((node) => node.dataset.liveLineKey === String(item.lineKey || ''));
             return replace(item, record, current);
@@ -1010,7 +1036,7 @@ export function childProgressKey(record, occurrence) {
  * Historical source-addressed insertions use mergeHistoricalTimelineItem; live
  * lifecycle notes keep their existing in-place semantics and disclosure key.
  */
-export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKey, headline, inPlaceByKey }) {
+export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKey, headline, inPlaceByKey, whole = false }) {
     // A delegated observation is its own source record; its projection is per seq.
     if (summary.activity) return appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, headline });
     if (summary.waitEpisode) {
@@ -1034,7 +1060,7 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
             replyRole: summary.replyRole,
             cardRowRevision: summary.cardRowRevision, phase: summary.phase || it.phase,
             headline: headline || it.headline, fullHeadline: summary.fullHeadline || headline || it.fullHeadline,
-            body: summary.body || '', fullBody: summary.fullBody || summary.body || it.fullBody || '',
+            body: summary.body || '', fullBody: (whole ? summary.fullBody : summary.fullBody || summary.body || it.fullBody) || '',
             ...timelineReadFields(summary, it),
             evidenceRef: summary.evidenceRef || it.evidenceRef || null,
             // A call's failure frame replaces its receipt start: the row is content again once it reports an error.
@@ -1096,12 +1122,13 @@ export function resetToolFoldRow(record, journal) {
     record.paintTimeline?.(record);
 }
 
-/** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. */
+/** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. The row
+ *  is its fold's whole projection (`whole`): a call that left the fold takes its name out of the row's body too. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
     const syntheticKey = toolFoldKey(record);
     const first = !record.items.some((item) => item.dedupeKey === syntheticKey);
     return updateLiveTimelineItem(record, view, {
-        ts: first ? ts : '', rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true,
+        ts: first ? ts : '', rawTs, syntheticKey, headline: view.headline, inPlaceByKey: true, whole: true,
     });
 }
 

@@ -227,7 +227,7 @@ export function buildTimelineItemHtml(item, record) {
  * frames; the current attempt's aggregate is a floor, not another set of calls.
  */
 function ensureToolFold(record) {
-    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null };
+    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, retried: Boolean(record.toolsRetried) };
     return record.toolFold;
 }
 
@@ -260,50 +260,42 @@ export function noteToolCall(record, observation) {
         }
     } else if (fact === 'wait_ended') next.waitEnded = true;
     else next.started = true;
-    next.live = !record.finished && (next.live || observation.live === true || (!observation.fact && observation.status === 'calling'));
+    next.live = !record.finished && !next.retired && (next.live || observation.live === true || (!observation.fact && observation.status === 'calling'));
     next.status = next.settlement?.status || (next.waitEnded ? 'wait_ended' : next.live ? 'calling' : 'unknown');
     calls.set(key, next);
     return record;
 }
 
 /**
- * Merge host fields independently. Missing counts never erase known errors, turn
- * addressing receipts into content, or clear names. Invocation totals never fall
- * on replay; only a non-empty tool_call_counts supplies a new breakdown.
+ * Merge host fields independently. Missing counts never erase known errors, turn addressing receipts into content, or
+ * clear names. Invocation totals never fall on replay; a breakdown naming fewer calls never replaces one naming more.
+ * Read windows overlap and a later one can lose an old legacy row: each legacy fact keeps its largest window, never a sum.
  */
 export function noteToolHostMetrics(record, host) {
     for (const observation of host?.evidence?.observations || []) applyToolObservation(record, observation);
-    const fold = ensureToolFold(record);
-    if (host?.evidence?.coverage) { fold.coverage = host.evidence.coverage; fold.legacy = host.evidence.legacy; }
-    if (record.finished) for (const call of fold.calls.values()) {
-        call.live = false;
-        call.status = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
-    }
+    const fold = ensureToolFold(record), legacy = host?.evidence?.legacy, held = fold.legacy;
+    const most = key => Math.max(Number(held[key] || 0), Number(legacy[key] || 0));
+    if (host?.evidence?.coverage) Object.assign(fold, { coverage: host.evidence.coverage, legacy: held && legacy
+        ? { calls: most('calls'), errors: most('errors'), wait_ended: most('wait_ended') > 0, unknown: most('unknown') > 0 } : legacy || held });
+    if (record.finished) restToolCalls(fold);
     const known = fold.host || {};
-    const carry = (next, before) => (next === null || next === undefined ? (before ?? null) : next);
-    const counts = host?.counts && typeof host.counts === 'object' && Object.keys(host.counts).length > 0
-        ? host.counts : (known.counts ?? null);
-    fold.host = {
-        calls: host?.calls == null ? (known.calls ?? null) : Math.max(host.calls, known.calls ?? 0),
-        errors: carry(host?.errors, known.errors),
-        routing: host?.routing == null ? (known.routing ?? null) : Math.max(host.routing, known.routing ?? 0),
-        completion: host?.completion == null ? (known.completion ?? null) : Math.max(host.completion, known.completion ?? 0),
-        counts,
-    };
+    const rise = key => (host?.[key] == null ? (known[key] ?? null) : Math.max(host[key], known[key] ?? 0));
+    const listed = list => Object.values(list || {}).reduce((sum, n) => sum + (Number(n) || 0), 0), next = host?.counts;
+    const counts = next && typeof next === 'object' && listed(next) > 0 && listed(next) >= listed(known.counts) ? next : known.counts ?? null;
+    fold.host = { calls: rise('calls'), errors: host?.errors ?? known.errors ?? null, routing: rise('routing'), completion: rise('completion'), counts };
     return toolEvidenceView(record.toolFold);
 }
 
-/**
- * One frame about one invocation, applied to the block's fold: the map first,
- * then the row it owns, rebuilt from the map and the host's totals together.
- * The meta counts follow the same reading, so the header never disagrees with
- * the row while a turn runs.
- */
+// A duplicate start cannot revive an old invocation. Its wait and actual outcome may still arrive.
+export const restToolCalls = fold => fold.calls.forEach(call => {
+    call.retired = true; call.live = false; call.status = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
+});
+
+// Project the same count and lower-bound mark to the card and the row.
 export function applyToolObservation(record, observation) {
     noteToolCall(record, observation);
     const view = toolEvidenceView(record.toolFold);
-    record.toolCalls = view.calls;
-    record.toolErrors = view.errors;
+    Object.assign(record, { toolCalls: view.calls, toolCallsAtLeast: view.atLeast ? view.calls : null, toolErrors: view.errors });
     // Successful settlement retires an earlier provisional error/wait notice;
     // the fold retains the independent wait fact, including after task terminal.
     if (record.toolFold.calls.get(observation.key)?.settlement?.status === 'ok' && record.items) {
@@ -348,14 +340,17 @@ export function toolEvidenceView(fold = null) {
     const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
     const liveCounts = new Map();
     for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
-    // A later total can outgrow both breakdowns. Prefer identified calls to stale names, never sum the two.
-    const named = Object.entries(host?.counts || {});
-    const complete = named.reduce((sum, [, n]) => sum + n, 0) === calls;
-    const useHost = named.length && (complete || !liveCounts.size || liveCounts.has(''));
+    // Never summed: identified calls covering the count outrank differing host names, a whole host list fewer identified calls.
+    const named = Object.entries(host?.counts || {}), tally = list => list.reduce((sum, [name, n]) => sum + (name ? n : 0), 0);
+    const complete = named.reduce((sum, [, n]) => sum + n, 0) === calls, hostNamed = tally(named), identified = tally([...liveCounts]);
+    const useHost = named.length > 0 && (identified < calls ? complete || hostNamed > identified  // else the list naming more
+        : complete && named.every(([name, n]) => liveCounts.get(name) === n));
     const partialNames = !complete && (named.length > 0 || liveCounts.size > 0);
     const partial = toolReadFailed(coverage) || (!bounded && observed < calls && (Boolean(coverage) || partialNames));
-    const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete')
-        : fmt(calls === 1 ? '{n} tool call' : '{n} tool calls', { n: calls });
+    // A retry may inherit some calls. Until the full journal is read, the larger count is a minimum.
+    const atLeast = calls > 0 && (fold?.retried ? !coverage || partial || bounded : !Number.isInteger(host?.calls) && (partial || bounded));
+    const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete') : toolCallWords(calls, atLeast);
+    const shown = useHost ? hostNamed : identified, unnamed = shown > 0 && !partial && !bounded ? calls - shown : 0;
     return {
         phase: errors > 0 ? 'warn'
             : ((!host && live.some((call) => call.status === 'calling')) ? 'calling' : 'result'),
@@ -364,19 +359,24 @@ export function toolEvidenceView(fold = null) {
             + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
                 ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
         body: '',
-        fullBody: (partial || bounded ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
-            : tr('task.tools.bounded_window', 'Only recent tool history was read.'))
+        fullBody: (partial || bounded || atLeast ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
+            : bounded ? tr('task.tools.bounded_window', 'Only recent tool history was read.')
+            : tr('task.tools.earlier_attempts', 'Earlier attempts count only the calls seen here.'))
             + (coverage?.source ? ` ${fmt('Source: {source}.', { source: coverage.source })}` : '') + ' ' : '')
-            + perToolLine(useHost ? named : [...liveCounts]),
+            + perToolLine(useHost ? named : [...liveCounts])  // a counted call no list names (a legacy row) is said, never dropped
+            + (unnamed > 0 ? ` · ${fmt(unnamed === 1 ? '{n} more call' : '{n} more calls', { n: unnamed })}` : ''),
         visible: true,
-        // Host-stamped routing/completion acts are receipts, never work. Missing
-        // aggregate fields do not erase complete per-invocation receipt evidence.
-        receipt: calls > 0 && errors <= 0 && (Number(host?.routing || 0) + Number(host?.completion || 0) >= calls
-            || !toolEvidenceIncomplete(coverage) && executions.length >= calls && executions.every((call) => call.receipt)),
-        calls,
-        errors,
+        // Host-stamped routing/completion acts are receipts, never work: an observed call that is neither stays
+        // content whatever the scalars say. Missing aggregates do not erase complete per-invocation receipt evidence.
+        receipt: calls > 0 && errors <= 0 && executions.every((call) => call.receipt) && (Number(host?.routing || 0)
+            + Number(host?.completion || 0) >= calls || !toolEvidenceIncomplete(coverage) && executions.length >= calls),
+        calls, errors, atLeast,
     };
 }
+
+// Translate the entire phrase so the minimum sign stays with the number in languages with a different word order.
+const toolCallWords = (n, atLeast) => atLeast ? fmt(n === 1 ? '≥{n} tool call' : '≥{n} tool calls', { n })
+    : fmt(n === 1 ? '{n} tool call' : '{n} tool calls', { n });
 
 export function durableChatMediaUrl(value) {
     const url = String(value || '');
@@ -895,13 +895,13 @@ export function clearStickyCardState(record) {
     record.modelExecution = null;
     record.standardRetry = null;  // a repeat on Standard is one attempt's fact of one card (standard_retry.js)
     record.effort = null;
-    record.toolCalls = null;
+    record.toolCalls = record.toolCallsAtLeast = null;
     record.rounds = null;
     record.roundsRecorded = false;  // a recycled slot inherits no recorded count
     record.toolErrors = null;
     // The folded evidence is cycle state too: a recycled slot must not count
     // the previous cycle's invocations.
-    record.toolFold = null;
+    record.toolFold = record.toolsRetried = null;
     record.waitFolds = null; if (record.waitFaceEl) record.waitFaceEl.hidden = true;  // and its face line (syncWaitFace)
     record.durationSec = null;
     record.historicalUnavailable = false;
@@ -1447,12 +1447,11 @@ export function liveCardModel(record, agentModel = record?.agentModel || '') {
 
 export function renderLiveCardMeta(record, { agentModel = record?.agentModel || '', kept, retained } = {}) {
     if (!record?.metaEl) return false;
-    // Expandable cards share the evidence row's projection. A portal has only its census and attempt facts.
-    const portal = record.root?.dataset?.portal === '1';
-    const metrics = record.attemptMetrics;
-    const count = portal ? metrics?.toolCalls ?? record.toolCalls : record.toolCalls ?? metrics?.toolCalls;
-    const toolErrors = record.toolErrors ?? metrics?.toolErrors;
-    const toolCalls = Number.isInteger(count) ? fmt(count === 1 ? '{n} tool call' : '{n} tool calls', { n: count }) : '';
+    // Expandable cards share the evidence row's projection, `≥` included. A portal's live census outranks frozen attempt facts.
+    const portal = record.root?.dataset?.portal === '1', census = portal ? record.portalActivity?.tool_calls : null;
+    const metrics = record.attemptMetrics, toolErrors = record.toolErrors ?? metrics?.toolErrors;
+    const count = Number.isInteger(census) ? census : portal ? metrics?.toolCalls ?? record.toolCalls : record.toolCalls ?? metrics?.toolCalls;
+    const toolCalls = Number.isInteger(count) ? toolCallWords(count, !portal && count === record.toolCallsAtLeast) : '';
     const n = record.rounds, rounds = Number.isInteger(n) && n >= 0 ? fmt(n === 1 ? '{n} round' : '{n} rounds', { n }) : '';
     const spent = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
     // A portal keeps trust facts, cost and time here; executor, model and effort stay on the Project card.

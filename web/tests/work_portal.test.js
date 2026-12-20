@@ -1061,6 +1061,23 @@ test('a portal whose attempt is selected without a scalar keeps the census count
     } finally { f.close(); }
 });
 
+test('a running portal says its census count over the count an earlier frame of its attempt froze', async () => {
+    const f = fixture();
+    try {
+        f.narrate('w-1', 'Reading the logs before the audit.');
+        f.emit('log', { chat_id: 1, data: { task_id: 'w-1', type: 'task_metrics_event', task_attempt: 1, tool_calls: 7 } });
+        await settle();
+        f.state({ task_bindings: { 'w-1': { project_id: 'p-1', chat_id: 7 } }, projects: [{ id: 'p-1', name: 'Audit' }],
+            active_chat_activities: [room({ last_line: 'Checking the third project.', last_line_at: '2026-10-10T12:05:00Z',
+                tool_calls: 41 })] });
+        await settle();
+        assert.equal(f.card('w-1').dataset.portal, '1');
+        const meta = f.part('w-1', 'live-meta').innerHTML;
+        assert.match(meta, /41 tool calls/, 'the census is the work\'s present');
+        assert.doesNotMatch(meta, /(^|[^0-9])7 tool calls|≥/);
+    } finally { f.close(); }
+});
+
 test('an older census without the new facts leaves today\'s card: its own line, a start time, no invented count', async () => {
     const f = fixture();
     try {

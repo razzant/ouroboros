@@ -165,7 +165,7 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
 
 # A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the
 # conversation", variant A; 29.11: margins at the sides, the dialogue in the centre). Read from the objects, never the
-# formula: the room's controls, rows and field, with Main's status in the gutter when it fits (#5766).
+# formula: the bar's first capsule and last control, every row in view and the composer field share the column's edges.
 COLUMN_ROWS = [row for i in range(8) for row in (
     {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
      "ts": f"2026-11-29T10:{i:02}:00Z"},
@@ -187,7 +187,7 @@ ROOM_COLUMN = """(project) => {
     const edges = (node) => [...node.querySelectorAll(':scope > .room-edge')].filter(shown).map((n) => [box(n).left, box(n).right]);
     const field = box(area.querySelector('.chat-field')), sheet = owner.querySelector('.chat-find:not([hidden])');
     const s = getComputedStyle(bar);
-    return {left: room.left, right: room.right, feed: [view.left, view.right], capsuleEnd: box(title).right,
+    return {left: room.left, right: room.right, feed: [view.left, view.right],
         start: Math.min(box(title).left, ...controls.map((n) => box(n).left)), end: Math.max(...ends),
         ouroboros: rows('assistant').map((b) => b.left), owner: rows('user').map((b) => b.right),
         field: [field.left, field.right], lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
@@ -203,18 +203,14 @@ def settle_room(page, project=False):
     return page.evaluate(ROOM_COLUMN, project)
 
 
-def assert_one_column(m, inset, *, gutter_status=False):
-    """The column's edges are the field's; every row in view keeps to them, the feed and both of the
+def assert_one_column(m, inset):
+    """The column's edges are the field's; the bar's ends and every row in view keep to them, the feed and both of the
     room's edges (the bar's and the composer's) to the room. ``inset`` None: wide, both voices in view."""
     start, end = m["field"]
     assert m["ouroboros"] or m["owner"], ("rows in view", m)
     assert inset is not None or (m["ouroboros"] and m["owner"]), ("both voices in view", m)
-    if gutter_status:
-        assert abs(m['start'] - m['left'] - 16) <= 1 and m['capsuleEnd'] < start, ('status clears the reading column', m)
-    else:
-        assert abs(m['start'] - start) <= 1, ('the first capsule starts at the column', m)
-    for x in m['ouroboros']:
-        assert abs(x - start) <= 1, ('an Ouroboros row starts at the column', m)
+    for name, x in [("the bar's first capsule", m["start"])] + [("an Ouroboros row", x) for x in m["ouroboros"]]:
+        assert abs(x - start) <= 1, (name, "starts at the column's start", m)
     for name, x in [("the bar's last control", m["end"])] + [("an owner's row", x) for x in m["owner"]]:
         assert abs(x - end) <= 1, (name, "ends at the column's end", m)
     if inset is None:  # wide: one column of --room-reading-width, centred in the room
@@ -240,19 +236,19 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     open_app(ui)
     page.wait_for_selector("#chat-messages .chat-bubble.assistant")
     wide = settle_room(page)
-    assert_one_column(wide, None, gutter_status=True)
-    assert wide["field"][0] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
+    assert_one_column(wide, None)
+    assert wide["start"] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
     # The margins are the feed's: a wheel over one scrolls the conversation.
     feed = page.locator("#chat-messages")
     top = feed.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }")
-    page.mouse.move((wide["left"] + wide["field"][0]) / 2, 450)
+    page.mouse.move((wide["left"] + wide["start"]) / 2, 450)
     page.mouse.wheel(0, -400)
     page.wait_for_function("(top) => document.getElementById('chat-messages').scrollTop < top", arg=top)
     # What hangs under the bar ends where its contents end: the search sheet and the work list.
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#page-chat .chat-find:not([hidden])")
     sheet = page.locator("#page-chat .chat-find").bounding_box()
-    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["field"][0] - 1, (sheet, wide)
+    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["start"] - 1, (sheet, wide)
     page.keyboard.press("Escape")
     page.locator("#page-chat .rw-trigger").click()
     page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
@@ -266,8 +262,6 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     page.locator("#page-chat .chat-scroll-bottom-btn").click()
     page.wait_for_function("() => !document.querySelector('#page-chat .chat-scroll-bottom-btn').classList.contains('visible')")
     # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
-    page.set_viewport_size({"width": 1450, "height": 900})
-    assert_one_column(settle_room(page), None)  # centred reading column, too little space beside it
     page.set_viewport_size({"width": 900, "height": 700})
     assert_one_column(settle_room(page), 16)
     page.set_viewport_size({"width": 390, "height": 844})
