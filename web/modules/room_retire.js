@@ -10,7 +10,10 @@
  *
  * Away, a room is hidden and quiet: its socket view (`roomSocket`) carries only its own sends' custody, no state
  * snapshot reaches it (chat.js), its reads have stopped and no late read is drawn (chat.js), while its DOM, draft,
- * staged files, disclosures and place stay. A Project room another place replaces (`retire`, `putAway`) also closes the
+ * staged files, disclosures and place stay. Main, the room returned to most, also keeps undrawn what it would draw
+ * (`keeps`, as in a hidden window): back, it draws that at once, before any read, then reads once quietly, as a
+ * catch-up only for what it could not keep or still owed (chat.js `back`). A Project room another place replaces
+ * (`retire`, `putAway`) also closes the
  * reader or file dialog it opened and pauses what it plays, as when such rooms were destroyed; a room merely suspended
  * (`suspend`: Main behind another page or a Project) keeps both, its caller closing what would cover the next place. A
  * hidden window suspends nothing: the room shown in it stays live, its socket view keeping what comes undrawn
@@ -89,15 +92,16 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
             if (!keepCovered || !inst.page?.closest?.('[inert]')) releaseSelection(inst);
         }
     };
-    // A room leaving the screen: the selection in it is kept, then it leaves (chat.js), its socket view goes away.
+    // A room leaving the screen: the selection in it is kept, then it leaves (chat.js), its socket view goes away but for
+    // what Main keeps for its return (`keeps`).
     const leave = (inst) => {
         if (!inst || inst.ws?.paused) return;
         rememberSelection(inst);
         inst.leave?.();
-        inst.ws?.pause?.();
+        inst.ws?.pause?.(inst.keeps?.admits, inst.keeps?.receipt);
     };
     // Main has the same lifetime as a retained Project, but the shell owns its visibility (also while covered).
-    const show = (inst) => {
+    const show = (inst, showEvent) => {
         if (!inst) return;
         delete inst.page.dataset.pendingWork;
         inst.stay?.();
@@ -106,6 +110,7 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         // loses it again when WebKit handles that focus change (Main can be visible behind a docked Project).
         if (!inst.ws?.paused) return;
         inst.ws.resume();
+        inst.back?.(showEvent);  // what Main kept is drawn first (chat.js), before the census below reads anything
         inst.page.dispatchEvent?.(new Event('ouro:feed-width-settled', { bubbles: true }));
         const state = latestState();
         if (state) inst.hydrateStateSnapshot?.(state, 0);
@@ -210,14 +215,15 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
 }
 
 /** A room back on screen or reconnected reads what it missed (DESIGN "History edges"). A read still out after the
- * bound a loading state waits for (300 ms) is said in the room's status (`active`, then `changed()`): the last known
- * state is not passed as now. `begin(current, read)` arms the bound for `read` (`current()` false: the room left
- * meanwhile). `reading` shares that work and `settled(current)` waits it out, a later reconnect's read too; `owed`
- * separately survives failure and the interval before begin. Leaving, disconnecting and beginning a reconnect record
- * the latest requested history version. Only an admitted newer read that was not cut short (`confirmWindow` takes its
+ * bound a loading state waits for (300 ms) is said in the room's status (`active`, then `changed()`) when recovering.
+ * `begin(current, read)` arms that bound; `track` shares a quiet check without claiming a gap. Both provide `reading`,
+ * and `settled(current)` waits it out, a later reconnect's read too. `noteUnread` keeps ↓ pending for known arrivals
+ * without claiming the reader moved. `owed`
+ * and the debt's reconnect cause survive failure and the interval before begin. Leaving, disconnecting and beginning
+ * a reconnect record the latest requested history version. Only an admitted newer read (`confirmWindow` takes its
  * answer: a refused source or a projection fault leaves rows out, CLIENT_CONTRACT "Reading history") discharges that
  * absence, however a page bounds it; a late pre-disconnect response cannot. A disconnect, and the read beginning a
- * reconnect or a return (a room away on a live connection hears no start or end frame either), mark the sends still
+ * reconnect or recovery (a Project left behind can miss start and end frames even on a live socket), mark the sends still
  * waiting: only a later admitted read carrying the host's own row for one (`answeredOwnerIds`) ends that wait; in a
  * window that missed nothing the live start does. An older page can answer for its exact send without
  * confirming freshness of the window. `confirmWindow` returns whether the read was
@@ -251,8 +257,9 @@ export function answeredOwnerIds(rows, pending, { chatId, sessionId, localOwnerR
 }
 
 export function createCatchUp(changed, bound = 300, pending = null, owner = null) {
-    let timer = null, active = false, reading = null, gate = null, after = null, failed = false, awaited = null;
+    let timer = null, active = false, reading = null, gate = null, after = null, failed = false, reconnectOwed = false;
     let readVersion = 0, newestRequest = 0;
+    const unread = new Set();
     const stop = () => { clearTimeout(timer); timer = null; };
     const wake = () => { const current = gate; gate = null; current?.resolve(); };
     const arm = (read) => {
@@ -262,6 +269,12 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
         const promise = new Promise((done) => { resolve = done; });
         gate = { promise, resolve };
         if (typeof read.then === 'function') read.then(() => { if (reading === read) wake(); }, () => { if (reading === read) wake(); });
+    };
+    const track = (read) => { stop(); reading = read; arm(read); };
+    const settled = async (current) => { while (current() && gate) await gate.promise; };
+    const owe = (requested = readVersion, reconnect = false) => {
+        after = Math.max(after ?? 0, requested);
+        reconnectOwed ||= reconnect;
     };
     const markDisconnected = (requested) => {
         if (!pending) return;
@@ -292,18 +305,30 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
             return readVersion;
         },
         get newestRequest() { return newestRequest; },
+        newestAfter(requested) { return newestRequest > Math.max(requested, after ?? 0); },
         get active() { return active; },
         get reading() { return reading; },
         get wait() { return gate?.promise || null; },
         // A jump may need the return's paint. Leave the reader where a later gesture or focus change took them.
-        forJump(position) {
-            if (!gate) return null;
+        forJump(position, pending, stillHere = () => true) {
+            if (!gate && !pending) return null;
             const at = position.generation, focus = document.activeElement;
-            return gate.promise.then(() => position.generation === at && document.activeElement === focus);
+            const current = () => stillHere() && position.generation === at && document.activeElement === focus;
+            return (gate ? settled(current) : Promise.resolve(pending).then(() => settled(current))).then(current);
+        },
+        get unreadPending() { return unread.size > 0; },
+        // ↓ tells the reader about a known arrival while its coverage is being read. This isn't a viewport claim.
+        noteUnread(read) {
+            if (!read || unread.has(read)) return;
+            unread.add(read);
+            if (unread.size === 1) changed();
+            const done = () => { if (unread.delete(read) && !unread.size) changed(); };
+            read.then(done, done);
         },
         // A real reconnect's own whole read, still to come or out: the room's other reads wait for it, then read only
         // what is left (a return shares its paint receipt's read instead).
-        get reconnecting() { return awaited && awaited === reading ? gate?.promise || null : null; },
+        get reconnecting() { return reconnectOwed ? gate?.promise || null : null; },
+        get reconnectOwed() { return reconnectOwed; },
         get owed() { return after !== null; },
         get retry() { return after !== null && failed && !reading; },
         wouldConfirm(data = {}) {
@@ -322,31 +347,99 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
             const { recentVersion } = data;
             const cut = cutWindow(data);
             const degraded = degradedWindow(data);
-            if (cut) after = Math.max(after ?? 0, recentVersion);
-            else if (!degraded && recentVersion > after) after = null;
+            if (cut) owe(recentVersion);
+            else if (!degraded && recentVersion > after) { after = null; reconnectOwed = false; }
             failed = after !== null;
             if (!degraded) confirmSends(data, rows);
             return !cut && !(degraded && after !== null);
         },
-        async settled(current) { while (current() && gate) await gate.promise; },
+        settled,
+        owe,  // require newer bytes without treating a not-yet-started recovery as an attempt
+        track,  // a quiet return or initial opening shares its read without creating a gap
         begin(current, read = null, requested = readVersion, reconnect = false) {
-            stop();
-            after = requested;
-            reading = read;
-            awaited = reconnect ? read : null;
+            owe(requested, reconnect);
             markDisconnected(requested);  // a return on a live connection missed the same frames
-            arm(read);
+            track(read);
             timer = setTimeout(() => { timer = null; if (current()) { active = true; changed(); } }, bound);
         },
         end(read = null) {
             if (read !== reading) return;
-            stop(); reading = null; awaited = null; wake();
+            stop(); reading = null; wake();
             if (read) failed = after !== null;
             if (active || read && failed) { active = false; changed(); }
         },
-        cancel(requested = readVersion, disconnected = false) {
-            stop(); failed ||= Boolean(reading); active = false; reading = null; awaited = null; wake(); after = requested;
+        cancel(requested = readVersion, disconnected = false, kept = false) {
+            if (!kept || after !== null && reading) { failed ||= Boolean(reading); owe(requested); }
+            stop(); active = false; reading = null; wake(); unread.clear();
+            reconnectOwed ||= disconnected;
             if (disconnected) markDisconnected(requested);
+        },
+    };
+}
+
+/** History at a connection or look boundary. A return tracks one canonical read even when it owes no recovery. */
+export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, profile, visit, inFlight, read, whenIdle }) {
+    let heardOpen = false, seenSocket = connected(), closed = false, deferredOpen = null;
+    // An absence before the first socket cannot be settled by HTTP alone. Keep the obligation on the first
+    // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
+    let missedBeforeOpen = false;
+    const unopened = () => !seenSocket && ws.previouslyConnected?.() === false;
+    const canRead = () => !closed && connected() && !isHidden();
+    // A transport reconnect owns the pager's recovery gate. A same-connection check can share a newer whole read.
+    const check = (reason, current) => read({ fromReconnect: reason === 'reconnect', whole: true, reason, current });
+    const start = (run, current, recovery = '', opening = false) => {
+        let pending;
+        const wanted = () => current() && canRead() && (!pending || catchUp.reading === pending);
+        const invoke = () => wanted() && run(wanted);
+        const done = () => catchUp.end(pending);
+        // A replayed open and a gap wait for the whole batch of frames; quiet paint has already returned from replay.
+        const answer = opening || recovery ? Promise.resolve().then(invoke) : invoke();
+        pending = Promise.resolve(answer).then(done, done);
+        if (recovery) catchUp.begin(() => current() && canRead(), pending, undefined, recovery === 'reconnect');
+        else catchUp.track(pending);
+        return pending;
+    };
+    return {
+        unopened, canRead,
+        left(kept) {
+            catchUp.cancel(undefined, false, kept);
+            if (unopened() && catchUp.newestRequest) missedBeforeOpen = true;
+        },
+        disconnected() {
+            if (unopened()) return false;
+            closed = true;
+            catchUp.cancel(undefined, true);
+            return true;
+        },
+        open(event, replaying) {
+            const current = visit(), before = catchUp.newestRequest, first = !heardOpen;
+            const reconnect = typeof event?.previouslyConnected === 'boolean' ? event.previouslyConnected : !first;
+            const reopened = !event?.resumed || closed;
+            const reason = reopened || catchUp.reconnectOwed ? 'reconnect' : 'resume';
+            const recover = reconnect || missedBeforeOpen || catchUp.reconnectOwed || replaying && before > 0;
+            closed = missedBeforeOpen = false;
+            heardOpen = seenSocket = true;
+            // Begin the independent preferences read in this turn; only history waits for the frame batch.
+            void profile.refreshPreferences();
+            const flight = start(wanted => {
+                if (deferredOpen === flight) deferredOpen = null;
+                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && profile.awaitInitialHydration());
+                if (reason === 'resume' && catchUp.newestAfter(before)) return inFlight() || whenIdle();
+                return check(reason, wanted);
+            }, current, recover || replaying ? reason : '', true);
+            deferredOpen = recover ? flight : null;
+            return { first, reconnect, reopened, flight, current };
+        },
+        back() {
+            if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough
+            // A return during connection setup leaves its debt for the first open. One already deferred from
+            // replay or before focus has not asked for bytes yet and can cover the updated boundary itself.
+            if (unopened()) { missedBeforeOpen = true; return; }
+            if (deferredOpen && catchUp.reading === deferredOpen) return catchUp.owe();
+            if (!canRead()) return;
+            const gap = catchUp.owed, reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
+            // Older physical work may finish painting, but only its successor can pay for this return.
+            start(current => check(reason, current), visit(), gap ? reason : '');
         },
     };
 }
@@ -354,7 +447,7 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
 // What a room away still hears: the outcome of its own sends (the socket queue wrote or dropped one, the host echoed
 // and saved one, a restart asks for a send again, the socket closed before one was saved) and its tasks' incidents,
 // which toast once page-wide and are never drawn away (chat.js). Everything else waits for its return; what it heard
-// is drawn then too.
+// is drawn then too. Main away hears these at once as well, and keeps them with the rest for its return.
 const CUSTODY = {
     outbound_sent: () => true,
     outbound_dropped: () => true,
@@ -363,70 +456,122 @@ const CUSTODY = {
         || Boolean(msg?.is_progress && msg.task_incident),
 };
 
-// A room in a hidden window (`hold`) keeps, once per frame, what its own handlers would draw (`admits`, the room's own
-// routing, asked before anything is counted), up to a bound past which it keeps only the socket's own `open` and
-// `connection_profile`, in their order. Its sends' outcome it hears at once, the host's echo of a sent row too
-// (`receipt`: settled, not drawn, so a close cannot doubt a saved send); a close ends what it kept (the reconnect after
-// it reads the whole newest page). A frame not proven of the socket and serving profile it is shown on (no socket, no
-// scope, another one) is never given to the room: like the bound, it leaves a gap its next read covers.
+// A room in a hidden window (`hold`), and Main away (`pause(admits)`), keeps, once per frame, what its own handlers would
+// draw (`admits`, the room's own routing, asked before anything is counted), up to a bound. To fit dialogue, release
+// replaceable inline media bytes before losing rows. If rows must go, the work's flood (logs, routine progress,
+// typing without a send) goes first. Kept frames stay in order. Once dialogue fills the bound, only socket
+// `open` and `connection_profile` can be added; a frame larger than the whole bound even after compaction pushes
+// nothing out. Its sends' outcome it hears at once, the host's echo of a sent row too (`receipt`: settled, not
+// drawn, so a close cannot doubt a saved send; away, its
+// custody does that); a close ends what it kept (the reconnect after it reads the whole newest page). A frame not proven
+// of the socket and serving profile it is shown on (no socket, no scope, another one) is never given to the room: like
+// what the bound let go, it leaves a gap its next read covers.
 const HOLD_FRAMES = 500, HOLD_CHARS = 4_000_000;
 const AT_ONCE = new Set(['outbound_sent', 'outbound_dropped', 'close']);
 const LIFECYCLE = new Set(['open', 'connection_profile']);
-const weigh = (msg) => { try { return JSON.stringify(msg)?.length || 0; } catch { return HOLD_CHARS; } };
+const weigh = (msg) => { try { return JSON.stringify(msg)?.length || 0; } catch { return Infinity; } };
+const flood = (event, msg) => event === 'log' || event === 'typing' && !msg?.client_message_id
+    || event === 'chat' && Boolean(msg?.is_progress) && !msg.task_incident;
+
+// Only the hold's wrapper changes; other subscribers can still use the original frame and bytes.
+function compactMedia(frame) {
+    const inline = frame[6];
+    if (!inline) return 0;
+    const saved = frame[1][inline].length;
+    frame[1] = { ...frame[1], [inline]: '' };
+    frame[4] -= saved;
+    frame[6] = '';
+    return saved;
+}
 
 /** What a room shown in a hidden window keeps for its return (`roomSocket.hold`), asked before anything is counted:
  * only what its own handlers would draw. Its thread's rows, deliveries and typing (`thread`: chatThreadAccepts, with
  * Main's legacy and portal routes), its tasks' log frames (`log`), a change to a card or question it shows or kept
  * during this hold (`seen`, the hold's own), by identity. Another room's frames and the relay to module widgets
  * (`message`) are not kept, as when a hidden window suspended the room. What it could not keep but owes a read for (a
- * question changed elsewhere, a state snapshot: `owe`) it reads once on its return (`owed`). */
-export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, row = () => {}, routingSend = () => false }) {
-    let owed = false;
+ * question changed elsewhere, a state snapshot: `owe`) it reads once on its return (`owed`). A photo or video whose
+ * inline bytes also lie in the stored, content-addressed copy the frame names (`stored`: chat_activity.js
+ * durableChatMediaUrl) can lose those bytes under pressure and still draw the same media. The host's echo of
+ * the room's own sent row, or its refusal, is settled at once (`receipt`: `outcome`, chat_send_receipts.js). */
+export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, row = () => {}, routingSend = () => false,
+    stored = () => '', foreign = () => false, outcome = () => false, census }) {
+    let owed = false, afterCensus = null;
+    const takeOwed = () => { const was = owed; owed = false; return was; };
     const question = (msg) => JSON.stringify([String(msg?.task_id || ''), String(msg?.quiz?.quiz_id || msg?.quiz_id || '')]);
-    return {
-        admits(event, msg, seen = {}) {
-            const cards = seen.cards ||= new Set(), questions = seen.questions ||= new Set();
-            switch (event) {
-            case 'message': return false;
-            // A row naming a question it draws (its card, Main's pointer to a Project's) keeps that question's changes too.
-            case 'chat': case 'quiz':
-                if (!thread(msg)) return false;
+    const admit = (event, msg, seen, remember) => {
+        const cards = seen.cards ||= new Set(), questions = seen.questions ||= new Set();
+        switch (event) {
+        case 'message': return false;
+        // A row naming a question it draws (its card, Main's pointer to a Project's) keeps that question's changes too.
+        case 'chat': case 'quiz':
+            if (!thread(msg)) return false;
+            remember(() => {
                 if (msg.role === 'user') heldOwnerReceipt(seen, msg, chatId, true);
                 row(msg, seen);
                 if (msg?.quiz_id || msg?.quiz?.quiz_id) questions.add(question(msg));
-                return true;
-            case 'typing': case 'photo': case 'video': case 'document': case 'links': return thread(msg);
-            case 'card': return thread(msg) && Boolean(cards.add(String(msg?.card?.card_id || '')));
-            case 'card_state': {
-                const id = String(msg?.card?.card_id || '');
-                return Boolean(id) && (cards.has(id) || [...feed.querySelectorAll('[data-card-id]')].some(n => n.dataset.cardId === id));
-            }
-            case 'quiz_state': return questions.has(question(msg)) || showsQuestion(msg) || (owed = true, false);
-            case 'log': return Boolean(msg?.data) && log(msg, seen);
-            case 'message_annotation': {
-                if (!isRoutingAck(msg)) return false;
-                const own = thread(msg);
-                if (!own && chatId === 1) return false;
-                return Boolean(routingAckBubble(feed, msg, chatId, own)) || (own && routingSend(msg))
-                    || ((own || msg.source_row_address && Number.isInteger(msg.chat_id) && msg.chat_id > 0)
-                        && heldOwnerReceipt(seen, msg, chatId));
-            }
-            default: return true;
+            });
+            return true;
+        case 'typing': case 'photo': case 'video': case 'document': case 'links': return thread(msg);
+        case 'card':
+            if (!thread(msg)) return false;
+            remember(() => cards.add(String(msg?.card?.card_id || '')));
+            return true;
+        case 'card_state': {
+            const id = String(msg?.card?.card_id || '');
+            return Boolean(id) && (cards.has(id) || [...feed.querySelectorAll('[data-card-id]')].some(n => n.dataset.cardId === id));
+        }
+        case 'quiz_state': return questions.has(question(msg)) || showsQuestion(msg) || (owed = true, false);
+        case 'log': return Boolean(msg?.data) && log(msg, seen);
+        case 'message_annotation': {
+            if (!isRoutingAck(msg)) return false;
+            const own = thread(msg);
+            if (!own && chatId === 1) return false;
+            return Boolean(routingAckBubble(feed, msg, chatId, own)) || (own && routingSend(msg))
+                || ((own || msg.source_row_address && Number.isInteger(msg.chat_id) && msg.chat_id > 0)
+                    && heldOwnerReceipt(seen, msg, chatId));
+        }
+        default: return true;
+        }
+    };
+    return {
+        // Whether it keeps the frame, and which inline field can fall back to its stored copy. Record row identities only
+        // when the socket has room for the row, so oversized frames do not widen the hold's view or its indexes.
+        admits(event, msg, seen = {}, remember = fn => fn()) {
+            const kept = Boolean(admit(event, msg, seen, remember));
+            const inline = !kept ? '' : event === 'photo' ? 'image_base64' : event === 'video' ? 'video_base64' : '';
+            return inline && typeof msg[inline] === 'string' && msg[inline] && stored(msg.download_url) ? inline : kept;
+        },
+        receipt: (msg) => !foreign() && thread(msg) && outcome(msg, msg.role === 'user'),
+        owe() { owed = true; },
+        owed: takeOwed,
+        // Question changes and linked send receipts in the same replay wait for one census after the rows paint.
+        reread(open, done) {
+            if (!afterCensus) { void census(open).then(done); return; }
+            owed = true;
+            if (done) afterCensus.push(done);
+        },
+        replay(draw, back, showEvent) {
+            const done = afterCensus = [];
+            try { return draw(); }
+            finally {
+                afterCensus = null;
+                if (takeOwed() || back) void census(undefined, showEvent).then(() => done.forEach(settle => settle()));
             }
         },
-        owe() { owed = true; },
-        owed() { const was = owed; owed = false; return was; },
     };
 }
 
-/** A window's look-aways (chat.js). A hide, show, blur or focus ends a look (`look`, chat_decision). A hide, or a blur out
- * of the page (not into a frame of it), starts a look-away; the show or the focus that ends it reads once (`back`, told
- * whether the kept frames gave an open): a focus after a show, or a hide after a blur, adds none. */
+/** A window's look-aways (chat.js), from its own events (`watch`, heard while the room is not away: `left`). A hide,
+ * show, blur or focus ends a look (`look`, chat_decision). A hide, or a blur out of the page (not into a frame of it),
+ * starts a look-away; the show or the focus that ends it reads once (`back`, told whether the kept frames gave an open):
+ * a focus after a show, or a hide after a blur, adds none. The room's own steps follow a hide (`hidden`) and make a show
+ * (`shown`, which ends with `show`); a read the hidden window holds back waits for that show or for the room's leaving
+ * (`whenShown`, `wake`). */
 export function createLookAway({ look, back }) {
-    let away = false, frameBlur = null;
+    let away = false, frameBlur = null, waiting = null, resolve = null;
     const cancel = () => { clearTimeout(frameBlur); frameBlur = null; };
     const end = (opened) => { if (away) { away = false; back(opened); } };
-    return {
+    const looks = {
         hide() { cancel(); away = true; look(); },
         show(opened) { cancel(); look(); away = true; end(opened); },
         blur(doc) {
@@ -438,41 +583,91 @@ export function createLookAway({ look, back }) {
         },
         focus(doc) { cancel(); look(); if (!doc.hidden) end(false); },
         reset() { cancel(); away = false; },
+        whenShown: () => waiting ||= new Promise((done) => { resolve = done; }),
+        wake() { const done = resolve; waiting = resolve = null; done?.(); },
+        watch(doc, win, { left, hidden, shown, focused }) {
+            const visibility = (event) => left() || (doc.hidden ? (looks.hide(), hidden()) : shown(event));
+            const focus = (e) => left() || (e?.type !== 'focus' ? looks.blur(doc) : (looks.focus(doc), focused()));
+            doc.addEventListener('visibilitychange', visibility);
+            win.addEventListener?.('focus', focus); win.addEventListener?.('blur', focus);
+            return () => {
+                looks.reset();
+                doc.removeEventListener('visibilitychange', visibility);
+                win.removeEventListener?.('focus', focus); win.removeEventListener?.('blur', focus);
+            };
+        },
     };
+    return looks;
 }
 
-/** A Project room's own view of the page's one socket (app.js). Away (`pause`), its subscriptions are released but for
- * its sends' custody; back (`resume`), they are taken again and, with the socket open, the room hears `open` as after a
+/** A room's own view of the page's one socket (app.js). Away (`pause`), its subscriptions are released but for its
+ * sends' custody; back (`resume`), they are taken again and, with the socket open, the room hears `open` as after a
  * reconnect (`previouslyConnected`), marked `resumed` so the return's paint request can share its catch-up read. A
- * real socket reconnect has no such mark and still owes a read newer than one it interrupted. In a hidden window
- * (`hold(admits)`) the room draws nothing; shown (`release`), what it kept reaches its handlers in order, before any
- * read (chat.js `handleVisibility`), and it says whether the room heard an open. */
+ * real socket reconnect has no such mark and still owes a read newer than one it interrupted. Main away
+ * (`pause(admits)`) hears that custody at once and keeps what it would draw, a hold its hidden window began included:
+ * back, it is owed no open, its kept frames say what came. In a hidden window (`hold(admits)`) the room draws nothing;
+ * shown (`release`), what it kept reaches its handlers in order, before any read (chat.js `present`), and it says whether
+ * an open reached its handlers, with one recovery open if replay left a gap or still owes a read (`owed`). */
 export function roomSocket(ws) {
     const subscriptions = new Set();
-    // held: { frames: [[event, msg, socket, scope]], chars, gap, admits, last, seen }
-    let paused = false, held = null;
+    // held: { frames: [[event, msg, socket, scope, weight, flood, replaceableInlineField]], chars, gap, full, ... }
+    let paused = false, keeping = false, held = null;
     const proof = () => [ws.ws, ws.servingProfileScope?.() || ''];
-    const start = (admits, receipt) => ({ frames: [], chars: 0, gap: false, admits, receipt, last: null, seen: {} });
+    const start = (admits, receipt) => ({ frames: [], chars: 0, gap: false, full: false, admits, receipt, last: null, seen: {} });
+    const shedFlood = () => {
+        held.frames = held.frames.filter(frame => {
+            if (!frame[5]) return true;
+            held.gap = true;
+            held.chars -= frame[4];
+            return false;
+        });
+    };
     const keep = (event) => (msg) => {
-        // Every subscription of one event hears the same frame: it is asked about and counted once.
+        // Every subscription of one event hears the same frame: it is asked about and counted once, then let go.
         if (!held || held.last?.[0] === event && held.last[1] === msg) return;
         held.last = [event, msg];
-        if (event === 'chat' && (msg?.role === 'user' || msg?.system_type === 'initialization_notice')) held.receipt?.(msg);
-        if (!LIFECYCLE.has(event)) {
-            if (held.gap || !held.admits(event, msg, held.seen)) return;
-            held.chars += weigh(msg);
-            if (held.frames.length >= HOLD_FRAMES || held.chars > HOLD_CHARS) {
-                held.frames = held.frames.filter(([kept]) => LIFECYCLE.has(kept)); held.gap = true; return;
-            }
+        queueMicrotask(() => { if (held?.last?.[1] === msg) held.last = null; });
+        if (!paused && event === 'chat' && (msg?.role === 'user' || msg?.system_type === 'initialization_notice')) held.receipt?.(msg);
+        if (LIFECYCLE.has(event)) return void held.frames.push([event, msg, ...proof(), 0, false]);
+        const noise = flood(event, msg);
+        if (held.full || noise && held.gap) return;
+        let remember;
+        const admitted = held.admits(event, msg, held.seen, note => { remember = note; });
+        if (!admitted) return;
+        const inline = admitted === true ? '' : admitted;
+        // The host emits standard base64 (no JSON escapes). Weigh without copying it into a large JSON string.
+        const weight = inline ? weigh({ ...msg, [inline]: '' }) + msg[inline].length : weigh(msg);
+        const frame = [event, msg, ...proof(), weight, noise, inline];
+        if (frame[4] > HOLD_CHARS) compactMedia(frame);
+        if (frame[4] > HOLD_CHARS) return void (held.gap = true);  // never kept, pushes nothing out
+        const countOver = () => held.frames.length >= HOLD_FRAMES;
+        const charsOver = () => held.chars + frame[4] > HOLD_CHARS;
+        if (noise && (countOver() || charsOver())) {
+            shedFlood();
+            return void (held.gap = true);
         }
-        held.frames.push([event, msg, ...proof()]);
+        if (countOver()) shedFlood();  // releasing inline bytes cannot create a frame slot
+        if (!countOver() && charsOver()) {
+            for (const kept of held.frames) {
+                held.chars -= compactMedia(kept);
+                if (!charsOver()) break;
+            }
+            if (charsOver()) compactMedia(frame);
+            if (charsOver()) shedFlood();
+        }
+        if (countOver() || charsOver()) return void (held.gap = held.full = true);
+        held.chars += frame[4];
+        held.frames.push(frame);
+        remember?.();
     };
     const attach = (sub) => {
         const custody = paused ? CUSTODY[sub.event] : null;
-        const fn = custody ? (msg) => custody(msg) && sub.fn(msg)
-            : !held || !AT_ONCE.has(sub.event) ? (held ? keep(sub.event) : sub.fn)
-                : sub.event === 'close' ? (msg) => { if (held) held = start(held.admits, held.receipt); sub.fn(msg); } : sub.fn;
-        sub.off = paused && !custody ? null : ws.on(sub.event, fn);
+        const own = custody ? (msg) => custody(msg) && sub.fn(msg) : sub.fn;
+        const kept = held && (!paused || keeping) && !AT_ONCE.has(sub.event) && keep(sub.event);
+        const fn = !held || paused && !keeping ? (!paused || custody) && own
+            : sub.event === 'close' ? (msg) => { if (held) held = start(held.admits, held.receipt); own(msg); }
+                : !kept ? own : custody ? (msg) => { own(msg); kept(msg); } : kept;
+        sub.off = fn ? ws.on(sub.event, fn) : null;
     };
     const reattach = () => {
         for (const sub of subscriptions) { sub.off?.(); attach(sub); }
@@ -498,19 +693,19 @@ export function roomSocket(ws) {
             attach(sub);
             return () => { sub.off?.(); subscriptions.delete(sub); };
         },
-        pause() {
-            held = null;
-            if (paused) return;
+        pause(admits = null, receipt = null) {
+            keeping = Boolean(admits);
+            held = keeping ? held || start(admits, receipt) : null;
             paused = true;
             reattach();
         },
-        // Armed away too (a return while hidden: chat.js `stay` precedes `resume`); a later pause drops it.
+        // Armed away too (a return while hidden: chat.js `stay` precedes `resume`); a later plain pause drops it.
         hold(admits = () => true, receipt = null) {
             if (held) return;
             held = start(admits, receipt);
             reattach();
         },
-        release() {
+        release(owed = false, draw = (replay) => replay()) {
             if (!held) return false;
             const { frames } = held;
             let { gap } = held, opened = false;
@@ -518,31 +713,47 @@ export function roomSocket(ws) {
             reattach();
             if (ws.foreignProfile?.() === true) return false;  // another profile serves now: the page reloads
             const [socket, scope] = proof();
-            for (const [event, msg, from, as] of frames) {
-                // Only a positive match is given: the socket it came on is the one shown on, under the same serving profile.
-                // No socket or no scope proves nothing (a live frame of an unscoped page still passes, ws.js); an open precedes
-                // its socket's profile: that socket's own, whatever scope it came under.
-                if (!from || from !== socket || event !== 'open' && (as !== scope || !as && !LIFECYCLE.has(event))) {
-                    gap = true; continue;
+            let failures = 0;
+            const dispatch = (event, msg) => {
+                const before = failures;
+                let delivered = false;
+                for (const sub of [...subscriptions]) {
+                    if (sub.event !== event || !subscriptions.has(sub)) continue;
+                    try { sub.fn(msg); delivered = true; } catch { failures += 1; gap = true; }
                 }
-                opened ||= event === 'open';
-                for (const sub of [...subscriptions]) if (sub.event === event && subscriptions.has(sub)) sub.fn(msg);
+                return delivered && failures === before;
+            };
+            try {
+                draw(() => {
+                    for (const [event, msg, from, as] of frames) {
+                        // Rows need this socket and its nonempty profile. Lifecycle proofs can arrive before it.
+                        if (!from || from !== socket || event !== 'open' && (as !== scope || !as && !LIFECYCLE.has(event))) {
+                            gap = true; continue;
+                        }
+                        if (dispatch(event, msg) && event === 'open') opened = true;
+                    }
+                });
+            } catch {
+                // A grouped draw can fail after its frames returned. It leaves the same recovery debt as a handler.
+                failures += 1;
+                gap = true;
             }
-            // An open it gives reads the whole newest page now. A room that hears none but lost frames (past its bound, or
-            // of another socket or profile) returns as from away, reading what it missed once.
-            if (gap && !opened && ws.isConnected?.() !== false) {
-                opened = true;
-                for (const sub of [...subscriptions]) if (sub.event === 'open') sub.fn({ previouslyConnected: true, resumed: true });
+            // A delivered open already asks for history. Otherwise a gap returns through the ordinary catch-up path.
+            if ((gap || owed) && !opened && ws.isConnected?.() !== false) {
+                opened = dispatch('open', { previouslyConnected: true, resumed: true });
             }
+            // A thrown value can itself contain private frame data; report the failure count only.
+            if (failures) console.warn('Room frame replay failed', { failures });
             return opened;
         },
         resume() {
             if (!paused) return;
-            paused = false;
+            const whole = keeping && Boolean(held);  // kept since it left: its frames say what came
+            paused = keeping = false;
             reattach();
-            if (ws.isConnected?.() === false) return;
+            if (whole || ws.isConnected?.() === false) return;
             const open = { previouslyConnected: true, resumed: true };
-            if (held) return void held.frames.push(['open', open, ...proof()]);  // heard when shown (`release`)
+            if (held) return void held.frames.push(['open', open, ...proof(), 0, false]);  // heard when shown (`release`)
             for (const sub of [...subscriptions]) if (sub.event === 'open') sub.fn(open);
         },
     };

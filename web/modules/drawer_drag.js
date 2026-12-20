@@ -91,8 +91,9 @@ export function settleMs(remaining, velocity) {
 
 export function bindDrawerDrag({
     sidebar, scrim, isOpen, setOpen, isStack, isCoarse,
-    // The drag takes the scrim: whoever fades it out after a close (app.js) lets go of it.
-    onGrab = () => {},
+    // A finger holds the drawer (true) from the moment its drag takes hold until its release or restore has started
+    // the settle (false): the room it pushes aside is covered all that time (shell_motion.js `hold`).
+    onHold = () => {},
     // The layout owner's change notification (layout.js onLayoutChange): returns its disposer.
     onLayout = () => () => {},
     // A finger's release latched the drawer open or closed (haptics.js `snap`); a spring back to where it was is no
@@ -213,7 +214,7 @@ export function bindDrawerDrag({
             for (const el of moving) el.style.removeProperty('--drawer-settle');
             moving = [sidebar, scrim, ...(also() || []).filter(Boolean)];
             for (const el of moving) el.style.removeProperty('--drawer-settle');
-            onGrab();
+            onHold(true);
             if (!g.startOpen) scrim.hidden = false;
             paint(true);
             setProgress(g.startOpen ? 1 : 0);
@@ -255,6 +256,7 @@ export function bindDrawerDrag({
             if (byFinger) onSnap(open);
             setOpen(open);
         } else if (!open) hideScrimAfter(ms);  // sprang back closed: the scrim fades with it
+        onHold(false);
         tail.arm();
     }
 
@@ -274,6 +276,7 @@ export function bindDrawerDrag({
         settle(ms);
         paint(false);
         if (!gg.startOpen) hideScrimAfter(ms);
+        onHold(false);
     }
 
     // The page itself never scrolls under a dragged drawer (registered up front: see the module comment).

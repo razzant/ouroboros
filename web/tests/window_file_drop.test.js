@@ -178,6 +178,33 @@ test('nobody receives while no room is on screen or a dialog owns the window, an
     } finally { main.release(); sh.restore(); }
 });
 
+test('a room kept for its return behind another page is laid out but unseen, and nobody receives', () => {
+    const sh = shell();
+    const main = room({ main: true });
+    try {
+        // Settings is the page shown; style.css keeps Main laid out behind it, hidden with visibility and
+        // content-visibility. The window takes the file but no room lights up or stages it.
+        let covered = true;
+        main.page.matches = (selector) => covered && selector === '#page-chat:not(.active)';
+        const refused = (at) => {
+            const seen = ['dragenter', 'dragover'].map((type) => sh.fire(type, at));
+            const drop = sh.fire('drop', at, { files: [FILE] });
+            return [...seen.map((event) => [event.defaultPrevented, event.dataTransfer.dropEffect]), drop.defaultPrevented,
+                main.lit(), sh.receives(), main.staged.length];
+        };
+        const nobody = [[true, 'none'], [true, 'none'], true, false, null, 0];
+        assert.deepEqual(refused(chrome()), nobody, 'the hidden room is no room on screen');
+        assert.deepEqual(refused(inside(main.page)), nobody, 'not even under its own pointer');
+        // Back on the chat page the retention is gone and the engine sees Main again: it takes the file as before.
+        covered = false;
+        const over = sh.fire('dragover', chrome());
+        assert.deepEqual([over.defaultPrevented, over.dataTransfer.dropEffect, main.lit(), sh.receives(), main.hint.textContent],
+            [true, 'copy', true, 'main', 'Drop files anywhere to attach to Main']);
+        sh.fire('drop', chrome(), { files: [FILE] });
+        assert.deepEqual(main.staged.map((file) => file.name), ['dropped.txt']);
+    } finally { main.release(); sh.restore(); }
+});
+
 test('a room leaving under the pointer takes nothing, and nobody takes the file in its place', () => {
     const sh = shell();
     const panel = projectPanel();

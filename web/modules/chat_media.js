@@ -303,12 +303,14 @@ export function createChatMedia({
     const transients = new Map();  // close -> its row
     let destroyed = false;
     // Living cards are delivered rows too: Copy takes their fallback text, Reply their row address, Share the card
-    // itself (chat_cards.js), with this room's hold on its sheet.
-    const cards = createChatCards({ frameNode: bubbleFrameNode, composer, onDomWrite, decorate(bubble, msg, text, describe) {
-        attachCopyControl(bubble, () => bubble.dataset.rowWords ?? text);  // a replaced card's words are its new ones
-        if (describe) recordCardSource(bubble, describe, (close) => holdTransient(bubble, close));
-        replies?.decorate(bubble, msg);
-    } });
+    // itself (chat_cards.js), with this room's hold on its sheet. Their reads keep the room's visit (`wireDeliveries`).
+    let cardVisit = null;
+    const cards = createChatCards({ frameNode: bubbleFrameNode, composer, onDomWrite, visit: () => cardVisit?.(),
+        decorate(bubble, msg, text, describe) {
+            attachCopyControl(bubble, () => bubble.dataset.rowWords ?? text);  // a replaced card's words are its new ones
+            if (describe) recordCardSource(bubble, describe, (close) => holdTransient(bubble, close));
+            replies?.decorate(bubble, msg);
+        } });
 
     // A disposer owned like a listener (a late answer's end too): its owner's release, reset or destroy runs it.
     function own(dispose, owner) { disposers.add(dispose); resourceOwners.set(dispose, owner); return dispose; }
@@ -1157,10 +1159,12 @@ export function createChatMedia({
         buildQuizCard,
         applyQuizStateFrame,
         messagesRoot,
+        captureCardVisit,
         deliverContentMutation = (mutate) => mutate(),
         // A live question or its lifecycle changed what waits for the owner: the caller re-reads the state.
         onQuestionFrame = () => {},
     }) {
+        cardVisit = captureCardVisit;
         const keysFor = (msg, legacy) => ({ legacy, exact: msg.history_id ? `history:${msg.history_id}` : legacy });
         function alreadyRendered(msg, keys) {
             if (seenMessageKeys.has(keys.exact)) return true;
@@ -1275,6 +1279,7 @@ export function createChatMedia({
         attachCopyControl,
         mountAttachments,
         wireDeliveries,
+        replayCards: cards.replayCards,
         reset,
         release,
         closeTransient,

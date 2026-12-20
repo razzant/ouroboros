@@ -491,9 +491,8 @@ def _main_cards(page, phase):
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_return(direct_server_with_data, engine):
-    """Covered by a phone Project, Main hears no work frames. Its return reads the server's saved history: a task whose
-    progress the supervisor saved has its card again, exactly as on a fresh page load. A task heard only through live
-    log frames (never saved) has none until its next frame, also as on a fresh load; Main left live draws both."""
+    """Main covered by a phone Project keeps both cards undrawn for its same-socket, same-profile return.
+    A fresh load can rebuild only the card backed by saved progress, whether Main was covered or visible."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]
@@ -521,20 +520,32 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
         page.locator("#chat-messages[data-history-hydrated=true]").wait_for()
         page.evaluate(_SETTLE_RESTORE_FRAMES)
 
+    def confirmed_connection(page):
+        # OPEN alone does not let roomSocket release held frames. Wait for the fixture's real profile proof.
+        return page.wait_for_function("""() => {
+            const ws = window.__ouroWs;
+            const scope = ws?.servingProfileScope();
+            const expected = document.querySelector('meta[name="ouroboros-chat-preview-scope"]')?.content;
+            const socket = window.__testSockets.indexOf(ws?.ws);
+            return socket >= 0 && ws.isConnected() && scope && scope === expected && {scope, socket};
+        }""").json_value()
+
     readouts = {}
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            # Negative control: Main on screen draws both cards from their frames.
+            # Positive control: Main on screen draws both cards from their frames.
             page, _ = _client(browser, direct_server_with_data["url"], "cover", [])
             hydrated(page)
+            confirmed_connection(page)
             work(page, "live")
             readouts["live"] = _main_cards(page, "live")
             page.close()
-            # Covered on a phone: nothing is drawn; then the return's catch-up read.
+            # Covered on a phone: nothing is drawn; returning to Main releases what it kept.
             page, _ = _client(browser, direct_server_with_data["url"], "cover", [])
             hydrated(page)
             readouts["fresh_after_live"] = _main_cards(page, "live")
+            readouts["connection_before"] = confirmed_connection(page)
             back = _cover_main(page, data, "phone")
             page.evaluate(_WATCH_MAIN)
             work(page, "covered")
@@ -542,10 +553,11 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
             readouts["covered_writes"] = page.evaluate("mainWrites")
             page.evaluate("mainWatch.disconnect()")
             back()
-            _wait_for(page, lambda: "saved-covered" in _main_cards(page, "covered"))
+            _wait_for(page, lambda: "logged-covered" in _main_cards(page, "covered"))
             page.wait_for_timeout(800)
             readouts["returned"] = _main_cards(page, "covered")
-            # A fresh page load reads the same saved sources.
+            readouts["connection_after"] = confirmed_connection(page)
+            # Reload loses the live hold; only saved progress can rebuild a card.
             page.reload(wait_until="domcontentloaded")
             hydrated(page)
             page.wait_for_timeout(800)
@@ -557,7 +569,9 @@ def test_main_work_that_ran_while_covered_is_restored_from_saved_history_on_retu
     assert readouts["live"] == ["logged-live", "saved-live"], readouts
     assert readouts["fresh_after_live"] == ["saved-live"], ("a fresh load has no source for a log-only task", readouts)
     assert readouts["covered"] == [] and readouts["covered_writes"] == 0, readouts
-    assert readouts["returned"] == readouts["fresh_load"] == ["saved-covered"], readouts
+    assert readouts["connection_before"] == readouts["connection_after"], readouts
+    assert readouts["returned"] == ["logged-covered", "saved-covered"], readouts
+    assert readouts["fresh_load"] == ["saved-covered"], readouts
 
 
 # A hidden window as the page sees it (the tab or app in the background, a locked phone): `document.hidden` and the
@@ -667,37 +681,51 @@ def _settled(page, counts):
     raise AssertionError(f"the page's state reads never settled: {counts}")
 
 
-def _hidden_then_shown(page, counts):
+def _hidden_then_shown(page, counts, *, quiz_chat_id=None):
     """The state reads a page asks while hidden across 21 s of its clock (past its 20 s read), then once shown again."""
     page.clock.pause_at(page.evaluate("Date.now()") / 1000 + 1)  # from here only the test moves the page's clock
     _settled(page, counts)
     before = counts["sent"]
     page.evaluate(_HIDE, True)
     page.clock.fast_forward(21_000)  # every timer of the page that falls due runs once
+    if quiz_chat_id is not None:
+        quiz = page.locator('.chat-quiz-card[data-quiz-id="shown-question"]')
+        # Dispatch without _emit_ws_frame's rAF wait: the clock must stay paused to exclude interval reads.
+        page.evaluate("""frame => [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN)
+            .dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}))""", {
+            "type": "quiz", "role": "assistant", "question": "What arrived while the window was hidden?",
+            "chat_id": quiz_chat_id, "project_thread": quiz_chat_id != 1, "ts": "2026-11-04T09:30:01Z",
+            "task_id": "show-asker", "quiz_id": "shown-question", "wait_for_answer": False,
+            "options": [{"label": "Yes"}, {"label": "No"}],
+        })
+        assert quiz.count() == 0, "the room must hold the live question while hidden"
     _settled(page, counts)
     hidden = counts["sent"] - before
     page.evaluate(_HIDE, False)
     _settled(page, counts)
+    if quiz_chat_id is not None:
+        assert quiz.count() == 1, "the held question must replay; a shell-only return is not this test"
     return [hidden, counts["sent"] - before - hidden]
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direct_server_with_data, engine):
     """The page reads its state only while it is shown (app.js): hidden past its 20 s read, Settings and the Dashboard
-    ask nothing, and shown again each reads once (Settings' own home read joins that one). Main, which a hidden window
-    leaves live, reads once too: its quiet history reconcile reads no state. Each place gets a fresh page whose clock is
-    installed before the page's own timers start, so its one 21 s jump stays under ws.js's 45 s silence watchdog."""
+    ask nothing, and shown again each reads once (Settings' own home read joins that one). In Main and a Project a kept
+    quiz owes a census; whichever listener runs first, the shell and replay share that read. Each place gets a fresh
+    page whose clock starts before its timers, so one 21 s jump stays under ws.js's 45 s watchdog."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]
     for row in _rows("Main", 12):
         dialogue_store.append(data, "chat", {**row, "chat_id": 1})
     advance_room_revision(data, chat_id=1)
+    project_chat, _ = _seed_room(data, "show-census", "Show census", _rows("Project", 3))
     reads = {}
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            for place in ("settings", "dashboard", "chat"):
+            for place, quiz_chat in (("settings", None), ("dashboard", None), ("chat", 1), ("project", project_chat)):
                 page = browser.new_page(viewport={"width": 1187, "height": 734})
                 counts = _state_reads(page)
                 page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
@@ -705,14 +733,16 @@ def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direc
                 page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
                 page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
                 page.locator("#chat-messages[data-history-hydrated=true]").wait_for()
-                if place != "chat":
+                if place == "project":
+                    _open(page, "show-census")
+                elif place != "chat":
                     _nav(page, place)
-                reads[place] = _hidden_then_shown(page, counts)
+                reads[place] = _hidden_then_shown(page, counts, quiz_chat_id=quiz_chat)
                 page.close()
             _record("hidden-state-reads", engine, reads, data)
         finally:
             browser.close()
-    assert reads == {"settings": [0, 1], "dashboard": [0, 1], "chat": [0, 1]}, reads
+    assert reads == {place: [0, 1] for place in ("settings", "dashboard", "chat", "project")}, reads
 
 
 def _done(chat_id, task_id, stamped):

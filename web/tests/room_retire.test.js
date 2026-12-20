@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createCatchUp, createHeldAdmission, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { durableChatMediaUrl } from '../modules/chat_activity.js';
+import { createCatchUp, createHeldAdmission, createLookAway, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 
 function room({ hidden = false, pending = false } = {}) {
     const page = { hidden, inert: false, dataset: {}, contains: (node) => node?.room === r };
@@ -440,7 +441,7 @@ test("a room's socket view carries the page's profile proofs, the saved-preview 
 
 // Owner 2026-12-10: a room in a hidden window keeps what it hears undrawn and gives it to its handlers, in order, when
 // shown. Its sends' outcome comes at once; a close drops what was kept (its reconnect reads that gap); past the bound it
-// keeps nothing and returns as from away.
+// keeps what fit and reads the rest on its return.
 test('a room in a hidden window keeps its frames for its return, its sends\' outcome heard at once', () => {
     const listeners = new Map();
     let connected = true;
@@ -474,7 +475,8 @@ test('a room in a hidden window keeps its frames for its return, its sends\' out
     socket.hold();
     for (let n = 0; n < 501; n += 1) ws.emit('chat', { n });
     socket.release();
-    assert.deepEqual(heard, [['open', '']], 'past its bound it kept nothing and returns as from away');
+    assert.deepEqual(heard, [...Array.from({ length: 500 }, (_, n) => ['chat', n]), ['open', '']],
+        'its bound of frames kept, in order; the one past it is read on its return');
 
     heard.length = 0;
     socket.hold();
@@ -563,7 +565,8 @@ test('a held room asks about each frame once, before counting it, and gives noth
 // The page socket's real handshake (ws.js): `connect` empties the serving scope, `open` comes under it, and the core's
 // `connection_profile` (its first frame) sets it before any other frame passes. A room in a hidden window across a
 // reconnect gives its handlers that open first, then the profile and what came after it: one open, one read. A frame
-// kept before the profile was known is uncertain once a scope serves; past the bound only the open and profile stay.
+// kept before the profile was known is uncertain once a scope serves; past the bound the open and profile stay with
+// what fit before it.
 test('a held room replays a reconnect in its true order and hears one open, however much it could not keep', () => {
     const listeners = new Map();
     let scope = 'scope-a', foreign = false;
@@ -603,8 +606,8 @@ test('a held room replays a reconnect in its true order and hears one open, howe
     profile('scope-a');
     for (let n = 0; n < 501; n += 1) ws.emit('chat', { n });
     assert.equal(socket.release(), true);
-    assert.deepEqual(heard, [['close', ''], ['open', 'open'], ['connection_profile', 'profile']],
-        'past its bound it keeps the open and profile, in order, and hears one open');
+    assert.deepEqual(heard, [['close', ''], ['open', 'open'], ['connection_profile', 'profile'],
+        ...Array.from({ length: 498 }, (_, n) => ['chat', n])], 'past its bound it keeps the open and profile, in order, with what fit, and hears one open');
 
     heard.length = 0;
     socket.hold();
@@ -654,6 +657,314 @@ test('a hidden window\'s admission remembers what it kept for that hold alone', 
     assert.deepEqual(heard, [], 'a later hold does not know the earlier one\'s question');
     assert.equal(held.owed(), true, 'its state is owed to one read on return');
     assert.equal(held.owed(), false);
+});
+
+// The page's one socket as the tests below drive it (ws.js: every frame to each subscriber of its type).
+function pageWs() {
+    const listeners = new Map();
+    return {
+        on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
+        emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
+        isConnected: () => true, ws: { id: 1 }, servingProfileScope: () => 'scope-a',
+    };
+}
+const word = (msg) => msg?.n ?? (msg?.resumed ? 'resumed' : '');
+
+test('a throwing replay subscriber leaves a recovery gap and cannot interrupt the remaining deliveries', (t) => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [];
+    const diagnostic = t.mock.method(console, 'warn', () => {});
+    const privateText = 'private frame body';
+    socket.on('chat', (msg) => {
+        if (msg.content) throw new Error(msg.content);
+        heard.push(['primary', msg.n]);
+    });
+    socket.on('chat', (msg) => heard.push(['peer', msg.n]));
+    socket.on('quiz', (msg) => heard.push(['quiz', msg.n]));
+    socket.on('open', (msg) => heard.push(['open', word(msg)]));
+    socket.hold();
+    ws.emit('chat', { n: 1, content: privateText });
+    ws.emit('chat', { n: 2 });
+    ws.emit('quiz', { n: 3 });
+    assert.equal(socket.release(), true, 'the replay gap triggered the ordinary recovery open');
+    assert.deepEqual(heard, [['peer', 1], ['primary', 2], ['peer', 2], ['quiz', 3], ['open', 'resumed']]);
+    assert.equal(socket.release(), false, 'a drained hold does not replay or recover again');
+    ws.emit('chat', { n: 4 });
+    assert.deepEqual(heard.slice(-2), [['primary', 4], ['peer', 4]], 'the room listens live again');
+    assert.equal(diagnostic.mock.callCount(), 1);
+    const [label, ...details] = diagnostic.mock.calls[0].arguments;
+    assert.ok(typeof label === 'string' && !label.includes(privateText));
+    assert.deepEqual(details, [{ failures: 1 }]);
+});
+
+test('a failed held open cannot stand for history recovery', (t) => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [];
+    t.mock.method(console, 'warn', () => {});
+    socket.on('open', (msg) => {
+        if (!msg.resumed) throw new Error('failed to set up a read');
+        heard.push('recovery');
+    });
+    socket.on('chat', () => heard.push('chat'));
+    socket.hold();
+    ws.emit('open', { previouslyConnected: true });
+    ws.emit('chat', {});
+    assert.equal(socket.release(), true);
+    assert.deepEqual(heard, ['chat', 'recovery']);
+});
+
+test('a failed grouped draw leaves one recovery after the delivered frames', (t) => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [];
+    const warn = t.mock.method(console, 'warn', () => {});
+    socket.on('chat', msg => heard.push(msg.n));
+    socket.on('open', msg => heard.push(word(msg)));
+    socket.hold();
+    ws.emit('chat', { n: 1 });
+    ws.emit('chat', { n: 2 });
+    assert.equal(socket.release(false, replay => { replay(); throw new Error('timeline draw failed'); }), true);
+    assert.deepEqual(heard, [1, 2, 'resumed']);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.equal(socket.release(), false);
+});
+
+// Main left for Settings or covered by a Project used to wait for a fresh read. Away it now keeps what it
+// would draw, as in a hidden window, and says it is away all the same.
+test('Main away keeps what it would draw and hears its custody at once; back, it is owed no open', () => {
+    const ws = pageWs();
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'log', 'outbound_sent', 'open', 'close', 'card_state']) socket.on(event, (msg) => heard.push([event, word(msg)]));
+    const receipts = [];
+    socket.pause(() => true, (msg) => receipts.push(msg.n));
+    assert.deepEqual([socket.paused, socket.holding, socket.isConnected()], [true, true, false],
+        'away as before (app.js reads `paused`, the room no live fact), and keeping');
+    ws.emit('chat', { n: 1, role: 'assistant' });
+    ws.emit('chat', { n: 2, role: 'user' });
+    ws.emit('chat', { n: 3, role: 'system', is_progress: true, task_incident: 'deadline' });
+    ws.emit('log', { n: 4, data: {} });
+    ws.emit('outbound_sent', { n: 5 });
+    ws.emit('card_state', { n: 6 });
+    socket.hold();  // a return while hidden arms its hold (chat.js `stay`): the one it has goes on
+    assert.deepEqual(heard, [['chat', 2], ['chat', 3], ['outbound_sent', 5]], 'its custody at once (it toasts, settles), nothing drawn');
+    assert.deepEqual(receipts, [], 'away, its custody settles its echo: the receipt is not asked again');
+    heard.length = 0;
+    socket.resume();
+    assert.deepEqual([socket.paused, socket.holding, heard], [false, true, []], 'back: no open, its frames wait for the release');
+    assert.equal(socket.release(), false, 'a whole keep is a healthy return');
+    assert.deepEqual(heard, [['chat', 1], ['chat', 2], ['chat', 3], ['log', 4], ['card_state', 6]], 'all it kept, in order');
+    ws.emit('chat', { n: 7 });
+    assert.deepEqual(heard.at(-1), ['chat', 7], 'live again');
+});
+
+test('Main away still reads what it owes or lost: a debt, a close, another socket; down, it claims no open', () => {
+    const ws = pageWs();
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'open', 'close']) socket.on(event, (msg) => heard.push([event, word(msg)]));
+    socket.pause(() => true);
+    ws.emit('chat', { n: 1 });
+    socket.resume();
+    assert.equal(socket.release(true), true, 'a read it still owed (chat.js: cut short, failed, never hydrated) is a catch-up');
+    assert.deepEqual(heard, [['chat', 1], ['open', 'resumed']], 'after what it kept');
+
+    heard.length = 0;
+    socket.pause(() => true);
+    ws.emit('chat', { n: 2 }); ws.emit('close'); ws.ws = { id: 2 }; ws.emit('open', { n: 'open' }); ws.emit('chat', { n: 3 });
+    socket.resume();
+    assert.equal(socket.release(true), true);
+    assert.deepEqual(heard, [['close', ''], ['open', 'open'], ['chat', 3]], 'what came before the close goes; its reconnect reads it, once');
+
+    heard.length = 0;
+    socket.pause(() => true);
+    ws.emit('chat', { n: 4 });
+    ws.ws = { id: 3 };  // a socket whose close it did not hear: what it kept proves nothing
+    socket.resume();
+    assert.equal(socket.release(), true);
+    assert.deepEqual(heard, [['open', 'resumed']]);
+
+    heard.length = 0;
+    socket.pause(() => true);
+    ws.isConnected = () => false;
+    socket.resume();
+    assert.equal(socket.release(true), false, 'still down: the real open will read');
+    assert.deepEqual(heard, []);
+});
+
+test('a hold its hidden window began goes on when Main leaves; a Project away keeps nothing, as before', () => {
+    const ws = pageWs();
+    const main = roomSocket(ws), project = roomSocket(ws);
+    const heard = { main: [], project: [] };
+    main.on('chat', (msg) => heard.main.push(msg.n));
+    project.on('chat', (msg) => heard.project.push(msg.n));
+    project.on('open', () => heard.project.push('open'));
+    main.hold(); project.hold();
+    ws.emit('chat', { n: 1 });
+    main.pause(() => true); project.pause();
+    ws.emit('chat', { n: 2 });
+    main.resume(); project.resume();
+    main.release(); project.release();
+    assert.deepEqual(heard, { main: [1, 2], project: ['open'] });
+});
+
+// A task's log and progress can flood a hold (a long run while the owner is in Settings): they go first, so the
+// answer to the owner still arrives the moment he is back, in its order; what went is read on that return.
+test('past its bound a held room lets its work\'s flood go first and keeps its dialogue in order', () => {
+    const ws = pageWs();
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'log', 'typing', 'open']) socket.on(event, (msg) => heard.push(`${event}:${word(msg)}`));
+    socket.pause(() => true);
+    ws.emit('chat', { n: 'question', role: 'user' });
+    for (let n = 0; n < 450; n += 1) ws.emit('log', { n, data: {} });
+    ws.emit('chat', { n: 'incident', role: 'system', is_progress: true, task_incident: 'deadline' });
+    for (let n = 450; n < 600; n += 1) ws.emit(n % 2 ? 'log' : 'chat', { n, role: 'assistant', is_progress: true, data: {} });
+    ws.emit('typing', { n: 'receipt', client_message_id: 'm1' });  // a send's receipt is no flood
+    ws.emit('typing', { n: 'dots' });
+    ws.emit('chat', { n: 'answer', role: 'assistant' });
+    heard.length = 0;  // its custody, the question and the incident, was heard at once
+    socket.resume();
+    assert.equal(socket.release(), true, 'what it let go is read on its return');
+    assert.deepEqual(heard, ['chat:question', 'chat:incident', 'typing:receipt', 'chat:answer', 'open:resumed']);
+
+    heard.length = 0;
+    socket.hold();
+    for (let n = 0; n < 3; n += 1) ws.emit('log', { n, data: {} });
+    ws.emit('chat', { n: 'kept' });
+    socket.release();
+    assert.deepEqual(heard, ['log:0', 'log:1', 'log:2', 'chat:kept'], 'within its bound the flood is kept like the rest');
+});
+
+test('a held room\'s dialogue fills its bound at most, and a frame past the whole bound is never kept', () => {
+    const ws = pageWs();
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'open', 'connection_profile']) socket.on(event, (msg) => heard.push(word(msg)));
+    const big = (n, size) => ({ n, content: 'x'.repeat(size) });
+    socket.hold();
+    ws.emit('chat', big('a', 1_500_000));
+    ws.emit('chat', big('huge', 4_100_000));  // past the whole bound alone: not kept, and it pushes nothing out
+    ws.emit('chat', big('b', 1_500_000));
+    ws.emit('chat', big('c', 1_500_000));  // the bound is full: nothing more is kept
+    ws.emit('chat', { n: 'd' });
+    ws.emit('connection_profile', { n: 'profile' });  // but the socket's own word
+    assert.equal(socket.release(), true);
+    assert.deepEqual(heard, ['a', 'b', 'profile', 'resumed'], 'in order, what it lost read on its return');
+});
+
+test('a rejected oversized delivery does not grow the hold’s index or admit unbound updates', () => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [], rows = [];
+    const held = createHeldAdmission({ feed: { querySelectorAll: () => [] }, thread: () => true,
+        log: () => false, row: msg => rows.push(msg.task_id), showsQuestion: () => false });
+    for (const event of ['card', 'card_state', 'quiz', 'quiz_state', 'chat', 'open']) {
+        socket.on(event, msg => heard.push(`${event}:${word(msg)}`));
+    }
+    const text = 'x'.repeat(4_000_001), quiz = { task_id: 'missing', quiz_id: 'dropped' };
+    socket.pause(held.admits, held.receipt);
+    ws.emit('quiz', { ...quiz, question: text });
+    ws.emit('card', { card: { card_id: 'missing' }, fallback_text: text });
+    ws.emit('quiz_state', { ...quiz, state: 'answered' });
+    ws.emit('card_state', { card: { card_id: 'missing' } });
+    ws.emit('chat', { task_id: 'fits', n: 'reply', content: 'Ready.' });
+    socket.resume();
+    assert.equal(socket.release(), true, 'the two gaps require repair');
+    assert.deepEqual(rows, ['fits'], 'only an admitted row can introduce a binding');
+    assert.deepEqual(heard, ['chat:reply', 'open:resumed']);
+    assert.equal(held.owed(), true, 'resolve the unknown question from the host');
+});
+
+test('a held photo and video keep their inline bytes within the bound; the room\'s own echo settles at once', () => {
+    const photoUrl = `/api/tasks/t1/artifacts/chat-media-${'a'.repeat(64)}.png`;
+    const videoUrl = `/api/tasks/t1/artifacts/chat-media-${'b'.repeat(64)}.mp4`;
+    const settled = [];
+    let foreign = false;
+    const held = createHeldAdmission({ feed: { querySelectorAll: () => [] }, thread: (msg) => msg.chat_id === 1, log: () => true,
+        showsQuestion: () => false, stored: durableChatMediaUrl, foreign: () => foreign,
+        outcome: (msg, user) => settled.push([msg.n, user]) });
+    const photo = { n: 1, chat_id: 1, image_base64: 'QUJD', mime: 'image/png', download_url: photoUrl, caption: 'c', ts: 't' };
+    const video = { n: 2, chat_id: 1, video_base64: 'REVG', mime: 'video/mp4', download_url: videoUrl };
+    const ws = pageWs(), socket = roomSocket(ws);
+    const got = [];
+    for (const event of ['photo', 'video', 'open']) socket.on(event, (msg) => got.push(msg));
+    socket.hold(held.admits);
+    ws.emit('photo', photo);
+    ws.emit('video', video);
+    ws.emit('video', { ...video, n: 3, chat_id: 2 });
+    assert.equal(socket.release(), false);
+    assert.deepEqual(got, [photo, video]);
+
+    held.receipt({ n: 2, chat_id: 1, role: 'user' });
+    held.receipt({ n: 3, chat_id: 2, role: 'user' });
+    foreign = true;
+    held.receipt({ n: 4, chat_id: 1, role: 'user' });
+    assert.deepEqual(settled, [[2, true]], 'only its own echo, and only on the profile it serves');
+});
+
+test('byte pressure makes room for dialogue using only server-backed media, in arrival order', () => {
+    const ws = pageWs(), socket = roomSocket(ws), heard = [];
+    const url = `/api/tasks/t1/artifacts/chat-media-${'a'.repeat(64)}.png`;
+    const video = Object.freeze({ n: 1, video_base64: 'REVG'.repeat(250_000), download_url: '/elsewhere.mp4' });
+    const photo = Object.freeze({ n: 2, image_base64: 'QUJD'.repeat(625_000), download_url: url, caption: 'photo' });
+    const held = createHeldAdmission({ feed: { querySelectorAll: () => [] }, thread: () => true,
+        log: () => true, showsQuestion: () => false, stored: durableChatMediaUrl });
+    socket.on('photo', (msg) => heard.push(['photo', msg.n, msg.image_base64.length, msg.download_url, msg.caption]));
+    socket.on('video', (msg) => heard.push(['video', msg.n, msg.video_base64.length, msg.download_url]));
+    socket.on('chat', (msg) => heard.push(['chat', msg.n, msg.content.length]));
+    socket.on('open', () => heard.push(['open']));
+    socket.pause(held.admits);
+    ws.emit('video', video);
+    ws.emit('photo', photo);
+    ws.emit('chat', { n: 3, content: 'x'.repeat(900_000) });  // fits only if the photo falls back to its durable copy
+    ws.emit('chat', { n: 4, content: 'answer' });
+    socket.resume();
+    assert.equal(socket.release(), false, 'same media by URL does not leave a history gap');
+    assert.deepEqual(heard, [['video', 1, 1_000_000, video.download_url], ['photo', 2, 0, url, 'photo'],
+        ['chat', 3, 900_000], ['chat', 4, 6]]);
+    assert.equal(photo.image_base64.length, 2_500_000, 'the shared frame still has its bytes');
+});
+
+test('Main suspended keeps what it would draw; back, that is drawn before the census reads; a Project keeps nothing', () => {
+    const instances = new Map();
+    const order = [];
+    const rooms = createRoomRetirement({ instances, latestState: () => ({ works: [] }) });
+    const main = room();
+    main.keeps = { admits: () => true, receipt: () => false };
+    main.ws.pause = function (...args) { this.paused = true; order.push(['pause', ...args]); };
+    main.ws.resume = function () { this.paused = false; order.push('resume'); };
+    main.stay = () => order.push('stay');
+    main.back = () => order.push('back');
+    main.hydrateStateSnapshot = () => order.push('census');
+    rooms.suspend(main);
+    rooms.restore(main);
+    assert.deepEqual(order, [['pause', main.keeps.admits, main.keeps.receipt], 'stay', 'resume', 'back', 'census']);
+    const project = room();
+    project.ws.pause = function (...args) { this.paused = true; order.push(['project', ...args]); };
+    instances.set('p1', project);
+    rooms.putAway('p1');
+    assert.deepEqual(order.at(-1), ['project', undefined, undefined]);
+});
+
+test('a room hears its window only while it is not away; a read the hidden window held waits for a show or a leaving', async () => {
+    const events = new Map();
+    const target = { addEventListener: (type, fn) => events.set(type, fn), removeEventListener: (type) => events.delete(type) };
+    const doc = { ...target, hidden: false, hasFocus: () => false };
+    const steps = [];
+    let left = false;
+    const looks = createLookAway({ look: () => steps.push('look'), back: (opened) => steps.push(`back:${opened}`) });
+    const unwatch = looks.watch(doc, target, { left: () => left, hidden: () => steps.push('hidden'),
+        shown: () => { steps.push('shown'); looks.show(true); }, focused: () => steps.push('focused') });
+    doc.hidden = true; events.get('visibilitychange')();
+    const waiting = looks.whenShown();
+    doc.hidden = false; events.get('visibilitychange')();
+    assert.deepEqual(steps, ['look', 'hidden', 'shown', 'look', 'back:true'], 'the room\'s own steps; its show reads once');
+    looks.wake();
+    await waiting;
+    steps.length = 0;
+    left = true;
+    doc.hidden = true; events.get('visibilitychange')(); events.get('blur')({ type: 'blur' });
+    assert.deepEqual(steps, [], 'away, it hears none of it');
+    const leaving = looks.whenShown();
+    looks.wake();  // the room left: what waited gives up
+    await leaving;
+    unwatch();
+    assert.equal(events.size, 0, 'unwatched, nothing listens');
 });
 
 test("a room's socket view offers every public method of the page socket that a room may call", async () => {
