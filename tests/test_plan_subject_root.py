@@ -169,10 +169,11 @@ def test_nested_probe_reuse_is_local_and_does_not_scan_past_a_body_match(env):
     probes = []
     real_git = review_body_fact._git
 
-    def observed_git(root, *args):
+    def observed_git(root, *args, service_probe=False):
         if args == ("rev-parse", "--show-toplevel"):
+            assert service_probe
             probes.append(root)
-        return real_git(root, *args)
+        return real_git(root, *args, service_probe=service_probe)
 
     env.monkeypatch.setattr(review_body_fact, "_git", observed_git)
     paths = [str(target / f"new-{i}" / "module.py") for i in range(500)]
@@ -692,10 +693,11 @@ def test_a_repository_is_judged_once_and_probes_are_reused_within_one_call_only(
     probes, judged = [], []
     real_git, real_fact = review_body_fact._git, review_body_fact.body_fact
 
-    def observed_git(root, *args):
+    def observed_git(root, *args, service_probe=False):
         if args == ("rev-parse", "--show-toplevel"):
+            assert service_probe
             probes.append(root)
-        return real_git(root, *args)
+        return real_git(root, *args, service_probe=service_probe)
 
     def observed_fact(root, **kwargs):
         judged.append(pathlib.Path(root))

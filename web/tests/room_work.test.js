@@ -1016,7 +1016,8 @@ function projectRoom(mount) {
 
 // DESIGN "Shell": a Project's name keeps one line and wins its bar. Where the room covers Main (a phone, a finger's docked
 // column) a name that line still cuts makes the consciousness chip show its brain alone (the chip's name keeps the whole
-// state); a desk keeps the chip's word and the name ends in an ellipsis; a name that fits leaves the chip whole.
+// state); a desk keeps the chip's word while the cut name still shows its start (here unmeasured, so shown; the browser
+// measures the start, tests/test_room_work_browser.py); a name that fits leaves the chip whole.
 test('a Project bar gives its one-line name the chip\'s word where the room covers Main, only while the name is cut', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work, resized = null, relayout = null;
@@ -1043,7 +1044,8 @@ test('a Project bar gives its one-line name the chip\'s word where the room cove
         assert.equal(named(36), 'mark', 'a name its one line would cut: the chip shows its brain alone');
         assert.equal(named(60), 'mark', 'still cut beside the brain: the name ends in an ellipsis, the chip stays small');
         assert.equal(named(12), 'whole', 'a short name gives the chip its word back');
-        // A desk keeps the chip's word and lets the name end in an ellipsis; a layout switch fits again.
+        // A desk keeps the chip's word while the name, ending in an ellipsis, still shows its start; a layout switch
+        // fits again.
         length = 60;
         root.dataset.layout = 'docked';
         relayout(); nextFrame();
