@@ -160,3 +160,79 @@ def test_only_a_known_empty_reader_or_bound_is_unavailable_an_absent_field_is_th
     assert f"from='{address}'" in _rows_reader('1', [row])
     for unheld in (_rows_reader('1', [{**row, 'reader': ''}]), _rows_reader('1', bounds=('', address))):
         assert 'memory_read(' not in unheld, unheld
+
+
+def _bridged(tmp_path):
+    """An active store and the fields of a Project's bridge row that Main shows (written elsewhere)."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.projects_registry import create_project
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    assert ChronicleStore(tmp_path).ensure_activated()['kind'] == 'activation'
+    chat = int(create_project(tmp_path, 'alpha')['chat_id'])
+    return dict(chat_id=chat, logical_room_chat_id=1, direction='out', source='skill:telegram',
+                transport={'kind': 'telegram', 'conversation_id': str(chat), 'bot_id': '123'})
+
+
+def _main_snapshot(tmp_path):
+    return mv.capture_memory_view(tmp_path, {'id': 'reader01', 'chat_id': 1},
+                                  replace(mv.ROLE_DEFAULTS['integrator'], room_id='1'))
+
+
+def _read_positions(tmp_path, first, last):
+    """The stream positions Main's row read returns between two addresses."""
+    return [pos for _address, _row, pos in chat_chain.iter_room_rows(tmp_path, '1', from_addr=first, to_addr=last)]
+
+
+@pytest.mark.parametrize('work', [False, True], ids=['lane-row', 'task-head'])
+def test_a_pending_later_copy_is_printed_as_a_gap_not_as_its_delivered_twin(tmp_path, work):
+    """One row stored twice, only the first delivered to Main: the second one's row address reads the first, so its
+    lane head and line, and its task line's last row, say this room's read does not hold it; the first stays plain."""
+    child = dict(task_id='child001', root_task_id='root0001', delegation_role='subagent') if work else {}
+    row = shared.msg('2026-11-29T00:01:00Z', 'The bridge answer.', **_bridged(tmp_path), **child)
+    ds.append(tmp_path, 'chat', dict(row), appearances=['room:1'])
+    ds.append(tmp_path, 'chat', dict(row), appearances=None)
+    address = chat_chain.format_address(chat_chain.row_address(row))
+    delivered, _pending = (pos for _address, stored, pos in chat_chain.iter_rows(tmp_path)
+                           if stored.get('text') == row['text'])
+    assert _read_positions(tmp_path, address, address) == [delivered]  # the bare row address reads the first copy
+    text = mv.render_room(_main_snapshot(tmp_path), mv.FULL_VIEW)
+    gap = "this room's read does not hold this copy"
+    if work:
+        assert f'chars, {address} ({gap}' in text and f'; {address}..{address}' in text, text
+    else:
+        held, pending = [line for line in text.splitlines() if address in line]
+        assert gap not in held and f'{address}; {gap}' in pending, text
+
+
+def test_the_reduced_task_facts_reader_orders_a_group_by_the_rows_its_room_holds(tmp_path):
+    """Work X's first copy is not delivered to Main, work Y's fact follows, then X's second copy is: X bounds the F1
+    reader by the copy Main holds, so the printed reader still reads Y."""
+    x = shared.msg('2026-11-29T00:01:00Z', 'X fact.', task_id='child001', root_task_id='root000x',
+                   delegation_role='subagent', **_bridged(tmp_path))
+    y = shared.msg('2026-11-29T00:02:00Z', 'Y fact.', direction='system', type='task_summary', task_id='root000y',
+                   status='completed')
+    ds.append(tmp_path, 'chat', dict(x), appearances=None)
+    ds.append(tmp_path, 'chat', dict(y))
+    ds.append(tmp_path, 'chat', dict(x), appearances=['room:1'])
+    captured = _main_snapshot(tmp_path)
+    x0, middle, x2 = (pos for _address, stored, pos in chat_chain.iter_rows(tmp_path)
+                      if stored.get('text') in (x['text'], y['text']))
+    ends = {'room_id': '1', 'from': chat_chain.format_address(chat_chain.row_address(y)),
+            'to': f"copy:{x2}#{chat_chain.row_address(x)['row_sha256']}"}
+    level = mv.FloorLevel((('F1', tuple(task['first'] for task in captured.room['lane2'])),))
+    for snap in (captured, mv.snapshot_from_json(mv.snapshot_json(captured))):
+        line = next(line for line in mv.render_room(snap, level).splitlines() if 'earlier task' in line)
+        returned, args = _read_unit(tmp_path, line)
+        assert _read_positions(tmp_path, args['from'], args['to']) == [middle, x2], line
+        assert 'X fact.' in returned and 'Y fact.' in returned
+        assert args == ends and '2026-11-29 00:02Z → 2026-11-29 00:01Z' in line, line  # Y's time, then X's
+    group = next(task for task in captured.room['lane2'] if task['task'] == 'root000x')
+    # ``stored_rank`` stays with ``stored_bounds`` (``memory_floor`` reads them as one identity).
+    assert (group['stored_rank'], group['reader_ranks']) == ([x0, x2], [x2, x2])
+    older = mv.snapshot_from_json(mv.snapshot_json(captured))  # captured before the reader keys: still renders
+    for task in older.room['lane2']:
+        task.pop('reader_ranks', None)
+        task.pop('reader_times', None)
+    assert 'earlier task' in mv.render_room(older, level)

@@ -519,9 +519,9 @@ def _first_copy_asks(monkeypatch):
 @pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
 def test_a_copy_shown_while_an_earlier_one_is_unindexed_reads_from_what_the_view_names(tmp_path, monkeypatch, others):
     """B2 is shown in Main while B1, the same row stored earlier, is not yet its appearance. The names the capture
-    itself prints for B2 read back B2: its ``newest`` (a page up to it takes B2), its projected reader and, in the
-    narrow view, its line. The narrow view asks once, over B2 alone; the whole view holds both copies and asks nothing,
-    its line as before."""
+    itself prints for B2 read back B2: its ``newest`` (a page up to it takes B2), its projected reader and its line.
+    The narrow view asks once, over B2 alone; the whole view holds both copies and asks nothing, and names B2's copy
+    on its line because Main's read does not hold B1."""
     from ouroboros import room_appearances
     from ouroboros.tools import chronicle
     from tests._dialogue import confirm_first_use
@@ -534,12 +534,23 @@ def test_a_copy_shown_while_an_earlier_one_is_unindexed_reads_from_what_the_view
     snap = _capture_room_view(tmp_path, 1, other_conversations=others)
     item = _lane_item(snap, b2[2])
     got = {"newest to": _positions(chronicle._expand(tmp_path, "1", {}, to_addr=snap.room["newest"])[2]),
-           "projection": _read_back(tmp_path, 1, _projected_reader(item))}
-    if not others:
-        got["print"] = _read_back(tmp_path, 1, _printed_reader(snap, item))
-    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], **({} if others else {"print": [b2[2]]})}
+           "projection": _read_back(tmp_path, 1, _projected_reader(item)),
+           "print": _read_back(tmp_path, 1, _printed_reader(snap, item))}
+    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], "print": [b2[2]]}
     assert asks == ([] if others else [(1, 2, 1)])  # one row asked: two transactions, B1's body alone
-    assert not others or "reads as" not in mv.render_room(snap)
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
+def test_a_pending_copy_behind_a_later_frontier_prints_the_address_that_reads_it(tmp_path, monkeypatch, others):
+    """The same with B1 behind a later frontier: no capture holds it, and B2's line names B2's copy."""
+    from ouroboros import memory_inventory
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    _b1, b2 = _bridge_in_main(tmp_path, indexed_first=False)
+    monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": b2[2]})
+    snap = _capture_room_view(tmp_path, 1, other_conversations=others)
+    assert _read_back(tmp_path, 1, _printed_reader(snap, _lane_item(snap, b2[2]))) == [b2[2]]
 
 
 @pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
@@ -570,10 +581,9 @@ def test_a_project_rooms_pending_reply_copy_reads_from_what_its_view_names(tmp_p
     item = _lane_item(snap, b2[2])
     assert item in snap.room["lane1"]
     got = {"newest to": _positions(chronicle._expand(tmp_path, str(room), {}, to_addr=snap.room["newest"])[2]),
-           "projection": _read_back(tmp_path, room, _projected_reader(item))}
-    if not others:
-        got["print"] = _read_back(tmp_path, room, _printed_reader(snap, item))
-    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], **({} if others else {"print": [b2[2]]})}
+           "projection": _read_back(tmp_path, room, _projected_reader(item)),
+           "print": _read_back(tmp_path, room, _printed_reader(snap, item))}
+    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], "print": [b2[2]]}
     assert asks == ([] if others else [(1, 2, 1)])
 
 

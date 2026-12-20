@@ -52,7 +52,7 @@ from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _mar
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import reader_field, stored_row_fields
+from ouroboros.memory_view_work import reader_field, shown_row, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -674,9 +674,9 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
     else:
-        (address, meta, _pos), cls = group[-1]
+        (_address, meta, _pos), cls = group[-1]
         status = (f"running or unreported; last row {meta.get('type') or meta.get('direction') or 'row'} by "
-                  f"{cls['author'].get('label')}, {meta.get('text_chars', 0)} chars, {chat_chain.format_address(address)}")
+                  f"{cls['author'].get('label')}, {meta.get('text_chars', 0)} chars, {shown_row(group[-1][0], names)}")
     children = list(dict.fromkeys(str(entry[1].get("task_id")) for entry, _cls in group
                                   if entry[1].get("task_id") and str(entry[1].get("task_id")) != root_id))
     tally = Counter(str(entry[1].get("status") or "unknown") for entry, _cls in group
@@ -695,7 +695,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
     reader = stored_row_fields([entry for entry, _cls in group], names)
     span = "..".join(reader.get("reader_bounds") or reader["stored_bounds"]) if reader.get("reader") != "" else "none of these rows reads in this room"
     parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')", span]
-    parts += [f"{name}: {chat_chain.format_address(entry[0])}" for entry, _cls in group
+    parts += [f"{name}: {shown_row(entry, names)}" for entry, _cls in group
               if (name := _typed_fact(entry[1]))] + ([notes] if notes else [])
     head = f"[{group[0][0][1].get('ts') or 'time not recorded'}; host; task {root_id}] "
     without = head + "; ".join(parts)
@@ -868,7 +868,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             facts["origin_gaps"] = sorted(origin_gaps)
     if spec.room_lanes and entries:
         facts["since"] = _minute(facts["facts"]["earliest"])  # the rows' first stored time, not the first row read
-        facts["lane1"], facts["lane2"] = readers.exact(*_lanes(root, entries, lineage, summaries, readers.of(room)))
+        facts["lane1"], facts["lane2"] = readers.exact(room, *_lanes(root, entries, lineage, summaries, readers.of(room)))
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
         from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words

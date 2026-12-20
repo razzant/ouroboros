@@ -813,6 +813,97 @@ def test_a_selector_naming_no_room_holds_rows_of_its_writers_room_alone(tmp_path
     assert returned == {('501', 0), (_ROOM, 1), (_ROOM, 3), ('501', 4)}, listing
 
 
+_AUTHORS = {'own': _ROOM, 'unknown': None, 'place': _ROOM, 'foreign': '501'}  # the writer's signed room, if any
+
+
+def _author(who):
+    """``knowledge.focus_signature`` of a writer in Main, a writer whose room was not recorded, a place's Presence (its
+    room is the place's, not signed) and a writer in another room."""
+    focus = {**shared.MIND['focus'], **({'room_id': _AUTHORS[who]} if _AUTHORS[who] else {}),
+             **({'place_id': 'place01'} if who == 'place' else {})}
+    return {**shared.MIND, 'focus': focus}
+
+
+@pytest.mark.parametrize('who', list(_AUTHORS))
+def test_a_selector_naming_no_room_yields_a_copy_only_where_its_writers_room_may_be_this_one(copied_room, tmp_path, who):
+    """B..C naming no room, then O..C in Main: B..C read its writer's room. A writer in Main took the copy at position 2
+    there, one in another room left the choice to O..C (position 3). A writer whose room is unknown may have taken either:
+    O..C holding position 3 surely does not decide, so the row is not found and neither copy is read."""
+    journal, (delayed, early, closing), opening = copied_room
+    told = (opening, early, delayed, closing)
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='From the early answer, then the whole.', author=_author(who),
+        request=[{'from': _address(early), 'to': _address(closing)},
+                 {'room_id': _ROOM, 'from': _address(opening), 'to': _address(closing)}],
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in told]},
+        scope={'rooms': {_ROOM: {'from': _address(opening), 'to': _address(closing)}}, 'stream_span': [0, 4]})
+    assert saved.ok, saved
+    before = journal.log_path.read_bytes()
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=saved.record['id'], members=True)
+    sure = who in ('own', 'foreign')
+    assert f'room:{_ROOM} 4 recorded, {3 + sure} found, {int(not sure)} missing' in listing, listing
+    opened, read = _follow_all(ctx, listing)
+    assert Counter(opened) == Counter(map(_address, told if sure else (opening, early, closing))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [True, True, who == 'own', who == 'foreign', True], read
+    assert journal.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize('who', ['own', 'unknown', 'foreign'])
+def test_a_task_selector_of_another_room_binds_no_owner_words_here(tmp_path, monkeypatch, who):
+    """Owner words stored twice (positions 3 and 2), told by a task selector naming no room, then {to: early} in Main.
+    Read in Main, the task selector may have held either copy (``_holds`` cannot say), so {to} cannot decide; written in
+    another room, it read none of Main's rows, and {to} alone took position 3. A closing range pins the span's end
+    past both copies, so the reader must reconstruct the choice rather than trusting a recorded endpoint."""
+    journal, (owner, early, closing), opening = _copied(tmp_path, monkeypatch, _row(2, 'Owner words delivered twice.'))
+    told = (opening, owner, early, closing)
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='The task, then up to the early answer.', author=_author(who),
+        request=[{'task_ids': [_WORK]}, {'room_id': _ROOM, 'to': _address(early)},
+                 {'room_id': _ROOM, 'from': _address(closing), 'to': _address(closing)}],
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in told]},
+        scope={'rooms': {_ROOM: {'from': _address(opening), 'to': _address(closing)}}, 'stream_span': [0, 4]})
+    assert saved.ok, saved
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=saved.record['id'], members=True)
+    sure = who == 'foreign'
+    assert f'room:{_ROOM} 4 recorded, {3 + sure} found, {int(not sure)} missing' in listing, listing
+    opened, read = _follow_all(ctx, listing)
+    assert Counter(opened) == Counter(map(_address, told if sure else (opening, early, closing))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [True, True, False, sure, True], read
+
+
+@pytest.mark.parametrize('home', ['writer', 'project'])
+def test_mains_conversation_holds_no_copy_of_another_rooms_row(tmp_path, monkeypatch, home):
+    """A Project holds an answer twice: a resumed import stores it first (position 4) before the opening, the early
+    answer and its copy (position 2). A writer in Main reads each row alone, then tells Main's conversation up to its
+    question, the Project from the opening to the early answer and its closing. Main's conversation is Main alone, so
+    the Project's range read the answer at position 4 (its address's own copy), never the copy at position 2."""
+    from ouroboros.projects_registry import create_project
+
+    room = str(create_project(tmp_path, 'Outside Main')['chat_id'])
+    work = {'chat_id': int(room), 'direction': 'out'}
+    opening, answer, early, closing = (_row(minute, text, **work) for minute, text in (
+        (1, 'Project opening.'), (2, 'Project answer.'), (3, 'Project early answer.'), (4, 'Project closing.')))
+    resume_import_behind_live_rows(tmp_path, monkeypatch, opening, answer, [early, dict(answer), closing])
+    question = _row(5, 'Main question.')
+    dialogue_store.append(tmp_path, 'chat', question)
+    observed = [pos for _address_row, _row_data, pos in chat_chain.iter_room_rows(tmp_path, room)]
+    assert observed == [0, 4, 1, 2, 3], observed
+    ctx = _context(tmp_path)
+    for row in (opening, answer, early, closing, question):
+        _credit(ctx, row=row)
+    over = [{'room_id': _ROOM, 'conversation': True, 'to': _address(question)},
+            {'room_id': room, 'from': _address(opening), 'to': _address(early)},
+            {'room_id': room, 'from': _address(closing), 'to': _address(closing)}]
+    node = _write(ctx, 'telling', over=over, **({'room_id': room} if home == 'project' else {}))['node_id']
+    listing = _memory_read(_context(tmp_path, task='reader03'), node_id=node, members=True)
+    assert f'room:{room} 4 recorded, 4 found, 0 missing' in listing, listing
+    returned = {pos for where, first, last in _ROW_ARGS.findall(listing) if where == room
+                for _a, _r, pos in chat_chain.iter_room_rows(tmp_path, where, from_addr=first, to_addr=last)}
+    assert returned == {0, 1, 3, 4}, listing
+
+
 @pytest.mark.parametrize('kind', ['page', 'telling'])
 def test_task_ids_are_read_as_the_task_selector_read_them(tmp_path, kind):
     """A task's answer shares its time with another row, so its record's read is contested. The selector named the task
@@ -913,6 +1004,46 @@ def test_a_tellings_single_ranges_resolve_nothing_when_no_read_copy_is_contested
         assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
         counts.append(len(resolved))
     assert counts[0] == counts[1], counts
+
+
+def test_a_revised_telling_end_leaves_its_unique_interior_readable(tmp_path):
+    """A revised edge no longer proves the selector's endpoint, but cannot replace an unchanged interior member."""
+    first, middle, last = (_row(n, word) for n, word in enumerate(('Opening.', 'Interior.', 'Old ending.'), 1))
+    journal = _stored(tmp_path, first, middle, last)
+    ctx = _context(tmp_path)
+    _follow(ctx, _ROOM, _address(first), _address(last))
+    node = _write(ctx, 'telling', over=[{'from': _address(first), 'to': _address(last)}])['node_id']
+    before = journal.log_path.read_bytes()
+    dialogue_store.revise_text(tmp_path, 'chat', dialogue_positions.row_at_position(tmp_path, 2).seq, 'New ending.')
+    follower = _context(tmp_path, task='reader03')
+    listing = _memory_read(follower, node_id=node, members=True)
+    assert f'room:{_ROOM} 3 recorded, 2 found, 1 missing' in listing, listing
+    opened, read = _follow_all(follower, listing)
+    assert opened == [_address(first), _address(middle)], listing
+    assert [memory_reading.inside(read, pos) for pos in range(3)] == [True, True, False], read
+    assert journal.log_path.read_bytes() == before
+
+
+def test_a_wider_read_moves_an_edges_earliest_place_with_the_rows_it_holds(tmp_path):
+    """Three rows at one time, told by A..C, its stored bounds clipped to B..C; another row's text was revised since. Read
+    within those bounds, A stands elsewhere, so C's earliest place is A's and A..C surely held nothing past A. The read of
+    the recorded span holds A too: C's earliest place is its own again and B is found, not left missing by the first."""
+    stamp = '2026-09-05T11:00:00+00:00'
+    first, middle, last = (shared.msg(stamp, f'Said at once, {n}.', direction='out') for n in range(3))
+    journal = _stored(tmp_path, first, middle, last, _row(30, 'Said later, revised since.'))
+    dialogue_store.revise_text(tmp_path, 'chat', dialogue_positions.row_at_position(tmp_path, 3).seq, 'Revised.')
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='Three rows of one time.', author=shared.MIND,
+        request=[{'room_id': _ROOM, 'from': _address(first), 'to': _address(last)}],
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in (first, middle, last)]},
+        scope={'rooms': {_ROOM: {'from': _address(middle), 'to': _address(last)}}, 'stream_span': [0, 2]})
+    assert saved.ok, saved
+    ctx = _context(tmp_path, task='reader03')
+    listing = _memory_read(ctx, node_id=saved.record['id'], members=True)
+    assert f'room:{_ROOM} 3 recorded, 3 found, 0 missing' in listing, listing
+    opened, read = _follow_all(ctx, listing)
+    assert Counter(opened) == Counter(map(_address, (first, middle, last))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(4)] == [True, True, True, False], read
 
 
 def _shared_openings(root):
