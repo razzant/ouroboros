@@ -595,6 +595,7 @@ OBSERVE_WORLD_MUTATION_TOOLS: frozenset[str] = frozenset({
     # writing files, running processes, integrating patches
     "write_file", "edit_text", "apply_patch", "edit_batch",
     "generate_image", "recover_image",
+    "inspect_video", "generate_video", "recover_video",
     "run_command", "run_script", "start_service", "stop_service", "verify_and_record",
     "skill_exec",  # an enabled skill's script
     # repository refs the catalog marks mutates_worktree

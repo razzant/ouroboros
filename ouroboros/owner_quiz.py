@@ -21,6 +21,7 @@ like the hurry projection):
             "publication_chat_id"?, "publication_bound_at"?,
             "closed_reason"?, "closed_at"?, "closed_by_task_id"?, "discharged_at"?,
             "secret_request"?, "secret_save"?, "secret_outcome"?,
+            "video_offer"?, "video_attempt"?,
         }, ...
     }
 
@@ -400,7 +401,7 @@ def _mutate_projection(
             paired_wait = str(wait.get("quiz_id") or "") if wait.get("state") == "waiting" else ""
             discharged = sorted(
                 (key for key, block in quizzes.items()
-                 if key != paired_wait and not (
+                 if key != paired_wait and not block.get("video_offer") and not (
                      quiz_needs_retention(block, (task_id, key)) or keep_allow_card(block) or block.get("computer_offer"))),
                 key=lambda key: str(quizzes[key].get("asked_at") or ""),
             )
@@ -416,6 +417,11 @@ def _mutate_projection(
 
 class ComputerOffer(NamedTuple):
     """A host-authored operation address; JSON tool arguments cannot construct it."""
+    fingerprint: str
+
+
+class VideoOffer(NamedTuple):
+    """The host's one-shot offer for this exact input, task and destination."""
     fingerprint: str
 
 
@@ -435,6 +441,7 @@ def record_asked(
     request_fingerprint: str = "",
     secret_request: Optional[Dict[str, Any]] = None,
     _computer_offer: Optional[ComputerOffer] = None,
+    _video_offer: Optional[VideoOffer] = None,
 ) -> Dict[str, Any]:
     """Worker-side projection write at ask time.
 
@@ -479,6 +486,7 @@ def record_asked(
         **({"request_fingerprint": request_fingerprint} if request_fingerprint else {}),
         **({"secret_request": dict(secret_request)} if secret_request else {}),
         **({"computer_offer": _computer_offer.fingerprint} if type(_computer_offer) is ComputerOffer else {}),
+        **({"video_offer": _video_offer.fingerprint} if type(_video_offer) is VideoOffer else {}),
     }
 
     refused: Dict[str, str] = {}
@@ -486,7 +494,8 @@ def record_asked(
     def _mutator(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         if prior := quizzes.get(str(quiz_id)):
             if (request_fingerprint and prior.get("request_fingerprint") != request_fingerprint
-                    or prior.get("computer_offer") != block.get("computer_offer")):
+                    or prior.get("computer_offer") != block.get("computer_offer")
+                    or prior.get("video_offer") != block.get("video_offer")):
                 refused["reason"] = "request_id_conflict"
             elif wait_for_answer and prior.get("wait_ended_at") and prior.get("state") == STATE_OPEN:
                 refused["reason"] = "wait_ended"

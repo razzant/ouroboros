@@ -182,6 +182,27 @@ def test_the_save_names_rows_left_pointing_at_a_removed_connection(settings_clie
         "connection": "openrouter@byok", "reason": "missing"}]
 
 
+def test_video_choices_are_connection_references_without_becoming_chat_routes(settings_client):
+    from ouroboros.provider_connections import model_routes
+
+    client, on_disk, _saved = settings_client
+    route_keys = {"OUROBOROS_VIDEO_ANALYSIS_MODEL": "openrouter@byok::google/gemini-helium",
+                  "OUROBOROS_VIDEO_GENERATION_MODEL": "openrouter@byok::google/veo-3.1"}
+    chat_routes = model_routes(on_disk)
+    on_disk.update(route_keys)
+    assert model_routes(on_disk) == chat_routes
+
+    for rows, reason in (([{**BYOK, "enabled": False}], "disabled"), ([], "missing")):
+        response = client.post("/api/settings", json={CONNECTIONS_KEY: rows})
+        assert response.status_code == 200, response.text
+        assert response.json()["connection_references"] == [
+            {"setting": key, "route": route, "connection": "openrouter@byok", "reason": reason}
+            for key, route in route_keys.items()
+        ]
+        assert {key: on_disk[key] for key in route_keys} == route_keys
+        assert model_routes(on_disk) == chat_routes
+
+
 def _catalog(monkeypatch, settings):
     seen = []
 

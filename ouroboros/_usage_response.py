@@ -1505,7 +1505,8 @@ def _provider_exception_facts(exc: BaseException, *, payload=_UNREAD_PAYLOAD) ->
     return status, str(code or ""), str(error_type or type(exc).__name__), message
 
 
-def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None) -> Optional[dict]:
+def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None, job_failure=False,
+                              private_body=None) -> Optional[dict]:
     """Retain full failure source in private CAS and expose only structural facts.
 
     A returned reply is a failure exactly when the adapters find it no result (``_response_failed``: a provider error
@@ -1524,7 +1525,8 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
             payload = response.json()
         except Exception:
             pass
-    if exc is None and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
+    # A job adapter already judged its terminal state; keep the observed body, not a made-up Chat error.
+    if exc is None and not job_failure and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
         return None
     error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
@@ -1547,7 +1549,7 @@ def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, respo
     carrier = exc if exc is not None else response if isinstance(response, AssembledResponse) else None
     prior = getattr(carrier, "stream_prior_usage", None)
     try:
-        facts["evidence_ref"] = write_blob(root, {"attempt_id": attempt_id, "body": payload,
+        facts["evidence_ref"] = write_blob(root, {"attempt_id": attempt_id, "body": payload if private_body is None else private_body,
             "exception_type": facts["exception_type"], "message": str(exc) if exc is not None else None,
             "provider_code": code, "provider_error_type": error_type,
             **({"reported_total_cost_usd": sdk_total} if sdk_total is not None else {}),

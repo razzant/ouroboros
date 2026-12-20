@@ -8,6 +8,7 @@ import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 import { apiRouteParts } from './harness_presentation.js';
+import { writeHtml } from './kept_rows.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -976,6 +977,9 @@ function parseTyped(row, text, unit = null) {
  *  page of Settings, ↗ leaves Settings. `to` is a Settings path or a door id. */
 export const doorSign = (to = '') => doorSignHtml(isDoorId(to));
 
+const selectOptionsHtml = (options) => options.map(({ value, label, disabled, authored }) =>
+    `<option value="${escapeHtmlAttr(value)}"${disabled ? ' disabled' : ''}${authored ? ' data-i18n-authored' : ''}>${escapeHtmlAttr(label ?? value)}</option>`).join('');
+
 function controlHtml(row, control, ctx) {
     const id = rowDomId(row);
     const described = [`${id}-meta`, `${id}-result`, ctx.describedBy?.(row) || ''].filter(Boolean).join(' ');
@@ -1000,8 +1004,7 @@ function controlHtml(row, control, ctx) {
     case 'text': case 'secret': return input(0);
     case 'pair': return field(input(0, labels?.[0] || `${row.name}, first`) + '<span class="settings-row-unit">to</span>'
         + input(1, labels?.[1] || `${row.name}, second`));
-    case 'select': return `<select id="${id}" class="ui-control" data-setting-control aria-describedby="${described}">${options.map((option) =>
-        `<option value="${escapeHtmlAttr(option.value)}">${escapeHtmlAttr(option.label ?? option.value)}</option>`).join('')}</select>`;
+    case 'select': return `<select id="${id}" class="ui-control" data-setting-control aria-describedby="${described}">${selectOptionsHtml(options)}</select>`;
     case 'switch': return `<label class="ui-switch"><input type="checkbox" role="switch" id="${id}" data-setting-control aria-checked="false" ${named}>`
         + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
     case 'strip': return `<div class="ui-segment-group" role="group" ${named}>${options.map((option) =>
@@ -1068,6 +1071,7 @@ function paintRow(node, row, ctx) {
     const control = controlOf(row);
     const stored = currentValue(row);
     const shown = state.busy && !state.job.local ? state.job.value : stored;
+    const options = control.optionsFor?.(lastSettings, shown) ?? control.options;
     const forced = Boolean(state.outcome && !state.seen && state.outcome.state === 'changed_elsewhere');
     const doc = node.ownerDocument || globalThis.document;
     const controls = node.querySelectorAll('[data-setting-control]');
@@ -1076,6 +1080,7 @@ function paintRow(node, row, ctx) {
         ?? lastSettings?._meta?.restart_state?.running?.[row.keys[0]];
     const waits = running !== undefined && stored !== undefined && !sameValue(running, stored);
     const unread = (row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '')  // host rows read separately
+        || (control.optionsFor && !lastSettings?._meta?.tokens?.[row.keys[0]] ? 'Could not read the saved setting.' : '')
         || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage ? row.meta : '');
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
@@ -1103,6 +1108,7 @@ function paintRow(node, row, ctx) {
             none.classList.toggle('active', isUnlimited(shown));
         }
     } else if (control.kind === 'select') {
+        if (control.optionsFor && controls[0]) writeHtml(controls[0], selectOptionsHtml(options));
         if (shown !== undefined && controls[0] && controls[0].value !== String(shown ?? '')) controls[0].value = String(shown ?? '');
     } else if (control.kind === 'switch') {
         if (shown !== undefined && controls[0]) {
@@ -1154,7 +1160,7 @@ function paintRow(node, row, ctx) {
     // A strip or a select whose options carry a line of meaning says the chosen one's (a `choices` row and a page's own
     // `custom` control draw each option's line themselves).
     const noted = ['strip', 'select'].includes(control.kind)
-        && (control.options || []).find((option) => String(option.value) === String(shown ?? ''))?.note;
+        && (options || []).find((option) => String(option.value) === String(shown ?? ''))?.note;
     const note = showsUnlimitedBudget(control, stored) ? 'No limit set' : noted || row.meta || '';
     const meta = unread || (waits ? `Running: ${valueWords(row, running)} · after restart: ${valueWords(row, stored)}` : note);
     setRowMeta(node.querySelector('[data-setting-meta]'), meta);
@@ -1165,7 +1171,7 @@ function paintRow(node, row, ctx) {
 }
 
 // A value from a control: the value already there (or already on its way) sends nothing.
-function commitValue(row, value, ctx) {
+function commitValue(row, value, ctx, ifUnchanged = '') {
     const state = rowState(row);
     const base = state.busy ? state.job.value : currentValue(row);
     if (row.writer === 'safetyMode' && base === undefined && !row.pendingCoverage) return Promise.resolve(unchanged(row));
@@ -1177,7 +1183,7 @@ function commitValue(row, value, ctx) {
         repaintRow(row.id);
         return Promise.resolve(unchanged(row));
     }
-    return commitSetting(row, value, { ask: ctx.ask });
+    return commitSetting(row, value, { ask: ctx.ask, ifUnchanged });
 }
 
 function commitTyped(row, text, ctx) {
@@ -1242,6 +1248,14 @@ export function bindSettingRows(container, ctx = {}) {
         if (!binding || !event.target.matches?.('[data-setting-control]')) return;
         const { row, node } = binding;
         if (row.control?.kind === 'custom') return;  // its page commits the value assembled from its fields
+        if (row.control?.optionsFor) {
+            // These choices came from the settings document. A press never races past a newer save of that value.
+            const token = lastSettings?._meta?.tokens?.[row.keys[0]];
+            const choice = row.control.optionsFor(lastSettings, currentValue(row)).find((option) => option.value === event.target.value);
+            if (token && choice && !choice.disabled && !event.target.disabled) void commitValue(row, choice.value, ctx, token);
+            else binding.paint();
+            return;
+        }
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
         const inputs = [...node.querySelectorAll('[data-setting-control]')];

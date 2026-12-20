@@ -238,11 +238,21 @@ _ROOT_WRITE_TOOLS = frozenset({"write_file", "edit_text", "apply_patch", "edit_b
 # the command itself succeeded, so it credits a recovery and counts as an effect like any other
 # (a record written while the note was a refusal carries `is_error` and never reaches these reads).
 _OK_TOOL_STATUSES = frozenset({"", "ok", "ok_autocorrected", "untyped", "artifact_output_undeclared"})
-# Typed ok answers that applied nothing and say what they returned instead, for the
-# caller to inspect and decide with a later call (an apply that answered with its
-# fresh capture, #1969): never a failure, never an effect, and never in a partition
-# above, since the classifier walks only calls that failed.
-_NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required"})
+# Typed observations, not failures or proof of a reviewable effect: a fresh capture
+# before apply (#1969), or an accepted job whose clip is not yet available.
+_NON_EFFECT_OBSERVATION_STATUSES = frozenset({"inspection_required", "video_generation_pending"})
+
+
+def _video_recovered(item: Dict[str, Any], later: Dict[str, Any]) -> bool:
+    """Only collection of the original job recovers it. Another upload is a separate attempt."""
+    if item.get("tool") not in {"generate_video", "recover_video"} or later.get("tool") != "recover_video":
+        return False
+    failed, collected = item.get("tool_result_meta"), later.get("tool_result_meta")
+    if not isinstance(failed, dict) or not isinstance(collected, dict):
+        return False
+    attempt = failed.get("video_attempt_id")
+    return (isinstance(attempt, str) and bool(attempt) and collected.get("video_attempt_id") == attempt
+            and collected.get("artifact_registered") is True)
 
 
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
@@ -496,6 +506,9 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 recovered = artifact_registered and (same_path or not target_paths)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
+            elif tool in {"generate_video", "recover_video", "inspect_video"}:
+                # The generic path/command signature is empty even for different paid video requests.
+                recovered = _video_recovered(item, later)
             else:
                 recovered = same_target or (artifact_registered and same_path)
             if recovered:

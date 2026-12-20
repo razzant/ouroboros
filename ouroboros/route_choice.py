@@ -69,7 +69,7 @@ from ouroboros import provider_models
 from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
                                    MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
                                    model_role_local_key)
-from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
+from ouroboros.settings_defaults import SETTINGS_DEFAULTS, VIDEO_MODEL_SETTINGS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
 
 #: Why an acting route is the task's own: the record names the chooser, never a model string.
@@ -87,6 +87,7 @@ ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision
 
 ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDENTIAL_SETTING_KEYS)  # the kind table's
 ROUTE_SETTING_KEYS: frozenset = frozenset({
+    *VIDEO_MODEL_SETTINGS.values(),
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,

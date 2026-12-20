@@ -1161,6 +1161,21 @@ def _coverage_catalog(value: Any) -> Tuple[List[Mapping[str, Any]], bool]:
     return rows, enabled
 
 
+def _video_spend_coverage(settings: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    from ouroboros.settings_defaults import VIDEO_MODEL_SETTINGS
+
+    selected = {op: settings.get(key) for op, key in VIDEO_MODEL_SETTINGS.items() if settings.get(key)}
+    if not selected:
+        return []
+    from ouroboros.video_routes import video_model_choices
+
+    choices = video_model_choices(settings, None)  # settings preview reads only the supplied document
+    labels = {"read": "Video analysis", "generate": "Video generation"}
+    # Video attempts have no token-price estimate. Only OpenRouter can settle them with a provider receipt.
+    return [(labels[op], "openrouter_reported" if row["provider"] == "openrouter" else "unknown")
+            for op, model in selected.items() for row in choices[op] if row["model"] == model]
+
+
 def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
                    live: bool = False) -> Tuple[List[str], List[Dict[str, str]]]:
     """What spends money the limits cannot count, as Dashboard › Costs names it under them: ``(not counted,
@@ -1177,7 +1192,8 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     Neither is a group whose calls on a route are sent in a special mode, the tier their dispatch resolves
     (``special_mode``): a flat tariff does not cover it. The Main chat's own model joins Main's routes only while
     the owner's tariff or its own replies price it (``manual``, ``reported``): with an empty table only an AI/ML API
-    chat changes what Main shows.
+    chat changes what Main shows. Selected and connected video routes are named separately: direct Gemini is
+    unpriced, and OpenRouter is counted only when it reports a price (``openrouter_reported``).
     ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
     beneath every role resolves here too."""
     from ouroboros.composer_cognition import main_chat_choice
@@ -1337,5 +1353,6 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
             recheck_tier = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING") or "").strip() or None
             groups += [("Safety second check", said) for said in conditions([
                 source(recheck_raw, False, override=recheck_tier)])]
+    groups += _video_spend_coverage(settings)
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])

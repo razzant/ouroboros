@@ -23,6 +23,7 @@ import json
 import math
 import pathlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from typing import Any, Dict, Optional, Tuple
@@ -31,14 +32,63 @@ from ouroboros._usage_response import (
     _METADATA_CARRIER_KEYS, _PRICE_AMOUNTS, _billing_reports, _confirmed_zero_bill, _reconcile_failure_price,
     _reported_token_count, _reported_token_usage, _reported_usage_empty, _response_failed, _valid_count,
     _work_counter_items, cache_write_split, cache_write_total,
-    chat_usage_fields, chat_usage_receipt, merge_usage_reports, nontext_counts, observed_processing_mode,
+    chat_usage_fields, chat_usage_receipt, failed_chat_completion, merge_usage_reports, nontext_counts, observed_processing_mode,
+    physical_failure_evidence,
     physical_timing_fields, processing_receipt, provider_cost_value, provider_failure_payload, provider_token_counts,
     provider_tool_work, refusal_body_conflicts, refusal_conflicts, reply_upstream, reported_price,
     stream_attempt_receipt, stream_shows_work, text_token_counts, update_snapshot, usage_from_response,
 )
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS, OPERATION, raw_fields
-from ouroboros.manual_pricing import stream_tier
+from ouroboros.manual_pricing import pinned, stream_tier
 from ouroboros.provider_models import aimlapi_reply_meta
+
+
+@dataclass(frozen=True)
+class ProviderJob:
+    """An adapter's explicit job receipt. Arbitrary provider JSON cannot opt in via a status key."""
+
+    payload: dict
+    status: str
+
+    class Projection(dict):
+        """Only adapter-validated fields are operational. The private source is not a JSON field."""
+
+        def __init__(self, source: dict, **fields):
+            super().__init__(fields)
+            self.source = source
+
+    @property
+    def pending(self) -> bool:
+        return self.status in {"pending", "in_progress"}
+
+    def terminal_fields(self, reservation) -> dict:
+        """One observation for immediate replies and revision-checked recovery; failure never implies free."""
+        if (self.status not in {"completed", "failed", "cancelled", "expired"}
+                or not isinstance(self.payload, dict) or self.payload.get("status") != self.status):
+            raise ValueError("Missing matching terminal job status")
+        fields: dict = {"provider_job_status": self.status}
+        if self.status != "completed":
+            fields["physical_failure"] = physical_failure_evidence(
+                reservation.drive_root, reservation.attempt_id, payload=self.payload, job_failure=True,
+                private_body=self.payload.source if isinstance(self.payload, self.Projection) else None)
+        return fields
+
+
+def received_usage(reservation, request, response, payload, extractor):
+    """Which frames and tariffs a received reply can use, before its settlement transaction."""
+    from ouroboros.pricing import openrouter_has_conditional_media
+
+    if receipt := chat_usage_receipt(response):
+        receipt.tiers.every_frame = receipt.attempt_id == reservation.attempt_id and (
+            pinned(reservation.manual_tariff) is not None or failed_chat_completion(payload))
+    reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
+                     or (request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)))
+    usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
+                                    provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
+    usage = dict(usage or {})
+    if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
+        usage["prompt_cache_ttl"] = request.prompt_cache_ttl
+    return usage, cost, final
 
 
 def has_nontext_usage(usage) -> bool:
@@ -163,7 +213,7 @@ def _manual_price(reservation, usage: Mapping[str, Any], cache_usage: Dict[str, 
     token's class once (an unreported total, a stated total that is not prompt plus completion, reads and writes
     beyond the prompt)."""
     from ouroboros._usage_response import provider_tool_work
-    from ouroboros.manual_pricing import pinned, served_ordinary
+    from ouroboros.manual_pricing import served_ordinary
     from ouroboros.pricing import _cost_from_pricing
 
     own = reservation.manual_tariff if isinstance(reservation.manual_tariff, Mapping) else {}

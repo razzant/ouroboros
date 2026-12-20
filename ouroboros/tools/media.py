@@ -559,9 +559,8 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "youtube_transcript",
                 "description": (
-                    "Fetch a YouTube video's caption track as text by URL or video id; captions contain no visual evidence. Returns the "
-                    "transcript text, or a typed YOUTUBE_TRANSCRIPT_UNAVAILABLE notice when the video has "
-                    "no captions. Requires web access."
+                    "YouTube captions by URL or ID (web required). Text only, no visual evidence; "
+                    "YOUTUBE_TRANSCRIPT_UNAVAILABLE if absent."
                 ),
                 "parameters": {
                     "type": "object",
@@ -580,14 +579,9 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "extract_video_frames",
                 "description": (
-                    "Extract still frames from a local video file using ffmpeg when available. "
-                    "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
-                    "episode's: its own scratch; earlier extractions are kept) and returns the paths of the JPEGs it "
-                    "could extract, each the picture the video shows at its timestamp. "
-                    "PREFER these frames for any question about a video's VISUAL content (what is shown, "
-                    "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
-                    "compressed player, and transcripts carry no visuals at all. "
-                    "Returns a typed EXTRACT_VIDEO_FRAMES_UNAVAILABLE notice when ffmpeg or the file is unavailable."
+                    "Local video → JPEG paths at requested timestamps via ffmpeg. Each call keeps earlier frames and "
+                    "writes under a fresh artifact_store/video_frames directory (review: own scratch). Prefer these for "
+                    "visual details over player screenshots or transcripts. EXTRACT_VIDEO_FRAMES_UNAVAILABLE if ffmpeg or file is missing."
                 ),
                 "parameters": {
                     "type": "object",

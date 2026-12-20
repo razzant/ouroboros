@@ -890,6 +890,7 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     restart_state: SettingsRestartState  # Component application and source uncertainty.
     connections: list[Dict[str, Any]]  # API connection projections with opaque dispatch ``revision`` and Settings ``edit_revision`` (owner_settings).
     main_connection_choice: list[str]  # the connections an unauthored Main waits to be chosen among (server_runtime)
+    video_model_choices: dict[str, list[dict[str, str]]]  # read/generate: model, provider, documentation
     retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
     role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
     role_options_saved: dict[str, list[str]]  # displayed entries verified against storage; presence advertises scoped saves

@@ -20,14 +20,14 @@ import uuid
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
-from ouroboros._usage_settlement import failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
-from ouroboros.manual_pricing import pinned, pinned_bound
+from ouroboros._usage_settlement import ProviderJob, failure_settlement_price, openrouter_free_rejection, openrouter_http_400, unresolved_fields
+from ouroboros.manual_pricing import pinned_bound
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
 from ouroboros.pricing import (cloudru_cost, cloudru_request_tariff, estimate_cost_optional, ordinary_reservation_second_look,
-                              openrouter_has_conditional_media, pin_cloudru_request)
+                              pin_cloudru_request)
 from ouroboros._usage_response import (
     _plain, _provider_exception_facts, _reported_token_count, chat_usage_fields,
-    chat_usage_receipt, failed_chat_completion, observed_processing_mode, physical_failure_evidence,
+    observed_processing_mode, physical_failure_evidence,
     physical_timing_fields, provider_cost_value, refusal_conflicts, refusal_failure_payload, usage_from_failure, usage_from_response,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
@@ -47,7 +47,7 @@ log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
     "PhysicalAttemptContext", "PhysicalAttemptLimitExceeded", "PhysicalAttemptPreconditionFailed",
-    "PhysicalAttemptPreparationFailed",
+    "PhysicalAttemptPreparationFailed", "ProviderJob",
     "PhysicalAttemptState", "PHYSICAL_ATTEMPT_STATES", "POSITIVE_PHYSICAL_ATTEMPT_STATES",
     "UsageAccountingError", "UsageLedgerCorrupt", "UsageScope", "capture_attempt_ids",
     "bind_physical_attempt_context", "current_physical_attempt_context",
@@ -1052,7 +1052,10 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
         else:
             appended = view.write(row, current)
         stash()
-        return copy.deepcopy(appended)
+    if state == "settled" and (status := fields.get("provider_job_status")):  # only the winning receipt, off-lock
+        from ouroboros.route_health import observe_attempt_outcome
+        observe_attempt_outcome(reservation, accepted=status == "completed", facts=fields.get("physical_failure"))
+    return copy.deepcopy(appended)
 
 
 def mark_dispatched(
@@ -1133,9 +1136,12 @@ def settle_attempt(
     expected_revision: Optional[int] = None,
     estimate_cache_ttl: Optional[str] = None,
     token_source: Any = None,
+    job_status: Optional[str] = None,
 ) -> Dict[str, Any]:  # the row as stored: a receipt that won the race stays the row
     fields = _settlement_fields(reservation, usage, cost_usd, cost_final,
                                 estimate_cache_ttl=estimate_cache_ttl, token_source=token_source)
+    if job_status is not None:
+        fields.update(ProviderJob(token_source, job_status).terminal_fields(reservation))
     row = _transition(reservation, "settled", _expected_revision=expected_revision, **fields)
     if not reservation.provider_reported_cost_only:
         stash_task_cache_split(
@@ -1485,28 +1491,25 @@ def execute_physical_attempt(
 
 def _account_response(reservation, request, response, extractor, manifest_ref):
     """Complete received-response accounting once, preserving its open bound on failure."""
-    payload = _retain_physical_failure(reservation, response=response, request=request)
+    job = response if isinstance(response, ProviderJob) else None
+    response = job.payload if job else response
+    payload = response if job else _retain_physical_failure(reservation, response=response, request=request)
     terminal_state, settled, density_scope = "settled", None, None
     try:
-        if receipt := chat_usage_receipt(response):
-            receipt.tiers.every_frame = receipt.attempt_id == reservation.attempt_id and (
-                pinned(reservation.manual_tariff) is not None or failed_chat_completion(payload))
-        reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
-                         or (request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)))
-        usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
-                                        provider_reported_cost_only=reported_only) if extractor is usage_from_response else extractor(response))
-        usage = dict(usage or {})
-        if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
-            usage["prompt_cache_ttl"] = request.prompt_cache_ttl
-        if usage.pop("_failure_price_disputed", False) and cost is None:
-            mark_unresolved(reservation, "Received failure does not establish a complete bill", token_source=response,
-                            response_provider=usage.get("response_provider", "") if request.provider == "aimlapi" else "",
-                            cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")))
-            terminal_state = "unresolved"
+        if job and job.pending:
+            terminal_state = _transition(reservation, "unresolved", reason="provider_job_pending", provider_job_status=job.status)["state"]
         else:
-            settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response)
-            from ouroboros.capability_evidence import observe_token_density
-            density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
+            usage, cost, final = _usage_settlement.received_usage(reservation, request, response, payload, extractor)
+            if usage.pop("_failure_price_disputed", False) and cost is None:
+                mark_unresolved(reservation, "Received failure does not establish a complete bill", token_source=response,
+                                response_provider=usage.get("response_provider", "") if request.provider == "aimlapi" else "",
+                                cost_invalid=request.provider == "aimlapi" and bool(usage.get("cost_invalid")))
+                terminal_state = "unresolved"
+            else:
+                settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response,
+                                         **({"job_status": job.status} if job else {}))
+                from ouroboros.capability_evidence import observe_token_density
+                density_scope = observe_token_density(request, usage, payload, drive_root_resolver=_drive_root)
     except Exception as exc:
         # Preserve a paid/useful response; accounting failure leaves an open bound.
         log.exception("Failed to account paid provider response: %s", reservation.attempt_id)

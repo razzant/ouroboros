@@ -817,10 +817,9 @@ def is_answered_card(reply: Any) -> bool:
 
 def host_written_card(block: Any) -> bool:
     """Whether the host, not the asking task, wrote a card's question and labels, though the card is published
-    under that task: a secret request (``secret_request``, kept on the card and on its chat row) or the confirmation
-    to run a job once on a named computer (``computer_offer``: fingerprint on the task's card, neutral bool on
-    the chat row only; ``owner_quiz.ComputerOffer``)."""
-    return isinstance(block, Mapping) and bool(block.get("secret_request") or block.get("computer_offer"))
+    under that task: a secret request or confirmation of a computer or video operation. Offers keep their
+    fingerprint on the task's card and only a neutral bool on the chat row."""
+    return isinstance(block, Mapping) and any(block.get(k) for k in ("secret_request", "computer_offer", "video_offer"))
 
 
 def _program_card(card: Any) -> bool:
@@ -854,7 +853,7 @@ def question_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...] 
     (``chronicle_quotes``, ``memory_mark``): the question, then each option's ``label``.
 
     Known host authorship gives ``()``; a press remains my human's act, never their words. The row decides from
-    ``secret_request`` or the bool ``computer_offer``; wording proves nothing. Only older unmarked rows need the
+    ``secret_request`` or a host offer flag; wording proves nothing. Only older unmarked rows need the
     task document under ``root``. A readable document can lack an evicted ordinary card (computer offers are kept).
     An absent or unreadable document gives ``None``: unknown authorship also leaves the last own words unknown."""
     quiz = _mapping(row.get("quiz"))

@@ -15,8 +15,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from ouroboros.config import (
-    DATA_DIR,
-    SAVED_CHOICE_SETTINGS,
+    DATA_DIR, SAVED_CHOICE_SETTINGS,
     SETTINGS_DEFAULTS as _SETTINGS_DEFAULTS,
     apply_settings_to_env as _apply_settings_to_env,
     coerce_settings_raw, resolve_port_file,
@@ -26,8 +25,7 @@ from ouroboros.config import ENDPOINT_WRITTEN_SETTINGS as _ENDPOINT_WRITTEN_SETT
 from ouroboros.deployment_policy import choice_refusal
 from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
 from ouroboros.gateway.owner_settings import (
-    MANAGED_BY_DEPLOYMENT,
-    UNDO_FIELD,
+    MANAGED_BY_DEPLOYMENT, UNDO_FIELD,
     CommitBoundary, DecidedSettings,
     SettingsDocumentBusy,
     SettingsPreconditionFailed, settings_write_refusal, read_retained_tiers,
@@ -35,12 +33,8 @@ from ouroboros.gateway.owner_settings import (
     settings_receipt, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
     connection_revisions, normalize_budget_patch, settings_roster_error, settings_writer_fields, undo_shape_error,
     _CONTEXT_MODE_KEYS,
-    _owner_audit,
-    _owner_read_settings_raw,
-    _owner_update_settings,
-    _owner_write_settings,
-    settings_document_mutation,
-    owner_write_guard,
+    _owner_audit, _owner_read_settings_raw, _owner_update_settings, _owner_write_settings,
+    settings_document_mutation, owner_write_guard,
     post_commit_failure_response,
     record_context_mode_change, record_settings_change,
     settings_document_digest,
@@ -1004,6 +998,8 @@ def _settings_get_response(request: Request) -> JSONResponse:
         os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
     )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
+    from ouroboros.video_routes import video_model_choices
+    meta["video_model_choices"] = video_model_choices(settings, request_drive_root(request))
     try:  # what the limits cannot count, said under them on Dashboard › Costs
         from ouroboros.pricing import spend_coverage
         # No valid catalog is no helper: the runtime refuses an invalid one whole.
@@ -1342,30 +1338,24 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             raw_cadence = str(body.get(cadence_key) or "").strip()
             if raw_cadence and not _config.is_valid_post_task_evolution_cadence(raw_cadence):
                 return unsaved_error(f"{cadence_key} must be one of: off, llm, every_n:<positive int>.", 400)
-        # Shared review-cycle cap: same boundary rule as the cadence — the read-time
-        # getter fails closed to the default, the UI offers only valid segments, but a
-        # direct API client must not persist garbage. Aliases canonicalize to "unlimited".
-        from ouroboros.review_cycles import (
-            REVIEW_MAX_CYCLES_KEY, is_valid_review_max_cycles, normalize_review_max_cycles,
-        )
-        if REVIEW_MAX_CYCLES_KEY in body:
-            raw_cycles = str(body.get(REVIEW_MAX_CYCLES_KEY) or "").strip()
-            if raw_cycles and not is_valid_review_max_cycles(raw_cycles):
-                return unsaved_error(
-                    f"{REVIEW_MAX_CYCLES_KEY} must be a positive integer or 'unlimited'.", 400
-                )
-            if raw_cycles:
-                body[REVIEW_MAX_CYCLES_KEY] = normalize_review_max_cycles(raw_cycles)
-        # Optional task bounds (round limit, absolute lifetime): the same vocabulary, but a
-        # blank, zero or malformed value is refused rather than read as "no limit" or as a
-        # silent default; a valid value persists as an int or the canonical "unlimited".
+        # All three optional bounds share the parser. The review cap's legacy blank falls back to
+        # its default and its finite form is text; the task bounds require a value and store an int.
+        from ouroboros.review_cycles import REVIEW_MAX_CYCLES_KEY
         from ouroboros.settings_scales import OPTIONAL_BOUND_LEGACY, UNLIMITED, parse_positive_or_unlimited
-        for bound_key in (key for key in OPTIONAL_BOUND_LEGACY if key in body):
+        for bound_key in (REVIEW_MAX_CYCLES_KEY, *OPTIONAL_BOUND_LEGACY):
+            if bound_key not in body:
+                continue
+            raw_bound = body[bound_key]
+            is_review_cap = bound_key == REVIEW_MAX_CYCLES_KEY
+            if is_review_cap:
+                raw_bound = str(raw_bound or "").strip()
+                if not raw_bound:
+                    continue
             try:
-                bound = parse_positive_or_unlimited(body.get(bound_key))
+                bound = parse_positive_or_unlimited(raw_bound)
             except (TypeError, ValueError):
                 return unsaved_error(f"{bound_key} must be a positive integer or 'unlimited'.", 400)
-            body[bound_key] = UNLIMITED if bound is None else bound
+            body[bound_key] = UNLIMITED if bound is None else str(bound) if is_review_cap else bound
         body, effort_error = _effort_range_tiers(body)
         if effort_error:
             return unsaved_error(effort_error, 400)
@@ -1439,6 +1429,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         current["OUROBOROS_SKILLS_REPO_PATH"] = str(current.get("OUROBOROS_SKILLS_REPO_PATH") or "").strip()
         unauthored = repropose_unedited_slots(current, document, body, shown)
         current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
+        from ouroboros.video_routes import video_choice_error
+        if video_error := video_choice_error(current, old_settings, authored, request_drive_root(request)):
+            return unsaved_error(video_error, 400)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
         if role_options == "fallback":
             check_fallback_options(current, shown, authored)

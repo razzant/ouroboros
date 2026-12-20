@@ -598,7 +598,7 @@ def _escalate(
     materials: list | None = None,
     reply_to: dict | None = None,
     request_id: str = "",
-    *, _computer_offer: Any = None,
+    *, _computer_offer: Any = None, _video_offer: Any = None,
 ) -> str:
     """One escalation verb for the whole tree (owner decision 31 hierarchy).
 
@@ -686,7 +686,6 @@ def _escalate(
         from ouroboros.owner_mailbox import write_task_message
         from ouroboros.task_status import FINAL_STATUSES, load_effective_task_result
 
-        status_drive_root = pathlib.Path(str(meta.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
         from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
 
         root_task_id = str(meta.get("root_task_id") or "").strip()
@@ -696,7 +695,7 @@ def _escalate(
             if not candidate or candidate in seen or candidate == task_id:
                 break
             seen.add(candidate)
-            row = load_effective_task_result(status_drive_root, candidate)
+            row = load_effective_task_result(canonical_root, candidate)
             status = str(row.get("status") or "").lower()
             # A scheduled ancestor is a legitimate addressee (its mailbox is
             # drained when it starts); unknown/empty status is not.
@@ -706,7 +705,7 @@ def _escalate(
                 try:
                     from ouroboros.cancel_intents import cancel_pending
 
-                    if cancel_pending(status_drive_root, candidate):
+                    if cancel_pending(canonical_root, candidate):
                         alive = False
                 except Exception:
                     pass
@@ -743,7 +742,7 @@ def _escalate(
         parent_drive = str(data.get("child_drive_root") or data.get("headless_child_drive_root") or data.get("drive_root") or "").strip()
         try:
             written = write_task_message(
-                pathlib.Path(parent_drive) if parent_drive else status_drive_root,
+                pathlib.Path(parent_drive) if parent_drive else canonical_root,
                 "\n".join(lines),
                 task_id=parent_task_id,
                 source_task_id=task_id,
@@ -804,10 +803,9 @@ def _escalate(
                 met.effect_not_started = ("the materials it retained (" + ", ".join(
                     str(ref.get("name")) for ref in material_refs) + ") stay registered with this task")
             raise
-    question_text = payload["question"]
     asked = record_asked(
         canonical_root, task_id,
-        quiz_id=quiz_id, question=question_text,
+        quiz_id=quiz_id, question=payload["question"],
         options=[row["label"] for row in payload["options"]],
         option_details=[row.get("detail", "") for row in payload["options"]],
         recommended_index=next((i for i, row in enumerate(payload["options"]) if row.get("recommended")), None),
@@ -820,6 +818,7 @@ def _escalate(
         presence_contact=origin,
         request_fingerprint=fingerprint,
         **({"_computer_offer": _computer_offer} if _computer_offer is not None else {}),
+        **({"_video_offer": _video_offer} if _video_offer is not None else {}),
     )
     if asked.get("refused"):
         if asked["refused"] in {"request_id_conflict", "wait_ended"}:

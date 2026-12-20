@@ -277,6 +277,46 @@ class LLMClient(
         self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
 
+    @staticmethod
+    def openrouter_unary_body(model: str, content: list[dict], provider_policy: dict | None) -> dict:
+        """One tool-less Chat turn for sealing. Keep the approved parts and routing policy verbatim."""
+        from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF
+
+        return {"model": model, "messages": [{"role": "user", "content": content}], "stream": False,
+                "plugins": [dict(plugin) for plugin in CONTEXT_COMPRESSION_OFF],
+                **({"provider": provider_policy} if provider_policy else {})}
+
+    @staticmethod
+    def send_sealed_chat(base: str, headers: dict, body: dict, *, request_json: Callable, timeout_sec: float | None) -> dict:
+        """Inside the caller's physical attempt, send one sealed Chat body using its bounded, redirect-free transport.
+
+        No SDK defaults, wire repairs, account re-resolution or fallback: only this exact upload has approval.
+        Return even an unusable envelope intact for custody and settlement before admitting its text.
+        """
+        from ouroboros.transport_custody import ProviderNotDispatched
+
+        if body.get("stream") is not False or body.get("tools") or body.get("functions"):
+            raise ProviderNotDispatched("Sealed unary Chat requires a non-streaming, tool-less request.")
+        return request_json("POST", base + "/chat/completions", headers, body=body, timeout_sec=timeout_sec)
+
+    @staticmethod
+    def one_shot_chat_text(body: dict) -> str | None:
+        """Admit text after raw Chat accounting. Only the choice can supply its finish, never usage extensions."""
+        from ouroboros._usage_response import _first_chat_choice, provider_body_error
+
+        choice = _first_chat_choice(body)
+        message = choice.get("message")
+        if not isinstance(message, dict) or provider_body_error(body) is not None:
+            return None
+        usage = ({"response_finish_reason": _bounded_response_metadata_label(choice["finish_reason"])}
+                 if "finish_reason" in choice else {})
+        try:
+            message, _ = _one_shot_result((message, usage), None)
+        except UnusableReplyError:
+            return None
+        text = message.get("content")
+        return text if isinstance(text, str) and text.strip() else None
+
     @caller_deadline_scoped
     @model_waitable
     def chat(

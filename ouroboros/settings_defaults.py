@@ -65,8 +65,11 @@ OPENROUTER_HELPER_DEFAULTS = (
 )
 
 
+VIDEO_MODEL_SETTINGS = {"read": "OUROBOROS_VIDEO_ANALYSIS_MODEL", "generate": "OUROBOROS_VIDEO_GENERATION_MODEL"}
+
 # Settings defaults
 SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
+    **dict.fromkeys(VIDEO_MODEL_SETTINGS.values(), ""),  # independent opt-ins; no following Main
     "OPENROUTER_API_KEY": "",
     "OPENAI_API_KEY": "",
     # The built-in OpenAI connection's API: "" (never chosen: Chat Completions), "chat_completions" or "responses".
@@ -604,6 +607,7 @@ ENDPOINT_WRITERS = {"OUROBOROS_UI_LANGUAGE": "POST /api/ui/i18n/language"}
 # and falling back to its hardcoded constant (OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC sat like that behind a
 # hardcoded 1800). Deriving makes export the DEFAULT for a new key and an exclusion a decision written here.
 SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
+    *VIDEO_MODEL_SETTINGS.values(),  # read from the live route document; never project a stale picker choice
     # Structured list value: `str(value)` is a Python repr no reader parses back, and every consumer already reads
     # it from the settings dict (mcp_client.parse_servers, gateway.mcp), never from the environment.
     "MCP_SERVERS",
@@ -656,7 +660,7 @@ def store_explicit_blanks(document: dict, choices: set[str]) -> None:
 # ABSENT key leaves the choice to the environment (a deployment's OUROBOROS_UI_DIR=none). A merged write
 # carries every key the read produced, so it must not author an absent key with the value the environment
 # or the default gave it: one unrelated Settings save would otherwise freeze the operator's choice on disk.
-SAVED_CHOICE_SETTINGS = frozenset({"GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
+SAVED_CHOICE_SETTINGS = frozenset({*VIDEO_MODEL_SETTINGS.values(), "GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
                                    "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"})
 
 

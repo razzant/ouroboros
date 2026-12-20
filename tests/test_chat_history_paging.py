@@ -1266,3 +1266,41 @@ def test_quiz_answer_replay_evidence_and_around_project_files_without_internal_l
     assert "answered_index" not in ask["quiz"]
     assert ask["quiz"]["attachments"] == expected
     assert ask["quiz"]["answer_row_address"] == evidence["row_address"]
+
+
+def test_video_quiz_replay_evidence_keeps_only_public_offer_provenance(tmp_path):
+    from ouroboros.chat_uploads import public_quiz_block
+    from ouroboros.owner_quiz import VideoOffer, record_answered, record_asked
+
+    tid, qid = "video-task", "video-ask"
+    fingerprint, attempt = "a" * 64, "private-video-attempt-1"
+    question, options = "Generate one video?", ["Generate this video", "Do not generate"]
+    asked = record_asked(tmp_path, tid, quiz_id=qid, question=question, options=options,
+                         chat_id=1, wait_for_answer=True, request_fingerprint=fingerprint,
+                         _video_offer=VideoOffer(fingerprint))
+    ds.append(tmp_path, "chat", row(0, direction="out", type="quiz", task_id=tid, quiz=asked))
+    for index in range(1, 170):
+        ds.append(tmp_path, "chat", row(index))
+    answered = record_answered(tmp_path, tid, quiz_id=qid, option_index=0, request_id="press-1")
+    assert answered["ok"] and answered["block"]["video_offer"] == fingerprint
+    raw_quiz = {**answered["block"], "video_attempt": attempt}
+    answer_row = row(171, direction="system", type="quiz_answer", task_id=tid, quiz=raw_quiz)
+    ds.append(tmp_path, "chat", answer_row)
+
+    loaded = list(pages(tmp_path))
+    [evidence] = [m for m in loaded[0]["messages"] if m.get("system_type") == "quiz_answer"]
+    [ask] = [m for page in loaded[1:] for m in page["messages"] if m.get("msg_type") == "quiz"]
+    status, around = request(tmp_path, around=evidence["row_address"])
+    assert status == 200 and around["anchor"]["state"] == "found"
+    [anchored] = [m for m in around["messages"] if m.get("msg_type") == "quiz"]
+    for projected in (evidence["quiz"], ask["quiz"], anchored["quiz"]):
+        assert projected["video_offer"] is True
+        assert projected["state"] == "answered" and projected["answered_index"] == 0
+        assert "request_fingerprint" not in projected and "video_attempt" not in projected
+    assert anchored["quiz"]["answer_row_address"] == evidence["row_address"]
+
+    # Task/result displays may also carry a retained answer row inside its delivery receipt.
+    copied = public_quiz_block({**raw_quiz, "delivery": {"answer_row": answer_row}})
+    assert copied["delivery"]["answer_row"]["quiz"] == public_quiz_block(raw_quiz)
+    assert answer_row["quiz"]["video_attempt"] == attempt
+    assert answer_row["quiz"]["request_fingerprint"] == fingerprint

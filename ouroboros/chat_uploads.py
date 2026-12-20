@@ -555,18 +555,31 @@ def _is_secret_quiz(block: Any) -> bool:
     return any(block.get(key) for key in SECRET_FIELDS) or secret_outcome_block(block) is not None
 
 
-def public_quiz_block(block: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy a stored quiz/answer block with top-level and ``delivery.answer_row`` attachments projected via
-    ``answer_files`` (shallow-copying only touched branches, never mutating ``block``)."""
+def _public_quiz_fields(block: Dict[str, Any]) -> Dict[str, Any]:
     out = _project_attachments(block)
+    # The offer and request fingerprints are the same private consent binding. The display fact
+    # says only what kind of question this was, not whether it authorized or initiated a send.
+    if "video_offer" in out:
+        out["video_offer"] = bool(out["video_offer"])
+        out.pop("request_fingerprint", None)
+    out.pop("video_attempt", None)
+    return out
+
+
+def public_quiz_block(block: Dict[str, Any]) -> Dict[str, Any]:
+    """Project answer files and video-offer provenance on a quiz and its retained answer row.
+
+    Canonical consent bindings and attempts remain on the stored copies only.
+    """
+    out = _public_quiz_fields(block)
     delivery = out.get("delivery")
     answer_row = delivery.get("answer_row") if isinstance(delivery, dict) else None
-    if isinstance(answer_row, dict) and ("attachments" in answer_row or (
-            isinstance(answer_row.get("quiz"), dict) and "attachments" in answer_row["quiz"])):
-        row_copy = _project_attachments(answer_row)
-        if isinstance(row_copy.get("quiz"), dict) and "attachments" in row_copy["quiz"]:
-            row_copy["quiz"] = _project_attachments(row_copy["quiz"])
-        out["delivery"] = {**delivery, "answer_row": row_copy}
+    if isinstance(answer_row, dict):
+        row_copy = _public_quiz_fields(answer_row)
+        if isinstance(row_copy.get("quiz"), dict):
+            row_copy["quiz"] = _public_quiz_fields(row_copy["quiz"])
+        if row_copy != answer_row:
+            out["delivery"] = {**delivery, "answer_row": row_copy}
     return out
 
 

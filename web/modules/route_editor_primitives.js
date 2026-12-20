@@ -524,7 +524,8 @@ export const PRICE_UNKNOWN = 'Price unknown';
 // The conditions a published entry prices a call under (`pricing.price_source`): in the limits line, then under a role.
 // `off_peak_usd` prices text input alone: a call carrying an image stays unknown.
 // `reported`: AI/ML API prices no model in a table; a call counts when its reply states its own price.
-const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only', reported: 'when AI/ML API reports a price' };
+const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only',
+    reported: 'when AI/ML API reports a price', openrouter_reported: 'when OpenRouter reports a price' };
 const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only', reported: 'Counted when AI/ML API reports a price' };
 // A kind `pricing.price_source` answers `reported` for whatever model it names, so its catalog's row or absence says nothing.
 const REPORTED_KINDS = new Set(['aimlapi']);
