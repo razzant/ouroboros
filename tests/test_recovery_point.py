@@ -276,7 +276,7 @@ def test_colab_landed_update_waits_for_the_document_and_counts_confirmed_boot_fa
                 ("mcp", optional_step),
                 ("store", lambda: server_boot.wait_store_published(drive, stop, document)),
                 ("supervisor_outcome", lambda: server_boot.wait_supervisor_outcome(ready, lambda: error, stop, document)),
-            ], stop=stop, document=document)
+            ], stop=stop.is_set, document=document)
             return False
 
         status = "error" if outcome == "store_failed_twice" else "published"

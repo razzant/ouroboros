@@ -16,6 +16,7 @@ from decimal import Decimal
 
 import pytest
 
+from ouroboros import _usage_open_sets as open_sets
 from ouroboros import usage_accounting as ua
 from ouroboros import usage_ledger as ledger
 from ouroboros import usage_store
@@ -308,6 +309,54 @@ def test_a_recovery_that_raced_a_settlement_leaves_it_authoritative(root):
     assert (row["cost_usd"], row.get("settle_reason"), row["revision"]) == (.2, None, 3)
 
 
+def test_update_uses_the_physical_projection_keys_and_publishes_both_owners_after_commit(root, monkeypatch):
+    from ouroboros import swarm_receipt
+
+    published = []
+    owners = {"child", "root"}
+    key_columns = {"task_id", "root_task_id", "kind", "review_slot_id", "review_skill", "review_wave_id"}
+    monkeypatch.setattr(swarm_receipt, "usage_changed", lambda drive, tasks: published.append((drive, set(tasks))))
+
+    def update(txn, previous, **fields):
+        columns = set()
+
+        def authorize(action, table, column, _db, _source):
+            if action == sqlite3.SQLITE_UPDATE and table == "attempts":
+                columns.add(column)
+            return sqlite3.SQLITE_OK
+
+        txn.conn.set_authorizer(authorize)
+        try:
+            return txn.write({**previous, **fields}, previous), columns
+        finally:  # Removing an authorizer with None denies ordinary queries on Python 3.10.
+            txn.conn.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+
+    with usage_store.hold(root) as txn:
+        reserved = txn.write(dict(attempt_id="a", task_id="child", root_task_id="root", kind="attempt", state="reserved"))
+        assert not published
+    with usage_store.hold(root) as txn:
+        dispatched, columns = update(txn, reserved, state="dispatched")
+        assert "state" in columns and not (key_columns & columns)
+        assert published == [(root, owners)]
+        assert txn.dirty_owners(since=reserved["seq"]) == [(key, dispatched["seq"]) for key in sorted(owners)]
+    with usage_store.hold(root) as txn:
+        # Exercise the fallback with a legacy physical key that differs from the decoded input.
+        # Keep the revision fixed here to test the value check separately from the CAS.
+        txn.conn.execute("UPDATE attempts SET review_slot_id=? WHERE attempt_id='a'", (b"seat",))
+        assert txn.dirty_owners() == []
+        settled, columns = update(txn, dispatched, state="settled", cost_usd=0.25, cost_final=True)
+        assert key_columns <= columns
+        assert txn.dirty_owners() == [(key, settled["seq"]) for key in sorted(owners)]
+        assert not txn.ack_dirty_owner("root", dispatched["seq"])
+        assert published == [(root, owners)] * 2
+    assert published == [(root, owners)] * 3
+    with pytest.raises(ledger.UsageAccountingError, match="changed under its writer"), usage_store.hold(root) as txn:
+        txn.write({**dispatched, "state": "settled", "cost_usd": 2.0, "cost_final": True}, dispatched)
+    assert published == [(root, owners)] * 3
+    assert ledger_rows(root) == [settled]
+    _assert_summaries_equal_oracle(root)
+
+
 def test_one_shots_compare_identity_not_payload(root):
     from ouroboros.task_results import write_task_result
     write_task_result(root, "r", "running", root_task_id="r")  # the session's real root
@@ -441,6 +490,78 @@ def test_lifespan_retries_cleanup_left_after_successful_publication(root, monkey
     assert report["window_index"] == report["dirty_owner_index"] == "present"
     assert not stale.exists()
     assert stale_at_publication_check[:1] == [False]
+
+
+@pytest.mark.parametrize("rows", [120, 16_384])
+def test_boot_interruption_preserves_completed_indexes_and_retries_only_missing_ones(root, monkeypatch, rows):
+    task, payer = open_sets.PROJECTION_TASK_INDEX, open_sets.PROJECTION_ROOT_INDEX
+    working = open_sets.WORKING_INDEX
+    with usage_store.hold(root) as txn:
+        for name in (task, payer, working):
+            txn.conn.execute(f"DROP INDEX {name}")
+        txn.conn.executemany(
+            "INSERT INTO attempts (attempt_id, revision, seq, seq_first, state, task_id, root_task_id) "
+            "VALUES (?, 1, ?, ?, 'settled', ?, 'tree')",
+            ((f"a-{i}", i, i, f"member-{i}") for i in range(1, rows + 1)),
+        )
+        txn.conn.execute("INSERT INTO dirty_owners VALUES ('tree', 1)")
+        marker = txn.marker()
+
+    create = open_sets.create_read_index
+    creates, reads_after_interrupt = [], []
+    stopped = False
+
+    def stopping():
+        return stopped
+
+    def observe(conn, ddl, stop_requested):
+        creates.append(ddl)
+        if ddl != open_sets.INDEXES[payer]:
+            return create(conn, ddl, stop_requested)
+
+        def entered(statement):  # SQLite starts this CREATE after the Python pre-check.
+            nonlocal stopped
+            if statement == ddl:
+                stopped = True
+
+        conn.set_trace_callback(entered)
+        try:
+            return create(conn, ddl, stop_requested)
+        except sqlite3.OperationalError as exc:
+            assert stopped
+            # Distinguish actual VM interruption on Python 3.10 too, where sqlite_errorcode is absent.
+            assert str(exc) == ("index build stopped" if rows == 120 else "interrupted")
+            if not conn.in_transaction:  # SQLite can roll back its interrupted DDL itself
+                assert exc.rollback_confirmed
+            # Use >100k VM steps on the same connection: a leaked handler would interrupt again.
+            reads_after_interrupt.append(conn.execute("""WITH RECURSIVE series(n) AS (
+                VALUES (1) UNION ALL SELECT n+1 FROM series WHERE n<10000
+            ) SELECT sum(n) FROM series""").fetchone()[0])
+            raise
+        finally:
+            conn.set_trace_callback(None)
+
+    monkeypatch.setattr(open_sets, "create_read_index", observe)
+    report = usage_store.migrate_from_journal(root, initialize_journal=True, stop_requested=stopping)
+    assert report["status"] == "already_completed"
+    indexes = report["open_set_indexes"]
+    assert (indexes[task], indexes[payer], indexes[working]) == ("created", "deferred: OperationalError", "deferred: stopped")
+    assert creates == [open_sets.INDEXES[task], open_sets.INDEXES[payer]]
+    assert reads_after_interrupt == [50_005_000]
+    with usage_store.read(root) as txn:
+        assert open_sets.index_clause(txn.conn, task)
+        assert not open_sets.index_clause(txn.conn, payer)
+        assert not open_sets.index_clause(txn.conn, working)
+        assert txn.marker() == marker and txn.dirty_owners() == [("tree", 1)]
+
+    creates.clear()
+    report = usage_store.migrate_from_journal(root, initialize_journal=True, stop_requested=lambda: False)
+    indexes = report["open_set_indexes"]
+    assert (indexes[task], indexes[payer], indexes[working]) == ("present", "created", "created")
+    assert creates == [open_sets.INDEXES[payer], open_sets.WORKING_DDL]
+    creates.clear()
+    report = usage_store.migrate_from_journal(root, initialize_journal=True, stop_requested=lambda: False)
+    assert set(report["open_set_indexes"].values()) == {"present"} and not creates
 
 
 def test_a_display_read_never_imports_a_waiting_journal(root):

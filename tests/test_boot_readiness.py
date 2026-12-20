@@ -89,7 +89,7 @@ def test_the_coordinator_records_every_step_and_stops_between_steps_only():
         order.append("b")
         raise ValueError("bad")
 
-    run_boot_steps([("a", lambda: order.append("a")), ("b", failing), ("c", lambda: order.append("c"))], stop=stop, document=doc)
+    run_boot_steps([("a", lambda: order.append("a")), ("b", failing), ("c", lambda: order.append("c"))], stop=stop.is_set, document=doc)
     assert order == ["a", "b", "c"], "a failed step never hides the next one"
     states = {row["name"]: (row["state"], row["error"]) for row in doc.snapshot()["steps"]}
     assert states == {"a": ("done", None), "b": ("failed", "ValueError: bad"), "c": ("done", None)}
@@ -97,7 +97,7 @@ def test_the_coordinator_records_every_step_and_stops_between_steps_only():
 
     doc, order = BootDocument(), []
     doc.serving()
-    run_boot_steps([("a", lambda: (order.append("a"), stop.set())), ("b", lambda: order.append("b"))], stop=stop, document=doc)
+    run_boot_steps([("a", lambda: (order.append("a"), stop.set())), ("b", lambda: order.append("b"))], stop=stop.is_set, document=doc)
     assert order == ["a"], "a stop set during a step ends the walk before the next step"
     assert doc.snapshot(supervisor_done=True)["phase"] == "serving", "a stopped boot never claims its steps are done"
 
@@ -402,6 +402,17 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
     srv, drive_root = boot_app
     stops_release, stops_entered = threading.Event(), threading.Event()
     reload_release, reload_entered = threading.Event(), threading.Event()
+    early_coordinator_step = threading.Event()
+    step_started = srv.BOOT.step_started
+    usage_boot = []
+    migrate = srv.usage_store.migrate_from_journal
+    test_thread, boot_stopping = threading.current_thread(), srv._boot_stopping
+
+    def observe_step(name):
+        # The store publication callback may cut over the dialogue independently.
+        if name not in {"owned_stops", "dialogue_cutover"} and not stops_release.is_set():
+            early_coordinator_step.set()
+        step_started(name)
 
     def slow_stops(_root):
         stops_entered.set()
@@ -413,8 +424,26 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
         assert reload_release.wait(30)
         return {}
 
+    def observe_usage(root, **kwargs):
+        if kwargs.get("initialize_journal"):
+            usage_boot.append((root, kwargs.get("stop_requested")))
+        return migrate(root, **kwargs)
+
+    def sample_with_global_stop(stopping, value):
+        # Only this synchronous probe sees the override; boot threads keep the real predicate.
+        def test_stop(*, include_restart=True):
+            if threading.current_thread() is test_thread:
+                return value
+            return boot_stopping(include_restart=include_restart)
+
+        with monkeypatch.context() as controls:
+            controls.setattr(srv, "_boot_stopping", test_stop)
+            return stopping()
+
+    monkeypatch.setattr(srv.BOOT, "step_started", observe_step)
     monkeypatch.setattr(srv, "finish_unconfirmed_stops", slow_stops)
     monkeypatch.setattr(extension_loader, "reload_all", slow_reload)
+    monkeypatch.setattr(srv.usage_store, "migrate_from_journal", observe_usage)
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv, "_start_supervisor_if_needed", lambda _settings: _ready_supervisor(srv))
     try:
@@ -424,8 +453,9 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
             boot = body["boot"]
             assert set(boot) == CONTRACT_KEYS and body["status"] == "ok" and body["runtime_version"]
             assert boot["phase"] == "serving" and boot["error"] is None
-            assert [row["name"] for row in boot["steps"]] == ["owned_stops"]
-            assert boot["steps"][0]["state"] == "running" and boot["steps"][0]["ended_at"] is None
+            coordinator_steps = [row for row in boot["steps"] if row["name"] != "dialogue_cutover"]
+            assert [row["name"] for row in coordinator_steps] == ["owned_stops"]
+            assert coordinator_steps[0]["state"] == "running" and coordinator_steps[0]["ended_at"] is None
             assert boot["tasks_ready"] is False
             stops_release.set()
             assert reload_entered.wait(10), "the steps run in order up to the extension reload"
@@ -433,18 +463,180 @@ def test_health_answers_with_the_phase_while_slow_boot_steps_still_run(boot_app,
             boot = _wait(lambda: (b := _health(client)["boot"])["dialogue_ready"] and b, what="dialogue_ready during the reload")
             states = {row["name"]: row["state"] for row in boot["steps"]}
             assert states["owned_stops"] == "done" and states["extensions"] == "running"
+            assert states["usage_store"] == "done"
             assert boot["phase"] == "serving", "the dialogue opened at the store's publication, before the slow steps ended"
             assert boot["tasks_ready"] is False, "readiness waits for the extensions (the first tick's subscribers)"
             reload_release.set()
             final = _wait(lambda: (b := _health(client)["boot"])["phase"] == "ready" and b, what="phase ready")
+            assert not early_coordinator_step.is_set(), "a later step started while owned_stops was held"
             states = {row["name"]: row["state"] for row in final["steps"]}
             assert states["extensions"] == "done" and states["store"] == "done" and states["supervisor_outcome"] == "done"
             assert final["tasks_ready"] is True and final["dialogue_ready"] is True
             state = client.get("/api/state").json()
             assert state["supervisor_ready"] is True and state["boot"]["phase"] == "ready"
+            [(usage_root, stopping)] = usage_boot
+            assert usage_root == drive_root and callable(stopping) and stopping() is False
+            assert sample_with_global_stop(stopping, True) is True
+        # The callback keeps its own lifespan's stop after the global generation is cleared.
+        assert srv._body_stop is None
+        assert sample_with_global_stop(stopping, False) is True
     finally:
         stops_release.set()
         reload_release.set()
+
+
+@pytest.mark.parametrize("stop_kind", ["panic", "exit_signal", "body_stop"])
+def test_a_stop_latched_during_usage_preparation_bars_later_boot_steps(boot_app, monkeypatch, stop_kind):
+    from starlette.testclient import TestClient
+
+    from ouroboros import server_control, server_liveness
+
+    srv, drive_root = boot_app
+    monkeypatch.setattr(srv, "_exit_signalled", threading.Event())
+    monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv.store_switch, "when_ready", lambda *_a: None)
+    observations, later = [], []
+
+    def exercise(steps, *, stop):
+        # The real coordinator sees the real lifespan stop predicate; later steps record
+        # attempted admission instead of starting any process or service.
+        names = [name for name, _ in steps]
+        successors = [(name, lambda name=name: later.append(name))
+                      for name in names[names.index("usage_store") + 1:]]
+        assert "services" in dict(successors) and "extensions" in dict(successors)
+        with monkeypatch.context() as latch:
+            latch.setattr(server_control, "_restart_stop_requested", False)
+
+            def interrupted(root, *, initialize_journal, stop_requested):
+                observations.append((root, initialize_journal, stop_requested()))
+                assert not srv._body_stop.is_set(), "the ASGI lifespan is still serving"
+                if stop_kind == "panic":
+                    latch.setattr(server_control, "_restart_stop_requested", True)
+                elif stop_kind == "exit_signal":
+                    srv._exit_signalled.set()  # signal/launcher Quit: irreversible before ASGI teardown
+                    assert not srv._body_stop.is_set()
+                else:
+                    srv._body_stop.set()
+                observations.append(stop_requested())
+
+            latch.setattr(srv.usage_store, "migrate_from_journal", interrupted)
+            server_liveness.run_boot_steps([("usage_store", dict(steps)["usage_store"]), *successors], stop=stop)
+
+    monkeypatch.setattr(srv, "start_boot_coordinator", exercise)
+    with TestClient(srv.app) as client:
+        assert observations == [(drive_root, True, False), True]
+        assert later == []
+        boot = _health(client)["boot"]
+        assert boot["phase"] == "serving" and boot["tasks_ready"] is False
+        assert [(row["name"], row["state"]) for row in boot["steps"]] == [("usage_store", "done")]
+
+
+def test_an_owner_message_is_accepted_durably_during_same_root_usage_index_preparation(boot_app, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store_access import bounded_wait, published_usage_reads
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from supervisor import queue, state
+    from tests._dialogue import chat_rows
+
+    srv, root = boot_app
+    # Boot an existing SQLite ledger with a cold tier cache, as on a new process.
+    usage = srv.usage_store
+    marker = [2, 7]
+    state.save_state({"usage_ledger_high_water_seq": marker}, drive_root=root)
+    usage.migrate_from_journal(root)
+    path = root / usage.STORE_REL
+    assert str(path) not in usage._READY
+    monkeypatch.setattr(srv, "DATA_DIR", root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", root)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", root)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+
+    entered, release = threading.Event(), threading.Event()
+    ensure_index, cutover = usage._ensure_read_index, srv._dialogue_cutover
+    start_coordinator = srv.start_boot_coordinator
+    coordinators = []
+
+    def usage_only(steps, *, stop):
+        coordinators.append(start_coordinator([("usage_store", dict(steps)["usage_store"])], stop=stop))
+
+    def hold_index(index_root, index_path, tier, name, ddl, **kwargs):
+        if not entered.is_set():
+            assert index_root == root and index_path == path
+            entered.set()  # reached after migrate_from_journal really acquired the usage process lock
+            assert release.wait(30), "test did not release index preparation"
+        return ensure_index(index_root, index_path, tier, name, ddl, **kwargs)
+
+    def gated_cutover(dialogue_root):
+        assert dialogue_root == root and entered.wait(15)
+        cutover(dialogue_root)
+
+    monkeypatch.setattr(usage, "_ensure_read_index", hold_index)
+    monkeypatch.setattr(srv, "_dialogue_cutover", gated_cutover)
+    monkeypatch.setattr(srv, "start_boot_coordinator", usage_only)
+    try:
+        with TestClient(srv.app) as client:
+            try:
+                assert entered.wait(15)
+                lock = usage._process_lock(path)
+                if lock.acquire(blocking=False):
+                    lock.release()
+                    pytest.fail("usage migration did not hold the same-root process lock")
+                boot = _wait(lambda: (b := _health(client)["boot"])["dialogue_ready"] and b,
+                             timeout=10, what="dialogue accepted while usage migration owns the lock")
+                assert boot["phase"] == "serving" and boot["tasks_ready"] is False
+                assert {row["name"]: row["state"] for row in boot["steps"]}["usage_store"] == "running"
+
+                # A browser awaits its initial /api/state read before dialing /ws. Observe the actual
+                # acquisition door while the migration owns the real lock; stop a regressed 45s read
+                # at the door so the negative control does not have to wait for the migration's watchdog.
+                acquisitions, real_tier = [], usage._tier_for_hold
+
+                def observe_tier(read_root, wait_sec, migrate, remaining_sec):
+                    if read_root == root:
+                        acquisitions.append((wait_sec, bounded_wait(wait_sec), migrate, published_usage_reads()))
+                        if wait_sec > USAGE_DISPLAY_LOCK_TIMEOUT_SEC:
+                            raise UsageLockUnavailable("unexpected exact read during browser startup", reason="contention")
+                    return real_tier(read_root, wait_sec, migrate, remaining_sec)
+
+                with monkeypatch.context() as observe:
+                    observe.setattr(usage, "_tier_for_hold", observe_tier)
+                    response = client.get("/api/state")
+                assert response.status_code == 200, response.text
+                payload = response.json()
+                assert payload["budget_limit"] == 10.0 and payload["spent_usd"] is None
+                assert payload["accounting"]["available"] is False
+                assert payload["evolution_state"]["cost_accounting_status"] == "unavailable"
+                assert payload["evolution_state"]["budget_remaining_usd"] is None
+                assert {row["name"]: row["state"] for row in payload["boot"]["steps"]}["usage_store"] == "running"
+                assert len(acquisitions) >= 3 and all(
+                    0 <= wait <= nominal <= USAGE_DISPLAY_LOCK_TIMEOUT_SEC and not migrate and published
+                    for nominal, wait, migrate, published in acquisitions), acquisitions
+                assert any(wait == 0.0 for _, wait, _, _ in acquisitions[2:]), acquisitions
+                with client.websocket_connect("/ws") as socket:
+                    socket.send_json({"type": "chat", "content": "accept before usage is ready", "chat_id": 1,
+                                      "client_message_id": "chat-during-usage-index", "sender_session_id": "s1"})
+                    echo = socket.receive_json()
+                    if echo.get("type") == "connection_profile":
+                        echo = socket.receive_json()
+                assert echo["role"] == "user" and echo["ingress_accepted"] is True
+                assert echo["client_message_id"] == "chat-during-usage-index"
+                rows = [r for r in chat_rows(root) if r.get("client_message_id") == "chat-during-usage-index"]
+                assert [r["text"] for r in rows] == ["accept before usage is ready"]
+                saved = json.loads((root / "state" / "state.json").read_text(encoding="utf-8"))
+                assert saved["session_openrouter_settled_snapshot"] is None
+                assert saved["openrouter_ledger_settled_usd"] is None
+                assert saved["usage_ledger_high_water_seq"] == marker
+                assert client.post("/api/tasks", json={"description": "pooled work"}).status_code == 503
+            finally:
+                release.set()
+    finally:
+        for coordinator in coordinators:
+            coordinator.join(15)
+            assert not coordinator.is_alive()
 
 
 def test_an_owner_message_is_accepted_durably_while_recovery_still_runs_and_a_task_start_still_waits(boot_app, monkeypatch):
@@ -650,8 +842,6 @@ def test_the_dialogue_cutover_runs_before_the_dialogue_opens_and_a_failure_stays
 
     source = inspect.getsource(server.lifespan)
     assert source.index("_dialogue_cutover(lifespan_drive_root)") < source.index("_open_dialogue(settings")
-    # The lifespan's own steps are the boot owners that choose an existing store's journal (store_journal).
-    assert "usage_store.migrate_from_journal(lifespan_drive_root, initialize_journal=True)" in source
     BOOT.reset()
     calls = []
     monkeypatch.setattr(dialogue_import, "cutover", lambda root, **kwargs: calls.append((root, kwargs)))

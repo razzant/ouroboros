@@ -1,4 +1,5 @@
 """Cold producer publication and successful-absence usage debt do no history work at rest."""
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -302,6 +303,162 @@ def test_ledger_epoch_change_reselects_absent_owners(env, monkeypatch):
     assert calls == [{}], "a new ledger epoch cannot reuse the previous sequence frontier"
     duty.reconcile_abandoned_usage(env.root)
     assert calls == [{}], "the new successful absence rests again"
+
+
+def spied(monkeypatch):
+    """In pass order: the attempt capture ("rows"), each cost selection (its keyword arguments) and rest read."""
+    from ouroboros import obligations
+
+    calls, rows = [], usage_store.Txn.recoverable_attempt_rows
+    select, rest = usage_store.Txn.dirty_owners, obligations.DutyRest
+    monkeypatch.setattr(usage_store.Txn, "recoverable_attempt_rows", lambda txn: calls.append("rows") or rows(txn))
+    monkeypatch.setattr(usage_store.Txn, "dirty_owners", lambda txn, **kw: calls.append(kw) or select(txn, **kw))
+    monkeypatch.setattr(obligations, "DutyRest", lambda *a, **kw: calls.append("rest") or rest(*a, **kw))
+    return calls
+
+
+FULL = ["rows", {}, "rest"]  # a full cost pass; an exact repeat of a clean one keeps only the attempt capture
+
+
+@pytest.mark.parametrize("change", ["sequence", "epoch", "regression", "arrival", "restart"])
+def test_a_clean_full_pass_rests_until_any_input_changes(env, monkeypatch, change):
+    """#5613: a system scope's dirty row is never acknowledged, so every pass reselected it and read every
+    cost rest. An exact repeat skips only that; the first pass after any change is full again."""
+    from ouroboros.obligations import COST_ARRIVALS
+
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    attempt(env, "system:probe", non_task=True)
+    calls = spied(monkeypatch)
+    for _ in range(3):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL + ["rows", "rows"]
+    if change == "restart":
+        duty._LAST_UNRESOLVED.clear()
+    elif change == "arrival":
+        with store.open_store(env.root, write=True) as txn:
+            txn.set_meta(COST_ARRIVALS, int(txn.meta(COST_ARRIVALS) or 0) + 1)
+    else:
+        with usage_store.hold(env.root) as txn:
+            epoch, sequence = txn.marker()
+            txn.set_meta("publication_marker", {"sequence": [epoch, sequence + 1], "epoch": [epoch + 1, sequence],
+                                                "regression": [epoch, sequence - 1]}[change])
+    calls.clear()
+    for _ in range(2):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL + ["rows"]
+    assert "system:probe" in dirty(env)
+
+
+@pytest.mark.parametrize("hold", ["pending", "custody"])
+def test_held_debt_is_reselected_and_voids_the_clean_proof_even_when_inputs_return(env, monkeypatch, hold):
+    """Debt a pass cannot settle proves nothing and is never cached: each pass selects it in full, and
+    its release needs no receipt even when the inputs return to an earlier clean pass's exact values."""
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    attempt(env, "system:probe", non_task=True)
+    duty.reconcile_abandoned_usage(env.root)  # clean over these inputs
+    with usage_store.read(env.root) as txn:
+        clean = txn.marker()
+    if hold == "pending":
+        write_task_result(env.root, "held", "running")
+    else:
+        write_task_result(env.root, "held", "cancelled", result="kept answer")
+    attempt(env, "held")
+    if hold == "custody":
+        env.live.add("held")
+    calls = spied(monkeypatch)
+    for _ in range(2):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL * 2
+    with usage_store.hold(env.root) as txn:
+        txn.set_meta("publication_marker", clean)
+    if hold == "pending":
+        write_task_result(env.root, "held", "completed", result="settled answer")
+    else:
+        env.live.discard("held")
+    duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL * 3
+    assert "held" not in dirty(env)
+
+
+@pytest.mark.parametrize("cleanup", ["done", "refused"])
+def test_a_pass_that_meets_a_departed_rest_is_not_clean(env, monkeypatch, cleanup):
+    """Whether the pass deletes the rest or a busy store refuses that, only a later full pass that
+    reads no rest of the duty can prove the clean state."""
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    attempt(env, "system:probe", non_task=True)
+    with store.open_store(env.root, write=True) as txn:  # an earlier pass's rest whose owner left the debt
+        txn.put_row("duty_rest", "cost_projection:gone", {"task_id": "gone", "signature": None,
+                                                         "waits_on": ["result_absent"]})
+    calls, opened, refused = spied(monkeypatch), store.open_store, []
+
+    def busy(*args, **kwargs):
+        if kwargs.get("write") and not refused:
+            refused.append(kwargs)
+            raise store.StoreBusy("current store busy: database is locked", reason="contention")
+        return opened(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if cleanup == "refused":
+            patch.setattr(store, "open_store", busy)
+        duty.reconcile_abandoned_usage(env.root)
+    full = 2 if cleanup == "done" else 3
+    for _ in range(full):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL * full + ["rows"]
+    assert refused == ([{"write": True}] if cleanup == "refused" else [])
+    with store.open_store(env.root, write=False) as txn:
+        assert txn.get_row("duty_rest", "cost_projection:gone") is None
+
+
+def test_an_owed_empty_diagnostic_is_retried_before_the_clean_rest(env, monkeypatch):
+    """After an unresolved map was published, the clean rest waits until the empty map lands: every
+    pass stays full while that write fails, so no diagnostic retry is lost."""
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    attempt(env, "late")
+    duty.reconcile_abandoned_usage(env.root)  # its absent result is published
+    sink = env.root / "logs" / "supervisor.jsonl"
+    sink.unlink()
+    sink.mkdir()  # every append now fails
+    write_task_result(env.root, "late", "completed", result="landed")
+    duty.reconcile_abandoned_usage(env.root)  # projected and acknowledged; the empty map is not published
+    assert "late" not in dirty(env)
+    calls = spied(monkeypatch)
+    duty.reconcile_abandoned_usage(env.root)
+    sink.rmdir()
+    for _ in range(2):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL * 2 + ["rows"]
+    rows = [json.loads(line) for line in sink.read_text(encoding="utf-8").splitlines()]
+    assert [row["count"] for row in rows if row.get("subject") == duty.COST_PROJECTIONS] == [0]
+
+
+@pytest.mark.parametrize("published_empty", [False, True], ids=["never-published", "already-empty"])
+def test_obsolete_nonempty_diagnostic_failure_allows_the_clean_rest(env, monkeypatch, caplog, published_empty):
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    sink = env.root / "logs" / "supervisor.jsonl"
+    if published_empty:
+        attempt(env, "earlier")
+        duty.reconcile_abandoned_usage(env.root)
+        write_task_result(env.root, "earlier", "completed", result="landed")
+        duty.reconcile_abandoned_usage(env.root)
+        rows = [json.loads(line) for line in sink.read_text(encoding="utf-8").splitlines()]
+        assert [row["count"] for row in rows if row.get("subject") == duty.COST_PROJECTIONS] == [1, 0]
+
+    attempt(env, "late")
+    sink.unlink(missing_ok=True)
+    sink.mkdir(parents=True)  # The nonempty diagnostic cannot be appended.
+    duty.reconcile_abandoned_usage(env.root)
+    assert "Unresolved cost_projection observations could not be published" in caplog.messages
+    sink.rmdir()
+    write_task_result(env.root, "late", "completed", result="landed before retry")
+    duty.reconcile_abandoned_usage(env.root)
+    assert "late" not in dirty(env)
+
+    calls = spied(monkeypatch)
+    for _ in range(3):
+        duty.reconcile_abandoned_usage(env.root)
+    assert calls == FULL + ["rows", "rows"]
+    assert not sink.exists()  # No empty diagnostic (or retry of the stale map) is owed.
 
 
 def test_old_usage_store_gains_the_dirty_revision_index_only_at_boot(env):

@@ -49,7 +49,7 @@ const SHORT_WORDS = { state_unknown: 'unknown', unknown: 'unknown', thinking: 't
     ...Object.fromEntries(NEEDS_OWNER.map((status) => [status, 'needs owner'])), allowance_exhausted: 'allowance',
     allowance_unknown: 'allowance', wake_failed: 'failed', wake_rejected: 'refused', running: 'running', queued: 'queued',
     idle_ready: 'idle', waiting_for_idle: 'waiting', waiting_for_restart_verify: 'restart verify', paused: 'paused',
-    paused_failures: 'paused', accounting_unavailable: 'paused', budget_blocked: 'budget', budget_stopped: 'budget',
+    paused_failures: 'paused', accounting_unavailable: 'unknown', budget_blocked: 'budget', budget_stopped: 'budget',
     error_backoff: 'retrying', stopped: 'stopped', starting: 'starting' };
 function shortStatusLabel(status, fallback = 'off') {
     if (Object.hasOwn(TRANSLATED, status)) return tr(`consciousness.${status}`, TRANSLATED[status]);

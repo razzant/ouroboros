@@ -32,6 +32,7 @@ import pathlib
 import sqlite3
 import time
 import uuid
+from functools import partial
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from ouroboros import _usage_open_sets as _open_sets
@@ -145,6 +146,7 @@ _INT["local_answer_task_attempt"] = "task_attempt"
 _BOOL = {"cost_final": "cost_final", "pricing_known": "pricing_known"}
 _MONEY = {key: key for key in ("cost_usd", "reservation_upper_bound_usd", "root_limit_usd", "billing_group_limit_usd")}
 _FIELDS = {**_TEXT, **_INT, **_BOOL, **_MONEY}
+_PROJECTION_COLUMNS = ("task_id", "root_task_id", "kind", *REVIEW_ATTRIBUTION_KEYS)
 _NONE_KEY = "__none__"  # column-mapped keys present with an explicit None
 _ATTEMPT_CAPTURE = ("extra", "revision", *dict.fromkeys(_FIELDS.values()))  # what ``_decode`` reads: no REAL column
 _DAY_COST_MAPPED = ("cost_usd", "reservation_upper_bound_usd", "cost_final", "pricing_known")
@@ -536,19 +538,8 @@ class Txn(PeriodReads):
         return found
 
     def dirty_owners(self, *, since: Optional[int] = None) -> List[Tuple[str, int]]:
-        """The owners whose stored cost projection may be behind
-        (``dirty_owners``) that own a non-review attempt or imported aggregate
-        (rows under a review's own custody, ``_usage_rows.REVIEW_CUSTODY_KEYS``,
-        never made an owner a candidate). Each owner's check is an indexed
-        lookup of its own rows. ``since`` selects only newer writes in this epoch."""
-        changed = "d.revision > ? AND " if since is not None else ""
-        order = "revision, owner_id" if since is not None else "owner_id"
-        return [(record["owner_id"], record["revision"]) for record in self.conn.execute(
-            "SELECT owner_id, revision FROM dirty_owners AS d WHERE " + changed + "EXISTS (SELECT 1 FROM attempts AS a "
-            "WHERE (a.task_id = d.owner_id OR a.root_task_id = d.owner_id) "
-            "AND COALESCE(a.kind, 'attempt') IN ('attempt', 'usage_baseline_group') "
-            "AND COALESCE(a.review_skill, '') = '' "
-            "AND COALESCE(a.review_slot_id, '') = '') ORDER BY " + order, (() if since is None else (since,)))]
+        """Owners eligible for cost refresh; ``since`` selects only newer revisions in this epoch."""
+        return _open_sets.dirty_owners(self.conn, since=since)
 
     def keys(self, scope: str) -> List[str]:
         """Every key of one summary scope (no bucket decoded)."""
@@ -682,9 +673,9 @@ class Txn(PeriodReads):
         validate_transition(materialized, None if previous is None else str(previous.get("state") or ""),
                             late_receipt_eligible(previous), seq, previous_row=previous)
         columns = _encode(materialized)
-        stamps = {} if previous is None else self.conn.execute(
-            "SELECT seq_first, ts_reserved AS _ts_reserved, ts_dispatched AS _ts_dispatched FROM attempts "
-            "WHERE attempt_id=?", (str(previous["attempt_id"]),)).fetchone()
+        stamps = None if previous is None else self.conn.execute(
+            "SELECT attempt_id, seq_first, ts_reserved AS _ts_reserved, ts_dispatched AS _ts_dispatched, "
+            f"{', '.join(_PROJECTION_COLUMNS)} FROM attempts WHERE attempt_id=?", (str(previous["attempt_id"]),)).fetchone()
         columns.update(_derived(materialized, dict(stamps) if stamps else None, revision,
                                 stamps["seq_first"] if stamps else seq))
         if _open_sets.closed_assignment(self.conn, materialized.get("recovery")):
@@ -696,6 +687,11 @@ class Txn(PeriodReads):
             except sqlite3.IntegrityError as exc:
                 raise UsageAccountingError(f"usage attempt already recorded: {attempt_id}") from exc
         else:
+            # Reuse the physical values of this row, not the decoded previous receipt.
+            if stamps and stamps["attempt_id"] == attempt_id and all(
+                    type(stamps[key]) is type(columns[key]) and stamps[key] == columns[key] for key in _PROJECTION_COLUMNS):
+                for key in _PROJECTION_COLUMNS:
+                    del columns[key]
             names = [name for name in columns if name != "attempt_id"]
             updated = self.conn.execute(
                 f"UPDATE attempts SET {','.join(f'{name}=?' for name in names)} WHERE attempt_id=? AND revision=?",
@@ -954,7 +950,7 @@ def _typed(exc: sqlite3.Error) -> UsageAccountingError:
 
 def read(root: pathlib.Path | str, *, allow_stale: bool = False):
     """Display reads share a short acquisition deadline, then answer unavailable, never zero.
-    Lifespan imports before any request or worker. A display may create an empty store but never imports
+    Lifespan imports before workers, while the gateway can already serve. A display may create an empty store but never imports
     pending history; an ordinary reader finding no store runs the one import itself (USAGE_STORE §6)."""
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_journal import completed_legacy_watermark
@@ -968,6 +964,16 @@ def read(root: pathlib.Path | str, *, allow_stale: bool = False):
         return hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC, write=False, migrate=not waiting,
                     remaining_sec=lambda: remaining_wait(deadline))
     return hold(root, timeout_sec=USAGE_LOCK_TIMEOUT_SEC, write=False)
+
+
+@contextlib.contextmanager
+def published_display_reads():
+    """Share one display allowance without preparing an absent or exported ledger."""
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store_access import acquisition_until, inspect_published_usage
+
+    with inspect_published_usage(), acquisition_until(_core.acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)):
+        yield
 
 
 def integrity_degraded(root: pathlib.Path) -> bool:
@@ -984,12 +990,14 @@ def read_usage_records(root: pathlib.Path | str) -> List[Dict[str, Any]]:
 
 # ---- migration: the one-time import of the retired journal ------------------
 
-def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool = False) -> Dict[str, Any]:
+def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool = False,
+                         stop_requested: Callable[[], bool] | None = None) -> Dict[str, Any]:
     """Create the store from the live journal (a lifecycle job; writers quiescent).
 
     ``initialize_journal`` is the lifespan boot's alone: it cleans up abandoned
-    import files and selects this runtime's journal (``store_journal``). Revival
-    and lazy readers of a published store do neither.
+    import files and selects this runtime's journal before workers; HTTP and durable
+    dialogue can already serve. Revival and lazy readers of a published store do
+    neither. ``stop_requested`` can defer optional index upgrades.
 
     Idempotent through ``meta.import.status``: a completed store is never
     re-imported; a later change in the journal's size is reported, never merged.
@@ -1031,13 +1039,12 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
                 if not stored.get("export"):  # an exporting store stays as it is handed off
                     if initialize_journal:
                         report["journal_selected"] = _select_journal(root, path, tier)
-                        report["window_index"] = _ensure_read_index(root, path, tier, "attempts_root_time", ROOT_TIME_INDEX)
-                        report["route_index"] = _ensure_read_index(root, path, tier, "attempts_provider_model_time", ROUTE_TIME_INDEX)
-                        report["dirty_owner_index"] = _ensure_read_index(root, path, tier, "dirty_owners_revision", DIRTY_REVISION_INDEX)
-                        report["open_set_indexes"] = {name: _ensure_read_index(root, path, tier, name, ddl)
-                                                      for name, ddl in (*_open_sets.INDEXES.items(),
-                                                                        (_open_sets.WORKING_INDEX,
-                                                                         _open_sets.upgrade_working_index))}
+                        ensure = partial(_ensure_read_index, root, path, tier, stop_requested=stop_requested)
+                        report["window_index"] = ensure("attempts_root_time", ROOT_TIME_INDEX)
+                        report["route_index"] = ensure("attempts_provider_model_time", ROUTE_TIME_INDEX)
+                        report["dirty_owner_index"] = ensure("dirty_owners_revision", DIRTY_REVISION_INDEX)
+                        report["open_set_indexes"] = {name: ensure(name, ddl) for name, ddl in (
+                            *_open_sets.INDEXES.items(), (_open_sets.WORKING_INDEX, _open_sets.upgrade_working_index))}
                     report.update(_reconcile_exported_work_caps(root, status))
                     report.update(_backfill_root_caps(root, status))
             else:
@@ -1054,13 +1061,16 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
 
 
 def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: str,
-                       ddl: str | Callable[[sqlite3.Connection], str]) -> str:
+                       ddl: str | Callable[[sqlite3.Connection, Callable[[], bool] | None], str], *,
+                       stop_requested: Callable[[], bool] | None = None) -> str:
     """Prepare an optional read index at lifespan boot, never on an ordinary read.
 
     Skip existing plain DDL after a schema lookup. A preparer runs in a write transaction
     even when its index exists, may refresh stale hints and returns ``created`` or ``present``.
     On failure report deferral; readers retain the same selection with the available indexes.
     """
+    if stop_requested is not None and stop_requested():
+        return "deferred: stopped"
     try:
         with contextlib.ExitStack() as stack:
             if tier == TIER_NAME:
@@ -1070,8 +1080,8 @@ def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: 
                 return "present"
             with _core.transaction(conn, write=True, commit_wait_sec=USAGE_LOCK_TIMEOUT_SEC):
                 if callable(ddl):
-                    return ddl(conn)
-                conn.execute(ddl)
+                    return ddl(conn, stop_requested)
+                _open_sets.create_read_index(conn, ddl, stop_requested)
         return "created"
     except (sqlite3.Error, _core.StoreError, UsageAccountingError) as exc:
         log.warning("usage store index %s deferred to the next boot: %s", name, exc)

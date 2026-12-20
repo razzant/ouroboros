@@ -183,7 +183,7 @@ def _usage_revision(root: str) -> Any:
 
     try:
         if published_usage_reads() and store.file_identity(pathlib.Path(root) / usage_store.STORE_REL) is None:
-            return ()  # An absent auxiliary ledger is not a failed marker read; a new file changes the key.
+            return ()  # An absent ledger is not a failed marker read; publication changes the key.
         with usage_store.read(root, allow_stale=True) as txn:
             return tuple(txn.marker())
     except Exception:
@@ -214,17 +214,14 @@ def _owned_dependencies(roots, primary: str, *, previously_owned: bool = False) 
 
 
 def _ledger_revisions(primary: str, roots) -> tuple:
-    """Probe auxiliary stores passively, under one shared display allowance that every nested acquisition keeps,
-    not a wait per store."""
-    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
-    from ouroboros.store import acquisition_deadline
-    from ouroboros.store_access import acquisition_until, inspect_published_usage, published_transactions
+    """Probe published usage and auxiliary stores within one display allowance, not a wait per store."""
+    from ouroboros.store_access import published_transactions
+    from ouroboros.usage_store import published_display_reads
 
     owned, verified = _owned_dependencies(roots, primary, previously_owned=True)
     stores = [(primary, _store_revision(primary))]
-    usage = [(primary, _usage_revision(primary))]
-    with published_transactions(), inspect_published_usage(), \
-            acquisition_until(acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)):
+    with published_transactions(), published_display_reads():
+        usage = [(primary, _usage_revision(primary))]
         for root in sorted(owned):
             stores.append((root, _store_revision(root)))
             usage.append((root, _usage_revision(root)))
