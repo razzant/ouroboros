@@ -1,0 +1,118 @@
+# Temporary qualification for PR #5775. Keep this workflow and the witness out of the product PR.
+name: QA — macOS arm64 managed web Update
+
+'on':
+  push:
+    branches: [qa/managed-web-update-5775]
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: macOS arm64 managed Update / Python ${{ matrix.python }}
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: '310'
+            python: '3.10.22'
+            sha256: 056952e8ee266df0dc4e595a88a0d691efe0d6af7cd9e772b89e5efd276ead79 # v7.9.0 pin
+          - lane: '312'
+            python: '3.12.15'
+            sha256: 233f8e15255b3e1d1fd47ea5dd5230dfed803f371138e896e54d98c60ae19f6f # candidate pin
+    env:
+      BASE: f90f8ff2d7d67ccf6c2de99e9ada812140e70166
+      PRODUCT: 1c3791b6287ac72ebea88fdc21f12d872f7fa3c3
+      PRODUCT_TREE: 386fde227414c78596475902b0b15a399e53c178
+      LANE: ${{ matrix.lane }}
+      PYTHON_VERSION: ${{ matrix.python }}
+      PYTHON_ARCHIVE_SHA: ${{ matrix.sha256 }}
+      PIP_CONFIG_FILE: /dev/null
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare pinned interpreter and local Update feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test -x /usr/bin/sandbox-exec
+          FIX="$RUNNER_TEMP/web-update"
+          mkdir -m 700 "$FIX"
+          mkdir "$FIX/wheels" "$FIX/download" "$FIX/out"
+          SCRATCH="$(mktemp -d /private/tmp/ouqa.XXXXXX)"
+          printf 'FIX=%s\nSCRATCH=%s\n' "$FIX" "$SCRATCH" >> "$GITHUB_ENV"
+          U="$FIX/upstream.git"
+          git init --bare -q "$U"
+          git -C "$U" fetch --no-tags --depth=2 -q https://github.com/razzant/ouroboros.git "+${PRODUCT}:refs/heads/ouroboros"
+          test "$(git -C "$U" rev-list --parents -n1 "$PRODUCT")" = "$PRODUCT $BASE"
+          test "$(git -C "$U" rev-parse "$PRODUCT^{tree}")" = "$PRODUCT_TREE"
+          test "$(cat "$U/shallow")" = "$BASE"
+          git -C "$U" update-ref refs/heads/witness-base "$BASE"
+          release=20261009
+          archive="cpython-${PYTHON_VERSION}+${release}-aarch64-apple-darwin-install_only_stripped.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 2 --max-time 150 \
+            -o "$FIX/download/$archive" "https://github.com/astral-sh/python-build-standalone/releases/download/${release}/${archive}"
+          printf '%s  %s\n' "$PYTHON_ARCHIVE_SHA" "$FIX/download/$archive" | shasum -a 256 -c -
+          tar -xzf "$FIX/download/$archive" -C "$FIX/download"
+          mv "$FIX/download/python" "$FIX/python-standalone"
+          test "$("$FIX/python-standalone/bin/python3" -I -c 'import platform; print(platform.python_version())')" = "$PYTHON_VERSION"
+
+      - name: Stage wheelhouse for offline Update
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$FIX/python-standalone/bin/python3"
+          for rev in "$BASE" "$PRODUCT"; do
+            git -C "$FIX/upstream.git" show "$rev:requirements-runtime.lock" > "$FIX/$rev.runtime"
+            git -C "$FIX/upstream.git" show "$rev:uv.lock" > "$FIX/$rev.uv"
+            "$PY" -I -m pip download --no-input --only-binary=:all: --index-url https://pypi.org/simple \
+              -d "$FIX/wheels" -r "$FIX/$rev.runtime"
+          done
+          "$PY" -I - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          root = Path(os.environ['FIX'])
+          allowed = set()
+          for rev in ('BASE', 'PRODUCT'):
+              allowed.update(re.findall(r'sha256:([0-9a-f]{64})', (root / (os.environ[rev] + '.uv')).read_text()))
+          wheels = sorted((root / 'wheels').iterdir())
+          assert wheels
+          for path in wheels:
+              assert path.suffix == '.whl' and path.is_file() and not path.is_symlink(), path.name
+              digest = hashlib.sha256()
+              with path.open('rb') as source:
+                  for block in iter(lambda: source.read(1024 * 1024), b''):
+                      digest.update(block)
+              assert digest.hexdigest() in allowed, path.name
+          print(f'{len(wheels)} wheels verified against the two exact locks')
+          PY
+
+      - name: Verify normal Update and HTTP consumer behavior on a fresh runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$FIX/python-standalone/bin/python3" -I -B qa/web_update_witness.py \
+            --source "$FIX/upstream.git" --base "$BASE" --head "$PRODUCT" --lane "$LANE" \
+            --python "$FIX/python-standalone/bin/python3" --fixture-root "$FIX" \
+            --wheelhouse "$FIX/wheels" --scratch-parent "$SCRATCH" --git /usr/bin/git \
+            --boot-timeout 210 --update-timeout 400 --json-out "$FIX/out/witness.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: macos-web-update-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/web-update/out/witness.json
+            ${{ env.SCRATCH }}/suw-*/server-console.log
+          if-no-files-found: warn
+          retention-days: 3
