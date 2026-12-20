@@ -223,11 +223,8 @@ export function buildTimelineItemHtml(item, record) {
 // ---------------------------------------------------------------------------
 
 /**
- * A turn's routine execution is ONE row, whatever a burst costs in calls, so
- * the narration around it stays readable. The accumulator is a state map keyed
- * by invocation rather than a pair of counters: duplicate, reordered and
- * concurrent frames all settle on the same totals, and the host's own numbers
- * replace them without either side double counting.
+ * One row per turn. Invocation keys reconcile repeated, reordered and concurrent
+ * frames; the current attempt's aggregate is a floor, not another set of calls.
  */
 function ensureToolFold(record) {
     if (!record.toolFold) record.toolFold = { calls: new Map(), host: null };
@@ -270,14 +267,9 @@ export function noteToolCall(record, observation) {
 }
 
 /**
- * The host's totals for the turn, merged FIELD-WISE onto what the host already
- * stated. An ABSENT field (null/undefined) stays absent and keeps the previous
- * known value; invocation totals never decrease on replay. A partial snapshot carrying `tool_calls` must not read
- * as "no addressing calls" and turn a block that only addressed work into
- * content, and it must not erase an error or routing count a complete snapshot
- * already gave. `counts` is known only as a NON-EMPTY object, so an empty or
- * absent `tool_call_counts` keeps the live map's names and the row behind Expand
- * is never explicitly emptied while the turn counts calls.
+ * Merge host fields independently. Missing counts never erase known errors, turn
+ * addressing receipts into content, or clear names. Invocation totals never fall
+ * on replay; only a non-empty tool_call_counts supplies a new breakdown.
  */
 export function noteToolHostMetrics(record, host) {
     for (const observation of host?.evidence?.observations || []) applyToolObservation(record, observation);
@@ -347,7 +339,6 @@ export function toolEvidenceView(fold = null) {
     // its extent, never revives a wait: a counted call without a record is unread behind a bound, else missing.
     const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
         || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
-    const partial = toolReadFailed(coverage) || Boolean(coverage) && observed < calls && !bounded;
     // A settled execution can retire its own wait or provisional error. A separate admission error
     // can exist even when every counted execution succeeded.
     const outcomesKnown = calls > 0 && executions.length === calls && !(fold?.legacy?.calls)
@@ -357,6 +348,12 @@ export function toolEvidenceView(fold = null) {
     const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
     const liveCounts = new Map();
     for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
+    // A later total can outgrow both breakdowns. Prefer identified calls to stale names, never sum the two.
+    const named = Object.entries(host?.counts || {});
+    const complete = named.reduce((sum, [, n]) => sum + n, 0) === calls;
+    const useHost = named.length && (complete || !liveCounts.size || liveCounts.has(''));
+    const partialNames = !complete && (named.length > 0 || liveCounts.size > 0);
+    const partial = toolReadFailed(coverage) || (!bounded && observed < calls && (Boolean(coverage) || partialNames));
     const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete')
         : fmt(calls === 1 ? '{n} tool call' : '{n} tool calls', { n: calls });
     return {
@@ -370,8 +367,7 @@ export function toolEvidenceView(fold = null) {
         fullBody: (partial || bounded ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
             : tr('task.tools.bounded_window', 'Only recent tool history was read.'))
             + (coverage?.source ? ` ${fmt('Source: {source}.', { source: coverage.source })}` : '') + ' ' : '')
-            + perToolLine(host?.counts && typeof host.counts === 'object'
-            ? Object.entries(host.counts) : [...liveCounts]),
+            + perToolLine(useHost ? named : [...liveCounts]),
         visible: true,
         // Host-stamped routing/completion acts are receipts, never work. Missing
         // aggregate fields do not erase complete per-invocation receipt evidence.
@@ -1451,14 +1447,15 @@ export function liveCardModel(record, agentModel = record?.agentModel || '') {
 
 export function renderLiveCardMeta(record, { agentModel = record?.agentModel || '', kept, retained } = {}) {
     if (!record?.metaEl) return false;
-    const { toolCalls: count = record.toolCalls, toolErrors = record.toolErrors } = record.attemptMetrics || record;
+    // Expandable cards share the evidence row's projection. A portal has only its census and attempt facts.
+    const portal = record.root?.dataset?.portal === '1';
+    const metrics = record.attemptMetrics;
+    const count = portal ? metrics?.toolCalls ?? record.toolCalls : record.toolCalls ?? metrics?.toolCalls;
+    const toolErrors = record.toolErrors ?? metrics?.toolErrors;
     const toolCalls = Number.isInteger(count) ? fmt(count === 1 ? '{n} tool call' : '{n} tool calls', { n: count }) : '';
     const n = record.rounds, rounds = Number.isInteger(n) && n >= 0 ? fmt(n === 1 ? '{n} round' : '{n} rounds', { n }) : '';
     const spent = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
-    // A Main portal is the collapsed form of a work that lives in its Project room: tool calls ·
-    // cost · updated, plus the facts that change what the owner may trust. Executor, model and
-    // effort details stay on the room's card.
-    const portal = record.root?.dataset?.portal === '1';
+    // A portal keeps trust facts, cost and time here; executor, model and effort stay on the Project card.
     // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
     const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
     // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.

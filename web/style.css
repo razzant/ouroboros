@@ -2447,7 +2447,7 @@ html[data-layout="stack"] .chat-find {
     line-height: 1.5;
 }
 
-/* A wide room reads in one column (DESIGN "A wide room reads in one column"): the bar's contents, the conversation and
+/* A wide room reads in one column (DESIGN): the bar's contents (except Main's gutter status below), the conversation and
    the composer share one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column
    in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
    scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
@@ -5696,6 +5696,16 @@ html[data-layout="stack"] .app-page-header {
 /* A room's bar takes the room's inset in either layout (above, "A wide room reads in one column"); Telegram's shared
    row and the macOS lights keep their own clearance, their rules winning. */
 html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter, var(--page-header-padding-x)); }
+/* #5766: reserve 160px for Main's status plus 16px on either side outside the 960px column.
+   Use room width, independent of the current word and the sidebar. A Back control keeps the shared column. */
+html[data-layout="docked"]:not([data-telegram-fullscreen]) #page-chat { container: mainroom / inline-size; }
+@container mainroom (min-width: 1344px) {
+    html[data-layout="docked"] .chat-page-header:not([data-return]) { padding-inline-start: var(--space-4); }
+    /* The content box now spans the gutter after the inset and the full reading column. */
+    html[data-layout="docked"] .chat-page-header:not([data-return]) > .app-page-title-block {
+        max-width: calc(100% - var(--room-reading-width) - var(--space-4));
+    }
+}
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */

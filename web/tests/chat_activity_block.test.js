@@ -922,7 +922,7 @@ test('a later partial host fact keeps the routing count, the error count and the
     noteToolHostMetrics(cold, { calls: 4, errors: 1, routing: 0, counts: { read_file: 3, web_search: 1 } });
     const after = noteToolHostMetrics(cold, { calls: 5, errors: null, routing: null, counts: {} });
     assert.deepEqual([after.headline, after.phase, after.fullBody, after.receipt],
-        ['5 tool calls · 1 error', 'warn', 'read_file ×3 · web_search', false],
+        ['5 tool calls · 1 error', 'warn', 'Invocation evidence is incomplete. read_file ×3 · web_search', false],
         'the new total lands; the known error count stays and an empty counts map never empties Expand');
 });
 
@@ -1150,6 +1150,26 @@ for (const calls of [undefined, 0]) test(`rounds alone never manufacture tool ev
         await g.instance.refreshHistory({ revision: 1 });
         assert.equal(Boolean(g.card()), false, 'cold text-only Done leaves no card');
     } finally { g.close(); }
+});
+
+for (const snapshot of [0, 1]) test(`live tool evidence outgrows an attempt snapshot of ${snapshot}`, () => {
+    const f = fixture();
+    try {
+        f.log({ type: 'task_started', task_attempt: 1 });
+        const metric = { type: 'task_metrics_event', task_attempt: 1, tool_calls: snapshot,
+            tool_call_counts: snapshot ? { read_file: 1 } : {} };
+        f.log(metric);
+        for (const [id, tool] of [['one', 'read_file'], ['two', 'web_search'], ['two', 'web_search']]) {
+            f.log({ type: 'tool_call_started', tool, tool_call_id: id });
+        }
+        const check = () => {
+            assert.match(f.meta(), /2 tool calls/);
+            assert.doesNotMatch(f.facts(), /<dt>Tool calls<\/dt><dd>0/);
+        };
+        check();
+        f.log(metric);  // the snapshot repeated late
+        check();
+    } finally { f.close(); }
 });
 
 test('an open attempt keeps the live count its journal states, then its own scalar', () => {

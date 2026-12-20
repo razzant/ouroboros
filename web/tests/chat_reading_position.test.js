@@ -2511,6 +2511,20 @@ test('a reader following the newest message keeps following what grows on its ow
     assert.equal(unheard.reading.held, false, 'nothing heard: the load reflows');
 });
 
+test('a downward wheel at the live end does not hide a reply arriving before its frame', t => {
+    const { feed, reading, frame, wheel, gap } = followRoom(t);
+    wheel(80);
+    reading.mutate(() => { feed.scrollHeight += 300; return true; }, { remoteContent: true });
+    frame(); frame();
+    assert.equal(reading.stick, true);
+    assert.equal(gap(), 0);
+    wheel(-80);
+    reading.mutate(() => { feed.scrollHeight += 300; return true; }, { remoteContent: true });
+    frame(); frame();
+    assert.equal(reading.stick, false, 'a gesture away still wins before its first scroll');
+    assert.equal(gap(), 300);
+});
+
 test('a gesture that begins following at the end, with no scroll to read, hears what grows there from its own frame', t => {
     for (const anchoring of ['none', 'auto']) {
         const { feed, reading, writes, frame, heard, addRow, wheel } = growthRoom(t, { observers: true, anchoring });
@@ -3651,6 +3665,32 @@ test('a move that is no gesture ends following once it leaves the end by more th
         frame(); heard.resized();
         assert.deepEqual([near, reading.stick, writes], [stays, stays, []], `${up} px up, the end ${grows} px further`);
     }
+});
+
+test('focus revealing an earlier line before a downward wheel frame wins over follow', t => {
+    const { feed, reading, frame, wheel, last, gap, feedHeard } = followRoom(t);
+    wheel(80);
+    feedHeard.get('focusin')({ type: 'focusin', target: last });
+    feed.scrollTop -= 250; reading.observe();
+    frame(); frame();
+    reading.mutate(() => { feed.scrollHeight += 120; return true; }, { remoteContent: true });
+    assert.deepEqual([reading.stick, gap()], [false, 370]);
+});
+
+test('a finger starting between rows keeps the live edge through a downward gesture', t => {
+    const { feed, reading, frame, gap, docHeard, feedHeard } = followRoom(t);
+    const pointer = { target: feed, pointerId: 7, pointerType: 'touch', button: 0 };
+    docHeard.get('pointerdown')({ ...pointer, type: 'pointerdown' });
+    const start = { type: 'touchstart', target: feed, touches: [{ clientY: 300, clientX: 100 }] };
+    docHeard.get('touchstart')(start); feedHeard.get('touchstart')(start);
+    feedHeard.get('touchmove')({ type: 'touchmove', target: feed, touches: [{ clientY: 220, clientX: 100 }] });
+    docHeard.get('pointercancel')({ ...pointer, type: 'pointercancel' });
+    reading.mutate(() => { feed.scrollHeight += 120; return true; }, { remoteContent: true });
+    frame();
+    assert.equal(gap(), 120, 'no pull under a held finger');
+    docHeard.get('touchend')({ type: 'touchend', target: feed, touches: [] });
+    for (let i = 0; i < 16; i++) frame();
+    assert.deepEqual([reading.stick, gap()], [true, 0]);
 });
 
 test('a focus brought into view leaves the end at once, whatever grows with it', t => {

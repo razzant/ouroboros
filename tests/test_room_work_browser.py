@@ -2850,3 +2850,61 @@ def test_shade_geometry_light_dark_and_screenshots(room_ui, width, height, theme
         panel.evaluate("(el, value) => value === null ? el.removeAttribute('style') : el.setAttribute('style', value)", original_style)
     assert_project_backing(page)
     evidence(f"console-{tag}", transport.console)
+
+
+def test_tool_count_tracks_the_open_journal_and_forgets_only_the_old_estimate(room_ui):
+    page = room_ui['page']
+    transport = Transport(page, activities=[activity('calls')], details={'calls': {'task_id': 'calls', 'status': 'running'}})
+    open_app(room_ui, transport)
+
+    def log(kind, attempt=1, **fields):
+        transport.send({'type': 'log', 'chat_id': 1, 'data': {'task_id': 'calls', 'type': kind,
+                        'ts': '2026-10-14T12:00:00Z', 'task_attempt': attempt, **fields}})
+
+    card = page.locator('.chat-live-card[data-task-id="calls"]')
+    meta = card.locator('[data-live-meta]')
+    row = card.locator('[data-live-timeline] .chat-live-line-head').filter(has_text='tool call')
+    log('task_started')
+    log('task_metrics_event', tool_calls=1, tool_call_counts={'read_file': 1})
+    log('tool_call_started', tool='read_file', invocation_id='first', tool_call_id='a')
+    log('tool_call_started', tool='web_search', invocation_id='second', tool_call_id='b')
+    card.locator('[data-live-disclosure]').click()
+    row.filter(has_text='2 tool calls').wait_for()
+    assert '2 tool calls' in meta.inner_text()
+    row.click()
+    assert 'web_search' in card.locator('.chat-live-line-body:visible').inner_text()
+    log('task_metrics_event', tool_calls=7)
+    row.filter(has_text='7 tool calls').wait_for()
+    assert '7 tool calls' in meta.inner_text()
+    partial = card.locator('.chat-live-line-body:visible').inner_text()
+    assert 'web_search' in partial and 'incomplete' in partial, partial
+    transport.set('calls', task_attempt=2)
+    log('task_started', attempt=2)
+    meta.filter(has_text='2 tool calls').wait_for()
+    assert '2 tool calls' in row.inner_text()
+    assert 'web_search' in card.locator('.chat-live-line-body:visible').inner_text()
+
+
+def test_reply_in_the_same_frame_as_a_wheel_at_the_live_edge(room_ui):
+    page = room_ui['page']
+    transport = Transport(page, history={1: reading(10)})
+    open_app(room_ui, transport)
+    feed = page.locator('#chat-messages')
+    gap = 'f => f.scrollHeight - f.clientHeight - f.scrollTop'
+    assert feed.evaluate('f => f.scrollTop') > 0 and abs(feed.evaluate(gap)) <= 2
+    for direction in (1, -1):
+        feed.evaluate('''(f, direction) => {
+            f.dispatchEvent(new WheelEvent('wheel', {deltaY: direction * 80, bubbles: true}));
+            window.__ouroWs.emit('chat', {type: 'chat', chat_id: 1, role: 'assistant',
+                content: `Arrival ${direction}. ` + 'The answer continues. '.repeat(24),
+                ts: direction > 0 ? '2026-10-14T12:01:00Z' : '2026-10-14T12:02:00Z'});
+        }''', direction)
+        reply = feed.locator('.chat-bubble.assistant').filter(has_text=f'Arrival {direction}.')
+        reply.wait_for(state='attached')
+        settle_frames(page)
+        if direction > 0:
+            assert abs(feed.evaluate(gap)) <= 2
+            assert reply.evaluate('''n => n.getBoundingClientRect().bottom <=
+                document.querySelector('.chat-field').getBoundingClientRect().top''')
+        else:
+            assert feed.evaluate(gap) > 48, 'a gesture away keeps the older passage'

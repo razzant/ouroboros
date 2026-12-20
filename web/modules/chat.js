@@ -1218,6 +1218,7 @@ export function createChatInstance({
             reviewOwnerDetailObserved: false,
             // For a writer outside a frame: its meta line (a member state moving a child's chip, work_status.js) and write.
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
+            paintTimeline: renderLiveCardTimeline,
             write: withStableViewport,
         };
         const reviewDisclosure = reviewDisclosureByTask.get(normalizedGroupId) || {
@@ -1564,9 +1565,8 @@ export function createChatInstance({
             if (newest) syncCardHeadline(record);
             return changed || liveCardProjectionChanged(before, record);
         }
-        // One tool evidence row per block.
-        const foldView = summary.toolCall ? applyToolObservation(record, summary.toolCall) : null;
         const call = summary.toolCall;
+        const foldView = call && applyToolObservation(record, call);
         const settlement = call && record.toolFold.calls.get(call.key)?.settlement;
         if (settlement && (call.fact === 'wait_ended' || call.fact === 'settled'
                 && (call.status !== settlement.status || Boolean(call.hostError) !== settlement.hostError))) {

@@ -1138,7 +1138,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // A primary mouse or pen button held on what the feed shows (text being selected, a box's own
                     // scrollbar) holds the rest as a still finger does, until that same pointer lets go.
                     if (held && event.button === 0 && event.pointerType !== 'touch') { presses.add(event.pointerId); grasp(); }
-                    if (event.target === feed) {
+                    // A finger between rows is already held by touchstart, not a scrollbar drag.
+                    if (event.target === feed && event.pointerType !== 'touch') {
                         const follow = sticking;
                         state.cancel(); state.stick = false; state.ownMove = true; dragging = 'held';
                         grip = { at: reached(), follow, box: null, placed: null };
@@ -1210,7 +1211,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 // Home (and Cmd+Up) lands on the feed's start whatever moves on its way: what is drawn is written first.
                 const by = event.type === 'keydown' && (event.key === 'Home' || (event.key === 'ArrowUp' && event.metaKey))
                     ? 'home' : event.type;
-                state.cancel(by !== 'home'); state.stick = false; state.ownMove = true;
+                state.cancel(by !== 'home');
+                // A gesture toward an end already followed never leaves it. A reply can move that end
+                // before the gesture's frame, even when the feed was too short to scroll at all.
+                state.stick = direction > 0 && follow && sticking && !leftEnd();
+                state.ownMove = true;
                 if (owes(event.type, direction)) { dragging = 'owed'; owedBy = by; owedDir = direction; }
                 const token = generation, own = ++gestures, since = event.timeStamp;
                 requestAnimationFrame(() => {
@@ -1224,7 +1229,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                             latched = box; absorb(box); return;
                         }
                     }
-                    state.stick = direction > 0 && feed.scrollHeight > feed.clientHeight && state.nearBottom();
+                    // A focus reveal can move the reader before this frame even though its scroll is read later.
+                    state.stick = direction > 0 && ((sticking && !leftEnd()) || (end() > 0 && state.nearBottom()));
                     // A key, wheel or swipe the engine animates may still be moving the feed: like a released drag, its own
                     // later scrolls decide until the feed rests.
                     if (owes(event.type, direction)) {

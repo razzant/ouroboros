@@ -1489,10 +1489,12 @@ preference when it opens and on every reconnect; there is no file watcher.
   wide-screen gutters; the column, not the viewport, decides.
 - **A wide room reads in one column.** Where a room is wider than its reading
   column (`--room-reading-width`) and the ordinary insets, the column stands
-  centred in it: the bar's contents, the conversation and the composer share
-  its edges — Ouroboros starts at one edge, the owner's message ends at the
-  other — while the feed still scrolls across the whole room and the room's
-  edges span it. A narrower room keeps the ordinary inset.
+  centred in it: the conversation, composer and bar controls share its edges.
+  On a wide desk in Main, the status capsule alone takes the starting margin at
+  the room's ordinary inset when there is space, so it clears the words scrolling
+  beneath the bar. Its place does not depend on the status word. A Back control,
+  Telegram and narrower rooms keep the usual alignment. The feed and its edges
+  still span the room.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
@@ -1685,8 +1687,9 @@ even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
 Wheels, swipes and keys scroll bounded boxes until their edge. Following starts
-when scrolling ends at the live edge (for drags, on release), not when a desktop
-resize clamps the passage. Replies stay below without moving the passage shown at their arrival.
+when scrolling ends at the live edge (for drags, on release). A gesture towards
+an end already followed keeps following through a simultaneous reply. A desktop
+resize that clamps a passage does not start following. Replies stay below without moving the passage shown at their arrival.
 Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
 Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
 passage or down in it.
@@ -2809,8 +2812,8 @@ end and operation settlement are independent: late success retires the
 provisional timeout notice but keeps “wait ended” in the evidence row, and late
 failure keeps its operation error, in either arrival order. A historical start
 alone means outcome unknown, never Running or Failed.
-`web/modules/chat_activity.js::toolEvidenceView` builds the row live and on
-replay. Host invocation IDs join start/wait/settlement; legacy observations
+`web/modules/chat_activity.js::toolEvidenceView` supplies one count for the
+card and its evidence row, live and on replay. Host invocation IDs join start/wait/settlement; legacy observations
 without sufficient identity stay separate even with matching names and
 arguments. Host metrics fill absent counts field by field; canonical
 per-invocation evidence reconstructs later settlements on history/reconnect

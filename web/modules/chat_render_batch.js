@@ -1081,6 +1081,21 @@ export function updateLiveTimelineItem(record, summary, { ts, rawTs, syntheticKe
 
 const toolFoldKey = record => `tools|${record.groupId}`;
 
+/** A new attempt retires only the old aggregate, not the invocation history or its disclosure. */
+export function resetToolFoldRow(record, journal) {
+    const index = record.items?.findIndex(item => item.dedupeKey === toolFoldKey(record)) ?? -1;
+    if (index < 0) return;
+    if (journal) {
+        const row = record.items[index];
+        Object.assign(row, { headline: journal.headline, fullHeadline: journal.headline,
+            fullBody: journal.fullBody, phase: journal.phase, receipt: journal.receipt });
+    } else {
+        const [row] = record.items.splice(index, 1);
+        record.expandedLineKeys?.delete(row.lineKey);
+    }
+    record.paintTimeline?.(record);
+}
+
 /** Live frames and host metrics upsert one folded tool row, keeping its first position and time through a burst. */
 export function upsertToolFoldRow(record, view, ts, rawTs) {
     const syntheticKey = toolFoldKey(record);

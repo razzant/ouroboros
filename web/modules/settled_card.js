@@ -9,6 +9,7 @@ import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
 import { cardMetaKeys, closingWords, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
+import { resetToolFoldRow } from './chat_render_batch.js';
 import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
@@ -16,7 +17,7 @@ import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
 import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
-import { observeChildStart } from './task_phase_chip.js';
+import { observeChildStart, updateLiveCardCount } from './task_phase_chip.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 
 function handoverAttempt(detail) {
@@ -407,12 +408,18 @@ export function selectCardAttempt(record, attempt) {
     }
     if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
     // Keep observed invocations, not the previous attempt's scalar estimates, as the running count.
-    if (record.toolFold) record.toolFold.host = null;
+    const prior = record.toolFold?.host;
+    if (prior) record.toolFold.host = null;
     const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
-    const journal = observed ? toolEvidenceView(record.toolFold) : null;
+    const journal = observed || toolEvidenceIncomplete(record.toolFold?.coverage) ? toolEvidenceView(record.toolFold) : null;
+    if (prior) {
+        if (!journal) record.toolFold = null;
+        resetToolFoldRow(record, journal);
+        updateLiveCardCount(record);
+    }
     bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
-        toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
+        toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.calls : null), toolErrors: journal?.errors ?? null,
         quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
