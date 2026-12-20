@@ -1,4 +1,4 @@
-"""Open-set indexes speed up their readers without owning custody or price finality."""
+"""Access paths keep the same custody and projection answers as attempts grow."""
 import json
 import sqlite3
 from contextlib import closing, nullcontext
@@ -267,6 +267,111 @@ def test_handoff_reader_seeks_only_dispatched_and_unresolved_rows_of_the_request
         assert old_rows == wanted and old_work > 10 * grown
 
 
+def test_dirty_owner_selection_keeps_eligibility_and_order_with_any_index_subset(tmp_path):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(usage_store._SCHEMA)
+        conn.execute("PRAGMA trusted_schema=OFF")
+        # Only typed addresses match. Review wave alone and a NULL kind still qualify;
+        # a nonempty slot/skill, an empty kind and non-attempt kinds do not.
+        attempts = [
+            ("branch", "root", "attempt", None, None, None),
+            ("same", "same", None, "", "", "direct-review-wave"),
+            (None, "root-with-null-task", "usage_baseline_group", None, None, None),
+            ("task-with-null-root", None, "attempt", None, None, None),
+            ("system:probe", "system:probe", "attempt", "", None, None),
+            ("seat", "seat-root", "attempt", "slot", None, None),
+            ("skill", "skill-root", "usage_baseline_group", None, "skill", None),
+            ("external", "external-root", "external_unmetered", None, None, None),
+            ("blank", "blank-root", "", None, None, None),
+            ("session", "session-root", "subscription_session", None, None, None),
+            (None, None, "attempt", None, None, None),
+        ]
+        conn.executemany(
+            "INSERT INTO attempts (attempt_id, revision, seq, seq_first, state, task_id, root_task_id, kind, "
+            "review_slot_id, review_skill, review_wave_id, extra) VALUES (?, 1, ?, ?, 'released', ?, ?, ?, ?, ?, ?, ?)",
+            ((f"a-{i}", i, i, *row, '{"task_id":"legacy-only"}') for i, row in enumerate(attempts, 1)),
+        )
+        debts = {key: 9 for task, root, *_ in attempts for key in (task, root) if key is not None}
+        debts.update({"branch": 5, "root": 7, "same": 5, "legacy-only": 8, "missing": 10})
+        conn.executemany("INSERT INTO dirty_owners VALUES (?, ?)", debts.items())
+        expected = [("branch", 5), ("root", 7), ("root-with-null-task", 9), ("same", 5),
+                    ("system:probe", 9), ("task-with-null-root", 9)]
+        txn = usage_store.Txn(conn, tmp_path, write=False)
+
+        def check():
+            assert txn.dirty_owners() == expected
+            assert txn.dirty_owners(since=5) == [row for row in expected if row[1] > 5]
+            assert txn.dirty_owners(since=0) == sorted(expected, key=lambda row: (row[1], row[0]))
+            assert txn.dirty_owners(since=9) == []
+            assert dict(conn.execute("SELECT * FROM dirty_owners")) == debts
+
+        task_index, root_index = open_sets.PROJECTION_TASK_INDEX, open_sets.PROJECTION_ROOT_INDEX
+        check()  # pre-upgrade
+        conn.execute(open_sets.INDEXES[task_index])
+        check()
+        conn.execute(open_sets.INDEXES[root_index])
+        check()
+        conn.execute(f"DROP INDEX {task_index}")
+        check()
+
+
+def test_dirty_owner_misses_seek_both_partial_indexes_as_history_grows(tmp_path):
+    steps = {}
+    indexes = (open_sets.PROJECTION_TASK_INDEX, open_sets.PROJECTION_ROOT_INDEX)
+    for n in (32, 256, 2048):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(usage_store._SCHEMA)
+            conn.executemany("INSERT INTO dirty_owners VALUES (?, ?)",
+                             [("task-miss", 2), ("root-miss", 3), ("standalone-miss", 4)])
+            attempts = (
+                (task, root, kind, slot, skill)
+                for i in range(n)
+                for task, root, kind, slot, skill in (
+                    ("task-miss", "root-miss", "attempt", "review-seat", None),
+                    ("task-miss", "root-miss", "external_unmetered", None, None),
+                    ("standalone-miss", "standalone-miss", "attempt", None, "review-skill"),
+                    (f"other-task-{i}", f"other-root-{i}", "attempt", None, None),
+                )
+            )
+            conn.executemany(
+                "INSERT INTO attempts (attempt_id, revision, seq, seq_first, state, task_id, root_task_id, "
+                "kind, review_slot_id, review_skill) VALUES (?, 1, ?, ?, 'settled', ?, ?, ?, ?, ?)",
+                ((f"a-{i}", i, i, *row) for i, row in enumerate(attempts, 1)),
+            )
+            for name in indexes:
+                conn.execute(open_sets.INDEXES[name])
+            txn = usage_store.Txn(conn, tmp_path, write=False)
+
+            def measure(since):
+                statements, work = [], []
+                conn.set_trace_callback(statements.append)
+                conn.set_progress_handler(lambda: work.append(None) or 0, 10)
+                try:
+                    assert txn.dirty_owners(since=since) == []
+                finally:
+                    conn.set_progress_handler(None, 0)
+                    conn.set_trace_callback(None)
+                select, = (sql for sql in statements if "FROM dirty_owners AS d" in sql)
+                return len(work), [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + select)]
+
+            for analyzed in (False, True):
+                if analyzed:
+                    conn.execute("ANALYZE")
+                for since in (None, 1):
+                    work, plan = measure(since)
+                    assert all(any(step.startswith("SEARCH") and name in step for step in plan)
+                               for name in indexes), plan
+                    floor = steps.setdefault((analyzed, since), work)
+                    assert work <= floor + 2, (n, analyzed, since, work, floor)
+            if n == 2048:  # negative control: the original unfiltered indexes visit each miss's history
+                for name in indexes:
+                    conn.execute(f"DROP INDEX {name}")
+                for since in (None, 1):
+                    assert measure(since)[0] > 10 * steps[(True, since)]
+
+
 def test_old_store_uses_identical_custody_until_index_build_can_finish(tmp_path, monkeypatch):
     # An empty published store with the pre-projection table shape. Do not
     # require SQLite's newer DROP COLUMN for this compatibility fixture.
@@ -296,7 +401,7 @@ def test_old_store_uses_identical_custody_until_index_build_can_finish(tmp_path,
         with monkeypatch.context() as failure:
             upgrade = open_sets.upgrade_working_index
 
-            def interrupted(conn):
+            def interrupted(conn, _stop_requested=None):
                 upgrade(conn)
                 raise sqlite3.OperationalError("database is locked")
 

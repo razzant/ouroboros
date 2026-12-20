@@ -79,11 +79,11 @@ compare every stored bucket with a frozen copy of the journal-era list fold.
 
 ## 3. Writes
 
-Each public call is one short transaction (`BEGIN IMMEDIATE`): read the
-addressed row and the summary rows it needs, check, write the row, apply the
-deltas, upsert `dirty_owners` for the task and the root, write the binding of
-a first row (`INSERT OR IGNORE`), advance the marker, COMMIT. Nothing
-network-bound runs inside it.
+Each write uses `BEGIN IMMEDIATE`: check and write the addressed attempt,
+apply summary deltas, upsert task/root debt, bind first rows (`INSERT OR IGNORE`),
+advance the marker, and COMMIT before notifying changed owners. UPDATE omits
+task, root, kind and review columns only when the same row's stored values and
+types match its encoding. No network work runs in the transaction.
 
 - Transition table (`usage_ledger.validate_transition`, shared with the
   import): `reserved → dispatched | released`; `dispatched → settled |
@@ -173,13 +173,12 @@ an unreadable single root still fails the read. After release, decode in root
 then sequence order for the same money reduction. The open-set indexes
 (`_usage_open_sets.py`) distinguish:
 
-- Terminal maintenance: recoverable rows and `Txn.dirty_owners()`. The working
-  index skips non-attempts, review custody, `system:*` scopes without a task result,
-  and abandoned engine rows with current terminal/gone recovery. Import and writes stamp
-  the hint; optional boot maintenance refreshes it from open engine rows. Older
-  writers advancing the revision invalidate it. Without a matching hint or the
-  index, reads use the recovery record. The hint is not exported and changes
-  no amount, late-receipt right or task custody.
+- Recovery's working index excludes non-attempts, review custody, `system:*`
+  scopes without task results, and abandoned engine rows with current terminal/gone
+  evidence. Import and writes stamp the revision hint; boot refreshes it from open
+  engine rows. Older writes invalidate it by advancing revision. Without it or the
+  index, use the recovery record. The hint stays local and changes no amount,
+  late-receipt right or task custody.
 - Raw credit review recovery seeks exact attempt IDs in `raw_credit_review_recovery`,
   owed before approval freezes. `terminal_cost_reconciliation` observes them after
   the task settles and releases live ownership, without a review-history scan or
@@ -230,11 +229,17 @@ read. Review wave admission prices seats outside the store lock, then compares
 global, root and group in one read, disclosing holds separately; `binding_source`
 and `billing_group_id` identify the effective fence. A wave admission does not
 reserve money or substitute for the per-seat send checks.
-Money-only passes select dirty revisions newer than the saved marker plus present
-owners. A successful/equal projection calls `ack_dirty_owner(owner_id, revision)`;
-newer receipts, failures, missing results and live ownership keep debt. One batched
-presence query precedes ownership reads. Absence retains the exact revision, so
-late copyback or quarantine restore projects without another receipt.
+After confirmed absence, an advancing ledger revision in the same epoch with
+unchanged result arrivals selects newer dirty revisions plus still-present owners.
+A clean full pass (no task owners, rests or diagnostic owed) lets exact repeats
+skip selection; changed inputs or restart require a new full pass.
+`Txn.dirty_owners()` seeks a non-review attempt or aggregate by task or distinct
+root: with both partial indexes, up to two probes per dirty key examined. The
+remaining work grows with the number of distinct keys, not a single key's history.
+A batched presence query precedes ownership reads. A successful or equal projection
+acknowledges the selected revision; failures, newer receipts, live owners and
+missing results retain debt for retry, including after copyback or quarantine
+restore without another receipt.
 `review_price.py` prices one review by one reviewer row from the same rows:
 `review_seat_costs` groups the review category's attempts by
 `(review_wave_id, review_slot_id)` through the `(category, ts_last)` index,
@@ -393,20 +398,15 @@ cannot be read is `UsageLedgerCorrupt` for every caller and is never replaced.
 
 ## 6. One-time import
 
-The server runs `migrate_from_journal(root, initialize_journal=True)` at lifespan
-start on every door (a providerless install included), before any request,
-worker or supervisor, which is also where an existing store gets this runtime's
-journal (§1) and missing read indexes. An index build scans its table once;
-later boots only check its presence. The working index also seeks unprojected
-abandoned engine revisions on boot; its first build derives hints via the old
-open index. A deferred build leaves the same selection for readers. JSON is
-read from rows, never required in index definitions. The supervisor's
-`startup:usage_store` phase reuses the published store without changing its journal.
-A display read (`allow_stale=True`) never imports: while a journal or a
-pre-ledger event chain awaits that job it reports the store unavailable, and with
-neither it creates the empty store. A non-display reader that finds no store (a tool or a test without a
-server) runs the same import itself; a caller arriving while it runs waits
-only its own budget.
+Lifespan `migrate_from_journal(initialize_journal=True)` selects the journal (§1)
+and checks read indexes before workers, even without a provider. Each missing index scans its table and commits
+separately; shutdown can interrupt CREATE and defer checks to next boot. Selection
+is unchanged without the projection indexes. The working index derives initial
+hints via the old open index; definitions need no JSON. Supervisor
+`startup:usage_store` reuses the published store and its journal. `/api/state`'s
+global totals and Evolution fallback inspect published usage within one display
+allowance. Other displays may create an empty store without pending history;
+non-display reads can import, and joining an import uses the caller's budget.
 
 1. Decide the tier; build the schema in a sibling file.
 2. Read `state/usage_attempts.jsonl` once with the validated journal reader

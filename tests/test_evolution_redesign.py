@@ -71,6 +71,7 @@ def test_evolution_campaign_pause_resume_preserves_history(tmp_path):
 def _owner_campaign(tmp_path, monkeypatch, **live_fields):
     """An owner-selected campaign over the real tick, admission and completion consumers
     (isolated drive; the pytest repo root has no Git, so cycle cleanup runs no Git command)."""
+    from ouroboros import usage_store
     from supervisor import queue
     from supervisor import state as supervisor_state
 
@@ -84,6 +85,7 @@ def _owner_campaign(tmp_path, monkeypatch, **live_fields):
     queue.start_evolution_campaign("Improve", source="owner")
     supervisor_state.update_state(lambda live: live.update(
         evolution_mode_enabled=True, owner_chat_id=1, **live_fields))
+    usage_store.migrate_from_journal(tmp_path)  # as at boot: display only observes a published ledger
     ctx = SimpleNamespace(
         RUNNING={}, WORKERS={}, DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path,
         load_state=supervisor_state.load_state, save_state=supervisor_state.save_state,

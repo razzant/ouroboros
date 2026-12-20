@@ -1349,40 +1349,31 @@ def _evolution_refused_at_limit() -> Optional[bool]:
     from ouroboros.usage_admission import global_limit_refuses
 
     try:
-        return global_limit_refuses({"metadata": {}}, root=DRIVE_ROOT, read="cache") is not False
+        return global_limit_refuses({"metadata": {}}, root=DRIVE_ROOT, read="cache")
     except Exception:
         return None
 
 
 def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Return a non-mutating evolution scheduling snapshot.
-
-    ``budget_projection``: optional pre-computed global usage projection from a
-    caller that already replayed the ledger this request (``/api/state``), so the
-    snapshot does not replay it again. Default ``None`` keeps the self-computing,
-    strict fail-closed behavior — a caller whose own computation FAILED must pass
-    nothing, so the paused-evolution disclosure still comes from this snapshot.
-    """
+    """Display Evolution state from published usage; the scheduler checks admission separately."""
     st = load_state()
     from supervisor.state import control_value
+    from ouroboros.usage_store import published_display_reads
 
     enabled_known, enabled = control_value(st, "evolution_mode_enabled")
     enabled = bool(enabled)
     owner_chat_id = int(st.get("owner_chat_id") or 0)
     consecutive_failures = int(st.get("evolution_consecutive_failures") or 0)
-    try:
-        # A status snapshot is a display read: without a supplied projection it rides the last validated snapshot.
-        actual_remaining: Optional[float] = float(budget_remaining(st, strict=True, projection=budget_projection, allow_stale=True))
-        accounting_available = True
-    except Exception:
-        actual_remaining = None
-        accounting_available = False
+    with published_display_reads():
+        try:
+            actual_remaining = budget_remaining(st, strict=True, projection=budget_projection, display_only=True)
+        except Exception:
+            actual_remaining = None
+        # A reached limit blocks only paid admission. An unreadable display answers unknown.
+        refused = actual_remaining is not None and actual_remaining <= 0 and _evolution_refused_at_limit()
     # Cents are for display; the status is classified on the amount admission itself reads.
     remaining = None if actual_remaining is None else round(actual_remaining, 2)
-    # A reached limit blocks only paid admission: an evolution task opens on Main. An answer it cannot read is
-    # unavailable accounting, never a budget block.
-    refused = actual_remaining is not None and actual_remaining <= 0 and _evolution_refused_at_limit()
-    accounting_available = accounting_available and refused is not None
+    accounting_available = actual_remaining is not None and refused is not None
     exhausted = bool(refused)
     queued_task = next((t for t in PENDING if str(t.get("type") or "") == "evolution"), None)
     running_task = next(
@@ -1398,6 +1389,7 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
     project = project_running()  # what the idle gate waits for: never a conversation turn
     status = "disabled"
     detail = "Evolution mode is off."
+    pause_unconfirmed = False
 
     campaign = _read_evolution_campaign()
     active_tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
@@ -1420,7 +1412,7 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         # Held for its receipt: no worker takes it, and queued_task_id still names it.
         status, detail = "state_unknown", "The queued cycle's admission is not confirmed yet."
     elif isinstance(queued_task, dict):
-        from ouroboros.store_hot_facts import snapshot
+        from ouroboros.store_hot_facts import read_invalid, snapshot
         from ouroboros.work_stop import current_stop, queue_control
 
         status, detail = "queued", "Evolution task is queued."
@@ -1430,15 +1422,17 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
             root = queued_task.get("budget_drive_root") or DRIVE_ROOT
             with snapshot(((root, task_id), (root, queued_task.get("root_task_id") or task_id))):
                 control = queue_control(root, queued_task, BUDGET_ROOT_FENCES)
+                # An addressed read can recover without a write; a proved-invalid row is revision-covered.
+                pause_unconfirmed = control["phase"] == "unknown" and not read_invalid(root, task_id, queued_task)
             view = control["view"]
             if control["phase"] == "unknown":
                 status, detail = "state_unknown", "The queued cycle's pause state is unavailable."
             elif control["phase"] == "budget_paused" and view["stop"].get("cause") == "money" and view["resumable"]:
                 status = "budget_stopped"
                 detail = "This cycle paused at the spending limit. Resume the task in Activity to continue."
-    elif not accounting_available:
+    elif enabled and not accounting_available:
         status = "accounting_unavailable"
-        detail = "Cost accounting is unavailable; evolution dispatch is paused without changing the campaign."
+        detail = "Could not check the spending limit for Evolution."
     elif enabled and not owner_chat_id:
         status = "waiting_for_owner_chat"
         detail = "Waiting for the first owner chat binding before scheduling evolution."
@@ -1462,6 +1456,7 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
         "last_task_at": str(st.get("last_evolution_task_at") or ""),
         "consecutive_failures": consecutive_failures,
         "cost_accounting_status": "available" if accounting_available else "unavailable",
+        **({"_pause_unconfirmed": True} if pause_unconfirmed else {}),  # consumed by the state publisher
         # No global limit (the owner's non-positive TOTAL_BUDGET: the resolver's None)
         # is float('inf'), which strict JSON cannot carry — surface None so
         # /api/state stays serializable.
