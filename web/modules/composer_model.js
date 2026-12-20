@@ -513,7 +513,7 @@ export function createModelControl({
         readEffortSource() {
             const route = shown();
             if (route && !route.use_local && routeSource(route).startsWith('openai-compatible@') && !store.index()?.connections) {
-                return store.readConnections();
+                return store.readConnections({ retryFailed: true });
             }
         },
         effortHint(tier) {

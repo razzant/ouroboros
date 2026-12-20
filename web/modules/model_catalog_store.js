@@ -381,11 +381,11 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
      *  If a GET is already out, it may predate this opening: one fresh GET follows it, without adopting its answer.
      *  A document applied while this read was out is the newer one: the read's late answer, or its failure, never
      *  stands over it (`settingsSeen` counts the documents; a confirmed Main write is one of them). */
-    function readConnections({ fresh = false } = {}) {
+    function readConnections({ fresh = false, retryFailed = false } = {}) {
         if (fresh) {
             state.mainAccount = state.mainAccountRoute = null;
             if (state.connectionsReading) state.connectionsAgain = true;
-        } else if (state.connections || state.connectionsFailed) return Promise.resolve();
+        } else if (state.connections || (state.connectionsFailed && !retryFailed)) return Promise.resolve();
         if (state.connectionsReading) return state.connectionsReading;
         let seen = state.settingsSeen;
         const superseded = () => state.connectionsAgain || state.settingsSeen !== seen;

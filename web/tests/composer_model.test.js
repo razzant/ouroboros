@@ -1946,6 +1946,26 @@ test('a room following Main explains the current Kimi tier without changing the 
         await flush();
         assert.equal(r.reads.settings, 1);
         assert.equal(r.controls.model.effortHint('medium'), expected);
+        const hint = r.effortHint.querySelector('.ui-hint-text').textContent;
+        if (expected) assert.ok(hint.includes(expected));
+        else assert.doesNotMatch(hint, /Kimi/);
         r.controls.destroy();
     }
+});
+
+test('opening Effort again recovers the Kimi hint after a failed first read', async () => {
+    const kind = 'openai-compatible', name = 'metered', id = `${kind}@${name}`;
+    let failed = false;
+    const r = room({ main: `${id}::kimi-k3`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => {
+            if (!failed) { failed = true; throw new Error('offline'); }
+            return { ...doc, OUROBOROS_CONNECTIONS: [{ kind, name, profile: 'kimi-payg' }] };
+        } } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.doesNotMatch(hint(), /Kimi/);
+    await r.press(r.effortHead); await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.match(hint(), /Kimi PAYG\W+high\b/);
+    r.controls.destroy();
 });
