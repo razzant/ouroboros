@@ -1,0 +1,194 @@
+# Temporary compatibility lane. Compare the baseline and pushed candidate using
+# each checkout's own lock and ordinary synthetic HTTP fixtures.
+
+name: QA — Windows x64 web compat (python-multipart / Starlette)
+
+'on':
+  push:
+    branches:
+      - qa/web-compat-845d
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    name: windows-x64 python ${{ matrix.python-version }} (${{ matrix.source }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+        source: ['baseline', 'candidate']
+    env:
+      EXPECTED_SHA: ${{ matrix.source == 'baseline' && 'f90f8ff2d7d67ccf6c2de99e9ada812140e70166' || '1c3791b6287ac72ebea88fdc21f12d872f7fa3c3' }}
+      EXPECTED_PYTHON: ${{ matrix.python-version }}
+      MATRIX_SOURCE: ${{ matrix.source }}
+      UV_PYTHON_DOWNLOADS: never
+      PYTHONUTF8: '1'
+      # Both snapshots run these common targeted nodes. Of the file-rewrite variants,
+      # use [replaced]; [in place] is explicitly skipped on Windows.
+      OURO_QA_NODES: >-
+        tests/test_starlette_backport.py::test_enabling_patches_starlette_1_6_0_once_and_leaves_any_other_version_as_it_is
+        tests/test_starlette_backport.py::test_both_branches_of_enable_run_whatever_is_installed
+        tests/test_starlette_backport.py::test_multipart_text_reads_as_utf8_with_a_latin1_fallback_whatever_charset_the_request_names
+        tests/test_starlette_backport.py::test_ordinary_paths_keep_their_parameters_and_exact_matching
+        tests/test_starlette_backport.py::test_paths_and_hosts_end_absolutely_and_keep_format_convertors_and_flags
+        tests/test_starlette_backport.py::test_every_consumer_enables_before_its_first_route_compiles
+        tests/test_extension_route_streaming.py::test_a_route_child_enables_the_starlette_backport_before_its_skill_loads
+        tests/test_extension_route_streaming.py::test_file_response_preserves_large_bytes_head_and_range
+        tests/test_extension_route_streaming.py::test_real_http_second_route_and_module_respond_during_child_startup
+        tests/test_ui_serving.py::test_each_selection_serves_marks_and_reports_one_generation
+        tests/test_ui_serving.py::test_only_builtin_static_files_carry_the_private_revalidation_mark
+        tests/test_ui_serving.py::test_ui_modules_ignore_host_mime_associations
+        tests/test_ui_serving.py::test_a_matching_version_is_kept_any_other_revalidates_and_the_version_is_the_content[replaced]
+        tests/test_ui_serving.py::test_the_gzip_variant_of_an_interface_file_has_a_weak_validator_and_no_ranges
+        tests/test_client_entry_views.py::test_setup_selects_whole_page_and_builtin_recovery_keeps_its_graph
+        tests/test_client_entry_views.py::test_optional_views_and_assets_use_only_the_applied_directory
+        tests/test_client_entry_views.py::test_builtin_setup_recovery_stays_builtin_through_authentication
+        tests/test_client_entry_views.py::test_custom_login_preserves_destination_and_json_and_form_authority
+        tests/test_server_auth.py::test_wrong_password_keeps_the_appearance_and_announces_the_error
+        tests/test_chat_upload.py::test_upload_success
+      OURO_QA_CANDIDATE_NODES: >-
+        tests/test_server_auth.py::test_a_multipart_sign_in_and_sign_out_read_their_fields
+        tests/test_ui_serving.py::test_on_windows_a_colon_in_a_static_path_is_not_found_before_any_read
+        tests/test_ui_serving.py::test_with_the_windows_rule_on_every_mount_still_serves_its_files
+        tests/test_multipart_backport.py::test_only_python_multipart_0_0_32_is_patched_and_only_for_it_is_the_backport_imported
+        tests/test_multipart_backport.py::test_ordinary_forms_read_the_same_in_any_chunking
+        tests/test_multipart_backport.py::test_a_form_reads_whatever_the_case_of_its_media_type_and_keeps_quoted_parameters
+        tests/test_multipart_backport.py::test_header_parameters_split_outside_quotes_and_keep_a_quoted_backslash
+      OURO_QA_LEGACY_NODES: >-
+        tests/test_multipart_backport.py::test_ordinary_forms_take_the_one_step_separator_skip_and_the_one_search_to_the_closing_boundary
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+
+      - name: Verify the checkout and report its tree
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_SHA) {
+            throw "Expected $env:EXPECTED_SHA; checked out $actual"
+          }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "### $env:MATRIX_SOURCE, Python $env:EXPECTED_PYTHON`n`n- Commit: $actual`n- Tree: $tree" |
+            Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: x64
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'  # pyproject.toml and .github/actions/setup-python-env
+          enable-cache: false
+
+      - name: Sync this checkout's locked dependencies
+        shell: pwsh
+        run: |
+          $basePython = (Get-Command python -CommandType Application).Source
+          uv sync --locked --extra browser --group dev --no-install-project --python $basePython
+
+      - name: Verify the x64 interpreter and actual imports against the runtime lock
+        shell: pwsh
+        run: |
+          $probe = @'
+          import importlib.metadata as im
+          import os
+          import platform
+          import struct
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          import python_multipart
+          import starlette
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          expected_python = os.environ["EXPECTED_PYTHON"]
+          machine = platform.machine()
+          assert sys.platform == "win32" and machine.lower() in {"amd64", "x86_64"}
+          assert os.environ["RUNNER_ARCH"] == "X64" and struct.calcsize("P") == 8
+          assert ".".join(map(str, sys.version_info[:2])) == expected_python, sys.version
+          venv = Path(sys.prefix).resolve()
+          assert venv == Path(".venv").resolve(), venv
+          site = Path(sysconfig.get_path("purelib")).resolve()
+          assert site.is_relative_to(venv), site
+          lock = Path("requirements-runtime.lock").read_text(encoding="utf-8").splitlines()
+          evidence = [f"- Python {platform.python_version()}, {platform.system()} {machine}: `{sys.executable}`"]
+
+          for name, module, floor in (("starlette", starlette, "1.11.2"),
+                                      ("python-multipart", python_multipart, "0.0.37")):
+              rows = [Requirement(line) for line in lock if line.startswith(name + "==")]
+              row, = [req for req in rows if req.marker is None or req.marker.evaluate()]
+              pin, = row.specifier
+              assert pin.operator == "==" and "*" not in pin.version, row
+              installed = Version(im.version(name))
+              assert installed == Version(pin.version), (row, installed)
+              location = Path(module.__file__).resolve()
+              assert location.is_relative_to(site), location
+              if os.environ["MATRIX_SOURCE"] == "candidate" and expected_python == "3.12":
+                  assert installed >= Version(floor), f"{name}: need >= {floor}; got {installed}"
+              evidence.append(f"- {name} {installed} (lock: {pin.version}); imported `{module.__name__}` from `{location}`")
+
+          text = "\n".join(evidence)
+          print(text)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write("\n" + text + "\n")
+          '@
+          $probe | & .\.venv\Scripts\python.exe -I -B -
+
+      - name: Run the targeted compat tests
+        shell: pwsh
+        run: |
+          $python = (Resolve-Path '.venv\Scripts\python.exe').Path
+          $nodes = @($env:OURO_QA_NODES -split '\s+' | Where-Object { $_ })
+          if ($env:MATRIX_SOURCE -ceq 'candidate') {
+            $nodes += @($env:OURO_QA_CANDIDATE_NODES -split '\s+' | Where-Object { $_ })
+            if ($env:EXPECTED_PYTHON -ceq '3.10') {
+              $nodes += @($env:OURO_QA_LEGACY_NODES -split '\s+' | Where-Object { $_ })
+            }
+          }
+          $xml = Join-Path $env:RUNNER_TEMP 'web-compat.xml'
+          $evidence = Join-Path $env:RUNNER_TEMP 'web-compat-evidence'
+          & $python -I -S scripts/safe_test.py --temp-parent $env:RUNNER_TEMP --evidence-dir $evidence --timeout 600 -- `
+            $python -m pytest -o 'addopts=' -p no:cacheprovider -rs "--junitxml=$xml" @nodes
+          $pytestExit = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath $xml -PathType Leaf)) {
+            throw "No pytest report was produced (test command exit $pytestExit)"
+          }
+          [xml]$report = Get-Content -LiteralPath $xml -Raw -Encoding utf8
+          $suite = $report.SelectSingleNode('/testsuites/testsuite')
+          if (-not $suite) { throw 'No suite found in the pytest report' }
+          "`n- Test command exit: $pytestExit; cases: $($suite.tests); failures: $($suite.failures); errors: $($suite.errors); skipped: $($suite.skipped)" |
+            Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($pytestExit -ne 0) { exit $pytestExit }
+          if ([int]$suite.tests -eq 0 -or [int]$suite.failures -or [int]$suite.errors -or [int]$suite.skipped) {
+            throw 'The selected cases did not all pass'
+          }
+          $cases = $suite.SelectNodes('testcase')
+          foreach ($node in $nodes) {
+            $file, $name = $node -split '::', 2
+            $module = $file.Substring(0, $file.Length - 3).Replace('/', '.')
+            if (-not ($cases | Where-Object {
+                $caseName = $_.GetAttribute('name')
+                $_.GetAttribute('classname') -ceq $module -and
+                  ($caseName -ceq $name -or $caseName.StartsWith("${name}[", [System.StringComparison]::Ordinal))
+            })) {
+              throw "Required test was not executed: $node"
+            }
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-web-${{ matrix.source }}-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/web-compat.xml
+          if-no-files-found: warn
+          retention-days: 3
