@@ -11,6 +11,18 @@ from ouroboros.memory_view_conversation_forms import folds
 from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
 
 
+_UNHELD = "The capture found no copy here in this room's read; a row address is identity only, not a reader of it."
+
+
+def _room_bounds(source, fallback):
+    """The ends a room's read takes for ``source``: captured ``reader_bounds``, else ``fallback`` (an absent reader
+    field says the row address reads back, as in older captures). ``None`` where the capture says that read holds no
+    such copy (an empty ``reader`` or bound): no row address stands in for it."""
+    if bounds := source.get("reader_bounds"):
+        return tuple(bounds) if all(bounds) else None
+    return None if source.get("reader") == "" else tuple(fallback)
+
+
 def _aggregate_source(source, room_id):
     """Display endpoints need not enclose the selected rows in the stored stream."""
     fold = "from" in source
@@ -21,15 +33,20 @@ def _aggregate_source(source, room_id):
     if fold:
         result["gist_source"] = (_composition_source({"address": source["finish_address"]}, room_id)
                                  if source.get("finish_address") else {"read_gap": "Finish row address was not captured."})
-    if room_id is not None and source.get("stored_bounds"):
-        first, last = source.get("reader_bounds") or source["stored_bounds"]
+    stored = source.get("stored_bounds")
+    bounds = _room_bounds(source, stored) if stored else None
+    if room_id is not None and bounds:
+        first, last = bounds
         args = {"room_id": room_id, "rows": True, "from": first, "to": last}
         if task and not fold:
             args["task_id"] = task
         result.update(range_read={"tool": "memory_read", "arguments": args},
                       row_membership_gap="Inclusive stored bounds. The reader can return rows outside the captured selection.")
     else:
-        result["row_membership_gap"] = "Stored bounds were not captured. Display endpoints are navigation only."
+        if stored and not bounds:
+            result["read_gap"] = _UNHELD
+        else:
+            result["row_membership_gap"] = "Stored bounds were not captured. Display endpoints are navigation only."
         if task and not fold:
             result["navigation"] = {"tool": "get_task_result", "arguments": {"task_id": task}}
     return result
@@ -69,13 +86,19 @@ def _composition_source(source, room_id=None, *, citation=False):
     elif "from" in source or (source.get("task") and isinstance(first, str) and isinstance(last, str)):
         result.update(_aggregate_source(source, room_id))
     elif room_id is not None and int(source.get("occurrences") or 1) > 1 and isinstance(first, str) and first:
-        lo, hi = source.get("reader_bounds") or source.get("stored_bounds") or (first, address or first)
-        result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": lo, "to": hi}}
-        result["row_membership_gap"] = "Interleaved rows between first and last occurrence are returned by this range reader."
+        if bounds := _room_bounds(source, source.get("stored_bounds") or (first, address or first)):
+            lo, hi = bounds
+            result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": lo, "to": hi}}
+            result["row_membership_gap"] = "Interleaved rows between first and last occurrence are returned by this range reader."
+        else:
+            result["read_gap"] = _UNHELD
     elif room_id is not None and (address or (isinstance(first, str) and first and first == last)):
         # A later copy by its ``copy:``, as its room's reader names it: a row's ``reader``, a line's reader bounds.
-        one = source.get("reader") or (source.get("reader_bounds") or ("",))[0] or address or first
-        result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": one, "to": one}}
+        if bounds := _room_bounds(source, (source.get("reader") or address or first,)):
+            one = bounds[0]
+            result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": one, "to": one}}
+        else:
+            result["read_gap"] = _UNHELD
     elif isinstance(address, str) and address.startswith("row:"):
         # A row's address names the chat it was written in; a moved or held row shows
         # elsewhere, so only a captured showing room makes an exact reader.
@@ -718,16 +741,22 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
 
 
 def _rows_reader(room_id, rows=(), *, bounds=None):
-    """Read captured stored bounds; a legacy multi-row view without positions names only the room."""
+    """Read captured stored bounds; a legacy multi-row view without positions names only the room. Rows or bounds the
+    room's read does not hold get no reader: their addresses stay as identity."""
     reader = f"memory_read(room_id='{room_id}', rows=true"
     if bounds is None:
         rows = [row for row in rows if row.get("address")]
+        if rows and all(row.get("reader") == "" and not row.get("reader_bounds") for row in rows):
+            more = f" and {len(rows) - 1} more" if len(rows) > 1 else ""
+            return f"no reader in room '{room_id}' holds {rows[0]['address']}{more}"
         if rows and all(type(row.get("pos")) is int for row in rows):
             first, last = mv.stored_row_extents(rows)
             bounds = (first[1], last[1])
         elif len(rows) == 1:
             row = rows[0]
             bounds = row.get("stored_bounds") or (row["address"], row["address"])
+    if bounds and not all(bounds):
+        return f"no reader in room '{room_id}' holds these rows"
     return f"{reader}, from='{bounds[0]}', to='{bounds[1]}')" if bounds else reader + ")"
 
 
