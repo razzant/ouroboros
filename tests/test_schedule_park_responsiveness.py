@@ -45,7 +45,7 @@ class _WriteGate:
 
 def _peer_in_history_inputs(root):
     """Read the in-memory census for the isolated history reader, not a saved snapshot."""
-    activity = copy_activity_inputs(root, direct_turns=[], owners_only=True, queue_nowait=True)
+    activity = copy_activity_inputs(root, direct_turns=[], owners_only=True, queue_deadline=0.0)
     return _PEER in {tid for tid, *_ in activity[3]}
 
 

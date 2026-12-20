@@ -88,7 +88,9 @@ function place(hint, main, alone, forms) {
     return false;
 }
 
-const onScreen = (room) => room.page.getClientRects().length > 0 && !room.page.closest('[inert]');
+// Main keeps its box behind Settings. It stops accepting files as soon as the page changes.
+const onScreen = (room) => !room.page.matches?.('#page-chat:not(.active)')
+    && room.page.getClientRects().length > 0 && !room.page.closest('[inert]');
 
 /** The room that takes a file let go at `at`, and whether it is the only room on screen. */
 function receiver(at) {

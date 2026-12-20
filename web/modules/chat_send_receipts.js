@@ -28,7 +28,8 @@ export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, co
     // A send's outcome, heard at once away (custody) and in a hidden window (room_retire `hold` receipt), drawn on return:
     // the host's refusal, or its echo of the saved row (2A: a receipt of the user ROW, not a turn start: it settles the
     // bubble but does not retire `Sending…`; a linked typing frame, snapshot turn, routing receipt or conclusion does).
-    // Another client's echo waits for history (away) or the return (hidden). Returns the own send's id.
+    // Another client's echo waits for history when a Project is left. Main behind another view, and the room in a
+    // hidden window, keep listening and draw those echoes on return. Returns the own send's id.
     function outcome(msg, settleOnly = false) {
         if (msg.system_type === 'initialization_notice') {
             // The model it was sent on is no longer the room's: the pick made in this window does not stand either.

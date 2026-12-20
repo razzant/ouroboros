@@ -18,6 +18,11 @@ Two things change a row's size without touching the feed's width:
   late, or frames running back to back before the page is laid out): a row it has not reported is not far, so the card
   stays awake and the reader stays at the end (marked before its first layout, WebKit skipped it at the placeholder
   size and the end stayed 37 px short), while rows far above still sleep.
+- a warm return from another page at the same width (Settings): rows far above the passage were measured at this
+  width already, and a leave that changes no width, theme or language forgets none of them — the marks stay through the
+  leave and the return and no row is rewritten, while the reader's scroll, passage and words read are where they were;
+  one genuine window jump afterwards still wakes every row, lays it out at the new width and sleeps it again at its new
+  size, and the words read in the middle of a long message stay where they were, however the width wraps it;
 The feed has no engine scroll anchoring (style.css): in every check the reading owner alone holds the passage.
 Uses the static-server fixtures; never starts the runtime or reads live data."""
 from __future__ import annotations
@@ -28,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.test_design_system_gate_browser import rest, save_evidence, seed_page
+from tests.test_design_system_gate_browser import open_nav, rest, save_evidence, seed_page
 from tests.test_header_question_a_browser import SETTLED
 from tests.test_task_card_b_browser import _at, _done, _say, _settle, _skip_without_smoke, card_room
 
@@ -209,3 +214,196 @@ def test_the_newest_card_stays_awake_until_the_observer_has_placed_it(engine, wi
         page.evaluate("() => window.__handOver()")
         _settle(page)
         assert page.evaluate(CARD, "n-new") == {"laid": False, "atEnd": True}, "placed in view: it stays awake there"
+
+
+# A recreated row-sleep controller cleared every mark on return. Catch even a transient loss that would
+# make WebKit lay out the whole history before showing any of the new messages.
+READ_MID = """async () => {
+    const frame = () => new Promise(r => requestAnimationFrame(r));
+    const frames = async (n) => { for (let i = 0; i < n; i += 1) await frame(); };
+    const feed = document.querySelector('#chat-messages');
+    const header = document.querySelector('#page-chat .chat-page-header');
+    const { readBand } = await import('/static/modules/project_read_state.js');
+    // The read band's top: the feed's top, or below the room's bar floating over it (the reading owner's own measure).
+    window.__bandTop = () => readBand(feed, header, null).top;
+    const textOf = (row) => { const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) if (node.data.includes('Reading row')) return node; };
+    // The words read in a row's text: the character just below the band's top, a few pixels into the block holding
+    // it (its nearest box that is not inline), as the engine's caret finds it there (ARCHITECTURE §3 "Reading position").
+    window.__wordAt = (row) => {
+        const text = textOf(row); let block = text?.parentElement;
+        while (block && getComputedStyle(block).display === 'inline') block = block.parentElement;
+        if (!block) return null;
+        const box = block.getBoundingClientRect(), x = box.left + Math.min(16, box.width / 2), y = window.__bandTop() + 1;
+        const caret = document.caretPositionFromPoint?.(x, y) || document.caretRangeFromPoint?.(x, y);
+        const node = caret?.offsetNode || caret?.startContainer, at = caret?.offset ?? caret?.startOffset;
+        return node === text && text.length > 0 ? { text, at: Math.min(at, text.length - 1) } : null;
+    };
+    // Where those words stand, in px below the feed's top edge (where the reading owner measures every place).
+    window.__wordTop = (word) => { const range = document.createRange();
+        range.setStart(word.text, word.at); range.setEnd(word.text, word.at + 1);
+        return range.getBoundingClientRect().top - feed.getBoundingClientRect().top; };
+    feed.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    feed.scrollTop = Math.round((feed.scrollHeight - feed.clientHeight) / 2);
+    await frames(45);
+    // Read from the middle of a long message (six lines or more): the row begins above the band, and a narrower width
+    // wraps anew the words above the ones read, as with any reader in the middle of a long answer.
+    const lines = (row) => { const range = document.createRange(); range.selectNodeContents(textOf(row) || row);
+        const rects = [...range.getClientRects()].filter(r => r.width > 0);
+        return rects.length ? new Set(rects.map(r => Math.round(r.top))).size : 0; };
+    const band = window.__bandTop(), rows = [...feed.children];
+    const from = rows.findIndex(row => row.getBoundingClientRect().bottom > band + 1 && row.getBoundingClientRect().height > 0);
+    const row = rows.slice(Math.max(0, from)).find(row => textOf(row) && lines(row) >= 6);
+    if (!row) return;
+    const text = textOf(row), middle = document.createRange();
+    middle.setStart(text, Math.floor(text.length / 2)); middle.setEnd(text, Math.floor(text.length / 2) + 1);
+    const mid = middle.getBoundingClientRect();
+    feed.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+    feed.scrollTop += Math.round(mid.top + mid.height / 2 - band);
+    await frames(45);
+}"""
+# The reader mid-history: the passage being read (the first row crossing the feed's top), the words read (at the read
+# band's top, in the long message that row reaches) and the rows far above it (a whole feed height above the view,
+# past the sleep owner's near band) that were measured and sleep. The witness records every `data-laid` change on a row
+# (with the width the feed had then) and every write that adds, removes or rewrites a row or touches what a sampled
+# row shows.
+ARM_WITNESS = """() => {
+    const feed = document.querySelector('#chat-messages');
+    const rows = [...feed.children], top = feed.getBoundingClientRect().top, band = window.__bandTop();
+    const far = rows.filter(row => row.getBoundingClientRect().bottom < top - feed.clientHeight && row.hasAttribute('data-laid'));
+    const passage = rows.findIndex(row => row.getBoundingClientRect().bottom > top + 1 && row.getBoundingClientRect().height > 0);
+    const reading = rows.find(row => row.getBoundingClientRect().bottom > band + 1 && row.getBoundingClientRect().height > 0);
+    const word = reading && window.__wordAt(reading);
+    if (far.length < 12 || passage < 0 || !word || !(reading.getBoundingClientRect().top < band - 24))
+        return { ok: false, far: far.length, passage, word: Boolean(word),
+            readingTop: reading && reading.getBoundingClientRect().top, band };
+    const sample = far.slice(0, 24);
+    const warm = window.__warm = { sample: sample.map(row => rows.indexOf(row)), passage, rows: rows.length,
+        width: feed.clientWidth, scrollTop: feed.scrollTop, heights: sample.map(row => row.getBoundingClientRect().height),
+        passageTop: rows[passage].getBoundingClientRect().top, els: sample, passageEl: rows[passage],
+        word, readingEl: reading, reading: rows.indexOf(reading), wordTop: window.__wordTop(word),
+        wordText: word.text.data.slice(word.at, word.at + 24), readingTop: reading.getBoundingClientRect().top - top,
+        marks: [], writes: [], widths: new Set([feed.clientWidth]) };
+    const rowOf = (node) => { let el = node?.nodeType === 1 ? node : node?.parentElement;
+        while (el && el.parentElement !== feed) el = el.parentElement; return el; };
+    warm.observer = new MutationObserver(records => {
+        warm.widths.add(feed.clientWidth);
+        for (const record of records) {
+            if (record.type === 'attributes') {
+                if (sample.includes(record.target) && (record.oldValue === null || !record.target.hasAttribute('data-laid')))
+                    warm.marks.push(rows.indexOf(record.target));
+                continue;
+            }
+            const nodes = [...record.removedNodes, ...record.addedNodes];
+            const rowChanged = record.target === feed && nodes.some(node => node.matches?.('.chat-bubble, .chat-live-card'));
+            if (rowChanged || sample.includes(rowOf(record.target))) warm.writes.push({ kind: record.type });
+        }
+    });
+    warm.observer.observe(feed, { childList: true, subtree: true, characterData: true, attributes: true,
+        attributeOldValue: true, attributeFilter: ['data-laid'] });
+    return { ok: true, far: far.length, sample: warm.sample, passage, rows: rows.length, width: warm.width,
+        scrollTop: warm.scrollTop, heights: warm.heights, passageTop: warm.passageTop, band: band - top,
+        reading: warm.reading, readingTop: warm.readingTop, wordTop: warm.wordTop, wordText: warm.wordText };
+}"""
+# A settled reading page again: the chat page shown, every sampled row still the same connected child of the feed and
+# asleep. Nothing here counts frames — the wait is on the state itself.
+SAMPLE_ASLEEP = """() => { const feed = document.querySelector('#chat-messages'), warm = window.__warm;
+    return document.getElementById('page-chat').classList.contains('active')
+        && warm.els.every(el => el.isConnected && el.parentElement === feed && el.hasAttribute('data-laid')); }"""
+# What the witness saw and where things stand now, read without touching a mark (the witness stays armed through both
+# cases): the same sampled elements and the same passage row.
+COLLECT = """() => {
+    const feed = document.querySelector('#chat-messages'), warm = window.__warm;
+    return { width: feed.clientWidth, scrollTop: feed.scrollTop, rows: [...feed.children].length,
+        still: warm.els.map(el => ({ connected: el.isConnected && el.parentElement === feed, laid: el.hasAttribute('data-laid') })),
+        heights: warm.els.map(el => el.getBoundingClientRect().height),
+        passageTop: warm.passageEl.getBoundingClientRect().top,
+        passageGone: !(warm.passageEl.isConnected && warm.passageEl.parentElement === feed),
+        readingGone: !(warm.readingEl.isConnected && warm.readingEl.parentElement === feed && warm.word.text.isConnected),
+        wordTop: warm.word.text.isConnected ? window.__wordTop(warm.word) : null,
+        readingTop: warm.readingEl.getBoundingClientRect().top - feed.getBoundingClientRect().top,
+        marks: warm.marks, writes: warm.writes, widths: [...warm.widths], sample: warm.sample, passage: warm.passage };
+}"""
+# Every row asleep keeps its own size at the width it now sleeps at, read in one batch (the module's own rule).
+SIZES = """() => {
+    const feed = document.querySelector('#chat-messages');
+    window.__warm.observer.disconnect();
+    const asleep = [...feed.children].filter(row => row.hasAttribute('data-laid'));
+    const kept = asleep.map(row => row.getBoundingClientRect().height);
+    asleep.forEach(row => row.removeAttribute('data-laid'));
+    const own = asleep.map(row => row.getBoundingClientRect().height);
+    asleep.forEach(row => row.setAttribute('data-laid', ''));
+    return { asleep: asleep.length, rows: [...feed.children].length,
+        resized: kept.filter((height, index) => Math.abs(height - own[index]) > 0.5).length };
+}"""
+
+
+def test_warm_settings_return_keeps_measured_offscreen_rows_and_a_width_change_lays_them_out(sleep_ui, tmp_path):
+    page = seed_page(sleep_ui, 1100, 750)
+    start = datetime(2026, 10, 19, 15, 20, tzinfo=timezone.utc)
+    rows = [{'role': 'user', 'chat_id': 1, 'text': f'Reading row {i:04d}. ' + 'Some words to read. ' * (10 + (i * 37) % 40),
+             'ts': (start + timedelta(minutes=i)).isoformat(), 'row_address': f'warm-row-{i}',
+             'history_id': f'chat:{i}', 'history_position': {'source': 'chat', 'offset': i}} for i in range(130)]
+    # A complete, unchanged history: no gap control for the reader to dismiss during the return.
+    upper = {'chat': len(rows), 'progress': 0}
+    spans = {key: {'chain': 'dialog', 'from': 0, 'to': end, 'gaps': []} for key, end in upper.items()}
+    history = {'messages': rows, 'profile_scope': setup_browser.PREVIEW_SCOPE, 'has_more': False,
+               'window': {'complete': True, 'truncated_by': []},
+               'coverage': {'v': 1, 'view': 'warm-main', 'upper': upper, 'spans': spans}}
+    page.route('**/api/chat/history*', lambda route: route.fulfill(json=history))
+    facts = {'engine': sleep_ui['engine']}
+    try:
+        page.goto(sleep_ui['url'] + '/')
+        page.wait_for_selector('#chat-input', state='attached')
+        page.wait_for_function("document.querySelectorAll('#chat-messages > *').length > 120")
+        rest(page)
+        page.evaluate(READ_MID)
+        rest(page)
+        facts['armed'] = armed = page.evaluate(ARM_WITNESS)
+        assert armed['ok'], ('mid-history, the rows far above sleep and a passage is being read', facts)
+
+        # The same unchanged width: Main behind Settings, then back.
+        open_nav(page, 'settings')
+        open_nav(page, 'chat')
+        page.wait_for_function(SAMPLE_ASLEEP, timeout=10_000)
+        rest(page)
+        facts['return'] = returned = page.evaluate(COLLECT)
+        assert not returned['marks'], ('no measured offscreen row lost data-laid at any moment of the warm return', facts)
+        assert not returned['writes'], ('the return adds, removes or rewrites no row', facts)
+        assert all(row['connected'] and row['laid'] for row in returned['still']), (
+            'the same rows, still asleep, far above the passage', facts)
+        assert returned['width'] == armed['width'] and all(width in (armed['width'], 0) for width in returned['widths']), (
+            'the return is a same-width one: the feed never had another width', facts)
+        assert abs(returned['scrollTop'] - armed['scrollTop']) <= 1 and not returned['passageGone'], (
+            'the reader keeps its place: the scroll is where it was', facts)
+        assert abs(returned['passageTop'] - armed['passageTop']) <= 1, ('the passage being read stays where it was', facts)
+        assert not returned['readingGone'] and abs(returned['wordTop'] - armed['wordTop']) <= 1, (
+            'the words read stay where they were', facts)
+
+        # One genuine layout change: a window jump to a narrower width, the reader still in history.
+        page.set_viewport_size({'width': 1000, 'height': 750})
+        page.wait_for_function("() => document.querySelector('#chat-messages').clientWidth !== window.__warm.width",
+                               timeout=10_000)
+        page.wait_for_function('() => window.__warm.marks.length > 0', timeout=10_000)
+        page.wait_for_function(SAMPLE_ASLEEP, timeout=10_000)
+        rest(page)
+        facts['change'] = change = page.evaluate(COLLECT)
+        assert change['width'] != armed['width'], ('the window jump really changed the feed width', facts)
+        assert set(armed['sample']) == set(change['marks']), ('a genuine width change wakes every measured row', facts)
+        assert all(row['connected'] and row['laid'] for row in change['still']), (
+            'far from the view, the rows sleep again at the new width', facts)
+        relaid = [abs(now - was) for now, was in zip(change['heights'], armed['heights'])]
+        assert sum(1 for moved in relaid if moved > 0.5) >= 3, (
+            'measured again at the new width, the far rows took other sizes', facts)
+        # A width wraps every row anew, the message read too: its own top moves by whatever wrapped above the words read,
+        # and the words read stay where they were seen (DESIGN "Resizing"; ARCHITECTURE §3 "Reading position").
+        assert not change['readingGone'] and abs(change['wordTop'] - returned['wordTop']) <= 2, (
+            'one window jump keeps the words being read where they were', facts)
+        assert not change['writes'], ('the jump rewrites no row', facts)
+
+        facts['sizes'] = page.evaluate(SIZES)
+        assert facts['sizes']['resized'] == 0, ('every row asleep keeps its own size', facts)
+    finally:
+        save_evidence(tmp_path, f'warm-settings-return-{sleep_ui["engine"]}', facts)
+        print(json.dumps(facts))
+        page.close()

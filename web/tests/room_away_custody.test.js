@@ -221,7 +221,7 @@ function mainVisibility(f) {
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
     const functions = ['mainOnScreen', 'enterMain', 'syncMainLifetime'].map(name =>
         source.match(new RegExp(`^function ${name}\\([^\\n]*\\{[\\s\\S]*?^}`, 'm'))[0]);
-    const listener = source.match(/^document\.addEventListener\('visibilitychange', \(\) => \{[\s\S]*?^\}\);/m)[0];
+    const listener = source.match(/^document\.addEventListener\('visibilitychange', [^\n]+\{[\s\S]*?^\}\);/m)[0];
     let change;
     vm.runInNewContext([...functions, listener].join('\n'), {
         document: { get hidden() { return document.hidden; }, addEventListener(_type, fn) { change = fn; } },
@@ -229,7 +229,10 @@ function mainVisibility(f) {
         projectInstances: new Map(), mainUnreadCount: () => 1, roomCoversMain: () => false, refreshProjectsNav() {},
         acknowledgeMainAfterPaint: () => assert.fail('a window change offers no read of its own'),
     });
-    return hidden => { document.hidden = hidden; change(); document.dispatchEvent({ type: 'visibilitychange' }); };
+    return hidden => {
+        const event = { type: 'visibilitychange' };
+        document.hidden = hidden; change(event); document.dispatchEvent(event);
+    };
 }
 
 // Owner 2026-12-10: a hidden window leaves the room shown in it live. Read back above the end, what arrives while

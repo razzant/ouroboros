@@ -56,12 +56,18 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     const focusedEditable = () => keyboardEditable(document.activeElement);
 
+    // A retained Main has a box even behind Settings. Neither measure nor reflow it there.
+    function activeRoom() {
+        const room = shownRoom();
+        return room?.page?.matches?.('#page-chat:not(.active)') ? null : room;
+    }
+
     // A room is at least its bar and the first line of its field with what lies over it (the focused field, else the
     // room's message field), as the room on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
     // sideways phone's Safari with several tabs leaves 16px over the keyboard): there a docked page does not follow the
     // keyboard; it stays as tall as the window and the browser pans to the caret line, as before the room followed.
     function holdsARoom(h, focused) {
-        const page = shownRoom()?.page;
+        const page = activeRoom()?.page;
         const shown = Boolean(page?.getClientRects?.().length);
         const place = shown ? (page.closest?.('#page-chat, .project-panel') || page)
             : document.querySelector?.('#content > .page.active');
@@ -173,7 +179,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     }
 
     function commitRoomChange(write) {
-        const room = shownRoom();
+        const room = activeRoom();
         if (room) {
             room.composer.remeasureInput(() => {
                 write();
@@ -355,7 +361,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     function dispose() {
         cancelChecks();
         applyKeyboardState(false);
-        syncShortRoom(shownRoom()?.page);
+        syncShortRoom(activeRoom()?.page);
         document.removeEventListener('focusin', onFocusIn);
         document.removeEventListener('focusout', onFocusOut);
         window.removeEventListener('pagehide', cancelChecks);

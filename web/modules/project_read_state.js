@@ -1,7 +1,7 @@
 // When a Project room has READ a visible revision (DESIGN "Unread").
 //
 // A revision is read only when a history read covering it has crossed a real
-// browser paint while the room stayed shown AND the reader is at the newest
+// browser paint while the room stayed exposed and attended AND the reader is at the newest
 // message — the one that arrived last, on screen (`isAtNewestMessage`), normally
 // near the bottom of the conversation. Opening an unread room lands the reader on
 // that message (`newestMessageOffset`), first reading the room's older pages while
@@ -28,6 +28,9 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  *   isUnopened?: () => boolean,   // true before any first socket open: healthy HTTP reads and one-shot landing may proceed
  *   isShown: () => boolean,      // the feed can earn a paint receipt or land an opening
  *   isVisible?: () => boolean,   // a mounted feed may refresh under the archive without earning read credit
+ *   isExposed?: () => boolean,   // shell cover and inert release: loading/landing need not wait for them
+ *   isAttended?: () => boolean,  // focus and visibility, independently of loading/landing; `attentionChanged` interrupts a paint
+ *   isCoverageCurrent?: () => boolean, // the history reader still trusts its coverage
  *   isReadingLatest: (latest: undefined|null|object) => boolean,  // the reader is at `latest`
  *   onReadingLatest?: () => void,
  *   land?: (latest: undefined|null|object, token: number) => void,  // the opening `token` lands on `latest`
@@ -35,15 +38,19 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  *   older?: (current: () => boolean) => Promise<{status?: string}>,  // one older page, while `current()`
  *   present?: (current: () => boolean) => Promise<unknown>,  // the newest page, if not drawn, while `current()`
  *   delivered?: (id: string) => boolean,  // a drawn page holds this row
- *   onNote?: () => void,  // every reading moment (a scroll edge, a paint, an arrival): read_ahead.js samples there
+ *   onNote?: (view: unknown, now: unknown) => boolean|void,  // `view`, what `probe` took at the callback before a paint under
+ *       this attention, once the next callback has followed that paint: read_ahead.js reads it there. `now`, what that callback
+ *       took: true when it shows what `view` did not, and the paint after it is followed too
+ *   probe?: () => unknown,  // what the reader is shown now (read_ahead.js), taken at the callback before a paint
  * }} facts
  */
 export function createProjectReadReceipt({ read, isShown, isVisible = isShown, isReadingLatest, onReadingLatest = () => {}, land = () => {},
-    arriving = () => null, older = async () => ({}), present = async () => {}, delivered = () => false, onNote = () => {},
-    isConnected = () => true, isUnopened = () => false }) {
+    arriving = () => null, older = async () => ({}), present = async () => {}, delivered = () => false, onNote = () => {}, probe = () => null,
+    isConnected = () => true, isUnopened = () => false, isExposed = () => true, isAttended = () => true, isCoverageCurrent = () => false }) {
     const canRead = () => isConnected() || isUnopened();
     const canRefresh = () => isVisible() && canRead();
     let generation = 0;
+    let attention = 0;
     let coveredRevision = 0;
     let readingLatest = false;
     let settledLatest;  // the newest message the previous settle named
@@ -107,10 +114,26 @@ export function createProjectReadReceipt({ read, isShown, isVisible = isShown, i
         // Landed after the opening read's own paint: the landing reports where the reader is.
         if (reach) note();
     }
+    // Read what a callback took (`probe`) when the next frame follows its paint, still exposed under the same attention.
+    // Each callback also takes the view of the next paint, so a passage shown for one scroll frame isn't lost. A stable
+    // view ends the chain. History draws and the app's known viewport writes (`drew`) after a take invalidate it: they
+    // may run later in its own frame. The reader's scroll, reported before the next frame, doesn't invalidate the take.
+    // `read_ahead.js` also subtracts covers still present at confirmation. This observes the browser's frame callbacks,
+    // not its compositor or changes with no signal on these paths.
+    let following = -1, drawn = 0;
+    const follow = (at, shown = undefined, after = drawn) => requestAnimationFrame(() => {
+        if (following !== at) return;
+        if (attention !== at || !isExposed() || !isAttended()) { following = -1; return; }
+        const now = probe();
+        if (shown === undefined || after !== drawn || onNote(shown, now)) follow(at, now, drawn);
+        else following = -1;
+    });
+    const sample = () => { if (following !== attention) follow(following = attention); };
     // Scroll edges report arrivals only; a discrete change (the page or the
     // window shown again, another newest message) reports the current position once.
     const note = ({ discrete = false } = {}) => {
-        onNote();
+        if (!isExposed() || !isAttended()) { readingLatest = false; return; }
+        sample();
         const latest = isConnected() && isReadingLatest(newest());
         if (latest && (discrete || !readingLatest)) onReadingLatest();
         readingLatest = latest;
@@ -124,6 +147,7 @@ export function createProjectReadReceipt({ read, isShown, isVisible = isShown, i
     };
     return {
         cancel() { generation += 1; },
+        attentionChanged() { attention += 1; readingLatest = false; },
         // Whether the opening walks on the pager's frozen `chain` (described by its
         // own recent read) or first returns to the newest admitted read's snapshot.
         // The chain serves that read's target while it is that read, named the same
@@ -151,24 +175,49 @@ export function createProjectReadReceipt({ read, isShown, isVisible = isShown, i
         async refresh({ revision = 0, why = null } = {}) {
             const own = ++generation;
             const target = Math.max(0, Number(revision) || 0);
-            if (!canRefresh()) return { painted: false, revision: target };
-            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRefresh);
-            if (!canRefresh()) return { painted: false, revision: target };
+            const unpainted = { painted: false, revision: target };
+            if (!canRefresh()) return unpainted;
+            // A shell/focus change can withhold credit without invalidating the bytes. A covered revision needs
+            // a fresh paint, not another GET; an explicit read (e.g. Retry) still goes through the pager.
+            const repaint = !why && target > 0 && target <= coveredRevision && isCoverageCurrent();
+            const readable = repaint || await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRefresh);
+            if (!canRefresh()) return unpainted;
             const covered = isConnected() && readable && newest() !== null;
             if (covered && target > coveredRevision) coveredRevision = target;
-            if (own !== generation || !isShown()) return { painted: false, revision: target };
+            if (own !== generation || !isShown()) return unpainted;
             void arrive(readable);
-            if (!covered) return { painted: false, revision: target };
-            // Two frames cover layout followed by paint/composite.
-            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            const painted = own === generation && isShown() && isConnected();
-            if (painted) onNote();
-            const atLatest = painted && isReadingLatest(newest());
+            if (!covered) return unpainted;
+            if (!isExposed()) { readingLatest = false; return unpainted; }
+            const current = () => own === generation && isShown() && isConnected() && isExposed();
+            let shows = drawn, view = null;  // the draws made before the callback ahead of the paint it waits for, and what it shows
+            const seen = await new Promise((resolve) => {
+                // A paint spans two callbacks. A refocus during it begins a new interval on the same coverage:
+                // the app's focus offer can join this pending receipt and must not inherit the unfocused frame.
+                const frame = (before = null) => {
+                    if (!current()) return resolve(null);
+                    const now = isAttended() ? attention : -1;
+                    if (before === null || (now >= 0 && now !== before)) { shows = drawn; view = probe(); requestAnimationFrame(() => frame(now)); }
+                    else resolve(now);
+                };
+                requestAnimationFrame(() => frame());
+            });
+            const painted = seen !== null && current();
+            const attended = painted && seen === attention && isAttended();
+            // Draws or a viewport write since the take may have changed that frame: follow the frame after them.
+            if (attended) {
+                if (shows !== drawn) sample();
+                else { const now = probe(); if (onNote(view, now) && following !== attention) follow(following = attention, now); }
+            }
+            const atLatest = attended && isReadingLatest(newest());
             // A withheld read lowers the edge, so the next arrival retries it.
-            if (painted && !atLatest) readingLatest = false;
+            if (own === generation && !atLatest) readingLatest = false;
             return { painted, read: atLatest, revision: target };
         },
         note,
+        // A reading moment of the shared reads alone (read_ahead.js: a scroll in the feed, a concealment gone).
+        sample: () => sample(),
+        // History changed rows or the viewport owner moved the view since the last take. Neither can inherit its paint.
+        drew() { drawn += 1; },
         // Each admitted recent read, once its rows are drawn. One that cannot
         // name the newest message leaves no revision covered, so the next refresh
         // reads again: a healed source names it without a new revision.
