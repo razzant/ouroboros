@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -155,7 +156,8 @@ def test_before_the_lifespan_the_routes_serve_the_builtin_interface(tmp_path):
     assert served.selection.source == "builtin"
 
 
-@pytest.mark.parametrize("mode", ["builtin", "none", "invalid"])
+# "directory": an author's tree must be served as it is, unmarked, while /onboarding/static stays the core's.
+@pytest.mark.parametrize("mode", ["builtin", "directory", "none", "invalid"])
 def test_each_selection_serves_marks_and_reports_one_generation(mode, custom_ui, tmp_path, applied_settings):
     value = {"builtin": "", "directory": str(custom_ui), "none": "none", "invalid": str(tmp_path / "gone")}[mode]
     served = ServedUI(REPO)
@@ -281,6 +283,66 @@ def test_ui_modules_ignore_host_mime_associations(tmp_path, monkeypatch):
         assert client.get("/static/notes.txt").headers["content-type"].startswith("text/plain")
         assert client.get("/static/missing.js").status_code == 404
     assert mimetypes.guess_type("app.js")[0] == "text/plain"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_on_windows_a_colon_in_a_static_path_is_not_found_before_any_read(windows, custom_ui, tmp_path, monkeypatch,
+                                                                          applied_settings):
+    """Windows reads a colon in a path as a drive or an alternate data stream, never as a file of the tree, so every
+    static mount answers 404 before its version check or Starlette's lookup reads anything, as Starlette 1.11.2 does
+    (GHSA-x93w-7jmp-whwp; Python 3.10 keeps 1.6.0). Elsewhere a colon is part of an ordinary name. The tree is a fake
+    that reads nothing on any system."""
+    reads = []
+    monkeypatch.setattr(server_web, "_WINDOWS", windows)
+    monkeypatch.setattr(server_web._InterfaceFiles, "lookup_path", lambda self, path: reads.append(path) or ("", None))
+    monkeypatch.setattr(server_web.ProgramVersions, "kept", lambda self, rel, wanted: reads.append(rel))
+    (custom_ui / "auth").mkdir()
+    served = ServedUI(REPO)
+    app = _app(served, tmp_path)
+    with TestClient(app) as client:
+        answers = [client.get(address) for address in ("/static/a:b.css", f"/static/a:b.js?v={'0' * 12}",
+                                                        "/onboarding/static/a:b.css")]
+        served.apply(app, {"OUROBOROS_UI_DIR": str(custom_ui)})
+        answers += [client.get("/static/a:b.js"), client.get("/auth/a:b.mjs")]
+    assert [(answer.status_code, answer.text) for answer in answers] == [(404, "Not Found")] * 5
+    assert reads == ([] if windows else ["a:b.css", "a:b.js", "a:b.js", "a:b.css", "a:b.js", "a:b.mjs"])
+
+
+def test_with_the_windows_rule_on_every_mount_still_serves_its_files(custom_ui, tmp_path, monkeypatch,
+                                                                     applied_settings):
+    """The rule reads the request's own path, so a selected directory whose absolute path has a colon (a Windows
+    drive; elsewhere a folder so named) serves as before: GET, HEAD, a 304 and a range, typed, versioned or not."""
+    monkeypatch.setattr(server_web, "_WINDOWS", True)
+    root = tmp_path / ("drive" if os.name == "nt" else "drive:") / "ui"  # on Windows tmp_path has the drive's colon
+    shutil.copytree(custom_ui, root)
+    (root / "auth").mkdir()
+    (root / "auth" / "login.mjs").write_bytes(b"export default 1;\n")
+    program = (WEB / "app.js").read_bytes()
+    served = ServedUI(REPO)
+    app = _app(served, tmp_path)
+
+    def serves(client, files):
+        for address, path in files.items():
+            data, kind = path.read_bytes(), "text/css" if path.suffix == ".css" else "text/javascript"
+            whole, head = client.get(address), client.head(address)
+            again = client.get(address, headers={"If-None-Match": whole.headers["etag"]})
+            part = client.get(address, headers={"Range": "bytes=0-3"})
+            assert (whole.status_code, whole.content) == (200, data), address
+            assert head.status_code == 200 and int(head.headers["content-length"]) == len(data), address
+            assert all(answer.headers["content-type"].startswith(kind) for answer in (whole, head, part)), address
+            assert again.status_code == 304 and (part.status_code, part.content) == (206, data[:4]), address
+
+    with TestClient(app) as client:
+        serves(client, {"/static/ui.css": WEB / "ui.css", "/static/app.js": WEB / "app.js",
+                        "/onboarding/static/ui.css": WEB / "ui.css"})
+        versioned = f"/static/app.js?v={_script_version(program)}"
+        kept = client.get(versioned)
+        assert (kept.status_code, kept.headers["cache-control"], kept.content) == (200, KEPT, program)
+        assert client.get(versioned, headers={"If-None-Match": kept.headers["etag"]}).status_code == 304
+        served.apply(app, {"OUROBOROS_UI_DIR": str(root)})
+        serves(client, {"/static/modules/app.js": root / "modules" / "app.js",
+                        "/auth/login.mjs": root / "auth" / "login.mjs", "/onboarding/static/ui.css": WEB / "ui.css"})
+        assert client.get("/").content == (root / "index.html").read_bytes()
 
 
 def test_a_script_kept_under_another_type_is_answered_again(custom_ui, applied_settings):

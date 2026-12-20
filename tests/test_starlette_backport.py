@@ -29,7 +29,7 @@ from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
 from ouroboros import starlette_backport
-from tests._starlette_forms import _BOUNDARY, _FORM, _READ
+from tests._starlette_forms import _BOUNDARY, _FORM, _READ, backport_bindings
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 OLD_STARLETTE = starlette.__version__ == "1.6.0"  # what this process loaded, on whichever Python
@@ -55,10 +55,16 @@ def _fresh(*args: str):
 
 
 @pytest.fixture
-def enabled(monkeypatch):
-    """This process as ``server.py`` leaves it; the patched names are restored after the test."""
-    monkeypatch.setattr(formparsers, "_user_safe_decode", formparsers._user_safe_decode)
-    monkeypatch.setattr(routing, "compile_path", routing.compile_path)
+def kept(monkeypatch):
+    """Every name the backports may rebind is restored after the test."""
+    for owner, name in backport_bindings():
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    return monkeypatch
+
+
+@pytest.fixture
+def enabled(kept):
+    """This process as ``server.py`` leaves it."""
     assert starlette_backport.enable() is OLD_STARLETTE
 
 
@@ -84,16 +90,16 @@ def test_enabling_patches_starlette_1_6_0_once_and_leaves_any_other_version_as_i
 
 
 @pytest.mark.parametrize(("version", "patches"), [("1.6.0", True), ("1.11.1", False)])
-def test_both_branches_of_enable_run_whatever_is_installed(monkeypatch, version, patches):
+def test_both_branches_of_enable_run_whatever_is_installed(kept, version, patches):
     def named_charset(src, codec):  # 1.6.0's decoder obeys the request
         return src.decode(codec)
 
     def dollar_end(path):  # and its patterns end in ``$``
         return re.compile(f"^{re.escape(path)}$", re.IGNORECASE), path, {}
 
-    monkeypatch.setattr(starlette, "__version__", version)
-    monkeypatch.setattr(formparsers, "_user_safe_decode", named_charset)
-    monkeypatch.setattr(routing, "compile_path", dollar_end)
+    kept.setattr(starlette, "__version__", version)
+    kept.setattr(formparsers, "_user_safe_decode", named_charset)
+    kept.setattr(routing, "compile_path", dollar_end)
     assert starlette_backport.enable() is patches
     compile_path = routing.compile_path
     assert starlette_backport.enable() is patches and routing.compile_path is compile_path
