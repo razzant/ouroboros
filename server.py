@@ -1128,6 +1128,8 @@ async def lifespan(app):
         _supervisor_stop.clear()  # symmetric with teardown
     from ouroboros.gateway.update_progress import finalizer_retired, finalizer_started
     body_stop = _body_stop = threading.Event()  # lifespan-owned, survives supervisor revival
+    def stopping() -> bool:
+        return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
         lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
     startup_provider_ready = has_startup_ready_provider(settings)
@@ -1149,7 +1151,7 @@ async def lifespan(app):
         if (startup_provider_ready or has_dialogue) and not body_stop.is_set() and live:
             _dialogue_cutover(lifespan_drive_root)
         if startup_provider_ready and not body_stop.is_set() and live:
-            _open_dialogue(settings, drive_root=lifespan_drive_root, stop_requested=lambda: body_stop.is_set() or _boot_stopping())
+            _open_dialogue(settings, drive_root=lifespan_drive_root, stop_requested=stopping)
 
     def _after_extensions() -> None:
         """Ready stores and subscribers, before any worker consumes their events (even providerless)."""
@@ -1162,7 +1164,7 @@ async def lifespan(app):
             if not body_stop.is_set():
                 _run_startup_task_recovery(lifespan_drive_root, REPO_DIR, skip_live_data=pytest_default_real_data_dir,
                     prior_worker_pids=_startup_worker_pids(lifespan_drive_root) if live else None,
-                    providerless_hold=lambda: _supervisor_starts == starts and not body_stop.is_set() and not _boot_stopping())
+                    providerless_hold=lambda: _supervisor_starts == starts and not stopping())
             if not body_stop.is_set():
                 if live:
                     server_boot.recover_dialogue(lifespan_drive_root, REPO_DIR)
@@ -1178,10 +1180,9 @@ async def lifespan(app):
 
     # --- the boot coordinator's steps, in the order the lifespan ran them before it served ---
     def _usage_store() -> None:  # the one journal import, on every door (providerless included)
-        if not live:
-            return
         try:
-            usage_store.migrate_from_journal(lifespan_drive_root, initialize_journal=True)
+            if live:
+                usage_store.migrate_from_journal(lifespan_drive_root, initialize_journal=True, stop_requested=stopping)
         except Exception:
             log.critical("Usage store import failed at startup; money reads report it unavailable "
                          "until it succeeds", exc_info=True)
@@ -1217,8 +1218,7 @@ async def lifespan(app):
         ("owned_stops", lambda: live and finish_unconfirmed_stops(lifespan_drive_root)),  # before any extension/replacement process (§9)
         ("inherited_records", lambda: live and start_inherited_import(lifespan_drive_root)),  # the one-time disk walk, off the ready path
         ("usage_store", _usage_store),
-        ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, lambda: (
-            panic_termination_requested() or any(e.is_set() for e in (body_stop, _supervisor_stop, _restart_requested, _exit_signalled))))),
+        ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, stopping)),
         ("pinned_node", lambda: live and server_boot.prepare_pinned_node(lifespan_drive_root)),  # local, before any Playwright
         ("skills", lambda: live and server_boot.seed_skills(lifespan_drive_root, settings, provider_ready=startup_provider_ready)),
         ("projects", lambda: live and server_boot.reconcile_projects(lifespan_drive_root)),
@@ -1237,7 +1237,7 @@ async def lifespan(app):
         ("store", lambda: live and server_boot.wait_store_published(lifespan_drive_root, body_stop)),
         ("supervisor_outcome", lambda: server_boot.wait_supervisor_outcome(_supervisor_ready, lambda: _supervisor_error, body_stop)),
     ]
-    start_boot_coordinator(steps, stop=body_stop)
+    start_boot_coordinator(steps, stop=stopping)
     BOOT.serving()
 
     try:
