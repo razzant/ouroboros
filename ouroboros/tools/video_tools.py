@@ -529,15 +529,15 @@ def get_tools():
     text = {"type": "string"}
     return [
         ToolEntry(name="list_video_models", handler=_list_video_models, is_code_tool=False, safety_policy="skip",
-                  schema=schema("list_video_models", "Connected video options by operation; no probe or selection.",
+                  schema=schema("list_video_models", "Connected routes; no probe or selection.",
                                 {"operation": {"type": "string", "enum": ["read", "generate"]}}, ["operation"])),
         ToolEntry(name="inspect_video", handler=_inspect_video, is_code_tool=False, safety_policy="check",
-                  schema=schema("inspect_video", "Requested MP4 analysis via Settings › Models. Repeat unchanged after owner approval to send the original and question; never retry an uncertain upload.",
+                  schema=schema("inspect_video", "MP4 analysis (Settings). Repeat unchanged after owner approval to send original + question. Never retry uncertain uploads.",
                                 {"file_path": text, "prompt": prompt}, ["file_path", "prompt"])),
         ToolEntry(name="generate_video", handler=_generate_video, is_code_tool=False, safety_policy="check",
-                  schema=schema("generate_video", "Requested paid MP4 via Settings › Models. Repeat unchanged after approval; use recover_video on timeout or pending, send_video to deliver.",
+                  schema=schema("generate_video", "Paid MP4 (Settings). Repeat unchanged after approval. Timeout/pending: recover_video. Delivery: send_video.",
                                 {"prompt": prompt}, ["prompt"])),
         ToolEntry(name="recover_video", handler=_recover_video, is_code_tool=False, safety_policy="check",
-                  schema=schema("recover_video", "List this task’s generation attempts or collect one by request_id. No resubmission.",
+                  schema=schema("recover_video", "List task generations or collect by request_id. Never resubmits.",
                                 {"request_id": text, "after": text}, [])),
     ]

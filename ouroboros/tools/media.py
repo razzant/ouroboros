@@ -579,9 +579,9 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "extract_video_frames",
                 "description": (
-                    "Local video → JPEG paths at requested timestamps via ffmpeg. Each call keeps earlier frames and "
-                    "writes under a fresh artifact_store/video_frames directory (review: own scratch). Prefer these for "
-                    "visual details over player screenshots or transcripts. EXTRACT_VIDEO_FRAMES_UNAVAILABLE if ffmpeg or file is missing."
+                    "Local video to timestamped JPEG paths via ffmpeg. New artifact_store/video_frames subdir per call "
+                    "(review: own scratch); keeps prior frames. For visuals prefer frames to player screenshots or captions. "
+                    "Missing file/ffmpeg: EXTRACT_VIDEO_FRAMES_UNAVAILABLE."
                 ),
                 "parameters": {
                     "type": "object",
