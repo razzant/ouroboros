@@ -233,6 +233,35 @@ def account_catalog_supported(operations: list[dict], path: str) -> bool:
     return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
 
 
+def require_audio_input(gateway, operations: list, payload: dict, remaining: float) -> None:
+    """Before upload: the serving source must explicitly map our one canonical soundtrack block.
+
+    This negotiates the engine's wire, not provider or account entitlement. No version guesses and
+    no extra catalog read for silent samples. The engine validates the actual PCM bytes.
+    """
+    audio = [p for row in payload.get("messages", ()) if isinstance(row.get("content"), list)
+             for p in row["content"] if isinstance(p, dict) and p.get("type") == "input_audio"]
+    if not audio:
+        return
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    path = "/v2/model-sources"
+    if (remaining > 0 and account_catalog_supported(operations, path) and operation_query_supported(
+            operations, method="GET", path=path, name="includeAudioInput", value="true")):
+        reply = gateway.list_model_sources(view="accounts", include_audio_input=True, timeout_sec=remaining)
+        rows = reply.get("sources")
+        matching = [r.get("audioInput") for r in rows if isinstance(r, dict) and r.get("id") == payload["source"]
+                    ] if isinstance(rows, list) else []
+        if len(matching) == 1 and isinstance(spec := matching[0], dict) and (
+                spec.get("format") == "wav" and spec.get("encoding") == "pcm_s16le"
+                and spec.get("sampleRateHz") == 16000 and type(spec.get("channels")) is int and spec["channels"] == 1
+                and type(spec.get("maxSeconds")) is int and spec["maxSeconds"] >= 600
+                and type(spec.get("maxBlocks")) is int and spec["maxBlocks"] >= len(audio)):
+            return
+    raise ClaudexorUnavailable("unsupported_parameter", "VLM_NO_MEDIA_ROUTE: this engine source did not confirm "
+                               "soundtrack WAV input. Nothing uploaded; omit audio for a silent read.")
+
+
 def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:
     """Negotiate resource presentation and direct controls from the serving catalog."""
     def resource_view(method):
