@@ -3010,9 +3010,14 @@ for (const mode of ['after', 'rechain', 'latest']) {
         assert.equal(walkCard(feed, activity.activity_id).dataset.finished, '1');
         assert.deepEqual([typing.style.display, scrollTop], ['', 836]);
         assert.deepEqual([arrivals, f.sharedReads], [0, []], 'no ordinary or shared read credit from the pre-flush viewport');
+        nextFrame();
+        nextFrame();
+        assert.deepEqual([arrivals, [...f.sharedReads]], [0, []], 'the clipped notice stays unread through paint');
         for (const handler of feed.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -36, target: feed, timeStamp: 0 });
         feed.scrollTop = 800;
         for (const handler of feed.listeners.get('scroll')) handler({ target: feed });
+        nextFrame();
+        assert.deepEqual([arrivals, [...f.sharedReads]], [1, []], 'arriving at the notice precedes its first exposed paint');
         nextFrame();
         assert.deepEqual([arrivals, f.sharedReads], [1, [address]], 'the notice really shown now is read in both rooms');
     });
