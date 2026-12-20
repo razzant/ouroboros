@@ -255,24 +255,38 @@ def test_conversation_page_readers_find_each_rooms_exact_members(tmp_path, monke
 # --- a byte-identical copy inside the recorded bounds (#5697) ----------------------------------------
 
 
-@pytest.fixture
-def copied_room(tmp_path, monkeypatch):
-    """A resumed import lands the delayed answer after its own byte-identical copy.
+def _stored(root, *rows):
+    """The chronicle of a room whose ``rows`` are stored live in this order."""
+    for row in rows:
+        dialogue_store.append(root, 'chat', row)
+    journal = ChronicleStore(root)
+    journal.ensure_activated()
+    return journal
 
-    The opening beside the task's recorded bounds is no row of the task. The copy is stored while the import
-    holds the delayed row reserved, so the two answers share one address, the copy inside the bounds with it."""
+
+def _copied(root, monkeypatch, delayed, *, opening_ref=None):
+    """A resumed import lands ``delayed`` after its own byte-identical copy: stored O A B A' C at positions 0 3 1 2 4.
+
+    The opening and the task's two answers around it: the copy is stored while the import holds the delayed row
+    reserved, so both copies share one address, which reads the first, stored before the early answer."""
     work = {'task_id': _WORK, 'root_task_id': _WORK}
     opening = _row(1, 'An opening the task never seals.')
-    delayed = _row(2, 'Delayed outbound answer.', direction='out', **work)
-    early = _row(3, 'Early outbound answer.', direction='out', **work)
+    early = _row(3, 'Early outbound answer.', direction='out', **work,
+                 **({'origin_message_ref': opening_ref} if opening_ref else {}))
     closing = _row(4, 'Closing outbound answer.', direction='out', **work)
-    journal = resume_import_behind_live_rows(tmp_path, monkeypatch, opening, delayed, [early, dict(delayed)])
-    dialogue_store.append(tmp_path, 'chat', closing)
-    observed = [(chat_chain.format_address(address), pos) for address, _row, pos
-                in chat_chain.iter_room_rows(tmp_path, _ROOM)]
+    journal = resume_import_behind_live_rows(root, monkeypatch, opening, delayed, [early, dict(delayed)])
+    dialogue_store.append(root, 'chat', closing)
+    observed = [(chat_chain.format_address(address), pos) for address, _row, pos in chat_chain.iter_room_rows(root, _ROOM)]
     assert observed == [(_address(opening), 0), (_address(delayed), 3), (_address(early), 1),
                         (_address(delayed), 2), (_address(closing), 4)]
     return journal, (delayed, early, closing), opening
+
+
+@pytest.fixture
+def copied_room(tmp_path, monkeypatch):
+    """The task's delayed answer, stored after its own copy (``_copied``)."""
+    work = {'task_id': _WORK, 'root_task_id': _WORK}
+    return _copied(tmp_path, monkeypatch, _row(2, 'Delayed outbound answer.', direction='out', **work))
 
 
 def test_a_retained_task_page_reads_each_recorded_answer_once_despite_the_copy_within_its_bounds(
@@ -685,6 +699,134 @@ def test_a_released_telling_takes_the_copy_its_first_selector_to_hold_one_yielde
     assert journal.log_path.read_bytes() == before
 
 
+@pytest.mark.parametrize('bound', [False, True], ids=['range-first-copy', 'task-second-copy'])
+def test_owner_words_no_task_names_are_read_at_the_copy_the_range_held(tmp_path, monkeypatch, bound):
+    """A mixed telling remembers the copy it took: the range's first copy (3), or the task's other copy (2)
+    when bound owner words were actually read there. Following the printed reader credits only that occurrence."""
+    from tests.test_memory_page_coverage import _owner_ref
+
+    owner = _row(2, 'Owner words delivered twice.')
+    journal, (_, early, closing), opening = _copied(tmp_path, monkeypatch, owner,
+                                                   opening_ref=_owner_ref(owner) if bound else None)
+    ctx = _context(tmp_path)
+    if bound:
+        _follow(ctx, _ROOM, _address(opening), _address(opening))
+        _follow(ctx, _ROOM, _address(early), _address(closing))
+    else:
+        _follow(ctx, _ROOM, _address(opening), _address(closing))
+    over = [{'room_id': _ROOM, 'task_ids': [_WORK]}, {'room_id': _ROOM, 'to': _address(early)}]
+    node = _write(ctx, 'telling', text='The task and its opening.', over=over)['node_id']
+    assert journal.get(node)['over']['scope']['rooms'][_ROOM]['copies'] == {chat_chain.source_row_id(owner): 2 if bound else 3}
+    follower = _context(tmp_path, task='reader03')
+    listing = _memory_read(follower, node_id=node, members=True)
+    assert f'room:{_ROOM} 4 recorded, 4 found, 0 missing' in listing, listing
+    opened, read = _follow_all(follower, listing)
+    assert Counter(opened) == Counter(map(_address, (opening, owner, early, closing))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [True, True, bound, not bound, True], read
+
+
+def test_a_single_selector_over_owner_words_names_no_copy(tmp_path, monkeypatch):
+    """Owner words stored twice, taken by {to} alone: no task selector stands beside it, so nothing is pinned."""
+    journal, (owner, early, closing), opening = _copied(tmp_path, monkeypatch, _row(2, 'Owner words delivered twice.'))
+    ctx = _context(tmp_path)
+    _follow(ctx, _ROOM, _address(opening), _address(closing))
+    node = _write(ctx, 'telling', text='Up to the early answer.', over=[{'room_id': _ROOM, 'to': _address(early)}])['node_id']
+    assert 'copies' not in journal.get(node)['over']['scope']['rooms'][_ROOM]
+
+
+@pytest.mark.parametrize('case', ['ambiguous', 'sole', 'same'])
+def test_a_released_telling_over_owner_words_and_a_task_reads_the_copy_it_can_prove(tmp_path, monkeypatch, case):
+    """A released telling kept no binding of owner words to the task. Over [task, {to: early}] the write read position 2
+    where a binding tied them to the task and position 3 where none did: the record cannot say, so the row is not found
+    and neither copy is read. Over the task alone, or with a range holding only position 2, one copy is possible: the
+    one at position 2 is read."""
+    journal, (owner, early, closing), opening = _copied(tmp_path, monkeypatch, _row(2, 'Owner words delivered twice.'))
+    work, ambiguous = {'room_id': _ROOM, 'task_ids': [_WORK]}, case == 'ambiguous'
+    request = {'ambiguous': [work, {'room_id': _ROOM, 'to': _address(early)}], 'sole': [work],
+               'same': [work, {'room_id': _ROOM, 'from': _address(early), 'to': _address(closing)}]}[case]
+    told = (opening, owner, early, closing) if ambiguous else (early, owner, closing)
+    saved = journal.publish_telling(
+        room_id=_ROOM, text='Told over owner words.', author=shared.MIND, request=request,
+        rooms={_ROOM: [chat_chain.source_row_id(row) for row in told]},
+        scope={'rooms': {_ROOM: {'from': _address(told[0]), 'to': _address(closing)}},
+               'stream_span': [0 if ambiguous else 1, 4]})
+    assert saved.ok, saved
+    before = journal.log_path.read_bytes()
+    follower = _context(tmp_path, task='reader03')
+    listing = _memory_read(follower, node_id=saved.record['id'], members=True)
+    found = len(told) - ambiguous
+    assert f'room:{_ROOM} {len(told)} recorded, {found} found, {int(ambiguous)} missing' in listing, listing
+    opened, read = _follow_all(follower, listing)
+    assert Counter(opened) == Counter(map(_address, (told if not ambiguous else (opening, early, closing)))), listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == (
+        [True, True, False, False, True] if ambiguous else [False, True, True, False, True]), read
+    assert journal.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(('kind', 'selection'), [('telling', 'range'), ('page', 'range'), ('telling', 'to'),
+                                                  ('page', 'to'), ('telling', 'up-to'), ('page', 'conversation')])
+def test_a_revised_copy_is_missing_never_read_at_a_copy_its_selector_did_not_hold(copied_room, tmp_path, kind,
+                                                                                  selection):
+    """A selector over the delayed answer's first copy (position 3) alone, from it to the early answer or up to it,
+    names no copy. Once that copy is revised, the delayed answer's address reads its later copy, past the early answer,
+    where the selector never held it: the row is not found, and no reader returns that copy."""
+    journal, (delayed, early, _closing), opening = copied_room
+    ctx = _context(tmp_path, task='reader02')
+    _follow(ctx, _ROOM, _address(opening), _address(early))  # the opening, the first copy and the early answer
+    first, last = {'range': (delayed, early), 'up-to': (opening, delayed)}.get(selection, (None, delayed))
+    chosen = {'to': _address(last), **({'from': _address(first)} if first else {}),
+              **({'conversation': True} if selection == 'conversation' else {})}
+    node = _write(ctx, kind, **({'covers': chosen} if kind == 'page' else {'over': [chosen]}))['node_id']
+    kept = early if selection == 'range' else opening
+    _assert_members(_context(tmp_path, task='reader03'), node, {_ROOM: (delayed, kept)})
+    dialogue_store.revise_text(tmp_path, 'chat', dialogue_positions.row_at_position(tmp_path, 3).seq, 'Revised.')
+    follower = _context(tmp_path, task='reader04')
+    listing = _memory_read(follower, node_id=node, members=True)
+    assert f'room:{_ROOM} 2 recorded, 1 found, 1 missing' in listing, listing
+    opened, read = _follow_all(follower, listing)
+    assert opened == [_address(kept)], listing
+    assert [memory_reading.inside(read, pos) for pos in range(5)] == [pos == (1 if kept is early else 0)
+                                                                      for pos in range(5)], read
+
+
+@pytest.mark.parametrize('home', ['writer', 'project'])
+@pytest.mark.parametrize('named', [False, True], ids=['own-room', 'named-room'])
+def test_a_selector_naming_no_room_holds_rows_of_its_writers_room_alone(tmp_path, home, named):
+    """A Project holds an answer twice (positions 0 and 2) around Main's own rows. A writer in Main tells Main's two
+    rows by a range naming no room, then the Project's answer and closing by ranges naming it. The range naming no
+    room read its writer's room, Main, whichever room the telling is kept in: in the Project the answer is its first
+    copy, never the later one that lies between Main's rows; naming Main is the control."""
+    rows = [_row(1, 'Project answer.', chat_id=501, direction='out'), _row(2, 'Main question.'),
+            _row(1, 'Project answer.', chat_id=501, direction='out'), _row(3, 'Main reply.', direction='out'),
+            _row(4, 'Project closing.', chat_id=501, direction='out')]
+    _stored(tmp_path, *rows)
+    ctx = _context(tmp_path)
+    answer, question, _copy_row, reply, closing = rows
+    for row in (answer, question, reply, closing):
+        _credit(ctx, row=row)
+    main = {'from': _address(question), 'to': _address(reply), **({'room_id': _ROOM} if named else {})}
+    over = [main, *({'room_id': '501', 'from': _address(row), 'to': _address(row)} for row in (answer, closing))]
+    node = _write(ctx, 'telling', over=over, **({'room_id': '501'} if home == 'project' else {}))['node_id']
+    listing = _memory_read(ctx, node_id=node, members=True)
+    returned = {(room, pos) for room, first, last in _ROW_ARGS.findall(listing)
+                for _a, _r, pos in chat_chain.iter_room_rows(tmp_path, room, from_addr=first, to_addr=last)}
+    assert returned == {('501', 0), (_ROOM, 1), (_ROOM, 3), ('501', 4)}, listing
+
+
+@pytest.mark.parametrize('kind', ['page', 'telling'])
+def test_task_ids_are_read_as_the_task_selector_read_them(tmp_path, kind):
+    """A task's answer shares its time with another row, so its record's read is contested. The selector named the task
+    with surrounding spaces, which its writer stripped (``chronicle_task_coverage.task_rows``): so does its reader."""
+    stamp = '2026-09-05T11:00:00+00:00'
+    mine = shared.msg(stamp, 'Said by the task.', direction='out', task_id=_WORK, root_task_id=_WORK)
+    _stored(tmp_path, mine, shared.msg(stamp, 'Said beside it.', direction='out'))
+    ctx = _context(tmp_path)
+    _credit(ctx, row=mine)
+    task = {'task_ids': [f' {_WORK} ']}
+    node = _write(ctx, kind, **({'covers': task} if kind == 'page' else {'over': [{'room_id': _ROOM, **task}]}))
+    _assert_members(ctx, node['node_id'], {_ROOM: (mine,)})
+
+
 def test_a_tellings_bounds_reaching_a_copy_outside_its_ranges_first_take_the_copy_a_range_holds(tmp_path, monkeypatch):
     """An ordinary room holds O, A, B, A again (byte-identical) and C. A released telling asked for O..O and B..C and
     took O and the copy of A that B..C holds (B and C were left); its bounds, from O to A, name A by the row address,
@@ -694,10 +836,7 @@ def test_a_tellings_bounds_reaching_a_copy_outside_its_ranges_first_take_the_cop
     rows = [_row(minute, text, direction='out') for minute, text in
             ((1, 'Opening.'), (2, 'An answer stored twice.'), (3, 'Between.'), (4, 'Closing.'))]
     opening, answer, between, closing = rows
-    for row in (opening, answer, between, dict(answer), closing):
-        dialogue_store.append(tmp_path, 'chat', row)
-    journal = ChronicleStore(tmp_path)
-    journal.ensure_activated()
+    journal = _stored(tmp_path, opening, answer, between, dict(answer), closing)
     stored = [(chat_chain.format_address(address), pos)
               for address, _row, pos in chat_chain.iter_room_rows(tmp_path, _ROOM)]
     assert stored == list(zip(map(_address, (opening, answer, between, answer, closing)), range(5)))
@@ -731,10 +870,7 @@ def test_a_contested_read_takes_its_requests_edges_from_the_rows_it_read(tmp_pat
     alone, which would read every row of that key once per edge. The copies its ranges hold are read."""
     stamp = '2026-09-05T11:00:00+00:00'
     first, middle, last = (shared.msg(stamp, f'Said at once, {n}.', direction='out') for n in range(3))
-    for row in (first, middle, last, dict(first)):
-        dialogue_store.append(tmp_path, 'chat', row)
-    journal = ChronicleStore(tmp_path)
-    journal.ensure_activated()
+    journal = _stored(tmp_path, first, middle, last, dict(first))
     saved = journal.publish_telling(
         room_id=_ROOM, text='Two ranges meeting at one row.', author=shared.MIND,
         request=[{'from': _address(first), 'to': _address(middle)}, {'from': _address(middle), 'to': _address(last)}],
@@ -766,10 +902,7 @@ def test_a_tellings_single_ranges_resolve_nothing_when_no_read_copy_is_contested
     counts = []
     for request in ([{'from': _address(row), 'to': _address(row)} for row in rows], None):
         root = tmp_path / ('asked' if request else 'unasked')
-        for row in rows:
-            dialogue_store.append(root, 'chat', row)
-        journal = ChronicleStore(root)
-        journal.ensure_activated()
+        journal = _stored(root, *rows)
         saved = journal.publish_telling(
             room_id=_ROOM, text='Three rows.', author=shared.MIND, request=request,
             rooms={_ROOM: [chat_chain.source_row_id(row) for row in rows]},
@@ -878,10 +1011,7 @@ def test_a_confirmed_window_bounds_its_read_without_asking_for_coordinates(tmp_p
     """Both edges of this page prove their rows, so its stored window already holds exactly its rows: members of it
     ask the store for no row coordinates, which only a read without a window spends on the edges it proves."""
     rows = [_row(minute, f'Said at minute {minute}.', direction='out') for minute in (1, 2, 3)]
-    for row in rows:
-        dialogue_store.append(tmp_path, 'chat', row)
-    journal = ChronicleStore(tmp_path)
-    journal.ensure_activated()
+    journal = _stored(tmp_path, *rows)
     covers = chronicle.page_covers(tmp_path, _ROOM, from_addr=_address(rows[0]), to_addr=_address(rows[-1]))['covers']
     page = journal.publish_page(room_id=_ROOM, text='Three messages in a row.', covers=covers, author=shared.MIND)
     assert page.ok, page

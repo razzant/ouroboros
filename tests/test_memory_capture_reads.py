@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import collections
 import itertools
+import re
 import sys
+
+import pytest
 
 from ouroboros import chat_chain as cc, dialogue_store as ds, memory_view as mv
 from tests import _memory_capture_shape as shape
@@ -442,3 +445,239 @@ def test_documents_by_ids_keys_each_document_by_its_stored_row(tmp_path):
     assert documents["good"]["root_task_id"] == "good" and documents["zbad"]["root_task_id"] == "elsewhere"
     admitted = task_results.admitted_results(tmp_path, ["good", "zbad"])
     assert admitted["good"]["root_task_id"] == "good" and admitted["zbad"] is None  # a body naming another task is refused
+
+
+def _bridge_in_main(root, *, indexed_first, again="bridge", at="2026-11-01T11:00:00Z"):
+    """Main's own message O0 and two bridge rows written in a Project's chat and shown in Main: B1, indexed as Main's
+    appearance only where ``indexed_first``, then B2, always indexed (by default the same row delivered twice; ``again``
+    and ``at``: its text and time). Returns ``(B1, B2)`` as ``iter_rows`` entries."""
+    from ouroboros.projects_registry import create_project
+
+    room = int(create_project(root, "alpha")["chat_id"])
+    ds.append(root, "chat", {"ts": "2026-11-01T10:00:00Z", "direction": "in", "chat_id": 1, "text": "O0"})
+    bridge = {"ts": "2026-11-01T11:00:00Z", "direction": "out", "chat_id": room, "logical_room_chat_id": 1,
+              "source": "skill:telegram", "transport": {"kind": "telegram", "conversation_id": str(room), "bot_id": "1"},
+              "text": "bridge"}
+    ds.append(root, "chat", dict(bridge), appearances=["room:1"] if indexed_first else None)
+    ds.append(root, "chat", {**bridge, "text": again, "ts": at}, appearances=["room:1"])
+    return tuple(entry for entry in cc.iter_rows(root) if entry[0]["chat_id"] == room)
+
+
+def _capture_room_view(root, room, **fields):
+    import dataclasses
+
+    spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(room), **fields)
+    return mv.capture_memory_view(root, {"id": "t1", "chat_id": int(room)}, spec)
+
+
+def _positions(entries):
+    return [pos for _address, _row, pos in entries]
+
+
+def _read_back(root, room, address):
+    """What the room's row reader returns for one address a view names."""
+    return _positions(cc.iter_room_rows(root, str(room), from_addr=address, to_addr=address))
+
+
+def _lane_item(snap, pos):
+    (item,) = [item for item in (*snap.room["lane1"], *snap.room["lane2"]) if item["pos"] == pos]
+    return item
+
+
+def _projected_reader(item):
+    """The reader the projection carries for this row: its ``reader``/``reader_bounds``, else its row address."""
+    return item.get("reader") or item.get("reader_bounds", [item.get("first") or item["address"]])[0]
+
+
+def _printed_reader(snap, item):
+    """The address a mind takes from the row's printed header: the last one it names."""
+    assert item["line"] in mv.render_room(snap)
+    return re.findall(r"copy:\d+#[0-9a-f]{64}|row:-?\d+@[^;\s\]]+#[0-9a-f]+", item["line"].split("]", 1)[0])[-1]
+
+
+def _first_copy_asks(monkeypatch):
+    """Each ``first_copies`` call from now on: (rows asked, store transactions, row bodies decoded)."""
+    asks, opened, decoded = [], _counted(monkeypatch, ds, "transaction"), []
+    rows_at, first_copies = ds.rows_at, cc.first_copies
+
+    def counted_rows_at(root, stream, seqs):
+        seqs = list(seqs)
+        decoded.extend(seqs)
+        return rows_at(root, stream, seqs)
+
+    def counted_first_copies(root, entries, memo=None):
+        entries, transactions, bodies = list(entries), len(opened), len(decoded)
+        first = first_copies(root, entries, memo)
+        asks.append((len(entries), len(opened) - transactions, len(decoded) - bodies))
+        return first
+
+    monkeypatch.setattr(ds, "rows_at", counted_rows_at)
+    monkeypatch.setattr(cc, "first_copies", counted_first_copies)
+    return asks
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
+def test_a_copy_shown_while_an_earlier_one_is_unindexed_reads_from_what_the_view_names(tmp_path, monkeypatch, others):
+    """B2 is shown in Main while B1, the same row stored earlier, is not yet its appearance. The names the capture
+    itself prints for B2 read back B2: its ``newest`` (a page up to it takes B2), its projected reader and, in the
+    narrow view, its line. The narrow view asks once, over B2 alone; the whole view holds both copies and asks nothing,
+    its line as before."""
+    from ouroboros import room_appearances
+    from ouroboros.tools import chronicle
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    b1, b2 = _bridge_in_main(tmp_path, indexed_first=False)
+    assert room_appearances.pending_below(tmp_path, ds.stream_end(tmp_path, "chat"))
+    assert _positions(cc.iter_room_rows(tmp_path, "1")) == [0, b2[2]] and b1[2] < b2[2]  # Main holds B2, not B1
+    asks = _first_copy_asks(monkeypatch)
+    snap = _capture_room_view(tmp_path, 1, other_conversations=others)
+    item = _lane_item(snap, b2[2])
+    got = {"newest to": _positions(chronicle._expand(tmp_path, "1", {}, to_addr=snap.room["newest"])[2]),
+           "projection": _read_back(tmp_path, 1, _projected_reader(item))}
+    if not others:
+        got["print"] = _read_back(tmp_path, 1, _printed_reader(snap, item))
+    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], **({} if others else {"print": [b2[2]]})}
+    assert asks == ([] if others else [(1, 2, 1)])  # one row asked: two transactions, B1's body alone
+    assert not others or "reads as" not in mv.render_room(snap)
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
+def test_a_project_rooms_pending_reply_copy_reads_from_what_its_view_names(tmp_path, monkeypatch, others):
+    """The same for a Project: my human's Reply written in Main (a word, lane 1) delivered twice, the first not yet
+    indexed, so the Project's room read holds the second alone."""
+    from ouroboros import room_appearances
+    from ouroboros.tools import chronicle
+    from tests._dialogue import confirm_first_use
+    from tests.test_room_appearances import _born_in, _project
+
+    confirm_first_use(tmp_path)
+    room = _project(tmp_path, "nova")
+    _born_in(tmp_path, "nova-root", room)
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T10:00:00Z", "direction": "out", "chat_id": room,
+                                 "task_id": "nova-root", "text": "question"})
+    reply = {"ts": "2026-11-01T11:00:00Z", "direction": "in", "chat_id": 1, "text": "yes",
+             "reply_to": {"work_task_id": "nova-root"}}
+    keys, _shown = room_appearances.write_facts(tmp_path, reply)
+    assert keys == [f"room:{room}", "task:nova-root"]
+    ds.append(tmp_path, "chat", dict(reply), appearances=None)
+    ds.append(tmp_path, "chat", dict(reply), appearances=keys)
+    b1, b2 = (entry for entry in cc.iter_rows(tmp_path) if entry[1].get("direction") == "in")
+    assert room_appearances.pending_below(tmp_path, ds.stream_end(tmp_path, "chat"))
+    assert _positions(cc.iter_room_rows(tmp_path, str(room))) == [0, b2[2]] and b1[2] < b2[2]
+    asks = _first_copy_asks(monkeypatch)
+    snap = _capture_room_view(tmp_path, room, other_conversations=others)
+    item = _lane_item(snap, b2[2])
+    assert item in snap.room["lane1"]
+    got = {"newest to": _positions(chronicle._expand(tmp_path, str(room), {}, to_addr=snap.room["newest"])[2]),
+           "projection": _read_back(tmp_path, room, _projected_reader(item))}
+    if not others:
+        got["print"] = _read_back(tmp_path, room, _printed_reader(snap, item))
+    assert got == {"newest to": [0, b2[2]], "projection": [b2[2]], **({} if others else {"print": [b2[2]]})}
+    assert asks == ([] if others else [(1, 2, 1)])
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
+def test_a_single_pending_copy_shown_elsewhere_keeps_its_row_address(tmp_path, monkeypatch, others):
+    """Derivation is pending (an unrelated row is unindexed): the one asked row is first stored, so its address, line
+    and ``newest`` stay the row address; with a time of its own the ask is one transaction and no body."""
+    from ouroboros import room_appearances
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    _other, single = _bridge_in_main(tmp_path, indexed_first=False, again="single", at="2026-11-01T12:00:00Z")
+    assert room_appearances.pending_below(tmp_path, ds.stream_end(tmp_path, "chat"))
+    asks = _first_copy_asks(monkeypatch)
+    snap = _capture_room_view(tmp_path, 1, other_conversations=others)
+    item = _lane_item(snap, single[2])
+    assert snap.room["newest"] == cc.format_address(single[0]) == _projected_reader(item)
+    assert _read_back(tmp_path, 1, _printed_reader(snap, item)) == [single[2]]
+    assert asks in ([[]] if others else [[], [(1, 1, 0)]])  # at most one row asked: one transaction, no body
+    assert "reads as" not in mv.render_room(snap)
+
+
+@pytest.mark.parametrize("others", [False, True], ids=["narrow", "full"])
+def test_rows_the_room_read_proves_ask_nothing(tmp_path, monkeypatch, others):
+    """An indexed pair (its open rows hold both copies) and a single indexed copy: no read about first copies and no
+    line changes."""
+    from tests._dialogue import confirm_first_use
+
+    for name, again in (("pair", "bridge"), ("single", "single")):
+        root = tmp_path / name
+        confirm_first_use(root)
+        b1, b2 = _bridge_in_main(root, indexed_first=True, again=again)
+        asks = _first_copy_asks(monkeypatch)
+        snap = _capture_room_view(root, 1, other_conversations=others)
+        assert _positions(cc.iter_room_rows(root, "1")) == [0, b1[2], b2[2]]
+        assert _read_back(root, 1, snap.room["newest"]) == [b2[2]]
+        assert asks == [] and "reads as" not in mv.render_room(snap)
+
+
+@pytest.mark.parametrize("failure", ["store", "file"])
+def test_an_unreadable_proof_of_the_first_copy_names_the_copy_not_the_row_address(tmp_path, monkeypatch, failure):
+    from ouroboros.store import StoreError
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    _b1, b2 = _bridge_in_main(tmp_path, indexed_first=False)
+
+    def unreadable(*_args, **_kwargs):
+        raise StoreError("current store unavailable") if failure == "store" else OSError("disk read failed")
+
+    monkeypatch.setattr(cc, "first_copies", unreadable)
+    snap = _capture_room_view(tmp_path, 1, other_conversations=False)
+    item = _lane_item(snap, b2[2])
+    for name in (snap.room["newest"], _projected_reader(item), _printed_reader(snap, item)):
+        assert _read_back(tmp_path, 1, name) == [b2[2]]
+
+
+def test_a_folded_range_no_read_of_the_room_holds_names_the_gap(tmp_path):
+    """My reply written in a Project's chat for Main and not yet its appearance stands in Main's whole view, whose read
+    does not hold it (``reader`` ""). Folded alone to the earlier-rows line it names that gap instead of printing a read
+    that returns nothing; folded with a reply written in Main, the range reads that one, as before."""
+    from ouroboros import memory_floor as mf
+    from ouroboros.projects_registry import create_project
+    from tests._dialogue import confirm_first_use
+    from tests.test_memory_view_readers import _read_unit
+
+    confirm_first_use(tmp_path)
+    room = int(create_project(tmp_path, "alpha")["chat_id"])
+    said = {"direction": "out", "task_id": "speaker01", "root_task_id": "speaker01", "delegation_role": "root"}
+    ds.append(tmp_path, "chat", {**said, "ts": "2026-11-01T11:00:00Z", "chat_id": room, "logical_room_chat_id": 1,
+                                 "text": "Said elsewhere."}, appearances=None)
+    for hour, text in (12, "Said in Main."), (13, "Said last."):  # my last reply stays whole: never folded
+        ds.append(tmp_path, "chat", {**said, "ts": f"2026-11-01T{hour}:00:00Z", "chat_id": 1, "text": text})
+    snap = _capture_room_view(tmp_path, 1)
+    words = {word["text"]: word for word in snap.room["lane1"]}
+    elsewhere, main = words["Said elsewhere."], words["Said in Main."]
+    assert snap.active and elsewhere["reader"] == "" and _read_back(tmp_path, 1, elsewhere["address"]) == []
+
+    def folded(*rows):
+        level = mf.level_with(snap, mv.FULL_VIEW, [*("F2:bare:" + row["address"] for row in rows), "F7a:1"])
+        return next(line for line in mv.render_room(snap, level).splitlines() if "earlier rows, oldest first" in line)
+
+    line = folded(elsewhere)
+    assert "memory_read(" not in line, _read_unit(tmp_path, line)[0]
+    assert line.startswith("1 earlier rows, oldest first (1 my replies, ") and "holds none of them" in line
+    observed, args = _read_unit(tmp_path, folded(elsewhere, main))
+    assert args == {"room_id": "1", "from": main["address"], "to": main["address"]}
+    assert "Said in Main." in observed and "Said elsewhere." not in observed
+
+
+def test_an_early_task_line_with_no_room_reader_names_the_gap(tmp_path):
+    from ouroboros import memory_floor as mf
+    from ouroboros.projects_registry import create_project
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(tmp_path)
+    room = int(create_project(tmp_path, "alpha")["chat_id"])
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T11:30:00Z", "direction": "out", "chat_id": room,
+                                 "logical_room_chat_id": 1, "source": "skill:telegram", "text": "loose"},
+              appearances=None)
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T12:00:00Z", "direction": "in", "chat_id": 1, "text": "Main"})
+    snap = _capture_room_view(tmp_path, 1)
+    (early,) = snap.room["lane2"]
+    assert not early["task"] and _read_back(tmp_path, 1, early["first"]) == []
+    level = mf.level_with(snap, mv.FULL_VIEW, ["F1:" + early["first"]])
+    line = next(line for line in mv.render_room(snap, level).splitlines() if "1 earlier task," in line)
+    assert "memory_read(" not in line and "holds none of these task rows" in line

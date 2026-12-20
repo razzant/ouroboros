@@ -199,6 +199,17 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in bounded.items()}} if entries else {})}
 
 
+def _pinned(selectors: List[Dict[str, Any]], entries: List[Entry], filed: Mapping[Any, Any]) -> set:
+    """The taken owner words a task selector next to another may have read at another copy: a record that kept no
+    task binding cannot tell which, so each is named by its copy. ``filed`` is ``first_copies``' memo of each key's rows,
+    so a key holding more rows than were taken is pinned, though they may be other texts at the same time."""
+    if len(selectors) < 2 or all(selector.get("task_ids") is None for selector in selectors):
+        return set()
+    here = Counter(chat_chain.row_slot(row) for row in {pos: row for _address, row, pos in entries}.values())
+    return {entry[0]["row_sha256"] for entry in entries if str(entry[1].get("direction") or "") == "in"
+            and len(filed.get(slot := chat_chain.row_slot(entry[1]), ())) > here[slot]}
+
+
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
     """The reply of a saved (or repeated) telling, from its committed record alone."""
     record = result.record or {}
@@ -280,8 +291,9 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     excluded.update({((name, ""), room): entries for name, rooms in left_rows.items() for room, entries in rooms.items()})
     spans = list(coverage.left_ranges(root, ((room, entry) for (room, _), copies in picked.items()
                                              for entry in copies.values()), excluded))
+    memo: Dict[str, dict] = {}  # ``first_copies``' reads of each key, kept for ``_pinned``
     first = chat_chain.first_copies(root, [*(entry for _room, entry in taken), *(
-        entry for _, _, entries in spans for entry in (entries[0], entries[-1]))])
+        entry for _, _, entries in spans for entry in (entries[0], entries[-1]))], memo)
     for (name, holder), room, entries in spans:
         left.setdefault(name, []).append(_span(room, entries, first, **({"holder": holder} if holder else {})))
     for room, note in notes:
@@ -399,7 +411,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         accept_reason=str(a.get("reason") or ""), host_stamp=host_stamp(root, tasks, rows=entries) if tasks else None,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
         scope=_scope(root, rooms_out, taken, held_records, bounded, first,
-                     {ref for (_room, ref), copies in picked.items() if len(copies) > 1}),
+                     {ref for (_room, ref), copies in picked.items() if len(copies) > 1}
+                     | _pinned(selectors, entries, memo.get("slots", {}))),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})

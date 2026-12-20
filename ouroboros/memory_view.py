@@ -693,8 +693,8 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
         parts.append(f"children {len(children)}" + (" (" + ", ".join(f"{name} {n}" for name, n in sorted(tally.items()))
                                                     + ")" if tally else ""))
     reader = stored_row_fields([entry for entry, _cls in group], names)
-    start, end = reader.get("reader_bounds") or reader["stored_bounds"]
-    parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')", f"{start}..{end}"]
+    span = "..".join(reader.get("reader_bounds") or reader["stored_bounds"]) if reader.get("reader") != "" else "none of these rows reads in this room"
+    parts += [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')", span]
     parts += [f"{name}: {chat_chain.format_address(entry[0])}" for entry, _cls in group
               if (name := _typed_fact(entry[1]))] + ([notes] if notes else [])
     head = f"[{group[0][0][1].get('ts') or 'time not recorded'}; host; task {root_id}] "
@@ -868,7 +868,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             facts["origin_gaps"] = sorted(origin_gaps)
     if spec.room_lanes and entries:
         facts["since"] = _minute(facts["facts"]["earliest"])  # the rows' first stored time, not the first row read
-        facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries, readers.of(room))
+        facts["lane1"], facts["lane2"] = readers.exact(*_lanes(root, entries, lineage, summaries, readers.of(room)))
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
         from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
@@ -924,7 +924,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         warm_lineage(lineage, ((meta, pos) for entries in source.values() for _address, meta, pos in entries))
     from ouroboros.memory_view_work import Readers, bind, gists
     summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
-    readers = Readers(store, root, by_room, sealed, ordered_seals)  # how every bound and newest row here reads back
+    readers = Readers(store, root, by_room, sealed, ordered_seals, gaps)  # how every bound and newest row here reads back
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps,
                           summaries=summaries, readers=readers) if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
@@ -1150,8 +1150,8 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
 
 
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
-    """A range line's price key: counts by kind and the stored endpoints with their timestamps."""
-    first, last = stored_row_extents(items)
+    """A range line's price key: counts by kind and the stored endpoints with their timestamps ("" where none reads)."""
+    first, last = stored_row_extents(items, gap=True)
     total = sum(int(item.get('occurrences', 1)) for item in items)
     hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
     return (total, sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
@@ -1160,12 +1160,12 @@ def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
     count, mine, reactions, hosts, first_ts, first, last_ts, last = rows_span(items)
-    return (f"{count} earlier rows, oldest first, by address ({mine} my replies, "
+    return (f"{count} earlier rows, oldest first{', by address' if first else ''} ({mine} my replies, "
             f"{count - mine - reactions - hosts} people's words{f', {reactions} reactions' if reactions else ''}"
-            f"{f', {hosts} host notices' if hosts else ''}), "
-            f"{_minute(first_ts)} → {_minute(last_ts)}; "
-            f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}'). "
-            "Verbatim rows within this range remain below in place.")
+            f"{f', {hosts} host notices' if hosts else ''}), {_minute(first_ts)} → {_minute(last_ts)}; "
+            + (f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}'). "
+               "Verbatim rows within this range remain below in place." if first else
+               "this room's read holds none of them, so no address reads them here."))
 
 
 def _story_line(items: List[Dict[str, Any]]) -> str:
@@ -1174,10 +1174,10 @@ def _story_line(items: List[Dict[str, Any]]) -> str:
 
 
 def _facts_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
-    """The earliest task lines of this room as one address line with their period (F1)."""
-    (first_ts, first), (last_ts, last) = stored_row_extents(items)
-    return (f"{len(items)} earlier task{'' if len(items) == 1 else 's'}, {_minute(first_ts or '?')} → "
-            f"{_minute(last_ts or '?')}: memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')")
+    (first_ts, first), (last_ts, last) = stored_row_extents(items, gap=True)  # earliest task facts (F1)
+    return (f"{len(items)} earlier task{'' if len(items) == 1 else 's'}, {_minute(first_ts or '?')} → {_minute(last_ts or '?')}: "
+            + (f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')" if first else
+               "this room's read holds none of these task rows."))
 
 
 def _with_gaps(facts: Dict[str, Any], gaps: Optional[Mapping[str, set]], room: str) -> Dict[str, Any]:
