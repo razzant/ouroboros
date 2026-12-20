@@ -12,7 +12,7 @@ import json
 from copy import deepcopy
 from urllib.parse import unquote
 
-from ouroboros.kimi_payg import K2_MODELS, is_kimi_payg_target, payg_k3
+from ouroboros.kimi_payg import K2_MODELS, K27_MODELS, is_kimi_payg_target, payg_k3
 
 PROFILE = "kimi-code"
 BASE_URL = "https://api.kimi.ai/coding/v1"
@@ -33,7 +33,8 @@ def is_kimi_profile(target: dict | None) -> bool:
 
 
 def uses_kimi_reasoning_echo(target: dict) -> bool:
-    return is_kimi_code(target) or payg_k3(target)
+    return is_kimi_code(target) or payg_k3(target) or (
+        is_kimi_payg_target(target) and target.get("resolved_model") in K27_MODELS)
 
 
 # https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-12-20, docs only).

@@ -148,7 +148,8 @@ def test_a_wait_card_rebinds_kimi_to_the_subscription_without_erasing_an_explici
 
 
 @pytest.mark.parametrize('asked, sent', [('none', 'low'), ('minimal', 'low'), ('low', 'low'), ('medium', 'high'),
-                                        ('high', 'high'), ('xhigh', 'max'), ('max', 'max'), ('ultra', 'max')])
+                                        ('high', 'high'), ('xhigh', 'max'), ('max', 'max'), ('ultra', 'max'),
+                                        ('bad-tier', 'max')])
 def test_effort_mapping(stub, asked, sent):
     server, _ = stub
     _, usage = chat(reasoning_effort=asked)

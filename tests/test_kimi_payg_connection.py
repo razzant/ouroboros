@@ -11,7 +11,7 @@ from ouroboros.gateway import models as provider_api
 from ouroboros.kimi_payg import BASE_URL, PROFILE
 from ouroboros.llm_routing import resolve_target
 from ouroboros.secret_masking import mask_settings_secret
-from tests._kimi_code_fixtures import BODY, ROW, ROUTE, Stub, chat, settings, stub  # noqa: F401
+from tests._kimi_code_fixtures import BODY, ROW, ROUTE, TOOLS, Stub, chat, settings, stub  # noqa: F401
 
 MODEL = "kimi-k3.1-pro"
 PAYG = {"kind": "openai-compatible", "name": "metered", "profile": PROFILE,
@@ -154,6 +154,25 @@ def test_same_route_generic_learned_drop_is_not_a_kimi_rule(both, monkeypatch):
     with pytest.raises(Exception, match='Unknown field reasoning_effort'):
         chat(route=PAYG_ROUTE, reasoning_effort='low')
     assert [body.get('reasoning_effort') for _, body in server.requests[3:]] == ['low']
+
+
+@pytest.mark.parametrize('model', ['kimi-k2.7-code', 'kimi-k2.7-code-highspeed'])
+def test_fixed_effort_still_preserves_k27_tool_reasoning_on_its_key(both, monkeypatch, model):
+    server, _ = both
+    route = PAYG_ROUTE.replace(MODEL, model)
+    server.exchange = True
+    server.body = {**BODY, 'model': model}
+    assert resolve_target(route, settings([PAYG]))['requires_reasoning_echo']
+    assert not resolve_target(PAYG_ROUTE.replace(MODEL, 'kimi-k2.6'), settings([PAYG])).get('requires_reasoning_echo')
+    first, _ = chat(route=route, tools=TOOLS)
+    messages = [{'role': 'user', 'content': 'hello'}, first,
+                {'role': 'tool', 'content': 'four', 'tool_call_id': 'call_fixture'}]
+    for token, echo in [(PAYG['api_key'], 'Read it first.'), ('replacement', '')]:
+        monkeypatch.setenv('OUROBOROS_CONNECTIONS', json.dumps([{**PAYG, 'api_key': token}]))
+        chat(route=route, messages=messages, tools=TOOLS)
+        request, body = server.requests[-1]
+        assert request.headers['authorization'] == f'Bearer {token}'
+        assert 'reasoning_effort' not in body and body['messages'][1]['reasoning_content'] == echo
 
 
 def test_platform_reasoning_stays_on_its_own_model_and_key(both):
