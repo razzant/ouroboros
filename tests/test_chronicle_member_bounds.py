@@ -826,6 +826,68 @@ def test_a_selector_naming_no_room_yields_a_copy_only_where_its_writers_room_may
     assert journal.log_path.read_bytes() == before
 
 
+@pytest.mark.parametrize('legacy', [False, True], ids=['new', 'legacy'])
+@pytest.mark.parametrize('related', [True, False], ids=['one-conversation', 'two-conversations'])
+def test_a_place_telling_distinguishes_a_room_range_from_a_conversation(tmp_path, monkeypatch, legacy, related):
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    def row(conversation, thread, minute, text):
+        transport = dict(provider='github', account_id='me', conversation_id=conversation, thread_id=thread,
+                         actor={'platform_actor_id': 'u7'})
+        room = presence_chat_id(conversation_key('github', 'me', conversation, thread))
+        return _row(minute, text, chat_id=room, source='presence:github', transport=transport)
+
+    conversation = 'repo.1' if related else 'repo.2'
+    opening, start, end = (row('repo.1', 'a', minute, text) for minute, text in (
+        (1, 'Opening in A.'), (4, 'Start of the room range.'), (6, 'End of the room range.')))
+    first = row(conversation, 'b', 2, 'One message with two stored occurrences.')
+    closing = row(conversation, 'b', 7, 'Separate closing.')
+    anchor = first if related else row(conversation, 'q', 3, 'Bound of the other conversation.')
+    rows = [opening, first, *([] if related else [anchor]), start, dict(first), end, closing]
+    store = _stored(tmp_path, *rows)
+    a, b = str(opening['chat_id']), str(first['chat_id'])
+    # The assigned Place label can name a room other than the writer's actual room.
+    writer = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=_WORK, current_chat_id=int(a),
+                         task_metadata={'focus': {'place_id': 'place01', 'room_chat_id': b}})
+    over = [{'from': _address(start), 'to': _address(end)}, {'to': _address(anchor), 'conversation': True},
+            {'room_id': b, 'from': _address(closing), 'to': _address(closing)}]
+    if not related:
+        over[1]['room_id'] = str(anchor['chat_id'])
+        over.append({'from': _address(opening), 'to': _address(opening)})
+    for pos, message in enumerate(rows):
+        if pos != len(rows) - 3:
+            _credit(writer, row=message)
+    if legacy:
+        publish = store.publish_telling
+
+        def without_pins(**kwargs):  # the earlier format kept the scope and its rows, not the chosen copies
+            for bounds in kwargs['scope']['rooms'].values():
+                bounds.pop('copies', None)
+            return publish(**kwargs)
+
+        from ouroboros.tools.chronicle_telling import write_telling
+
+        monkeypatch.setattr(store, 'publish_telling', without_pins)
+        saved = json.loads(write_telling(writer, tmp_path, store, _author('place'),
+                                         {'text': 'A retained Place telling.', 'room_id': a, 'over': over}))
+        assert saved['ok'], saved
+    else:
+        saved = _write(writer, 'telling', room_id=a, over=over)
+    record = store.get(saved['node_id'])
+    assert record['over']['scope']['stream_span'] == [0, len(rows) - 1], record['over']
+    before = store.log_path.read_bytes()
+    reader = _context(tmp_path, task='reader03', room=b)
+    listing = _memory_read(reader, node_id=saved['node_id'], members=True)
+    assert f'room:{b} 2 recorded, {1 if legacy else 2} found, {int(legacy)} missing' in listing, listing
+    read_positions = {pos for room, first_addr, last_addr in _ROW_ARGS.findall(listing)
+                      for _a, _row, pos in chat_chain.iter_room_rows(tmp_path, room, from_addr=first_addr, to_addr=last_addr)}
+    assert read_positions == set(range(len(rows))) - ({len(rows) - 3, 1} if legacy else {len(rows) - 3}), listing
+    copies = record['over']['scope']['rooms'][b].get('copies', {})
+    assert copies == ({} if legacy else {chat_chain.source_row_id(first): 1})
+    assert store.log_path.read_bytes() == before
+
+
 @pytest.mark.parametrize('who', ['own', 'unknown', 'foreign'])
 def test_a_task_selector_of_another_room_binds_no_owner_words_here(tmp_path, monkeypatch, who):
     """Owner words stored twice (positions 3 and 2), told by a task selector naming no room, then {to: early} in Main.

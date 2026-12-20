@@ -728,9 +728,9 @@ def _unseen(root: Path, entries: List[memory_inventory.Entry], matched: List[mem
 
 def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals: List[tuple], at: Mapping[int, int],
             read: Optional[Tuple[int, int]], present: set, unseen: set) -> Optional[memory_inventory.Entry]:
-    """The first selector that held a copy yielded it. An unknown historical task binding, or the first holder in the one room selectors naming
-    none read (``own`` False: unknown), makes a later choice of a different copy ambiguous; an unsettled read can still lack the original."""
-    sha, defaulted = copies[0][0]["row_sha256"], False  # defaulted: had that room been this one, a copy was yielded
+    """The first selector that held a copy yielded it. Unproved room selectors share the writer's default room;
+    a conversation can hold a copy even if those selectors could not. Different possible choices leave a gap."""
+    sha, room_taken = copies[0][0]["row_sha256"], False
     read, below, deferred, task_copies = read if sha in unseen else None, sha not in present, [], set()
     for (_low, _high, conversation, tasks, own), (low, high, first, last) in zip(asked, intervals):
         inside = [entry for entry in copies if low <= at[entry[2]] <= high and (tasks is None or _holds(tasks, entry[1]) is not False)]
@@ -745,9 +745,9 @@ def _choose(copies: List[memory_inventory.Entry], asked: List[tuple], intervals:
         task_holds = True if tasks is None else _holds(tasks, take[1])
         if own and task_holds:
             return sure if not task_copies or task_copies == {take[2]} else None
-        if task_holds is None if own else not defaulted:
+        if task_holds is None if own else conversation or not room_taken:
             task_copies.update(entry[2] for entry in (inside if sure is None else (take,)))
-        defaulted = defaulted or not own and task_holds is True and sure is not None
+        room_taken = room_taken or not (own or conversation) and task_holds is True and sure is not None
         deferred.append(sure)
     return deferred[0] if deferred and len(task_copies) <= 1 else None
 

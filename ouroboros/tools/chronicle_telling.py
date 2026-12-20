@@ -200,13 +200,14 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
 
 
 def _pinned(selectors: List[Dict[str, Any]], entries: List[Entry], filed: Mapping[Any, Any]) -> set:
-    """The taken owner words a task selector next to another may have read at another copy: a record that kept no
-    task binding cannot tell which, so each is named by its copy. ``filed`` is ``first_copies``' memo of each key's rows,
-    so a key holding more rows than were taken is pinned, though they may be other texts at the same time."""
-    if len(selectors) < 2 or all(selector.get("task_ids") is None for selector in selectors):
+    """Name a selected copy when a mixed request's historical scope may not decide it. Conversation selectors can
+    cover several rooms; a task can hold owner words through a binding. Reuse ``first_copies``' slots: an extra row
+    can be a rival copy, or another text at the same time."""
+    conversations = any(selector.get("conversation") for selector in selectors)
+    if len(selectors) < 2 or not conversations and all(selector.get("task_ids") is None for selector in selectors):
         return set()
     here = Counter(chat_chain.row_slot(row) for row in {pos: row for _address, row, pos in entries}.values())
-    return {entry[0]["row_sha256"] for entry in entries if str(entry[1].get("direction") or "") == "in"
+    return {entry[0]["row_sha256"] for entry in entries if (conversations or entry[1].get("direction") == "in")
             and len(filed.get(slot := chat_chain.row_slot(entry[1]), ())) > here[slot]}
 
 
