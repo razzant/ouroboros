@@ -246,14 +246,10 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
 // Outcome knowledge and finalization are shared by the census presenter and
 // the full-card adapter. Neither copy infers outcome from its rendered phase.
 export function censusTaskFacts(activity, detail = null) {
-    const facts = { ...detail, ...activity };
-    const observedFinalizing = activity?.phase === 'finalizing';
-    const summary = taskTerminalSummary({ ...facts, ...(observedFinalizing ? { task_phase: 'finalizing' } : {}) });
-    // Positive finalizing supplies an open checkpoint for this display read.
-    // The existing predicate still owns exceptions such as immediate Cancelled.
-    const ended = isTerminalTaskDetail(observedFinalizing
-        ? { ...facts, root_phase_checkpoint: { post_task_synthesis: 'running' } } : facts);
-    const finalizing = observedFinalizing || Boolean(!summary.terminal && summary.observedOutcome
+    const facts = { ...detail, ...activity, ...(activity?.phase === 'finalizing' ? { task_phase: 'finalizing' } : {}) };
+    const summary = taskTerminalSummary(facts);
+    const ended = isTerminalTaskDetail(facts);
+    const finalizing = facts.task_phase === 'finalizing' || Boolean(!summary.terminal && summary.observedOutcome
         && facts.root_phase_checkpoint?.post_task_synthesis);
     return { outcome: summary.observedOutcome || (ended ? summary.phase : ''), ended, finalizing,
         ...(typeof facts.quiet_effective === 'boolean' ? { quietEffective: facts.quiet_effective } : {}) };

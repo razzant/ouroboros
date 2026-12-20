@@ -50,7 +50,7 @@ from ouroboros.agent_startup_checks import (
 )
 from ouroboros.agent_task_pipeline import build_review_context, emit_task_results
 from ouroboros.task_finalization import (
-    TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields,
+    TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, schedule_report_run, terminal_result_fields, unregistered_exception_answer,
 )
 from ouroboros.host_notice import fields as host_notice_fields, fixed_source, phrase
 from ouroboros.terminal_time import source_task_attempt
@@ -112,7 +112,7 @@ def _worker_immediate_stop(error: BaseException, waiter: Any) -> bool:
 
 
 def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, drive_logs: pathlib.Path,
-                             *, keep_terminal: bool = False):
+                             *, keep_terminal: bool = False, answer_delivery: dict | None = None):
     """Project captured loop evidence, or its explicit absence, without recovery.
 
     A failed cold-source read is never permission to read unverified checkpoint
@@ -129,6 +129,7 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     }
     usage.update(execution_status="infra_failed", reason_code="task_exception",
                  terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE, host_notice_row=exception_notice(exc))
+    usage.update(answer_delivery or {})
     text = usage["host_notice_row"]["record"]  # its row says the phrase with the error behind Details
     log.error("Task %s failed with an unexpected exception", task.get("id"), exc_info=exc)
     append_jsonl(drive_logs / "events.jsonl", {
@@ -1256,7 +1257,8 @@ class OuroborosAgent:
                         # Empty events leave its queue slot/project owned until
                         # supervisor cancellation kills and settles this task.
                         return []
-                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs)
+                    text, usage, llm_trace = _task_exception_terminal(self.env, task, e, drive_logs,
+                        answer_delivery=unregistered_exception_answer(task, None, will_enqueue=self._event_queue is not None))
                     try:
                         from ouroboros.task_continuation import capture_review_continuation_from_state
                         capture_review_continuation_from_state(

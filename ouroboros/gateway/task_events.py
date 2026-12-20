@@ -27,6 +27,13 @@ request with a checkpoint and no ``task_result``; a result follows only a pass
 that reached every source's pinned end. The client resumes with that cursor.
 Legacy replay filters each file as it parses it, holding matches rather than the
 whole chain's records.
+
+Following a terminal result reads through the observed progress prefix before
+emitting completion. Bounded requests resume while a physical predecessor is
+still owned, including when its write temporarily excludes dialogue reads.
+On one legacy connection, a merge keeps newly observed dialogue coordinates
+even below the last emitted rank. Integer cursors cannot identify retroactive
+insertions that were already present when a new connection began.
 """
 
 from __future__ import annotations
@@ -38,6 +45,9 @@ import json
 import os
 import pathlib
 import time
+from contextlib import contextmanager
+from itertools import chain
+from multiprocessing.managers import RemoteError
 from typing import Any, Dict, List, Optional, Tuple
 
 from starlette.requests import Request
@@ -46,13 +56,14 @@ from starlette.responses import JSONResponse, StreamingResponse
 from ouroboros import dialogue_store as ds
 from ouroboros.dialogue_import import coverage as dialogue_coverage, pending_segments
 from ouroboros.dialogue_positions import ordinals_of, skipped_between
+from ouroboros.dialogue_retry import DialogueRoot, dialogue_root
 from ouroboros.gateway._helpers import coerce_int, request_drive_root, run_sync_to_completion
 from ouroboros.gateway.logs import replica_key
 from ouroboros.headless import ARTIFACT_STATUS_FINALIZING, ARTIFACT_STATUS_PENDING
 from ouroboros.outcomes import public_task_result
 from ouroboros.task_results import load_task_result, validate_task_id
 from ouroboros.task_status import FINAL_STATUSES
-from ouroboros.store import StoreError
+from ouroboros.store import StoreBusy, StoreError, busy
 from ouroboros.task_store import task_facts
 from ouroboros.gateway.contracts import TaskEventsRequest
 from ouroboros.gateway.schema import validate_ingress
@@ -90,6 +101,19 @@ _TASK_COLUMNS = ("task_id", "parent_task_id", "root_task_id", "subagent_task_id"
 # The longest a v2 pass reads without a frame, and the least read budget of one request: well
 # inside the CLI's 40 s socket timeout, so a scan of unrelated rows never reads as a dead server.
 _PASS_SLICE_SEC = 10.0
+_FOLLOW_POLL_SEC = 0.5
+_PROGRESS_POLL_SEC = 0.05
+
+
+class _ProgressReadPending(RuntimeError):
+    """A following read could not acquire dialogue during an observed progress write."""
+
+
+def _terminal_row(event: Dict[str, Any]) -> bool:
+    if str(event.get("type") or "") != "task_result":
+        return False
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    return str(data.get("status") or "").lower() in FINAL_STATUSES
 
 
 async def api_task_events(request: Request) -> StreamingResponse:
@@ -111,76 +135,55 @@ async def api_task_events(request: Request) -> StreamingResponse:
         return StreamingResponse(_missing(), media_type="text/event-stream", status_code=404)
 
     async def _legacy_events():
-        # Initial replay = one full archive-aware merge (identical to a fresh
-        # iter_task_events call, so the client's cross-reconnect `cursor` keeps
-        # addressing the same positions — the CLI contract, ouroboros/cli.py
-        # _watch_task). The follow phase then reads only bytes APPENDED to each
-        # discovered log per tick; new rows are emitted incrementally with
-        # monotonic in-stream seq only while they all sort strictly after the
-        # emitted tail, otherwise one full re-merge resumes emission from the
-        # cursor (at-least-once across those boundaries — pre-existing property,
-        # disclosed in ARCHITECTURE.md).
+        # Replay ranks are snapshot-relative; appended dialogue seen on this
+        # connection has physical proof even if its timestamp sorts earlier.
         nonlocal cursor
-        deadline = time.time() + wait_sec
+        deadline = time.monotonic() + wait_sec
         follower = _TaskEventFollower(drive_root, task_id)
-        emitted_final = False
         tail_key = None
         need_full = True
         while True:
-            refreshed = False
-            advanced = False
-            if need_full:
-                rows = await asyncio.to_thread(follower.full_merge)
-                pending = [row for row in rows if int(row.get("seq") or 0) > cursor]
-                if rows:
-                    tail_key = _event_sort_key(rows[-1])
+            # Keep the last consumed cut, not the poll's updated positions:
+            # another row can commit after the poll pins EOF and before re-merge.
+            dialogue_cut = follower.dialogue_cut()
+            previous_ids = follower.task_filter_ids
+            rows, advanced = ([], False) if need_full else await asyncio.to_thread(follower.poll, following=wait_sec > 0)
+            interleaved = tail_key is not None and any(
+                row["source"] not in _DIALOGUE_SOURCES and _event_sort_key(row) <= tail_key for row in rows)
+            replay = need_full or interleaved or follower.filter_grew
+            if replay:
+                rows = await asyncio.to_thread(follower.full_merge, following=wait_sec > 0)
                 need_full = False
-                refreshed = True  # full_merge reloaded the result projection
+                pending = [row for row in rows
+                           if follower.after_legacy_cut(row, cursor, dialogue_cut, previous_ids)]
             else:
-                new_rows, advanced = await asyncio.to_thread(follower.poll)
-                interleaved = bool(new_rows) and tail_key is not None and _event_sort_key(new_rows[0]) <= tail_key
-                if interleaved or follower.filter_grew:
-                    # New rows interleave with already-emitted history, or a new
-                    # child id joined the lineage filter (rows matching only via
-                    # subagent_task_id may sit in already-consumed bytes): ONE
-                    # full re-merge, resume emission from the cursor.
-                    rows = await asyncio.to_thread(follower.full_merge)
-                    pending = [row for row in rows if int(row.get("seq") or 0) > cursor]
-                    if rows:
-                        tail_key = _event_sort_key(rows[-1])
-                    refreshed = True
-                else:
-                    pending = []
-                    for row in new_rows:
-                        row["seq"] = cursor + len(pending) + 1
-                        pending.append(row)
-                    if pending:
-                        tail_key = _event_sort_key(pending[-1])
+                pending = rows
+            if rows:
+                tail_key = max(tail_key or (), _event_sort_key(rows[-1]))
             for notice in follower.take_notices():
-                # A read diagnostic is not a legacy history row/rank.
                 yield _sse({**notice, "seq": cursor}, event_id=cursor)
-            for event in pending:
-                cursor = int(event.get("seq") or cursor)
-                if str(event.get("type") or "") == "task_result":
-                    data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                    if str(data.get("status") or "").lower() in FINAL_STATUSES:
-                        if not emitted_final:
-                            # ONE materializing read at terminal emission (P2
-                            # review, fix 5): the merged rows are status/cost
-                            # projections, but watching a task to completion
-                            # must still deliver the artifact-bearing terminal
-                            # payload (and run its read-repair rebase) exactly
-                            # once per stream.
-                            full = await run_sync_to_completion(
-                                _tasks_namespace().load_effective_task_result, drive_root, task_id
-                            )
-                            if full:
-                                event["data"] = public_task_result(full)
-                        emitted_final = True
-                yield _sse(event, event_id=cursor)
+            emitted_final = False
+            for index, event in enumerate(pending):
+                event.pop("_dialogue_seq", None)
+                if _terminal_row(event):
+                    if wait_sec or emitted_final:
+                        continue  # a follower sends completion only after catching up the prefix
+                    event["data"] = await follower.materialized_result() or event["data"]
+                    emitted_final = True
+                advance = max(cursor + 1, event.get("seq", 0))
+                if replay:
+                    # An observed backdated row can sit inside the consumed rank.
+                    # Emit it even if no new rank is available before the next
+                    # unread frame (or the end of the merge).
+                    next_rank = pending[index + 1]["seq"] if index + 1 < len(pending) else len(rows) + 1
+                    advance = min(advance, next_rank - 1)
+                cursor = max(cursor, advance)
+                yield _sse({**event, "seq": cursor}, event_id=cursor)
+            if emitted_final:
+                break
             # Recompute the terminal projection only when something moved: log
             # offsets advanced, new roots joined, or the queue snapshot changed.
-            if not refreshed and (advanced or follower.queue_snapshot_changed()):
+            if not replay and (advanced or follower.queue_snapshot_changed()):
                 suppress_before = follower.suppress_task_done
                 await asyncio.to_thread(follower.refresh_result)
                 if follower.suppress_task_done != suppress_before:
@@ -189,34 +192,39 @@ async def api_task_events(request: Request) -> StreamingResponse:
                     need_full = True
                     continue
             if follower.result_is_final():
-                if not emitted_final:
-                    result = public_task_result(
-                        await run_sync_to_completion(
-                            _tasks_namespace().load_effective_task_result, drive_root, task_id,
-                        )
-                    )
-                    if result:
-                        final_event = {
-                            "source": "task_result",
-                            "line": 0,
-                            "ts": str(result.get("ts") or ""),
-                            "type": "task_result",
-                            "task_id": task_id,
-                            "data": result,
-                            "seq": cursor + 1,
-                        }
-                        cursor = int(final_event["seq"])
-                        yield _sse(final_event, event_id=cursor)
+                if wait_sec > 0:
+                    if not replay:
+                        await asyncio.to_thread(follower.capture_progress_cut)
+                    if await follower.wait_for_progress(deadline):
+                        yield ": heartbeat\n\n"
+                        break
+                    dialogue, _ = await asyncio.to_thread(follower._read_chains, dialogue_only=True, following=True)
+                    for notice in follower.take_notices():
+                        yield _sse({**notice, "seq": cursor}, event_id=cursor)
+                    # Apply the integer cursor only to the replay, never to a
+                    # physically new row captured after its pinned bounds.
+                    for row in dialogue:
+                        row.pop("_dialogue_seq", None)
+                        cursor += 1
+                        yield _sse({**row, "seq": cursor}, event_id=cursor)
+                result = await follower.materialized_result()
+                if result:
+                    cursor += 1
+                    yield _sse({"source": "task_result", "line": 0, "ts": str(result.get("ts") or ""),
+                                "type": "task_result", "task_id": task_id, "data": result, "seq": cursor},
+                               event_id=cursor)
                 break
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 yield ": heartbeat\n\n"
                 break
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(_FOLLOW_POLL_SEC)
 
     async def _stream():
         try:
             async for frame in _legacy_events():
                 yield frame
+        except _ProgressReadPending:
+            yield ": heartbeat\n\n"  # no new rank; the CLI resumes from its last event
         except (OSError, ValueError, StoreError) as exc:
             yield _sse({"type": "error", "task_id": task_id, "seq": cursor + 1,
                         "error": str(exc), "reason": "history_unavailable"}, event_id=cursor + 1)
@@ -231,6 +239,12 @@ _ROTATED_LOG_PREFIXES = {source: source for source, _parts in _LOG_SOURCES}
 
 def _event_sort_key(item: Dict[str, Any]) -> tuple:
     return (str(item.get("ts") or ""), str(item.get("source") or ""), int(item.get("line") or 0))
+
+
+def _rank_replay(rows: List[Dict[str, Any]]) -> None:
+    rows.sort(key=_event_sort_key)
+    for rank, row in enumerate(rows, 1):
+        row["seq"] = rank
 
 
 def _compact_ts_stamp(ts: str) -> str:
@@ -298,7 +312,7 @@ class _TaskEventFollower:
     def __init__(self, drive_root: pathlib.Path, task_id: str) -> None:
         self.drive_root = pathlib.Path(drive_root)
         self.task_id = task_id
-        self.task_filter_ids = {task_id}
+        self.task_filter_ids = frozenset({task_id})
         self.roots: List[pathlib.Path] = []
         self.logs: Dict[tuple, Dict[str, Any]] = {}
         self.result: Dict[str, Any] = {}
@@ -320,6 +334,12 @@ class _TaskEventFollower:
         # describe finalization and must never hide earlier task history.
         raw = load_task_result(self.drive_root, task_id) or {}
         self._created_floor = _compact_ts_stamp(str(raw.get("created_at") or ""))
+        self._progress_roots: frozenset[DialogueRoot] = frozenset()
+        self._progress_keys: frozenset[str] = frozenset()
+        self._progress_queue = None
+        self._bus_cut = 0
+        self._retry_cut: int | None = None
+        self._progress_gap = False
 
     def refresh_result(self) -> None:
         self.result = _tasks_namespace().load_effective_task_result(
@@ -331,6 +351,66 @@ class _TaskEventFollower:
 
     def result_is_final(self) -> bool:
         return str(self.result.get("status") or "").lower() in FINAL_STATUSES
+
+    def capture_progress_cut(self) -> None:
+        """Attach to this serving process's existing bus, never start a Manager for a read."""
+        from supervisor.workers import EventBusLost, get_event_q
+
+        # Resolve once in the read thread; polling compares keys without touching a path.
+        self._progress_roots = frozenset(dialogue_root(root) for root in self.roots)
+        self._progress_keys = frozenset(root.key for root in self._progress_roots)
+        self._progress_queue, self._retry_cut = None, None
+        try:
+            bus = get_event_q(create=False)
+        except EventBusLost:
+            self._progress_gap = True
+            return
+        except RuntimeError:  # boot without an attached bus, or its shutdown
+            return
+        if observe := getattr(bus, "pending_progress_cut", None):
+            try:
+                self._bus_cut, pending = observe(self.task_filter_ids)
+            except (OSError, EOFError, RemoteError):
+                self._progress_gap = True
+            else:
+                self._progress_queue = observe if pending else None
+
+    def _progress_pending(self, *, physical_only: bool = False) -> bool:
+        from ouroboros.dialogue_retry import pending_across
+        from supervisor.progress_writer import physical_pending_for
+
+        ids = self.task_filter_ids
+        if self._progress_queue is not None:
+            try:
+                if self._progress_queue(ids, self._bus_cut)[1]:
+                    return True
+            except (OSError, EOFError, RemoteError):
+                self._progress_gap = True
+            self._progress_queue = None  # an observed empty prefix cannot be taken or restored again
+        if self._retry_cut is None and any(physical_pending_for(root, ids) for root in self._progress_roots):
+            return True
+        # Transfer to retry precedes retirement of the slot/batch. Freeze the
+        # retry prefix after that transfer; inspect the shared buffer once.
+        ticket = pending_across(self._progress_keys, ids, through=self._retry_cut, in_flight_only=physical_only)
+        if self._retry_cut is None and not physical_only:
+            self._retry_cut = ticket
+        return bool(ticket)
+
+    async def wait_for_progress(self, deadline: float) -> bool:
+        """Return True at expiry only while a live predecessor can still finish."""
+        while time.monotonic() < deadline:
+            if not await asyncio.to_thread(self._progress_pending):
+                return False
+            if (remaining := deadline - time.monotonic()) > 0:
+                # Only the in-memory retry prefix remains once its cut is pinned.
+                # Do not rescan that buffer at the live bus/slot cadence.
+                poll = _PROGRESS_POLL_SEC if self._retry_cut is None else _FOLLOW_POLL_SEC
+                await asyncio.sleep(min(remaining, poll))
+        return await asyncio.to_thread(self._progress_pending, physical_only=True)
+
+    async def materialized_result(self) -> Dict[str, Any]:
+        return public_task_result(await run_sync_to_completion(
+            _tasks_namespace().load_effective_task_result, self.drive_root, self.task_id))
 
     def queue_snapshot_changed(self) -> bool:
         try:
@@ -364,18 +444,18 @@ class _TaskEventFollower:
                     "data": {"store_unavailable": True}}
             self._lineage_unavailable = True
             if self._lineage_proof is not None:
-                ids, roots = set(self._lineage_proof[0]), list(self._lineage_proof[1])
+                ids, roots = self._lineage_proof[0], list(self._lineage_proof[1])
             else:
-                ids, roots = {self.task_id}, sorted(set(candidates), key=str)
+                ids, roots = frozenset({self.task_id}), sorted(set(candidates), key=str)
         else:
             if self._lineage_unavailable:
                 self._lineage_notice = None
             self._lineage_unavailable = False
             bindings = {child_id: row["child_drive_root"] or row["headless_child_drive_root"] for child_id, row in facts.items()}
-            ids = {self.task_id, *bindings}
+            ids = frozenset({self.task_id, *bindings})
             candidates.extend(pathlib.Path(child_root) for child_root in bindings.values() if child_root)
             roots = sorted(set(candidates), key=str)
-            self._lineage_proof = (frozenset(ids), tuple(roots))
+            self._lineage_proof = (ids, tuple(roots))
         changed = ids != self.task_filter_ids or roots != self.roots
         self.filter_grew = self.filter_grew or changed
         self.task_filter_ids, self.roots = ids, roots
@@ -389,6 +469,16 @@ class _TaskEventFollower:
             self.logs[key] = state
         return state
 
+    def dialogue_cut(self) -> dict[tuple, int]:
+        return {key: state["after"] for key, state in self.logs.items() if key[1] in _DIALOGUE_SOURCES}
+
+    def after_legacy_cut(self, row: dict, rank: int, cut: dict[tuple, int], previous_ids: frozenset[str]) -> bool:
+        if cut and "_dialogue_seq" in row:
+            # A newly discovered lineage can also make older stored rows visible.
+            return (row["_dialogue_seq"] > cut.get((row["root"], row["source"]), -1)
+                    or not self._matches(row["data"], task_ids=previous_ids))
+        return row["seq"] > rank
+
     def take_notices(self) -> List[dict]:
         """The read diagnostics raised since the last take: the lineage gap, then each dialogue
         stream whose archive import is incomplete for a root (once per root and source)."""
@@ -396,6 +486,10 @@ class _TaskEventFollower:
         self._lineage_notice = None
         notices.extend(self._import_notices.values())
         self._import_notices = {}
+        if self._progress_gap:
+            notices.append({"type": "history_gap", "source": "progress", "task_id": self.task_id,
+                            "reason": "progress_observation_unavailable"})
+            self._progress_gap = False
         return notices
 
     def _note_import(self, root: pathlib.Path, source: str) -> None:
@@ -413,7 +507,8 @@ class _TaskEventFollower:
                 "reason": "segment_unimportable" if facts["mismatch"] and not facts["pending"] else "still_importing",
                 "data": {"pending": facts["pending"], "mismatch": facts["mismatch"]}}
 
-    def _read_dialogue_delta(self, root: pathlib.Path, source: str) -> List[Tuple[Dict[str, Any], Optional[int]]]:
+    def _read_dialogue_delta(self, root: pathlib.Path, source: str,
+                             before: int | None) -> List[Tuple[Dict[str, Any], Optional[int], int]]:
         """The task tree's rows stored in one dialogue stream after the recorded coordinate, with
         each row's ``line`` (its durable ordinal + 1; None while the archive import has not settled
         the counts, which ``_note_import`` discloses). Indexed probes, one statement per column, paged."""
@@ -421,7 +516,8 @@ class _TaskEventFollower:
         rows: List[ds.Row] = []
         after = int(state["after"])
         while True:
-            page = ds.task_rows(root, self.task_filter_ids, stream=source, after=after, limit=_DIALOGUE_BATCH)
+            page = ds.task_rows(root, self.task_filter_ids, stream=source, after=after, before=before,
+                                limit=_DIALOGUE_BATCH)
             rows.extend(page)
             if len(page) < _DIALOGUE_BATCH:
                 break
@@ -433,10 +529,11 @@ class _TaskEventFollower:
             ordinals = ordinals_of(root, source, [row.seq for row in rows]) if rows else {}
         except StoreError:  # the counts below the cutover are not settled: no number is better than a guess
             ordinals = {}
-        return [(row.row, ordinals[row.seq].ordinal + 1 if row.seq in ordinals else None)
+        return [(row.row, ordinals[row.seq].ordinal + 1 if row.seq in ordinals else None, row.seq)
                 for row in ds.whole_rows(root, rows)]
 
-    def _read_chain_rows(self, root: pathlib.Path, source: str, parts: tuple) -> Tuple[List[Dict[str, Any]], bool]:
+    def _read_chain_rows(self, root: pathlib.Path, source: str, parts: tuple,
+                         before: int | None = None) -> Tuple[List[Dict[str, Any]], bool]:
         """The lineage's rows appended to one (root, source) chain since the recorded state, and
         whether anything was consumed: a dialogue stream's rows after the recorded coordinate (with
         their lines), or a file chain's bytes, filtered file by file as each is parsed so a replay
@@ -445,8 +542,10 @@ class _TaskEventFollower:
         Fresh state (a late-discovered log) naturally degenerates to reading the
         whole chain: every archive is "new" and the live offset is 0."""
         if source in _DIALOGUE_SOURCES:
-            entries = self._read_dialogue_delta(root, source)
-            return self._entries_to_rows(root, source, entries), bool(entries)
+            following = before is not None
+            with self._dialogue_read(root, following):
+                entries = self._read_dialogue_delta(root, source, before)
+            return self._entries_to_rows(root, source, entries, coordinates=following), bool(entries)
         state = self._log_state(root, source)
         live = root.joinpath(*parts)
         prefix = _ROTATED_LOG_PREFIXES.get(source)
@@ -512,31 +611,25 @@ class _TaskEventFollower:
         rows.extend(self._entries_to_rows(root, source, got))
         return rows, consumed or bool(got)
 
-    def _entries_to_rows(self, root: pathlib.Path, source: str, entries: List[Any]) -> List[Dict[str, Any]]:
+    def _entries_to_rows(self, root: pathlib.Path, source: str, entries: List[Any], *,
+                         coordinates: bool = False) -> List[Dict[str, Any]]:
         """Events for the entries that match the lineage filter: a file chain's entries are
         numbered as they are consumed; a dialogue row carries its own ``line`` (or none)."""
         state = self._log_state(root, source)
         rows: List[Dict[str, Any]] = []
         for item in entries:
             if source in _DIALOGUE_SOURCES:
-                entry, line = item
+                entry, line, coordinate = item
             else:
                 state["lines"] += 1
-                entry, line = item, state["lines"]
-            entry_task = str(entry.get("task_id") or "")
-            entry_subagent = str(entry.get("subagent_task_id") or "")
-            entry_parent = str(entry.get("parent_task_id") or "")
-            entry_root = str(entry.get("root_task_id") or "")
-            if (
-                entry_task not in self.task_filter_ids
-                and entry_subagent not in self.task_filter_ids
-                and entry_parent != self.task_id
-                and entry_root != self.task_id
-            ):
+                entry, line, coordinate = item, state["lines"], None
+            if not self._matches(entry):
                 continue
             event = _event_from_log_entry(source, line or 0, entry, root)
             if line is None:
                 event.pop("line")  # unknown while the archive import settles the counts (disclosed once)
+            if coordinates:
+                event["_dialogue_seq"] = coordinate  # private to the following legacy merge
             if self.suppress_task_done and event.get("type") == "task_done":
                 continue
             if (key := replica_key(entry)) is not None:
@@ -546,21 +639,27 @@ class _TaskEventFollower:
             rows.append(event)
         return rows
 
-    def full_merge(self) -> List[Dict[str, Any]]:
+    def _matches(self, entry: dict, *, task_ids: frozenset[str] | None = None) -> bool:
+        ids = self.task_filter_ids if task_ids is None else task_ids
+        return (str(entry.get("task_id") or "") in ids
+                or str(entry.get("subagent_task_id") or "") in ids
+                or str(entry.get("parent_task_id") or "") == self.task_id
+                or str(entry.get("root_task_id") or "") == self.task_id)
+
+    def full_merge(self, *, following: bool = False) -> List[Dict[str, Any]]:
         """Full archive-aware merge; rebuilds ALL follow state from scratch."""
         self.logs = {}
         self.roots = []
         self.replicas = set()
-        self.task_filter_ids = {self.task_id}
+        self.task_filter_ids = frozenset({self.task_id})
         # The process-local stat memo survives a connection/replay rebuild.
         # A replay rebuilds log positions, not the live follower's prior proof.
         self.refresh_result()
         self.queue_snapshot_changed()
         self._discover_roots()
-        rows: List[Dict[str, Any]] = []
-        for root in self.roots:
-            for source, parts in _LOG_SOURCES:
-                rows.extend(self._read_chain_rows(root, source, parts)[0])
+        if following and self.result_is_final():
+            self.capture_progress_cut()
+        rows, _ = self._read_chains(following=following)
         if self.result:
             rows.append({
                 "source": "task_result",
@@ -570,23 +669,66 @@ class _TaskEventFollower:
                 "task_id": self.task_id,
                 "data": public_task_result(self.result),
             })
-        rows.sort(key=_event_sort_key)
-        for idx, row in enumerate(rows, 1):
-            row["seq"] = idx
+        _rank_replay(rows)
         self.filter_grew = False  # the merge above read every consumed byte anew
         return rows
 
-    def poll(self) -> tuple[List[Dict[str, Any]], bool]:
+    def poll(self, *, following: bool = False) -> tuple[List[Dict[str, Any]], bool]:
         """One follow tick: (new rows sorted by (ts, source, line), advanced?)."""
-        advanced = self._discover_roots()
-        rows: List[Dict[str, Any]] = []
-        for root in list(self.roots):
-            for source, parts in _LOG_SOURCES:
-                got, consumed = self._read_chain_rows(root, source, parts)
-                advanced = advanced or consumed
-                rows.extend(got)
+        changed = self._discover_roots()
+        rows, advanced = self._read_chains(following=following)
         rows.sort(key=_event_sort_key)
-        return rows, advanced
+        return rows, advanced or changed
+
+    @contextmanager
+    def _dialogue_read(self, root: pathlib.Path, following: bool):
+        try:
+            yield
+        except StoreBusy as exc:
+            # Enforced rollback journals can exclude readers through SQLite
+            # itself. A generic StoreBusy or a body/commit failure is not proof.
+            # Check physical ownership, not a queued offer or idle retry debt.
+            if (following and exc.reason == "contention" and getattr(exc, "store_phase", None) == "acquire"
+                    and (exc.lock_name == ds.LOCK_NAME
+                         or (exc.lock_name is None and busy(exc.__cause__, exact=True)))):
+                from ouroboros.dialogue_retry import pending_across
+                from supervisor.progress_writer import physical_pending_for
+
+                bound = dialogue_root(root)
+                ids = self.task_filter_ids
+                if (physical_pending_for(bound, ids)
+                        or pending_across(frozenset({bound.key}), ids, in_flight_only=True)):
+                    raise _ProgressReadPending from exc
+            raise
+
+    def _following_end(self, root: pathlib.Path, source: str) -> int:
+        with self._dialogue_read(root, True):
+            return ds.stream_end(root, source)
+
+    def _chat_bounds(self, following: bool) -> dict[pathlib.Path, int]:
+        # A newly committed chat answer must not enter a pass whose earlier
+        # progress read has already pinned its end, including across roots.
+        return {root: self._following_end(root, "chat") for root in self.roots} if following else {}
+
+    def _read_chains(self, *, dialogue_only: bool = False, following: bool = False) -> tuple[List[Dict[str, Any]], bool]:
+        rows, consumed = [], False
+        chat_bounds = self._chat_bounds(following)
+        for root, sources in self._scan_order(following):
+            for source, parts in sources:
+                if not dialogue_only or source in _DIALOGUE_SOURCES:
+                    end = chat_bounds.get(root) if source == "chat" else (
+                        self._following_end(root, source) if following and source == "progress" else None)
+                    batch, advanced = self._read_chain_rows(root, source, parts, end)
+                    rows.extend(batch)
+                    consumed |= advanced
+        return rows, consumed
+
+    def _scan_order(self, following: bool):
+        if not following:
+            return ((root, _LOG_SOURCES) for root in self.roots)
+        files = tuple(item for item in _LOG_SOURCES if item[0] not in _DIALOGUE_SOURCES)
+        return chain(((root, (item,)) for item in _LOG_SOURCES if item[0] in _DIALOGUE_SOURCES for root in self.roots),
+                     ((root, files) for root in self.roots))
 
 
 def _cursor_input(value: Any) -> Dict[str, Any]:
@@ -616,10 +758,11 @@ class _TaskEventCursorFollower(_TaskEventFollower):
     cannot be detected by this offset protocol and is outside its guarantee.
     """
 
-    def __init__(self, drive_root: pathlib.Path, task_id: str, cursor: dict) -> None:
+    def __init__(self, drive_root: pathlib.Path, task_id: str, cursor: dict, *, following: bool = False) -> None:
         super().__init__(drive_root, task_id)
         self.seq = cursor["seq"]
         self.view = cursor["view"]
+        self.following = following
         self.positions = {root: dict(sources) for root, sources in cursor["positions"].items()}
         # The current pass's read budget (a ``time.monotonic`` instant; None reads each pass whole,
         # without slice checkpoints), whether the last pass reached every source's pinned end before
@@ -638,6 +781,9 @@ class _TaskEventCursorFollower(_TaskEventFollower):
         self._last_frame = time.monotonic()  # every envelope becomes one frame of the stream
         return {**event, "seq": self.seq, "event_id": identity, "cursor": self.checkpoint()}
 
+    def checkpoint_event(self) -> dict:
+        return self.envelope({"type": "cursor_checkpoint", "task_id": self.task_id}, delivery=False)
+
     def _slice_frame(self) -> Optional[dict]:
         """At a fully processed row boundary of a budgeted pass: the checkpoint owed after a slice
         without a frame, or the one that ends the pass because its budget is spent, which turns
@@ -649,7 +795,7 @@ class _TaskEventCursorFollower(_TaskEventFollower):
             self.pass_complete = False
         elif now - self._last_frame < _PASS_SLICE_SEC:
             return None
-        return self.envelope({"type": "cursor_checkpoint", "task_id": self.task_id}, delivery=False)
+        return self.checkpoint_event()
 
     def refresh_view(self) -> Optional[dict]:
         self.refresh_result()
@@ -671,7 +817,7 @@ class _TaskEventCursorFollower(_TaskEventFollower):
                                   "reason": "view_changed"}, delivery=False)
         return None
 
-    def read_events(self):
+    def read_events(self, *, dialogue_only: bool = False):
         """Close each bounded read before yielding its rows and per-row cursors.
 
         The buffer is at most 64 KiB plus one complete line. A single large
@@ -685,12 +831,17 @@ class _TaskEventCursorFollower(_TaskEventFollower):
         for notice in self.take_notices():
             yield self.envelope(notice, delivery=False)
         skipped = False  # a skipped replica's position, which only a frame carries to the client
-        for root in self.roots:
-            for source, parts in _LOG_SOURCES:
+        chat_bounds = self._chat_bounds(self.following)
+        for root, sources in self._scan_order(self.following):
+            for source, parts in sources:
                 if source in _DIALOGUE_SOURCES:
-                    yield from self._read_dialogue_events(root, source)
+                    with self._dialogue_read(root, self.following):
+                        end = chat_bounds.get(root) if source == "chat" else None
+                        yield from self._read_dialogue_events(root, source, end)
                     if not self.pass_complete:
                         return
+                    continue
+                if dialogue_only:
                     continue
                 live = root.joinpath(*parts)
                 position = self.positions[str(root)][source]
@@ -743,10 +894,7 @@ class _TaskEventCursorFollower(_TaskEventFollower):
                                 "reason": "invalid_archive_line" if path != live else "invalid_jsonl_line"},
                                 identity=identity, delivery=False)
                             continue
-                        if (str(entry.get("task_id") or "") not in self.task_filter_ids
-                                and str(entry.get("subagent_task_id") or "") not in self.task_filter_ids
-                                and str(entry.get("parent_task_id") or "") != self.task_id
-                                and str(entry.get("root_task_id") or "") != self.task_id):
+                        if not self._matches(entry):
                             continue
                         event = _event_from_log_entry(source, 0, entry, root)
                         # Legacy ``line`` counts parsed rows. A resumed byte
@@ -768,9 +916,9 @@ class _TaskEventCursorFollower(_TaskEventFollower):
                         if not self.pass_complete:
                             return
         if skipped:  # a cut in the idle window after the pass would otherwise re-read the copy it skipped
-            yield self.envelope({"type": "cursor_checkpoint", "task_id": self.task_id}, delivery=False)
+            yield self.checkpoint_event()
 
-    def _read_dialogue_events(self, root: pathlib.Path, source: str):
+    def _read_dialogue_events(self, root: pathlib.Path, source: str, end: int | None = None):
         """One pass over a dialogue stream from the cursor's coordinate: the task tree's rows and
         the lines the import skipped, in coordinate order, each moving the position to its exact
         end. The pass ends at the stream's end pinned when it began, so later appends wait for
@@ -779,7 +927,8 @@ class _TaskEventCursorFollower(_TaskEventFollower):
         creation holds none and is stepped over), so no row is ever skipped."""
         key = str(root)
         position = self.positions[key][source]
-        end = ds.stream_end(root, source)
+        if end is None:
+            end = ds.stream_end(root, source)
         if position > end:
             raise ValueError("cursor position is beyond the dialogue stream")
         bound, waiting = end, False
@@ -813,10 +962,7 @@ class _TaskEventCursorFollower(_TaskEventFollower):
                                         identity=json.dumps([key, source, gap.seq], separators=(",", ":")), delivery=False)
                 self.positions[key][source] = row.end
                 entry = row.row
-                if (str(entry.get("task_id") or "") not in self.task_filter_ids
-                        and str(entry.get("subagent_task_id") or "") not in self.task_filter_ids
-                        and str(entry.get("parent_task_id") or "") != self.task_id
-                        and str(entry.get("root_task_id") or "") != self.task_id):
+                if not self._matches(entry):
                     continue
                 event = _event_from_log_entry(source, 0, entry, root)
                 event.pop("line")  # v2 rows carry a coordinate identity, never a count
@@ -853,18 +999,23 @@ async def _api_task_events_v2(request: Request, task_id: str):
     drive_root = request_drive_root(request)
     if not load_task_result(drive_root, task_id):
         return JSONResponse({"error": "task not found", "task_id": task_id}, status_code=404)
-    follower = _TaskEventCursorFollower(drive_root, task_id, cursor)
+    follower = _TaskEventCursorFollower(drive_root, task_id, cursor, following=wait > 0)
 
     async def stream():
         deadline = time.monotonic() + wait
         first = True
+        after_progress = False
         try:
             while True:
                 replay = await asyncio.to_thread(follower.refresh_view)
                 if replay:
                     yield _sse(replay, event_id=follower.seq)
                 follower.pass_deadline = max(deadline, time.monotonic() + _PASS_SLICE_SEC)
-                rows = follower.read_events()
+                terminal = follower.result_is_final()
+                catchup = after_progress and terminal and not replay
+                if terminal and wait > 0 and not catchup:
+                    await asyncio.to_thread(follower.capture_progress_cut)
+                rows = follower.read_events(dialogue_only=True) if catchup else follower.read_events()
                 try:
                     while True:
                         event = await run_sync_to_completion(next, rows, None)
@@ -875,15 +1026,20 @@ async def _api_task_events_v2(request: Request, task_id: str):
                     rows.close()
                 if not follower.pass_complete:
                     break  # its checkpoint ended the request: a result waits for a whole pass
-                terminal = follower.result_is_final()
+                if terminal and wait > 0 and not catchup:
+                    if await follower.wait_for_progress(deadline):
+                        yield _sse(follower.checkpoint_event(), event_id=follower.seq)
+                        break
+                    # The whole publication may have occurred between the two
+                    # reads. Catch up even when neither sees a pending slot.
+                    after_progress = True
+                    continue
+                after_progress = False
                 if first or terminal:
-                    result = follower.result
-                    if terminal:
-                        result = await run_sync_to_completion(
-                            _tasks_namespace().load_effective_task_result, drive_root, task_id,
-                        )
+                    result = (await follower.materialized_result() if terminal
+                              else public_task_result(follower.result))
                     event = follower.envelope({"source": "task_result", "type": "task_result",
-                        "task_id": task_id, "data": public_task_result(result)})
+                        "task_id": task_id, "data": result})
                     # Synthetic result snapshots have no log identity. They are
                     # always consumed, including the fresh terminal materialization.
                     yield _sse(event, event_id=follower.seq)
@@ -891,10 +1047,11 @@ async def _api_task_events_v2(request: Request, task_id: str):
                 if terminal:
                     break
                 if time.monotonic() >= deadline:
-                    event = follower.envelope({"type": "cursor_checkpoint", "task_id": task_id}, delivery=False)
-                    yield _sse(event, event_id=follower.seq)
+                    yield _sse(follower.checkpoint_event(), event_id=follower.seq)
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(_FOLLOW_POLL_SEC)
+        except _ProgressReadPending:
+            yield _sse(follower.checkpoint_event(), event_id=follower.seq)
         except (OSError, ValueError, StoreError) as exc:
             event = follower.envelope({"type": "error", "task_id": task_id,
                 "error": str(exc), "reason": "cursor_unavailable"}, delivery=False)

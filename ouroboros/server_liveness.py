@@ -23,9 +23,9 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
 from ouroboros.host_notice import phrase
-from ouroboros.runtime_limits import (SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC,
-                                      SUPERVISOR_EVENT_TAKE_MAX_EVENTS)
-from ouroboros.server_event_consumers import release_delivery, restore_unserved
+from ouroboros.runtime_limits import (SUPERVISOR_BRIDGE_STOP_CHECK_SEC, SUPERVISOR_EVENT_BATCH_MAX_EVENTS,
+                                      SUPERVISOR_EVENT_BATCH_MAX_SEC, SUPERVISOR_EVENT_TAKE_MAX_EVENTS)
+from ouroboros.server_event_consumers import note_served_prefix, release_delivery, restore_unserved
 from ouroboros.server_process import DATA_DIR, log, _restart_requested
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -151,9 +151,55 @@ def observe_worker_event_lag(liveness: list, waited_sec: Optional[float]) -> Opt
     return waited_sec
 
 
+def drain_foreground(server, event_q, ctx, liveness, offset, *, stopping, on_restart, idle_timeout=1,
+                      split_telemetry=False, restart_requested=None) -> bool:
+    """The event pass owns intake timing; the serving generation owns routing and its single offset."""
+    from supervisor.event_observation import ProgressRetryWait
+
+    bridge, early = ctx.bridge, False
+    inbox_pending = getattr(bridge, "has_pending_inbox", None)
+    writer = getattr(ctx, "progress_writer", None)
+    ownership = {"offset_state": offset} if writer is not None else {}
+
+    def intake(timeout):
+        offset[0] = server._process_bridge_updates(bridge, offset[0], ctx, timeout=timeout, **ownership)
+
+    def intake_while_writing():
+        nonlocal early
+        early = True
+        intake(0)
+
+    backlog = server.drain_worker_events(event_q, ctx, liveness, on_restart=on_restart, inbox_pending=inbox_pending,
+                                  stopping=stopping, restart_requested=restart_requested, split_telemetry=split_telemetry,
+                                  progress_intake=intake_while_writing if writer is not None else None)
+    if not stopping() and not (restart_requested is not None and restart_requested()):
+        if isinstance(backlog, ProgressRetryWait):
+            intake(backlog.seconds)  # input can arrive before the original room retry becomes eligible
+        elif not early or inbox_pending():
+            intake(0 if backlog or early else idle_timeout)
+    return bool(backlog) or early
+
+
+def _settle_progress_slot(bridge: Any, writer: Any, intake: Callable[[], None],
+                          stopping: Callable[[], bool], restarting: Callable[[], bool]) -> bool:
+    """Publish the taken slot; an ordinary restart closes intake, not the publisher."""
+    while not stopping():
+        if writer.publish_ready():
+            return True
+        if restarting():
+            # The closing inbox may already contain work. Do not spin on it or take it again.
+            with bridge.inbox_signal:
+                bridge.inbox_signal.wait_for(lambda: writer.ready or stopping(), SUPERVISOR_BRIDGE_STOP_CHECK_SEC)
+            continue
+        bridge.wait_inbox_or(lambda: writer.ready or stopping() or restarting())
+        if not stopping() and not restarting() and not writer.ready:
+            intake()
+    return False
+
+
 def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: Callable[..., Any],
                         inbox_pending=None, stopping=None, restart_requested=None,
-                        split_telemetry=False) -> bool | ProgressRetryWait:
+                        split_telemetry=False, progress_intake: Callable[[], None] | None = None) -> bool | ProgressRetryWait:
     """Serve one bounded pass on the supervisor thread before bridge intake (§5).
 
     The bus owns order and eligible prefixes; a separate consumer owns telemetry only when
@@ -164,6 +210,10 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     Before an idle wait, a short split pass checks for control again after dispatch;
     combined mode keeps that check only for a batch that served progress.
     ProgressRetryWait narrows the existing bridge wait when a proven-unsent step blocks the next take.
+    A progress append pauses the same pass, not its time or count. Intake during that wait
+    releases the event's binding view; the untouched batch remains owned by this pass.
+    Entering the writer's wait first reports the batch's dispatched prefix served, so a
+    follower need not wait for this pass's next batch while another work's write stalls it.
     """
     from ouroboros.finalization_timing import stamp_finalization_dequeue
     from ouroboros.store_bindings import one_read
@@ -174,7 +224,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     from supervisor.events import RETRY_PROGRESS, dispatch_event
 
     started = time.monotonic()
-    deadline = taken_at = None
+    deadline = taken_at = taken_wall = None
     cap = SUPERVISOR_EVENT_BATCH_MAX_EVENTS
     chunk = min(cap, SUPERVISOR_EVENT_TAKE_MAX_EVENTS)
     take = getattr(event_q, "drain_pass_batch", None)
@@ -186,27 +236,58 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
     used = taken_count = index = 0
     max_take = 0.0
     deferred = None
+    served_marked = 0  # the taken batch's dispatched prefix already told to the bus
     reason = "error"
     bindings = contextlib.ExitStack()
+    writer = getattr(ctx, "progress_writer", None) if progress_intake is not None else None
+
+    def stopping_now() -> bool:
+        return stopping is not None and stopping()
+
+    def restarting() -> bool:
+        return restart_requested is not None and restart_requested()
+
+    def intake_without_event_scope() -> None:
+        bindings.close()
+        room_retry = activity_room_retry.set(None)
+        main_retry = main_pass_owns_retry.set(False)
+        try:
+            progress_intake()
+        finally:
+            main_pass_owns_retry.reset(main_retry)
+            activity_room_retry.reset(room_retry)
+        if index < len(batch):
+            bindings.enter_context(one_read())
+
     retry = activity_room_retry.set(None)
     owns_retry = main_pass_owns_retry.set(True)
     try:
         while True:
+            # Intake can have raised on the last pass while this append was still in flight.
+            # Keep the bus observation until publication; never take or dispatch its successor first.
+            if writer is not None and writer.pending:
+                if index > served_marked:
+                    note_served_prefix(event_q, index)  # the dispatched prefix no longer holds a follower
+                    served_marked = index
+                if not _settle_progress_slot(
+                        ctx.bridge, writer, intake_without_event_scope, stopping_now, restarting):
+                    reason = "stopping"
+                    break
             now = time.monotonic()
             need_batch = index == len(batch)
-            if (stopping is not None and stopping()) or ((index == 0 or need_batch)
-                                                         and restart_requested is not None and restart_requested()):
+            closing = restarting()
+            if stopping_now() or (need_batch and closing):
                 reason = "stopping"
                 break
-            if used >= cap or (used and deadline is not None and now >= deadline):
+            # There is no next pass at restart: finish this already bounded take even if its time expired.
+            if not closing and (used >= cap or (used and deadline is not None and now >= deadline)):
                 reason = "count" if used >= cap else "time"
                 break
             if need_batch and taken_at is not None and (
                     late_control or (not remaining and (used >= chunk or not check_tail))):
                 reason = "late_control" if late_control else "exhausted"
                 break
-            if (used and inbox_pending is not None and inbox_pending()
-                    and not (restart_requested is not None and restart_requested())):
+            if not closing and used and inbox_pending is not None and inbox_pending():
                 reason = "inbox"
                 break
             if need_batch:
@@ -227,9 +308,10 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                     limit = 0  # observe a late control after dispatch without opening a new ingress cut
                 batch, remaining, late_control = take(limit, remaining, **split)
                 taken_at = time.monotonic()
+                taken_wall = time.time() if writer is not None and batch else None
                 max_take = max(max_take, taken_at - now)
                 taken_count += len(batch)
-                index = 0
+                index = served_marked = 0
                 check_tail = split_telemetry
                 if not batch:
                     if isinstance(remaining, ProgressRetryWait):
@@ -244,19 +326,29 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                 continue  # check hard stop and the remaining shared time after this RPC
             else:
                 evt, _, waited, *_ = batch[index]
-                index += 1
-            used += 1  # the event whose handler raises was consumed, not part of the unserved tail
             handler_at, lag = time.monotonic(), None
             if deadline is None:  # plain queue: open the same window after the first successful get
                 deadline = handler_at + SUPERVISOR_EVENT_BATCH_MAX_SEC
                 activity_room_retry.set(deadline)
+            kind = str(evt.get("type") or "") if isinstance(evt, dict) else ""
+            if stopping_now():  # retain the bus membership and offset of a not-yet-dispatched event
+                reason = "stopping"
+                break
+            if take is not None:
+                index += 1
+            used += 1  # the event whose handler raises was consumed, not part of the unserved tail
             try:
                 stamp_finalization_dequeue(evt)
-                if evt.get("type") == "restart_request":
+                if kind == "restart_request":
                     on_restart(evt, ctx)
                     continue
                 lag = observe_worker_event_lag(liveness, None if waited is None else waited + handler_at - taken_at)
-                if dispatch_event(evt, ctx) is RETRY_PROGRESS:
+                if writer is not None and kind in ("send_message", "task_done"):
+                    first_put = taken_wall - waited if taken_wall is not None and waited is not None else None
+                    outcome = dispatch_event(evt, ctx, progress_writer=writer, first_put=first_put)
+                else:
+                    outcome = dispatch_event(evt, ctx)
+                if outcome is RETRY_PROGRESS:
                     if take is None:
                         from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 
@@ -269,7 +361,16 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
             finally:
                 served = time.monotonic() - handler_at
                 release_delivery(event_q, evt)
-                kind = str(evt.get("type") or "") if isinstance(evt, dict) else ""
+                if (writer is not None and kind == "send_message" and (delivery_id := evt.get("delivery_id"))
+                        and (root := getattr(ctx, "DRIVE_ROOT", None)) and not (stopping_now() or restarting())):
+                    from supervisor.events_chat_delivery import request_deferred_delivery_replay
+
+                    # A sweep may have observed the original while it was still outstanding.
+                    # The replay owner rechecks custody; this is only a wake, never a resend.
+                    try:
+                        request_deferred_delivery_replay(root, delivery_id=str(delivery_id))
+                    except Exception:
+                        log.warning("Could not wake terminal delivery replay", exc_info=True)
                 lane = event_lane(evt)
                 check_tail |= lane == PROGRESS_LANE
                 loop_load.CONSUMER.note(kind, lane, served, lag)
@@ -278,6 +379,11 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
         activity_room_retry.reset(retry)
         main_pass_owns_retry.reset(owns_retry)
         tail_count = len(batch) - index
+        if tail_count and stopping_now() and restarting():
+            # The ordinary restart's final pass can insure the exact untouched envelopes; never dispatch the tail here.
+            ctx.taken_restart_tail = tuple(event for event, *_ in batch[index:]
+                                           if isinstance(event, dict) and event.get("type") == "send_message"
+                                           and (event.get("delivery_id") or event.get("terminal_projection_token")))
         restored = 0
         if tail_count and (wait := restore_unserved(
                 event_q, batch[index][3], retry_first=reason == "progress_retry")) is not None:
@@ -382,6 +488,10 @@ def publish_supervisor_load(event_q: Any, drive_root: Any) -> Optional[dict]:
                                 "oldest_age_sec": (lanes.get(lane) or {}).get("oldest_age_sec"),
                                 "max_lag_sec": lag.get(lane)} for lane in LANES},
                "max_event_lag_sec": max(lag.values()) if lag else None}
+        from supervisor.progress_writer import load_snapshot
+
+        if progress := load_snapshot(drive_root):
+            row["progress_writer"] = progress
         if "telemetry_active" in window:
             row["telemetry_active"] = window["telemetry_active"]
         for name, drain in _load_sections().items():
