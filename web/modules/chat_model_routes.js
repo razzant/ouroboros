@@ -10,7 +10,7 @@ import {
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
-import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
+import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 export const LOCAL_SOURCE = 'local';
@@ -150,7 +150,7 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
     const kind = source.split('@')[0];
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiCodeSource(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${KIMI_CODE_PAY}`
+        source: kimiPayment(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${kimiPayment(source, connections)}`
             : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
@@ -250,9 +250,9 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
                 : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
             const { kind, name } = connectionParts(id);
             const branded = lane === 'subscription' || lane === 'remote';
-            const membership = kimiCodeSource(id, connections);
+            const payment = kimiPayment(id, connections);
             sources.set(id, {
-                id, lane, payKind: membership ? 'membership' : lane, pay: membership ? KIMI_CODE_PAY : PAY_WORDS[lane],
+                id, lane, payKind: payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : lane, pay: payment || PAY_WORDS[lane],
                 leads: false, count: 0, problems: [],
                 label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
@@ -479,8 +479,9 @@ export function describeRoute(index, raw, { tier } = {}) {
     const lane = laneOf(id);
     // This is a published route: its flag, not the spelling of the model ID, says which transport runs it.
     const own = index?.source(id);
-    const payKind = own?.payKind || (kimiCodeSource(id, index?.connections) ? 'membership' : lane);
-    const pay = payKind === 'membership' ? KIMI_CODE_PAY : PAY_WORDS[lane];
+    const payment = kimiPayment(id, index?.connections);
+    const payKind = own?.payKind || (payment === KIMI_CODE_PAY ? 'membership' : payment ? 'payg' : lane);
+    const pay = payment || own?.pay || PAY_WORDS[lane];
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.

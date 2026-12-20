@@ -13,6 +13,7 @@ import { connectionUsage } from './connection_usage.js';
 import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText } from './route_editor_primitives.js';
 import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { KIMI_CODE, isKimiCodeRow, kimiCodeDraftProblem, kimiCodeFormCard } from './kimi_code_preset.js';
+import { KIMI_PAYG, isKimiPaygRow, kimiPaygDraftProblem, kimiPaygFormCard } from './kimi_payg_preset.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { CONFIRMS, STALE_DISCARD, bindSettingRows, commitSetting, onSettingsRead, outcomeLine, readSettings, setButtonBusy,
     settingsReadSnapshot, settingsRow, sinceWords } from './settings_controls.js';
@@ -26,6 +27,10 @@ import { PROVIDER_CARDS, choiceWords, connectionConsentHtml, connectionFieldsHtm
 import { revealNewRow, setInlineStatus } from './ui_helpers.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+
+const KIMI_PRESETS = [KIMI_CODE, KIMI_PAYG];
+const kimiPreset = (profile) => KIMI_PRESETS.find((item) => item.profile === profile);
+const kimiForm = (card, preset) => preset === KIMI_CODE ? kimiCodeFormCard(card) : preset === KIMI_PAYG ? kimiPaygFormCard(card) : card;
 
 export const CONNECTIONS_KEY = 'OUROBOROS_CONNECTIONS';
 export { connectionUsage };
@@ -153,12 +158,12 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
     // The address a row's consent box stands for: its base URL as it would be saved, the built-in key's pair as the page holds it.
     const consentUrl = (row) => (row.dataset.builtin === '1' ? compatibleEndpoint(flatDraft()).baseUrl : fieldInput(row, { rowField: 'base_url' })?.value.trim() || '');
     const consentOf = (row, against) => (cards.get(row.dataset.kind)?.consent ? consentEdit(consentBox(row), consentUrl(row), against) : null);
-    // A Kimi Code key (setup's Add Kimi Code, or a loaded row of that profile): saved and tested with its profile, at its
-    // fixed address, and refused without its membership key, as on its own page (`mountKeyPage`).
-    const kimiRow = (row) => row?.dataset.profile === KIMI_CODE.profile;
+    // A Kimi key (setup's Add Kimi, or a loaded row of that profile): saved and tested with its profile, at its
+    // fixed address, and refused without its profile key, as on its own page (`mountKeyPage`).
+    const kimiRow = (row) => kimiPreset(row?.dataset.profile);
     const keyMissing = (row) => {
         const input = kimiRow(row) ? fieldInput(row, { rowField: 'api_key' }) : null;
-        const said = input && kimiCodeDraftProblem(input.value);
+        const said = input && (kimiRow(row) === KIMI_PAYG ? kimiPaygDraftProblem(consentUrl(row), input.value) : kimiCodeDraftProblem(input.value));
         return said ? { input, message: said.message } : null;
     };
 
@@ -198,7 +203,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
             const text = field.secret ? input.value || '' : (input.value || '').trim();
             if (text || field.rowField in original) value[field.rowField] = text;
         }
-        if (kimiRow(row)) value.profile = KIMI_CODE.profile;
+        if (kimiRow(row)) value.profile = kimiRow(row).profile;
         return value;
     }
 
@@ -235,7 +240,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         Object.assign(meta, { textContent: facts.meta, hidden: !facts.meta });
         if (!builtin) {
             const label = row.querySelector('[data-connection-label]')?.value.trim();
-            row.querySelector('[data-connection-title]').textContent = label || (draft ? `New ${kimiRow(row) ? KIMI_CODE.title : card.title} key` : row.dataset.name);
+            row.querySelector('[data-connection-title]').textContent = label || (draft ? `New ${kimiRow(row)?.title || card.title} key` : row.dataset.name);
         }
         const toggle = row.querySelector('[data-connection-toggle]');
         Object.assign(toggle, { textContent: enabled ? 'Disable' : 'Enable', hidden: draft,
@@ -250,7 +255,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         // (a draft or a key only this setup saved keeps it), and the row says why. Disable stays.
         const launch = !builtin && !draft && row.dataset.unsaved !== '1' && (launched.has(id) || launchBacked(listed, id));
         if (launch) remove.hidden = true;
-        // A Kimi Code row cannot go on without its one key: held by the launch, its field offers no Clear (its own page has
+        // A Kimi row cannot go on without its one key: held by the launch, its field offers no Clear (its own page has
         // none). A replacement typed over the stored mask, or erased, is dropped by Keep saved key, which shows only then.
         const heldKey = launch && kimiRow(row) && fieldInput(row, { rowField: 'api_key' });
         if (heldKey) {
@@ -355,7 +360,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
             host.insertAdjacentHTML('beforeend', added.map((row) => {
                 const uid = `${card.id}-${serial += 1}`;
                 originals.set(uid, row);
-                return connectionRowHtml(isKimiCodeRow(row) ? kimiCodeFormCard(card) : card, { uid, name: row.name, label: row.label, enabled: row.enabled !== false, values: row,
+                return connectionRowHtml(kimiForm(card, isKimiCodeRow(row) ? KIMI_CODE : isKimiPaygRow(row) ? KIMI_PAYG : null), { uid, name: row.name, label: row.label, enabled: row.enabled !== false, values: row,
                     unsaved: Boolean(held) && !held.has(`${row.kind}@${row.name}`) });
             }).join(''));
             addedRows(card.kind).forEach((row) => { bindSecretInputs(row); paintConnectionChoices(row); });
@@ -368,17 +373,17 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         baseline = JSON.stringify(collectRows());
     }
 
-    // `kimi`: a Kimi Code key (the card's Add Kimi Code). Its name and fixed address stand filled as typed, not as stored,
-    // so a Test sends them; the caret goes to its membership key.
-    function addRow(kind, kimi = false) {
+    // `kimi`: a Kimi key (the card's Add Kimi). Its name and fixed address stand filled as typed, not as stored,
+    // so a Test sends them; the caret goes to its profile key.
+    function addRow(kind, kimi) {
         const card = cards.get(kind);
         const host = rowsHost(kind);
         if (!card || !host) return;
-        host.insertAdjacentHTML('beforeend', connectionRowHtml(kimi ? kimiCodeFormCard(card) : card, { uid: `${card.id}-${serial += 1}`, draft: true }));
+        host.insertAdjacentHTML('beforeend', connectionRowHtml(kimiForm(card, kimi), { uid: `${card.id}-${serial += 1}`, draft: true }));
         const row = host.lastElementChild;
         if (kimi) {
-            row.querySelector('[data-connection-label]').value = KIMI_CODE.label;
-            fieldInput(row, { rowField: 'base_url' }).value = KIMI_CODE.baseUrl;
+            row.querySelector('[data-connection-label]').value = kimi.label;
+            fieldInput(row, { rowField: 'base_url' }).value = kimi.baseUrl;
         }
         bindSecretInputs(row);
         seedConnectionChoices(row);  // a new key starts on the word the server would seed and stores it
@@ -450,7 +455,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
         }
         const consent = consentOf(row);  // what the draft would allow; a Test saves none of it
         if (consent !== null) overrides[builtin ? card.consent.settingKey : card.consent.rowField] = consent;
-        if (kimiRow(row)) overrides.profile = KIMI_CODE.profile;
+        if (kimiRow(row)) overrides.profile = kimiRow(row).profile;
         return builtin ? builtinTestRequest(card.kind, overrides, flatDraft())
             : { provider_id: card.kind, connection: names(card.kind).get(row), overrides };
     }
@@ -515,7 +520,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
             return;
         }
         const add = target?.closest('[data-connection-add]');
-        if (add) { addRow(add.dataset.connectionAdd, add.dataset.connectionPreset === KIMI_CODE.profile); return; }
+        if (add) { addRow(add.dataset.connectionAdd, kimiPreset(add.dataset.connectionPreset)); return; }
         const row = target?.closest('[data-connection-row]');
         if (!row) return;
         const option = target.closest('[data-connection-choice-value]');
@@ -585,7 +590,7 @@ export function createConnectionsEditor({ root, onChange = () => {}, test = (bod
                     const labelInput = row.querySelector('[data-connection-label]');
                     const label = labelInput.value.trim();
                     const named = label || row.dataset.name || '';
-                    const title = kimiRow(row) ? KIMI_CODE.title : card.title;
+                    const title = kimiRow(row)?.title || card.title;
                     if (row.dataset.draft === '1' && !label) errors.push({ input: labelInput, message: `${title}: name the new key.` });
                     const lacking = keyMissing(row);
                     if (lacking) errors.push(lacking);
@@ -632,7 +637,8 @@ const keyFacts = (doc, id) => doc?._meta?.connections?.find?.((row) => row.id ==
 
 /** `accounts/key/<kind>[/<name>]` as `{ kind, name }`, `accounts/key/new` as `{ fresh: true }`; null for neither. */
 export function parseKeyPath(path) {
-    if (path === KIMI_CODE.path) return { kind: KIMI_CODE.kind, name: '', fresh: true, preset: KIMI_CODE };
+    const kimi = KIMI_PRESETS.find((item) => path === item.path);
+    if (kimi) return { kind: kimi.kind, name: '', fresh: true, preset: kimi };
     const [family, word, kind = '', ...rest] = String(path || '').split('/');
     if (family !== 'accounts' || word !== 'key') return null;
     if (kind === 'new' && !rest.length) return { kind: '', name: '', fresh: true };
@@ -664,7 +670,7 @@ export function keyHeads(settings = {}, { tests = TESTS } = {}) {
     adoptConnectionLabels(settings?._meta?.connections);
     const rows = connectionRows(settings?.[CONNECTIONS_KEY]);
     const keys = [];
-    const more = [KIMI_CODE];
+    const more = [...KIMI_PRESETS];
     for (const entry of apiConnections(settings)) {
         const card = cardOf(entry.kind);
         if (!card) continue;
@@ -801,6 +807,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     const fieldOf = (name) => card().fields.find((field) => field.rowField === name);
     const qwen = () => preset === QWENCLOUD || isQwenCloudRow(storedRow());  // this key is QwenCloud's: its own checks and words
     const kimi = () => preset === KIMI_CODE || isKimiCodeRow(storedRow());  // or Kimi Code's
+    const payg = () => preset === KIMI_PAYG || isKimiPaygRow(storedRow());
     const typed = (field) => { const input = fieldInput(field); return field.secret ? input?.value || '' : (input?.value || '').trim(); };
     const changed = (field) => { const input = fieldInput(field); return input?.dataset.forceClear === '1' || typed(field) !== (input?.dataset.appliedValue ?? ''); };
     const shownValue = (field, stored) => {
@@ -910,7 +917,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         }
         const node = find('[data-key-lead]');
         if (!node) return;
-        const lead = key.fresh ? (kimi() ? 'Connect your Kimi Code membership key.' : 'A second key of a provider, under a name of its own. A role or an agent names the key it uses.') : keyLead(doc, on);
+        const lead = key.fresh ? (kimi() ? 'Connect your Kimi Code membership key.' : payg() ? 'Connect your pay-as-you-go API key.' : 'A second key of a provider, under a name of its own. A role or an agent names the key it uses.') : keyLead(doc, on);
         if (node.dataset.keyLead !== lead) {
             node.dataset.keyLead = lead;
             node.textContent = lead;
@@ -920,7 +927,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     function drawForm(editor, stored, fixed, deployment) {
         resetSecretReveals(editor);
         refusalBanner = '';
-        const formCard = kimi() ? kimiCodeFormCard(card()) : card();
+        const formCard = kimi() ? kimiCodeFormCard(card()) : payg() ? kimiPaygFormCard(card()) : card();
         const form = connectionFieldsHtml(formCard, builtin ? {} : { uid, name: key.name, label: stored?.label, values: stored || {}, draft: key.fresh }, { choices: true });
         withheld = '';
         const provider = key.fresh && !key.preset ? `<div class="form-field ui-field"><label for="${uid}-kind">Provider</label><select id="${uid}-kind" class="ui-control" data-key-kind>${
@@ -947,7 +954,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             // The fields show what is stored: a secret as its mask, which never travels unless it is replaced.
             input.value = shownValue(field, stored);
             input.dataset.appliedValue = input.value;
-            const held = fixed || (kimi() && field.rowField === 'base_url') || (builtin && checkerReads(deployment, field.settingKey));
+            const held = fixed || ((kimi() || payg()) && field.rowField === 'base_url') || (builtin && checkerReads(deployment, field.settingKey));
             input[field.options ? 'disabled' : 'readOnly'] = held;
             if (held) input.closest('.form-field')?.querySelector('.secret-clear')?.setAttribute('hidden', '');
         }
@@ -995,6 +1002,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         // A QwenCloud key is saved with its profile, at its endpoint's one spelling (the server's `canonical_row`).
         if (qwen()) Object.assign(value, { profile: QWENCLOUD.profile, base_url: qwenCloudAddress(value.base_url) || value.base_url });
         if (kimi()) value.profile = KIMI_CODE.profile;
+        if (payg()) value.profile = KIMI_PAYG.profile;
         return value;
     }
 
@@ -1011,9 +1019,10 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         for (const field of card().fields) if (changed(field)) overrides[builtin ? field.settingKey : field.rowField] = typed(field).trim();
         const consent = consentValue();  // Test checks what a save of this form would allow, and saves none of it
         if (consent !== null) overrides[builtin ? card().consent.settingKey : card().consent.rowField] = consent;
-        // The profile of the form as shown, saved or not: a Kimi Code key's Test is checked against its fixed address on the server,
+        // The profile of the form as shown, saved or not: a Kimi key's Test is checked against its fixed address on the server,
         // so no edit of the stored row can send the key anywhere else. A preset's draft not saved yet is tested as its own.
         if (kimi()) overrides.profile = KIMI_CODE.profile;
+        else if (payg()) overrides.profile = KIMI_PAYG.profile;
         else if (preset) overrides.profile = preset.profile;
         const request = builtin ? builtinTestRequest(kind, overrides, flatDraft())
             : { provider_id: kind, connection: key.name || connectionNameFor(find('[data-connection-label]')?.value, takenNames()), overrides };
@@ -1056,16 +1065,16 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (refusalBanner && verdict.tone === 'ok') refusalBanner.hidden = true;
         withheld = nextOutcome(answered, withheld);  // what the check withheld for decides the box (connection_server_check.js)
         const hint = qwen() ? qwenCloudTestHint(answered) : '';
-        // A Kimi Code key's line adds the model the server says it asked (the head chip above stays the short verdict).
-        say(hint ? { ...verdict, text: `${verdict.text}. ${hint}` } : kimi() && answered ? { ...verdict, text: providerTestStatusText(answered) } : verdict, true);
+        // A Kimi key's line adds the model the server says it asked (the head chip above stays the short verdict).
+        say(hint ? { ...verdict, text: `${verdict.text}. ${hint}` } : (kimi() || payg()) && answered ? { ...verdict, text: providerTestStatusText(answered) } : verdict, true);
         paintServer();
     }
 
-    /** What a QwenCloud or Kimi Code draft lacks before a Save or Test sends anything (its preset's `…DraftProblem`), as `{ input, message }`; null. */
+    /** What a QwenCloud or Kimi draft lacks before a Save or Test sends anything (its preset's `…DraftProblem`), as `{ input, message }`; null. */
     function presetProblem() {
-        if (!kimi() && !qwen()) return null;
+        if (!kimi() && !qwen() && !payg()) return null;
         const [address, secret] = [fieldOf('base_url'), fieldOf('api_key')];
-        const said = kimi() ? kimiCodeDraftProblem(typed(secret)) : qwenCloudDraftProblem({ profile: true, before: (fieldInput(address)?.dataset.appliedValue ?? '').trim(),
+        const said = kimi() ? kimiCodeDraftProblem(typed(secret)) : payg() ? kimiPaygDraftProblem(typed(address), typed(secret)) : qwenCloudDraftProblem({ profile: true, before: (fieldInput(address)?.dataset.appliedValue ?? '').trim(),
             after: typed(address), apiKey: typed(secret), kept: !key.fresh && Boolean(fieldInput(secret)?.dataset.appliedValue) && !changed(secret) });
         return said ? { input: fieldInput(fieldOf(said.field)), message: said.message } : null;
     }

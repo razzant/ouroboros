@@ -145,6 +145,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
+    if kimi_code.uses_kimi_reasoning_echo(target):
+        target["requires_reasoning_echo"] = True
     if overridden:
         target["_explicit_settings"] = True
     if require_configured and not route.connection:
@@ -162,7 +164,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                            else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint,
-        **({"profile": target["profile"]} if kimi_code.is_kimi_code(target) else {})}
+        **({"profile": target["profile"]} if kimi_code.is_kimi_profile(target) else {})}
     if witnessed is not None:
         proven = settings_snapshot() == witnessed  # every read above was of that one document
         if account := (connection_dispatch_account(route, witnessed) if proven else ""):

@@ -1934,3 +1934,18 @@ test('a Project room with a copied tier can claim it on tap, prices other models
     assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
     r.controls.destroy();
 });
+
+
+test('a room following Main explains the current Kimi tier without changing the helper range', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    for (const [profile, model, expected] of [['kimi-code', 'k3.1-pro', 'Kimi Code: high.'],
+        ['kimi-payg', 'kimi-k3', 'Kimi PAYG: high.'], ['kimi-code', 'kimi-for-coding-highspeed', 'Kimi: fixed effort.'], ['', 'kimi-k3', '']]) {
+        const r = room({ main: `${id}::${model}`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+            settings: { OUROBOROS_CONNECTIONS: [{ kind, name, profile }] } } });
+        await r.press(r.effortHead);
+        await flush();
+        assert.equal(r.reads.settings, 1);
+        assert.equal(r.controls.model.effortHint('medium'), expected);
+        r.controls.destroy();
+    }
+});

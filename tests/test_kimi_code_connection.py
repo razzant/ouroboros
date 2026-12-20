@@ -379,7 +379,7 @@ def test_test_reports_three_distinct_429s_without_retry(stub, answer, message):
     (403, "WE'RE UNABLE TO VERIFY YOUR MEMBERSHIP BENEFITS AT THIS TIME. Please ensure your membership is active.",
      'provider_transient', True),
     (429, "You've reached your 5-hour usage limit", 'subscription_window_exhausted', False),
-    (429, "YOU'VE REACHED YOUR 5-HOUR USAGE LIMIT. Check the Console.", 'subscription_window_exhausted', False),
+    pytest.param(429, "YOU'VE REACHED YOUR 5-HOUR USAGE LIMIT. Check the Console.", 'subscription_window_exhausted', False, id='upper-window'),
     (429, "The server did not say: You've reached your 5-hour usage limit", 'provider_transient', True),
     (429, 'The server did not say: Your credit balance is insufficient', 'provider_transient', True),
     (429, "You've reached your weekly (7-day) usage limit", 'subscription_window_exhausted', False),

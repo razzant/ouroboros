@@ -408,11 +408,12 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         # tests/fixtures/llm_wire): the probe asks in that form first, never plain functions before it.
         return _chat_rung_form(model, _chat_rungs()[0])
     from ouroboros.qwencloud import qwencloud_completion_tokens
-    from ouroboros.kimi_code import is_kimi_code
+    from ouroboros.kimi_code import adjustable_effort, is_kimi_profile
+    from ouroboros.kimi_payg import payg_k3
 
     # QwenCloud's thinking models take the budget of reasoning and answer together in its documented field; an answer
     # that spends it all on reasoning is still the completion envelope the Test reads (``_valid_completion_envelope``).
-    carrier = "max_completion_tokens" if qwencloud_completion_tokens(target, model) else "max_tokens"
+    carrier = "max_completion_tokens" if payg_k3(target) or qwencloud_completion_tokens(target, model) else "max_tokens"
     candidate: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": PROVIDER_TEST_PROMPT}],
@@ -420,8 +421,10 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
-    elif is_kimi_code(target):
-        candidate.update(max_tokens=512, reasoning_effort="low")
+    elif is_kimi_profile(target):
+        candidate[carrier] = 512
+        if adjustable_effort(target):
+            candidate["reasoning_effort"] = "low"
     from ouroboros.openrouter_attribution import disable_context_compression
 
     return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
@@ -546,9 +549,9 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
-        from ouroboros.kimi_code import is_kimi_code
+        from ouroboros.kimi_code import is_kimi_code, is_kimi_profile
 
-        if is_kimi_code(target):  # the provider-native ID its short request names, shown to the owner after Test
+        if is_kimi_profile(target):  # the provider-native ID its short request names, shown to the owner after Test
             physical = dispatch
 
             def dispatch(payload):
@@ -558,18 +561,19 @@ def probe_provider_readiness(
         with owner_action_calls():
             response, candidate = _send_probe(target, candidate, dispatch, sent)
         responses = "input" in candidate
-        expected = target["resolved_model"] if is_kimi_code(target) else ""
+        expected = target["resolved_model"] if is_kimi_profile(target) else ""
         if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
             if expected:
+                service = "Kimi Code" if is_kimi_code(target) else "Kimi Open Platform"
                 payload = _plain(response)
                 if _response_failed(payload):
-                    raise ProbeToolTestFailed("Kimi Code reported a failed completion")
+                    raise ProbeToolTestFailed(f"{service} reported a failed completion")
                 reported = payload.get("model") if isinstance(payload, dict) else None
                 if reported != expected:
                     label = _model_label(reported, target)
-                    raise ProbeToolTestFailed(f"Kimi Code returned a different model: {label}" if label else
-                                              "Kimi Code did not confirm the chosen model")
-                raise ProbeToolTestFailed("The chosen Kimi Code model returned no completion text or reasoning")
+                    raise ProbeToolTestFailed(f"{service} returned a different model: {label}" if label else
+                                              f"{service} did not confirm the chosen model")
+                raise ProbeToolTestFailed(f"The chosen {service} model returned no completion text or reasoning")
             raise ProbeEnvelopeError("provider returned no completion envelope")
         if "tools" in candidate and (reason := _tool_test_result(_plain(response), responses)):
             raise ProbeToolTestFailed(reason)

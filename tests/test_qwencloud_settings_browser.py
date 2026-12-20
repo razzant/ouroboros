@@ -23,7 +23,7 @@ subscription_ui, role_ui, real_settings = choice.subscription_ui, choice.role_ui
 SINGAPORE = "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1"
 FRANKFURT = "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1"
 KEY = "sk-qwen-synthetic"
-HERMES_GUIDE = "https://www.kimi.com/code/docs/en/third-party-tools/hermes.html"
+MODEL_GUIDE = "https://www.kimi.com/code/docs/en/kimi-code/models.html"
 KIMI_TERMS = "https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html"
 
 
@@ -167,7 +167,7 @@ def test_kimi_code_door_to_a_named_subscription_and_main(qwen_ui, monkeypatch):
     expect(base).to_have_accessible_description('This is the fixed address for Kimi Code membership keys.')
     expect(editor.get_by_role("link", name="Kimi Code Console")).to_be_visible()
     expect(editor.locator('.settings-page-lead')).to_contain_text('Connect your Kimi Code membership key')
-    expect(editor.get_by_role("link", name="Kimi’s plan guide")).to_have_attribute("href", HERMES_GUIDE)
+    expect(editor.locator(f'a[href="{MODEL_GUIDE}"]')).to_be_visible()
     expect(editor.get_by_role("link", name="official terms")).to_have_attribute("href", KIMI_TERMS)
     expect(editor.get_by_role("link", name="official terms")).to_have_css("font-weight", "600")  # the note's theme link style, not the browser's blue
     expect(editor).to_contain_text("personal interactive use only and exclude non-interactive automation")

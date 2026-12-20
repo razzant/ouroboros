@@ -520,7 +520,8 @@ def _records_for_step(
         )
         if resolution.effort_conflict:
             continue
-        selected.extend((profile, action) for action in resolution.actions)
+        selected.extend((profile, action) for action in resolution.actions
+                        if not _changes_kimi_effort(target, action))
     return tuple(selected)
 
 
@@ -922,6 +923,12 @@ def _field_drop(*fields: str) -> Dict[str, Any]:
     return {"kind": "drop_field", "fields": list(fields), "reason_code": "provider_unsupported_field"}
 
 
+def _changes_kimi_effort(target, action) -> bool:
+    from ouroboros.kimi_code import adjustable_effort
+
+    return adjustable_effort(target) and (action.get("field") == "effort" or "reasoning_effort" in action.get("fields", ()))
+
+
 def _classify_action(
     registered: _RegisteredCandidate,
     *,
@@ -1199,7 +1206,7 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             registered,
             evidence=evidence,
         )
-        if pending is None:
+        if pending is None or _changes_kimi_effort(registered.target, pending.action):
             return None
         existing = registered.candidate.applied_actions
         identity = (pending.profile.fingerprint, wire_action_identity(pending.action))

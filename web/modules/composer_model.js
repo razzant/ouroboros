@@ -1,3 +1,4 @@
+import { kimiEffortKind, kimiLevel } from './kimi_code_preset.js';
 /**
  * The Model capsule (docs/DESIGN.md "Composer owner controls"): the first capsule of the composer's row, before
  * Subagents, Context and Effort, and one of their family closed. It holds the model the next work in its room starts
@@ -509,6 +510,21 @@ export function createModelControl({
     return {
         el,
         capsule: control,
+        readEffortSource() {
+            const route = shown();
+            if (route && !route.use_local && routeSource(route).startsWith('openai-compatible@') && !store.index()?.connections) {
+                return store.readConnections();
+            }
+        },
+        effortHint(tier) {
+            const route = shown();
+            if (!route || route.use_local) return '';
+            const connection = store.index()?.connections?.find((key) => key.id === routeSource(route));
+            const kind = kimiEffortKind(connection, describe(route)?.id);
+            if (!kind) return '';
+            if (kind === 'fixed') return 'Kimi: fixed effort.';
+            return `${kind === 'code' ? 'Kimi Code' : 'Kimi PAYG'}: ${kimiLevel(tier)}.`;
+        },
         /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
          *  server engines (`computers`). A save in flight answers for this room's own model and tier; a body without a
          *  field keeps what was last read. */

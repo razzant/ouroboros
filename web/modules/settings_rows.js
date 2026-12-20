@@ -580,6 +580,8 @@ export const SEARCH_DOORS = [
     { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
     { id: 'door:kimi-code', name: 'Kimi Code', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
         aliases: ['Kimi Code membership key', 'More providers'] },
+    { id: 'door:kimi-payg', name: 'Kimi Open Platform', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-payg', glyph: 'key',
+        aliases: ['Kimi PAYG', 'Moonshot API', 'Pay as you go'] },
     { id: 'door:codex-credits', name: 'Codex credits', where: 'Accounts and keys › Codex › More on an account', to: 'accounts/codex',
         glyph: 'key', aliases: ['Allow credits', 'Turn off credits', 'Credits after included usage'] },
 ];

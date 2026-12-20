@@ -12,6 +12,8 @@ import json
 from copy import deepcopy
 from urllib.parse import unquote
 
+from ouroboros.kimi_payg import K2_MODELS, is_kimi_payg_target, payg_k3
+
 PROFILE = "kimi-code"
 BASE_URL = "https://api.kimi.ai/coding/v1"
 ECHO_OWNER_KEY = "_kimi_echo_owner"
@@ -26,20 +28,55 @@ def is_kimi_code(target: dict | None) -> bool:
     return bool(target and target.get("provider") == "openai-compatible" and target.get("profile") == PROFILE)
 
 
+def is_kimi_profile(target: dict | None) -> bool:
+    return is_kimi_code(target) or is_kimi_payg_target(target)
+
+
+def uses_kimi_reasoning_echo(target: dict) -> bool:
+    return is_kimi_code(target) or payg_k3(target)
+
+
+# https://www.kimi.com/code/docs/en/kimi-code/models.html (2026-12-20, docs only).
+# Recheck when IDs retire: the Highspeed alias is K2.7 Code, not adjustable K2.8.
+def fixed_effort(target: dict) -> bool:
+    model = target.get("resolved_model")
+    return (is_kimi_code(target) and model == "kimi-for-coding-highspeed"
+            or is_kimi_payg_target(target) and model in K2_MODELS)
+
+
+def fixed_temperature(target: dict) -> bool:
+    # Pro: live "only 1 is allowed" in razzant/ouroboros#2588 (2026-11-04).
+    # Highspeed follows Pro; verify on first live send. Platform sources: kimi_payg.py.
+    if is_kimi_code(target):
+        return target.get("resolved_model") in {"k3.1-pro", "k3.1-pro-highspeed"}
+    return payg_k3(target) or (is_kimi_payg_target(target) and fixed_effort(target))
+
+
+def adjustable_effort(target: dict) -> bool:
+    return (is_kimi_code(target) and not fixed_effort(target)) or payg_k3(target)
+
+
+def kimi_reasoning_effort(tier: str) -> str:
+    """Local scale, not vendor aliases: never send 'none' (rejection or model substitution).
+    Unknown explicit values use Max, not an omitted field with a model-dependent default.
+    """
+    return {"none": "low", "minimal": "low", "low": "low", "medium": "high", "high": "high"}.get(tier, "max")
+
+
 def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
     """Private key for learned plan limits. Public route ids and owner assertions keep their own scope."""
-    if not is_kimi_code(target):
+    if not is_kimi_profile(target):
         return route_fp
     from ouroboros.context_window import bound_target_scope
 
-    return f"{PROFILE}:{bound_target_scope(target, model)}:{route_fp}"
+    return f"{target['profile']}:{bound_target_scope(target, model)}:{route_fp}"
 
 
 def _echo_owner(target: dict) -> list[str]:
     from ouroboros.context_window import bound_target_scope
     from ouroboros.llm_routing import target_connection_identity
 
-    # Only a Kimi membership target on the remote lane can produce this witness. The connection identity names no
+    # Only a bound Kimi reasoning target on the remote lane can produce this witness. The connection identity names no
     # key: an operator's key replaced under the same name, with no saved revision or document change to show it, is
     # told apart by the private digest learned limits already use (``bound_target_scope``), never by the key itself.
     model = str(target["resolved_model"])
@@ -49,14 +86,14 @@ def _echo_owner(target: dict) -> list[str]:
 def stamp_reasoning_echo(message: dict, target: dict) -> dict:
     """Stamp only the physical reply, never a replayed or provider-supplied identity."""
     message.pop(ECHO_OWNER_KEY, None)
-    if is_kimi_code(target) and message.get("reasoning_content"):
+    if uses_kimi_reasoning_echo(target) and message.get("reasoning_content"):
         message[ECHO_OWNER_KEY] = _echo_owner(target)
     return message
 
 
 def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
     """One send-copy check, independent of which path rebuilt the history."""
-    owner = _echo_owner(target) if is_kimi_code(target) else None
+    owner = _echo_owner(target) if uses_kimi_reasoning_echo(target) else None
     result = []
     for row in messages:
         if ECHO_OWNER_KEY in row or (owner is not None and row.get("role") == "assistant"):

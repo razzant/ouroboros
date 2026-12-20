@@ -12,7 +12,7 @@ import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
 import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
-import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
+import { kimiPayment, kimiCodeSource } from './kimi_code_preset.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
@@ -70,7 +70,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : kimiCodeSource(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${KIMI_CODE_PAY}`
+            : kimiPayment(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${kimiPayment(source, connections)}`
                 : apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
             : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];

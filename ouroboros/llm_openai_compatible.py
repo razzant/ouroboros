@@ -34,7 +34,9 @@ from ouroboros.openai_responses import (
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import is_qwencloud_target, qwencloud_completion_tokens, qwencloud_effort
-from ouroboros.kimi_code import is_kimi_code, project_reasoning_echo, stamp_reasoning_echo, tool_schemas
+from ouroboros import kimi_code
+from ouroboros.kimi_code import project_reasoning_echo, stamp_reasoning_echo, tool_schemas
+from ouroboros.kimi_payg import payg_k3
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -307,7 +309,9 @@ class _OpenAICompatibleLaneMixin:
         bypass_response_cache: bool = False,
         stream: bool = False,
     ) -> Dict[str, Any]:
-        target["requested_reasoning_effort"] = normalize_reasoning_effort(reasoning_effort)
+        explicit_kimi = kimi_code.adjustable_effort(target) and str(reasoning_effort or "").strip()
+        target["requested_reasoning_effort"] = normalize_reasoning_effort(
+            reasoning_effort, default="unknown" if explicit_kimi else "medium")
         messages = self._normalize_system_message_placement(messages)
         resolved_model = str(target.get("resolved_model") or "")
         provider = str(target.get("provider") or "")
@@ -322,10 +326,9 @@ class _OpenAICompatibleLaneMixin:
         # provider-wide; model names are not capability authority across routes.
         direct_openai = provider == "openai"
         # QwenCloud's thinking models cap the legacy field at 32768 and recommend this one (``ouroboros.qwencloud``).
-        modern = direct_openai or qwencloud_completion_tokens(target, resolved_model)
+        modern = direct_openai or payg_k3(target) or qwencloud_completion_tokens(target, resolved_model)
         token_limit_key = "max_completion_tokens" if modern else "max_tokens"
         if not target.get("supports_openrouter_extensions"):
-            kimi = is_kimi_code(target)
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
                 for tool in self._sanitize_chat_completion_tools(tools)
@@ -363,7 +366,7 @@ class _OpenAICompatibleLaneMixin:
                         _msg.get("role") != "assistant" or not isinstance(_msg.get("reasoning_content"), str)
                     ):
                         _msg.pop("reasoning_content", None)
-            if target.get("requires_reasoning_echo") and not kimi:
+            if target.get("requires_reasoning_echo") and not kimi_code.uses_kimi_reasoning_echo(target):
                 # DeepSeek requires each assistant's ``reasoning_content`` on tool requests (v4-pro
                 # 400s otherwise; probed 2026-09-01). Foreign or non-string
                 # values become the explicit empty string the gate accepts —
@@ -379,7 +382,7 @@ class _OpenAICompatibleLaneMixin:
                 # on these rows as its first repair joins them, so a turn already answered keeps its bytes
                 clean_messages, fact = alternating_turns(clean_messages)
                 target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
-            requested_effort = normalize_reasoning_effort(reasoning_effort)
+            requested_effort = target["requested_reasoning_effort"]
             # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
             # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.
             if not (direct_openai and prepared_tools and requested_effort not in {"", "none"}):
@@ -407,27 +410,17 @@ class _OpenAICompatibleLaneMixin:
                     # (2026-12-09) does not establish prompt_cache_key support: keep it on
                     # the wire and use existing exact-route recovery on a refusal.
                     kwargs["prompt_cache_key"] = cache_identity
-            if not kimi and provider not in {"deepseek", "minimax", "zai"}:
-                # Every Chat Completions route carries the owner's effort in the
-                # standard field: direct OpenAI, Cloud.ru and any
-                # OpenAI-compatible server alike. No provider or model list
-                # decides it — unknown is not no — so a route that refuses the
-                # field or a value is adapted by request-wire recovery on that
-                # exact route's own rejection, requested and sent kept apart.
-                # DeepSeek, MiniMax and Z.ai keep their sourced projections below.
-                kwargs["reasoning_effort"] = qwencloud_effort(target, requested_effort)
-                if kwargs["reasoning_effort"] != requested_effort:  # QwenCloud's top tier, disclosed like DeepSeek's
-                    _stage_effort_clamp_disclosure(requested_effort, kwargs["reasoning_effort"], resolved_model)
-                if local_server_route(target):
-                    from ouroboros.llm_local import carry_template_effort
-
-                    carry_template_effort(kwargs, requested_effort)
+            # Keep requested and sent tiers distinct; unknown compatible servers receive the
+            # standard field until their own rejection establishes otherwise.
+            reason = "provider_wire_mapping"
+            if kimi_code.adjustable_effort(target):
+                applied = kimi_code.kimi_reasoning_effort(requested_effort)
+            elif kimi_code.fixed_effort(target):
+                applied, reason = "fixed", "provider_fixed_effort"
             elif provider == "minimax":
-                # Exact Flash only; omitting none would serve max. Reuse the
-                # requested/applied disclosure, including clearing a stale note.
                 applied = normalize_minimax_reasoning_effort(resolved_model, requested_effort)
-                kwargs["reasoning_effort"] = applied
-                _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model)
+            elif provider == "zai":
+                applied = normalize_zai_reasoning_effort(requested_effort)
             elif provider == "deepseek":
                 # Same carriage, projected onto DeepSeek's wire dialect
                 # (low/high/max; thinking is switched off by a toggle, not an
@@ -440,25 +433,25 @@ class _OpenAICompatibleLaneMixin:
                 # change, supported thinking is suppressed.
                 forced_tool = bool(prepared_tools) and tool_choice not in (None, "", "auto", "none")
                 applied = "none" if forced_tool else normalize_deepseek_reasoning_effort(requested_effort)
-                if applied == "none":
-                    kwargs.setdefault("extra_body", {})["thinking"] = {"type": "disabled"}
-                else:
-                    kwargs["reasoning_effort"] = applied
-                _stage_effort_clamp_disclosure(
-                    requested_effort, applied, resolved_model,
-                    reason="provider_forced_tool_choice" if forced_tool else "provider_wire_mapping",
-                )
-            else:  # Z.ai and the Kimi Code membership API use the same low/high/max tiers.
-                applied = normalize_zai_reasoning_effort(requested_effort)
+                if forced_tool:
+                    reason = "provider_forced_tool_choice"
+            else:
+                applied = qwencloud_effort(target, requested_effort)
+            if provider == "deepseek" and applied == "none":
+                kwargs.setdefault("extra_body", {})["thinking"] = {"type": "disabled"}
+            elif applied != "fixed":
                 kwargs["reasoning_effort"] = applied
-                _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model)
-            # Kimi Code k3.1-pro: live "only 1 is allowed" reported in razzant/ouroboros#2588 (2026-11-04); recheck live.
-            if temperature is not None and not (kimi and resolved_model == "k3.1-pro"):
+                if local:
+                    from ouroboros.llm_local import carry_template_effort
+
+                    carry_template_effort(kwargs, requested_effort)
+            _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model, reason=reason)
+            if temperature is not None and not kimi_code.fixed_temperature(target):
                 kwargs["temperature"] = temperature
             if response_format:
                 kwargs["response_format"] = dict(response_format)
             if prepared_tools:
-                kwargs["tools"] = tool_schemas(prepared_tools) if kimi else prepared_tools
+                kwargs["tools"] = tool_schemas(prepared_tools) if kimi_code.is_kimi_code(target) else prepared_tools
                 kwargs["tool_choice"] = tool_choice
             if headers := go_chat_headers(target):
                 kwargs["extra_headers"] = headers

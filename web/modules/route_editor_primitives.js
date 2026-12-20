@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { KIMI_PAYG, isKimiPaygRow, kimiPaygUrl } from './kimi_payg_preset.js';
 import { KIMI_CODE, isKimiCodeRow, kimiCodeSource } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
@@ -197,6 +198,7 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
 
 export function namedConnectionConfigured(row) {
     if (isKimiCodeRow(row)) return row.base_url?.trim() === KIMI_CODE.baseUrl && Boolean(row.api_key?.trim());
+    if (isKimiPaygRow(row)) return kimiPaygUrl(row.base_url) && Boolean(row.api_key?.trim());
     if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
@@ -228,6 +230,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
                 configured: entry.configured === true, source: String(entry.source || ''),
                 ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
                     ? { profile: KIMI_CODE.profile } : {}),
+                ...(isKimiPaygRow(stored) ? { profile: KIMI_PAYG.profile } : {}),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
                 label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
         });
@@ -240,6 +243,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
             ...(isKimiCodeRow(row) ? { profile: KIMI_CODE.profile } : {}),
+            ...(isKimiPaygRow(row) ? { profile: KIMI_PAYG.profile } : {}),
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
 }
 
@@ -251,7 +255,7 @@ function savedConnectionRows(settings = {}) {
     if (typeof rows === 'string') {
         try { rows = JSON.parse(rows); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row)
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row) || isKimiPaygRow(row)
         ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
 }
 
@@ -302,7 +306,7 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
  *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
  *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row))
+    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row) || isKimiPaygRow(row))
         .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
     const counted = served.filter((id) => !profiled.has(id));

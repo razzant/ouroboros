@@ -920,8 +920,9 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.match(heads()[0].textContent, /OpenRouter · Default\s*Main/);
     assert.match(heads()[1].textContent, /OpenRouter · Research credits\s*No role uses it/);
     const more = world.find('[data-more-rows]');
-    assert.equal(more.children.length, 9, 'More providers holds the eight unconfigured kinds and the subscription-key door');
+    assert.equal(more.children.length, 10, 'More providers holds the eight unconfigured kinds and two different Kimi doors');
     assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /Kimi Code/);
+    assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-payg"]').textContent, /Kimi Open Platform/);
     assert.equal(world.find('[data-settings-fold]').hidden, false);
     assert.doesNotMatch(world.container.textContent, /sk-or-real|sk-or-second|ghp_real/, 'no key is ever drawn');
     // A head with a switch says where its press leads right after its name, before its chip, and its switch alone ends
@@ -2540,9 +2541,10 @@ test('setup\'s compatible card adds a Kimi Code key: its fixed address and profi
     globalThis.Element = NodeStub;
     t.after(() => { globalThis.Element = element; });
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
+    const { KIMI_PAYG } = await import('../modules/kimi_payg_preset.js');
     const mount = (rows = [], held = []) => {
         const root = new Stub('div');
-        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE] })}</div>`;
+        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE, KIMI_PAYG] })}</div>`;
         const sent = [];
         let edits = 0;
         const editor = createConnectionsEditor({ root, onChange: () => { edits += 1; },
@@ -2582,6 +2584,21 @@ test('setup\'s compatible card adds a Kimi Code key: its fixed address and profi
     setup.editor.destroy();
 
     // Back remounts the draft: the row keeps its profile, its held address, its note and its hint, and collects as it was.
+    const platform = mount([saved]);
+    await platform.panel.fire('click', { target: platform.root.querySelector('[data-connection-preset="kimi-payg"]') });
+    const platformRow = (world) => world.root.querySelector('[data-connection-row][data-profile="kimi-payg"]');
+    const token = platformRow(platform).querySelector('[data-connection-field="api_key"]');
+    assert.match(platform.editor.validate()[0].message, /Open Platform/);
+    token.value = 'synthetic-metered-key';
+    await platform.panel.fire('input', { target: token });
+    const rows = platform.editor.collect().OUROBOROS_CONNECTIONS;
+    assert.deepEqual(rows[0], saved);
+    assert.deepEqual([rows[1].profile, rows[1].base_url], ['kimi-payg', KIMI_PAYG.baseUrl]);
+    const reopened = mount(rows, rows);
+    assert.ok(platformRow(reopened).querySelector('[data-connection-field="base_url"]').readOnly);
+    await reopened.panel.fire('click', { target: platformRow(reopened).querySelector('[data-connection-test]') });
+    assert.equal(reopened.sent[0].overrides.profile, 'kimi-payg');
+    platform.editor.destroy(); reopened.editor.destroy();
     const back = mount([saved]);
     assert.deepEqual([back.kimi().dataset.draft, back.field('base_url').readOnly, back.field('api_key').value], [undefined, true, 'fixture-membership-key']);
     assert.ok(back.kimi().querySelector('[data-connection-profile-note]'));
@@ -3276,6 +3293,32 @@ test('a refusal of a row the newest answered inventory left out is not the secti
 const KIMI_ROW = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', base_url: 'https://api.kimi.ai/coding/v1',
     api_key: 'fixture-membership-key', profile: 'kimi-code' };
 const PLAIN_ROW = { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1', api_key: 'fixture-plain-key' };
+
+test('Kimi Open Platform creates and reopens its own metered key beside Code', async (t) => {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [KIMI_ROW] } });
+    const draft = await world.mount('accounts/key/new/kimi-payg');
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    assert.equal(field('base_url').value, 'https://api.moonshot.ai/v1');
+    assert.equal(field('base_url').readOnly, true);
+    assert.match(world.container.textContent, /Usage is billed per token/);
+    assert.equal(world.find('[data-connection-test]'), null);
+    field('api_key').value = 'synthetic-platform-key';
+    await world.container.fire('input', { target: field('api_key') });
+    await world.container.fire('click', { target: world.find('[data-editor-save]') });
+    await settle();
+    const [code, payg] = world.state.values.OUROBOROS_CONNECTIONS;
+    assert.equal(code.profile, 'kimi-code');
+    assert.deepEqual([payg.profile, payg.base_url], ['kimi-payg', 'https://api.moonshot.ai/v1']);
+    draft.unmount();
+    const saved = await world.mount(`accounts/key/openai-compatible/${payg.name}`);
+    assert.equal(field('base_url').readOnly, true);
+    assert.match(world.container.textContent, /Provider charges may apply/);
+    world.state.testAnswer = () => ({ ok: true });
+    await world.container.fire('click', { target: world.find('[data-connection-test]') });
+    await settle();
+    assert.deepEqual(world.state.askedTests.at(-1).overrides, { profile: 'kimi-payg' });
+    saved.unmount();
+});
 
 /** A server whose read marks the named keys `launch_backed`, as the settings read does for a key the launch holds. */
 function launchServer(t, rows, launched = []) {

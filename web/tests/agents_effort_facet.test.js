@@ -203,3 +203,43 @@ test('a reviewer family row reviews at the top of the chat range unless pinned',
     assert.match(html, /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     assert.doesNotMatch(html, /in the model name/);
 });
+
+
+test('Kimi efforts follow the named key and the model, preserving older pins without offering them', () => {
+    const facet = (profile, model, effort) => {
+        const source = 'openai-compatible@mine';
+        const row = api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: `${source}::${model}` }, effort });
+        const connections = [{ id: source, kind: 'openai-compatible', name: 'mine', profile, configured: true, enabled: true }];
+        return availableSubagentRowMarkup(row, { ...QUIET, connections }, 0).split('data-subagent-field="effort"')[1].split('</select>')[0];
+    };
+    for (const [profile, model] of [['kimi-code', 'k3.1-pro'], ['kimi-payg', 'kimi-k3']]) {
+        const html = facet(profile, model, 'max');
+        assert.deepEqual([...html.matchAll(/<option value="(.*?)"/g)].map((hit) => hit[1]), ['', 'low', 'high', 'max']);
+        assert.match(html, /value="max" selected/);
+        assert.equal(html.includes('Deep reasoning'), profile === 'kimi-code');
+    }
+    assert.match(facet('kimi-code', 'k3', 'medium'), /value="medium" selected disabled>Medium .*sends High/);
+    assert.match(facet('kimi-code', 'kimi-for-coding-highspeed'), /disabled><option value="" selected>Fixed by the model/);
+    assert.match(facet('kimi-payg', 'kimi-k2.6'), /Fixed by the model/);
+    assert.match(facet('', 'kimi-k3'), /value="none"/);
+    assert.match(facet('kimi-payg', 'future-model'), /value="ultra"/);
+});
+
+test('successive Kimi level changes keep the same bound select', () => {
+    const dom = fakeEditorDom();
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null });
+    const kind = 'openai-compatible', name = 'work';
+    editor.setSourceContext({ settings: { OUROBOROS_CONNECTIONS: [{ kind, name, profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture' }] } });
+    editor.load({ enabled: true, items: [api({ route: { kind: ROUTE_KIND_API_MODEL, target_id: `${kind}@${name}::k3` } })] });
+    const [row] = dom.rows();
+    const facet = facetOf(row);
+    assert.match(facet.innerHTML, /Light reasoning/);
+    const select = facet.querySelector('[data-subagent-field="effort"]');
+    for (const tier of ['low', 'high', 'max']) {
+        chooseEffort(row, tier);
+        assert.equal(editor.setting.items[0].effort, tier);
+        assert.equal(facet.querySelector('[data-subagent-field="effort"]'), select);
+    }
+    editor.destroy();
+});

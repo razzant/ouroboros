@@ -43,7 +43,7 @@ from ouroboros.provider_models import (
     connection_id,
     parse_model_route,
 )
-from ouroboros import kimi_code, qwencloud
+from ouroboros import kimi_code, kimi_payg, qwencloud
 from ouroboros.compatible_profiles import key_move_profile, profile_address, profile_error, profile_of, row_error
 from ouroboros.settings_integrity import skill_settings
 
@@ -327,7 +327,7 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         return _no_listed_models  # QwenCloud serves no /models: its model is typed in by hand (``ouroboros.qwencloud``)
     # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
-    if kimi_code.is_kimi_code(target):
+    if kimi_code.is_kimi_profile(target):
         record["target"] = target
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
 
@@ -1020,23 +1020,22 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
         from ouroboros.secret_masking import looks_masked_settings_secret
         masked = looks_masked_settings_secret(key_setting or _DEDICATED_KEY, api_key)
         target = None
-        if profile_of(row) == kimi_code.PROFILE:
+        if (profile := profile_of(row)) in {kimi_code.PROFILE, kimi_payg.PROFILE}:
             from ouroboros.compatible_profiles import target_profile
 
-            saved_address = kimi_code.kimi_code_address(row.get("base_url"))
-            if not kimi_code.kimi_code_address(base_url):
+            saved_address = profile_address(profile, row.get("base_url"))
+            address = profile_address(profile, base_url)
+            if not address or (masked and address != saved_address):
                 if masked and saved_address and row.get("api_key"):
                     return json_error("This server's address changed since its key was saved. Enter its key again "
                                       "to list its models.", 400, code="masked_key_endpoint_changed")
-                return json_error("Use the Kimi Code membership Base URL to list its models", 400)
+                return json_error(row_error({**row, "base_url": base_url}) or "Enter the key for this Base URL", 400)
             if masked:
-                if not saved_address:
-                    return json_error("Enter the Kimi Code membership key again to list its models", 400)
                 api_key = str(row.get("api_key") or "").strip()
             if not api_key:
-                return json_error("Kimi Code needs its membership key to list models", 400)
-            base_url = kimi_code.BASE_URL
-            target = target_profile("openai-compatible", {"profile": kimi_code.PROFILE, "base_url": base_url}.get, name)
+                return json_error("This Kimi connection needs its own key to list models", 400)
+            base_url = address
+            target = target_profile("openai-compatible", {"profile": profile, "base_url": base_url}.get, name)
         elif masked:
             from ouroboros.gateway.secret_rows import rehydrate_connections
             settings = skill_settings(load_settings)  # saved values as setup reads them, never our old mirrors
@@ -1087,7 +1086,7 @@ def _provider_test_model(provider_id: str, settings: dict, connection: str = "")
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
-    kimi = profile_of(row) == kimi_code.PROFILE
+    kimi = profile_of(row) in {kimi_code.PROFILE, kimi_payg.PROFILE}
     keys = (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS) if kimi else ACTIVE_MODEL_SETTING_KEYS
     # A Kimi role with a local box is read on the lane its send takes (``route_choice.following_route``, the chain's one
     # box): checked is this computer's runtime, never this key; unchecked the network, where a `` (local)`` label is part
@@ -1150,8 +1149,11 @@ def _profile_test_refusal(provider_id: str, connection: str, settings: dict, mod
         return {"ok": False, "error": problem, "exception_type": "ProviderNotConfigured"}
     if not str(row.get("api_key") or "").strip():
         return {"ok": False, "error": "Provider is not configured", "exception_type": "ProviderNotConfigured"}
-    reason = QWENCLOUD_NO_MODEL if profile == qwencloud.PROFILE else (
-        "No model chosen: in Models, choose this Kimi Code membership key with a model ID such as k3.1-pro, then Test again once that is saved (in setup: after Start Ouroboros)")
+    reason = {
+        qwencloud.PROFILE: QWENCLOUD_NO_MODEL,
+        kimi_code.PROFILE: "No model chosen: in Models, choose this Kimi Code membership key with a model ID such as k3.1-pro, then Test again once that is saved (in setup: after Start Ouroboros)",
+        kimi_payg.PROFILE: "No model chosen: in Models, choose this Kimi Open Platform key with a model ID such as kimi-k3.1-pro, then Test again. Provider charges may apply.",
+    }[profile]
     return None if model else {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
 
 
@@ -1204,7 +1206,7 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
         public["error"] = str(result.get("error") or "Model request failed")
     if result.get("caution"):  # the request went to a server that named no program: said whatever the outcome
         public["caution"] = str(result["caution"])
-    if result.get("model"):  # a Kimi Code Test: the model ID its request named (llm_probe._tested_model)
+    if result.get("model"):  # a Kimi Test: the model ID its request named (llm_probe._tested_model)
         public["model"] = str(result["model"])
     withheld = get_args(get_args(get_type_hints(ProviderTestResponse, include_extras=True)["code"])[0])
     if not public["ok"] and result.get("code") in withheld:  # what kept a compatible send back
@@ -1279,7 +1281,7 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
     if key_setting and not compatible_endpoint_configured(lambda key: str(settings.get(key) or "").strip()):
         return {"ok": False, "error": "Provider is not configured"}
     moved = _saved_secret_moved(connection_id(provider_id, connection), saved, settings, fresh)
-    profile = profile_of(saved_row)  # QwenCloud or Kimi Code (``compatible_profiles``): one rule for both
+    profile = profile_of(saved_row)  # QwenCloud or Kimi (``compatible_profiles``): one rule for both
     if (not moved and profile and saved_row.get("api_key") and row.get("api_key") == saved_row["api_key"]
             and row["api_key"] not in fresh and profile_address(profile, saved_row.get("base_url"))
             and not profile_address(profile, row.get("base_url"))):
